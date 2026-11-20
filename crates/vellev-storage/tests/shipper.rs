@@ -2291,7 +2291,10 @@ async fn a_file_a_run_has_copied_is_not_copied_again_for_the_next_checkpoint() {
         ship(&shipper, &cluster, 100).await;
     }
     let puts = counting.puts.lock().unwrap().clone();
-    let files: Vec<_> = puts.iter().filter(|(key, _)| key.contains("/files/")).collect();
+    let files: Vec<_> = puts
+        .iter()
+        .filter(|(key, _)| key.contains("/files/"))
+        .collect();
     assert!(files.len() >= 3, "each flush made a file: {files:?}");
     let again: Vec<_> = files.iter().filter(|(_, times)| **times > 1).collect();
     assert!(again.is_empty(), "copied more than once: {again:?}");

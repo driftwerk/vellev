@@ -255,6 +255,14 @@ pub struct Shipper {
     /// The run whose backup store this shipper has found nothing past the
     /// committed position in, by its incarnation and base.
     checked: Arc<Mutex<Option<(Incarnation, LogPosition)>>>,
+    /// The checkpoint files this shipper has copied, by where they are in
+    /// the backup store, with the size and sum they were copied with: a
+    /// checkpoint lists every segment there is, and a file is immutable
+    /// under its key, so each is copied once and not at every checkpoint
+    /// after (DW-692). Only the files of the newest checkpoint shipped are
+    /// kept, a merged-away file being in no later one. A new shipper, from
+    /// a restart or a handover, copies each once more.
+    copied: Arc<Mutex<std::collections::HashMap<String, Needed>>>,
     /// The most a link with its frame inline may be: see
     /// [`Self::inlining_at_most`].
     inline_most: usize,
@@ -279,6 +287,7 @@ impl Shipper {
             lineage,
             cluster,
             checked: Arc::new(Mutex::new(None)),
+            copied: Arc::new(Mutex::new(Default::default())),
             inline_most: link::INLINE_MOST,
         }
     }
@@ -703,11 +712,19 @@ impl Shipper {
             return Ok(Err(not_linkable(position, unlinkable, "at least ")));
         }
         let mut files = Vec::new();
-        for file in keys {
+        for file in &keys {
             match self.copy(timeline, file).await? {
                 Ok(needed) => files.push(needed),
                 Err(stall) => return Ok(Err(stall)),
             }
+        }
+        if manifest.is_some() {
+            let held: std::collections::HashSet<_> =
+                keys.iter().map(|key| timeline.file(key)).collect();
+            self.copied
+                .lock()
+                .expect("the copied files are never held across a panic")
+                .retain(|key, _| held.contains(key));
         }
         let mut header = header(Sum::of(&frame), frame.len() as u64, files, Body::Inline);
         header.body = match link::shape(&header, self.backup.creates_at_most(), self.inline_most) {
@@ -889,6 +906,15 @@ impl Shipper {
         timeline: &Timeline,
         key: &str,
     ) -> Result<std::result::Result<Needed, Stall>> {
+        let there = timeline.file(key);
+        if let Some(copied) = self
+            .copied
+            .lock()
+            .expect("the copied files are never held across a panic")
+            .get(&there)
+        {
+            return Ok(Ok(copied.clone()));
+        }
         let summed = Arc::new(Mutex::new(Summed::default()));
         let parts = {
             let summed = summed.clone();
@@ -911,11 +937,18 @@ impl Shipper {
         let put = self.backup.put_parts(&timeline.file(key), parts).await;
         let summed = std::mem::take(&mut *summed.lock().expect("summing never panics"));
         match put {
-            Ok(()) => Ok(Ok(Needed {
-                key: key.to_string(),
-                size: summed.size,
-                sum: Sum(hex(&summed.hasher.finalize())),
-            })),
+            Ok(()) => {
+                let needed = Needed {
+                    key: key.to_string(),
+                    size: summed.size,
+                    sum: Sum(hex(&summed.hasher.finalize())),
+                };
+                self.copied
+                    .lock()
+                    .expect("the copied files are never held across a panic")
+                    .insert(there, needed.clone());
+                Ok(Ok(needed))
+            }
             Err(_) if summed.missing => Ok(Err(Stall::PrimaryMissing {
                 key: key.to_string(),
             })),
