@@ -2214,3 +2214,97 @@ async fn a_head_missing_from_the_primary_stalls_the_run_and_a_node_whose_cache_l
         }
     );
 }
+
+/// A store that counts the puts of each key, as one billed by the request
+/// does.
+#[derive(Debug)]
+struct Counting {
+    inner: Arc<dyn Blobs>,
+    puts: std::sync::Mutex<BTreeMap<String, usize>>,
+}
+
+impl Counting {
+    fn counted(&self, key: &str) {
+        *self.puts.lock().unwrap().entry(key.into()).or_default() += 1;
+    }
+}
+
+#[async_trait]
+impl Blobs for Counting {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.counted(key);
+        self.inner.put(key, bytes).await
+    }
+    async fn put_new(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<Created> {
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.counted(key);
+        self.inner.put_parts(key, parts).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list_from(prefix, after, limit).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// DW-692: a checkpoint lists every segment there is, so a run that copied
+/// a file for one checkpoint copied it again for each after, and a store
+/// billed by the request was paid for the same bytes at every flush.
+#[tokio::test]
+async fn a_file_a_run_has_copied_is_not_copied_again_for_the_next_checkpoint() {
+    let (cluster, writer) = written().await;
+    begun(&cluster).await;
+    let inner = a_backup();
+    let counting = Arc::new(Counting {
+        inner: inner.clone(),
+        puts: Default::default(),
+    });
+    let backup: Arc<dyn Blobs> = counting.clone();
+    let shipper = shipper_of(&cluster, &backup);
+    for round in 5..8u8 {
+        writer
+            .commit(vec![upsert("notes", round, i64::from(round))])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        ship(&shipper, &cluster, 100).await;
+    }
+    let puts = counting.puts.lock().unwrap().clone();
+    let files: Vec<_> = puts.iter().filter(|(key, _)| key.contains("/files/")).collect();
+    assert!(files.len() >= 3, "each flush made a file: {files:?}");
+    let again: Vec<_> = files.iter().filter(|(_, times)| **times > 1).collect();
+    assert!(again.is_empty(), "copied more than once: {again:?}");
+    // Each checkpoint's link still names its files, each there, of its size.
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper.timeline(now);
+    let mut listed = 0;
+    for link in links(&inner, &timeline).await.values() {
+        for needed in &link.header.files {
+            let held = inner.get(&timeline.file(&needed.key)).await.unwrap();
+            assert_eq!(held.len() as u64, needed.size, "{}", needed.key);
+            listed += 1;
+        }
+    }
+    assert!(listed >= 3, "the links name the files they need");
+}
