@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::{Method as Asked, StatusCode as Answered, Uri};
 use common::*;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use vellev_api::{
     Bounded, Change, Changes, Code, Content, Hybrid, Keyword, Limit, Missing, Nearest, OnlyIf,
@@ -719,6 +719,137 @@ async fn many_objects_are_stored_a_few_requests_at_a_time() {
     );
     assert_eq!(failed.code(), Some(Code::Invalid));
     assert_eq!(by_count.count(None).await.unwrap(), 10);
+}
+
+/// A store that holds the next put once it is armed, until it is let go.
+#[derive(Debug)]
+struct Holding {
+    store: Arc<dyn vellev_storage::blobs::Blobs>,
+    armed: std::sync::atomic::AtomicBool,
+    held: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Holding {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            store: memory(),
+            armed: Default::default(),
+            held: Default::default(),
+            release: Default::default(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl vellev_storage::blobs::Blobs for Holding {
+    async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.held.notify_one();
+            self.release.notified().await;
+        }
+        self.store.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<bytes::Bytes> {
+        self.store.get(key).await
+    }
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> vellev_storage::Result<Vec<vellev_storage::blobs::Listed>> {
+        self.store.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.store.delete(key).await
+    }
+}
+
+/// What a caller is answered, said without the client that tries again.
+async fn answered(
+    http: &reqwest::Client,
+    method: Method,
+    url: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let request = http
+        .request(method, format!("{url}{path}"))
+        .bearer_auth(KEY);
+    let request = body
+        .into_iter()
+        .fold(request, |request, body| request.json(&body));
+    let response = request.send().await.expect("the node answers");
+    let status = response.status();
+    let wait = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .map(|wait| wait.to_str().unwrap().to_string());
+    let body = response.json().await.unwrap_or(Value::Null);
+    (status, wait, body)
+}
+
+#[tokio::test]
+async fn a_stopping_node_refuses_new_work_with_a_retry_and_finishes_what_it_was_doing() {
+    let holding = Holding::new();
+    let cluster = Cluster::new().through(holding.clone());
+    let (leaving, staying) = (cluster.serve().await, cluster.serve().await);
+    leaving.with_notes(supplied()).await;
+    let stored = json!({ "properties": { "title": "fox", "n": 1 }, "vector": [1.0, 0.0] });
+    let (http, url, other) = (
+        leaving.http.clone(),
+        leaving.url.clone(),
+        staying.url.clone(),
+    );
+
+    holding.armed.store(true, Ordering::SeqCst);
+    let write = {
+        let (http, url, stored) = (http.clone(), url.clone(), stored.clone());
+        tokio::spawn(
+            async move { answered(&http, Method::PUT, &url, &object(1), Some(stored)).await },
+        )
+    };
+    holding.held.notified().await;
+    let stopping = tokio::spawn(leaving.stop());
+
+    let refused = loop {
+        let (status, wait, _) = answered(&http, Method::GET, &url, "/v1/limits", None).await;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            break wait;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(refused.is_some(), "told when to ask again");
+
+    let (status, wait, _) =
+        answered(&http, Method::PUT, &url, &object(2), Some(stored.clone())).await;
+    assert_eq!(
+        (status, wait.is_some()),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "asked of the node"
+    );
+    let (status, wait, _) =
+        answered(&http, Method::PUT, &other, &object(2), Some(stored.clone())).await;
+    assert_eq!(
+        (status, wait.is_some()),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "sent on by a peer"
+    );
+    let (status, _, _) = answered(&http, Method::GET, &url, "/health/ready", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    holding.release.notify_one();
+    let (status, _, _) = write.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "what was being done is finished");
+    stopping.await.unwrap();
+
+    let (status, _, _) = answered(&http, Method::GET, &other, &object(1), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a peer holds the tenant now, and has the write"
+    );
+    let (status, _, _) = answered(&http, Method::PUT, &other, &object(2), Some(stored)).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
