@@ -61,6 +61,11 @@ impl Admission {
         }
     }
 
+    /// Cut what is open: each request is dropped where it is.
+    pub(crate) fn cut(&self) {
+        self.cut.send_replace(true);
+    }
+
     /// Resolves once the cut has been made, however late it is first polled.
     pub(crate) async fn cut_made(&self) {
         let _ = self.cut.subscribe().wait_for(|made| *made).await;
@@ -75,7 +80,7 @@ impl Admission {
                 open = self.open(),
                 "stopping with requests still open: cutting them"
             );
-            self.cut.send_replace(true);
+            self.cut();
             let _ = tokio::time::timeout(within, self.idle()).await;
         }
     }
@@ -200,7 +205,7 @@ mod tests {
     async fn a_wait_for_the_cut_that_begins_after_it_was_made_sees_it() {
         let admission = admission();
         admission.drain();
-        admission.cut.send_replace(true);
+        admission.cut();
         admission.cut_made().await;
     }
 }

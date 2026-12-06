@@ -956,7 +956,7 @@ mod tests {
         }
         app.admission.drain();
         finish.add_permits(MANY);
-        app.admission.emptied(Duration::ZERO).await;
+        app.admission.cut();
         for asked in asking {
             assert_eq!(asked.await.unwrap().unwrap().status(), StatusCode::OK);
         }
