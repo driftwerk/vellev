@@ -4035,6 +4035,8 @@ mod tests {
         free.send(()).unwrap();
         // It gave up waiting, as a step does, and the thread was busy still.
         let _ = blocker.await.unwrap();
+        // The disk is free again, and reads whatever copy there is.
+        tokio::time::sleep(Duration::from_millis(300)).await;
 
         let current = async {
             while !matches!(cached.get(&key).await, Ok(bytes) if bytes == frame(2)) {
