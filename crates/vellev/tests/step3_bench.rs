@@ -3171,9 +3171,15 @@ async fn arm(bench: Bench, running: Running) {
     };
     let app = App::new([KEY.to_string()].into(), limits);
     let (stop_serving, stopped) = tokio::sync::oneshot::channel::<()>();
-    let serving = tokio::spawn(vellev::server::serve(listener, app.clone(), async {
-        stopped.await.ok();
-    }));
+    let serving = tokio::spawn(vellev::server::serve(
+        listener,
+        app.clone(),
+        async {
+            stopped.await.ok();
+            vellev::server::Stopping::at_once(Duration::from_secs(60))
+        },
+        async {},
+    ));
     app.start(node.clone());
 
     // The load generator is told where, and when the soak starts.

@@ -841,6 +841,14 @@ async fn a_stopping_node_refuses_new_work_with_a_retry_and_finishes_what_it_was_
     );
     let (status, _, _) = answered(&http, Method::GET, &url, "/health/ready", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    for (path, expected) in [
+        ("/health/live", StatusCode::OK),
+        ("/openapi.json", StatusCode::OK),
+        ("/no/such/route", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let (status, _, _) = answered(&http, Method::GET, &url, path, None).await;
+        assert_eq!(status, expected, "{path}");
+    }
 
     holding.release.notify_one();
     let (status, _, _) = write.await.unwrap();
@@ -855,6 +863,66 @@ async fn a_stopping_node_refuses_new_work_with_a_retry_and_finishes_what_it_was_
     );
     let (status, _, _) = answered(&http, Method::PUT, &other, &object(2), Some(stored)).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// A write held in flight for ever at a node that is then stopped with
+/// `drain` to wait at each wait: what the held write is answered, and what
+/// a peer then does of the tenant.
+async fn stopped_with_a_write_held_for(drain: Duration) -> ((StatusCode, Value), StatusCode) {
+    let holding = Holding::new();
+    let cluster = Cluster::new().through(holding.clone());
+    let (leaving, staying) = (cluster.serve().await, cluster.serve().await);
+    leaving.with_notes(supplied()).await;
+    let stored = json!({ "properties": { "title": "fox", "n": 1 }, "vector": [1.0, 0.0] });
+    let (http, url, other) = (
+        leaving.http.clone(),
+        leaving.url.clone(),
+        staying.url.clone(),
+    );
+
+    holding.armed.store(true, Ordering::SeqCst);
+    let write = {
+        let (http, url, stored) = (http.clone(), url.clone(), stored.clone());
+        tokio::spawn(async move {
+            let (status, _, body) =
+                answered(&http, Method::PUT, &url, &object(1), Some(stored)).await;
+            (status, body)
+        })
+    };
+    holding.held.notified().await;
+
+    let handed_over = tokio::time::timeout(Duration::from_secs(30), async {
+        leaving.stop_within(drain).await;
+        let (status, _, _) = answered(&http, Method::PUT, &other, &object(2), Some(stored)).await;
+        status
+    });
+    let (cut, peer) = tokio::join!(write, handed_over);
+    holding.release.notify_one();
+    (cut.unwrap(), peer.expect("the handover is not held up"))
+}
+
+#[tokio::test]
+async fn a_request_open_at_the_bound_is_cut_and_does_not_hold_up_the_handover() {
+    let ((status, body), peer) = stopped_with_a_write_held_for(Duration::from_millis(100)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "uncertain");
+    assert_eq!(peer, StatusCode::OK, "a peer takes the tenant up");
+}
+
+#[tokio::test]
+async fn a_stop_with_no_drain_cuts_what_is_open_at_once() {
+    let ((status, body), peer) = stopped_with_a_write_held_for(Duration::ZERO).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "uncertain");
+    assert_eq!(peer, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_node_that_never_started_stops_without_a_hand_over() {
+    let unstarted = Cluster::new().unstarted(&[], None).await;
+    tokio::time::timeout(Duration::from_secs(30), unstarted.stop())
+        .await
+        .expect("it stops");
 }
 
 #[tokio::test]
@@ -926,9 +994,7 @@ async fn a_node_stopped_and_replaced_under_load_fails_no_request() {
         Some("close"),
         "callers are asked to close the connection"
     );
-    let node = leaving.node.clone();
     leaving.stop().await;
-    node.shutdown().await;
     replacement.app.start(replacement.node.clone());
 
     let mut failures = Vec::new();

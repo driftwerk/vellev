@@ -8,9 +8,8 @@ use clap::{Parser, Subcommand};
 use eyre::{Result, WrapErr};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::Notify;
 use vellev::config::Config;
-use vellev::server::App;
+use vellev::server::{App, Stopping};
 use vellev_api::{Adopt, RestoreTo};
 use vellev_core::{Embedding, TenantId};
 use vellev_storage::blobs::ObjectBlobs;
@@ -367,29 +366,22 @@ async fn main() -> Result<ExitCode> {
             };
             let starting = tokio::spawn(start(config.clone(), store, app.clone(), port));
 
-            let told = Arc::new(Notify::new());
-            let stop = told.clone();
-            let (stopping, delay) = (app.clone(), Duration::from_secs(config.stop_delay_secs));
-            let served = vellev::server::serve(listener, app.clone(), async move {
-                shutdown_signal().await;
-                stopping.stopping();
-                tracing::info!(?delay, "stopping: not ready, still serving");
-                tokio::time::sleep(delay).await;
-                stop.notify_one();
-            });
             let drain = Duration::from_secs(config.drain_secs);
-            tokio::select! {
-                served = served => served?,
-                () = async { told.notified().await; tokio::time::sleep(drain).await } => {
-                    tracing::warn!(?drain, "stopping with requests still in flight");
-                }
-            }
-            starting.abort();
+            let stopping = Stopping {
+                delay: Duration::from_secs(config.stop_delay_secs),
+                drain,
+            };
+            let stop = async move {
+                shutdown_signal().await;
+                stopping
+            };
+            let settled = async move {
+                starting.abort();
+                let _ = starting.await;
+            };
+            vellev::server::serve(listener, app.clone(), stop, settled).await?;
             if let Some(measuring) = measuring {
                 measuring.abort();
-            }
-            if let Some(node) = app.started() {
-                node.shutdown().await;
             }
             // Uploads cut off by the stop are aborted on tasks of their
             // own, which a process that exits now would never run.

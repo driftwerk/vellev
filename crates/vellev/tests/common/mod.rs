@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use vellev::identity::IdentityKeys;
 pub use vellev::memory::MemoryFiles;
-use vellev::server::{App, Limits};
+use vellev::server::{App, Limits, Stopping};
 use vellev_core::{NodeId, TenantId};
 use vellev_embed::Embedders;
 use vellev_node::{Node, Served as Tenants, Settings};
@@ -22,6 +22,9 @@ pub const MAX_LIMIT: usize = 50;
 pub const MAX_BODY: usize = 64 * 1024;
 /// How many reads a node under test answers at once.
 pub const READS: usize = 4;
+/// How long a node stopped in a test waits at each wait of handing over:
+/// longer than any test holds a request.
+pub const STOP_WITHIN: Duration = Duration::from_secs(60);
 
 /// How long a node holds a claim on a tenant's backups unless told
 /// otherwise.
@@ -311,10 +314,13 @@ impl Cluster {
             App::new([KEY.to_string(), "second-key".to_string()].into(), limits)
                 .trusting(IdentityKeys::parse(trusted).unwrap()),
         );
-        let (stop, stopped) = oneshot::channel::<()>();
-        let served = tokio::spawn(vellev::server::serve(listener, app.clone(), async {
-            stopped.await.ok();
-        }));
+        let (stop, stopped) = oneshot::channel::<Stopping>();
+        let served = tokio::spawn(vellev::server::serve(
+            listener,
+            app.clone(),
+            async { stopped.await.unwrap_or(Stopping::at_once(STOP_WITHIN)) },
+            async {},
+        ));
         Served {
             url,
             http: reqwest::Client::builder()
@@ -334,7 +340,7 @@ pub struct Served {
     pub http: reqwest::Client,
     pub node: Arc<Node>,
     pub app: App,
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<oneshot::Sender<Stopping>>,
     served: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
@@ -425,8 +431,14 @@ impl Served {
         self.ok(Method::PUT, NOTES, Some(notes(embedding))).await;
     }
 
-    pub async fn stop(mut self) {
-        self.stop.take().unwrap().send(()).unwrap();
+    pub async fn stop(self) {
+        self.stop_within(STOP_WITHIN).await;
+    }
+
+    /// Stop the node as a node is stopped, waiting at each of the waits of
+    /// handing over for at most `drain`.
+    pub async fn stop_within(mut self, drain: Duration) {
+        let _ = self.stop.take().unwrap().send(Stopping::at_once(drain));
         self.served.take().unwrap().await.unwrap().unwrap();
     }
 }

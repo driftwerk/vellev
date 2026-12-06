@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -26,6 +26,7 @@ use vellev_node::{Node, NodeError};
 use vellev_storage::coordinator::MAX_RESTORE_WINDOW;
 use vellev_storage::{DEFAULT_CANDIDATES, DEFAULT_OVERSAMPLE, DELETED_AT_MOST};
 
+use crate::admission::Admission;
 use crate::allocator::Allocator;
 use crate::api;
 use crate::identity::{Caller, IdentityKeys};
@@ -110,6 +111,8 @@ pub struct App {
     /// asks callers to close each connection after its answer, for as long
     /// as it serves before it closes its port.
     stopping: Arc<AtomicBool>,
+    /// Which requests are taken on once the node has begun to hand over.
+    admission: Arc<Admission>,
     /// The keys a caller may present; with none, nobody may call.
     keys: Arc<[String]>,
     /// The keys whose identity tokens are trusted.
@@ -178,6 +181,7 @@ impl App {
             memory,
             node,
             stopping: Arc::default(),
+            admission: Arc::default(),
             keys,
             identity_keys: Arc::default(),
             reading,
@@ -410,6 +414,37 @@ async fn closing(Shared(app): Shared<App>, request: Request, next: Next) -> Resp
         );
     }
     response
+}
+
+/// What a caller is told to wait, once the node refuses new work as it
+/// hands its tenants over: the shortest `Retry-After` there is.
+const HANDING_OVER_RETRY: Duration = Duration::from_secs(1);
+
+/// The paths a node answers whatever it is doing: whether it is ready and
+/// what it serves.
+const ALWAYS_ANSWERED: [&str; 3] = ["/health/live", "/health/ready", "/openapi.json"];
+
+/// Once the node has begun to hand over, refuse each new request but those
+/// for [`ALWAYS_ANSWERED`], saying when to ask again; and cut any that is
+/// still open when the node has waited as long as it means to, as one that
+/// may or may not have been done.
+async fn admitting(Shared(app): Shared<App>, request: Request, next: Next) -> Response {
+    if ALWAYS_ANSWERED.contains(&request.uri().path()) {
+        return next.run(request).await;
+    }
+    let Some(_admitted) = app.admission.admit() else {
+        return ApiError::unavailable("the node is stopping")
+            .after(HANDING_OVER_RETRY)
+            .into_response();
+    };
+    tokio::select! {
+        biased;
+        response = next.run(request) => response,
+        () = app.admission.cut_made() => {
+            ApiError::new(Code::Uncertain, "the node stopped before this was answered")
+                .into_response()
+        }
+    }
 }
 
 /// Whether two keys are the same, in time that depends on neither where
@@ -774,19 +809,73 @@ pub fn router(app: App) -> Router {
             )
         })
         .layer(body)
+        .layer(from_fn_with_state(app.clone(), admitting))
         .layer(from_fn_with_state(app.clone(), closing))
         .with_state(app)
 }
 
-/// Serve until `shutdown` resolves, then finish in-flight requests.
+/// How a stop goes: how long the node serves on, not ready, before it
+/// begins to hand over, and how long it waits at each of the waits of the
+/// hand over (see [`serve`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Stopping {
+    pub delay: Duration,
+    pub drain: Duration,
+}
+
+impl Stopping {
+    pub const fn at_once(drain: Duration) -> Self {
+        Self {
+            delay: Duration::ZERO,
+            drain,
+        }
+    }
+}
+
+/// Serve until `stop` resolves with how to stop, then hand over:
+/// 1. report not ready, and serve on for [`Stopping::delay`];
+/// 2. refuse every new request, and wait for those admitted to end, for at
+///    most [`Stopping::drain`], past which they are cut and waited for as
+///    long again;
+/// 3. have `settled` end, and then the node give up its tenants, so that
+///    another may take them up while this still answers;
+/// 4. close the port, and wait for the connections to end for at most
+///    [`Stopping::drain`], past which they are left.
 pub async fn serve(
     listener: TcpListener,
     app: App,
-    shutdown: impl Future<Output = ()> + Send + 'static,
+    stop: impl Future<Output = Stopping> + Send + 'static,
+    settled: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    axum::serve(listener, router(app))
-        .with_graceful_shutdown(shutdown)
-        .await
+    let (close, closed) = tokio::sync::oneshot::channel::<()>();
+    let handing_over = {
+        let app = app.clone();
+        async move {
+            let stopping = stop.await;
+            tracing::info!(delay = ?stopping.delay, "stopping: not ready, still serving");
+            app.stopping();
+            tokio::time::sleep(stopping.delay).await;
+            app.admission.drain();
+            app.admission.emptied(stopping.drain).await;
+            settled.await;
+            if let Some(node) = app.started() {
+                node.shutdown().await;
+            }
+            let _ = close.send(());
+            stopping.drain
+        }
+    };
+    let server = axum::serve(listener, router(app))
+        .with_graceful_shutdown(async move {
+            let _ = closed.await;
+        })
+        .into_future();
+    tokio::pin!(server, handing_over);
+    let drain = tokio::select! {
+        served = &mut server => return served,
+        drain = &mut handing_over => drain,
+    };
+    tokio::time::timeout(drain, server).await.unwrap_or(Ok(()))
 }
 
 #[cfg(test)]
