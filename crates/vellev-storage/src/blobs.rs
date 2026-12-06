@@ -2325,12 +2325,36 @@ impl Drop for Forgetting {
         };
         let key = std::mem::take(&mut self.key);
         runtime.spawn(async move {
-            if let Err(error) = blobs.forget(&key).await {
-                tracing::warn!(key, %error, "the copy of a file put or deleted was not forgotten");
+            // A disk that is busy for a moment, as the step that put the copy
+            // found it, is asked again a few times before it is given up on:
+            // the copy is of a file that is not the store's.
+            let mut waits = FORGOTTEN_AFTER.iter();
+            loop {
+                match blobs.forget(&key).await {
+                    Ok(()) => return,
+                    Err(error) => match waits.next() {
+                        Some(wait) => tokio::time::sleep(*wait).await,
+                        None => {
+                            tracing::warn!(
+                                key, %error,
+                                "the copy of a file put or deleted was not forgotten"
+                            );
+                            return;
+                        }
+                    },
+                }
             }
         });
     }
 }
+
+/// How long a copy that is to be forgotten waits before it is asked of the
+/// disk again, after each try that the disk did not answer.
+const FORGOTTEN_AFTER: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_secs(1),
+    Duration::from_secs(10),
+];
 
 /// Delete every file under `dir` left part written [`PARTIAL_STALE`] ago
 /// or more, and every spill nobody holds, however new, returning how many. A
