@@ -1190,6 +1190,9 @@ pub struct Writer {
     /// A gate a merge waits at between its build and its commit, if a test
     /// has set one: see [`Self::hold_merges_before_commit`].
     merge_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
+    /// Where a test holds each merge as it has planned, holding the
+    /// building lock: see [`Self::hold_merges_at_plan`].
+    plan_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
     /// Where every restore waits as it stops refusing writes, given up,
     /// committed or failed, if a test has set one: see
     /// [`Self::hold_refusals`].
@@ -1250,6 +1253,19 @@ pub struct Writer {
 /// ends.
 struct MergeStopped {
     under_way: Arc<std::sync::Mutex<Option<Stop>>>,
+}
+
+/// What a sweep finds as it takes the merges of a tenant it means to let go.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergesEnded {
+    /// A merge has planned: nothing was changed, and the tenant is not
+    /// to be let go for now.
+    Planned,
+    /// No merge has planned. None begins on the writer from now on, and
+    /// the one under way, if any, is stopped; `stopped` says this call
+    /// stopped it.
+    Ended { stopped: bool },
 }
 
 /// What asking merges to stop found.
@@ -1588,6 +1604,7 @@ impl Writer {
             merge_build: Mutex::new(()),
             keeping: Arc::default(),
             merge_gate: std::sync::Mutex::new(None),
+            plan_gate: std::sync::Mutex::new(None),
             refusal_gate: std::sync::Mutex::default(),
             flushes_asked: AtomicUsize::new(0),
             adopted_gate: std::sync::Mutex::new(None),
@@ -3500,6 +3517,11 @@ impl Writer {
         let Some(plan) = self.merge_planned() else {
             return Ok(Ended::Dropped(MergeEnd::Nothing));
         };
+        let gate = self.plan_gate.lock().expect("gate lock").clone();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
         drop(planning);
         let MergePlanned {
             merge,
@@ -4037,6 +4059,13 @@ impl Writer {
         stopped || cut_off
     }
 
+    /// What a sweep does to the merges of a tenant it takes out to let go,
+    /// in one call under the lock a merge's stop is asked under.
+    #[doc(hidden)]
+    pub fn end_merges_unless_planned(&self) -> MergesEnded {
+        MergesEnded::Ended { stopped: false }
+    }
+
     /// Have each merge's build panic from now on, or not. For tests that
     /// show a merge that panics leaves no stop behind.
     #[doc(hidden)]
@@ -4154,6 +4183,23 @@ impl Writer {
         let gate = Arc::new(MergeGate::default());
         *self.merge_gate.lock().expect("gate lock") = Some(gate.clone());
         gate
+    }
+
+    /// Hold every merge from now on as it has planned, with the building
+    /// lock held and its plan not yet marked, at the gate given back, until
+    /// it is released. For tests that make a sweep meet a merge there.
+    #[doc(hidden)]
+    pub fn hold_merges_at_plan(&self) -> Arc<MergeGate> {
+        let gate = Arc::new(MergeGate::default());
+        *self.plan_gate.lock().expect("gate lock") = Some(gate.clone());
+        gate
+    }
+
+    /// Hold merges no more at their plan, as before
+    /// [`Self::hold_merges_at_plan`].
+    #[doc(hidden)]
+    pub fn stop_holding_merges_at_plan(&self) {
+        *self.plan_gate.lock().expect("gate lock") = None;
     }
 
     /// Hold merges no more: a merge from now on goes straight from its

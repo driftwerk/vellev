@@ -1002,6 +1002,13 @@ impl Tenant {
         self.work.writer.hold_merges_before_commit()
     }
 
+    /// Hold the tenant's merges as they have planned, holding its building
+    /// lock, until let go. For tests.
+    #[doc(hidden)]
+    pub fn hold_merges_at_plan(&self) -> Arc<vellev_storage::MergeGate> {
+        self.work.writer.hold_merges_at_plan()
+    }
+
     /// Stop the tenant's merges, as a sweep does. For tests.
     #[doc(hidden)]
     pub fn stop_merges(&self) {

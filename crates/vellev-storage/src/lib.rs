@@ -44,7 +44,7 @@ pub use mutation::{
     Batch, Condition, Mutation, Outcome, Receipt, Unembedded, Vectorize, Weight, DELETED_AT_MOST,
 };
 pub use partition::{
-    BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, Partition, RefusalGate, RestoreFrom,
+    BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergesEnded, Partition, RefusalGate, RestoreFrom,
     Writer, GATHERED_AT_ONCE,
 };
 pub use published::FreesHeld;
