@@ -811,13 +811,18 @@ async fn a_stopping_node_refuses_new_work_with_a_retry_and_finishes_what_it_was_
     holding.held.notified().await;
     let stopping = tokio::spawn(leaving.stop());
 
-    let refused = loop {
-        let (status, wait, _) = answered(&http, Method::GET, &url, "/v1/limits", None).await;
-        if status == StatusCode::SERVICE_UNAVAILABLE {
-            break wait;
+    let draining = async {
+        loop {
+            let (status, wait, _) = answered(&http, Method::GET, &url, "/v1/limits", None).await;
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                break wait;
+            }
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
     };
+    let refused = tokio::time::timeout(Duration::from_secs(30), draining)
+        .await
+        .expect("the stopping node begins to refuse");
     assert!(refused.is_some(), "told when to ask again");
 
     let (status, wait, _) =
