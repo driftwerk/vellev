@@ -1886,13 +1886,11 @@ struct Installing<'a> {
 }
 
 impl Installing<'_> {
-    /// Whether a write has been counted since `seen`.
-    fn moved(&self, seen: u64) -> bool {
-        self.stripe.count.load(Ordering::SeqCst) != seen
-    }
-
-    fn count_a_write(&self) {
-        self.stripe.count.fetch_add(1, Ordering::SeqCst);
+    /// Whether the count is other than `expected`: a write has been counted
+    /// since a read's `seen`, or since a write's own count, which is `seen`
+    /// and one.
+    fn moved(&self, expected: u64) -> bool {
+        self.stripe.count.load(Ordering::SeqCst) != expected
     }
 }
 
@@ -1919,6 +1917,12 @@ impl Marks {
     /// The key's count, to be taken before the store is asked.
     fn seen(&self, key: &str) -> u64 {
         self.stripe(key).count.load(Ordering::SeqCst)
+    }
+
+    /// Count a write of the key, on whatever thread, as it cannot fail:
+    /// reads that began before no longer keep what they read.
+    fn count_a_write(&self, key: &str) {
+        self.stripe(key).count.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The key's stripe, locked: for a disk thread, and not for long.
@@ -2028,10 +2032,11 @@ impl CachedBlobs {
             return Ok(());
         };
         crate::column::forget_summed(&path);
+        self.marks.count_a_write(key);
         let (marks, counted) = (self.marks.clone(), key.to_string());
         let removed = self.disk.run(0, move || {
-            let installing = marks.install(&counted);
-            installing.count_a_write();
+            // After any install that was in step with the count.
+            let _installing = marks.install(&counted);
             match std::fs::remove_file(path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),
@@ -2051,11 +2056,21 @@ impl CachedBlobs {
     ///
     /// `seen` is the key's count (see [`Marks`]) from before the store was
     /// asked. A read (`wrote` false) whose count has moved since keeps
-    /// nothing. A write counts itself, and whose count had moved by another
-    /// write's keeps nothing either, and takes away what copy there is: the
-    /// store may hold the other's file.
-    async fn remember(&self, key: &str, bytes: &Bytes, seen: u64, wrote: bool) {
-        let Some(path) = self.path(key) else { return };
+    /// nothing. A write counts itself first, on this thread, so that the
+    /// count moves whether or not the disk is able to do what is asked of
+    /// it; and if the count has moved by another write's as well, it keeps
+    /// nothing either, and takes away what copy there is: the store may
+    /// hold the other's file. Whether the disk did what was asked of it, as
+    /// far as the copy is concerned: a write that it did not is to forget the
+    /// copy.
+    async fn remember(&self, key: &str, bytes: &Bytes, seen: u64, wrote: bool) -> bool {
+        let Some(path) = self.path(key) else {
+            return true;
+        };
+        if wrote {
+            self.marks.count_a_write(key);
+        }
+        let expected = seen + u64::from(wrote);
         let (marks, counted) = (self.marks.clone(), key.to_string());
         let written = self.disk.run(bytes.len(), {
             let bytes = bytes.clone();
@@ -2071,10 +2086,7 @@ impl CachedBlobs {
                     std::fs::write(&partial, &bytes)
                 })();
                 let installing = marks.install(&counted);
-                let moved = installing.moved(seen);
-                if wrote {
-                    installing.count_a_write();
-                }
+                let moved = installing.moved(expected);
                 let placed = match (&staged, moved) {
                     (Ok(()), false) => {
                         // Whatever copy there was is replaced, and with it
@@ -2107,8 +2119,12 @@ impl CachedBlobs {
                 staged.and(placed)
             }
         });
-        if let Err(error) = written.await {
-            tracing::warn!(key, %error, "could not cache a file on local disk");
+        match written.await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(key, %error, "could not cache a file on local disk");
+                false
+            }
         }
     }
 }
@@ -2131,8 +2147,11 @@ impl CachedBlobs {
     /// asked. The count is held from the look to the rename, and moved by
     /// another write's, the spill is not taken up and the copy there is
     /// taken away: the store may hold the other's file.
-    async fn take_up(&self, key: &str, spill: Arc<Spill>, seen: u64) {
-        let Some(path) = self.path(key) else { return };
+    async fn take_up(&self, key: &str, spill: Arc<Spill>, seen: u64) -> bool {
+        let Some(path) = self.path(key) else {
+            return true;
+        };
+        self.marks.count_a_write(key);
         let (marks, counted) = (self.marks.clone(), key.to_string());
         let mut taking = Linking {
             given_up: Arc::default(),
@@ -2147,8 +2166,7 @@ impl CachedBlobs {
             // The store holds this write's file: whatever copy there is is
             // taken away, unless it is the file's own that is put there.
             let installing = marks.install(&counted);
-            let moved = installing.moved(seen);
-            installing.count_a_write();
+            let moved = installing.moved(seen + 1);
             let away = || {
                 crate::column::forget_summed(&path);
                 match std::fs::remove_file(&path) {
@@ -2194,8 +2212,14 @@ impl CachedBlobs {
             Ok(())
         });
         match taken.await {
-            Ok(()) => taking.answered = true,
-            Err(error) => tracing::warn!(key, %error, "could not keep a spill as a file's copy"),
+            Ok(()) => {
+                taking.answered = true;
+                true
+            }
+            Err(error) => {
+                tracing::warn!(key, %error, "could not keep a spill as a file's copy");
+                false
+            }
         }
     }
 }
@@ -2346,8 +2370,11 @@ impl Blobs for CachedBlobs {
         let mut forgetting = self.forgetting(key);
         let seen = self.marks.seen(key);
         self.inner.put(key, bytes.clone()).await?;
-        self.remember(key, &bytes, seen, true).await;
-        forgetting.blobs = None;
+        // Unless the disk did it, the copy is still to be forgotten, by the
+        // guard, which is the disk's to do when it can.
+        if self.remember(key, &bytes, seen, true).await {
+            forgetting.blobs = None;
+        }
         Ok(())
     }
 
@@ -2373,8 +2400,9 @@ impl Blobs for CachedBlobs {
         let mut forgetting = self.forgetting(key);
         let seen = self.marks.seen(key);
         self.inner.put_spilled(key, bytes, spill.clone()).await?;
-        self.take_up(key, spill, seen).await;
-        forgetting.blobs = None;
+        if self.take_up(key, spill, seen).await {
+            forgetting.blobs = None;
+        }
         Ok(())
     }
 
@@ -2408,7 +2436,7 @@ impl Blobs for CachedBlobs {
         }
         let seen = self.marks.seen(key);
         let bytes = self.inner.get(key).await?;
-        self.remember(key, &bytes, seen, false).await;
+        let _ = self.remember(key, &bytes, seen, false).await;
         Ok(bytes)
     }
 
@@ -3974,6 +4002,49 @@ mod tests {
         assert!(
             waited.is_ok(),
             "a copy of the file before the put is served"
+        );
+    }
+
+    /// A put that the store has taken and the disk could not be asked to
+    /// write the copy of, for want of a thread in time, leaves the old copy to
+    /// be forgotten when it can be, and not to be served.
+    #[tokio::test]
+    async fn a_put_the_disk_would_not_take_the_copy_of_leaves_no_old_copy_to_be_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Held::new();
+        let disk = Disk::new(Duration::from_millis(50), u64::MAX, 1);
+        let cached = Arc::new(CachedBlobs::new(held.clone(), dir.path()).on(disk.clone()));
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        assert_eq!(cached.get(&key).await.unwrap(), frame(1), "now copied");
+
+        // The disk's one thread is busy for longer than a step is waited for.
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        let blocker = {
+            let disk = disk.clone();
+            tokio::spawn(async move {
+                disk.run(0, move || {
+                    let _ = busy.recv();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cached.put(&key, frame(2)).await.unwrap();
+        free.send(()).unwrap();
+        // It gave up waiting, as a step does, and the thread was busy still.
+        let _ = blocker.await.unwrap();
+
+        let current = async {
+            while !matches!(cached.get(&key).await, Ok(bytes) if bytes == frame(2)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(5), current).await;
+        assert!(
+            waited.is_ok(),
+            "the copy of the file before the put is served"
         );
     }
 
