@@ -4107,6 +4107,57 @@ mod tests {
         );
     }
 
+    /// A spill put that the caller stops waiting for before the disk has
+    /// a thread for its take-up, which so never runs, leaves no old copy to
+    /// be served.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spill_put_given_up_before_the_disk_takes_it_up_leaves_no_old_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Held::new();
+        let disk = Disk::new(Duration::from_secs(30), u64::MAX, 1);
+        let cached = Arc::new(CachedBlobs::new(held.clone(), dir.path()).on(disk.clone()));
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        assert_eq!(cached.get(&key).await.unwrap(), frame(1), "now copied");
+        let spills = tempfile::tempdir().unwrap();
+        let spill = crate::spill::tests::spill_in(spills.path()).await;
+
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        let blocker = {
+            let disk = disk.clone();
+            tokio::spawn(async move {
+                disk.run(0, move || {
+                    let _ = busy.recv();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        while disk.threads.free.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let unread = Bytes::from_static(b"the mapping");
+        let put = tokio::time::timeout(
+            Duration::from_millis(50),
+            cached.put_spilled(&key, unread, spill),
+        );
+        assert!(put.await.is_err(), "given up while it waits for the disk");
+        free.send(()).unwrap();
+        let _ = blocker.await.unwrap();
+
+        let current = async {
+            while matches!(cached.get(&key).await, Ok(bytes) if bytes == frame(1)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(5), current).await;
+        assert!(
+            waited.is_ok(),
+            "the copy of the file before the put is served"
+        );
+    }
+
     /// A spill put, and about to become the cache's copy, when another put
     /// of the key lands, is not made the copy.
     #[cfg(unix)]
