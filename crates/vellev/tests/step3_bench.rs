@@ -2274,21 +2274,21 @@ async fn kept_in_a_merge_commit(flush_held: Duration, commit_held: Duration) -> 
 }
 
 /// A merge's commit holding the building lock for 150 s, against a flush
-/// that held it 40 s, fails the keep mark on its held spell, still open as
+/// that held it 40 s, fails the keep mark on its spell kept for the lock, still open as
 /// it is read; one held 60 s, against a flush that held it 100 s, passes.
 #[tokio::test(start_paused = true)]
 async fn a_node_s_own_long_merge_commit_fails_the_keep_mark() {
     let mark = kept_in_a_merge_commit(Duration::from_secs(40), Duration::from_secs(150)).await;
-    assert_eq!(mark["held"]["passed"], json!(false), "{mark}");
-    assert_eq!(mark["held"]["spells"], json!(1), "{mark}");
-    let longest = mark["held"]["longest_s"].as_f64().unwrap_or_default();
+    assert_eq!(mark["building"]["passed"], json!(false), "{mark}");
+    assert_eq!(mark["building"]["spells"], json!(1), "{mark}");
+    let longest = mark["building"]["longest_s"].as_f64().unwrap_or_default();
     assert!(longest >= 150.0, "{mark}");
     let flush_p99 = mark["flush_held_p99_s"].as_f64().unwrap_or_default();
     assert!((40.0..41.0).contains(&flush_p99), "{mark}");
     assert_eq!(mark["passed"], json!(false), "{mark}");
     let mark = kept_in_a_merge_commit(Duration::from_secs(100), Duration::from_secs(60)).await;
     assert_eq!(mark["passed"], json!(true), "{mark}");
-    assert_eq!(mark["held"]["spells"], json!(1), "{mark}");
+    assert_eq!(mark["building"]["spells"], json!(1), "{mark}");
 }
 
 /// Review of 79b8103, M3: a keep spell runs from the first sweep that kept

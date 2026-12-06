@@ -661,7 +661,8 @@ async fn a_tenant_its_merge_holds_is_timed_as_one_held_spell() {
 }
 
 /// As above, with the merge held in its commit, under the building lock,
-/// for 150 s. That is under what the writer allows the commit's turn
+/// for 150 s: kept for the lock, which a sweep asks before whether a merge
+/// has planned. That is under what the writer allows the commit's turn
 /// before the node gives the tenant up as stuck ([`Writer::stalled`]):
 /// about 235 s on a 30 s lease, its 5 s in memory, one upload request's
 /// 187 s, 20 s on local disk and three tries to commit of 7.5 s.
@@ -685,7 +686,7 @@ async fn a_tenant_its_merge_commit_holds_under_the_lock_is_timed_as_one_held_spe
         committing.release.notify_one();
     };
     let kept = swept_while_merging(&node, held_for, release).await;
-    assert!(kept.held >= 5 && kept.building == 0, "{kept:?}");
+    assert!(kept.building >= 5 && kept.held == 0, "{kept:?}");
     let spanned = swept_from.elapsed();
     let events = node.timings().drain_events();
     let commits = took(&events, Timed::BuildingHeld(Holder::MergeCommit));
@@ -694,7 +695,7 @@ async fn a_tenant_its_merge_commit_holds_under_the_lock_is_timed_as_one_held_spe
         commits[0] >= held_for && commits[0] <= spanned,
         "the lock was not held through the keep: {commits:?}, swept over {spanned:?}"
     );
-    let spells = took(&events, Timed::Kept(KeptFor::Held));
+    let spells = took(&events, Timed::Kept(KeptFor::Building));
     assert_eq!(spells.len(), 1, "{events:?}");
     assert!(
         spells[0] >= held_for && spells[0] <= spanned,
