@@ -1549,9 +1549,9 @@ mod tests {
     /// What it cannot see is how fast a pass runs: a sum shaped so that the
     /// compiler does not vectorise it makes the same number of passes. That
     /// is covered only as far as the release benchmark's search latency
-    /// shows it; no rule here times a score. Nor can it see a pass made by
-    /// code that does not go through `dot`, `squared_l2`, `dot_and_norm` or
-    /// `wide_dot_and_norm`, such as a new loop over the row.
+    /// shows it; no rule here times a score. It counts the calls of `dot`,
+    /// `squared_l2`, `dot_and_norm` and `wide_dot_and_norm` and the look for a
+    /// set bit, and no other code that reads a row.
     #[test]
     fn scoring_by_cosine_reads_each_row_once() {
         let mut random = Random(59);
@@ -1620,38 +1620,45 @@ mod tests {
         };
         assert_eq!(made, looked_only, "a zero row against a wide query");
 
-        // A square an `f32` cannot hold for being too short takes the wide
-        // way as one too long does.
+        // A square an `f32` cannot hold for being too short: against a wide
+        // query, and against an ordinary one, after its `f32` pass.
         let tiny = vec![1e-30; 768];
+        let wide_after_a_look = passes::Made {
+            zero_looks: 1,
+            wide: 1,
+            ..passes::Made::default()
+        };
         let (_, made) = passes::during(|| scorer.distance(&tiny));
+        assert_eq!(made, wide_after_a_look, "a short row against a wide query");
+        let ordinary = Scorer::new(Distance::Cosine, &query);
+        let (_, made) = passes::during(|| ordinary.distance(&tiny));
+        let after_its_pass = passes::Made {
+            narrow: 1,
+            ..wide_after_a_look
+        };
         assert_eq!(
-            made,
-            looked_only_wide(),
-            "a row too short for an `f32` square"
+            made, after_its_pass,
+            "a short row against an ordinary query"
         );
 
         // A query with no direction scores every row with no pass at all.
         let (nowhere, made) = passes::during(|| Scorer::new(Distance::Cosine, &zero));
         let nothing = passes::Made::default();
-        assert_ne!(made, nothing, "a scorer for a zero query measures it");
+        let measured_twice = passes::Made {
+            narrow: 1,
+            wide: 1,
+            ..nothing
+        };
+        assert_eq!(made, measured_twice, "a scorer for a zero query");
         for row in rows.iter().take(4) {
             let (_, made) = passes::during(|| nowhere.distance(row));
             assert_eq!(made, nothing, "a row against a zero query");
         }
     }
 
-    /// The passes a row takes that is not zero, against a query that is
-    /// scored in `f64`.
-    fn looked_only_wide() -> passes::Made {
-        passes::Made {
-            zero_looks: 1,
-            wide: 1,
-            ..passes::Made::default()
-        }
-    }
-
     /// Scoring by the inner product or by squared distance is one pass of
-    /// its own and no more.
+    /// its own and no more, and a scorer for either takes its query's
+    /// measure with one pass in `f32`.
     #[test]
     fn scoring_by_inner_product_or_distance_makes_one_pass() {
         let mut random = Random(61);
@@ -1661,7 +1668,12 @@ mod tests {
             ..passes::Made::default()
         };
         for metric in [Distance::Dot, Distance::L2] {
-            let scorer = Scorer::new(metric, &query);
+            let (scorer, made) = passes::during(|| Scorer::new(metric, &query));
+            let one_narrow = passes::Made {
+                narrow: 1,
+                ..passes::Made::default()
+            };
+            assert_eq!(made, one_narrow, "a scorer by {metric:?}");
             let (_, made) = passes::during(|| scorer.distance(&row));
             assert_eq!(made, one_plain, "{metric:?}");
         }
