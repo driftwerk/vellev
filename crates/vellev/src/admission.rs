@@ -47,7 +47,7 @@ impl Admission {
         self.state.fetch_or(DRAINING, Ordering::SeqCst);
     }
 
-    fn open(&self) -> usize {
+    pub(crate) fn open(&self) -> usize {
         self.state.load(Ordering::SeqCst) & !DRAINING
     }
 

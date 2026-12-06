@@ -882,6 +882,85 @@ pub async fn serve(
 mod tests {
     use super::*;
 
+    /// `route` served through `admitting` alone, and the app it asks.
+    async fn admitting_only(route: Router<App>) -> (App, String) {
+        let limits = Limits {
+            results: 10,
+            body: 1024,
+            embedding_urls: Arc::new([]),
+            reads: 1,
+            reads_wait: Duration::from_millis(10),
+        };
+        let app = App::new(Arc::new([]), limits);
+        let router = route
+            .layer(from_fn_with_state(app.clone(), admitting))
+            .with_state(app.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/held", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (app, url)
+    }
+
+    async fn open(app: &App, requests: usize) {
+        while app.admission.open() != requests {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_only_the_cut_can_end_is_answered_uncertain_when_it_is_made() {
+        let (app, url) =
+            admitting_only(Router::new().route("/held", get(std::future::pending::<&str>))).await;
+        let asking = tokio::spawn(reqwest::get(url));
+        open(&app, 1).await;
+        app.admission.drain();
+        app.admission.emptied(Duration::ZERO).await;
+        let answer = asking.await.unwrap().unwrap();
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = answer.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "uncertain");
+        assert_eq!(
+            app.admission.open(),
+            0,
+            "the request is dropped with its guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_finishes_as_the_cut_is_made_is_answered_as_it_finished() {
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let route = Router::new().route(
+            "/held",
+            get({
+                let finish = finish.clone();
+                move || async move {
+                    finish.notified().await;
+                    "done"
+                }
+            }),
+        );
+        let (app, url) = admitting_only(route).await;
+        let asking = tokio::spawn(reqwest::get(url));
+        open(&app, 1).await;
+        tokio::task::yield_now().await;
+        app.admission.drain();
+        finish.notify_one();
+        app.admission.emptied(Duration::ZERO).await;
+        let answer = asking.await.unwrap().unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn once_draining_a_request_is_refused_with_a_wait_and_never_reaches_its_handler() {
+        let (app, url) =
+            admitting_only(Router::new().route("/held", get(|| async { "done" }))).await;
+        app.admission.drain();
+        let answer = reqwest::get(url).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(answer.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(app.admission.open(), 0);
+    }
+
     #[test]
     fn the_queries_are_routes_that_post_and_nothing_else_that_posts_reads() {
         let described = openapi();
