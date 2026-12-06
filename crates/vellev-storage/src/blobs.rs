@@ -2001,6 +2001,51 @@ impl CachedBlobs {
         }
     }
 
+    /// Forget the copy of `key`, asking a disk that is busy for a moment, as
+    /// the step that put the copy found it, a few times again before giving
+    /// up: the copy is of a file that is not the store's.
+    async fn forget_with_retries(&self, key: &str) {
+        let mut waits = FORGOTTEN_AFTER.iter();
+        loop {
+            match self.forget(key).await {
+                Ok(()) => return,
+                Err(error) => match waits.next() {
+                    Some(wait) => tokio::time::sleep(*wait).await,
+                    None => {
+                        tracing::warn!(
+                            key, %error,
+                            "the copy of a file put or deleted was not forgotten"
+                        );
+                        return;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Forget the copy of `key` on a task of its own, as a step the disk did
+    /// not do is to be.
+    fn forget_later(&self, key: &str) {
+        let (this, key) = (self.clone(), key.to_string());
+        tokio::spawn(async move { this.forget_with_retries(&key).await });
+    }
+
+    /// Run `step`, which makes the copy of the file put under `key`, on a task
+    /// of its own, so that a caller who stops waiting cannot keep it from
+    /// being made; and if the disk did not do it, have the old copy forgotten.
+    async fn copied<Step>(&self, key: &str, step: impl FnOnce(Self) -> Step + Send + 'static)
+    where
+        Step: std::future::Future<Output = bool> + Send,
+    {
+        let (this, key) = (self.clone(), key.to_string());
+        let task = tokio::spawn(async move {
+            if !step(this.clone()).await {
+                this.forget_later(&key);
+            }
+        });
+        let _ = task.await;
+    }
+
     async fn cached(&self, key: &str, path: &Path) -> Option<Bytes> {
         let size = self.disk.sized(path).await.ok()?;
         let read = {
@@ -2198,6 +2243,7 @@ impl CachedBlobs {
                     return Err(error);
                 }
             };
+            drop(installing);
             if let Some(told) = told {
                 told.looks_again();
             }
@@ -2324,27 +2370,7 @@ impl Drop for Forgetting {
             return;
         };
         let key = std::mem::take(&mut self.key);
-        runtime.spawn(async move {
-            // A disk that is busy for a moment, as the step that put the copy
-            // found it, is asked again a few times before it is given up on:
-            // the copy is of a file that is not the store's.
-            let mut waits = FORGOTTEN_AFTER.iter();
-            loop {
-                match blobs.forget(&key).await {
-                    Ok(()) => return,
-                    Err(error) => match waits.next() {
-                        Some(wait) => tokio::time::sleep(*wait).await,
-                        None => {
-                            tracing::warn!(
-                                key, %error,
-                                "the copy of a file put or deleted was not forgotten"
-                            );
-                            return;
-                        }
-                    },
-                }
-            }
-        });
+        runtime.spawn(async move { blobs.forget_with_retries(&key).await });
     }
 }
 
@@ -2389,18 +2415,18 @@ fn sweep(dir: &Path) -> usize {
 #[async_trait]
 impl Blobs for CachedBlobs {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
-        // Whatever came of the put, and wherever it is dropped, the copy is
-        // counted as written over and, unless remembered, taken away: by the
-        // guard, a few tries on a disk that is busy, and only logged if they
-        // all fail.
+        // Until the store has answered, the file it holds is not known: a put
+        // that fails or is dropped has the copy forgotten, a few tries on a
+        // disk that is busy, and only logged if they all fail.
         let mut forgetting = self.forgetting(key);
         let seen = self.marks.seen(key);
         self.inner.put(key, bytes.clone()).await?;
-        // Unless the disk did it, the copy is still to be forgotten, by the
-        // guard, which is the disk's to do when it can.
-        if self.remember(key, &bytes, seen, true).await {
-            forgetting.blobs = None;
-        }
+        forgetting.blobs = None;
+        let key_made = key.to_string();
+        self.copied(key, move |cached| async move {
+            cached.remember(&key_made, &bytes, seen, true).await
+        })
+        .await;
         Ok(())
     }
 
@@ -2426,8 +2452,9 @@ impl Blobs for CachedBlobs {
         let mut forgetting = self.forgetting(key);
         let seen = self.marks.seen(key);
         self.inner.put_spilled(key, bytes, spill.clone()).await?;
-        if self.take_up(key, spill, seen).await {
-            forgetting.blobs = None;
+        forgetting.blobs = None;
+        if !self.take_up(key, spill, seen).await {
+            self.forget_later(key);
         }
         Ok(())
     }
