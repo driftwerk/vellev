@@ -1869,7 +1869,8 @@ pub struct CachedBlobs {
 /// The copy is also changed, without the count, by `link_local`,
 /// `forget_local`, and the removal of a damaged entry. Another process on
 /// the cache's directory is not counted: a tenant's files are written by its
-/// one node.
+/// one node. Nor is another `CachedBlobs` made over the same directory in
+/// this process: the count is shared by clones alone.
 #[derive(Debug)]
 struct Marks(Vec<Stripe>);
 
@@ -2060,9 +2061,8 @@ impl CachedBlobs {
     /// count moves whether or not the disk is able to do what is asked of
     /// it; and if the count has moved by another write's as well, it keeps
     /// nothing either, and takes away what copy there is: the store may
-    /// hold the other's file. Whether the disk did what was asked of it, as
-    /// far as the copy is concerned: a write that it did not is to forget the
-    /// copy.
+    /// hold the other's file. True if the disk did what was asked of it. A
+    /// write for which it did not has its copy forgotten, by its guard.
     async fn remember(&self, key: &str, bytes: &Bytes, seen: u64, wrote: bool) -> bool {
         let Some(path) = self.path(key) else {
             return true;
@@ -2390,7 +2390,9 @@ fn sweep(dir: &Path) -> usize {
 impl Blobs for CachedBlobs {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
         // Whatever came of the put, and wherever it is dropped, the copy is
-        // counted as written over and, unless remembered, taken away.
+        // counted as written over and, unless remembered, taken away: by the
+        // guard, a few tries on a disk that is busy, and only logged if they
+        // all fail.
         let mut forgetting = self.forgetting(key);
         let seen = self.marks.seen(key);
         self.inner.put(key, bytes.clone()).await?;
@@ -4054,7 +4056,11 @@ mod tests {
                 .await
             })
         };
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Until a step asked of the disk is not taken in time, as the put's will
+        // not be, its one thread is the blocker's.
+        while disk.run(0, || Ok(())).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         cached.put(&key, frame(2)).await.unwrap();
         free.send(()).unwrap();
         // It gave up waiting, as a step does, and the thread was busy still.
@@ -4100,7 +4106,7 @@ mod tests {
     }
 
     /// Of two puts of one key that overlap, the store keeps the one it took
-    /// last; the cache keeps the one it may not hold, or none.
+    /// last, and the cache keeps none the store may not hold.
     #[tokio::test]
     async fn overlapping_puts_of_a_key_leave_no_copy_the_store_may_not_hold() {
         let (_dir, held, cached) = held_cache();
