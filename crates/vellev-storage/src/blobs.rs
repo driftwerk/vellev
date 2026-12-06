@@ -2296,10 +2296,8 @@ impl Blobs for CachedBlobs {
     /// answered, whether the put succeeded or not, and on a task of its
     /// own if the put is dropped before: a read while the file went up
     /// kept a copy of the one that was there. A copy that cannot be
-    /// forgotten then fails the put, though the file may be there. What
-    /// remains is as beside a put: a read that fetched the file that was
-    /// there before this one landed, and keeps its copy after that last
-    /// forgetting, leaves the old copy.
+    /// forgotten then fails the put, though the file may be there. A read
+    /// that began before the put landed keeps no copy (see [`Marks`]).
     async fn put_parts(
         &self,
         key: &str,
