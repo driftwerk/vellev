@@ -2030,7 +2030,8 @@ impl CachedBlobs {
         crate::column::forget_summed(&path);
         let (marks, counted) = (self.marks.clone(), key.to_string());
         let removed = self.disk.run(0, move || {
-            marks.install(&counted).count_a_write();
+            let installing = marks.install(&counted);
+            installing.count_a_write();
             match std::fs::remove_file(path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),
@@ -2079,7 +2080,11 @@ impl CachedBlobs {
                         // Whatever copy there was is replaced, and with it
                         // what was known of it.
                         crate::column::forget_summed(&path);
-                        std::fs::rename(&partial, &path)
+                        let renamed = std::fs::rename(&partial, &path);
+                        if renamed.is_err() && wrote {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        renamed
                     }
                     // A read that a write overtook leaves the copy be.
                     (_, _) if !wrote => Ok(()),
@@ -2139,25 +2144,42 @@ impl CachedBlobs {
             let _ended = told.map(SpillsTold::taken_up);
             let given_up = || given_up.load(Ordering::SeqCst);
             let gone = || std::io::Error::other("taking the spill up was given up");
-            let parent = path
-                .parent()
-                .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
-            std::fs::create_dir_all(parent)?;
-            if given_up() {
-                return Err(gone());
-            }
+            // The store holds this write's file: whatever copy there is is
+            // taken away, unless it is the file's own that is put there.
             let installing = marks.install(&counted);
             let moved = installing.moved(seen);
             installing.count_a_write();
-            crate::column::forget_summed(&path);
-            if moved {
-                // Left to go with the spill.
-                return match std::fs::remove_file(&path) {
+            let away = || {
+                crate::column::forget_summed(&path);
+                match std::fs::remove_file(&path) {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                     _ => Ok(()),
-                };
+                }
+            };
+            let Some(parent) = path.parent() else {
+                let _ = away();
+                return Err(std::io::Error::other("cache path has no parent"));
+            };
+            if moved {
+                // Left to go with the spill.
+                return away();
             }
-            let taken = spill.renamed_to(&path)?;
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                let _ = away();
+                return Err(error);
+            }
+            if given_up() {
+                let _ = away();
+                return Err(gone());
+            }
+            crate::column::forget_summed(&path);
+            let taken = match spill.renamed_to(&path) {
+                Ok(taken) => taken,
+                Err(error) => {
+                    let _ = away();
+                    return Err(error);
+                }
+            };
             if let Some(told) = told {
                 told.looks_again();
             }
@@ -2264,8 +2286,8 @@ impl Drop for Linking {
     }
 }
 
-/// The copy of the file under `key` to forget once the file is put, and
-/// forgotten on a task of its own if this is dropped before.
+/// The copy of the file under `key` to forget once the file is put or
+/// deleted, and forgotten on a task of its own if this is dropped before.
 struct Forgetting {
     blobs: Option<CachedBlobs>,
     key: String,
@@ -2280,7 +2302,7 @@ impl Drop for Forgetting {
         let key = std::mem::take(&mut self.key);
         runtime.spawn(async move {
             if let Err(error) = blobs.forget(&key).await {
-                tracing::warn!(key, %error, "a copy of a file put in parts was not forgotten");
+                tracing::warn!(key, %error, "the copy of a file put or deleted was not forgotten");
             }
         });
     }
@@ -2411,7 +2433,8 @@ impl Blobs for CachedBlobs {
     /// with a file the store no longer has.
     ///
     /// And again once the store has, which a read that began before it was
-    /// deleted would otherwise keep a copy of.
+    /// deleted would otherwise keep a copy of. A copy that cannot be forgotten
+    /// then fails the delete, though the file is gone.
     async fn delete(&self, key: &str) -> Result<()> {
         self.forget(key).await?;
         let mut forgetting = self.forgetting(key);
@@ -3943,7 +3966,7 @@ mod tests {
         reader.await.unwrap().unwrap();
 
         let current = async {
-            while cached.get(&key).await.is_ok_and(|bytes| bytes != frame(2)) {
+            while !matches!(cached.get(&key).await, Ok(bytes) if bytes == frame(2)) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -4016,7 +4039,8 @@ mod tests {
 
         cached.put(&key, frame(2)).await.unwrap();
         held.read.release.notify_one();
-        fetching.await.unwrap().unwrap();
+        let fetched = fetching.await.unwrap().unwrap();
+        assert!(fetched.is_none(), "{fetched:?}");
 
         assert_eq!(cached.get(&key).await.unwrap(), frame(2));
     }
