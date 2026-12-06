@@ -3525,4 +3525,188 @@ mod tests {
             assert_eq!(crate::column::summed_before(&to_seen), summed, "{summed}");
         }
     }
+
+    /// A point in a store's work at which a test holds it: armed, the next
+    /// to come this far says so, and waits to be let go.
+    #[derive(Debug, Default)]
+    struct Gate {
+        armed: std::sync::atomic::AtomicBool,
+        reached: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        fn arm(&self) {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+        async fn pass(&self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+
+    /// A store that holds a read once it has read the file, or a put once it
+    /// has put it, as a slow network does between the store's answer and the
+    /// caller hearing it.
+    #[derive(Debug)]
+    struct Held {
+        store: ObjectBlobs,
+        read: Gate,
+        put: Gate,
+    }
+
+    impl Held {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                store: ObjectBlobs::new(Arc::new(InMemory::new())),
+                read: Gate::default(),
+                put: Gate::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Blobs for Held {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            self.store.put(key, bytes).await?;
+            self.put.pass().await;
+            Ok(())
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            let read = self.store.get(key).await;
+            self.read.pass().await;
+            read
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.store.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.store.delete(key).await
+        }
+        async fn put_parts(
+            &self,
+            key: &str,
+            parts: futures::stream::BoxStream<'_, Result<Bytes>>,
+        ) -> Result<()> {
+            self.store.put_parts(key, parts).await?;
+            self.put.pass().await;
+            Ok(())
+        }
+    }
+
+    /// A cache over a held store, and the store.
+    fn held_cache() -> (tempfile::TempDir, Arc<Held>, Arc<CachedBlobs>) {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Held::new();
+        let cached = Arc::new(CachedBlobs::new(held.clone(), dir.path()));
+        (dir, held, cached)
+    }
+
+    /// A read of `key` through `cached`, begun and held once the store has
+    /// answered it.
+    async fn read_held(
+        held: &Held,
+        cached: &Arc<CachedBlobs>,
+        key: &str,
+    ) -> tokio::task::JoinHandle<Result<Bytes>> {
+        held.read.arm();
+        let (cached, key) = (cached.clone(), key.to_string());
+        let reader = tokio::spawn(async move { cached.get(&key).await });
+        held.read.reached.notified().await;
+        reader
+    }
+
+    /// A file read before it was put again, and cached after, is not what
+    /// the next read is given: the store holds the put, and so must it.
+    #[tokio::test]
+    async fn a_read_that_began_before_a_put_leaves_no_copy_of_what_it_read() {
+        let (_dir, held, cached) = held_cache();
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        let reader = read_held(&held, &cached, &key).await;
+
+        cached.put(&key, frame(2)).await.unwrap();
+        held.read.release.notify_one();
+        assert_eq!(reader.await.unwrap().unwrap(), frame(1), "what it read");
+
+        assert_eq!(cached.get(&key).await.unwrap(), frame(2));
+    }
+
+    /// The same of a file put in parts.
+    #[tokio::test]
+    async fn a_read_that_began_before_a_put_in_parts_leaves_no_copy_of_what_it_read() {
+        use futures::StreamExt;
+        let (_dir, held, cached) = held_cache();
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        let reader = read_held(&held, &cached, &key).await;
+
+        let parts = futures::stream::iter([Ok(frame(2))]).boxed();
+        cached.put_parts(&key, parts).await.unwrap();
+        held.read.release.notify_one();
+        reader.await.unwrap().unwrap();
+
+        assert_eq!(cached.get(&key).await.unwrap(), frame(2));
+    }
+
+    /// A file read before it was deleted is not given back by the cache
+    /// once it is.
+    #[tokio::test]
+    async fn a_read_that_began_before_a_delete_leaves_no_copy_of_what_it_read() {
+        let (_dir, held, cached) = held_cache();
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        let reader = read_held(&held, &cached, &key).await;
+
+        cached.delete(&key).await.unwrap();
+        held.read.release.notify_one();
+        reader.await.unwrap().unwrap();
+
+        let read = cached.get(&key).await;
+        assert!(matches!(read, Err(StorageError::Missing { .. })), "{read:?}");
+    }
+
+    /// Of two puts of one key that overlap, the store keeps the one it took
+    /// last; the cache keeps the one it may not hold, or none.
+    #[tokio::test]
+    async fn overlapping_puts_of_a_key_leave_no_copy_the_store_may_not_hold() {
+        let (_dir, held, cached) = held_cache();
+        let key = vectors(1);
+        held.put.arm();
+        let first = {
+            let (cached, key) = (cached.clone(), key.clone());
+            tokio::spawn(async move { cached.put(&key, frame(1)).await })
+        };
+        held.put.reached.notified().await;
+
+        cached.put(&key, frame(2)).await.unwrap();
+        held.put.release.notify_one();
+        first.await.unwrap().unwrap();
+
+        assert_eq!(held.store.get(&key).await.unwrap(), frame(2));
+        assert_eq!(cached.get(&key).await.unwrap(), frame(2));
+    }
+
+    /// A file fetched into the cache before it was put again is not kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fetch_that_began_before_a_put_leaves_no_copy_of_what_it_fetched() {
+        let (_dir, held, cached) = held_cache();
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        held.read.arm();
+        let fetching = {
+            let (cached, key) = (cached.clone(), key.clone());
+            tokio::spawn(async move { cached.fetch_local(&key).await })
+        };
+        held.read.reached.notified().await;
+
+        cached.put(&key, frame(2)).await.unwrap();
+        held.read.release.notify_one();
+        fetching.await.unwrap().unwrap();
+
+        assert_eq!(cached.get(&key).await.unwrap(), frame(2));
+    }
 }
