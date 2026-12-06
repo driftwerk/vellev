@@ -672,8 +672,7 @@ pub struct Tenant {
 
 /// What a tenant's tasks work on. Its flush task and its maintenance each
 /// upgrade a `Weak` of this for a flush or a round and hold no [`Tenant`], so
-/// that dropping the tenant ends them, wherever they are. What ends a restore
-/// holds this as well.
+/// that dropping the tenant ends them, wherever they are.
 #[derive(Debug)]
 struct TenantWork {
     id: TenantId,
@@ -1328,11 +1327,13 @@ impl Tenant {
         // task above wherever it is: so a task of its own, which neither
         // reaches, sees it end, and only then loses the hold if the
         // restore closed the writer, which is gone for good.
-        let work = self.work.clone();
+        // Holding the tenant, not only its work: a sweep reads the tenant's
+        // holders, and must find the restore's until the hold is lost.
+        let tenant = self.clone();
         let ended = tokio::spawn(async move {
             let ended = restoring.await;
-            if work.writer.is_closed() {
-                work.hold.lose(Lost::Lease);
+            if tenant.work.writer.is_closed() {
+                tenant.work.hold.lose(Lost::Lease);
             }
             ended.map(|(restored, _ending)| restored)
         });
@@ -2575,7 +2576,8 @@ impl Node {
 
     /// How many tenants sweeps chose to let go, for being idle or for the
     /// memory budget, but found something else holding, as a request or a
-    /// merge does, or with their building lock busy: let go at a later round.
+    /// restore does, or a merge that has planned, or with their building
+    /// lock busy: let go at a later round.
     pub fn tenants_kept_by_sweeps(&self) -> u64 {
         let KeptBySweeps { held, building } = self.kept_by_sweeps();
         held + building
@@ -3100,7 +3102,7 @@ impl Inner {
     /// runs out.
     ///
     /// Over the budget, a tenant chosen that something else holds, as a
-    /// request or its maintenance does while it merges, has its merge
+    /// request does, or that has a merge planned, has its merge
     /// stopped, and is let go at a later round, once its build has ended
     /// and nothing else holds it. What a stopped merge was reckoned to hold
     /// counts against the budget until its work has ended (merge note,

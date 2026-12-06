@@ -541,9 +541,9 @@ async fn a_tenant_whose_building_lock_is_held_is_kept_and_holds_up_no_sweep() {
 /// The busy-lock keep (§9.6): a tenant kept over the budget for its busy
 /// building lock, sweep after sweep, is timed as one spell, from the first
 /// sweep that kept it so to the last, at five minutes. A merge holds the
-/// lock from a round, which holds the tenant, so that it is kept as held:
-/// only what holds the lock and not the tenant, as a sweep's race with a
-/// task or this test's seam, keeps it for its lock.
+/// lock, and a sweep asks for the lock before whether a merge has planned:
+/// a tenant whose lock is held is kept for it, while one whose merge has
+/// planned and holds no lock is kept as held.
 #[tokio::test(start_paused = true)]
 async fn a_tenant_kept_for_its_building_lock_is_timed_as_one_spell() {
     let node = over_budget(memory());
@@ -638,8 +638,8 @@ async fn swept_while_merging(
 /// A keep as held (§9.6): a tenant kept over the budget while its
 /// own maintenance merges it, sweep after sweep, is timed as one spell kept
 /// as held, from the first sweep that kept it to the last. The merge is
-/// held between its build and its commit, past where a stop ends it: its
-/// round holds the tenant, but not yet the building lock.
+/// held between its build and its commit, past where a stop ends it: it has
+/// planned, and holds no building lock yet.
 #[tokio::test(start_paused = true)]
 async fn a_tenant_its_merge_holds_is_timed_as_one_held_spell() {
     let (node, held, gate) = merging_held_before_commit().await;

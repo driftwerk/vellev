@@ -239,6 +239,13 @@ async fn a_second_tenants_merge_takes_the_turn_a_tenant_going_would_have() {
     let node = node_on(store.clone());
     every_turn_taken(&node).await;
     queued_for_a_turn(&node, &store, Duration::from_secs(5)).await;
+    let b_key = node
+        .tenant(&tenant("b"))
+        .await
+        .unwrap()
+        .partition()
+        .key()
+        .clone();
     four_flushes(&node, "c").await;
     unused_long_enough().await;
     // "c" is used now, and is not taken: only "b" is.
@@ -259,6 +266,15 @@ async fn a_second_tenants_merge_takes_the_turn_a_tenant_going_would_have() {
         builds.under_way_for(c.partition().key())
     })
     .await;
+    assert!(
+        !builds.under_way_for(&b_key),
+        "the merge of the tenant going took a turn"
+    );
+    assert_eq!(
+        builds.turns_taken(),
+        MERGE_BUILDS as u64 + 1,
+        "turns taken: the held builds, and the second tenant's"
+    );
     builds.hold(None);
     within(30, "the sweep never ended", sweeping).await.unwrap();
 }
@@ -310,7 +326,7 @@ async fn a_merge_planning_under_the_building_lock_is_kept_for_it_and_not_stopped
             building: 1,
             held: 0
         },
-        "kept, but not for the lock"
+        "kept for the lock"
     );
     gate.release.notify_one();
     until(30, "the merge never ended", || {

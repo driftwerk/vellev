@@ -1853,8 +1853,8 @@ async fn a_node_shut_down_flushes_no_more() {
     no_flush_goes_on(&cluster).await;
 }
 
-/// M5-R4: a tenant is let go between rounds, so no flush of its is under way;
-/// but its flush task may come to one as it goes, a failed flush being tried
+/// M5-R4: a tenant is let go only with its building lock free, so no flush of
+/// its is under way; but its flush task may come to one as it goes, a failed flush being tried
 /// again behind the flush before letting go. Should that fail too, the rows
 /// are left for the next opener, and the flush behind it, which holds no
 /// tenant, must not go on: no flush runs after the hold is lost.
@@ -2757,9 +2757,9 @@ async fn a_let_go_of_a_tenant_whose_writer_closed_counts_a_skip() {
     );
 }
 
-/// A flush under way keeps its tenant, as a round does: a sweep takes out
-/// only a tenant between rounds, and letting go of one mid-flush would wait
-/// for it with no bound (node memory note, M7b).
+/// A flush under way keeps its tenant: it holds the building lock, which a
+/// sweep takes before it takes out a tenant, and letting go of one mid-flush
+/// would wait for it with no bound (node memory note, M7b).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tenant_is_kept_while_its_flush_is_under_way() {
     let cluster = Cluster::new();

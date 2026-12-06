@@ -485,7 +485,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     histograms(
         encoder,
         "sweep_kept_seconds",
-        "Spells sweeps over budget kept a tenant written for, first keeping sweep to last, so to one sweep's resolution, by reason: held or building",
+        "Spells sweeps over budget kept a tenant written for, first keeping sweep to last, so to one sweep's resolution, by reason: held (a request, a restore or a merge that has planned) or building (its building lock busy)",
         "reason",
         KeptFor::ALL.map(|why| (why.name(), timings.seconds(Timed::Kept(why)))),
     )?;
@@ -732,7 +732,7 @@ impl Collector for Counted {
         let counter = ConstCounter::new(0u64);
         let mut family = encoder.encode_descriptor(
             "sweep_tenants_kept",
-            "Tenants and copies sweeps kept, by reason: held or building",
+            "Tenants and copies sweeps kept, by reason: held (a request, a restore or a merge that has planned) or building (its building lock busy)",
             None,
             counter.metric_type(),
         )?;
@@ -756,7 +756,7 @@ impl Collector for Counted {
         )?)?;
         let mut family = encoder.encode_descriptor(
             "merges_stopped",
-            "Merges stopped, or cut off with their task past where a stop ends them, each counted once, by what first stopped it: a sweep letting its tenant go, its lease lost or its writer unable to write, its tenant dropped, or the node shutting down. Those stopped for the memory budget are counted apart, in merges_stopped_for_budget",
+            "Merges stopped, or cut off with their task past where a stop ends them, each counted once, by what first stopped it: a sweep letting its tenant go (one whose merge had not planned, which includes an attempt yet to find it had nothing to do), its lease lost or its writer unable to write, its tenant dropped, or the node shutting down. Those stopped for the memory budget are counted apart, in merges_stopped_for_budget",
             None,
             counter.metric_type(),
         )?;

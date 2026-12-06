@@ -790,8 +790,7 @@ async fn note_flushed(served: &Served, tenant: &str, n: u64) {
 
 /// M7-R4, `let_go`, the one way this is reached: a sweep takes a tenant
 /// whose merge is queued for a turn, none free, and stops it there. It shows
-/// as `let_go`, once, and not as a lease lost or a drop; a merge cannot begin
-/// on a tenant once it is taken, so the let-go's `lose` finds none.
+/// as `let_go`, once, and not as a lease lost or a drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_merge_stopped_as_its_tenant_is_let_go_is_reported_as_that() {
     let cluster = Cluster::new();
