@@ -52,7 +52,8 @@ mod passes {
         });
     }
 
-    /// What `work` made, and nothing before it.
+    /// What `work` made, and nothing before it. Windows do not nest, and
+    /// what is made between two is not counted by either.
     pub(crate) fn during<T>(work: impl FnOnce() -> T) -> (T, Made) {
         MADE.with(|made| made.set(Made::default()));
         let result = work();
@@ -1543,8 +1544,7 @@ mod tests {
     /// and none in `f64`. A zero row, which takes a path of its own, is
     /// looked at once more, for any bit set, and is not summed again. This
     /// counts the passes made, which are the same on every machine and every
-    /// run, where timing them once failed at a ratio of 3.35 to a limit of
-    /// 3.0 on a machine busy with other work. It runs in a debug build too.
+    /// run. It runs in a debug build too.
     ///
     /// What it cannot see is how fast a pass runs: a sum shaped so that the
     /// compiler does not vectorise it makes the same number of passes. That
@@ -1552,7 +1552,9 @@ mod tests {
     /// shows it; no rule here times a score. It counts what a `Scorer` makes
     /// of a row, through `dot`, `squared_l2`, `dot_and_norm` and
     /// `wide_dot_and_norm` and the look for a set bit. The clustered index's
-    /// own scoring of centroids, residuals and coded rows is not counted.
+    /// own scoring of centroids, residuals and coded rows is not counted, and
+    /// nor is how many times a caller scores a row: each test calls
+    /// `Scorer::distance` itself.
     #[test]
     fn scoring_by_cosine_reads_each_row_once() {
         let mut random = Random(59);
@@ -1613,6 +1615,21 @@ mod tests {
             };
             assert_eq!(made, wide_only, "a row against a wide query");
         }
+        // A row with a value that is not finite is looked at and summed once
+        // in `f64`, which finds its square is not finite.
+        let normal = Scorer::new(Distance::Cosine, &query);
+        for odd in [f32::INFINITY, f32::NAN, 1e-42] {
+            let row = vec![odd; 768];
+            let (_, made) = passes::during(|| normal.distance(&row));
+            let wide_after_a_pass = passes::Made {
+                narrow: 1,
+                zero_looks: 1,
+                wide: 1,
+                ..passes::Made::default()
+            };
+            assert_eq!(made, wide_after_a_pass, "a row of {odd}");
+        }
+
         // A zero row against it is looked at and not summed.
         let (_, made) = passes::during(|| scorer.distance(&zero));
         let looked_only = passes::Made {
