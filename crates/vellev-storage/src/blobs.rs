@@ -3709,6 +3709,11 @@ mod tests {
             self.put.pass().await;
             Ok(())
         }
+        async fn put_spilled(&self, key: &str, bytes: Bytes, spill: Arc<Spill>) -> Result<()> {
+            self.store.put_spilled(key, bytes, spill).await?;
+            self.put.pass().await;
+            Ok(())
+        }
     }
 
     /// A cache over a held store, and the store.
@@ -3812,6 +3817,31 @@ mod tests {
             matches!(read, Err(StorageError::Missing { .. })),
             "{read:?}"
         );
+    }
+
+    /// A spill put, and about to become the cache's copy, when another put
+    /// of the key lands, is not made the copy.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spill_put_before_another_put_of_its_key_is_not_made_its_copy() {
+        let (dir, held, cached) = held_cache();
+        let spills = tempfile::tempdir().unwrap();
+        let spill = crate::spill::tests::spill_in(spills.path()).await;
+        let key = vectors(1);
+        held.put.arm();
+        let first = {
+            let (cached, key) = (cached.clone(), key.clone());
+            let unread = Bytes::from_static(b"the mapping");
+            tokio::spawn(async move { cached.put_spilled(&key, unread, spill).await })
+        };
+        held.put.reached.notified().await;
+
+        cached.put(&key, frame(2)).await.unwrap();
+        held.put.release.notify_one();
+        first.await.unwrap().unwrap();
+
+        assert_eq!(cached.get(&key).await.unwrap(), frame(2));
+        drop(dir);
     }
 
     /// Of two puts of one key that overlap, the store keeps the one it took
