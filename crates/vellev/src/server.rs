@@ -915,7 +915,11 @@ mod tests {
         open(&app, 1).await;
         app.admission.drain();
         app.admission.emptied(Duration::ZERO).await;
-        let answer = asking.await.unwrap().unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(30), asking)
+            .await
+            .expect("it is answered")
+            .unwrap()
+            .unwrap();
         assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body: serde_json::Value = answer.json().await.unwrap();
         assert_eq!(body["error"]["code"], "uncertain");
@@ -926,28 +930,36 @@ mod tests {
         );
     }
 
+    /// Many at once, so that a race between the handler and the cut that is
+    /// not decided for the handler would be lost by some.
     #[tokio::test]
-    async fn a_request_that_finishes_as_the_cut_is_made_is_answered_as_it_finished() {
-        let finish = Arc::new(tokio::sync::Notify::new());
+    async fn requests_that_finish_as_the_cut_is_made_are_answered_as_they_finished() {
+        const MANY: usize = 40;
+        let finish = Arc::new(tokio::sync::Semaphore::new(0));
         let route = Router::new().route(
             "/held",
             get({
                 let finish = finish.clone();
                 move || async move {
-                    finish.notified().await;
+                    let _ = finish.acquire().await;
                     "done"
                 }
             }),
         );
         let (app, url) = admitting_only(route).await;
-        let asking = tokio::spawn(reqwest::get(url));
-        open(&app, 1).await;
-        tokio::task::yield_now().await;
+        let asking: Vec<_> = (0..MANY)
+            .map(|_| tokio::spawn(reqwest::get(url.clone())))
+            .collect();
+        open(&app, MANY).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
         app.admission.drain();
-        finish.notify_one();
+        finish.add_permits(MANY);
         app.admission.emptied(Duration::ZERO).await;
-        let answer = asking.await.unwrap().unwrap();
-        assert_eq!(answer.status(), StatusCode::OK);
+        for asked in asking {
+            assert_eq!(asked.await.unwrap().unwrap().status(), StatusCode::OK);
+        }
     }
 
     #[tokio::test]

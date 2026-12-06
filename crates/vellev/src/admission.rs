@@ -54,8 +54,6 @@ impl Admission {
     async fn idle(&self) {
         loop {
             let ended = self.ended.notified();
-            tokio::pin!(ended);
-            ended.as_mut().enable();
             if self.open() == 0 {
                 return;
             }
