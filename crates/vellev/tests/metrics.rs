@@ -770,73 +770,68 @@ impl vellev_storage::blobs::Blobs for HeldPuts {
     }
 }
 
-/// M7-R4, `let_go`, the one way this reaches it while a round keeps its
-/// tenant: taken out between rounds, the tenant is flushed before it is let
-/// go, and held there, within what a sweep gives its flushes, its
-/// maintenance's next round comes up on time and begins a merge. The sweep's
-/// let-go stops that merge, and it shows as `let_go`, not as a lease lost.
-#[tokio::test]
+/// Write note `n` of `tenant`, and wait for the node to flush it.
+async fn note_flushed(served: &Served, tenant: &str, n: u64) {
+    note_in(served, tenant, n).await;
+    let id = TenantId::new(tenant).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let held = served.node.tenant(&id).await.unwrap();
+            if held.read(vellev_storage::State::unflushed) == 0 {
+                return;
+            }
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the node never flushed the tenant");
+}
+
+/// M7-R4, `let_go`, the one way this is reached: a sweep takes a tenant
+/// whose merge is queued for a turn, none free, and stops it there. It shows
+/// as `let_go`, once, and not as a lease lost or a drop; a merge cannot begin
+/// on a tenant once it is taken, so the let-go's `lose` finds none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_merge_stopped_as_its_tenant_is_let_go_is_reported_as_that() {
-    let store = Arc::new(HeldPuts {
-        inner: memory(),
-        armed: AtomicBool::new(false),
-        held: AtomicBool::new(false),
-        let_go: tokio::sync::Semaphore::new(0),
-    });
-    let cluster = Cluster::new().through(store.clone());
+    let cluster = Cluster::new();
     let served = cluster
         .serve_unstarted_with(|settings| Settings {
-            memory: Some(1),
-            flush_rows: 1_000_000,
-            tenant_idle: Duration::from_secs(60 * 60),
-            // Looked after every minute, the most often it can be.
-            restore_window: Duration::ZERO,
+            flush_rows: 1,
+            tenant_idle: Duration::from_secs(1),
             ..settings
         })
         .await;
-    let id = TenantId::new("acme").unwrap();
-    let tenant = {
-        note_in(&served, "acme", 1).await;
-        served.node.tenant(&id).await.unwrap()
-    };
-    tenant.flush().await.unwrap();
-    for n in 2..5 {
-        note_in(&served, "acme", n).await;
-        tenant.flush().await.unwrap();
+    let builds = served.node.merge_builds().clone();
+    builds.hold(Some(vellev_storage::Holding::UntilLetGo));
+    // Every turn taken, each by a tenant whose merge has planned.
+    for turn in 0..vellev_storage::MERGE_BUILDS {
+        let name = format!("held{turn}");
+        for n in 1..=4 {
+            note_flushed(&served, &name, n).await;
+        }
     }
-    // Rows to flush as it is let go, where the sweep is to be held.
-    note_in(&served, "acme", 5).await;
-    drop(tenant);
-    tokio::time::pause();
-    // Its next round comes a minute from its opening, and so inside what a
-    // sweep gives its flushes, which would be cut before a round a whole
-    // minute off.
-    let round_comes_in = LET_GO_FLUSH_WITHIN - Duration::from_secs(10);
-    tokio::time::sleep(Duration::from_secs(60) - round_comes_in).await;
-    store.armed.store(true, Ordering::SeqCst);
-    let sweep = tokio::spawn({
-        let node = served.node.clone();
-        async move { node.sweep_now().await }
-    });
-    let held = async {
-        while !store.held.load(Ordering::SeqCst) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while builds.held() != vellev_storage::MERGE_BUILDS {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    };
-    tokio::time::timeout(Duration::from_secs(5), held)
-        .await
-        .expect("the sweep's flush never came to the store");
-    // Time for its next round, which finds the flush holding `building`.
-    tokio::time::sleep(round_comes_in + Duration::from_secs(1)).await;
-    store.armed.store(false, Ordering::SeqCst);
-    store
-        .let_go
-        .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
-    tokio::time::timeout(Duration::from_secs(5), sweep)
-        .await
-        .expect("the sweep never ended")
-        .unwrap();
-    tokio::time::resume();
+    })
+    .await
+    .expect("the builds never held every turn");
+    for n in 1..=4 {
+        note_flushed(&served, "acme", n).await;
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while builds.asking() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("acme's merge never queued for a turn");
+    // Unused for longer than any tenant is kept regardless.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    served.node.sweep_now().await;
+    builds.hold(None);
     let text = served.app.metrics().encoded();
     for (reason, count) in [("let_go", 1.0), ("lease", 0.0), ("drop", 0.0)] {
         let labels = [("reason", reason)];
