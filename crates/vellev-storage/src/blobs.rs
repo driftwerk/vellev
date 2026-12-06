@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1877,7 +1877,26 @@ struct Marks(Vec<Stripe>);
 #[derive(Debug, Default)]
 struct Stripe {
     count: AtomicU64,
+    /// How many deletes and puts in parts of keys on this stripe are under
+    /// way: while any is, no read keeps what it read.
+    writing: AtomicUsize,
     install: std::sync::Mutex<()>,
+}
+
+/// A delete or a put in parts under way (see [`Marks::writing`]).
+struct Writing {
+    marks: Arc<Marks>,
+    key: String,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.marks.count_a_write(&self.key);
+        self.marks
+            .stripe(&self.key)
+            .writing
+            .fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A stripe's lock, held.
@@ -1889,9 +1908,10 @@ struct Installing<'a> {
 impl Installing<'_> {
     /// Whether the count is other than `expected`: a write has been counted
     /// since a read's `seen`, or since a write's own count, which is `seen`
-    /// and one.
+    /// and one; or a delete or a put in parts is under way.
     fn moved(&self, expected: u64) -> bool {
         self.stripe.count.load(Ordering::SeqCst) != expected
+            || self.stripe.writing.load(Ordering::SeqCst) != 0
     }
 }
 
@@ -1918,6 +1938,16 @@ impl Marks {
     /// The key's count, to be taken before the store is asked.
     fn seen(&self, key: &str) -> u64 {
         self.stripe(key).count.load(Ordering::SeqCst)
+    }
+
+    /// A delete or a put in parts of the key under way, for as long as the
+    /// guard is held: its drop counts the write, by whatever end it comes to.
+    fn writing(self: &Arc<Self>, key: &str) -> Writing {
+        self.stripe(key).writing.fetch_add(1, Ordering::SeqCst);
+        Writing {
+            marks: self.clone(),
+            key: key.to_string(),
+        }
     }
 
     /// Count a write of the key, on whatever thread, as it cannot fail:
@@ -2495,23 +2525,16 @@ impl Blobs for CachedBlobs {
     /// Handed to the store as it comes, and no copy of it made: one is
     /// made when it is first read. Any copy of a file that was under `key`
     /// goes first, as for [`Self::delete`], and nothing goes up if it
-    /// cannot. Whatever copy there is goes again once the store has
-    /// answered, whether the put succeeded or not, and on a task of its
-    /// own if the put is dropped before: a read while the file went up
-    /// kept a copy of the one that was there. A copy that cannot be
-    /// forgotten then fails the put, though the file may be there. A read
-    /// that began before the put landed keeps no copy (see [`Marks`]).
+    /// cannot. No read keeps a copy while the file goes up, nor after, by
+    /// whatever end it comes to (see [`Marks::writing`]).
     async fn put_parts(
         &self,
         key: &str,
         parts: futures::stream::BoxStream<'_, Result<Bytes>>,
     ) -> Result<()> {
+        let _writing = self.marks.writing(key);
         self.forget(key).await?;
-        let mut forgetting = self.forgetting(key);
-        let put = self.inner.put_parts(key, parts).await;
-        let forgot = self.forget(key).await;
-        forgetting.blobs = None;
-        put.and(forgot)
+        self.inner.put_parts(key, parts).await
     }
 
     async fn get(&self, key: &str) -> Result<Bytes> {
@@ -2546,16 +2569,12 @@ impl Blobs for CachedBlobs {
     /// were the file deleted and its copy left, a read would be answered
     /// with a file the store no longer has.
     ///
-    /// And again once the store has, which a read that began before it was
-    /// deleted would otherwise keep a copy of. A copy that cannot be forgotten
-    /// then fails the delete, though the file is gone.
+    /// No read keeps a copy while the delete is under way, nor after it, by
+    /// whatever end it comes to (see [`Marks::writing`]).
     async fn delete(&self, key: &str) -> Result<()> {
+        let _writing = self.marks.writing(key);
         self.forget(key).await?;
-        let mut forgetting = self.forgetting(key);
-        let deleted = self.inner.delete(key).await;
-        let forgot = self.forget(key).await;
-        forgetting.blobs = None;
-        deleted.and(forgot)
+        self.inner.delete(key).await
     }
 
     async fn local(&self, key: &str) -> Result<Option<Local>> {
