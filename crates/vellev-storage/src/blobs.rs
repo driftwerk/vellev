@@ -4044,6 +4044,33 @@ mod tests {
         );
     }
 
+    /// A read that has its answer while the delete is still under way, and
+    /// so would keep a copy of a file that is then deleted, keeps none.
+    #[tokio::test]
+    async fn a_read_that_ends_while_a_delete_is_under_way_keeps_no_copy() {
+        let (_dir, held, cached) = held_cache();
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        held.delete.arm();
+        let deleting = {
+            let (cached, key) = (cached.clone(), key.clone());
+            tokio::spawn(async move { cached.delete(&key).await })
+        };
+        held.delete.reached.notified().await;
+        let reader = read_held(&held, &cached, &key).await;
+
+        held.read.release.notify_one();
+        reader.await.unwrap().unwrap();
+        held.delete.release.notify_one();
+        deleting.await.unwrap().unwrap();
+
+        let read = cached.get(&key).await;
+        assert!(
+            matches!(read, Err(StorageError::Missing { .. })),
+            "{read:?}"
+        );
+    }
+
     /// The cache's part of a delete goes on when the caller stops waiting for
     /// it once the store has deleted the file: a read that began before may
     /// not keep a copy of it.
