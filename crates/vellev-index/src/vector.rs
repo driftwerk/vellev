@@ -38,9 +38,11 @@ mod passes {
         pub wide: usize,
         /// Looking for any bit set but a sign.
         pub zero_looks: usize,
+        /// Of `dot` and `squared_l2`, which a cosine score does not make.
+        pub plain: usize,
     }
 
-    thread_local!(static MADE: Cell<Made> = const { Cell::new(Made { narrow: 0, wide: 0, zero_looks: 0 }) });
+    thread_local!(static MADE: Cell<Made> = const { Cell::new(Made { narrow: 0, wide: 0, zero_looks: 0, plain: 0 }) });
 
     pub(crate) fn note(change: impl FnOnce(&mut Made)) {
         MADE.with(|made| {
@@ -64,12 +66,16 @@ mod passes {
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     // Of other lengths the ways would pair other elements in the tail.
     debug_assert_eq!(a.len(), b.len());
+    #[cfg(test)]
+    passes::note(|made| made.plain += 1);
     (f32s::chosen().dot)(a, b)
 }
 
 pub fn squared_l2(a: &[f32], b: &[f32]) -> f32 {
     // Of other lengths the ways would pair other elements in the tail.
     debug_assert_eq!(a.len(), b.len());
+    #[cfg(test)]
+    passes::note(|made| made.plain += 1);
     (f32s::chosen().squared_l2)(a, b)
 }
 
@@ -1552,38 +1558,35 @@ mod tests {
         let query = random.vector(768);
         // Taking the query's own measure is one pass, in `f32`, and no more.
         let (scorer, made) = passes::during(|| Scorer::new(Distance::Cosine, &query));
-        assert_eq!(
-            made,
-            passes::Made {
-                narrow: 1,
-                wide: 0,
-                zero_looks: 0
-            },
-            "a scorer for an ordinary query"
-        );
+        let one_narrow = passes::Made {
+            narrow: 1,
+            ..passes::Made::default()
+        };
+        assert_eq!(made, one_narrow, "a scorer for an ordinary query");
 
         for row in &rows {
             let (_, made) = passes::during(|| scorer.distance(row));
-            assert_eq!(
-                made,
-                passes::Made {
-                    narrow: 1,
-                    wide: 0,
-                    zero_looks: 0
-                },
-                "a row of ordinary values"
-            );
+            assert_eq!(made, one_narrow, "a row of ordinary values");
         }
-        let (_, made) = passes::during(|| scorer.distance(&zero));
-        assert_eq!(
-            made,
-            passes::Made {
-                narrow: 1,
-                wide: 0,
-                zero_looks: 1
-            },
-            "a zero row"
-        );
+        // Either sign of zero, as only the sign bit is left out of the look.
+        for zero in [&zero, &vec![-0.0; 768]] {
+            let (_, made) = passes::during(|| scorer.distance(zero));
+            let looked = passes::Made {
+                zero_looks: 1,
+                ..one_narrow
+            };
+            assert_eq!(made, looked, "a zero row");
+        }
+        // A row whose squared length an `f32` cannot hold takes the wide
+        // way: looked at once, and summed once in `f64`, after its one pass.
+        let huge = vec![1e30; 768];
+        let (_, made) = passes::during(|| scorer.distance(&huge));
+        let wide = passes::Made {
+            zero_looks: 1,
+            wide: 1,
+            ..one_narrow
+        };
+        assert_eq!(made, wide, "a row too long for an `f32` square");
     }
 
     /// A vector is at no cosine distance from itself, and so of certainty
