@@ -1235,6 +1235,12 @@ pub struct Writer {
     /// Whether the merge under way is past loading back what it built,
     /// from where a stop no longer ends it.
     merge_past_loading: AtomicBool,
+    /// Whether the merge under way has planned, holding its turn: read only
+    /// under `merge_stop`'s lock, and meaning nothing unless it holds a stop.
+    merge_planned_mark: AtomicBool,
+    /// Whether the writer is being let go, so that no merge is to begin on
+    /// it: set and read only under `merge_stop`'s lock, and never cleared.
+    merges_closed: AtomicBool,
     /// The task the merge under way runs on, if it runs on one.
     merge_task: std::sync::Mutex<Option<tokio::task::Id>>,
     /// The merge builds this writer's merges take turns among: the node's,
@@ -1620,6 +1626,8 @@ impl Writer {
             last_spilled: Arc::default(),
             stops_past_loading: AtomicU64::new(0),
             merge_past_loading: AtomicBool::new(false),
+            merge_planned_mark: AtomicBool::new(false),
+            merges_closed: AtomicBool::new(false),
             merge_task: std::sync::Mutex::new(None),
             merge_builds: MergeBuilds::new(MERGE_BUILDS),
             merge_place: std::sync::Mutex::new(None),
@@ -3420,7 +3428,13 @@ impl Writer {
         let stopping = Stopping::merge(*lock(&self.merge_stop_at), panics);
         {
             let mut under_way = lock(&self.merge_stop);
+            // None begins on a writer being let go: before a stop is in
+            // place, so that none is left for a sweep to find.
+            if self.merges_closed.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
             self.merge_past_loading.store(false, Ordering::SeqCst);
+            self.merge_planned_mark.store(false, Ordering::SeqCst);
             *lock(&self.merge_task) = tokio::task::try_id();
             *under_way = Some(stopping.stop().clone());
         }
@@ -3488,6 +3502,16 @@ impl Writer {
         })
     }
 
+    /// Mark the merge under way planned, unless it is stopped.
+    fn marked_planned(&self, stopping: &Stopping) -> bool {
+        let _under_way = lock(&self.merge_stop);
+        let stopped = stopping.is_stopped();
+        if !stopped {
+            self.merge_planned_mark.store(true, Ordering::SeqCst);
+        }
+        !stopped
+    }
+
     /// How a merge planned at the epoch `planned` ended, that gave up as it
     /// was stopped or as a restore began: stale if a restore was made or is
     /// under way, as a merge stopped by one, or both, could never have
@@ -3521,6 +3545,13 @@ impl Writer {
         if let Some(gate) = gate {
             gate.reached.notify_one();
             gate.release.notified().await;
+        }
+        // Marked planned, with the building lock held, so that a sweep that
+        // holds the lock sees every plan made; under the lock a stop is
+        // asked under, and the stop looked at first, so that a merge a
+        // sweep stopped before this is dropped here and never reckoned.
+        if !self.marked_planned(stopping) {
+            return Ok(self.given_up(planned));
         }
         drop(planning);
         let MergePlanned {
@@ -4014,8 +4045,15 @@ impl Writer {
     }
 
     fn stopping_merges(&self) -> MergesStopping {
+        let under_way = lock(&self.merge_stop);
+        self.stopping_merges_under(&under_way)
+    }
+
+    /// As [`Self::stopping_merges`], with `merge_stop`'s lock held by the
+    /// caller, as `under_way`.
+    fn stopping_merges_under(&self, under_way: &Option<Stop>) -> MergesStopping {
         self.merges_stopped.fetch_add(1, Ordering::SeqCst);
-        let stopping = if let Some(stop) = &*lock(&self.merge_stop) {
+        let stopping = if let Some(stop) = under_way {
             // Too late for one past loading back: counted, for tests that
             // tell a stop too late from one not heeded.
             let too_late = self.merge_past_loading.load(Ordering::SeqCst);
@@ -4061,9 +4099,24 @@ impl Writer {
 
     /// What a sweep does to the merges of a tenant it takes out to let go,
     /// in one call under the lock a merge's stop is asked under.
+    ///
+    /// A merge that has planned is left as it is. Otherwise no merge begins
+    /// on the writer from now on, and the merge under way, queued for a
+    /// turn or yet to find there is nothing to do, is stopped: this says
+    /// whether it was this that stopped it, so that it is counted once. The
+    /// lock a place kept for a turn is given up under is taken with
+    /// `merge_stop`'s held, which nothing else takes in the other order.
     #[doc(hidden)]
     pub fn end_merges_unless_planned(&self) -> MergesEnded {
-        MergesEnded::Ended { stopped: false }
+        let under_way = lock(&self.merge_stop);
+        if under_way.is_some() && self.merge_planned_mark.load(Ordering::SeqCst) {
+            return MergesEnded::Planned;
+        }
+        self.merges_closed.store(true, Ordering::SeqCst);
+        let stopping = self.stopping_merges_under(&under_way);
+        MergesEnded::Ended {
+            stopped: stopping.stopped,
+        }
     }
 
     /// Have each merge's build panic from now on, or not. For tests that

@@ -12,7 +12,7 @@ use vellev_storage::blobs::{Created, Linked};
 use vellev_storage::coordinator::{Clock, Restore};
 use vellev_storage::timings::{Holder, MergeEnd, MergePhase, Timed};
 use vellev_storage::{
-    FlushFirst, Holding, MergeBuilds, MergeGate, MergeStage, Merging, MergesEnded, RefusalGate,
+    FlushFirst, Holding, MergeBuilds, MergeGate, MergeStage, MergesEnded, Merging, RefusalGate,
     TURN_IDLE_AT_MOST,
 };
 

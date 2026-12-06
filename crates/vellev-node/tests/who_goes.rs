@@ -165,7 +165,9 @@ async fn every_turn_taken(node: &Node) {
 async fn queued_for_a_turn(node: &Node, store: &HeldPuts, held: Duration) {
     four_flushes(node, "b").await;
     let b = node.tenant(&tenant("b")).await.unwrap();
-    b.write((100..103).map(note).collect::<Vec<Mutation>>()).await.unwrap();
+    b.write((100..103).map(note).collect::<Vec<Mutation>>())
+        .await
+        .unwrap();
     drop(b);
     until(30, "b's merge never queued for a turn", || {
         node.merge_builds().asking() == 1
@@ -188,6 +190,13 @@ async fn a_merge_queued_for_a_turn_is_stopped_at_the_take_and_takes_none() {
     let node = node_on(store.clone());
     every_turn_taken(&node).await;
     queued_for_a_turn(&node, &store, Duration::from_secs(3)).await;
+    let b_key = node
+        .tenant(&tenant("b"))
+        .await
+        .unwrap()
+        .partition()
+        .key()
+        .clone();
     unused_long_enough().await;
     let sweeping = tokio::spawn({
         let node = node.clone();
@@ -199,17 +208,18 @@ async fn a_merge_queued_for_a_turn_is_stopped_at_the_take_and_takes_none() {
     .await;
     assert!(!sweeping.is_finished(), "the let-go's flush was not held");
     let builds = node.merge_builds().clone();
-    let taken = builds.turns_taken();
+    for _ in 0..MERGE_BUILDS {
+        builds.let_one_go();
+    }
+    // Held again at their starts, so that what takes a turn is seen: not b.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !builds.under_way_for(&b_key),
+        "the merge stopped took a turn"
+    );
     builds.hold(None);
-    until(30, "the builds never ended", || {
-        builds.turns_free() == MERGE_BUILDS
-    })
-    .await;
-    assert_eq!(builds.turns_taken(), taken, "the merge stopped took a turn");
     assert_eq!(builds.draining(), 0);
-    within(30, "the sweep never ended", sweeping)
-        .await
-        .unwrap();
+    within(30, "the sweep never ended", sweeping).await.unwrap();
     assert_eq!(
         node.merges().stopped,
         MergesStopped {
@@ -242,16 +252,15 @@ async fn a_second_tenants_merge_takes_the_turn_a_tenant_going_would_have() {
     })
     .await;
     let builds = node.merge_builds().clone();
-    builds.hold(None);
-    builds.hold(Some(Holding::UntilLetGo));
+    for _ in 0..MERGE_BUILDS {
+        builds.let_one_go();
+    }
     until(3, "the second tenant's merge never took the turn", || {
         builds.under_way_for(c.partition().key())
     })
     .await;
     builds.hold(None);
-    within(30, "the sweep never ended", sweeping)
-        .await
-        .unwrap();
+    within(30, "the sweep never ended", sweeping).await.unwrap();
 }
 
 /// M7-R-C: a tenant whose merge has planned is kept, and its merge is not
