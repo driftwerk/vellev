@@ -38,7 +38,8 @@ mod passes {
         pub wide: usize,
         /// Looking for any bit set but a sign.
         pub zero_looks: usize,
-        /// Of `dot` and `squared_l2`, which a cosine score does not make.
+        /// Of `dot` and `squared_l2`: a cosine score through a `Scorer` makes
+        /// none, as `unit` and `measurable` do.
         pub plain: usize,
     }
 
@@ -1553,8 +1554,9 @@ mod tests {
     /// of a row, through `dot`, `squared_l2`, `dot_and_norm` and
     /// `wide_dot_and_norm` and the look for a set bit. The clustered index's
     /// own scoring of centroids, residuals and coded rows is not counted, and
-    /// nor is how many times a caller scores a row: each test calls
-    /// `Scorer::distance` itself.
+    /// nor is how many times a caller scores a row, the clustered index's
+    /// among them: each test calls `Scorer::distance` itself. `unit` and
+    /// `measurable` call `dot` too, and no rule counts them.
     #[test]
     fn scoring_by_cosine_reads_each_row_once() {
         let mut random = Random(59);
