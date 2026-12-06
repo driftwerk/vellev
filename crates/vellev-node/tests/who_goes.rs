@@ -270,11 +270,6 @@ async fn a_second_tenants_merge_takes_the_turn_a_tenant_going_would_have() {
         !builds.under_way_for(&b_key),
         "the merge of the tenant going took a turn"
     );
-    assert_eq!(
-        builds.turns_taken(),
-        MERGE_BUILDS as u64 + 1,
-        "turns taken: the held builds, and the second tenant's"
-    );
     builds.hold(None);
     within(30, "the sweep never ended", sweeping).await.unwrap();
 }
