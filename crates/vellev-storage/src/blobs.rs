@@ -1851,22 +1851,49 @@ pub struct CachedBlobs {
 
 /// How many writes each of a number of keys' files has been through, as far
 /// as this process knows, so that a read of the store that a write has
-/// overtaken is not kept. A key's count is one of a fixed number, shared with
-/// other keys: two keys on one count only keep a read from being kept, and
-/// never keep one that should not be.
+/// overtaken is not kept. A key's count is one of a fixed number, shared by
+/// the keys that hash to it: a write of one moves the count of them all, so
+/// that a read of another may go unkept, and no read is kept that should
+/// not be.
 ///
 /// A read takes its key's count before it asks the store, and keeps what it
 /// read only while the count is still that. A write adds one once the store
 /// has answered it, and a count moved from what the write took before it
 /// asked the store tells it that another write was in step with it, so that
-/// the store may hold the other's file and not its own. Every change of the
-/// copy on disk is made with the count held, so that none is made between
-/// another's look and its change.
+/// the store may hold the other's file and not its own. The look at the
+/// count and the change of the copy it decides are made with the stripe's
+/// lock held, which is only ever taken on a disk thread and only for a
+/// rename or a removal: the count is taken without it.
 ///
-/// Another process on the cache's directory is not counted: a tenant's files
-/// are written by its one node.
+/// The copy is also changed, without the count, by `link_local`,
+/// `forget_local`, and the removal of a damaged entry. Another process on
+/// the cache's directory is not counted: a tenant's files are written by its
+/// one node.
 #[derive(Debug)]
-struct Marks(Vec<std::sync::Mutex<u64>>);
+struct Marks(Vec<Stripe>);
+
+#[derive(Debug, Default)]
+struct Stripe {
+    count: AtomicU64,
+    install: std::sync::Mutex<()>,
+}
+
+/// A stripe's lock, held.
+struct Installing<'a> {
+    stripe: &'a Stripe,
+    _held: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Installing<'_> {
+    /// Whether a write has been counted since `seen`.
+    fn moved(&self, seen: u64) -> bool {
+        self.stripe.count.load(Ordering::SeqCst) != seen
+    }
+
+    fn count_a_write(&self) {
+        self.stripe.count.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 impl Default for Marks {
     fn default() -> Self {
@@ -1875,25 +1902,35 @@ impl Default for Marks {
 }
 
 impl Marks {
-    const STRIPES: usize = 256;
+    const STRIPES: usize = 4096;
 
     fn new() -> Self {
-        Self((0..Self::STRIPES).map(|_| Default::default()).collect())
+        Self((0..Self::STRIPES).map(|_| Stripe::default()).collect())
     }
 
-    /// The count `key` is on, held.
-    fn hold(&self, key: &str) -> std::sync::MutexGuard<'_, u64> {
+    fn stripe(&self, key: &str) -> &Stripe {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hasher);
-        let count = &self.0[hasher.finish() as usize % Self::STRIPES];
-        count
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        &self.0[hasher.finish() as usize % Self::STRIPES]
     }
 
+    /// The key's count, to be taken before the store is asked.
     fn seen(&self, key: &str) -> u64 {
-        *self.hold(key)
+        self.stripe(key).count.load(Ordering::SeqCst)
+    }
+
+    /// The key's stripe, locked: for a disk thread, and not for long.
+    fn install(&self, key: &str) -> Installing<'_> {
+        let stripe = self.stripe(key);
+        let held = stripe
+            .install
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Installing {
+            stripe,
+            _held: held,
+        }
     }
 }
 
@@ -1949,6 +1986,15 @@ impl CachedBlobs {
         is_plain(key).then(|| self.dir.join(key))
     }
 
+    /// A guard that forgets the copy of `key`, on a task of its own, when it
+    /// is dropped with its `blobs` still set.
+    fn forgetting(&self, key: &str) -> Forgetting {
+        Forgetting {
+            blobs: Some(self.clone()),
+            key: key.to_string(),
+        }
+    }
+
     async fn cached(&self, key: &str, path: &Path) -> Option<Bytes> {
         let size = self.disk.sized(path).await.ok()?;
         let read = {
@@ -1983,7 +2029,7 @@ impl CachedBlobs {
         crate::column::forget_summed(&path);
         let (marks, counted) = (self.marks.clone(), key.to_string());
         let removed = self.disk.run(0, move || {
-            *marks.hold(&counted) += 1;
+            marks.install(&counted).count_a_write();
             match std::fs::remove_file(path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),
@@ -2012,34 +2058,47 @@ impl CachedBlobs {
         let written = self.disk.run(bytes.len(), {
             let bytes = bytes.clone();
             move || {
-                let mut count = marks.hold(&counted);
-                let moved = *count != seen;
-                if wrote {
-                    *count += 1;
-                }
-                if moved && !wrote {
-                    return Ok(());
-                }
-                let parent = path
-                    .parent()
-                    .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
-                std::fs::create_dir_all(parent)?;
-                // Whatever copy there was is replaced, and with it what
-                // was known of it.
-                crate::column::forget_summed(&path);
-                if moved {
-                    return match std::fs::remove_file(&path) {
-                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-                        _ => Ok(()),
-                    };
-                }
                 let partial = partial(&path);
-                let written = std::fs::write(&partial, &bytes)
-                    .and_then(|()| std::fs::rename(&partial, &path));
-                if written.is_err() {
+                // Written whole before the stripe is locked, which is for
+                // the look and the rename alone.
+                let staged = (|| {
+                    let parent = path
+                        .parent()
+                        .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
+                    std::fs::create_dir_all(parent)?;
+                    std::fs::write(&partial, &bytes)
+                })();
+                let installing = marks.install(&counted);
+                let moved = installing.moved(seen);
+                if wrote {
+                    installing.count_a_write();
+                }
+                let placed = match (&staged, moved) {
+                    (Ok(()), false) => {
+                        // Whatever copy there was is replaced, and with it
+                        // what was known of it.
+                        crate::column::forget_summed(&path);
+                        std::fs::rename(&partial, &path)
+                    }
+                    // A read that a write overtook leaves the copy be.
+                    (_, _) if !wrote => Ok(()),
+                    // A write that did not put its file takes the copy
+                    // away: the store holds a file the copy is not.
+                    (_, _) => {
+                        crate::column::forget_summed(&path);
+                        match std::fs::remove_file(&path) {
+                            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                                Err(error)
+                            }
+                            _ => Ok(()),
+                        }
+                    }
+                };
+                drop(installing);
+                if staged.is_err() || placed.is_err() || moved {
                     let _ = std::fs::remove_file(&partial);
                 }
-                written
+                staged.and(placed)
             }
         });
         if let Err(error) = written.await {
@@ -2086,14 +2145,15 @@ impl CachedBlobs {
             if given_up() {
                 return Err(gone());
             }
-            let mut count = marks.hold(&counted);
-            let moved = *count != seen;
-            *count += 1;
+            let installing = marks.install(&counted);
+            let moved = installing.moved(seen);
+            installing.count_a_write();
             crate::column::forget_summed(&path);
             if moved {
+                // Left to go with the spill.
                 return match std::fs::remove_file(&path) {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-                    _ => Err(std::io::Error::other("another write was in step with it")),
+                    _ => Ok(()),
                 };
             }
             let taken = spill.renamed_to(&path)?;
@@ -2258,9 +2318,13 @@ fn sweep(dir: &Path) -> usize {
 #[async_trait]
 impl Blobs for CachedBlobs {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+        // Whatever came of the put, and wherever it is dropped, the copy is
+        // counted as written over and, unless remembered, taken away.
+        let mut forgetting = self.forgetting(key);
         let seen = self.marks.seen(key);
         self.inner.put(key, bytes.clone()).await?;
         self.remember(key, &bytes, seen, true).await;
+        forgetting.blobs = None;
         Ok(())
     }
 
@@ -2283,9 +2347,11 @@ impl Blobs for CachedBlobs {
     /// [`Self::put`] writes one: no file is ever kept under a key the store
     /// did not take.
     async fn put_spilled(&self, key: &str, bytes: Bytes, spill: Arc<Spill>) -> Result<()> {
+        let mut forgetting = self.forgetting(key);
         let seen = self.marks.seen(key);
         self.inner.put_spilled(key, bytes, spill.clone()).await?;
         self.take_up(key, spill, seen).await;
+        forgetting.blobs = None;
         Ok(())
     }
 
@@ -2304,10 +2370,7 @@ impl Blobs for CachedBlobs {
         parts: futures::stream::BoxStream<'_, Result<Bytes>>,
     ) -> Result<()> {
         self.forget(key).await?;
-        let mut forgetting = Forgetting {
-            blobs: Some(self.clone()),
-            key: key.to_string(),
-        };
+        let mut forgetting = self.forgetting(key);
         let put = self.inner.put_parts(key, parts).await;
         let forgot = self.forget(key).await;
         forgetting.blobs = None;
@@ -2350,8 +2413,10 @@ impl Blobs for CachedBlobs {
     /// deleted would otherwise keep a copy of.
     async fn delete(&self, key: &str) -> Result<()> {
         self.forget(key).await?;
+        let mut forgetting = self.forgetting(key);
         let deleted = self.inner.delete(key).await;
         let forgot = self.forget(key).await;
+        forgetting.blobs = None;
         deleted.and(forgot)
     }
 
@@ -2415,8 +2480,8 @@ impl Blobs for CachedBlobs {
             let (from, to) = (partial.clone(), path.clone());
             let (marks, counted) = (self.marks.clone(), key.to_string());
             let renamed = self.disk.run(0, move || {
-                let count = marks.hold(&counted);
-                if *count != seen {
+                let installing = marks.install(&counted);
+                if installing.moved(seen) {
                     return Ok(false);
                 }
                 crate::column::forget_summed(&to);
@@ -3666,6 +3731,8 @@ mod tests {
         put: Gate,
         /// Held before the file is deleted.
         delete: Gate,
+        /// Held once it is.
+        deleted: Gate,
     }
 
     impl Held {
@@ -3675,6 +3742,7 @@ mod tests {
                 read: Gate::default(),
                 put: Gate::default(),
                 delete: Gate::default(),
+                deleted: Gate::default(),
             })
         }
     }
@@ -3696,7 +3764,9 @@ mod tests {
         }
         async fn delete(&self, key: &str) -> Result<()> {
             self.delete.pass().await;
-            self.store.delete(key).await
+            self.store.delete(key).await?;
+            self.deleted.pass().await;
+            Ok(())
         }
         async fn put_parts(
             &self,
@@ -3814,6 +3884,72 @@ mod tests {
         assert!(
             matches!(read, Err(StorageError::Missing { .. })),
             "{read:?}"
+        );
+    }
+
+    /// The cache's part of a delete goes on when the caller stops waiting for
+    /// it once the store has deleted the file: a read that began before may
+    /// not keep a copy of it.
+    #[tokio::test]
+    async fn a_delete_given_up_once_the_store_has_deleted_leaves_no_copy_of_a_read() {
+        let (_dir, held, cached) = held_cache();
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        held.delete.arm();
+        let deleting = {
+            let (cached, key) = (cached.clone(), key.clone());
+            tokio::spawn(async move { cached.delete(&key).await })
+        };
+        held.delete.reached.notified().await;
+        let reader = read_held(&held, &cached, &key).await;
+        held.deleted.arm();
+        held.delete.release.notify_one();
+        held.deleted.reached.notified().await;
+
+        deleting.abort();
+        let _ = deleting.await;
+        held.read.release.notify_one();
+        reader.await.unwrap().unwrap();
+
+        // The forgetting that a given up delete leaves is on a task of its own.
+        let gone = async {
+            while cached.get(&key).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(5), gone).await;
+        assert!(waited.is_ok(), "the copy of a deleted file is still served");
+    }
+
+    /// A put given up once the store has it: a read that began before it keeps
+    /// no copy of the file it read.
+    #[tokio::test]
+    async fn a_read_that_began_before_a_put_given_up_leaves_no_copy_of_what_it_read() {
+        let (_dir, held, cached) = held_cache();
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        let reader = read_held(&held, &cached, &key).await;
+        held.put.arm();
+        let putting = {
+            let (cached, key) = (cached.clone(), key.clone());
+            tokio::spawn(async move { cached.put(&key, frame(2)).await })
+        };
+        held.put.reached.notified().await;
+
+        putting.abort();
+        let _ = putting.await;
+        held.read.release.notify_one();
+        reader.await.unwrap().unwrap();
+
+        let current = async {
+            while cached.get(&key).await.is_ok_and(|bytes| bytes != frame(2)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(5), current).await;
+        assert!(
+            waited.is_ok(),
+            "a copy of the file before the put is served"
         );
     }
 
