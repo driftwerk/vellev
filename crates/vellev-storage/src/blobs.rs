@@ -2026,8 +2026,10 @@ impl CachedBlobs {
     /// Forget the copy of `key` on a task of its own, as a step the disk did
     /// not do is to be.
     fn forget_later(&self, key: &str) {
-        let (this, key) = (self.clone(), key.to_string());
-        tokio::spawn(async move { this.forget_with_retries(&key).await });
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (this, key) = (self.clone(), key.to_string());
+            runtime.spawn(async move { this.forget_with_retries(&key).await });
+        }
     }
 
     /// Run `step`, which makes the copy of the file put under `key`, on a task
@@ -2102,12 +2104,12 @@ impl CachedBlobs {
     ///
     /// `seen` is the key's count (see [`Marks`]) from before the store was
     /// asked. A read (`wrote` false) whose count has moved since keeps
-    /// nothing. A write counts itself first, on this thread, so that the
-    /// count moves whether or not the disk is able to do what is asked of
-    /// it; and if the count has moved by another write's as well, it keeps
-    /// nothing either, and takes away what copy there is: the store may
-    /// hold the other's file. True if the disk did what was asked of it. A
-    /// write for which it did not has its copy forgotten, by its guard.
+    /// nothing. A write counts itself first, before the disk is asked, so
+    /// that the count moves whether or not the disk is able to do what is
+    /// asked of it; and if the count has moved by another write's as well,
+    /// it keeps nothing either, and takes away what copy there is: the
+    /// store may hold the other's file. True if the disk did what was asked
+    /// of it; for a write that it did not, the caller has the copy forgotten.
     async fn remember(&self, key: &str, bytes: &Bytes, seen: u64, wrote: bool) -> bool {
         let Some(path) = self.path(key) else {
             return true;
@@ -2189,9 +2191,11 @@ impl CachedBlobs {
     /// follows removes it.
     ///
     /// `seen` is the key's count (see [`Marks`]) from before the store was
-    /// asked. The count is held from the look to the rename, and moved by
-    /// another write's, the spill is not taken up and the copy there is
-    /// taken away: the store may hold the other's file.
+    /// asked. The step holds the count from its look to its rename. If a
+    /// write has moved it since, the spill is not taken up and the copy
+    /// there is taken away: the store may hold the other's file. A caller
+    /// that stops waiting before the step has begun has the copy forgotten,
+    /// for the step never runs; one that stops after leaves it to the step.
     async fn take_up(&self, key: &str, spill: Arc<Spill>, seen: u64) -> bool {
         let Some(path) = self.path(key) else {
             return true;
@@ -2202,8 +2206,15 @@ impl CachedBlobs {
             given_up: Arc::default(),
             answered: false,
         };
+        let begun = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut unbegun = Unbegun {
+            cached: Some(self.clone()),
+            key: key.to_string(),
+            begun: begun.clone(),
+        };
         let (given_up, told) = (taking.given_up.clone(), self.disk.spills_are_told());
         let taken = self.disk.run(0, move || {
+            begun.store(true, Ordering::SeqCst);
             let told = told.as_deref();
             let _ended = told.map(SpillsTold::taken_up);
             let given_up = || given_up.load(Ordering::SeqCst);
@@ -2257,7 +2268,9 @@ impl CachedBlobs {
             }
             Ok(())
         });
-        match taken.await {
+        let taken = taken.await;
+        unbegun.cached = None;
+        match taken {
             Ok(()) => {
                 taking.answered = true;
                 true
@@ -2352,6 +2365,26 @@ impl Drop for Linking {
     fn drop(&mut self) {
         if !self.answered {
             self.given_up.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A take-up of a spill that has not begun on the disk's thread, which has
+/// its copy forgotten if this is dropped before it does.
+struct Unbegun {
+    cached: Option<CachedBlobs>,
+    key: String,
+    begun: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Unbegun {
+    fn drop(&mut self) {
+        if let Some(cached) = self
+            .cached
+            .take()
+            .filter(|_| !self.begun.load(Ordering::SeqCst))
+        {
+            cached.forget_later(&self.key);
         }
     }
 }
