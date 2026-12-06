@@ -1549,9 +1549,10 @@ mod tests {
     /// What it cannot see is how fast a pass runs: a sum shaped so that the
     /// compiler does not vectorise it makes the same number of passes. That
     /// is covered only as far as the release benchmark's search latency
-    /// shows it; no rule here times a score. It counts the calls of `dot`,
-    /// `squared_l2`, `dot_and_norm` and `wide_dot_and_norm` and the look for a
-    /// set bit, and no other code that reads a row.
+    /// shows it; no rule here times a score. It counts what a `Scorer` makes
+    /// of a row, through `dot`, `squared_l2`, `dot_and_norm` and
+    /// `wide_dot_and_norm` and the look for a set bit. The clustered index's
+    /// own scoring of centroids, residuals and coded rows is not counted.
     #[test]
     fn scoring_by_cosine_reads_each_row_once() {
         let mut random = Random(59);
