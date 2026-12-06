@@ -915,7 +915,7 @@ mod tests {
         open(&app, 1).await;
         app.admission.drain();
         app.admission.emptied(Duration::ZERO).await;
-        let answer = tokio::time::timeout(Duration::from_secs(30), asking)
+        let answer = tokio::time::timeout(Duration::from_secs(10), asking)
             .await
             .expect("it is answered")
             .unwrap()
