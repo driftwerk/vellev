@@ -3666,6 +3666,8 @@ mod tests {
         store: ObjectBlobs,
         read: Gate,
         put: Gate,
+        /// Held before the file is deleted.
+        delete: Gate,
     }
 
     impl Held {
@@ -3674,6 +3676,7 @@ mod tests {
                 store: ObjectBlobs::new(Arc::new(InMemory::new())),
                 read: Gate::default(),
                 put: Gate::default(),
+                delete: Gate::default(),
             })
         }
     }
@@ -3694,6 +3697,7 @@ mod tests {
             self.store.list(prefix).await
         }
         async fn delete(&self, key: &str) -> Result<()> {
+            self.delete.pass().await;
             self.store.delete(key).await
         }
         async fn put_parts(
@@ -3772,6 +3776,34 @@ mod tests {
         let reader = read_held(&held, &cached, &key).await;
 
         cached.delete(&key).await.unwrap();
+        held.read.release.notify_one();
+        reader.await.unwrap().unwrap();
+
+        let read = cached.get(&key).await;
+        assert!(
+            matches!(read, Err(StorageError::Missing { .. })),
+            "{read:?}"
+        );
+    }
+
+    /// A read that begins once a delete has taken the cache's copy away, but
+    /// before the store has deleted the file, reads the file that is deleted
+    /// next, and may not keep it.
+    #[tokio::test]
+    async fn a_read_that_began_during_a_delete_leaves_no_copy_of_what_it_read() {
+        let (_dir, held, cached) = held_cache();
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        held.delete.arm();
+        let deleting = {
+            let (cached, key) = (cached.clone(), key.clone());
+            tokio::spawn(async move { cached.delete(&key).await })
+        };
+        held.delete.reached.notified().await;
+        let reader = read_held(&held, &cached, &key).await;
+
+        held.delete.release.notify_one();
+        deleting.await.unwrap().unwrap();
         held.read.release.notify_one();
         reader.await.unwrap().unwrap();
 
