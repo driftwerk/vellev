@@ -148,7 +148,8 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     /// Fetch the file afresh into the store's copy of it on local disk, in
     /// place of whatever copy is there, a part at a time and never held
     /// whole in memory, and say where it lies. `None` from a store that
-    /// keeps no copies.
+    /// keeps no copies, or whose file was written meanwhile: the caller reads
+    /// it as it would any file.
     async fn fetch_local(&self, _key: &str) -> Result<Option<Local>> {
         Ok(None)
     }
