@@ -104,6 +104,11 @@ mod tests {
         Arc::default()
     }
 
+    async fn made(admission: &Admission) {
+        let waited = tokio::time::timeout(Duration::from_millis(1), admission.cut_made());
+        waited.await.expect("the cut has been made");
+    }
+
     fn emptying(admission: &Arc<Admission>, within: Duration) -> tokio::task::JoinHandle<()> {
         let admission = admission.clone();
         tokio::spawn(async move { admission.emptied(within).await })
@@ -162,16 +167,13 @@ mod tests {
         let admission = admission();
         let request = admission.admit().unwrap();
         admission.drain();
-        let cut = tokio::spawn({
-            let admission = admission.clone();
-            async move { admission.cut_made().await }
-        });
         let started = tokio::time::Instant::now();
         let waiting = emptying(&admission, WITHIN);
         tokio::time::sleep(WITHIN - Duration::from_millis(1)).await;
-        assert!(!cut.is_finished());
+        let early = tokio::time::timeout(Duration::ZERO, admission.cut_made()).await;
+        assert!(early.is_err(), "not cut before the bound");
         tokio::time::sleep(Duration::from_millis(1)).await;
-        cut.await.unwrap();
+        made(&admission).await;
         assert!(
             !waiting.is_finished(),
             "it waits for the cut request to end"
@@ -198,7 +200,7 @@ mod tests {
         let _request = admission.admit().unwrap();
         admission.drain();
         admission.emptied(Duration::ZERO).await;
-        admission.cut_made().await;
+        made(&admission).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -206,6 +208,6 @@ mod tests {
         let admission = admission();
         admission.drain();
         admission.cut();
-        admission.cut_made().await;
+        made(&admission).await;
     }
 }
