@@ -1846,6 +1846,55 @@ pub struct CachedBlobs {
     inner: Arc<dyn Blobs>,
     dir: PathBuf,
     disk: Disk,
+    marks: Arc<Marks>,
+}
+
+/// How many writes each of a number of keys' files has been through, as far
+/// as this process knows, so that a read of the store that a write has
+/// overtaken is not kept. A key's count is one of a fixed number, shared with
+/// other keys: two keys on one count only keep a read from being kept, and
+/// never keep one that should not be.
+///
+/// A read takes its key's count before it asks the store, and keeps what it
+/// read only while the count is still that. A write adds one once the store
+/// has answered it, and a count moved from what the write took before it
+/// asked the store tells it that another write was in step with it, so that
+/// the store may hold the other's file and not its own. Every change of the
+/// copy on disk is made with the count held, so that none is made between
+/// another's look and its change.
+///
+/// Another process on the cache's directory is not counted: a tenant's files
+/// are written by its one node.
+#[derive(Debug)]
+struct Marks(Vec<std::sync::Mutex<u64>>);
+
+impl Default for Marks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Marks {
+    const STRIPES: usize = 256;
+
+    fn new() -> Self {
+        Self((0..Self::STRIPES).map(|_| Default::default()).collect())
+    }
+
+    /// The count `key` is on, held.
+    fn hold(&self, key: &str) -> std::sync::MutexGuard<'_, u64> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let count = &self.0[hasher.finish() as usize % Self::STRIPES];
+        count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn seen(&self, key: &str) -> u64 {
+        *self.hold(key)
+    }
 }
 
 /// What a file being written into the cache is named while it is written.
@@ -1870,6 +1919,7 @@ impl CachedBlobs {
             inner,
             dir: dir.into(),
             disk: Disk::shared().clone(),
+            marks: Arc::default(),
         }
     }
 
@@ -1931,9 +1981,13 @@ impl CachedBlobs {
             return Ok(());
         };
         crate::column::forget_summed(&path);
-        let removed = self.disk.run(0, move || match std::fs::remove_file(path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+        let (marks, counted) = (self.marks.clone(), key.to_string());
+        let removed = self.disk.run(0, move || {
+            *marks.hold(&counted) += 1;
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
         });
         removed.await.map_err(|error| StorageError::Blob {
             key: key.to_string(),
@@ -1946,19 +2000,40 @@ impl CachedBlobs {
     /// crash fails its checksum and is fetched again. The whole of it runs
     /// on one thread, which runs to its end whoever stops waiting, so that
     /// a write given up never leaves the partly written file behind.
-    async fn remember(&self, key: &str, bytes: &Bytes) {
+    ///
+    /// `seen` is the key's count (see [`Marks`]) from before the store was
+    /// asked. A read (`wrote` false) whose count has moved since keeps
+    /// nothing. A write counts itself, and whose count had moved by another
+    /// write's keeps nothing either, and takes away what copy there is: the
+    /// store may hold the other's file.
+    async fn remember(&self, key: &str, bytes: &Bytes, seen: u64, wrote: bool) {
         let Some(path) = self.path(key) else { return };
+        let (marks, counted) = (self.marks.clone(), key.to_string());
         let written = self.disk.run(bytes.len(), {
             let bytes = bytes.clone();
             move || {
+                let mut count = marks.hold(&counted);
+                let moved = *count != seen;
+                if wrote {
+                    *count += 1;
+                }
+                if moved && !wrote {
+                    return Ok(());
+                }
                 let parent = path
                     .parent()
                     .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
                 std::fs::create_dir_all(parent)?;
-                let partial = partial(&path);
                 // Whatever copy there was is replaced, and with it what
                 // was known of it.
                 crate::column::forget_summed(&path);
+                if moved {
+                    return match std::fs::remove_file(&path) {
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                        _ => Ok(()),
+                    };
+                }
+                let partial = partial(&path);
                 let written = std::fs::write(&partial, &bytes)
                     .and_then(|()| std::fs::rename(&partial, &path));
                 if written.is_err() {
@@ -1986,8 +2061,14 @@ impl CachedBlobs {
     /// since is not its own. What remains is a rename given up after that
     /// last look: in place before the caller hears, so that a delete that
     /// follows removes it.
-    async fn take_up(&self, key: &str, spill: Arc<Spill>) {
+    ///
+    /// `seen` is the key's count (see [`Marks`]) from before the store was
+    /// asked. The count is held from the look to the rename, and moved by
+    /// another write's, the spill is not taken up and the copy there is
+    /// taken away: the store may hold the other's file.
+    async fn take_up(&self, key: &str, spill: Arc<Spill>, seen: u64) {
         let Some(path) = self.path(key) else { return };
+        let (marks, counted) = (self.marks.clone(), key.to_string());
         let mut taking = Linking {
             given_up: Arc::default(),
             answered: false,
@@ -2005,7 +2086,16 @@ impl CachedBlobs {
             if given_up() {
                 return Err(gone());
             }
+            let mut count = marks.hold(&counted);
+            let moved = *count != seen;
+            *count += 1;
             crate::column::forget_summed(&path);
+            if moved {
+                return match std::fs::remove_file(&path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                    _ => Err(std::io::Error::other("another write was in step with it")),
+                };
+            }
             let taken = spill.renamed_to(&path)?;
             if let Some(told) = told {
                 told.looks_again();
@@ -2168,8 +2258,9 @@ fn sweep(dir: &Path) -> usize {
 #[async_trait]
 impl Blobs for CachedBlobs {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+        let seen = self.marks.seen(key);
         self.inner.put(key, bytes.clone()).await?;
-        self.remember(key, &bytes).await;
+        self.remember(key, &bytes, seen, true).await;
         Ok(())
     }
 
@@ -2192,8 +2283,9 @@ impl Blobs for CachedBlobs {
     /// [`Self::put`] writes one: no file is ever kept under a key the store
     /// did not take.
     async fn put_spilled(&self, key: &str, bytes: Bytes, spill: Arc<Spill>) -> Result<()> {
+        let seen = self.marks.seen(key);
         self.inner.put_spilled(key, bytes, spill.clone()).await?;
-        self.take_up(key, spill).await;
+        self.take_up(key, spill, seen).await;
         Ok(())
     }
 
@@ -2230,8 +2322,9 @@ impl Blobs for CachedBlobs {
                 return Ok(cached);
             }
         }
+        let seen = self.marks.seen(key);
         let bytes = self.inner.get(key).await?;
-        self.remember(key, &bytes).await;
+        self.remember(key, &bytes, seen, false).await;
         Ok(bytes)
     }
 
@@ -2254,9 +2347,14 @@ impl Blobs for CachedBlobs {
     /// The copy on local disk goes first, and the file only once it has:
     /// were the file deleted and its copy left, a read would be answered
     /// with a file the store no longer has.
+    ///
+    /// And again once the store has, which a read that began before it was
+    /// deleted would otherwise keep a copy of.
     async fn delete(&self, key: &str) -> Result<()> {
         self.forget(key).await?;
-        self.inner.delete(key).await
+        let deleted = self.inner.delete(key).await;
+        let forgot = self.forget(key).await;
+        deleted.and(forgot)
     }
 
     async fn local(&self, key: &str) -> Result<Option<Local>> {
@@ -2289,6 +2387,7 @@ impl Blobs for CachedBlobs {
             source: error.into(),
         };
         let _loading = self.disk.loading().await.map_err(unwritten)?;
+        let seen = self.marks.seen(key);
         let partial = partial(&path);
         let mut unfinished = Partial {
             disk: self.disk.clone(),
@@ -2316,13 +2415,25 @@ impl Blobs for CachedBlobs {
                 self.disk.progress().made(0);
             }
             let (from, to) = (partial.clone(), path.clone());
-            crate::column::forget_summed(&path);
-            let renamed = self.disk.run(0, move || std::fs::rename(from, to));
+            let (marks, counted) = (self.marks.clone(), key.to_string());
+            let renamed = self.disk.run(0, move || {
+                let count = marks.hold(&counted);
+                if *count != seen {
+                    return Ok(false);
+                }
+                crate::column::forget_summed(&to);
+                std::fs::rename(from, to).map(|()| true)
+            });
             renamed.await.map_err(unwritten)
         };
         // A failure, like a caller that stops waiting, leaves the guard to
         // remove what was written.
-        fetched.await?;
+        let kept = fetched.await?;
+        // A write that came while it was fetched may have put another file:
+        // the copy is not kept, and the guard removes it.
+        if !kept {
+            return Ok(None);
+        }
         unfinished.path = None;
         Ok(Some(Local {
             path,
@@ -3665,7 +3776,10 @@ mod tests {
         reader.await.unwrap().unwrap();
 
         let read = cached.get(&key).await;
-        assert!(matches!(read, Err(StorageError::Missing { .. })), "{read:?}");
+        assert!(
+            matches!(read, Err(StorageError::Missing { .. })),
+            "{read:?}"
+        );
     }
 
     /// Of two puts of one key that overlap, the store keeps the one it took
