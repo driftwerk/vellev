@@ -68,7 +68,7 @@ fn example() -> PathBuf {
         .join(format!("score_cost{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.exists(),
-        "{} is not built: run `cargo test --release -p vellev-index`, which builds the examples",
+        "{} is not built: run `cargo build --release -p vellev-index --example score_cost`",
         path.display()
     );
     path
