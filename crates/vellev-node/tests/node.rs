@@ -1853,8 +1853,8 @@ async fn a_node_shut_down_flushes_no_more() {
     no_flush_goes_on(&cluster).await;
 }
 
-/// M5-R4: a tenant is let go between rounds, so no flush of its is under way;
-/// but its flush task may come to one as it goes, a failed flush being tried
+/// M5-R4: a tenant is let go only with its building lock free, so no flush of
+/// its is under way; but its flush task may come to one as it goes, a failed flush being tried
 /// again behind the flush before letting go. Should that fail too, the rows
 /// are left for the next opener, and the flush behind it, which holds no
 /// tenant, must not go on: no flush runs after the hold is lost.
@@ -1936,6 +1936,62 @@ fn node_over_budget(
         Arc::new(Embedders::new(EmbedSettings::default())),
         settings,
     )
+}
+
+/// M7-R7: a restore holds its tenant as a request does, with whoever asked
+/// gone and the restore held before it takes the building lock, so that
+/// only the restore's own hold on the tenant keeps it. The sweeps that find
+/// it so leave it be, and once the restore goes on it lands.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_a_restore_holds_before_its_lock_is_not_let_go() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let node = node_over_budget(&cluster, &coordinator, |_| {});
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let window = Some(Duration::from_secs(60 * 60));
+    assert!(node.set_restore_window(&acme, window).await.unwrap());
+    let held = node.tenant(&acme).await.unwrap();
+    held.write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    let kept = held.write(ten_notes(0)).await.unwrap();
+    held.write(ten_notes(10)).await.unwrap();
+    drop(held);
+    coordinator.restores_wait.store(true, Ordering::SeqCst);
+    let point = Point::Position(kept.position);
+    let restoring = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.restore(&acme, point, RequestId::generate()).await }
+    });
+    until("the restore at its first look", || {
+        coordinator.restores_waiting.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    // Whoever asked stops waiting: the restore goes on, and only it holds
+    // the tenant. Unused for longer than any tenant is kept regardless.
+    restoring.abort();
+    let _ = restoring.await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    node.sweep_now().await;
+    node.sweep_now().await;
+    assert_eq!(node.census().holding.writers, 1, "let go mid-restore");
+    assert_eq!(node.opens().writers, 1, "opened afresh mid-restore");
+    coordinator.restore_gate.add_permits(1);
+    until("the tenant never let go once the restore ended", || {
+        coordinator.restores_waiting.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    for _ in 0..200 {
+        node.sweep_now().await;
+        if node.resident() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(node.resident(), 0, "never let go once the restore ended");
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(opened.read(count), 10, "the restore did not land");
 }
 
 /// A sweep is held up by no lease it gives up: sweeps run one at a time, so
@@ -2701,9 +2757,9 @@ async fn a_let_go_of_a_tenant_whose_writer_closed_counts_a_skip() {
     );
 }
 
-/// A flush under way keeps its tenant, as a round does: a sweep takes out
-/// only a tenant between rounds, and letting go of one mid-flush would wait
-/// for it with no bound (node memory note, M7b).
+/// A flush under way keeps its tenant: it holds the building lock, which a
+/// sweep takes before it takes out a tenant, and letting go of one mid-flush
+/// would wait for it with no bound (node memory note, M7b).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tenant_is_kept_while_its_flush_is_under_way() {
     let cluster = Cluster::new();
@@ -2973,6 +3029,12 @@ struct Unrenewing {
     acquires_waiting: AtomicUsize,
     /// Permits for acquires to go on, none to begin with.
     acquire_gate: tokio::sync::Semaphore,
+    /// Whether asking what a request's restore came to waits for a permit
+    /// from [`Self::restore_gate`]: a restore held before it takes any lock.
+    restores_wait: AtomicBool,
+    /// How many such asks wait now.
+    restores_waiting: AtomicUsize,
+    restore_gate: tokio::sync::Semaphore,
 }
 
 /// A call counted in flight until it ends, however it ends.
@@ -3046,6 +3108,9 @@ impl Unrenewing {
             acquires_wait: AtomicBool::new(false),
             acquires_waiting: AtomicUsize::new(0),
             acquire_gate: tokio::sync::Semaphore::new(0),
+            restores_wait: AtomicBool::new(false),
+            restores_waiting: AtomicUsize::new(0),
+            restore_gate: tokio::sync::Semaphore::new(0),
             unanswered_commits: AtomicBool::new(false),
             hang_after_commit: AtomicBool::new(false),
             landed: tokio::sync::Notify::new(),
@@ -3382,6 +3447,12 @@ impl Coordinator for Unrenewing {
         key: &PartitionKey,
         request: RequestId,
     ) -> Result<Option<Restored>, CoordinatorError> {
+        if self.restores_wait.load(Ordering::SeqCst) {
+            self.restores_waiting.fetch_add(1, Ordering::SeqCst);
+            let permit = self.restore_gate.acquire().await.expect("restore gate");
+            permit.forget();
+            self.restores_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
         self.inner.restored(key, request).await
     }
 

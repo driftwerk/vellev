@@ -541,9 +541,9 @@ async fn a_tenant_whose_building_lock_is_held_is_kept_and_holds_up_no_sweep() {
 /// The busy-lock keep (§9.6): a tenant kept over the budget for its busy
 /// building lock, sweep after sweep, is timed as one spell, from the first
 /// sweep that kept it so to the last, at five minutes. A merge holds the
-/// lock from a round, which holds the tenant, so that it is kept as held:
-/// only what holds the lock and not the tenant, as a sweep's race with a
-/// task or this test's seam, keeps it for its lock.
+/// lock, and a sweep asks for the lock before whether a merge has planned:
+/// a tenant whose lock is held is kept for it, while one whose merge has
+/// planned and holds no lock is kept as held.
 #[tokio::test(start_paused = true)]
 async fn a_tenant_kept_for_its_building_lock_is_timed_as_one_spell() {
     let node = over_budget(memory());
@@ -638,8 +638,8 @@ async fn swept_while_merging(
 /// A keep as held (§9.6): a tenant kept over the budget while its
 /// own maintenance merges it, sweep after sweep, is timed as one spell kept
 /// as held, from the first sweep that kept it to the last. The merge is
-/// held between its build and its commit, past where a stop ends it: its
-/// round holds the tenant, but not yet the building lock.
+/// held between its build and its commit, past where a stop ends it: it has
+/// planned, and holds no building lock yet.
 #[tokio::test(start_paused = true)]
 async fn a_tenant_its_merge_holds_is_timed_as_one_held_spell() {
     let (node, held, gate) = merging_held_before_commit().await;
@@ -661,7 +661,8 @@ async fn a_tenant_its_merge_holds_is_timed_as_one_held_spell() {
 }
 
 /// As above, with the merge held in its commit, under the building lock,
-/// for 150 s. That is under what the writer allows the commit's turn
+/// for 150 s: kept for the lock, which a sweep asks before whether a merge
+/// has planned. That is under what the writer allows the commit's turn
 /// before the node gives the tenant up as stuck ([`Writer::stalled`]):
 /// about 235 s on a 30 s lease, its 5 s in memory, one upload request's
 /// 187 s, 20 s on local disk and three tries to commit of 7.5 s.
@@ -685,7 +686,7 @@ async fn a_tenant_its_merge_commit_holds_under_the_lock_is_timed_as_one_held_spe
         committing.release.notify_one();
     };
     let kept = swept_while_merging(&node, held_for, release).await;
-    assert!(kept.held >= 5 && kept.building == 0, "{kept:?}");
+    assert!(kept.building >= 5 && kept.held == 0, "{kept:?}");
     let spanned = swept_from.elapsed();
     let events = node.timings().drain_events();
     let commits = took(&events, Timed::BuildingHeld(Holder::MergeCommit));
@@ -694,7 +695,7 @@ async fn a_tenant_its_merge_commit_holds_under_the_lock_is_timed_as_one_held_spe
         commits[0] >= held_for && commits[0] <= spanned,
         "the lock was not held through the keep: {commits:?}, swept over {spanned:?}"
     );
-    let spells = took(&events, Timed::Kept(KeptFor::Held));
+    let spells = took(&events, Timed::Kept(KeptFor::Building));
     assert_eq!(spells.len(), 1, "{events:?}");
     assert!(
         spells[0] >= held_for && spells[0] <= spanned,
