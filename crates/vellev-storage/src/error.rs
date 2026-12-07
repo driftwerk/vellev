@@ -34,6 +34,11 @@ pub enum StorageError {
     /// key in one request: asking again is refused again.
     #[error("{prefix} was not listed from a key: {reason}")]
     NotListed { prefix: String, reason: String },
+    /// A file fetched into its copy on local disk while it was written or
+    /// deleted, or while a write of it that the store did not answer may
+    /// still land: nothing is kept, for what the store holds is not known.
+    #[error("{key} was not kept on local disk: it was written or deleted as it was fetched")]
+    Overtaken { key: String },
     /// A fact about the backup, for whoever asked to restore from it: it
     /// lists a file that is no longer in the backup store, and cannot be
     /// restored from by a cluster that does not have the file itself.

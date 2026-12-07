@@ -155,7 +155,8 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     /// Fetch the file afresh into the store's copy of it on local disk, in
     /// place of whatever copy is there, a part at a time and never held
     /// whole in memory, and say where it lies. `None` from a store that
-    /// keeps no copies.
+    /// keeps no copies. Fails with [`StorageError::Overtaken`], keeping
+    /// nothing, if a write or delete of the file overtakes it.
     async fn fetch_local(&self, _key: &str) -> Result<Option<Local>> {
         Ok(None)
     }
@@ -2682,7 +2683,8 @@ impl Blobs for CachedBlobs {
     /// Each part is written to the copy as it comes, under a name of the
     /// copy's own until all of it is there. A disk that does not take a
     /// part in time fails the fetch: nothing is kept in memory instead. So
-    /// does a write of the file while it is fetched (see [`Marks`]).
+    /// does a write of the file while it is fetched, with
+    /// [`StorageError::Overtaken`] (see [`Marks`]).
     async fn fetch_local(&self, key: &str) -> Result<Option<Local>> {
         use futures::TryStreamExt;
         let Some(path) = self.path(key) else {
@@ -2736,9 +2738,8 @@ impl Blobs for CachedBlobs {
         // A write of the file while it was fetched may have put another: the
         // copy is not kept, and the guard removes it.
         if !fetched.await? {
-            return Err(StorageError::Blob {
+            return Err(StorageError::Overtaken {
                 key: key.to_string(),
-                source: "the file was written while it was fetched".into(),
             });
         }
         unfinished.path = None;
@@ -4462,7 +4463,10 @@ mod tests {
         cached.put(&key, frame(2)).await.unwrap();
         held.read.release.notify_one();
         let fetched = fetching.await.unwrap();
-        assert!(fetched.is_err(), "{fetched:?}");
+        assert!(
+            matches!(fetched, Err(StorageError::Overtaken { .. })),
+            "{fetched:?}"
+        );
 
         assert_eq!(cached.get(&key).await.unwrap(), frame(2));
     }
