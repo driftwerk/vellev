@@ -1284,9 +1284,9 @@ pub enum MergesEnded {
 
 /// A rows pass under way, counted in its writer's `rows_passes` until it
 /// is dropped with what it holds of the segments.
-struct RowsPassing(Arc<AtomicUsize>);
+struct RowsPassUnderWay(Arc<AtomicUsize>);
 
-impl Drop for RowsPassing {
+impl Drop for RowsPassUnderWay {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -3282,11 +3282,11 @@ impl Writer {
     }
 
     /// A rows pass counted as under way, unless the writer is being let go.
-    fn rows_passing(&self) -> Option<RowsPassing> {
+    fn rows_passing(&self) -> Option<RowsPassUnderWay> {
         let _under_way = lock(&self.merge_stop);
         (!self.merges_closed.load(Ordering::SeqCst)).then(|| {
             self.rows_passes.fetch_add(1, Ordering::SeqCst);
-            RowsPassing(self.rows_passes.clone())
+            RowsPassUnderWay(self.rows_passes.clone())
         })
     }
 
