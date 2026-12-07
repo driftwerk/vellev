@@ -1148,15 +1148,20 @@ impl Disk {
 }
 
 impl Local {
+    /// The copy at `path` on `disk`, which the store that gives it keeps.
+    pub fn new(path: PathBuf, disk: Disk) -> Self {
+        Self {
+            path,
+            disk,
+            lent: None,
+        }
+    }
+
     /// The file at `path` on `disk`, if one is there as far as the disk
     /// says in time.
     async fn on(disk: &Disk, path: PathBuf) -> Option<Self> {
         let disk = disk.clone();
-        disk.sized(&path).await.ok().map(|_| Self {
-            path,
-            disk,
-            lent: None,
-        })
+        disk.sized(&path).await.ok().map(|_| Self::new(path, disk))
     }
 }
 
@@ -2756,11 +2761,7 @@ impl Blobs for CachedBlobs {
         Ok(Some(match kept {
             true => {
                 unfinished.path = None;
-                Local {
-                    path,
-                    disk,
-                    lent: None,
-                }
+                Local::new(path, disk)
             }
             false => Local {
                 path: partial,

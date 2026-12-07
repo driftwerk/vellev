@@ -484,3 +484,15 @@ async fn a_merge_whose_copy_the_cache_cannot_keep_fails_and_changes_nothing() {
     assert!(writer.merge().await.unwrap().is_some());
     assert_eq!(segments_of(&cluster).await.len(), 1);
 }
+
+/// A store outside the crate gives a copy it keeps on local disk as one of
+/// its own does.
+#[tokio::test]
+async fn a_store_outside_the_crate_gives_a_copy_it_keeps() {
+    let (path, disk) = (
+        std::path::PathBuf::from("t/0/kept"),
+        vellev_storage::Disk::shared(),
+    );
+    let local = vellev_storage::Local::new(path.clone(), disk.clone());
+    assert_eq!(local.path, path);
+}
