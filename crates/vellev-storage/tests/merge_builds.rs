@@ -12,7 +12,7 @@ use vellev_storage::blobs::{Created, Linked};
 use vellev_storage::coordinator::{Clock, Restore};
 use vellev_storage::timings::{Holder, MergeEnd, MergePhase, Timed};
 use vellev_storage::{
-    FlushFirst, Holding, MergeBuilds, MergeGate, MergeStage, Merging, RefusalGate,
+    FlushFirst, Holding, MergeBuilds, MergeGate, MergeStage, MergesEnded, Merging, RefusalGate,
     TURN_IDLE_AT_MOST,
 };
 
@@ -2395,4 +2395,93 @@ async fn a_turn_kept_for_a_merge_is_let_go_once_its_next_attempt_may_not_merge()
         || builds.turns_free() == 1,
     )
     .await;
+}
+
+/// M7-R10, at the writer: a sweep taking the merges of a tenant none of
+/// whose merges has planned stops the one queued for a turn, once, and no
+/// merge begins on the writer after: not the one asked for next, which
+/// takes no turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taking_the_merges_of_a_writer_with_none_planned_stops_the_one_queued_and_begins_none() {
+    let builds = MergeBuilds::new(1);
+    builds.hold(Some(Holding::UntilLetGo));
+    let (one, other) = (Cluster::new().await, Cluster::new().await);
+    let first = flushed(&one, &builds, 2).await;
+    let second = flushed(&other, &builds, 2).await;
+    let building = tokio::spawn({
+        let first = first.clone();
+        async move { first.merge().await }
+    });
+    until(60, "the first merge never came to build", || {
+        builds.held() == 1
+    })
+    .await;
+    let waiting = tokio::spawn({
+        let second = second.clone();
+        async move { second.merge().await }
+    });
+    until(10, "the second merge never queued for a turn", || {
+        builds.asking() == 1
+    })
+    .await;
+    assert_eq!(
+        second.end_merges_unless_planned(),
+        MergesEnded::Ended { stopped: true },
+        "the merge queued for a turn was not stopped"
+    );
+    let given_up = within(10, "the merge queued for a turn never gave up", waiting).await;
+    assert_eq!(given_up.unwrap().unwrap(), None);
+    assert_eq!(
+        second.end_merges_unless_planned(),
+        MergesEnded::Ended { stopped: false },
+        "one merge stopped twice"
+    );
+    let taken = builds.turns_taken();
+    builds.hold(None);
+    let built = within(60, "the first merge never ended", building).await;
+    assert!(built.unwrap().unwrap().is_some());
+    let next = within(10, "a merge on a writer taken never ended", second.merge()).await;
+    assert_eq!(next.unwrap(), None, "a merge began on a writer taken");
+    assert_eq!(builds.turns_taken(), taken, "a merge took a turn");
+}
+
+/// M7-R-C, at the writer: a merge that has planned is not taken, and nothing
+/// of it is changed: it is not stopped, and commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taking_the_merges_of_a_writer_whose_merge_has_planned_changes_nothing() {
+    let builds = MergeBuilds::new(1);
+    builds.hold(Some(Holding::UntilLetGo));
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    until(60, "the merge never came to build", || builds.held() == 1).await;
+    assert_eq!(writer.end_merges_unless_planned(), MergesEnded::Planned);
+    assert_eq!(builds.draining(), 0, "the merge planned was stopped");
+    builds.hold(None);
+    let merged = within(60, "the merge never ended", merging).await;
+    assert!(merged.unwrap().unwrap().is_some(), "the merge was lost");
+}
+
+/// M7-R-B: a merge stopped between its plan and its mark is dropped there,
+/// and was never reckoned: it adds nothing to what merges may hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_stopped_before_it_is_marked_planned_reckons_nothing() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let gate = writer.hold_merges_at_plan();
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    within(60, "the merge never planned", gate.reached.notified()).await;
+    writer.stop_merges();
+    gate.release.notify_one();
+    let ended = within(60, "the merge never ended", merging).await;
+    assert_eq!(ended.unwrap().unwrap(), None);
+    assert_eq!(builds.largest_reckoned(), 0, "a merge stopped was reckoned");
+    assert_eq!(builds.draining(), 0);
 }

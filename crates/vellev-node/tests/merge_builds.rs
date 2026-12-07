@@ -706,7 +706,7 @@ async fn a_tenant_nothing_holds_any_more_has_its_merge_stopped() {
     .await;
 }
 
-/// M7-R6, on the idle path, and so for as long as a round keeps its tenant:
+/// M7-R6, on the idle path, and so for as long as a merge that has planned keeps its tenant:
 /// a tenant unused for longer than the node keeps one, with its merge
 /// building, is kept until the merge ends, and let go at a sweep after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

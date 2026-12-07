@@ -26,8 +26,8 @@ use vellev_storage::coordinator::{
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
 use vellev_storage::{
-    Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds, Mutation, Receipt,
-    State, Stop, StorageError, Transfers, Unembedded, Vectorize, Writer, MERGE_BUILDS,
+    Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds, MergesEnded, Mutation,
+    Receipt, State, Stop, StorageError, Transfers, Unembedded, Vectorize, Writer, MERGE_BUILDS,
 };
 
 mod backing;
@@ -672,8 +672,7 @@ pub struct Tenant {
 
 /// What a tenant's tasks work on. Its flush task and its maintenance each
 /// upgrade a `Weak` of this for a flush or a round and hold no [`Tenant`], so
-/// that dropping the tenant ends them, wherever they are. What ends a restore
-/// holds this as well.
+/// that dropping the tenant ends them, wherever they are.
 #[derive(Debug)]
 struct TenantWork {
     id: TenantId,
@@ -1002,6 +1001,13 @@ impl Tenant {
         self.work.writer.hold_merges_before_commit()
     }
 
+    /// Hold the tenant's merges as they have planned, holding its building
+    /// lock, until let go. For tests.
+    #[doc(hidden)]
+    pub fn hold_merges_at_plan(&self) -> Arc<vellev_storage::MergeGate> {
+        self.work.writer.hold_merges_at_plan()
+    }
+
     /// Stop the tenant's merges, as a sweep does. For tests.
     #[doc(hidden)]
     pub fn stop_merges(&self) {
@@ -1225,14 +1231,6 @@ impl Tenant {
         Ok(cleaned.unwrap_or(0))
     }
 
-    /// Whether nothing holds the tenant's work but the tenant: no round of
-    /// its maintenance is under way, no flush of its flush task, nor is a
-    /// restore ending. Neither task holds a [`Tenant`], so only this says
-    /// so. A round or a flush under way keeps its tenant from a sweep.
-    fn between_rounds(&self) -> bool {
-        Arc::strong_count(&self.work) == 1
-    }
-
     /// The generation of the lease this node writes the tenant under.
     pub(crate) fn generation(&self) -> Generation {
         self.work.writer.lease().generation
@@ -1329,11 +1327,13 @@ impl Tenant {
         // task above wherever it is: so a task of its own, which neither
         // reaches, sees it end, and only then loses the hold if the
         // restore closed the writer, which is gone for good.
-        let work = self.work.clone();
+        // Holding the tenant, not only its work: a sweep reads the tenant's
+        // holders, and must find the restore's until the hold is lost.
+        let tenant = self.clone();
         let ended = tokio::spawn(async move {
             let ended = restoring.await;
-            if work.writer.is_closed() {
-                work.hold.lose(Lost::Lease);
+            if tenant.work.writer.is_closed() {
+                tenant.work.hold.lose(Lost::Lease);
             }
             ended.map(|(restored, _ending)| restored)
         });
@@ -1960,10 +1960,12 @@ struct Taken {
 
 impl Taken {
     /// Take `held` out of `open` if it is still the one held and nobody but
-    /// the node and this sweep has it, nor is opening it, nor is in a round
-    /// of its tasks, and its building lock is free; else keep it, for a later
-    /// sweep to look at, as a sweep waits on no lock of a tenant's. Counted
-    /// as taken out for the budget, or for being idle.
+    /// the node and this sweep has it, nor is opening it, its building lock
+    /// is free and no merge of its has planned; else keep it, for a later
+    /// sweep to look at, as a sweep waits on no lock of a tenant's. A tenant
+    /// taken has no merge begin on it from then on, and the one queued for a
+    /// turn is stopped and counted here. Counted as taken out for the
+    /// budget, or for being idle.
     fn take(&mut self, open: &mut Open, held: &Held, for_budget: bool) {
         if !self.taken(open, held, for_budget) {
             return;
@@ -1983,19 +1985,31 @@ impl Taken {
                     .get(&held.id)
                     .is_some_and(|now| Arc::ptr_eq(now, opening));
                 let unheld = Arc::strong_count(opening) == 2 && Arc::strong_count(tenant) == 2;
-                let free_of_others = same && unheld && tenant.between_rounds();
-                // The lock last: once taken, it is held.
+                let free_of_others = same && unheld;
+                // The lock before what is asked of the merges: a merge
+                // sets its mark only holding it, so that a sweep that holds
+                // it sees every plan made.
                 let building = free_of_others
                     .then_some(tenant)
                     .and_then(|tenant| tenant.work.writer.building_if_free());
+                let mut planned = false;
                 if let Some(building) = building {
-                    open.tenants.remove(&held.id);
-                    let tenant = tenant.clone();
-                    self.going.push(Going { tenant, building });
-                    self.freed += held.size;
-                    return true;
-                } else if same {
-                    let why = match free_of_others {
+                    match tenant.work.writer.end_merges_unless_planned() {
+                        MergesEnded::Ended { stopped } => {
+                            if stopped {
+                                tenant.work.hold.stops.count(Lost::LetGo);
+                            }
+                            open.tenants.remove(&held.id);
+                            let tenant = tenant.clone();
+                            self.going.push(Going { tenant, building });
+                            self.freed += held.size;
+                            return true;
+                        }
+                        MergesEnded::Planned => planned = true,
+                    }
+                }
+                if same {
+                    let why = match free_of_others && !planned {
                         true => KeptFor::Building,
                         false => KeptFor::Held,
                     };
@@ -2253,8 +2267,8 @@ pub struct LetGo {
 /// for the first reason found, in the order a sweep looks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeptBySweeps {
-    /// Held by something else, as a request, a round of its maintenance
-    /// or a restore is: looked at first.
+    /// Held by something else, as a request or a restore is, or with a
+    /// merge that has planned: looked at first.
     pub held: u64,
     /// With its building lock busy, nothing else holding it.
     pub building: u64,
@@ -2562,7 +2576,8 @@ impl Node {
 
     /// How many tenants sweeps chose to let go, for being idle or for the
     /// memory budget, but found something else holding, as a request or a
-    /// merge does, or with their building lock busy: let go at a later round.
+    /// restore does, or a merge that has planned, or with their building
+    /// lock busy: let go at a later round.
     pub fn tenants_kept_by_sweeps(&self) -> u64 {
         let KeptBySweeps { held, building } = self.kept_by_sweeps();
         held + building
@@ -3087,7 +3102,7 @@ impl Inner {
     /// runs out.
     ///
     /// Over the budget, a tenant chosen that something else holds, as a
-    /// request or its maintenance does while it merges, has its merge
+    /// request does, or that has a merge planned, has its merge
     /// stopped, and is let go at a later round, once its build has ended
     /// and nothing else holds it. What a stopped merge was reckoned to hold
     /// counts against the budget until its work has ended (merge note,
