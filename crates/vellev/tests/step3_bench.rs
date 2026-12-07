@@ -3178,6 +3178,7 @@ async fn arm(bench: Bench, running: Running) {
             stopped.await.ok();
             vellev::server::Stopping::at_once(Duration::from_secs(60))
         },
+        std::future::pending(),
         async {},
     ));
     app.start(node.clone());

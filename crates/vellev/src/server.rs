@@ -12,6 +12,7 @@ use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use futures::FutureExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
@@ -420,18 +421,11 @@ async fn closing(Shared(app): Shared<App>, request: Request, next: Next) -> Resp
 /// hands its tenants over: the shortest `Retry-After` there is.
 const HANDING_OVER_RETRY: Duration = Duration::from_secs(1);
 
-/// The paths a node answers whatever it is doing: whether it is ready and
-/// what it serves.
-const ALWAYS_ANSWERED: [&str; 3] = ["/health/live", "/health/ready", "/openapi.json"];
-
-/// Once the node has begun to hand over, refuse each new request but those
-/// for [`ALWAYS_ANSWERED`], saying when to ask again; and cut any that is
-/// still open when the node has waited as long as it means to, as one that
-/// may or may not have been done.
+/// Once the node has begun to hand over, refuse each new request to the
+/// API, saying when to ask again; and cut any that is still open when the
+/// node has waited as long as it means to, as one that may or may not have
+/// been done.
 async fn admitting(Shared(app): Shared<App>, request: Request, next: Next) -> Response {
-    if ALWAYS_ANSWERED.contains(&request.uri().path()) {
-        return next.run(request).await;
-    }
     let Some(_admitted) = app.admission.admit() else {
         return ApiError::unavailable("the node is stopping")
             .after(HANDING_OVER_RETRY)
@@ -793,6 +787,7 @@ pub fn router(app: App) -> Router {
                 .route_layer(from_fn_with_state(app.clone(), forwarded))
                 .route_layer(from_fn_with_state(app.clone(), served))
                 .route_layer(from_fn_with_state(app.clone(), authorized))
+                .route_layer(from_fn_with_state(app.clone(), admitting))
                 .route_layer(from_fn_with_state(app.clone(), metrics::timing)),
         )
         .route("/health/live", get(live))
@@ -809,7 +804,6 @@ pub fn router(app: App) -> Router {
             )
         })
         .layer(body)
-        .layer(from_fn_with_state(app.clone(), admitting))
         .layer(from_fn_with_state(app.clone(), closing))
         .with_state(app)
 }
@@ -834,29 +828,47 @@ impl Stopping {
 
 /// Serve until `stop` resolves with how to stop, then hand over:
 /// 1. report not ready, and serve on for [`Stopping::delay`];
-/// 2. refuse every new request, and wait for those admitted to end, for at
+/// 2. refuse every new request to the API, have `settled` end and the
+///    node stop warming, and wait for the requests admitted to end, for at
 ///    most [`Stopping::drain`], past which they are cut and waited for as
 ///    long again;
-/// 3. have `settled` end, and then the node give up its tenants, so that
-///    another may take them up while this still answers;
+/// 3. have the node give up its tenants, so that another may take them up
+///    while this still answers;
 /// 4. close the port, and wait for the connections to end for at most
 ///    [`Stopping::drain`], past which they are left.
+///
+/// Once `hurry` resolves, what is open is cut and the waits that remain
+/// end at once; giving up the tenants is not cut short.
 pub async fn serve(
     listener: TcpListener,
     app: App,
     stop: impl Future<Output = Stopping> + Send + 'static,
+    hurry: impl Future<Output = ()> + Send + 'static,
     settled: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let settled = settled.shared();
+    let hurried = async move {
+        hurry.await;
+        tracing::warn!("asked again to stop: cutting what is open and handing over at once");
+    }
+    .shared();
     let (close, closed) = tokio::sync::oneshot::channel::<()>();
     let drained = {
-        let app = app.clone();
+        let (app, settled, hurried) = (app.clone(), settled.clone(), hurried.clone());
         async move {
             let stopping = stop.await;
             tracing::info!(delay = ?stopping.delay, "stopping: not ready, still serving");
             app.stopping();
-            tokio::time::sleep(stopping.delay).await;
+            unless(hurried.clone(), tokio::time::sleep(stopping.delay)).await;
             app.admission.drain();
-            app.admission.emptied(stopping.drain).await;
+            settled.await;
+            if let Some(node) = app.started() {
+                node.stop_warming().await;
+            }
+            let emptied = app.admission.emptied(stopping.drain);
+            if unless(hurried, emptied).await.is_none() {
+                app.admission.cut();
+            }
             stopping.drain
         }
     };
@@ -878,8 +890,21 @@ pub async fn serve(
         Err(served) => served,
         Ok(drain) => {
             let _ = close.send(());
-            tokio::time::timeout(drain, server).await.unwrap_or(Ok(()))
+            let closing = tokio::time::timeout(drain, server);
+            unless(hurried, closing)
+                .await
+                .and_then(Result::ok)
+                .unwrap_or(Ok(()))
         }
+    }
+}
+
+/// What `wait` ends with, unless `hurried` resolves first.
+async fn unless<T>(hurried: impl Future<Output = ()>, wait: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = hurried => None,
+        done = wait => Some(done),
     }
 }
 

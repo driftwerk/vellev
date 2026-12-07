@@ -4276,6 +4276,7 @@ dependencies = [
  "chrono",
  "clap",
  "eyre",
+ "futures",
  "http-body-util",
  "jsonwebtoken",
  "libc",

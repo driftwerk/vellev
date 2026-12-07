@@ -7,7 +7,7 @@ use object_store::memory::InMemory;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use vellev::identity::IdentityKeys;
 pub use vellev::memory::MemoryFiles;
 use vellev::server::{App, Limits, Stopping};
@@ -315,10 +315,13 @@ impl Cluster {
                 .trusting(IdentityKeys::parse(trusted).unwrap()),
         );
         let (stop, stopped) = oneshot::channel::<Stopping>();
+        let hurry = Arc::new(Notify::new());
+        let hurried = hurry.clone();
         let served = tokio::spawn(vellev::server::serve(
             listener,
             app.clone(),
             async { stopped.await.unwrap_or(Stopping::at_once(STOP_WITHIN)) },
+            async move { hurried.notified().await },
             async {},
         ));
         Served {
@@ -330,6 +333,7 @@ impl Cluster {
             node,
             app,
             stop: Some(stop),
+            hurry,
             served: Some(served),
         }
     }
@@ -341,6 +345,7 @@ pub struct Served {
     pub node: Arc<Node>,
     pub app: App,
     stop: Option<oneshot::Sender<Stopping>>,
+    hurry: Arc<Notify>,
     served: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
@@ -441,6 +446,12 @@ impl Served {
         let _ = self.stop.take().unwrap().send(Stopping::at_once(drain));
         self.served.take().unwrap().await.unwrap().unwrap();
     }
+
+    /// Stop the node, and at once ask it again, as a second signal does.
+    pub async fn stop_twice(self) {
+        self.hurry.notify_one();
+        self.stop().await;
+    }
 }
 
 /// An embedding endpoint that speaks as OpenAI does and serves only a
@@ -474,6 +485,22 @@ pub async fn keyed_embedding_server(key: &'static str) -> String {
 }
 
 pub const NOTES: &str = "/v1/tenants/acme/collections/notes";
+
+/// The value of the sample `name{labels}`, the labels given in the order
+/// the node writes them; `None` if it has no such sample.
+pub fn sample(text: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    let labels: Vec<String> = labels
+        .iter()
+        .map(|(label, value)| format!("{label}=\"{value}\""))
+        .collect();
+    let wanted = match labels.is_empty() {
+        true => format!("{name} "),
+        false => format!("{name}{{{}}} ", labels.join(",")),
+    };
+    text.lines()
+        .find_map(|line| line.strip_prefix(&wanted))
+        .map(|value| value.trim().parse().unwrap())
+}
 
 /// The collection's schema, embedding as given.
 pub fn notes(embedding: Value) -> Value {
