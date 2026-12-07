@@ -485,14 +485,44 @@ async fn a_merge_whose_copy_the_cache_cannot_keep_fails_and_changes_nothing() {
     assert_eq!(segments_of(&cluster).await.len(), 1);
 }
 
-/// A store outside the crate gives a copy it keeps on local disk as one of
-/// its own does.
+/// A store outside the crate that keeps a copy of each file on local disk.
+#[derive(Debug)]
+struct Kept(std::path::PathBuf);
+
+#[async_trait]
+impl Blobs for Kept {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        std::fs::write(self.0.join(key), bytes).unwrap();
+        Ok(())
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        Ok(std::fs::read(self.0.join(key)).unwrap().into())
+    }
+    async fn list(&self, _prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        Ok(Vec::new())
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        std::fs::remove_file(self.0.join(key)).unwrap();
+        Ok(())
+    }
+    async fn fetch_local(&self, key: &str) -> vellev_storage::Result<Option<Local>> {
+        let disk = vellev_storage::Disk::shared().clone();
+        Ok(Some(Local::new(self.0.join(key), disk)))
+    }
+}
+
+/// A store outside the crate gives a copy it keeps on local disk, which
+/// stays there once whoever was given it lets it go.
 #[tokio::test]
 async fn a_store_outside_the_crate_gives_a_copy_it_keeps() {
-    let (path, disk) = (
-        std::path::PathBuf::from("t/0/kept"),
-        vellev_storage::Disk::shared(),
-    );
-    let local = vellev_storage::Local::new(path.clone(), disk.clone());
-    assert_eq!(local.path, path);
+    let dir = tempfile::tempdir().unwrap();
+    let kept: Arc<dyn Blobs> = Arc::new(Kept(dir.path().to_path_buf()));
+    kept.put("kept", Bytes::from_static(b"kept")).await.unwrap();
+
+    let local = kept.fetch_local("kept").await.unwrap().expect("a copy");
+    assert_eq!(std::fs::read(&local.path).unwrap(), b"kept");
+    let path = local.path.clone();
+    drop((local.clone(), local));
+    tokio::task::yield_now().await;
+    assert!(path.exists(), "kept");
 }

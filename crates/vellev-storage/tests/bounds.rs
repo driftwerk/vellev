@@ -682,7 +682,7 @@ async fn a_store_that_does_not_say_how_refuses_a_file_put_a_part_at_a_time() {
     });
     let refused = bare.put_parts("file", untouched.boxed()).await;
     assert!(
-        matches!(&refused, Err(StorageError::Blob { key, .. }) if key == "file"),
+        matches!(&refused, Err(StorageError::Unsent { key, .. }) if key == "file"),
         "{refused:?}"
     );
     assert_eq!(inner.list("").await.unwrap(), []);

@@ -276,8 +276,8 @@ pub async fn creates_only_once(blobs: &dyn Blobs, key: &str) -> Result<()> {
 
 /// A copy of a file on local disk: where it lies, and the disk it lies on,
 /// by which whatever reads it there is run and given up. One lent by
-/// [`Blobs::fetch_local`] is unlinked once the last clone of this goes: its
-/// space is freed once nothing maps it either.
+/// [`Blobs::fetch_local`] is unlinked once the last clone of this goes, at
+/// the latest: its space is freed once nothing maps it either.
 #[derive(Debug, Clone)]
 pub struct Local {
     pub path: PathBuf,
@@ -4496,6 +4496,7 @@ mod tests {
         assert_eq!(std::fs::read(&lent.path).unwrap(), frame(1));
 
         let copy = cached.local(&key).await.unwrap().expect("the put's copy");
+        assert_ne!(lent.path, copy.path);
         assert_eq!(std::fs::read(&copy.path).unwrap(), frame(2));
     }
 
