@@ -147,9 +147,9 @@ pub trait Blobs: fmt::Debug + Send + Sync {
         key: &str,
         _parts: futures::stream::BoxStream<'_, Result<Bytes>>,
     ) -> Result<()> {
-        Err(StorageError::Blob {
+        Err(StorageError::Unsent {
             key: key.to_string(),
-            source: "this store takes no file a part at a time".into(),
+            reason: "this store takes no file a part at a time".into(),
         })
     }
     /// Fetch the file afresh into the store's copy of it on local disk, in
@@ -1261,13 +1261,12 @@ impl ObjectBlobs {
     /// does not is refused before any of it does.
     fn fits(&self, key: &str, bytes: usize) -> Result<()> {
         if self.transfers.parts(bytes) > MOST_PARTS {
-            return Err(StorageError::Blob {
+            return Err(StorageError::Unsent {
                 key: key.to_string(),
-                source: format!(
+                reason: format!(
                     "{bytes} bytes need more than {MOST_PARTS} parts of {}",
                     self.transfers.part_bytes
-                )
-                .into(),
+                ),
             });
         }
         Ok(())
@@ -1704,9 +1703,9 @@ impl Blobs for ObjectBlobs {
         // What has come and not gone up, no more than a part of it, and
         // how many parts have.
         let (mut held, mut holding, mut sent) = (Vec::new(), 0, 0);
-        let too_many = || StorageError::Blob {
+        let too_many = || StorageError::Unsent {
             key: key.to_string(),
-            source: format!("more than {MOST_PARTS} parts of {part} bytes came").into(),
+            reason: format!("more than {MOST_PARTS} parts of {part} bytes came"),
         };
         let uploaded = async {
             while let Some(mut came) = parts.try_next().await? {
@@ -1949,7 +1948,8 @@ impl Marks {
     /// `write`, a put or delete of the key sent to the store, which may land
     /// as late as `within` after it fails or is given up: the key is under
     /// way for that long after, on a task of its own, or ends at once where
-    /// there is no runtime to wait on.
+    /// there is no runtime to wait on. A write refused before it was sent
+    /// ([`StorageError::Unsent`]) lands nothing, and is answered.
     async fn landed<T>(
         self: &Arc<Self>,
         key: &str,
@@ -1961,7 +1961,7 @@ impl Marks {
             within,
         };
         let answer = write.await;
-        if answer.is_ok() {
+        if matches!(answer, Ok(_) | Err(StorageError::Unsent { .. })) {
             landing.tracked = None;
         }
         answer
@@ -4794,6 +4794,28 @@ mod tests {
 
         marks.landed(&key, within, async { Ok(()) }).await.unwrap();
         assert!(!marks.track(&key).install().moved(0), "answered");
+        assert!(marks.entries().is_empty());
+    }
+
+    /// A write refused before anything was sent holds its key under way not
+    /// at all, as a store refuses a file too large for it.
+    #[tokio::test]
+    async fn a_write_refused_before_it_was_sent_is_not_under_way() {
+        let transfers = Transfers {
+            part_bytes: 1,
+            ..Transfers::default()
+        };
+        let store = ObjectBlobs::new(Arc::new(InMemory::new())).transferring(transfers);
+        let marks = Arc::new(Marks::default());
+        let key = vectors(1);
+        let too_large = Bytes::from(vec![0; MOST_PARTS + 1]);
+        let put = store.put(&key, too_large);
+        let refused = marks.landed(&key, store.lands_within(), put).await;
+        assert!(
+            matches!(refused, Err(StorageError::Unsent { .. })),
+            "{refused:?}"
+        );
+        assert!(!marks.track(&key).install().moved(0));
         assert!(marks.entries().is_empty());
     }
 
