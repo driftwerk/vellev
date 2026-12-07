@@ -39,7 +39,7 @@ mod passes {
         /// Looking for any bit set but a sign.
         pub zero_looks: usize,
         /// Of `dot` and `squared_l2`: a cosine score through a `Scorer` makes
-        /// none, as `unit` and `measurable` do.
+        /// none; `unit` and `measurable` make them.
         pub plain: usize,
     }
 
@@ -1678,7 +1678,8 @@ mod tests {
 
     /// Scoring by the inner product or by squared distance is one pass of
     /// its own and no more, and a scorer for either takes its query's
-    /// measure with one pass in `f32`.
+    /// measure with one pass in `f32`. Ordinary rows only: neither has a
+    /// path of its own for a zero, huge, tiny or non-finite row.
     #[test]
     fn scoring_by_inner_product_or_distance_makes_one_pass() {
         let mut random = Random(61);
