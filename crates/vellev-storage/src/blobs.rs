@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1858,13 +1858,15 @@ pub struct CachedBlobs {
 /// not be.
 ///
 /// A read takes its key's count before it asks the store, and keeps what it
-/// read only while the count is still that. A write adds one once the store
-/// has answered it, and a count moved from what the write took before it
+/// read only while the count is still that. A write counts itself before it
+/// asks the disk to change the copy (a delete also before it asks the store,
+/// and when it ends), and a count moved from what the write took before it
 /// asked the store tells it that another write was in step with it, so that
-/// the store may hold the other's file and not its own. The look at the
-/// count and the change of the copy it decides are made with the stripe's
-/// lock held, which is only ever taken on a disk thread and only for a
-/// rename or a removal: the count is taken without it.
+/// the store may hold the other's file and not its own. A write of one key
+/// so takes away the copy of another on its stripe when it installs. The
+/// look at the count and the change of the copy it decides are made with the
+/// stripe's lock held, which is only ever taken on a disk thread and only
+/// for a look and a rename or a removal: the count is taken without it.
 ///
 /// The copy is also changed, without the count, by `link_local`,
 /// `forget_local`, and the removal of a damaged entry. Another process on
@@ -1874,14 +1876,18 @@ pub struct CachedBlobs {
 #[derive(Debug)]
 struct Marks(Vec<Stripe>);
 
+/// The writes counted, in the low bits of a stripe's state, and above them
+/// how many deletes of keys on the stripe are under way, while any is no
+/// read keeps what it read. They are one word so that one load tells both,
+/// and the end of a delete counts it and ends it in one step.
 #[derive(Debug, Default)]
 struct Stripe {
-    count: AtomicU64,
-    /// How many deletes of keys on this stripe are under
-    /// way: while any is, no read keeps what it read.
-    writing: AtomicUsize,
+    state: AtomicU64,
     install: std::sync::Mutex<()>,
 }
+
+const COUNTED: u64 = (1 << 48) - 1;
+const UNDER_WAY: u64 = 1 << 48;
 
 /// A delete under way (see [`Marks::writing`]).
 struct Writing {
@@ -1891,11 +1897,11 @@ struct Writing {
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        self.marks.count_a_write(&self.key);
+        let ended_and_counted = 1u64.wrapping_sub(UNDER_WAY);
         self.marks
             .stripe(&self.key)
-            .writing
-            .fetch_sub(1, Ordering::SeqCst);
+            .state
+            .fetch_add(ended_and_counted, Ordering::SeqCst);
     }
 }
 
@@ -1910,8 +1916,8 @@ impl Installing<'_> {
     /// since a read's `seen`, or since a write's own count, which is `seen`
     /// and one; or a delete is under way.
     fn moved(&self, expected: u64) -> bool {
-        self.stripe.count.load(Ordering::SeqCst) != expected
-            || self.stripe.writing.load(Ordering::SeqCst) != 0
+        let state = self.stripe.state.load(Ordering::SeqCst);
+        state & COUNTED != expected || state >= UNDER_WAY
     }
 }
 
@@ -1937,13 +1943,15 @@ impl Marks {
 
     /// The key's count, to be taken before the store is asked.
     fn seen(&self, key: &str) -> u64 {
-        self.stripe(key).count.load(Ordering::SeqCst)
+        self.stripe(key).state.load(Ordering::SeqCst) & COUNTED
     }
 
     /// A delete of the key under way, for as long as the
     /// guard is held: its drop counts the write, by whatever end it comes to.
     fn writing(self: &Arc<Self>, key: &str) -> Writing {
-        self.stripe(key).writing.fetch_add(1, Ordering::SeqCst);
+        self.stripe(key)
+            .state
+            .fetch_add(UNDER_WAY, Ordering::SeqCst);
         Writing {
             marks: self.clone(),
             key: key.to_string(),
@@ -1953,7 +1961,7 @@ impl Marks {
     /// Count a write of the key, on whatever thread, as it cannot fail:
     /// reads that began before no longer keep what they read.
     fn count_a_write(&self, key: &str) {
-        self.stripe(key).count.fetch_add(1, Ordering::SeqCst);
+        self.stripe(key).state.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The key's stripe, locked: for a disk thread, and not for long.
@@ -2225,7 +2233,9 @@ impl CachedBlobs {
     /// write has moved it since, the spill is not taken up and the copy
     /// there is taken away: the store may hold the other's file. A caller
     /// that stops waiting before the step has begun has the copy forgotten,
-    /// for the step never runs; one that stops after leaves it to the step.
+    /// for the step never runs; one that stops after leaves it to the step,
+    /// which, given up before its rename, takes away whatever copy there is:
+    /// a later one is fetched again.
     async fn take_up(&self, key: &str, spill: Arc<Spill>, seen: u64) -> bool {
         let Some(path) = self.path(key) else {
             return true;
@@ -2251,8 +2261,6 @@ impl CachedBlobs {
             let gone = || std::io::Error::other("taking the spill up was given up");
             // The store holds this write's file: whatever copy there is is
             // taken away, unless it is the file's own that is put there.
-            let installing = marks.install(&counted);
-            let moved = installing.moved(seen + 1);
             let away = || {
                 crate::column::forget_summed(&path);
                 match std::fs::remove_file(&path) {
@@ -2260,17 +2268,19 @@ impl CachedBlobs {
                     _ => Ok(()),
                 }
             };
-            let Some(parent) = path.parent() else {
+            let created = path
+                .parent()
+                .ok_or_else(|| std::io::Error::other("cache path has no parent"))
+                .and_then(std::fs::create_dir_all);
+            let installing = marks.install(&counted);
+            let moved = installing.moved(seen + 1);
+            if let Err(error) = created {
                 let _ = away();
-                return Err(std::io::Error::other("cache path has no parent"));
-            };
+                return Err(error);
+            }
             if moved {
                 // Left to go with the spill.
                 return away();
-            }
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                let _ = away();
-                return Err(error);
             }
             if given_up() {
                 let _ = away();
@@ -4051,6 +4061,26 @@ mod tests {
         );
     }
 
+    /// A delete under way moves every read; its end counts the write once,
+    /// and ends the delete, in one step.
+    #[test]
+    fn a_delete_under_way_moves_every_read_and_its_end_counts_it_once() {
+        let marks = Arc::new(Marks::default());
+        let key = vectors(1);
+        let before = marks.seen(&key);
+        let writing = marks.writing(&key);
+        assert!(marks.install(&key).moved(before), "under way");
+        let during = marks.seen(&key);
+        assert!(
+            marks.install(&key).moved(during),
+            "under way, and nothing counted since"
+        );
+        drop(writing);
+        assert_eq!(marks.seen(&key), during + 1);
+        assert!(marks.install(&key).moved(during), "ended: counted");
+        assert!(!marks.install(&key).moved(during + 1), "quiet again");
+    }
+
     /// A read that has its answer while the delete is still under way, and
     /// so would keep a copy of a file that is then deleted, keeps none.
     #[tokio::test]
@@ -4078,9 +4108,9 @@ mod tests {
         );
     }
 
-    /// The cache's part of a delete goes on when the caller stops waiting for
-    /// it once the store has deleted the file: a read that began before may
-    /// not keep a copy of it.
+    /// A delete that the caller stops waiting for once the store has deleted
+    /// the file still counts its write, as it ends: a read that began meanwhile
+    /// keeps no copy of the file.
     #[tokio::test]
     async fn a_delete_given_up_once_the_store_has_deleted_leaves_no_copy_of_a_read() {
         let (_dir, held, cached) = held_cache();
@@ -4102,14 +4132,11 @@ mod tests {
         held.read.release.notify_one();
         reader.await.unwrap().unwrap();
 
-        // The forgetting that a given up delete leaves is on a task of its own.
-        let gone = async {
-            while cached.get(&key).await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        let waited = tokio::time::timeout(Duration::from_secs(5), gone).await;
-        assert!(waited.is_ok(), "the copy of a deleted file is still served");
+        let read = cached.get(&key).await;
+        assert!(
+            matches!(read, Err(StorageError::Missing { .. })),
+            "{read:?}"
+        );
     }
 
     /// A put given up once the store has it: a read that began before it keeps
