@@ -78,7 +78,7 @@ mod passes {
         };
     }
 
-    thread_local!(static MADE: Cell<Made> = const { Cell::new(Made { narrow: 0, wide: 0, zero_looks: 0, plain: 0 }) });
+    thread_local!(static MADE: Cell<Made> = const { Cell::new(Made::NONE) });
 
     pub(crate) fn note(change: impl FnOnce(&mut Made)) {
         MADE.with(|made| {
@@ -123,14 +123,6 @@ fn dot_and_norm(a: &[f32], b: &[f32]) -> (f32, f32) {
     f32s::chosen().dot_and_norm(a, b)
 }
 
-/// What the sums over `f32` vectors are made with on this machine: for the
-/// `score_cost` example, which says it to the guard that counts its
-/// instructions. Not for use.
-#[doc(hidden)]
-pub fn scoring_way() -> &'static str {
-    f32s::chosen().name
-}
-
 /// The sums over `f32` vectors every distance is made of, in each way this
 /// machine can run them, every way giving the portable way's result to the
 /// last bit: each lane multiplies, then adds, rounding after each as the
@@ -142,6 +134,8 @@ pub(crate) mod f32s {
     /// A way of making the three sums.
     #[derive(Clone, Copy)]
     pub(crate) struct Way {
+        /// What the rules call it.
+        #[cfg_attr(not(test), allow(dead_code))]
         pub name: &'static str,
         dot: fn(&[f32], &[f32]) -> f32,
         squared_l2: fn(&[f32], &[f32]) -> f32,
@@ -402,12 +396,28 @@ pub(crate) fn unit(vector: &[f32]) -> Option<Vec<f32>> {
 /// farthest; vectors no longer than a collection accepts never produce one.
 #[derive(Debug, Clone)]
 pub struct Scorer<'q> {
-    metric: Distance,
     query: &'q [f32],
-    /// What a cosine is worked out from on the query's side.
-    measure: Measure,
+    kind: Kind,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Cosine(Measure),
+    Dot,
+    L2,
+}
+
+impl Kind {
+    fn metric(self) -> Distance {
+        match self {
+            Self::Cosine(_) => Distance::Cosine,
+            Self::Dot => Distance::Dot,
+            Self::L2 => Distance::L2,
+        }
+    }
+}
+
+/// What a cosine is worked out from on the query's side.
 #[derive(Debug, Clone, Copy)]
 enum Measure {
     /// The query's squared length, a normal `f32`.
@@ -416,8 +426,6 @@ enum Measure {
     Wide(f64),
     /// The query has no direction.
     Directionless,
-    /// The metric does not use the query's measure.
-    Unused,
 }
 
 /// The cosine of the angle between two vectors with the inner product
@@ -445,15 +453,12 @@ impl Measure {
 
 impl<'q> Scorer<'q> {
     pub fn new(metric: Distance, query: &'q [f32]) -> Self {
-        let measure = match metric {
-            Distance::Cosine => Measure::of(query),
-            Distance::Dot | Distance::L2 => Measure::Unused,
+        let kind = match metric {
+            Distance::Cosine => Kind::Cosine(Measure::of(query)),
+            Distance::Dot => Kind::Dot,
+            Distance::L2 => Kind::L2,
         };
-        Self {
-            metric,
-            query,
-            measure,
-        }
+        Self { query, kind }
     }
 
     /// The cosine of the angle between the query, of the squared length
@@ -475,9 +480,9 @@ impl<'q> Scorer<'q> {
     }
 
     pub fn distance(&self, vector: &[f32]) -> f32 {
-        match self.metric {
-            Distance::Cosine => {
-                let cosine = match self.measure {
+        match self.kind {
+            Kind::Cosine(measure) => {
+                let cosine = match measure {
                     Measure::Squared(query) => {
                         // Straight from the squares where the row's is a
                         // normal `f32` too, as nearly every one is.
@@ -489,18 +494,17 @@ impl<'q> Scorer<'q> {
                     }
                     Measure::Wide(query) => self.wide_cosine(query, vector),
                     Measure::Directionless => None,
-                    Measure::Unused => unreachable!("only a cosine scorer scores by cosine"),
                 };
                 cosine.map_or(1.0, |cosine| 1.0 - cosine.clamp(-1.0, 1.0))
             }
-            Distance::Dot => or_farthest(-dot(self.query, vector)),
-            Distance::L2 => or_farthest(squared_l2(self.query, vector)),
+            Kind::Dot => or_farthest(-dot(self.query, vector)),
+            Kind::L2 => or_farthest(squared_l2(self.query, vector)),
         }
     }
 
     /// See [`certainty`].
     pub fn certainty(&self, distance: f32) -> Option<f32> {
-        certainty(self.metric, distance)
+        certainty(self.kind.metric(), distance)
     }
 }
 
