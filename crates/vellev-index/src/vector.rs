@@ -1617,8 +1617,8 @@ mod tests {
             };
             assert_eq!(made, wide_only, "a row against a wide query");
         }
-        // A row with a value that is not finite is looked at and summed once
-        // in `f64`, which finds its square is not finite.
+        // A row that is not finite, or too short for an `f32` square, is
+        // looked at and summed once in `f64`, after its `f32` pass.
         let normal = Scorer::new(Distance::Cosine, &query);
         for odd in [f32::INFINITY, f32::NAN, 1e-42] {
             let row = vec![odd; 768];
