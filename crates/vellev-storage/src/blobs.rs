@@ -4712,9 +4712,9 @@ mod tests {
         }
     }
 
-    /// A put given up and put again, as a restore tried again puts its
-    /// copies, may still be overtaken by the first: a fetch of the file then
-    /// lends what it fetched to its caller alone, and keeps no copy.
+    /// A put given up and put again may still be overtaken by the first: a
+    /// fetch of the file then lends what it fetched to its caller alone, and
+    /// keeps no copy.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_fetch_while_a_write_may_land_lends_what_it_fetched_and_keeps_no_copy() {
