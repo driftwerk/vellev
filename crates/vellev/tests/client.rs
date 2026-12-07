@@ -1427,7 +1427,16 @@ async fn a_node_stops_warming_as_it_begins_to_hand_over() {
 async fn a_node_answers_new_connections_while_it_gives_up_its_tenants() {
     let cluster = Cluster::new();
     let releasing = releasing::Releasing::to(&cluster);
-    let leaving = cluster.coordinated_through(releasing.clone()).serve().await;
+    let leaving = cluster
+        .coordinated_through(releasing.clone())
+        .serve_made(
+            |settings| vellev_node::Settings {
+                release_within: STOP_WITHIN,
+                ..settings
+            },
+            |app| app,
+        )
+        .await;
     leaving.with_notes(supplied()).await;
     releasing.releases.arm("acme");
     let url = leaving.url.clone();
@@ -1442,6 +1451,10 @@ async fn a_node_answers_new_connections_while_it_gives_up_its_tenants() {
     assert_eq!(
         (status, wait.is_some()),
         (StatusCode::SERVICE_UNAVAILABLE, true)
+    );
+    assert!(
+        !stopping.is_finished(),
+        "answered while the tenants still go"
     );
     releasing.releases.release();
     tokio::time::timeout(Duration::from_secs(30), stopping)
