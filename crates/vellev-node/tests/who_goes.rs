@@ -291,11 +291,12 @@ async fn a_tenant_whose_merge_has_planned_is_kept_and_its_merge_goes_on() {
     node.merge_builds().hold(None);
 }
 
-/// M7-R-A, the order at the take: a merge that holds the building lock to
-/// plan, its plan not yet marked, is kept for the lock, not stopped; and
-/// goes on to commit once let go.
+/// M7-R-A, the order at the take, as item 13 leaves it: a merge that holds
+/// its turn and plans with no lock, its plan not yet marked, leaves the lock
+/// free, so a sweep stops it there, as it does one queued for a turn, and
+/// lets its tenant go. The merge, let on, is dropped and reckons nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_merge_planning_under_the_building_lock_is_kept_for_it_and_not_stopped() {
+async fn a_merge_at_its_plan_not_yet_marked_is_stopped_at_the_take_and_its_tenant_goes() {
     let node = node_on(HeldPuts::new());
     node.create_tenant(&tenant("p")).await.unwrap();
     let held = node.tenant(&tenant("p")).await.unwrap();
@@ -313,20 +314,12 @@ async fn a_merge_planning_under_the_building_lock_is_kept_for_it_and_not_stopped
     drop(held);
     unused_long_enough().await;
     node.sweep_now().await;
-    assert_eq!(node.let_go().idle, 0, "a tenant planning a merge went");
-    assert_eq!(node.merges().stopped, MergesStopped::default());
-    assert_eq!(
-        node.kept_by_sweeps(),
-        KeptBySweeps {
-            building: 1,
-            held: 0
-        },
-        "kept for the lock"
-    );
+    assert_eq!(node.let_go().idle, 1, "a merge at its plan kept its tenant");
+    assert_ne!(node.merges().stopped, MergesStopped::default());
     gate.release.notify_one();
     until(30, "the merge never ended", || {
-        node.merge_builds().turns_taken() > 0 && node.merge_builds().turns_free() == MERGE_BUILDS
+        node.merge_builds().turns_free() == MERGE_BUILDS
     })
     .await;
-    assert_eq!(node.merges().stopped, MergesStopped::default());
+    assert_eq!(node.merge_builds().largest_reckoned(), 0);
 }
