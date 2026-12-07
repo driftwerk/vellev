@@ -448,9 +448,8 @@ async fn each_holder_of_the_building_lock_is_timed_under_its_own_name() {
 }
 
 /// Rule 5. A merge's gather, which holds no lock since M4, is timed apart
-/// from its build and from the plan's hold of the building lock: with the
-/// build held for a while, the plan's hold and the gather are each short,
-/// and the build takes the while.
+/// from its build, and holds no building lock before its commit: with the
+/// build held for a while, the gather is short, and the build takes the while.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merges_gather_is_timed_apart_from_its_build() {
     let cluster = Cluster::new().await;

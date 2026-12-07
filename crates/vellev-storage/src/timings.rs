@@ -118,7 +118,7 @@ impl MergePhase {
 pub enum MergeEnd {
     /// Committed.
     Committed,
-    /// Found nothing to merge once planned again under the building lock.
+    /// Found nothing to merge once its turn is granted and it plans, with no lock.
     Nothing,
     /// Planned at another epoch than it would commit at: a restore came
     /// between.

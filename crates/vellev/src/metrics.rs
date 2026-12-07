@@ -442,7 +442,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     histograms(
         encoder,
         "building_wait_seconds",
-        "How long a tenant's work waited for its partition's building lock, by what it was: a flush, a merge planning or committing, curves committed, cleaning up, or a restore",
+        "How long a tenant's work waited for its partition's building lock, by what it was: a flush, a merge committing, curves committed, cleaning up, or a restore",
         "holder",
         by_holder(Timed::BuildingWait),
     )?;

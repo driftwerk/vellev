@@ -3457,8 +3457,8 @@ impl Writer {
                 return Ok(false);
             }
             // A merge with nothing to do waits for no turn among the node's
-            // merge builds. One that finds work plans it again under the
-            // building lock, as the partition may have changed meanwhile.
+            // merge builds. One that finds work plans it again, with its turn and no
+            // lock, as the partition may have changed meanwhile.
             Ok::<_, StorageError>(
                 self.partition
                     .read(|state| state.merge_plan(&self.merging))
@@ -3525,8 +3525,7 @@ impl Writer {
         })
     }
 
-    /// What [`Self::merging`] does with its turn and the building lock to
-    /// plan under: plan and gather, build, upload and load back, and
+    /// What [`Self::merging`] does with its turn: plan, with no lock, and gather, build, upload and load back, and
     /// commit, each phase timed.
     async fn merged_in_turn(
         &self,
@@ -3537,6 +3536,11 @@ impl Writer {
     ) -> Result<Ended> {
         let build = Arc::new(build);
         let planned = planned.unwrap_or_else(|| self.epoch());
+        // Stopped by a take while it held its turn: nothing is walked for a
+        // tenant being let go.
+        if stopping.is_stopped() {
+            return Ok(self.given_up(planned));
+        }
         let Some(plan) = self.merge_planned() else {
             return Ok(Ended::Dropped(MergeEnd::Nothing));
         };
@@ -3827,8 +3831,8 @@ impl Writer {
     }
 
     /// The merge most worth doing, as the state stands, with all it takes
-    /// of the state: all a merge does under the building lock and the
-    /// state's before it commits, a walk of its run's segments.
+    /// of the state: all a merge does, with no lock but the state's read, before
+    /// it gathers, a walk of its run's segments.
     fn merge_planned(&self) -> Option<MergePlanned> {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);

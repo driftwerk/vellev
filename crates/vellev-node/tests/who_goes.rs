@@ -1,7 +1,8 @@
 //! Who a sweep lets go (M7b PR 5b): a tenant none of whose merges has
 //! planned, whose building lock is free, goes; its merge queued for a turn
-//! is stopped at the take, counted once, and none begins on it after. A
-//! tenant whose merge has planned is kept, whatever its tasks are doing.
+//! is stopped at the take, counted once, and none begins on it after; so is
+//! one that holds its turn and has not yet marked its plan, which plans with
+//! no lock. A tenant whose merge has planned is kept, whatever its tasks are doing.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,7 @@ use vellev_core::{
     ObjectId, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{KeptBySweeps, MergesStopped, Node, Settings};
+use vellev_node::{MergesStopped, Node, Settings};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
 use vellev_storage::{Holding, MergeGate, Mutation, State, MERGE_BUILDS};
