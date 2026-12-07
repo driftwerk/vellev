@@ -1895,9 +1895,10 @@ struct Marks(std::sync::Mutex<Marked>);
 type Marked = HashMap<String, (Arc<Mark>, usize)>;
 
 /// A key's writes counted, in the low bits, and above them how many of its
-/// deletes are under way, while any is no read keeps what it read: one word,
-/// so that one load tells both, and the end of a delete counts it and ends
-/// it in one step. Beside them, the lock its copy is changed under.
+/// writes are under way (see [`Marks::under_way`]): while any is, no read
+/// keeps what it read. One word, so that one load tells both, and the end of
+/// a write under way counts it and ends it in one step. Beside them, the lock
+/// its copy is changed under.
 #[derive(Debug, Default)]
 struct Mark {
     state: AtomicU64,
@@ -1947,7 +1948,8 @@ impl Marks {
 
     /// `write`, a put or delete of the key sent to the store, which may land
     /// as late as `within` after it fails or is given up: the key is under
-    /// way for that long after, on a task of its own.
+    /// way for that long after, on a task of its own, or ends at once where
+    /// there is no runtime to wait on.
     async fn landed<T>(
         self: &Arc<Self>,
         key: &str,
@@ -2011,7 +2013,7 @@ struct Installing<'a> {
 
 impl Installing<'_> {
     /// Whether the count has moved past the `own` writes counted since it
-    /// was taken, or a delete is under way.
+    /// was taken, or a write is under way.
     fn moved(&self, own: u64) -> bool {
         let state = self.tracked.mark.state.load(Ordering::SeqCst);
         state & COUNTED != self.tracked.seen + own || state >= UNDER_WAY
