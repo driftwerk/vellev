@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use eyre::{Result, WrapErr};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::watch;
 use vellev::config::Config;
 use vellev::server::{App, Stopping};
 use vellev_api::{Adopt, RestoreTo};
@@ -364,6 +365,7 @@ async fn main() -> Result<ExitCode> {
                 }
                 None => None,
             };
+            let asked_to_stop = stop_requests().wrap_err("listening for SIGTERM and SIGINT")?;
             let starting = tokio::spawn(start(config.clone(), store, app.clone(), port));
 
             let drain = Duration::from_secs(config.drain_secs);
@@ -371,22 +373,30 @@ async fn main() -> Result<ExitCode> {
                 delay: Duration::from_secs(config.stop_delay_secs),
                 drain,
             };
-            let stop = async move {
-                shutdown_signal().await;
-                stopping
+            let stop = {
+                let asked_to_stop = asked_to_stop.clone();
+                async move {
+                    asked(asked_to_stop, 1).await;
+                    stopping
+                }
             };
+            let hurry = asked(asked_to_stop.clone(), 2);
             let settled = async move {
                 starting.abort();
                 let _ = starting.await;
             };
-            vellev::server::serve(listener, app.clone(), stop, settled).await?;
+            vellev::server::serve(listener, app.clone(), stop, hurry, settled).await?;
             if let Some(measuring) = measuring {
                 measuring.abort();
             }
             // Uploads cut off by the stop are aborted on tasks of their
             // own, which a process that exits now would never run.
             let aborting = vellev_storage::blobs::Aborts::process();
-            match aborting.finished(drain).await {
+            let left = tokio::select! {
+                left = aborting.finished(drain) => left,
+                () = asked(asked_to_stop, 2) => aborting.pending(),
+            };
+            match left {
                 0 => {}
                 left => tracing::warn!(
                     left,
@@ -628,13 +638,30 @@ async fn start(config: Config, store: ObjectBlobs, app: App, port: u16) {
     }
 }
 
-/// SIGTERM is what ECS and Swarm send on a rolling deploy; SIGINT is ctrl-c.
-async fn shutdown_signal() {
-    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-    let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
+/// How many times the process has been asked to stop, counted as it is
+/// asked: SIGTERM is what ECS and Swarm send on a rolling deploy; SIGINT is
+/// ctrl-c.
+fn stop_requests() -> std::io::Result<watch::Receiver<usize>> {
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let (ask, requests) = watch::channel(0);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(()) = term.recv() => {}
+                Some(()) = int.recv() => {}
+                else => return,
+            }
+            ask.send_modify(|asked| *asked += 1);
+        }
+    });
+    Ok(requests)
+}
+
+/// Resolves once the process has been asked to stop `times` times.
+async fn asked(mut requests: watch::Receiver<usize>, times: usize) {
+    if requests.wait_for(|asked| *asked >= times).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -647,6 +674,26 @@ mod tests {
     fn import(more: &[&str]) -> Result<Cli, clap::Error> {
         let always = "vellev import weaviate --from http://weaviate --key k --tenant acme";
         Cli::try_parse_from(always.split(' ').chain(more.iter().copied()))
+    }
+
+    /// Each signal counted, so that a second asks for more than the first.
+    #[tokio::test]
+    async fn every_sigterm_or_sigint_is_a_request_to_stop() {
+        let requests = stop_requests().unwrap();
+        let within = Duration::from_secs(10);
+        for (raised, times) in [(libc::SIGTERM, 1), (libc::SIGINT, 2)] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), asked(requests.clone(), times))
+                    .await
+                    .is_err(),
+                "not asked {times} times before the signal"
+            );
+            // SAFETY: both signals have handlers, registered above.
+            assert_eq!(unsafe { libc::raise(raised) }, 0);
+            tokio::time::timeout(within, asked(requests.clone(), times))
+                .await
+                .expect("the signal is counted");
+        }
     }
 
     #[test]

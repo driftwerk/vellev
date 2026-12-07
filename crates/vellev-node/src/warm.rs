@@ -124,7 +124,7 @@ impl Node {
     }
 
     /// Stop warming, and wait until it has.
-    pub(crate) async fn stop_warming(&self) {
+    pub async fn stop_warming(&self) {
         let task = self.0.warm.task.lock().expect("warm lock").take();
         if let Some(task) = task {
             task.abort();
