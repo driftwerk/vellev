@@ -15,7 +15,7 @@ use vellev_core::{NodeId, TenantId};
 use vellev_embed::Embedders;
 use vellev_node::{Node, Served as Tenants, Settings};
 use vellev_storage::blobs::{Blobs, ObjectBlobs};
-use vellev_storage::coordinator::{Clock, MemoryCoordinator};
+use vellev_storage::coordinator::{Clock, Coordinator, MemoryCoordinator};
 
 pub const KEY: &str = "test-key";
 pub const MAX_LIMIT: usize = 50;
@@ -50,7 +50,7 @@ impl Clock for Passing {
 #[derive(Clone)]
 pub struct Cluster {
     clock: Arc<Passing>,
-    coordinator: Arc<MemoryCoordinator>,
+    coordinator: Arc<dyn Coordinator>,
     blobs: Arc<dyn Blobs>,
 }
 
@@ -67,10 +67,22 @@ impl Cluster {
     /// The same cluster as a node reaches it through another store.
     pub fn through(&self, blobs: Arc<dyn Blobs>) -> Self {
         Self {
-            clock: self.clock.clone(),
-            coordinator: self.coordinator.clone(),
             blobs,
+            ..self.clone()
         }
+    }
+
+    /// The same cluster as a node reaches it through another coordinator.
+    pub fn coordinated_through(&self, coordinator: Arc<dyn Coordinator>) -> Self {
+        Self {
+            coordinator,
+            ..self.clone()
+        }
+    }
+
+    /// The cluster's coordinator.
+    pub fn coordinator(&self) -> Arc<dyn Coordinator> {
+        self.coordinator.clone()
     }
 
     /// Have `passed` go by for the cluster's coordinator.

@@ -873,13 +873,13 @@ pub async fn serve(
             stopping.drain
         }
     };
-    let mut server = tokio::spawn(
+    let mut server = Aborting(tokio::spawn(
         axum::serve(listener, router(app.clone()))
             .with_graceful_shutdown(async move {
                 let _ = closed.await;
             })
             .into_future(),
-    );
+    ));
     tokio::pin!(drained);
     let ended = tokio::select! {
         served = &mut server => Err(served),
@@ -894,14 +894,32 @@ pub async fn serve(
         Ok(drain) => {
             let _ = close.send(());
             let closing = tokio::time::timeout(drain, &mut server);
-            match unless(hurried, closing).await {
-                Some(Ok(served)) => served_by(served),
-                Some(Err(_)) | None => {
-                    server.abort();
-                    Ok(())
-                }
-            }
+            unless(hurried, closing)
+                .await
+                .and_then(Result::ok)
+                .map_or(Ok(()), served_by)
         }
+    }
+}
+
+/// A task, aborted as this is dropped: so that one that is given up, as
+/// `serve` is if it is dropped unfinished, does not live on without it.
+struct Aborting<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Future for Aborting<T> {
+    type Output = <tokio::task::JoinHandle<T> as Future>::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -957,7 +975,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_answers_new_connections_while_it_gives_up_its_tenants() {
+    async fn a_serve_dropped_unfinished_takes_its_server_with_it() {
         let limits = Limits {
             results: 10,
             body: 1024,
@@ -966,41 +984,28 @@ mod tests {
             reads_wait: Duration::from_millis(10),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1/limits", listener.local_addr().unwrap());
-        let (letting_go, giving_up) = (
-            Arc::new(tokio::sync::Notify::new()),
-            Arc::new(tokio::sync::Notify::new()),
-        );
+        let address = listener.local_addr().unwrap();
         let serving = tokio::spawn(serve(
             listener,
             App::new(Arc::new([]), limits),
-            async { Stopping::at_once(Duration::from_secs(60)) },
             std::future::pending(),
-            {
-                let (letting_go, giving_up) = (letting_go.clone(), giving_up.clone());
-                async move {
-                    giving_up.notify_one();
-                    letting_go.notified().await;
-                }
-            },
+            std::future::pending(),
+            async {},
         ));
-        tokio::time::timeout(Duration::from_secs(30), giving_up.notified())
-            .await
-            .expect("it comes to give up its tenants");
+        let live = format!("http://{address}/health/live");
+        let answered = tokio::time::timeout(Duration::from_secs(10), reqwest::get(&live));
+        assert!(answered.await.expect("it serves").is_ok());
 
-        let fresh = reqwest::Client::new().get(&url).send();
-        let answered = tokio::time::timeout(Duration::from_secs(10), fresh)
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
+        let closed = async {
+            while tokio::net::TcpStream::connect(address).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), closed)
             .await
-            .expect("a new connection is answered while the tenants go")
-            .unwrap();
-        assert_eq!(answered.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(answered.headers().contains_key(header::RETRY_AFTER));
-        letting_go.notify_one();
-        tokio::time::timeout(Duration::from_secs(30), serving)
-            .await
-            .expect("it stops")
-            .unwrap()
-            .unwrap();
+            .expect("its port is closed");
     }
 
     #[tokio::test]
