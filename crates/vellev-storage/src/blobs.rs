@@ -1946,8 +1946,9 @@ impl Marks {
         self.stripe(key).state.load(Ordering::SeqCst) & COUNTED
     }
 
-    /// A delete of the key under way, for as long as the
-    /// guard is held: its drop counts the write, by whatever end it comes to.
+    /// A delete of the key under way, for as long as the guard is held: its
+    /// drop counts the write. A delete dropped while the store's is still on
+    /// its way does not cover a read that begins after, before it lands.
     fn writing(self: &Arc<Self>, key: &str) -> Writing {
         self.stripe(key)
             .state
@@ -2222,20 +2223,21 @@ impl CachedBlobs {
     /// The file is put by now, and a merge given up may delete it as soon as
     /// the put's task has gone: so, as a link is (see
     /// [`CachedBlobs::link_local`]), a rename given up looks before it is
-    /// made, and after, whether whoever asked has stopped waiting, and takes
-    /// back what it did, and only that, the very file, as a copy fetched
-    /// since is not its own. What remains is a rename given up after that
-    /// last look: in place before the caller hears, so that a delete that
-    /// follows removes it.
+    /// made, and after, whether whoever asked has stopped waiting. Once it
+    /// has renamed, it takes back what it did, and only that, the very file,
+    /// as a copy fetched since is not its own. Given up before it has
+    /// renamed anything, it has put nothing there, and takes away whatever
+    /// copy there is: that is of the file before this one, which the store
+    /// no longer holds, or of a fetch since, which is fetched again. What
+    /// remains is a rename given up after that last look: in place before
+    /// the caller hears, so that a delete that follows removes it.
     ///
     /// `seen` is the key's count (see [`Marks`]) from before the store was
     /// asked. The step holds the count from its look to its rename. If a
     /// write has moved it since, the spill is not taken up and the copy
     /// there is taken away: the store may hold the other's file. A caller
     /// that stops waiting before the step has begun has the copy forgotten,
-    /// for the step never runs; one that stops after leaves it to the step,
-    /// which, given up before its rename, takes away whatever copy there is:
-    /// a later one is fetched again.
+    /// for the step never runs; one that stops after leaves it to the step.
     async fn take_up(&self, key: &str, spill: Arc<Spill>, seen: u64) -> bool {
         let Some(path) = self.path(key) else {
             return true;
@@ -2430,7 +2432,9 @@ impl Drop for Unbegun {
 }
 
 /// The copy of the file under `key` to forget once the file is put or
-/// deleted, and forgotten on a task of its own if this is dropped before.
+/// deleted, and forgotten on a task of its own if this is dropped before. A
+/// store call dropped while still on its way may land after, which no read
+/// that begins after is kept from.
 struct Forgetting {
     blobs: Option<CachedBlobs>,
     key: String,
@@ -4139,10 +4143,11 @@ mod tests {
         );
     }
 
-    /// A put given up once the store has it: a read that began before it keeps
-    /// no copy of the file it read.
+    /// A put given up inside the store, after it has taken the file: its guard
+    /// has the copy forgotten, and a read that began before keeps no copy of
+    /// the file it read.
     #[tokio::test]
-    async fn a_read_that_began_before_a_put_given_up_leaves_no_copy_of_what_it_read() {
+    async fn a_read_that_began_before_a_put_given_up_in_the_store_leaves_no_copy_of_what_it_read() {
         let (_dir, held, cached) = held_cache();
         let key = vectors(1);
         held.store.put(&key, frame(1)).await.unwrap();
@@ -4206,7 +4211,9 @@ mod tests {
         // It gave up waiting, as a step does, and the thread was busy still.
         let _ = blocker.await.unwrap();
         // The disk is free again, and reads whatever copy there is.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        while disk.threads.free.available_permits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         let current = async {
             while !matches!(cached.get(&key).await, Ok(bytes) if bytes == frame(2)) {
