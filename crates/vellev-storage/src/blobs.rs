@@ -1877,13 +1877,13 @@ struct Marks(Vec<Stripe>);
 #[derive(Debug, Default)]
 struct Stripe {
     count: AtomicU64,
-    /// How many deletes and puts in parts of keys on this stripe are under
+    /// How many deletes of keys on this stripe are under
     /// way: while any is, no read keeps what it read.
     writing: AtomicUsize,
     install: std::sync::Mutex<()>,
 }
 
-/// A delete or a put in parts under way (see [`Marks::writing`]).
+/// A delete under way (see [`Marks::writing`]).
 struct Writing {
     marks: Arc<Marks>,
     key: String,
@@ -1908,7 +1908,7 @@ struct Installing<'a> {
 impl Installing<'_> {
     /// Whether the count is other than `expected`: a write has been counted
     /// since a read's `seen`, or since a write's own count, which is `seen`
-    /// and one; or a delete or a put in parts is under way.
+    /// and one; or a delete is under way.
     fn moved(&self, expected: u64) -> bool {
         self.stripe.count.load(Ordering::SeqCst) != expected
             || self.stripe.writing.load(Ordering::SeqCst) != 0
@@ -1940,7 +1940,7 @@ impl Marks {
         self.stripe(key).count.load(Ordering::SeqCst)
     }
 
-    /// A delete or a put in parts of the key under way, for as long as the
+    /// A delete of the key under way, for as long as the
     /// guard is held: its drop counts the write, by whatever end it comes to.
     fn writing(self: &Arc<Self>, key: &str) -> Writing {
         self.stripe(key).writing.fetch_add(1, Ordering::SeqCst);
@@ -2525,16 +2525,23 @@ impl Blobs for CachedBlobs {
     /// Handed to the store as it comes, and no copy of it made: one is
     /// made when it is first read. Any copy of a file that was under `key`
     /// goes first, as for [`Self::delete`], and nothing goes up if it
-    /// cannot. No read keeps a copy while the file goes up, nor after, by
-    /// whatever end it comes to (see [`Marks::writing`]).
+    /// cannot. A read while the file goes up is of the file that is there,
+    /// and may keep a copy of it; whatever copy there is goes again once the
+    /// store has answered, whether the put succeeded or not, and on a task
+    /// of its own if the put is dropped before. A copy that cannot be
+    /// forgotten then fails the put, though the file may be there. A read
+    /// that began before the put landed keeps no copy (see [`Marks`]).
     async fn put_parts(
         &self,
         key: &str,
         parts: futures::stream::BoxStream<'_, Result<Bytes>>,
     ) -> Result<()> {
-        let _writing = self.marks.writing(key);
         self.forget(key).await?;
-        self.inner.put_parts(key, parts).await
+        let mut forgetting = self.forgetting(key);
+        let put = self.inner.put_parts(key, parts).await;
+        let forgot = self.forget(key).await;
+        forgetting.blobs = None;
+        put.and(forgot)
     }
 
     async fn get(&self, key: &str) -> Result<Bytes> {
