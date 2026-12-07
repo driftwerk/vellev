@@ -839,10 +839,10 @@ mod releasing {
     use uuid::Uuid;
     use vellev_core::{NodeId, RequestId, TenantId};
     use vellev_storage::coordinator::{
-        Acquired, Adoption, Cleaned, ClusterId, Commit, Committed, Coordinator, CoordinatorError,
-        Forgotten, Generation, Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef,
-        PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, ShipBase,
-        Shipping, TenantKey, Unshipped, Versions,
+        Acquired, Adoption, Cleaned, ClusterId, Commit, Committed, Coordinator, Forgotten,
+        Generation, Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef, PartitionKey,
+        Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, ShipBase, Shipping,
+        TenantKey, Unshipped, Versions,
     };
 
     use super::{Cluster, Gate};
