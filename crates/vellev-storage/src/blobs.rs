@@ -148,8 +148,7 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     /// Fetch the file afresh into the store's copy of it on local disk, in
     /// place of whatever copy is there, a part at a time and never held
     /// whole in memory, and say where it lies. `None` from a store that
-    /// keeps no copies, or whose file was written meanwhile: the caller reads
-    /// it as it would any file.
+    /// keeps no copies.
     async fn fetch_local(&self, _key: &str) -> Result<Option<Local>> {
         Ok(None)
     }
@@ -1850,38 +1849,36 @@ pub struct CachedBlobs {
     marks: Arc<Marks>,
 }
 
-/// How many writes each of a number of keys' files has been through, as far
-/// as this process knows, so that a read of the store that a write has
-/// overtaken is not kept. A key's count is one of a fixed number, shared by
-/// the keys that hash to it: a write of one moves the count of them all, so
-/// that a read of another may go unkept, and no read is kept that should
-/// not be.
+/// The keys whose copies have work under way on them, each for as long as
+/// any has, so that a read of the store that a write of its key overtook
+/// keeps no copy.
 ///
 /// A read takes its key's count before it asks the store, and keeps what it
 /// read only while the count is still that. A write counts itself before it
 /// asks the disk to change the copy (a delete also before it asks the store,
 /// and when it ends), and a count moved from what the write took before it
 /// asked the store tells it that another write was in step with it, so that
-/// the store may hold the other's file and not its own. A write of one key
-/// so takes away the copy of another on its stripe when it installs. The
-/// look at the count and the change of the copy it decides are made with the
-/// stripe's lock held, which is only ever taken on a disk thread and only
-/// for a look and a rename or a removal: the count is taken without it.
+/// the store may hold the other's file and not its own. The look at the
+/// count and the change of the copy it decides are made with the key's lock
+/// held, by a step that holds the key marked till it ends, however late.
 ///
 /// The copy is also changed, without the count, by `link_local`,
 /// `forget_local`, and the removal of a damaged entry. Another process on
 /// the cache's directory is not counted: a tenant's files are written by its
 /// one node. Nor is another `CachedBlobs` made over the same directory in
-/// this process: the count is shared by clones alone.
-#[derive(Debug)]
-struct Marks(Vec<Stripe>);
-
-/// The writes counted, in the low bits of a stripe's state, and above them
-/// how many deletes of keys on the stripe are under way, while any is no
-/// read keeps what it read. They are one word so that one load tells both,
-/// and the end of a delete counts it and ends it in one step.
+/// this process: the marks are shared by clones alone.
 #[derive(Debug, Default)]
-struct Stripe {
+struct Marks(std::sync::Mutex<Marked>);
+
+/// Each key marked, and how many hold it so.
+type Marked = HashMap<String, (Arc<Mark>, usize)>;
+
+/// A key's writes counted, in the low bits, and above them how many of its
+/// deletes are under way, while any is no read keeps what it read: one word,
+/// so that one load tells both, and the end of a delete counts it and ends
+/// it in one step. Beside them, the lock its copy is changed under.
+#[derive(Debug, Default)]
+struct Mark {
     state: AtomicU64,
     install: std::sync::Mutex<()>,
 }
@@ -1889,92 +1886,104 @@ struct Stripe {
 const COUNTED: u64 = (1 << 48) - 1;
 const UNDER_WAY: u64 = 1 << 48;
 
-/// A delete under way (see [`Marks::writing`]).
-struct Writing {
+/// A key marked, for as long as this lives, and its count when it was.
+struct Tracked {
     marks: Arc<Marks>,
     key: String,
-}
-
-impl Drop for Writing {
-    fn drop(&mut self) {
-        let ended_and_counted = 1u64.wrapping_sub(UNDER_WAY);
-        self.marks
-            .stripe(&self.key)
-            .state
-            .fetch_add(ended_and_counted, Ordering::SeqCst);
-    }
-}
-
-/// A stripe's lock, held.
-struct Installing<'a> {
-    stripe: &'a Stripe,
-    _held: std::sync::MutexGuard<'a, ()>,
-}
-
-impl Installing<'_> {
-    /// Whether the count is other than `expected`: a write has been counted
-    /// since a read's `seen`, or since a write's own count, which is `seen`
-    /// and one; or a delete is under way.
-    fn moved(&self, expected: u64) -> bool {
-        let state = self.stripe.state.load(Ordering::SeqCst);
-        state & COUNTED != expected || state >= UNDER_WAY
-    }
-}
-
-impl Default for Marks {
-    fn default() -> Self {
-        Self::new()
-    }
+    mark: Arc<Mark>,
+    seen: u64,
 }
 
 impl Marks {
-    const STRIPES: usize = 4096;
-
-    fn new() -> Self {
-        Self((0..Self::STRIPES).map(|_| Stripe::default()).collect())
+    fn entries(&self) -> std::sync::MutexGuard<'_, Marked> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn stripe(&self, key: &str) -> &Stripe {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
-        &self.0[hasher.finish() as usize % Self::STRIPES]
-    }
-
-    /// The key's count, to be taken before the store is asked.
-    fn seen(&self, key: &str) -> u64 {
-        self.stripe(key).state.load(Ordering::SeqCst) & COUNTED
-    }
-
-    /// A delete of the key under way, for as long as the
-    /// guard is held: its drop counts the write, by whatever end it comes to.
-    fn writing(self: &Arc<Self>, key: &str) -> Writing {
-        self.stripe(key)
-            .state
-            .fetch_add(UNDER_WAY, Ordering::SeqCst);
-        Writing {
+    /// The key marked, to be done before the store is asked.
+    fn track(self: &Arc<Self>, key: &str) -> Tracked {
+        let mark = {
+            let mut entries = self.entries();
+            let (mark, holders) = entries.entry(key.to_string()).or_default();
+            *holders += 1;
+            mark.clone()
+        };
+        let seen = mark.state.load(Ordering::SeqCst) & COUNTED;
+        Tracked {
             marks: self.clone(),
             key: key.to_string(),
+            mark,
+            seen,
         }
     }
 
-    /// Count a write of the key, on whatever thread, as it cannot fail:
-    /// reads that began before no longer keep what they read.
-    fn count_a_write(&self, key: &str) {
-        self.stripe(key).state.fetch_add(1, Ordering::SeqCst);
+    /// A delete of the key under way, for as long as the guard is held: its
+    /// drop counts the write, by whatever end it comes to.
+    fn deleting(self: &Arc<Self>, key: &str) -> Deleting {
+        let tracked = self.track(key);
+        tracked.mark.state.fetch_add(UNDER_WAY, Ordering::SeqCst);
+        Deleting(tracked)
+    }
+}
+
+impl Tracked {
+    /// Count a write of the key: reads that began before keep nothing.
+    fn count_a_write(&self) {
+        self.mark.state.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The key's stripe, locked: for a disk thread, and not for long.
-    fn install(&self, key: &str) -> Installing<'_> {
-        let stripe = self.stripe(key);
-        let held = stripe
+    /// The key's lock: for a disk thread, and not for long.
+    fn install(&self) -> Installing<'_> {
+        let held = self
+            .mark
             .install
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Installing {
-            stripe,
+            tracked: self,
             _held: held,
         }
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        let mut entries = self.marks.entries();
+        if let Some((_, holders)) = entries.get_mut(&self.key) {
+            *holders -= 1;
+            if *holders == 0 {
+                entries.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// A key's lock, held.
+struct Installing<'a> {
+    tracked: &'a Tracked,
+    _held: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Installing<'_> {
+    /// Whether the count has moved past the `own` writes counted since it
+    /// was taken, or a delete is under way.
+    fn moved(&self, own: u64) -> bool {
+        let state = self.tracked.mark.state.load(Ordering::SeqCst);
+        state & COUNTED != self.tracked.seen + own || state >= UNDER_WAY
+    }
+}
+
+/// A delete under way (see [`Marks::deleting`]).
+struct Deleting(Tracked);
+
+impl Drop for Deleting {
+    fn drop(&mut self) {
+        let ended_and_counted = 1u64.wrapping_sub(UNDER_WAY);
+        self.0
+            .mark
+            .state
+            .fetch_add(ended_and_counted, Ordering::SeqCst);
     }
 }
 
@@ -2117,16 +2126,12 @@ impl CachedBlobs {
         let Some(path) = self.path(key) else {
             return Ok(());
         };
-        crate::column::forget_summed(&path);
-        self.marks.count_a_write(key);
-        let (marks, counted) = (self.marks.clone(), key.to_string());
+        let tracked = self.marks.track(key);
+        tracked.count_a_write();
         let removed = self.disk.run(0, move || {
             // After any install that was in step with the count.
-            let _installing = marks.install(&counted);
-            match std::fs::remove_file(path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            }
+            let _installing = tracked.install();
+            take_away(&path)
         });
         removed.await.map_err(|error| StorageError::Blob {
             key: key.to_string(),
@@ -2140,7 +2145,7 @@ impl CachedBlobs {
     /// on one thread, which runs to its end whoever stops waiting, so that
     /// a write given up never leaves the partly written file behind.
     ///
-    /// `seen` is the key's count (see [`Marks`]) from before the store was
+    /// `tracked` is the key marked (see [`Marks`]) before the store was
     /// asked. A read (`wrote` false) whose count has moved since keeps
     /// nothing. A write counts itself first, before the disk is asked, so
     /// that the count moves whether or not the disk is able to do what is
@@ -2148,21 +2153,19 @@ impl CachedBlobs {
     /// it keeps nothing either, and takes away what copy there is: the
     /// store may hold the other's file. True if the disk did what was asked
     /// of it; for a write that it did not, the caller has the copy forgotten.
-    async fn remember(&self, key: &str, bytes: &Bytes, seen: u64, wrote: bool) -> bool {
+    async fn remember(&self, key: &str, bytes: &Bytes, tracked: Tracked, wrote: bool) -> bool {
         let Some(path) = self.path(key) else {
             return true;
         };
         if wrote {
-            self.marks.count_a_write(key);
+            tracked.count_a_write();
         }
-        let expected = seen + u64::from(wrote);
-        let (marks, counted) = (self.marks.clone(), key.to_string());
         let written = self.disk.run(bytes.len(), {
             let bytes = bytes.clone();
             move || {
                 let partial = partial(&path);
-                // Written whole before the stripe is locked, which is for
-                // the look and the rename alone.
+                // Written whole before the key is locked, which is for the
+                // look and the rename alone.
                 let staged = (|| {
                     let parent = path
                         .parent()
@@ -2170,8 +2173,8 @@ impl CachedBlobs {
                     std::fs::create_dir_all(parent)?;
                     std::fs::write(&partial, &bytes)
                 })();
-                let installing = marks.install(&counted);
-                let moved = installing.moved(expected);
+                let installing = tracked.install();
+                let moved = installing.moved(u64::from(wrote));
                 let placed = match (&staged, moved) {
                     (Ok(()), false) => {
                         // Whatever copy there was is replaced, and with it
@@ -2187,15 +2190,7 @@ impl CachedBlobs {
                     (_, _) if !wrote => Ok(()),
                     // A write that did not put its file takes the copy
                     // away: the store holds a file the copy is not.
-                    (_, _) => {
-                        crate::column::forget_summed(&path);
-                        match std::fs::remove_file(&path) {
-                            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                                Err(error)
-                            }
-                            _ => Ok(()),
-                        }
-                    }
+                    (_, _) => take_away(&path),
                 };
                 drop(installing);
                 if staged.is_err() || placed.is_err() || moved {
@@ -2228,20 +2223,19 @@ impl CachedBlobs {
     /// last look: in place before the caller hears, so that a delete that
     /// follows removes it.
     ///
-    /// `seen` is the key's count (see [`Marks`]) from before the store was
-    /// asked. The step holds the count from its look to its rename. If a
+    /// `tracked` is the key marked (see [`Marks`]) before the store was
+    /// asked. The step holds the key's lock from its look to its rename. If a
     /// write has moved it since, the spill is not taken up and the copy
     /// there is taken away: the store may hold the other's file. A caller
     /// that stops waiting before the step has begun has the copy forgotten,
     /// for the step never runs; one that stops after leaves it to the step,
     /// which, given up before its rename, takes away whatever copy there is:
     /// a later one is fetched again.
-    async fn take_up(&self, key: &str, spill: Arc<Spill>, seen: u64) -> bool {
+    async fn take_up(&self, key: &str, spill: Arc<Spill>, tracked: Tracked) -> bool {
         let Some(path) = self.path(key) else {
             return true;
         };
-        self.marks.count_a_write(key);
-        let (marks, counted) = (self.marks.clone(), key.to_string());
+        tracked.count_a_write();
         let mut taking = Linking {
             given_up: Arc::default(),
             answered: false,
@@ -2261,19 +2255,13 @@ impl CachedBlobs {
             let gone = || std::io::Error::other("taking the spill up was given up");
             // The store holds this write's file: whatever copy there is is
             // taken away, unless it is the file's own that is put there.
-            let away = || {
-                crate::column::forget_summed(&path);
-                match std::fs::remove_file(&path) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-                    _ => Ok(()),
-                }
-            };
+            let away = || take_away(&path);
             let created = path
                 .parent()
                 .ok_or_else(|| std::io::Error::other("cache path has no parent"))
                 .and_then(std::fs::create_dir_all);
-            let installing = marks.install(&counted);
-            let moved = installing.moved(seen + 1);
+            let installing = tracked.install();
+            let moved = installing.moved(1);
             if let Err(error) = created {
                 let _ = away();
                 return Err(error);
@@ -2455,6 +2443,16 @@ const FORGOTTEN_AFTER: [Duration; 3] = [
     Duration::from_secs(10),
 ];
 
+/// Take away the copy at `path`, and what was known of it: one not there is
+/// gone already.
+fn take_away(path: &Path) -> std::io::Result<()> {
+    crate::column::forget_summed(path);
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// Delete every file under `dir` left part written [`PARTIAL_STALE`] ago
 /// or more, and every spill nobody holds, however new, returning how many. A
 /// file or directory that cannot be read, or goes meanwhile, is passed over.
@@ -2492,12 +2490,12 @@ impl Blobs for CachedBlobs {
         // that fails or is dropped has the copy forgotten, a few tries on a
         // disk that is busy, and only logged if they all fail.
         let mut forgetting = self.forgetting(key);
-        let seen = self.marks.seen(key);
+        let tracked = self.marks.track(key);
         self.inner.put(key, bytes.clone()).await?;
         forgetting.blobs = None;
         let key_made = key.to_string();
         self.copied(key, move |cached| async move {
-            cached.remember(&key_made, &bytes, seen, true).await
+            cached.remember(&key_made, &bytes, tracked, true).await
         })
         .await;
         Ok(())
@@ -2523,10 +2521,10 @@ impl Blobs for CachedBlobs {
     /// did not take.
     async fn put_spilled(&self, key: &str, bytes: Bytes, spill: Arc<Spill>) -> Result<()> {
         let mut forgetting = self.forgetting(key);
-        let seen = self.marks.seen(key);
+        let tracked = self.marks.track(key);
         self.inner.put_spilled(key, bytes, spill.clone()).await?;
         forgetting.blobs = None;
-        if !self.take_up(key, spill, seen).await {
+        if !self.take_up(key, spill, tracked).await {
             self.forget_later(key);
         }
         Ok(())
@@ -2539,8 +2537,9 @@ impl Blobs for CachedBlobs {
     /// and may keep a copy of it; whatever copy there is goes again once the
     /// store has answered, whether the put succeeded or not, and on a task
     /// of its own if the put is dropped before. A copy that cannot be
-    /// forgotten then fails the put, though the file may be there. A read
-    /// that began before the put landed keeps no copy (see [`Marks`]).
+    /// forgotten then fails the put, though the file may be there, and is
+    /// forgotten on a task of its own. A read that began before the put
+    /// landed keeps no copy (see [`Marks`]).
     async fn put_parts(
         &self,
         key: &str,
@@ -2550,7 +2549,9 @@ impl Blobs for CachedBlobs {
         let mut forgetting = self.forgetting(key);
         let put = self.inner.put_parts(key, parts).await;
         let forgot = self.forget(key).await;
-        forgetting.blobs = None;
+        if forgot.is_ok() {
+            forgetting.blobs = None;
+        }
         put.and(forgot)
     }
 
@@ -2560,9 +2561,9 @@ impl Blobs for CachedBlobs {
                 return Ok(cached);
             }
         }
-        let seen = self.marks.seen(key);
+        let tracked = self.marks.track(key);
         let bytes = self.inner.get(key).await?;
-        let _ = self.remember(key, &bytes, seen, false).await;
+        let _ = self.remember(key, &bytes, tracked, false).await;
         Ok(bytes)
     }
 
@@ -2587,9 +2588,9 @@ impl Blobs for CachedBlobs {
     /// with a file the store no longer has.
     ///
     /// No read keeps a copy while the delete is under way, nor after it, by
-    /// whatever end it comes to (see [`Marks::writing`]).
+    /// whatever end it comes to (see [`Marks::deleting`]).
     async fn delete(&self, key: &str) -> Result<()> {
-        let _writing = self.marks.writing(key);
+        let _deleting = self.marks.deleting(key);
         self.forget(key).await?;
         self.inner.delete(key).await
     }
@@ -2613,7 +2614,8 @@ impl Blobs for CachedBlobs {
 
     /// Each part is written to the copy as it comes, under a name of the
     /// copy's own until all of it is there. A disk that does not take a
-    /// part in time fails the fetch: nothing is kept in memory instead.
+    /// part in time fails the fetch: nothing is kept in memory instead. So
+    /// does a write of the file while it is fetched (see [`Marks`]).
     async fn fetch_local(&self, key: &str) -> Result<Option<Local>> {
         use futures::TryStreamExt;
         let Some(path) = self.path(key) else {
@@ -2624,7 +2626,7 @@ impl Blobs for CachedBlobs {
             source: error.into(),
         };
         let _loading = self.disk.loading().await.map_err(unwritten)?;
-        let seen = self.marks.seen(key);
+        let tracked = self.marks.track(key);
         let partial = partial(&path);
         let mut unfinished = Partial {
             disk: self.disk.clone(),
@@ -2652,10 +2654,9 @@ impl Blobs for CachedBlobs {
                 self.disk.progress().made(0);
             }
             let (from, to) = (partial.clone(), path.clone());
-            let (marks, counted) = (self.marks.clone(), key.to_string());
             let renamed = self.disk.run(0, move || {
-                let installing = marks.install(&counted);
-                if installing.moved(seen) {
+                let installing = tracked.install();
+                if installing.moved(0) {
                     return Ok(false);
                 }
                 crate::column::forget_summed(&to);
@@ -2665,11 +2666,13 @@ impl Blobs for CachedBlobs {
         };
         // A failure, like a caller that stops waiting, leaves the guard to
         // remove what was written.
-        let kept = fetched.await?;
-        // A write that came while it was fetched may have put another file:
-        // the copy is not kept, and the guard removes it.
-        if !kept {
-            return Ok(None);
+        // A write of the file while it was fetched may have put another: the
+        // copy is not kept, and the guard removes it.
+        if !fetched.await? {
+            return Err(StorageError::Blob {
+                key: key.to_string(),
+                source: "the file was written while it was fetched".into(),
+            });
         }
         unfinished.path = None;
         Ok(Some(Local {
@@ -3776,6 +3779,21 @@ mod tests {
         format!("tenant-a/0/vectors/0000000000000000000{n}-x.vectors")
     }
 
+    /// Keys whose names hash to the one of 4096 buckets that `key`'s does,
+    /// as keys that once shared a mark did.
+    fn beside(key: &str) -> impl Iterator<Item = String> {
+        use std::hash::{Hash, Hasher};
+        let bucket = |key: &str| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut hasher);
+            hasher.finish() % 4096
+        };
+        let wanted = bucket(key);
+        (0u64..)
+            .map(|n| format!("tenant-a/0/vectors/{n:020}-y.vectors"))
+            .filter(move |other| bucket(other.as_str()) == wanted)
+    }
+
     fn frame(n: u8) -> Bytes {
         crate::format::encode(crate::format::Kind::Index, &n).unwrap()
     }
@@ -4067,18 +4085,57 @@ mod tests {
     fn a_delete_under_way_moves_every_read_and_its_end_counts_it_once() {
         let marks = Arc::new(Marks::default());
         let key = vectors(1);
-        let before = marks.seen(&key);
-        let writing = marks.writing(&key);
-        assert!(marks.install(&key).moved(before), "under way");
-        let during = marks.seen(&key);
+        let before = marks.track(&key);
+        let deleting = marks.deleting(&key);
+        assert!(before.install().moved(0), "under way");
+        let during = marks.track(&key);
         assert!(
-            marks.install(&key).moved(during),
+            during.install().moved(0),
             "under way, and nothing counted since"
         );
-        drop(writing);
-        assert_eq!(marks.seen(&key), during + 1);
-        assert!(marks.install(&key).moved(during), "ended: counted");
-        assert!(!marks.install(&key).moved(during + 1), "quiet again");
+        drop(deleting);
+        assert!(during.install().moved(0), "ended: counted");
+        let after = marks.track(&key);
+        assert_eq!(after.seen, during.seen + 1, "counted once");
+        assert!(!after.install().moved(0), "quiet again");
+    }
+
+    /// Writes and deletes of other keys, however their names hash, never
+    /// move a read of a key.
+    #[test]
+    fn writes_of_other_keys_never_move_a_read() {
+        let marks = Arc::new(Marks::default());
+        let key = vectors(1);
+        let read = marks.track(&key);
+        for other in beside(&key).take(8) {
+            marks.track(&other).count_a_write();
+            drop(marks.deleting(&other));
+        }
+        assert!(!read.install().moved(0));
+    }
+
+    /// A key is marked while anything holds it, by the one mark for all that
+    /// do, and not once nothing does, however many come and go at once.
+    #[test]
+    fn a_key_is_marked_while_held_and_no_longer() {
+        let marks = Arc::new(Marks::default());
+        let key = vectors(1);
+        let read = marks.track(&key);
+        drop(marks.track(&key));
+        marks.track(&key).count_a_write();
+        assert!(read.install().moved(0), "one mark for all that hold it");
+        drop(read);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..1_000 {
+                        let held = (marks.track(&key), marks.track(&key));
+                        drop(held);
+                    }
+                });
+            }
+        });
+        assert!(marks.entries().is_empty());
     }
 
     /// A read that has its answer while the delete is still under way, and
@@ -4317,10 +4374,11 @@ mod tests {
         assert_eq!(cached.get(&key).await.unwrap(), frame(2));
     }
 
-    /// A file fetched into the cache before it was put again is not kept.
+    /// A file fetched into the cache while it was put again fails the fetch,
+    /// and is not kept.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_fetch_that_began_before_a_put_leaves_no_copy_of_what_it_fetched() {
+    async fn a_fetch_that_began_before_a_put_fails_and_keeps_no_copy() {
         let (_dir, held, cached) = held_cache();
         let key = vectors(1);
         held.store.put(&key, frame(1)).await.unwrap();
@@ -4333,9 +4391,104 @@ mod tests {
 
         cached.put(&key, frame(2)).await.unwrap();
         held.read.release.notify_one();
-        let fetched = fetching.await.unwrap().unwrap();
-        assert!(fetched.is_none(), "{fetched:?}");
+        let fetched = fetching.await.unwrap();
+        assert!(fetched.is_err(), "{fetched:?}");
 
         assert_eq!(cached.get(&key).await.unwrap(), frame(2));
+    }
+
+    /// A fetch keeps its copy whatever other keys are put and deleted while
+    /// it goes, however their names hash.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fetch_keeps_its_copy_while_other_keys_are_put_and_deleted() {
+        let (_dir, held, cached) = held_cache();
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+        held.read.arm();
+        let fetching = {
+            let (cached, key) = (cached.clone(), key.clone());
+            tokio::spawn(async move { cached.fetch_local(&key).await })
+        };
+        held.read.reached.notified().await;
+
+        for other in beside(&key).take(8) {
+            cached.put(&other, frame(2)).await.unwrap();
+            cached.delete(&other).await.unwrap();
+        }
+        held.read.release.notify_one();
+        let fetched = fetching.await.unwrap().unwrap();
+
+        let local = fetched.expect("a copy on local disk");
+        assert_eq!(std::fs::read(&local.path).unwrap(), frame(1));
+    }
+
+    /// A put in parts whose last forgetting the disk does not take in time,
+    /// after a read of the file before kept its copy, has that copy forgotten
+    /// once the disk can, and not served.
+    #[tokio::test]
+    async fn a_put_in_parts_whose_last_forgetting_fails_has_its_copy_forgotten_later() {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let held = Held::new();
+        let disk = Disk::new(Duration::from_millis(50), u64::MAX, 1);
+        let cached = Arc::new(CachedBlobs::new(held.clone(), dir.path()).on(disk.clone()));
+        let key = vectors(1);
+        held.store.put(&key, frame(1)).await.unwrap();
+
+        // Its parts come once its first forgetting is done, and a read of the
+        // file before has begun.
+        let notify = || Arc::new(tokio::sync::Notify::new());
+        let (asked, go) = (notify(), notify());
+        held.put.arm();
+        let putting = {
+            let (cached, key) = (cached.clone(), key.clone());
+            let (asked, go) = (asked.clone(), go.clone());
+            tokio::spawn(async move {
+                let parts = futures::stream::once(async move {
+                    asked.notify_one();
+                    go.notified().await;
+                    Ok::<_, StorageError>(frame(2))
+                });
+                cached.put_parts(&key, parts.boxed()).await
+            })
+        };
+        asked.notified().await;
+        let reader = read_held(&held, &cached, &key).await;
+        go.notify_one();
+        held.put.reached.notified().await;
+        held.read.release.notify_one();
+        assert_eq!(reader.await.unwrap().unwrap(), frame(1));
+        assert_eq!(cached.get(&key).await.unwrap(), frame(1), "the copy kept");
+
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        let blocker = {
+            let disk = disk.clone();
+            tokio::spawn(async move {
+                disk.run(0, move || {
+                    let _ = busy.recv();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        while disk.run(0, || Ok(())).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        held.put.release.notify_one();
+        assert!(putting.await.unwrap().is_err(), "forgotten in time");
+        free.send(()).unwrap();
+        let _ = blocker.await.unwrap();
+
+        let current = async {
+            while !matches!(cached.get(&key).await, Ok(bytes) if bytes == frame(2)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(5), current).await;
+        assert!(
+            waited.is_ok(),
+            "the copy of the file before the put is served"
+        );
     }
 }
