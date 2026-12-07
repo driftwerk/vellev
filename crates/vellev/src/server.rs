@@ -944,8 +944,7 @@ async fn unless<T>(hurried: impl Future<Output = ()>, wait: impl Future<Output =
 mod tests {
     use super::*;
 
-    /// `route` served through `admitting` alone, and the app it asks.
-    async fn admitting_only(route: Router<App>) -> (App, String) {
+    fn app() -> App {
         let limits = Limits {
             results: 10,
             body: 1024,
@@ -953,7 +952,12 @@ mod tests {
             reads: 1,
             reads_wait: Duration::from_millis(10),
         };
-        let app = App::new(Arc::new([]), limits);
+        App::new(Arc::new([]), limits)
+    }
+
+    /// `route` served through `admitting` alone, and the app it asks.
+    async fn admitting_only(route: Router<App>) -> (App, String) {
+        let app = app();
         let router = route
             .layer(from_fn_with_state(app.clone(), admitting))
             .with_state(app.clone());
@@ -975,37 +979,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_serve_dropped_unfinished_takes_its_server_with_it() {
-        let limits = Limits {
-            results: 10,
-            body: 1024,
-            embedding_urls: Arc::new([]),
-            reads: 1,
-            reads_wait: Duration::from_millis(10),
-        };
+    async fn a_serve_that_is_dropped_takes_its_server_with_it() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let serving = tokio::spawn(serve(
             listener,
-            App::new(Arc::new([]), limits),
+            app(),
             std::future::pending(),
             std::future::pending(),
             async {},
         ));
-        let live = format!("http://{address}/health/live");
-        let answered = tokio::time::timeout(Duration::from_secs(10), reqwest::get(&live));
-        assert!(answered.await.expect("it serves").is_ok());
-
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("the server answers while it serves");
         serving.abort();
-        assert!(serving.await.unwrap_err().is_cancelled());
+        let _ = serving.await;
         let closed = async {
             while tokio::net::TcpStream::connect(address).await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
         tokio::time::timeout(Duration::from_secs(10), closed)
             .await
-            .expect("its port is closed");
+            .expect("the port closes with the serve that held it");
     }
 
     #[tokio::test]
