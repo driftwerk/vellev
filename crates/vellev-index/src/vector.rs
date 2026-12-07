@@ -467,10 +467,7 @@ impl<'q> Scorer<'q> {
         // which stops at the first that is not and so cannot be vectorised.
         #[cfg(test)]
         passes::note(|made| made.zero_looks += 1);
-        let set = vector
-            .iter()
-            .fold(0, |set, value| set | (value.to_bits() << 1));
-        if set == 0 {
+        if vector.iter().all(|value| *value == 0.0) {
             return None;
         }
         let (along, squared) = wide_dot_and_norm(self.query, vector);
