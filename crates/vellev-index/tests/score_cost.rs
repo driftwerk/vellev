@@ -1,0 +1,156 @@
+//! What scoring a row costs, in instructions: counted by callgrind, so the
+//! same on every run, and held to limits a sum that stops vectorising, a
+//! look for a zero that stops at the first value, or one more pass over the
+//! row would pass.
+//!
+//! On the AVX2 way, per row scored, measured: dot 470 instructions, squared
+//! distance 567, cosine 1,112 and cosine over zero rows 1,984. The limits
+//! are about 5% over the ratios between them (cosine 2.37 times dot, zero
+//! rows 1.78 times cosine, squared distance 1.21 times dot) and 20% over the
+//! costs themselves. Planted, and each caught: the dot sum of the AVX2
+//! `dot_and_norm` no longer vectorised, cosine at 12,973; the look for a
+//! zero made value by value, zero rows at 6,483; one more vectorised pass
+//! over the row in `distance`, cosine at 1,807, 3.85 times dot. The portable
+//! way is not held to these.
+//!
+//! Not seen: the tiny-row path in `f64`, the clustered index's scoring, and
+//! that instructions are not time.
+//!
+//! Runs only optimised, and with valgrind: where `VELLEV_REQUIRE_VALGRIND`
+//! is set, as in CI, its absence fails the test; elsewhere it passes
+//! having run nothing.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+const COSINE_OVER_DOT: f64 = 2.5;
+const ZERO_ROWS_OVER_COSINE: f64 = 1.9;
+const L2_OVER_DOT: f64 = 1.3;
+const DOT_PER_ROW: f64 = 565.0;
+const COSINE_PER_ROW: f64 = 1_335.0;
+
+/// What one run of the program counted.
+struct Run {
+    way: String,
+    scored: u64,
+    instructions: u64,
+}
+
+fn required() -> bool {
+    std::env::var("VELLEV_REQUIRE_VALGRIND").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+fn example() -> PathBuf {
+    let tests = std::env::current_exe().expect("the test's own path");
+    let path = tests
+        .parent()
+        .and_then(|deps| deps.parent())
+        .expect("a directory above deps")
+        .join("examples")
+        .join(format!("score_cost{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        path.exists(),
+        "{} is not built: run `cargo test --release -p vellev-index`, which builds the examples",
+        path.display()
+    );
+    path
+}
+
+/// The instructions of the first `summary:` line of a callgrind file whose
+/// events are instructions.
+fn instructions(profile: &str) -> u64 {
+    let events = profile
+        .lines()
+        .find_map(|line| line.strip_prefix("events:"));
+    assert_eq!(events.map(str::trim), Some("Ir"), "events of the profile");
+    profile
+        .lines()
+        .find_map(|line| line.strip_prefix("summary:"))
+        .and_then(|counts| counts.split_whitespace().next())
+        .and_then(|count| count.parse().ok())
+        .expect("a summary of instructions in the profile")
+}
+
+/// `kind` run under callgrind; `None` if there is no valgrind to run it.
+fn run(valgrind: &str, kind: &str, directory: &std::path::Path) -> Option<Run> {
+    let profile = directory.join(format!("{kind}.out"));
+    let output = match Command::new(valgrind)
+        .arg("--tool=callgrind")
+        .arg(format!("--callgrind-out-file={}", profile.display()))
+        .arg(example())
+        .arg(kind)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required() => return None,
+        Err(error) => panic!("{valgrind} could not be run: {error}"),
+    };
+    let (said, complained) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        output.status.success(),
+        "{kind} under callgrind: {}\n{said}\n{complained}",
+        output.status
+    );
+    let mut words = said.split_whitespace();
+    let (way, scored) = (words.next(), words.next().and_then(|n| n.parse().ok()));
+    let (way, scored) = (
+        way.unwrap_or_else(|| panic!("{kind} said nothing of its way\n{complained}")),
+        scored.unwrap_or_else(|| panic!("{kind} said no count of rows\n{complained}")),
+    );
+    let profile = std::fs::read_to_string(&profile).expect("the profile callgrind wrote");
+    Some(Run {
+        way: way.to_string(),
+        scored,
+        instructions: instructions(&profile),
+    })
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "instruction counts mean nothing unoptimised"
+)]
+fn scoring_by_cosine_costs_what_a_vectorised_sum_and_one_look_for_a_zero_do() {
+    let valgrind = std::env::var("VELLEV_VALGRIND").unwrap_or_else(|_| "valgrind".into());
+    let directory = std::env::temp_dir().join(format!("score-cost-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a directory for the profiles");
+    let Some(none) = run(&valgrind, "none", &directory) else {
+        println!("no valgrind: nothing run");
+        return;
+    };
+    let per_row = |kind: &str| {
+        let run = run(&valgrind, kind, &directory).expect("valgrind ran for `none`");
+        assert_eq!(run.way, none.way, "the way the sums are made in");
+        (run.instructions - none.instructions) as f64 / run.scored as f64
+    };
+    let (dot, l2) = (per_row("dot"), per_row("l2"));
+    let (cosine, zero) = (per_row("cosine"), per_row("cosine-zero"));
+    std::fs::remove_dir_all(&directory).expect("the profiles are removed");
+    println!(
+        "per row, on the {} way: dot {dot:.1}, squared distance {l2:.1}, cosine {cosine:.1}, \
+         cosine over zero rows {zero:.1}",
+        none.way
+    );
+    if cfg!(target_arch = "x86_64") && required() {
+        assert_eq!(none.way, "avx2", "the limits are the AVX2 way's");
+    }
+    if none.way == "avx2" {
+        assert!(
+            cosine / dot < COSINE_OVER_DOT,
+            "cosine {cosine:.1} over dot {dot:.1}"
+        );
+        assert!(
+            zero / cosine < ZERO_ROWS_OVER_COSINE,
+            "zero rows {zero:.1} over cosine {cosine:.1}"
+        );
+        assert!(
+            l2 / dot < L2_OVER_DOT,
+            "squared distance {l2:.1} over dot {dot:.1}"
+        );
+        assert!(dot < DOT_PER_ROW, "dot {dot:.1} a row");
+        assert!(cosine < COSINE_PER_ROW, "cosine {cosine:.1} a row");
+    }
+}

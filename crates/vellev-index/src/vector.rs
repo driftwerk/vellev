@@ -23,24 +23,59 @@ use crate::stop::{Stage, Stop, Stopped};
 
 const LANES: usize = 16;
 
-/// What a score reads of a vector, counted a thread at a time so that a rule
-/// can say how many passes over a row a distance made, which no clock says
-/// without being slow some of the time.
+/// The sums a score makes of a row, counted a thread at a time. How fast
+/// they run is the instruction-count guard's: `tests/score_cost.rs`.
 #[cfg(test)]
 mod passes {
     use std::cell::Cell;
 
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct Made {
-        /// Of `dot_and_norm`, in `f32`.
+        /// By `Way::dot_and_norm`, in `f32`.
         pub narrow: usize,
-        /// Of `wide_dot_and_norm`, in `f64`.
+        /// By `wide_dot_and_norm`, in `f64`.
         pub wide: usize,
-        /// Looking for any bit set but a sign.
+        /// Looks for any bit set but a sign.
         pub zero_looks: usize,
-        /// Of `dot` and `squared_l2`: a cosine score through a `Scorer` makes
-        /// none; `unit` and `measurable` make them.
+        /// By `Way::dot` and `Way::squared_l2`.
         pub plain: usize,
+    }
+
+    impl Made {
+        pub(crate) const NONE: Self = Self {
+            narrow: 0,
+            wide: 0,
+            zero_looks: 0,
+            plain: 0,
+        };
+        pub(crate) const SUM: Self = Self {
+            narrow: 1,
+            ..Self::NONE
+        };
+        pub(crate) const SUM_AND_A_LOOK: Self = Self {
+            zero_looks: 1,
+            ..Self::SUM
+        };
+        pub(crate) const SUM_AND_WIDE: Self = Self {
+            wide: 1,
+            ..Self::SUM
+        };
+        pub(crate) const SUM_LOOK_AND_WIDE: Self = Self {
+            zero_looks: 1,
+            ..Self::SUM_AND_WIDE
+        };
+        pub(crate) const LOOK: Self = Self {
+            zero_looks: 1,
+            ..Self::NONE
+        };
+        pub(crate) const LOOK_AND_WIDE: Self = Self {
+            wide: 1,
+            ..Self::LOOK
+        };
+        pub(crate) const PLAIN: Self = Self {
+            plain: 1,
+            ..Self::NONE
+        };
     }
 
     thread_local!(static MADE: Cell<Made> = const { Cell::new(Made { narrow: 0, wide: 0, zero_looks: 0, plain: 0 }) });
@@ -53,8 +88,7 @@ mod passes {
         });
     }
 
-    /// What `work` made, and nothing before it. Windows do not nest, and
-    /// what is made between two is not counted by either.
+    /// What `work` made, and nothing before it. Windows do not nest.
     pub(crate) fn during<T>(work: impl FnOnce() -> T) -> (T, Made) {
         MADE.with(|made| made.set(Made::default()));
         let result = work();
@@ -68,17 +102,13 @@ mod passes {
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     // Of other lengths the ways would pair other elements in the tail.
     debug_assert_eq!(a.len(), b.len());
-    #[cfg(test)]
-    passes::note(|made| made.plain += 1);
-    (f32s::chosen().dot)(a, b)
+    f32s::chosen().dot(a, b)
 }
 
 pub fn squared_l2(a: &[f32], b: &[f32]) -> f32 {
     // Of other lengths the ways would pair other elements in the tail.
     debug_assert_eq!(a.len(), b.len());
-    #[cfg(test)]
-    passes::note(|made| made.plain += 1);
-    (f32s::chosen().squared_l2)(a, b)
+    f32s::chosen().squared_l2(a, b)
 }
 
 /// The dot product of `a` and `b` together with `b`'s squared length, in one
@@ -90,9 +120,13 @@ pub fn squared_l2(a: &[f32], b: &[f32]) -> f32 {
 fn dot_and_norm(a: &[f32], b: &[f32]) -> (f32, f32) {
     // Of other lengths the ways would pair other elements in the tail.
     debug_assert_eq!(a.len(), b.len());
-    #[cfg(test)]
-    passes::note(|made| made.narrow += 1);
-    (f32s::chosen().dot_and_norm)(a, b)
+    f32s::chosen().dot_and_norm(a, b)
+}
+
+/// What the sums over `f32` vectors are made with on this machine.
+#[doc(hidden)]
+pub fn scoring_way() -> &'static str {
+    f32s::chosen().name
 }
 
 /// The sums over `f32` vectors every distance is made of, in each way this
@@ -106,12 +140,30 @@ pub(crate) mod f32s {
     /// A way of making the three sums.
     #[derive(Clone, Copy)]
     pub(crate) struct Way {
-        /// What the rules call it.
-        #[cfg_attr(not(test), allow(dead_code))]
         pub name: &'static str,
-        pub dot: fn(&[f32], &[f32]) -> f32,
-        pub squared_l2: fn(&[f32], &[f32]) -> f32,
-        pub dot_and_norm: fn(&[f32], &[f32]) -> (f32, f32),
+        dot: fn(&[f32], &[f32]) -> f32,
+        squared_l2: fn(&[f32], &[f32]) -> f32,
+        dot_and_norm: fn(&[f32], &[f32]) -> (f32, f32),
+    }
+
+    impl Way {
+        pub(crate) fn dot(&self, a: &[f32], b: &[f32]) -> f32 {
+            #[cfg(test)]
+            super::passes::note(|made| made.plain += 1);
+            (self.dot)(a, b)
+        }
+
+        pub(crate) fn squared_l2(&self, a: &[f32], b: &[f32]) -> f32 {
+            #[cfg(test)]
+            super::passes::note(|made| made.plain += 1);
+            (self.squared_l2)(a, b)
+        }
+
+        pub(crate) fn dot_and_norm(&self, a: &[f32], b: &[f32]) -> (f32, f32) {
+            #[cfg(test)]
+            super::passes::note(|made| made.narrow += 1);
+            (self.dot_and_norm)(a, b)
+        }
     }
 
     /// The portable way, which every other is held to.
@@ -362,6 +414,8 @@ enum Measure {
     Wide(f64),
     /// The query has no direction.
     Directionless,
+    /// The metric does not use the query's measure.
+    Unused,
 }
 
 /// The cosine of the angle between two vectors with the inner product
@@ -372,17 +426,26 @@ fn cosine(along: f64, a: f64, b: f64) -> f32 {
     (along / (a * b).sqrt()) as f32
 }
 
+impl Measure {
+    /// Summed as each row's squared length is, so that against itself the
+    /// query's inner product is its squared length to the bit.
+    fn of(query: &[f32]) -> Self {
+        let (_, squared) = dot_and_norm(query, query);
+        match squared.is_normal() {
+            true => Self::Squared(squared),
+            false => match wide_dot_and_norm(query, query).1 {
+                wide if wide > 0.0 && wide.is_finite() => Self::Wide(wide),
+                _ => Self::Directionless,
+            },
+        }
+    }
+}
+
 impl<'q> Scorer<'q> {
     pub fn new(metric: Distance, query: &'q [f32]) -> Self {
-        // Summed as each row's squared length is, so that against itself
-        // the query's inner product is its squared length to the bit.
-        let (_, squared) = dot_and_norm(query, query);
-        let measure = match squared.is_normal() {
-            true => Measure::Squared(squared),
-            false => match wide_dot_and_norm(query, query).1 {
-                wide if wide > 0.0 && wide.is_finite() => Measure::Wide(wide),
-                _ => Measure::Directionless,
-            },
+        let measure = match metric {
+            Distance::Cosine => Measure::of(query),
+            Distance::Dot | Distance::L2 => Measure::Unused,
         };
         Self {
             metric,
@@ -427,6 +490,7 @@ impl<'q> Scorer<'q> {
                     }
                     Measure::Wide(query) => self.wide_cosine(query, vector),
                     Measure::Directionless => None,
+                    Measure::Unused => unreachable!("only a cosine scorer scores by cosine"),
                 };
                 cosine.map_or(1.0, |cosine| 1.0 - cosine.clamp(-1.0, 1.0))
             }
@@ -1540,163 +1604,91 @@ mod tests {
         assert_eq!(distances, [0.0f32.to_bits(); 3]);
     }
 
-    /// Scoring a vector by cosine reads it once, as the inner product does:
-    /// one pass that sums the inner product and the squared length together,
-    /// and none in `f64`. A zero row, which takes a path of its own, is
-    /// looked at once more, for any bit set, and is not summed again. This
-    /// counts the passes made, which are the same on every machine and every
-    /// run. It runs in a debug build too.
-    ///
-    /// What it cannot see is how fast a pass runs: a sum shaped so that the
-    /// compiler does not vectorise it makes the same number of passes. That
-    /// is covered only as far as the release benchmark's search latency
-    /// shows it; no rule here times a score. It counts what a `Scorer` makes
-    /// of a row, through `dot`, `squared_l2`, `dot_and_norm` and
-    /// `wide_dot_and_norm` and the look for a set bit. The clustered index's
-    /// own scoring of centroids, residuals and coded rows is not counted, and
-    /// nor is how many times a caller scores a row, the clustered index's
-    /// among them: each test calls `Scorer::distance` itself. `unit` and
-    /// `measurable` call `dot` too, and no rule counts them.
+    /// What `scorer` makes of `row`.
+    fn made(scorer: &Scorer<'_>, row: &[f32]) -> passes::Made {
+        passes::during(|| scorer.distance(row)).1
+    }
+
+    /// Scoring by cosine makes one sum of a row, in `f32`. A row whose
+    /// squared length an `f32` cannot hold is summed again in `f64`, after a
+    /// look for any bit set, which is all a zero row has. These counts are
+    /// the same everywhere; what the sums cost is `tests/score_cost.rs`'s.
     #[test]
-    fn scoring_by_cosine_reads_each_row_once() {
+    fn scoring_by_cosine_makes_one_sum_a_row() {
+        use passes::Made;
         let mut random = Random(59);
         let rows: Vec<Vec<f32>> = (0..32).map(|_| random.vector(768)).collect();
-        let zero = vec![0.0; 768];
         let query = random.vector(768);
-        // Taking the query's own measure is one pass, in `f32`, and no more.
-        let (scorer, made) = passes::during(|| Scorer::new(Distance::Cosine, &query));
-        let one_narrow = passes::Made {
-            narrow: 1,
-            ..passes::Made::default()
-        };
-        assert_eq!(made, one_narrow, "a scorer for an ordinary query");
-
-        for row in &rows {
-            let (_, made) = passes::during(|| scorer.distance(row));
-            assert_eq!(made, one_narrow, "a row of ordinary values");
-        }
-        // Either sign of zero, as only the sign bit is left out of the look.
-        let negative_zero = vec![-0.0; 768];
-        for zero in [&zero, &negative_zero] {
-            let (_, made) = passes::during(|| scorer.distance(zero));
-            let looked = passes::Made {
-                zero_looks: 1,
-                ..one_narrow
-            };
-            assert_eq!(made, looked, "a zero row");
-        }
-        // A row whose squared length an `f32` cannot hold takes the wide
-        // way: looked at once, and summed once in `f64`, after its one pass.
-        let huge = vec![1e30; 768];
-        let (_, made) = passes::during(|| scorer.distance(&huge));
-        let wide = passes::Made {
-            zero_looks: 1,
-            wide: 1,
-            ..one_narrow
-        };
-        assert_eq!(made, wide, "a row too long for an `f32` square");
-
-        // A query whose own square an `f32` cannot hold is measured in
-        // `f64` after its `f32` pass, once each. Each row is then
-        // looked at once and summed once in `f64`.
-        let (scorer, made) = passes::during(|| Scorer::new(Distance::Cosine, &huge));
-        let measured = passes::Made {
-            wide: 1,
-            ..one_narrow
-        };
-        assert_eq!(
-            made, measured,
-            "a scorer for a query too long for an `f32` square"
+        let (huge, tiny) = (vec![1e30; 768], vec![1e-30; 768]);
+        let (zero, negative_zero) = (vec![0.0; 768], vec![-0.0; 768]);
+        let (ordinary, wide, nowhere) = (
+            Scorer::new(Distance::Cosine, &query),
+            Scorer::new(Distance::Cosine, &huge),
+            Scorer::new(Distance::Cosine, &zero),
         );
-        for row in &rows {
-            let (_, made) = passes::during(|| scorer.distance(row));
-            let wide_only = passes::Made {
-                zero_looks: 1,
-                wide: 1,
-                ..passes::Made::default()
-            };
-            assert_eq!(made, wide_only, "a row against a wide query");
-        }
-        // A row that is not finite, or too short for an `f32` square, is
-        // looked at and summed once in `f64`, after its `f32` pass.
-        let normal = Scorer::new(Distance::Cosine, &query);
-        for odd in [f32::INFINITY, f32::NAN, 1e-42] {
-            let row = vec![odd; 768];
-            let (_, made) = passes::during(|| normal.distance(&row));
-            let wide_after_a_pass = passes::Made {
-                narrow: 1,
-                zero_looks: 1,
-                wide: 1,
-                ..passes::Made::default()
-            };
-            assert_eq!(made, wide_after_a_pass, "a row of {odd}");
-        }
-
-        // A zero row against it is looked at and not summed.
-        let (_, made) = passes::during(|| scorer.distance(&zero));
-        let looked_only = passes::Made {
-            zero_looks: 1,
-            ..passes::Made::default()
-        };
-        assert_eq!(made, looked_only, "a zero row against a wide query");
-
-        // A square an `f32` cannot hold for being too short: against a wide
-        // query, and against an ordinary one, after its `f32` pass.
-        let tiny = vec![1e-30; 768];
-        let wide_after_a_look = passes::Made {
-            zero_looks: 1,
-            wide: 1,
-            ..passes::Made::default()
-        };
-        let (_, made) = passes::during(|| scorer.distance(&tiny));
-        assert_eq!(made, wide_after_a_look, "a short row against a wide query");
-        let ordinary = Scorer::new(Distance::Cosine, &query);
-        let (_, made) = passes::during(|| ordinary.distance(&tiny));
-        let after_its_pass = passes::Made {
-            narrow: 1,
-            ..wide_after_a_look
-        };
+        let built = |query| passes::during(|| Scorer::new(Distance::Cosine, query)).1;
+        assert_eq!(built(&query), Made::SUM, "an ordinary query");
+        assert_eq!(built(&huge), Made::SUM_AND_WIDE, "a query too long");
         assert_eq!(
-            made, after_its_pass,
-            "a short row against an ordinary query"
+            built(&zero),
+            Made::SUM_AND_WIDE,
+            "a query with no direction"
         );
 
-        // A query with no direction scores every row with no pass at all.
-        let (nowhere, made) = passes::during(|| Scorer::new(Distance::Cosine, &zero));
-        let nothing = passes::Made::default();
-        let measured_twice = passes::Made {
-            narrow: 1,
-            wide: 1,
-            ..nothing
-        };
-        assert_eq!(made, measured_twice, "a scorer for a zero query");
-        for row in rows.iter().take(4) {
-            let (_, made) = passes::during(|| nowhere.distance(row));
-            assert_eq!(made, nothing, "a row against a zero query");
+        let odd = [f32::INFINITY, f32::NAN, 1e-42].map(|value| vec![value; 768]);
+        let ordinary_rows = rows.iter().map(|row| ("an ordinary row", row, Made::SUM));
+        let against_ordinary = [
+            ("a zero row", &zero, Made::SUM_AND_A_LOOK),
+            (
+                "a row of negative zeros",
+                &negative_zero,
+                Made::SUM_AND_A_LOOK,
+            ),
+            ("a row too long", &huge, Made::SUM_LOOK_AND_WIDE),
+            ("a row too short", &tiny, Made::SUM_LOOK_AND_WIDE),
+        ]
+        .into_iter()
+        .chain(odd.iter().map(|row| {
+            (
+                "a row not finite or subnormal",
+                row,
+                Made::SUM_LOOK_AND_WIDE,
+            )
+        }));
+        for (label, row, expected) in ordinary_rows.chain(against_ordinary) {
+            assert_eq!(
+                made(&ordinary, row),
+                expected,
+                "{label} against an ordinary query"
+            );
+        }
+        let against_wide = [
+            ("an ordinary row", &rows[0], Made::LOOK_AND_WIDE),
+            ("a row too short", &tiny, Made::LOOK_AND_WIDE),
+            ("a zero row", &zero, Made::LOOK),
+        ];
+        for (label, row, expected) in against_wide {
+            assert_eq!(made(&wide, row), expected, "{label} against a wide query");
+        }
+        for row in &rows {
+            assert_eq!(
+                made(&nowhere, row),
+                Made::NONE,
+                "a row against a zero query"
+            );
         }
     }
 
-    /// Scoring by the inner product or by squared distance is one pass of
-    /// its own and no more, and a scorer for either takes its query's
-    /// measure with one pass in `f32`. Ordinary rows only: neither has a
-    /// path of its own for a zero, huge, tiny or non-finite row.
+    /// Scoring by the inner product or by squared distance is one sum of a
+    /// row of its own, and the scorer measures nothing.
     #[test]
-    fn scoring_by_inner_product_or_distance_makes_one_pass() {
+    fn scoring_by_inner_product_or_distance_makes_one_sum_a_row() {
         let mut random = Random(61);
         let (row, query) = (random.vector(768), random.vector(768));
-        let one_plain = passes::Made {
-            plain: 1,
-            ..passes::Made::default()
-        };
         for metric in [Distance::Dot, Distance::L2] {
-            let (scorer, made) = passes::during(|| Scorer::new(metric, &query));
-            let one_narrow = passes::Made {
-                narrow: 1,
-                ..passes::Made::default()
-            };
-            assert_eq!(made, one_narrow, "a scorer by {metric:?}");
-            let (_, made) = passes::during(|| scorer.distance(&row));
-            assert_eq!(made, one_plain, "{metric:?}");
+            let (scorer, built) = passes::during(|| Scorer::new(metric, &query));
+            assert_eq!(built, passes::Made::NONE, "a scorer by {metric:?}");
+            assert_eq!(made(&scorer, &row), passes::Made::PLAIN, "{metric:?}");
         }
     }
 
@@ -1962,13 +1954,13 @@ mod tests {
             let b: Vec<f32> = (0..len).map(|_| value(&mut next)).collect();
             let portable = f32s::PORTABLE;
             for way in f32s::ways_here() {
-                proptest::prop_assert!(same((way.dot)(&a, &b), (portable.dot)(&a, &b)), "{} dot", way.name);
+                proptest::prop_assert!(same(way.dot(&a, &b), portable.dot(&a, &b)), "{} dot", way.name);
                 proptest::prop_assert!(
-                    same((way.squared_l2)(&a, &b), (portable.squared_l2)(&a, &b)),
+                    same(way.squared_l2(&a, &b), portable.squared_l2(&a, &b)),
                     "{} squared_l2", way.name
                 );
-                let (d, n) = (way.dot_and_norm)(&a, &b);
-                let (pd, pn) = (portable.dot_and_norm)(&a, &b);
+                let (d, n) = way.dot_and_norm(&a, &b);
+                let (pd, pn) = portable.dot_and_norm(&a, &b);
                 proptest::prop_assert!(same(d, pd) && same(n, pn), "{} dot_and_norm", way.name);
             }
         }
