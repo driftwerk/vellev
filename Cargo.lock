@@ -4408,6 +4408,7 @@ dependencies = [
  "utoipa",
  "uuid",
  "vellev-core",
+ "vellev-index",
 ]
 
 [[package]]

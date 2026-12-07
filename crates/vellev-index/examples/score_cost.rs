@@ -10,21 +10,11 @@
 use std::hint::black_box;
 
 use vellev_core::Distance;
-use vellev_index::vector::Scorer;
+use vellev_index::vector::{scoring_way, Scorer};
 
 const DIMENSIONS: usize = 768;
 const ROWS: usize = 32;
 const ROUNDS: usize = 200;
-
-/// The way the library chooses for its sums on this machine: AVX2 where the
-/// processor has it.
-fn way() -> &'static str {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        return "avx2";
-    }
-    "portable"
-}
 
 struct Random(u64);
 
@@ -56,7 +46,7 @@ fn main() {
         other => panic!("no kind of scoring called {other}"),
     };
     let scored = metric.map_or(0, |_| ROUNDS * ROWS);
-    println!("{} {scored}", way());
+    println!("{} {scored}", scoring_way());
     if let Some(metric) = metric {
         let scorer = Scorer::new(metric, &query);
         for _ in 0..ROUNDS {

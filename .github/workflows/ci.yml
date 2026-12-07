@@ -82,7 +82,7 @@ jobs:
       - run: cargo test --workspace --locked
       # The index's own tests again, optimised, as it ships.
       - name: Index tests, optimised
-        run: cargo test --release --locked -p vellev-index --lib -- --nocapture
+        run: cargo test --release --locked -p vellev-index --lib
       # What a score costs, in instructions counted by callgrind: they mean
       # nothing unoptimised, so the guard is left out above and run here,
       # with valgrind required so that its absence fails it.

@@ -29,7 +29,7 @@ const LANES: usize = 16;
 mod passes {
     use std::cell::Cell;
 
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct Made {
         /// By `Way::dot_and_norm`, in `f32`.
         pub narrow: usize,
@@ -90,7 +90,7 @@ mod passes {
 
     /// What `work` made, and nothing before it. Windows do not nest.
     pub(crate) fn during<T>(work: impl FnOnce() -> T) -> (T, Made) {
-        MADE.with(|made| made.set(Made::default()));
+        MADE.with(|made| made.set(Made::NONE));
         let result = work();
         (result, MADE.with(Cell::get))
     }
@@ -123,6 +123,14 @@ fn dot_and_norm(a: &[f32], b: &[f32]) -> (f32, f32) {
     f32s::chosen().dot_and_norm(a, b)
 }
 
+/// The way chosen for the sums over `f32` vectors here: for the `score_cost`
+/// example, which says it to the guard that counts its instructions.
+#[cfg(feature = "scoring-way")]
+#[doc(hidden)]
+pub fn scoring_way() -> &'static str {
+    f32s::chosen().name
+}
+
 /// The sums over `f32` vectors every distance is made of, in each way this
 /// machine can run them, every way giving the portable way's result to the
 /// last bit: each lane multiplies, then adds, rounding after each as the
@@ -135,7 +143,7 @@ pub(crate) mod f32s {
     #[derive(Clone, Copy)]
     pub(crate) struct Way {
         /// What the rules call it.
-        #[cfg_attr(not(test), allow(dead_code))]
+        #[cfg_attr(not(any(test, feature = "scoring-way")), allow(dead_code))]
         pub name: &'static str,
         dot: fn(&[f32], &[f32]) -> f32,
         squared_l2: fn(&[f32], &[f32]) -> f32,
