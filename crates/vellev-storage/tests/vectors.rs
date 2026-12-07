@@ -555,21 +555,13 @@ impl Blobs for Undeleting {
     }
 }
 
-/// Vectors loaded while a delete of their file may still land are read in
-/// place from the file fetched for the load, which the cache does not keep.
+/// Vectors loaded while a delete of their file may still land are read,
+/// and the cache keeps no copy of them.
 #[cfg(unix)]
 #[tokio::test]
-async fn vectors_loaded_while_a_delete_of_them_may_land_are_read_from_a_file_lent_to_the_load() {
+async fn vectors_loaded_while_a_delete_of_them_may_land_are_read_and_not_kept() {
     let cluster = Cluster::new().await;
-    let writer = cluster.writer().await;
-    let rows = (0..10).map(|n| upsert("notes", n, i64::from(n)));
-    writer
-        .commit([create("notes")].into_iter().chain(rows).collect())
-        .await
-        .unwrap();
-    writer.flush().await.unwrap();
-    let vectors = segments_of(&cluster).await.remove(0).vectors;
-    let vectors = vectors.expect("rows with vectors");
+    let vectors = flushed(&cluster).await;
     let dir = tempfile::tempdir().unwrap();
     let undeleting = Arc::new(Undeleting(cluster.blobs.clone()));
     let cached = Arc::new(CachedBlobs::new(undeleting, dir.path()));
