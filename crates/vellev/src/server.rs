@@ -860,12 +860,14 @@ pub async fn serve(
             stopping.drain
         }
     };
-    let server = axum::serve(listener, router(app.clone()))
-        .with_graceful_shutdown(async move {
-            let _ = closed.await;
-        })
-        .into_future();
-    tokio::pin!(server, drained);
+    let mut server = tokio::spawn(
+        axum::serve(listener, router(app.clone()))
+            .with_graceful_shutdown(async move {
+                let _ = closed.await;
+            })
+            .into_future(),
+    );
+    tokio::pin!(drained);
     let ended = tokio::select! {
         served = &mut server => Err(served),
         drain = &mut drained => Ok(drain),
@@ -875,12 +877,26 @@ pub async fn serve(
         node.shutdown().await;
     }
     match ended {
-        Err(served) => served,
+        Err(served) => served_by(served),
         Ok(drain) => {
             let _ = close.send(());
-            tokio::time::timeout(drain, server).await.unwrap_or(Ok(()))
+            match tokio::time::timeout(drain, &mut server).await {
+                Ok(served) => served_by(served),
+                Err(_) => {
+                    server.abort();
+                    Ok(())
+                }
+            }
         }
     }
+}
+
+/// What the server's task came to: its own result, or its panic carried on.
+fn served_by(task: Result<std::io::Result<()>, tokio::task::JoinError>) -> std::io::Result<()> {
+    task.unwrap_or_else(|failed| match failed.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(failed) => Err(std::io::Error::other(failed)),
+    })
 }
 
 #[cfg(test)]
