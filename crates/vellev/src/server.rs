@@ -837,8 +837,9 @@ impl Stopping {
 /// 4. close the port, and wait for the connections to end for at most
 ///    [`Stopping::drain`], past which they are left.
 ///
-/// Once `hurry` resolves, what is open is cut and the waits that remain
-/// end at once; giving up the tenants is not cut short.
+/// Once `hurry` resolves, what is open is cut and waited for, for at most
+/// [`Stopping::drain`], and every other wait is skipped; giving up the
+/// tenants is not cut short.
 pub async fn serve(
     listener: TcpListener,
     app: App,
@@ -849,7 +850,7 @@ pub async fn serve(
     let settled = settled.shared();
     let hurried = async move {
         hurry.await;
-        tracing::warn!("asked again to stop: cutting what is open and handing over at once");
+        tracing::warn!("asked again to stop: cutting what is open and handing over");
     }
     .shared();
     let (close, closed) = tokio::sync::oneshot::channel::<()>();

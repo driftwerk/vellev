@@ -525,9 +525,9 @@ and close its port, for `VELLEV_DRAIN_SECS` again at the most. Keep the
 delay and twice the drain, with the time letting go takes, under the
 platform's grace period; and the delay and four times the drain, for the
 aborts of uploads the stop cut off to be sent too. A second SIGTERM or
-ctrl-c cuts what is open and ends every wait that remains at once; the node
-still lets go of its tenants. A node answers `/health/live` as
-soon as it is up and `/health/ready` once it has reached Postgres; until then
+ctrl-c cuts what is open, waits at most `VELLEV_DRAIN_SECS` for it to end,
+and skips every other wait; the node still lets go of its tenants. A node
+answers `/health/live` as soon as it is up and `/health/ready` once it has reached Postgres; until then
 the API answers 503.
 
 ```sh
