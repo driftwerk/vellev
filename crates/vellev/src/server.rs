@@ -848,7 +848,7 @@ pub async fn serve(
     settled: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (close, closed) = tokio::sync::oneshot::channel::<()>();
-    let handing_over = {
+    let drained = {
         let app = app.clone();
         async move {
             let stopping = stop.await;
@@ -857,25 +857,30 @@ pub async fn serve(
             tokio::time::sleep(stopping.delay).await;
             app.admission.drain();
             app.admission.emptied(stopping.drain).await;
-            settled.await;
-            if let Some(node) = app.started() {
-                node.shutdown().await;
-            }
-            let _ = close.send(());
             stopping.drain
         }
     };
-    let server = axum::serve(listener, router(app))
+    let server = axum::serve(listener, router(app.clone()))
         .with_graceful_shutdown(async move {
             let _ = closed.await;
         })
         .into_future();
-    tokio::pin!(server, handing_over);
-    let drain = tokio::select! {
-        served = &mut server => return served,
-        drain = &mut handing_over => drain,
+    tokio::pin!(server, drained);
+    let ended = tokio::select! {
+        served = &mut server => Err(served),
+        drain = &mut drained => Ok(drain),
     };
-    tokio::time::timeout(drain, server).await.unwrap_or(Ok(()))
+    settled.await;
+    if let Some(node) = app.started() {
+        node.shutdown().await;
+    }
+    match ended {
+        Err(served) => served,
+        Ok(drain) => {
+            let _ = close.send(());
+            tokio::time::timeout(drain, server).await.unwrap_or(Ok(()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -902,9 +907,14 @@ mod tests {
     }
 
     async fn open(app: &App, requests: usize) {
-        while app.admission.open() != requests {
-            tokio::task::yield_now().await;
-        }
+        let arrived = async {
+            while app.admission.open() != requests {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), arrived)
+            .await
+            .expect("the requests are admitted");
     }
 
     #[tokio::test]
@@ -951,9 +961,6 @@ mod tests {
             .map(|_| tokio::spawn(reqwest::get(url.clone())))
             .collect();
         open(&app, MANY).await;
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-        }
         app.admission.drain();
         finish.add_permits(MANY);
         app.admission.cut();

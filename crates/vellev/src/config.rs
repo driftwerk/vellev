@@ -318,8 +318,9 @@ pub struct Config {
     /// of its tenants by the delay and twice this, with the time that takes;
     /// it is done by the delay and four times this. Keep the platform's own
     /// grace period (ECS `stopTimeout`, Swarm `stop_grace_period`) over the
-    /// first so that it lets go of its tenants before it is killed, and over
-    /// the second so that it aborts what it cut off too.
+    /// delay and twice this, with the time letting go takes, so that it lets
+    /// go of its tenants before it is killed, and over the delay and four
+    /// times this so that it aborts what it cut off too.
     #[arg(long, env = "VELLEV_DRAIN_SECS", default_value_t = 20)]
     pub drain_secs: u64,
 }
