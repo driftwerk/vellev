@@ -11,7 +11,8 @@
 //! `dot_and_norm` no longer vectorised, cosine at 12,973; the look for a
 //! zero made value by value, zero rows at 6,483; one more vectorised pass
 //! over the row in `distance`, cosine at 1,807, 3.85 times dot. The portable
-//! way is not held to these.
+//! way is not held to these, so where the way is not AVX2, as on aarch64, the
+//! test gates nothing, whether valgrind is required or not.
 //!
 //! Not seen: the tiny-row path in `f64`, the clustered index's scoring, and
 //! that instructions are not time.
@@ -28,6 +29,23 @@ const ZERO_ROWS_OVER_COSINE: f64 = 1.9;
 const L2_OVER_DOT: f64 = 1.3;
 const DOT_PER_ROW: f64 = 565.0;
 const COSINE_PER_ROW: f64 = 1_335.0;
+
+/// A directory for the profiles, removed however the test ends.
+struct Profiles(PathBuf);
+
+impl Profiles {
+    fn made() -> Self {
+        let directory = std::env::temp_dir().join(format!("score-cost-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory for the profiles");
+        Self(directory)
+    }
+}
+
+impl Drop for Profiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// What one run of the program counted.
 struct Run {
@@ -115,20 +133,19 @@ fn run(valgrind: &str, kind: &str, directory: &std::path::Path) -> Option<Run> {
 )]
 fn scoring_by_cosine_costs_what_a_vectorised_sum_and_one_look_for_a_zero_do() {
     let valgrind = std::env::var("VELLEV_VALGRIND").unwrap_or_else(|_| "valgrind".into());
-    let directory = std::env::temp_dir().join(format!("score-cost-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).expect("a directory for the profiles");
-    let Some(none) = run(&valgrind, "none", &directory) else {
+    let profiles = Profiles::made();
+    let directory = &profiles.0;
+    let Some(none) = run(&valgrind, "none", directory) else {
         println!("no valgrind: nothing run");
         return;
     };
     let per_row = |kind: &str| {
-        let run = run(&valgrind, kind, &directory).expect("valgrind ran for `none`");
+        let run = run(&valgrind, kind, directory).expect("valgrind ran for `none`");
         assert_eq!(run.way, none.way, "the way the sums are made in");
         (run.instructions - none.instructions) as f64 / run.scored as f64
     };
     let (dot, l2) = (per_row("dot"), per_row("l2"));
     let (cosine, zero) = (per_row("cosine"), per_row("cosine-zero"));
-    std::fs::remove_dir_all(&directory).expect("the profiles are removed");
     println!(
         "per row, on the {} way: dot {dot:.1}, squared distance {l2:.1}, cosine {cosine:.1}, \
          cosine over zero rows {zero:.1}",

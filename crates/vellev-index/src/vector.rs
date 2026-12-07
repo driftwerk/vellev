@@ -123,7 +123,9 @@ fn dot_and_norm(a: &[f32], b: &[f32]) -> (f32, f32) {
     f32s::chosen().dot_and_norm(a, b)
 }
 
-/// What the sums over `f32` vectors are made with on this machine.
+/// What the sums over `f32` vectors are made with on this machine: for the
+/// `score_cost` example, which says it to the guard that counts its
+/// instructions. Not for use.
 #[doc(hidden)]
 pub fn scoring_way() -> &'static str {
     f32s::chosen().name
