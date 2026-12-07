@@ -2036,9 +2036,9 @@ impl Drop for Landing {
         };
         let runtime = tokio::runtime::Handle::try_current().ok();
         if let Some(runtime) = runtime.filter(|_| !self.within.is_zero()) {
-            let until = tokio::time::Instant::now() + self.within;
+            let within = self.within;
             runtime.spawn(async move {
-                tokio::time::sleep_until(until).await;
+                tokio::time::sleep(within).await;
                 drop(under_way);
             });
         }
@@ -4783,6 +4783,18 @@ mod tests {
         marks.landed(&key, within, async { Ok(()) }).await.unwrap();
         assert!(!under_way(), "answered");
         assert!(marks.entries().is_empty());
+    }
+
+    /// A write a store says may land however late holds its key under way,
+    /// and its guard does not panic reckoning when it ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_may_land_however_late_holds_its_key() {
+        let marks = Arc::new(Marks::default());
+        let key = vectors(1);
+        let failed = async { Err::<(), _>(unanswered(&key, Duration::MAX)) };
+        assert!(marks.landed(&key, Duration::MAX, failed).await.is_err());
+        tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+        assert!(marks.track(&key).install().moved(0));
     }
 
     /// A store says its writes land as late as it waits on a request, and a
