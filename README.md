@@ -517,16 +517,17 @@ so a key is rotated by trusting the new one beside the old.
 ready and keeps serving for `VELLEV_STOP_DELAY_SECS` (a few seconds on Docker
 Swarm; none is needed on ECS). It then stops warming and refuses every new
 API request, with `503` and `Retry-After`, while what is in flight
-finishes, for `VELLEV_DRAIN_SECS` at the most; what is still open then is cut, and answered `503` as one that may or may not
-have been done, and waited for as long again. Only then does it let go of
+finishes, for `VELLEV_DRAIN_SECS` at the most; what is still open then is
+cut, and answered `503` as one that may or may not have been done, and
+waited for as long again. Only then does it let go of
 its tenants, so that another node takes them up while this one still answers,
 and close its port, for `VELLEV_DRAIN_SECS` again at the most. Keep the
 delay and twice the drain, with the time letting go takes, under the
 platform's grace period; and the delay and four times the drain, for the
 aborts of uploads the stop cut off to be sent too. A second SIGTERM or
-ctrl-c cuts what is open and ends every wait that remains at once; the node
-still lets go of its tenants. A node answers `/health/live` as
-soon as it is up and `/health/ready` once it has reached Postgres; until then
+ctrl-c cuts what is open, waits at most `VELLEV_DRAIN_SECS` for it to end,
+and skips every other wait; the node still lets go of its tenants. A node
+answers `/health/live` as soon as it is up and `/health/ready` once it has reached Postgres; until then
 the API answers 503.
 
 ```sh

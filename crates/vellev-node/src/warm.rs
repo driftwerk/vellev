@@ -123,7 +123,8 @@ impl Node {
         self.0.warm.opening.load(Ordering::SeqCst)
     }
 
-    /// Stop warming, and wait until it has.
+    /// Stop warming, and wait until it has: a copy it had begun to open is
+    /// opened all the same, as a read of it would.
     pub async fn stop_warming(&self) {
         let task = self.0.warm.task.lock().expect("warm lock").take();
         if let Some(task) = task {

@@ -447,10 +447,24 @@ impl Served {
         self.served.take().unwrap().await.unwrap().unwrap();
     }
 
-    /// Stop the node, and at once ask it again, as a second signal does.
-    pub async fn stop_twice(self) {
+    /// Stop the node, and once it refuses new work, ask it again, as a
+    /// second signal does.
+    pub async fn stop_twice(mut self) {
+        let _ = self
+            .stop
+            .take()
+            .unwrap()
+            .send(Stopping::at_once(STOP_WITHIN));
+        let refusing = async {
+            while self.get("/v1/limits").await.0 != StatusCode::SERVICE_UNAVAILABLE {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), refusing)
+            .await
+            .expect("the node begins to refuse");
         self.hurry.notify_one();
-        self.stop().await;
+        self.served.take().unwrap().await.unwrap().unwrap();
     }
 }
 
