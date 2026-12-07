@@ -80,9 +80,15 @@ impl Admission {
                 open = self.open(),
                 "stopping with requests still open: cutting them"
             );
-            self.cut();
-            let _ = tokio::time::timeout(within, self.idle()).await;
+            self.cut_within(within).await;
         }
+    }
+
+    /// Cut what is open, and wait for at most `within` for each to be
+    /// dropped.
+    pub(crate) async fn cut_within(&self, within: Duration) {
+        self.cut();
+        let _ = tokio::time::timeout(within, self.idle()).await;
     }
 }
 

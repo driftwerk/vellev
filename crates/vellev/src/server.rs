@@ -867,7 +867,7 @@ pub async fn serve(
             }
             let emptied = app.admission.emptied(stopping.drain);
             if unless(hurried, emptied).await.is_none() {
-                app.admission.cut();
+                app.admission.cut_within(stopping.drain).await;
             }
             stopping.drain
         }

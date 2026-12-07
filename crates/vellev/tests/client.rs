@@ -849,7 +849,7 @@ async fn leaving_and_staying() -> (Arc<Holding>, Served, Served) {
 /// A write of [`stored`] to the notes at `node`, held in flight at its put.
 async fn a_write_held(node: &Served, holding: &Holding) -> tokio::task::JoinHandle<Answer> {
     node.with_notes(supplied()).await;
-    holding.puts.arm("");
+    holding.puts.arm("acme/");
     let (http, url) = (node.http.clone(), node.url.clone());
     let write = tokio::spawn(async move {
         answered(&http, Method::PUT, &url, &object(1), Some(stored())).await
