@@ -623,7 +623,7 @@ async fn a_file_too_large_for_the_most_parts_is_refused_before_any_of_it_goes_up
     });
     let refused = blobs.put("huge", Bytes::from(vec![0u8; 10_001])).await;
     assert!(
-        matches!(refused, Err(StorageError::Blob { .. })),
+        matches!(refused, Err(StorageError::Unsent { .. })),
         "{refused:?}"
     );
     assert_eq!(store.whole.load(Ordering::SeqCst), 0);
