@@ -393,12 +393,13 @@ async fn a_gather_is_timed_as_the_copy(builds: Arc<MergeBuilds>) {
     };
     let gather = one(Timed::Merge(MergePhase::Gather));
     let build = one(Timed::Merge(MergePhase::Build));
-    let plan = one(Timed::BuildingHeld(Holder::MergePlan));
     assert!(gather.took >= HELD, "the copy timed {:?}", gather.took);
     assert!(
-        plan.took < HELD / 2,
-        "the plan held the lock through the gather: {:?}",
-        plan.took
+        !events.iter().any(|event| matches!(
+            event.timed,
+            Timed::BuildingHeld(holder) if holder != Holder::MergeCommit
+        )),
+        "a merge held the building lock before its commit: {events:?}"
     );
     assert!(
         build.at - build.took >= gather.at,

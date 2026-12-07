@@ -472,17 +472,21 @@ async fn a_merges_gather_is_timed_apart_from_its_build() {
     builds.hold(None);
     assert!(merging.await.unwrap().unwrap().is_some());
     let events = timings.drain_events();
-    let plan = kept(&events, Timed::BuildingHeld(Holder::MergePlan));
+    let held_before_commit: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(event.timed, Timed::BuildingHeld(holder) if holder != Holder::MergeCommit)
+        })
+        .collect();
     let gather = kept(&events, Timed::Merge(MergePhase::Gather));
     let build = kept(&events, Timed::Merge(MergePhase::Build));
     let commit = kept(&events, Timed::BuildingHeld(Holder::MergeCommit));
     assert_eq!(
-        (plan.len(), gather.len(), build.len()),
-        (1, 1, 1),
+        (held_before_commit.len(), gather.len(), build.len()),
+        (0, 1, 1),
         "{events:?}"
     );
     assert_eq!(commit.len(), 1, "{events:?}");
-    assert!(plan[0] < HELD / 2, "the plan held the lock {:?}", plan[0]);
     assert!(gather[0] < HELD / 2, "the gather took {:?}", gather[0]);
     assert!(build[0] >= HELD, "the build took {:?}", build[0]);
     for phase in [MergePhase::Turn, MergePhase::Upload, MergePhase::Load] {

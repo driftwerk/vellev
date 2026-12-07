@@ -21,8 +21,6 @@ use std::time::{Duration, Instant};
 pub enum Holder {
     /// A flush: from before it copies the memtable's rows to its commit.
     Flush,
-    /// A merge planning, in moments: its gather comes after, with no lock.
-    MergePlan,
     /// A merge committing: its flush along, and its checkpoint.
     MergeCommit,
     /// The curves of segments' rows committed.
@@ -34,9 +32,8 @@ pub enum Holder {
 }
 
 impl Holder {
-    pub const ALL: [Holder; 6] = [
+    pub const ALL: [Holder; 5] = [
         Holder::Flush,
-        Holder::MergePlan,
         Holder::MergeCommit,
         Holder::Curves,
         Holder::Clean,
@@ -46,7 +43,6 @@ impl Holder {
     pub fn name(self) -> &'static str {
         match self {
             Holder::Flush => "flush",
-            Holder::MergePlan => "merge_plan",
             Holder::MergeCommit => "merge_commit",
             Holder::Curves => "curves",
             Holder::Clean => "clean",

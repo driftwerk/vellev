@@ -1001,8 +1001,8 @@ impl Tenant {
         self.work.writer.hold_merges_before_commit()
     }
 
-    /// Hold the tenant's merges as they have planned, holding its building
-    /// lock, until let go. For tests.
+    /// Hold the tenant's merges as they have planned, with their turns and
+    /// no lock, until let go. For tests.
     #[doc(hidden)]
     pub fn hold_merges_at_plan(&self) -> Arc<vellev_storage::MergeGate> {
         self.work.writer.hold_merges_at_plan()
@@ -1986,9 +1986,11 @@ impl Taken {
                     .is_some_and(|now| Arc::ptr_eq(now, opening));
                 let unheld = Arc::strong_count(opening) == 2 && Arc::strong_count(tenant) == 2;
                 let free_of_others = same && unheld;
-                // The lock before what is asked of the merges: a merge
-                // sets its mark only holding it, so that a sweep that holds
-                // it sees every plan made.
+                // The lock before what is asked of the merges, so that a
+                // tenant whose lock is busy is kept and no merge is stopped
+                // for nothing. The mark and the stop are ordered by the
+                // merge's own lock, not by this one: a merge that has not
+                // marked yet is stopped here, with its turn.
                 let building = free_of_others
                     .then_some(tenant)
                     .and_then(|tenant| tenant.work.writer.building_if_free());
