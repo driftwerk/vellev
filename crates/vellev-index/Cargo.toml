@@ -8,6 +8,8 @@ publish = true
 description = "Vector, keyword and filter indexes of the vellev vector database"
 keywords = ["vector", "database", "search", "embeddings"]
 categories = ["database"]
+# The instruction-count guard runs only in this repository's CI.
+exclude = ["examples/score_cost.rs", "tests/score_cost.rs"]
 
 [features]
 openapi = ["dep:utoipa", "vellev-core/openapi"]
