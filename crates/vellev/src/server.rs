@@ -880,7 +880,6 @@ pub async fn serve(
             })
             .into_future(),
     );
-    let _aborts = AbortsOnDrop(server.abort_handle());
     tokio::pin!(drained);
     let ended = tokio::select! {
         served = &mut server => Err(served),
@@ -903,15 +902,6 @@ pub async fn serve(
                 }
             }
         }
-    }
-}
-
-/// The server's task, ended with the `serve` that made it, however that ends.
-struct AbortsOnDrop(tokio::task::AbortHandle);
-
-impl Drop for AbortsOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
