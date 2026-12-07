@@ -667,7 +667,7 @@ async fn a_tenant_its_merge_holds_is_timed_as_one_held_spell() {
 /// about 235 s on a 30 s lease, its 5 s in memory, one upload request's
 /// 187 s, 20 s on local disk and three tries to commit of 7.5 s.
 #[tokio::test(start_paused = true)]
-async fn a_tenant_its_merge_commit_holds_under_the_lock_is_timed_as_one_held_spell() {
+async fn a_tenant_its_merge_commit_holds_under_the_lock_is_timed_as_one_building_spell() {
     let (node, held, gate) = merging_held_before_commit().await;
     let writer = held.writer().clone();
     let committing = writer.hold_checkpoints_once_adopted();
