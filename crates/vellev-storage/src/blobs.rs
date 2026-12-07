@@ -1871,7 +1871,9 @@ pub struct CachedBlobs {
 /// asked the store tells it that another write was in step with it, so that
 /// the store may hold the other's file and not its own. The look at the
 /// count and the change of the copy it decides are made with the key's lock
-/// held, by a step that holds the key marked till it ends, however late.
+/// held, by a step that holds the key marked till it ends, however late. A
+/// put or delete the store did not answer holds its key under way for as
+/// long after as it may land (see [`Marks::landed`]).
 ///
 /// The copy is also changed, without the count, by `link_local`,
 /// `forget_local`, and the removal of a damaged entry. Another process on
@@ -2475,9 +2477,7 @@ impl Drop for Unbegun {
 }
 
 /// The copy of the file under `key` to forget once the file is put or
-/// deleted, and forgotten on a task of its own if this is dropped before. A
-/// store call dropped while still on its way may land after, which no read
-/// that begins after is kept from.
+/// deleted, and forgotten on a task of its own if this is dropped before.
 struct Forgetting {
     blobs: Option<CachedBlobs>,
     key: String,
@@ -2649,8 +2649,8 @@ impl Blobs for CachedBlobs {
     /// were the file deleted and its copy left, a read would be answered
     /// with a file the store no longer has.
     ///
-    /// No read keeps a copy while the delete is under way, nor after it, by
-    /// whatever end it comes to (see [`Marks::under_way`]).
+    /// No read keeps a copy while the delete is under way (see
+    /// [`Marks::under_way`] and [`Marks::landed`]).
     async fn delete(&self, key: &str) -> Result<()> {
         let _under_way = self.marks.under_way(key);
         self.forget(key).await?;
