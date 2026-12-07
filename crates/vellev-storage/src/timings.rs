@@ -164,8 +164,8 @@ impl MergeEnd {
 /// Why a sweep over the memory budget kept a tenant it chose to let go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KeptFor {
-    /// Something else held it: a request, a restore, or a merge that has
-    /// planned.
+    /// Something else held it: a request, a restore, a merge that has
+    /// planned, or a rows pass.
     Held,
     /// Nothing else held it, but its building lock was busy.
     Building,

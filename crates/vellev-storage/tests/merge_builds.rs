@@ -2131,14 +2131,14 @@ async fn taking_the_merges_of_a_writer_with_none_planned_stops_the_one_queued_an
     })
     .await;
     assert_eq!(
-        second.end_merges_unless_planned(),
+        second.end_merges_unless_held(),
         MergesEnded::Ended { stopped: true },
         "the merge queued for a turn was not stopped"
     );
     let given_up = within(10, "the merge queued for a turn never gave up", waiting).await;
     assert_eq!(given_up.unwrap().unwrap(), None);
     assert_eq!(
-        second.end_merges_unless_planned(),
+        second.end_merges_unless_held(),
         MergesEnded::Ended { stopped: false },
         "one merge stopped twice"
     );
@@ -2164,7 +2164,7 @@ async fn taking_the_merges_of_a_writer_whose_merge_has_planned_changes_nothing()
         async move { writer.merge().await }
     });
     until(60, "the merge never came to build", || builds.held() == 1).await;
-    assert_eq!(writer.end_merges_unless_planned(), MergesEnded::Planned);
+    assert_eq!(writer.end_merges_unless_held(), MergesEnded::Planned);
     assert_eq!(builds.draining(), 0, "the merge planned was stopped");
     builds.hold(None);
     let merged = within(60, "the merge never ended", merging).await;
@@ -2313,7 +2313,7 @@ async fn a_merge_at_its_plan_leaves_the_building_lock_free_to_a_take() {
     assert!(free.is_some(), "a merge held the building lock to plan");
     drop(free);
     assert_eq!(
-        writer.end_merges_unless_planned(),
+        writer.end_merges_unless_held(),
         MergesEnded::Ended { stopped: true }
     );
     gate.release.notify_one();

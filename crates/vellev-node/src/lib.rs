@@ -1960,11 +1960,12 @@ struct Taken {
 impl Taken {
     /// Take `held` out of `open` if it is still the one held and nobody but
     /// the node and this sweep has it, nor is opening it, its building lock
-    /// is free and no merge of its has planned; else keep it, for a later
-    /// sweep to look at, as a sweep waits on no lock of a tenant's. A tenant
-    /// taken has no merge begin on it from then on, and the one queued for a
-    /// turn is stopped and counted here. Counted as taken out for the
-    /// budget, or for being idle.
+    /// is free, no merge of its has planned and no rows pass of its holds
+    /// its segments; else keep it, for a later sweep to look at, as a sweep
+    /// waits on no lock of a tenant's. A tenant taken has no merge or rows
+    /// pass begin on it from then on, and the merge queued for a turn is
+    /// stopped and counted here. Counted as taken out for the budget, or
+    /// for being idle.
     fn take(&mut self, open: &mut Open, held: &Held, for_budget: bool) {
         if !self.taken(open, held, for_budget) {
             return;
@@ -1993,9 +1994,9 @@ impl Taken {
                 let building = free_of_others
                     .then_some(tenant)
                     .and_then(|tenant| tenant.work.writer.building_if_free());
-                let mut planned = false;
+                let mut worked_on = false;
                 if let Some(building) = building {
-                    match tenant.work.writer.end_merges_unless_planned() {
+                    match tenant.work.writer.end_merges_unless_held() {
                         MergesEnded::Ended { stopped } => {
                             if stopped {
                                 tenant.work.hold.stops.count(Lost::LetGo);
@@ -2006,11 +2007,11 @@ impl Taken {
                             self.freed += held.size;
                             return true;
                         }
-                        MergesEnded::Planned => planned = true,
+                        MergesEnded::Planned | MergesEnded::RowsPassing => worked_on = true,
                     }
                 }
                 if same {
-                    let why = match free_of_others && !planned {
+                    let why = match free_of_others && !worked_on {
                         true => KeptFor::Building,
                         false => KeptFor::Held,
                     };
@@ -2269,7 +2270,7 @@ pub struct LetGo {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeptBySweeps {
     /// Held by something else, as a request or a restore is, or with a
-    /// merge that has planned: looked at first.
+    /// merge that has planned or a rows pass under way: looked at first.
     pub held: u64,
     /// With its building lock busy, nothing else holding it.
     pub building: u64,
@@ -2577,8 +2578,8 @@ impl Node {
 
     /// How many tenants sweeps chose to let go, for being idle or for the
     /// memory budget, but found something else holding, as a request or a
-    /// restore does, or a merge that has planned, or with their building
-    /// lock busy: let go at a later round.
+    /// restore does, or a merge that has planned, or a rows pass, or with
+    /// their building lock busy: let go at a later round.
     pub fn tenants_kept_by_sweeps(&self) -> u64 {
         let KeptBySweeps { held, building } = self.kept_by_sweeps();
         held + building

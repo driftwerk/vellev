@@ -485,7 +485,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     histograms(
         encoder,
         "sweep_kept_seconds",
-        "Spells sweeps over budget kept a tenant written for, first keeping sweep to last, so to one sweep's resolution, by reason: held (a request, a restore or a merge that has planned) or building (its building lock busy)",
+        "Spells sweeps over budget kept a tenant written for, first keeping sweep to last, so to one sweep's resolution, by reason: held (a request, a restore, a merge that has planned or a rows pass) or building (its building lock busy)",
         "reason",
         KeptFor::ALL.map(|why| (why.name(), timings.seconds(Timed::Kept(why)))),
     )?;
@@ -732,7 +732,7 @@ impl Collector for Counted {
         let counter = ConstCounter::new(0u64);
         let mut family = encoder.encode_descriptor(
             "sweep_tenants_kept",
-            "Tenants and copies sweeps kept, by reason: held (a request, a restore or a merge that has planned) or building (its building lock busy)",
+            "Tenants and copies sweeps kept, by reason: held (a request, a restore, a merge that has planned or a rows pass) or building (its building lock busy)",
             None,
             counter.metric_type(),
         )?;

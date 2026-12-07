@@ -1193,6 +1193,9 @@ pub struct Writer {
     /// Where a test holds each merge as it has planned, with its turn and
     /// no lock: see [`Self::hold_merges_at_plan`].
     plan_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
+    /// Where a test holds each rows pass off the async threads: see
+    /// [`Self::hold_rows_passes`].
+    rows_pass_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
     /// How many flushes have asked for the building lock: see
     /// [`Self::flushes_asked_for_building`].
     flushes_asked: AtomicUsize,
@@ -1234,9 +1237,14 @@ pub struct Writer {
     /// Whether the merge under way has planned, holding its turn: read only
     /// under `merge_stop`'s lock, and meaning nothing unless it holds a stop.
     merge_planned_mark: AtomicBool,
-    /// Whether the writer is being let go, so that no merge is to begin on
-    /// it: set and read only under `merge_stop`'s lock, and never cleared.
+    /// Whether the writer is being let go, so that no merge or rows pass is
+    /// to begin on it: set and read only under `merge_stop`'s lock, and
+    /// never cleared.
     merges_closed: AtomicBool,
+    /// How many rows passes hold the writer's segments off the async
+    /// threads: one begins only under `merge_stop`'s lock, and is read
+    /// under it.
+    rows_passes: Arc<AtomicUsize>,
     /// The task the merge under way runs on, if it runs on one.
     merge_task: std::sync::Mutex<Option<tokio::task::Id>>,
     /// The merge builds this writer's merges take turns among: the node's,
@@ -1264,10 +1272,24 @@ pub enum MergesEnded {
     /// A merge has planned: nothing was changed, and the tenant is not
     /// to be let go for now.
     Planned,
-    /// No merge has planned. None begins on the writer from now on, and
-    /// the one under way, if any, is stopped; `stopped` says this call
-    /// stopped it.
+    /// A rows pass holds the writer's segments off the async threads, where
+    /// letting the tenant go would not free them: nothing was changed, as
+    /// for [`Self::Planned`].
+    RowsPassing,
+    /// No merge has planned, and no rows pass is under way. None of either
+    /// begins on the writer from now on, and the merge under way, if any,
+    /// is stopped; `stopped` says this call stopped it.
     Ended { stopped: bool },
+}
+
+/// A rows pass under way, counted in its writer's `rows_passes` until it
+/// is dropped with what it holds of the segments.
+struct RowsPassing(Arc<AtomicUsize>);
+
+impl Drop for RowsPassing {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// What asking merges to stop found.
@@ -1579,6 +1601,7 @@ impl Writer {
             keeping: Arc::default(),
             merge_gate: std::sync::Mutex::new(None),
             plan_gate: std::sync::Mutex::new(None),
+            rows_pass_gate: std::sync::Mutex::new(None),
             flushes_asked: AtomicUsize::new(0),
             adopted_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1595,6 +1618,7 @@ impl Writer {
             merge_past_loading: AtomicBool::new(false),
             merge_planned_mark: AtomicBool::new(false),
             merges_closed: AtomicBool::new(false),
+            rows_passes: Arc::default(),
             merge_task: std::sync::Mutex::new(None),
             merge_builds: MergeBuilds::new(MERGE_BUILDS),
             merge_place: std::sync::Mutex::new(None),
@@ -3224,20 +3248,46 @@ impl Writer {
     /// What is missing is worked out afresh at each call, from the segments
     /// there are, so a pass cut short, by the tenant being let go or the
     /// lease lost, is made again by the next. Returns the position
-    /// committed, or None if nothing was missing.
+    /// committed, or None if nothing was missing or the writer is being let
+    /// go.
+    ///
+    /// Counted as under way until the work off the async threads ends,
+    /// however long after the caller stops waiting for it, so that no sweep
+    /// lets the tenant go while that work holds its segments.
     pub async fn rows_pass(&self) -> Result<Option<LogPosition>> {
+        let Some(passing) = self.rows_passing() else {
+            return Ok(None);
+        };
         let missing = self.partition.read(State::curves_missing);
         if missing.is_empty() {
             return Ok(None);
         }
+        let gate = lock(&self.rows_pass_gate)
+            .clone()
+            .map(|gate| (gate, Handle::current()));
         let curves = blocking(move || {
-            missing
+            if let Some((gate, runtime)) = gate {
+                gate.reached.notify_one();
+                runtime.block_on(gate.release.notified());
+            }
+            let curves = missing
                 .into_iter()
                 .filter_map(|missing| Some((missing.key.clone(), missing.curve()?)))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            drop(passing);
+            curves
         })
         .await?;
         self.commit_curves(curves).await
+    }
+
+    /// A rows pass counted as under way, unless the writer is being let go.
+    fn rows_passing(&self) -> Option<RowsPassing> {
+        let _under_way = lock(&self.merge_stop);
+        (!self.merges_closed.load(Ordering::SeqCst)).then(|| {
+            self.rows_passes.fetch_add(1, Ordering::SeqCst);
+            RowsPassing(self.rows_passes.clone())
+        })
     }
 
     /// Commit `curves`, each for the segment its key names (recall note,
@@ -3989,17 +4039,21 @@ impl Writer {
     /// What a sweep does to the merges of a tenant it takes out to let go,
     /// in one call under the lock a merge's stop is asked under.
     ///
-    /// A merge that has planned is left as it is. Otherwise no merge begins
-    /// on the writer from now on, and the merge under way, queued for a
-    /// turn or yet to find there is nothing to do, is stopped: this says
-    /// whether it was this that stopped it, so that it is counted once. The
-    /// lock a place kept for a turn is given up under is taken with
+    /// A merge that has planned, or a rows pass under way, leaves the
+    /// writer as it is. Otherwise no merge or rows pass begins on the
+    /// writer from now on, and the merge under way, queued for a turn or
+    /// yet to find there is nothing to do, is stopped: this says whether it
+    /// was this that stopped it, so that it is counted once. The lock a
+    /// place kept for a turn is given up under is taken with
     /// `merge_stop`'s held, which nothing else takes in the other order.
     #[doc(hidden)]
-    pub fn end_merges_unless_planned(&self) -> MergesEnded {
+    pub fn end_merges_unless_held(&self) -> MergesEnded {
         let under_way = lock(&self.merge_stop);
         if under_way.is_some() && self.merge_planned_mark.load(Ordering::SeqCst) {
             return MergesEnded::Planned;
+        }
+        if self.rows_passes.load(Ordering::SeqCst) > 0 {
+            return MergesEnded::RowsPassing;
         }
         self.merges_closed.store(true, Ordering::SeqCst);
         let stopping = self.stopping_merges_under(&under_way);
@@ -4142,6 +4196,16 @@ impl Writer {
     #[doc(hidden)]
     pub fn stop_holding_merges_at_plan(&self) {
         *self.plan_gate.lock().expect("gate lock") = None;
+    }
+
+    /// Hold every rows pass from now on off the async threads, holding what
+    /// it passes over of the segments, at the gate given back, until it is
+    /// released. For tests that make a sweep meet a rows pass there.
+    #[doc(hidden)]
+    pub fn hold_rows_passes(&self) -> Arc<MergeGate> {
+        let gate = Arc::new(MergeGate::default());
+        *lock(&self.rows_pass_gate) = Some(gate.clone());
+        gate
     }
 
     /// Hold merges no more: a merge from now on goes straight from its
