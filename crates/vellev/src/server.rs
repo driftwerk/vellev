@@ -880,6 +880,7 @@ pub async fn serve(
             })
             .into_future(),
     );
+    let _aborts = AbortsOnDrop(server.abort_handle());
     tokio::pin!(drained);
     let ended = tokio::select! {
         served = &mut server => Err(served),
@@ -905,6 +906,15 @@ pub async fn serve(
     }
 }
 
+/// The server's task, ended with the `serve` that made it, however that ends.
+struct AbortsOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortsOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// What the server's task came to: its own result, or its panic carried on.
 fn served_by(task: Result<std::io::Result<()>, tokio::task::JoinError>) -> std::io::Result<()> {
     task.unwrap_or_else(|failed| match failed.try_into_panic() {
@@ -926,8 +936,7 @@ async fn unless<T>(hurried: impl Future<Output = ()>, wait: impl Future<Output =
 mod tests {
     use super::*;
 
-    /// `route` served through `admitting` alone, and the app it asks.
-    async fn admitting_only(route: Router<App>) -> (App, String) {
+    fn app() -> App {
         let limits = Limits {
             results: 10,
             body: 1024,
@@ -935,7 +944,12 @@ mod tests {
             reads: 1,
             reads_wait: Duration::from_millis(10),
         };
-        let app = App::new(Arc::new([]), limits);
+        App::new(Arc::new([]), limits)
+    }
+
+    /// `route` served through `admitting` alone, and the app it asks.
+    async fn admitting_only(route: Router<App>) -> (App, String) {
+        let app = app();
         let router = route
             .layer(from_fn_with_state(app.clone(), admitting))
             .with_state(app.clone());
@@ -958,13 +972,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_node_answers_new_connections_while_it_gives_up_its_tenants() {
-        let limits = Limits {
-            results: 10,
-            body: 1024,
-            embedding_urls: Arc::new([]),
-            reads: 1,
-            reads_wait: Duration::from_millis(10),
-        };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1/limits", listener.local_addr().unwrap());
         let (letting_go, giving_up) = (
@@ -973,7 +980,7 @@ mod tests {
         );
         let serving = tokio::spawn(serve(
             listener,
-            App::new(Arc::new([]), limits),
+            app(),
             async { Stopping::at_once(Duration::from_secs(60)) },
             std::future::pending(),
             {
@@ -1001,6 +1008,32 @@ mod tests {
             .expect("it stops")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_serve_that_is_dropped_takes_its_server_with_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(serve(
+            listener,
+            app(),
+            std::future::pending(),
+            std::future::pending(),
+            async {},
+        ));
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("the server answers while it serves");
+        serving.abort();
+        let _ = serving.await;
+        let closed = async {
+            while tokio::net::TcpStream::connect(address).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .expect("the port closes with the serve that held it");
     }
 
     #[tokio::test]
