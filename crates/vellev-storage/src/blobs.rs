@@ -4749,6 +4749,27 @@ mod tests {
         }
     }
 
+    /// How long `key` is under way from now, a read through it keeping
+    /// nothing meanwhile; failed if it is not under way, or is still after
+    /// twice `within`.
+    async fn under_way_for(marks: &Arc<Marks>, key: &str, within: Duration) -> Duration {
+        let started = tokio::time::Instant::now();
+        let under_way = || marks.track(key).install().moved(0);
+        let during = marks.track(key);
+        assert!(under_way(), "under way at once");
+        let ended = async {
+            while under_way() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let ended = tokio::time::timeout(within * 2, ended).await;
+        assert!(ended.is_ok(), "still under way");
+        assert!(during.install().moved(0), "a read through it keeps nothing");
+        drop(during);
+        assert!(marks.entries().is_empty());
+        started.elapsed()
+    }
+
     /// A write the store did not answer, failed or given up, is under way for
     /// as long as the store says it may land, and no longer; one it answered
     /// is not.
@@ -4757,31 +4778,22 @@ mod tests {
         let marks = Arc::new(Marks::default());
         let key = vectors(1);
         let within = Duration::from_secs(60);
-        let under_way = || marks.track(&key).install().moved(0);
-        let started = tokio::time::Instant::now();
+        let as_long = within..within + Duration::from_secs(1);
 
         let failed = async { Err::<(), _>(unanswered(&key, within)) };
         assert!(marks.landed(&key, within, failed).await.is_err());
-        let dropped = marks.landed(&key, within, std::future::pending::<Result<()>>());
-        let second = Duration::from_secs(1);
-        assert!(tokio::time::timeout(second, dropped).await.is_err());
-        let during = marks.track(&key);
-        assert!(under_way());
+        let lasted = under_way_for(&marks, &key, within).await;
+        assert!(as_long.contains(&lasted), "failed: {lasted:?}");
 
-        while under_way() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(
-            started.elapsed() >= within + second,
-            "{:?}",
-            started.elapsed()
-        );
-        assert!(during.install().moved(0), "a read through it keeps nothing");
-        drop(during);
-        assert!(marks.entries().is_empty());
+        let dropped = marks.landed(&key, within, std::future::pending::<Result<()>>());
+        assert!(tokio::time::timeout(Duration::from_secs(1), dropped)
+            .await
+            .is_err());
+        let lasted = under_way_for(&marks, &key, within).await;
+        assert!(as_long.contains(&lasted), "given up: {lasted:?}");
 
         marks.landed(&key, within, async { Ok(()) }).await.unwrap();
-        assert!(!under_way(), "answered");
+        assert!(!marks.track(&key).install().moved(0), "answered");
         assert!(marks.entries().is_empty());
     }
 
