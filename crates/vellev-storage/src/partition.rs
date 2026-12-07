@@ -567,11 +567,10 @@ impl Partition {
     /// store keeps copies of are never read whole into memory: they may be
     /// more than it holds. A copy whose disk does not answer, or does not
     /// take the file, fails the load, to be tried again, and one that
-    /// answers slowly is waited for as long as it gets on. A fetch that a
-    /// write or delete of the file overtakes fails the load too
-    /// ([`StorageError::Overtaken`]). Only from a store that keeps no copies
-    /// at all, which a node is not run on, are they fetched and held in
-    /// memory; and anywhere but on Unix, where no file is read in place.
+    /// answers slowly is waited for as long as it gets on. Only from a
+    /// store that keeps no copies at all, which a node is not run on, are
+    /// they fetched and held in memory; and anywhere but on Unix, where no
+    /// file is read in place.
     async fn column(&self, key: &str, held: Option<Column>) -> Result<Column> {
         self.own(key)?;
         let in_place = cfg!(unix);
@@ -609,9 +608,8 @@ impl Partition {
     /// that did not answer in time is tried again, while the right is
     /// held, up to [`RELOAD_TRIES`] times in all. Nothing else is tried
     /// again: not a store that did not answer, nor a file that is not
-    /// whole, nor a fetch a write overtook, which fails alike while the
-    /// write may land. Each try takes as long again as the disk is given,
-    /// and writes are refused all the while.
+    /// whole. Each try takes as long again as the disk is given, and
+    /// writes are refused all the while.
     async fn column_reloaded(&self, key: &str, reloading: Option<&dyn Held>) -> Result<Column> {
         let Some(right) = reloading else {
             return self.column(key, None).await;
@@ -644,9 +642,7 @@ impl Partition {
     /// still hold the disk's turn at large files, which a second try would
     /// wait on for as long as that step hangs. Held instead, the vectors
     /// would be in memory until the partition is next loaded, unseen under
-    /// a cap on memory that counts on their being read in place. A fetch a
-    /// write or delete of the file overtakes fails the build alike
-    /// ([`StorageError::Overtaken`]).
+    /// a cap on memory that counts on their being read in place.
     async fn column_built(
         &self,
         key: &str,
@@ -687,10 +683,6 @@ impl Partition {
             }
             Ok(None) => Ok(held.into_inner()),
             Err(error) if stopping.is_some_and(Stopping::is_stopped) => Err(error),
-            Err(error @ StorageError::Overtaken { .. }) => {
-                tracing::warn!(key, %error, "a segment just built is not kept: it was written or deleted as it was read back");
-                Err(error)
-            }
             Err(error) => {
                 tracing::error!(key, %error, "a segment just built is not kept: its vectors could not be read from local disk");
                 Err(error)
@@ -712,7 +704,11 @@ impl Partition {
     async fn mapped(&self, key: &str, local: Local, stopping: Option<&Stopping>) -> Result<Mapped> {
         let asked = stopping.cloned();
         let stopping = stopping.cloned();
-        let Local { path, disk } = local;
+        let Local {
+            path,
+            disk,
+            lent: _lent,
+        } = local;
         let unreached = |error: std::io::Error| StorageError::Blob {
             key: key.to_string(),
             source: error.into(),

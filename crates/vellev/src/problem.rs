@@ -162,7 +162,6 @@ fn code(error: &StorageError) -> Code {
         | E::Blob { .. }
         | E::NoRoom { .. }
         | E::Embedding { .. }
-        | E::Overtaken { .. }
         | E::Closed
         | E::Restoring
         | E::Unheld(_)
@@ -436,8 +435,6 @@ mod tests {
         );
         assert_eq!(told(StorageError::Closed), unavailable);
         assert_eq!(told(blob()), unavailable);
-        let overtaken = StorageError::Overtaken { key: "k".into() };
-        assert_eq!(told(overtaken), unavailable);
         let unembedded = || StorageError::Embedding {
             model: "m".into(),
             reason: "away".into(),

@@ -155,8 +155,9 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     /// Fetch the file afresh into the store's copy of it on local disk, in
     /// place of whatever copy is there, a part at a time and never held
     /// whole in memory, and say where it lies. `None` from a store that
-    /// keeps no copies. Fails with [`StorageError::Overtaken`], keeping
-    /// nothing, if a write or delete of the file overtakes it.
+    /// keeps no copies. A store that keeps no copy of what it fetched, as a
+    /// write of the file may have made it stale, lends it to the caller
+    /// alone: it lies apart until the last clone of the [`Local`] goes.
     async fn fetch_local(&self, _key: &str) -> Result<Option<Local>> {
         Ok(None)
     }
@@ -274,11 +275,13 @@ pub async fn creates_only_once(blobs: &dyn Blobs, key: &str) -> Result<()> {
 }
 
 /// A copy of a file on local disk: where it lies, and the disk it lies on,
-/// by which whatever reads it there is run and given up.
+/// by which whatever reads it there is run and given up. One lent by
+/// [`Blobs::fetch_local`] is removed once the last clone of this goes.
 #[derive(Debug, Clone)]
 pub struct Local {
     pub path: PathBuf,
     pub disk: Disk,
+    pub(crate) lent: Option<Arc<Partial>>,
 }
 
 /// The failure of a request to the store about `key` that went unanswered
@@ -1148,7 +1151,11 @@ impl Local {
     /// says in time.
     async fn on(disk: &Disk, path: PathBuf) -> Option<Self> {
         let disk = disk.clone();
-        disk.sized(&path).await.ok().map(|_| Self { path, disk })
+        disk.sized(&path).await.ok().map(|_| Self {
+            path,
+            disk,
+            lent: None,
+        })
     }
 }
 
@@ -2393,15 +2400,17 @@ pub fn disk_room(path: &Path) -> Option<(u64, u64)> {
 }
 
 /// A file being fetched into the cache under a name of its own, removed
-/// if this is dropped before it is renamed into place: by a failure, or
-/// by a caller that stops waiting, as one whose client went away does. It
-/// is removed on a task of its own, as a step on the disk like any other.
+/// if this is dropped before it is renamed into place: by a failure, by a
+/// caller that stops waiting, as one whose client went away does, or once
+/// the last [`Local`] it is lent by goes. It is removed on a task of its
+/// own, as a step on the disk like any other.
 ///
 /// A step of the fetch may be on its thread still when this goes, and
 /// would write the file after it was removed: each looks, once it has
 /// written, whether the fetch was given up meanwhile, and removes the file
 /// itself if so. Whichever of the two comes last leaves nothing.
-struct Partial {
+#[derive(Debug)]
+pub(crate) struct Partial {
     disk: Disk,
     path: Option<PathBuf>,
     given_up: Arc<std::sync::atomic::AtomicBool>,
@@ -2436,7 +2445,11 @@ impl Drop for Partial {
         self.given_up.store(true, Ordering::SeqCst);
         let disk = self.disk.clone();
         runtime.spawn(async move {
-            let _ = disk.run(0, move || std::fs::remove_file(path)).await;
+            let removed = move || {
+                crate::column::forget_summed(&path);
+                std::fs::remove_file(path)
+            };
+            let _ = disk.run(0, removed).await;
         });
     }
 }
@@ -2682,9 +2695,9 @@ impl Blobs for CachedBlobs {
 
     /// Each part is written to the copy as it comes, under a name of the
     /// copy's own until all of it is there. A disk that does not take a
-    /// part in time fails the fetch: nothing is kept in memory instead. So
-    /// does a write of the file while it is fetched, with
-    /// [`StorageError::Overtaken`] (see [`Marks`]).
+    /// part in time fails the fetch: nothing is kept in memory instead. A
+    /// fetch a write of the file may overtake (see [`Marks`]) is lent under
+    /// that name, and kept as the copy only if none may.
     async fn fetch_local(&self, key: &str) -> Result<Option<Local>> {
         use futures::TryStreamExt;
         let Some(path) = self.path(key) else {
@@ -2735,17 +2748,22 @@ impl Blobs for CachedBlobs {
         };
         // A failure, like a caller that stops waiting, leaves the guard to
         // remove what was written.
-        // A write of the file while it was fetched may have put another: the
-        // copy is not kept, and the guard removes it.
-        if !fetched.await? {
-            return Err(StorageError::Overtaken {
-                key: key.to_string(),
-            });
-        }
-        unfinished.path = None;
-        Ok(Some(Local {
-            path,
-            disk: self.disk.clone(),
+        let kept = fetched.await?;
+        let disk = self.disk.clone();
+        Ok(Some(match kept {
+            true => {
+                unfinished.path = None;
+                Local {
+                    path,
+                    disk,
+                    lent: None,
+                }
+            }
+            false => Local {
+                path: partial,
+                disk,
+                lent: Some(Arc::new(unfinished)),
+            },
         }))
     }
 
@@ -4454,11 +4472,11 @@ mod tests {
         assert_eq!(cached.get(&key).await.unwrap(), frame(2));
     }
 
-    /// A file fetched into the cache while it was put again fails the fetch,
-    /// and is not kept.
+    /// A file fetched into the cache while it was put again is lent to the
+    /// fetch's caller as it was fetched, and not kept.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_fetch_that_began_before_a_put_fails_and_keeps_no_copy() {
+    async fn a_fetch_that_began_before_a_put_lends_what_it_fetched_and_keeps_no_copy() {
         let (_dir, held, cached) = held_cache();
         let key = vectors(1);
         held.store.put(&key, frame(1)).await.unwrap();
@@ -4470,12 +4488,11 @@ mod tests {
 
         cached.put(&key, frame(2)).await.unwrap();
         held.read.release.notify_one();
-        let fetched = fetching.await.unwrap();
-        assert!(
-            matches!(fetched, Err(StorageError::Overtaken { .. })),
-            "{fetched:?}"
-        );
+        let lent = fetching.await.unwrap().unwrap().expect("a file lent");
+        assert_eq!(std::fs::read(&lent.path).unwrap(), frame(1));
 
+        let copy = cached.local(&key).await.unwrap().expect("the put's copy");
+        assert_ne!(lent.path, copy.path);
         assert_eq!(cached.get(&key).await.unwrap(), frame(2));
     }
 
@@ -4560,6 +4577,8 @@ mod tests {
     struct Late {
         store: ObjectBlobs,
         fails: bool,
+        /// The next write goes to the store at once, and is answered.
+        answers: std::sync::atomic::AtomicBool,
         asked: Arc<tokio::sync::Notify>,
         let_land: Arc<tokio::sync::Notify>,
         landing: std::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
@@ -4570,6 +4589,7 @@ mod tests {
             Arc::new(Self {
                 store: ObjectBlobs::new(Arc::new(InMemory::new())),
                 fails,
+                answers: Default::default(),
                 asked: Arc::default(),
                 let_land: Arc::default(),
                 landing: std::sync::Mutex::default(),
@@ -4581,6 +4601,9 @@ mod tests {
             key: &str,
             write: impl std::future::Future<Output = Result<()>> + Send + 'static,
         ) -> Result<()> {
+            if self.answers.swap(false, Ordering::SeqCst) {
+                return write.await;
+            }
             let let_land = self.let_land.clone();
             let landing = tokio::spawn(async move {
                 let_land.notified().await;
@@ -4679,6 +4702,45 @@ mod tests {
             };
             assert!(eventually(forgotten).await, "the old copy forgotten");
             assert_eq!(cached.get(&key).await.unwrap(), frame(1), "not yet put");
+
+            late.land().await;
+            assert_eq!(cached.get(&key).await.unwrap(), frame(2));
+        }
+    }
+
+    /// A put given up and put again, as a restore tried again puts its
+    /// copies, may still be overtaken by the first: a fetch of the file then
+    /// lends what it fetched to its caller alone, and keeps no copy.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fetch_while_a_write_may_land_lends_what_it_fetched_and_keeps_no_copy() {
+        for fails in [true, false] {
+            let (_dir, late, cached) = late_cache(fails);
+            let key = vectors(1);
+            late.store.put(&key, frame(1)).await.unwrap();
+            let putting = spawned(&cached, &key, |cached, key| async move {
+                cached.put(&key, frame(2)).await
+            });
+            late.given_up(putting).await;
+            late.answers.store(true, Ordering::SeqCst);
+            cached.put(&key, frame(3)).await.unwrap();
+
+            let lent = cached
+                .fetch_local(&key)
+                .await
+                .unwrap()
+                .expect("a file lent");
+            assert_eq!(std::fs::read(&lent.path).unwrap(), frame(3));
+            assert!(cached.local(&key).await.unwrap().is_none(), "no copy kept");
+            let gone = {
+                let path = lent.path.clone();
+                move || {
+                    let path = path.clone();
+                    async move { !path.exists() }
+                }
+            };
+            drop(lent);
+            assert!(eventually(gone).await, "the file lent is removed");
 
             late.land().await;
             assert_eq!(cached.get(&key).await.unwrap(), frame(2));
