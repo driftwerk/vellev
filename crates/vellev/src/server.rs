@@ -918,6 +918,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_node_answers_new_connections_while_it_gives_up_its_tenants() {
+        let limits = Limits {
+            results: 10,
+            body: 1024,
+            embedding_urls: Arc::new([]),
+            reads: 1,
+            reads_wait: Duration::from_millis(10),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/limits", listener.local_addr().unwrap());
+        let (letting_go, giving_up) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let serving = tokio::spawn(serve(
+            listener,
+            App::new(Arc::new([]), limits),
+            async { Stopping::at_once(Duration::from_secs(60)) },
+            {
+                let (letting_go, giving_up) = (letting_go.clone(), giving_up.clone());
+                async move {
+                    giving_up.notify_one();
+                    letting_go.notified().await;
+                }
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(30), giving_up.notified())
+            .await
+            .expect("it comes to give up its tenants");
+
+        let fresh = reqwest::Client::new().get(&url).send();
+        let answered = tokio::time::timeout(Duration::from_secs(10), fresh)
+            .await
+            .expect("a new connection is answered while the tenants go")
+            .unwrap();
+        assert_eq!(answered.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(answered.headers().contains_key(header::RETRY_AFTER));
+        letting_go.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), serving)
+            .await
+            .expect("it stops")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_request_that_only_the_cut_can_end_is_answered_uncertain_when_it_is_made() {
         let (app, url) =
             admitting_only(Router::new().route("/held", get(std::future::pending::<&str>))).await;
