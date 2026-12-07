@@ -4060,10 +4060,101 @@ mod tests {
         key: &str,
     ) -> tokio::task::JoinHandle<Result<Bytes>> {
         held.read.arm();
-        let (cached, key) = (cached.clone(), key.to_string());
-        let reader = tokio::spawn(async move { cached.get(&key).await });
+        let reader = spawned(
+            cached,
+            key,
+            |cached, key| async move { cached.get(&key).await },
+        );
         held.read.reached.notified().await;
         reader
+    }
+
+    /// `call` of `cached` for `key`, on a task of its own.
+    fn spawned<T, Call>(
+        cached: &Arc<CachedBlobs>,
+        key: &str,
+        call: impl FnOnce(Arc<CachedBlobs>, String) -> Call,
+    ) -> tokio::task::JoinHandle<Result<T>>
+    where
+        T: Send + 'static,
+        Call: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        tokio::spawn(call(cached.clone(), key.to_string()))
+    }
+
+    /// Whether `done` comes to be true before a copy that is to be forgotten
+    /// has been asked of the disk for the last time, and as long again.
+    async fn eventually<Done>(done: impl Fn() -> Done) -> bool
+    where
+        Done: std::future::Future<Output = bool>,
+    {
+        let waited = async {
+            while !done().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let within = FORGOTTEN_AFTER.iter().sum::<Duration>() * 2;
+        tokio::time::timeout(within, waited).await.is_ok()
+    }
+
+    #[track_caller]
+    fn assert_missing(read: Result<Bytes>) {
+        assert!(
+            matches!(read, Err(StorageError::Missing { .. })),
+            "{read:?}"
+        );
+    }
+
+    /// Whether what `cached` serves of `key` comes to be what `served` wants.
+    async fn served_eventually(
+        cached: &CachedBlobs,
+        key: &str,
+        served: impl Fn(&Bytes) -> bool,
+    ) -> bool {
+        let served = &served;
+        eventually(move || async move { cached.get(key).await.is_ok_and(|bytes| served(&bytes)) })
+            .await
+    }
+
+    /// The one thread of `disk`, held by a step until [`Occupied::free`].
+    struct Occupied {
+        disk: Disk,
+        free: std::sync::mpsc::Sender<()>,
+        blocker: tokio::task::JoinHandle<std::io::Result<()>>,
+    }
+
+    async fn occupy(disk: &Disk) -> Occupied {
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        let blocker = {
+            let disk = disk.clone();
+            tokio::spawn(async move {
+                disk.run(0, move || {
+                    let _ = busy.recv();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        while disk.threads.free.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Occupied {
+            disk: disk.clone(),
+            free,
+            blocker,
+        }
+    }
+
+    impl Occupied {
+        /// The thread let go, and back to the disk.
+        async fn free(self) {
+            self.free.send(()).unwrap();
+            // Given up waiting for, as a step is, while the thread was busy.
+            let _ = self.blocker.await.unwrap();
+            while self.disk.threads.free.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     }
 
     /// A file read before it was put again, and cached after, is not what
@@ -4112,11 +4203,7 @@ mod tests {
         held.read.release.notify_one();
         reader.await.unwrap().unwrap();
 
-        let read = cached.get(&key).await;
-        assert!(
-            matches!(read, Err(StorageError::Missing { .. })),
-            "{read:?}"
-        );
+        assert_missing(cached.get(&key).await);
     }
 
     /// A read that begins once a delete has taken the cache's copy away, but
@@ -4128,10 +4215,9 @@ mod tests {
         let key = vectors(1);
         held.store.put(&key, frame(1)).await.unwrap();
         held.delete.arm();
-        let deleting = {
-            let (cached, key) = (cached.clone(), key.clone());
-            tokio::spawn(async move { cached.delete(&key).await })
-        };
+        let deleting = spawned(&cached, &key, |cached, key| async move {
+            cached.delete(&key).await
+        });
         held.delete.reached.notified().await;
         let reader = read_held(&held, &cached, &key).await;
 
@@ -4140,11 +4226,7 @@ mod tests {
         held.read.release.notify_one();
         reader.await.unwrap().unwrap();
 
-        let read = cached.get(&key).await;
-        assert!(
-            matches!(read, Err(StorageError::Missing { .. })),
-            "{read:?}"
-        );
+        assert_missing(cached.get(&key).await);
     }
 
     /// A delete under way moves every read; its end counts the write once,
@@ -4214,10 +4296,9 @@ mod tests {
         let key = vectors(1);
         held.store.put(&key, frame(1)).await.unwrap();
         held.delete.arm();
-        let deleting = {
-            let (cached, key) = (cached.clone(), key.clone());
-            tokio::spawn(async move { cached.delete(&key).await })
-        };
+        let deleting = spawned(&cached, &key, |cached, key| async move {
+            cached.delete(&key).await
+        });
         held.delete.reached.notified().await;
         let reader = read_held(&held, &cached, &key).await;
 
@@ -4226,11 +4307,7 @@ mod tests {
         held.delete.release.notify_one();
         deleting.await.unwrap().unwrap();
 
-        let read = cached.get(&key).await;
-        assert!(
-            matches!(read, Err(StorageError::Missing { .. })),
-            "{read:?}"
-        );
+        assert_missing(cached.get(&key).await);
     }
 
     /// A delete that the caller stops waiting for once the store has deleted
@@ -4242,10 +4319,9 @@ mod tests {
         let key = vectors(1);
         held.store.put(&key, frame(1)).await.unwrap();
         held.delete.arm();
-        let deleting = {
-            let (cached, key) = (cached.clone(), key.clone());
-            tokio::spawn(async move { cached.delete(&key).await })
-        };
+        let deleting = spawned(&cached, &key, |cached, key| async move {
+            cached.delete(&key).await
+        });
         held.delete.reached.notified().await;
         let reader = read_held(&held, &cached, &key).await;
         held.deleted.arm();
@@ -4257,11 +4333,7 @@ mod tests {
         held.read.release.notify_one();
         reader.await.unwrap().unwrap();
 
-        let read = cached.get(&key).await;
-        assert!(
-            matches!(read, Err(StorageError::Missing { .. })),
-            "{read:?}"
-        );
+        assert_missing(cached.get(&key).await);
     }
 
     /// A put given up inside the store, after it has taken the file: its guard
@@ -4274,10 +4346,9 @@ mod tests {
         held.store.put(&key, frame(1)).await.unwrap();
         let reader = read_held(&held, &cached, &key).await;
         held.put.arm();
-        let putting = {
-            let (cached, key) = (cached.clone(), key.clone());
-            tokio::spawn(async move { cached.put(&key, frame(2)).await })
-        };
+        let putting = spawned(&cached, &key, |cached, key| async move {
+            cached.put(&key, frame(2)).await
+        });
         held.put.reached.notified().await;
 
         putting.abort();
@@ -4285,16 +4356,8 @@ mod tests {
         held.read.release.notify_one();
         reader.await.unwrap().unwrap();
 
-        let current = async {
-            while !matches!(cached.get(&key).await, Ok(bytes) if bytes == frame(2)) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        let waited = tokio::time::timeout(Duration::from_secs(5), current).await;
-        assert!(
-            waited.is_ok(),
-            "a copy of the file before the put is served"
-        );
+        let served = served_eventually(&cached, &key, |bytes| *bytes == frame(2)).await;
+        assert!(served, "a copy of the file before the put is served");
     }
 
     /// A put that the store has taken and the disk could not be asked to
@@ -4310,42 +4373,12 @@ mod tests {
         held.store.put(&key, frame(1)).await.unwrap();
         assert_eq!(cached.get(&key).await.unwrap(), frame(1), "now copied");
 
-        // The disk's one thread is busy for longer than a step is waited for.
-        let (free, busy) = std::sync::mpsc::channel::<()>();
-        let blocker = {
-            let disk = disk.clone();
-            tokio::spawn(async move {
-                disk.run(0, move || {
-                    let _ = busy.recv();
-                    Ok(())
-                })
-                .await
-            })
-        };
-        // Until a step asked of the disk is not taken in time, as the put's will
-        // not be, its one thread is the blocker's.
-        while disk.run(0, || Ok(())).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let occupied = occupy(&disk).await;
         cached.put(&key, frame(2)).await.unwrap();
-        free.send(()).unwrap();
-        // It gave up waiting, as a step does, and the thread was busy still.
-        let _ = blocker.await.unwrap();
-        // The disk is free again, and reads whatever copy there is.
-        while disk.threads.free.available_permits() == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        occupied.free().await;
 
-        let current = async {
-            while !matches!(cached.get(&key).await, Ok(bytes) if bytes == frame(2)) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        let waited = tokio::time::timeout(Duration::from_secs(5), current).await;
-        assert!(
-            waited.is_ok(),
-            "the copy of the file before the put is served"
-        );
+        let served = served_eventually(&cached, &key, |bytes| *bytes == frame(2)).await;
+        assert!(served, "the copy of the file before the put is served");
     }
 
     /// A spill put that the caller stops waiting for before the disk has
@@ -4364,39 +4397,17 @@ mod tests {
         let spills = tempfile::tempdir().unwrap();
         let spill = crate::spill::tests::spill_in(spills.path()).await;
 
-        let (free, busy) = std::sync::mpsc::channel::<()>();
-        let blocker = {
-            let disk = disk.clone();
-            tokio::spawn(async move {
-                disk.run(0, move || {
-                    let _ = busy.recv();
-                    Ok(())
-                })
-                .await
-            })
-        };
-        while disk.threads.free.available_permits() > 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let occupied = occupy(&disk).await;
         let unread = Bytes::from_static(b"the mapping");
         let put = tokio::time::timeout(
             Duration::from_millis(50),
             cached.put_spilled(&key, unread, spill),
         );
         assert!(put.await.is_err(), "given up while it waits for the disk");
-        free.send(()).unwrap();
-        let _ = blocker.await.unwrap();
+        occupied.free().await;
 
-        let current = async {
-            while matches!(cached.get(&key).await, Ok(bytes) if bytes == frame(1)) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        let waited = tokio::time::timeout(Duration::from_secs(5), current).await;
-        assert!(
-            waited.is_ok(),
-            "the copy of the file before the put is served"
-        );
+        let served = served_eventually(&cached, &key, |bytes| *bytes != frame(1)).await;
+        assert!(served, "the copy of the file before the put is served");
     }
 
     /// A spill put, and about to become the cache's copy, when another put
@@ -4409,11 +4420,10 @@ mod tests {
         let spill = crate::spill::tests::spill_in(spills.path()).await;
         let key = vectors(1);
         held.put.arm();
-        let first = {
-            let (cached, key) = (cached.clone(), key.clone());
-            let unread = Bytes::from_static(b"the mapping");
-            tokio::spawn(async move { cached.put_spilled(&key, unread, spill).await })
-        };
+        let unread = Bytes::from_static(b"the mapping");
+        let first = spawned(&cached, &key, |cached, key| async move {
+            cached.put_spilled(&key, unread, spill).await
+        });
         held.put.reached.notified().await;
 
         cached.put(&key, frame(2)).await.unwrap();
@@ -4431,10 +4441,9 @@ mod tests {
         let (_dir, held, cached) = held_cache();
         let key = vectors(1);
         held.put.arm();
-        let first = {
-            let (cached, key) = (cached.clone(), key.clone());
-            tokio::spawn(async move { cached.put(&key, frame(1)).await })
-        };
+        let first = spawned(&cached, &key, |cached, key| async move {
+            cached.put(&key, frame(1)).await
+        });
         held.put.reached.notified().await;
 
         cached.put(&key, frame(2)).await.unwrap();
@@ -4454,10 +4463,9 @@ mod tests {
         let key = vectors(1);
         held.store.put(&key, frame(1)).await.unwrap();
         held.read.arm();
-        let fetching = {
-            let (cached, key) = (cached.clone(), key.clone());
-            tokio::spawn(async move { cached.fetch_local(&key).await })
-        };
+        let fetching = spawned(&cached, &key, |cached, key| async move {
+            cached.fetch_local(&key).await
+        });
         held.read.reached.notified().await;
 
         cached.put(&key, frame(2)).await.unwrap();
@@ -4480,10 +4488,9 @@ mod tests {
         let key = vectors(1);
         held.store.put(&key, frame(1)).await.unwrap();
         held.read.arm();
-        let fetching = {
-            let (cached, key) = (cached.clone(), key.clone());
-            tokio::spawn(async move { cached.fetch_local(&key).await })
-        };
+        let fetching = spawned(&cached, &key, |cached, key| async move {
+            cached.fetch_local(&key).await
+        });
         held.read.reached.notified().await;
 
         for other in beside(&key).take(8) {
@@ -4516,9 +4523,8 @@ mod tests {
         let (asked, go) = (notify(), notify());
         held.put.arm();
         let putting = {
-            let (cached, key) = (cached.clone(), key.clone());
             let (asked, go) = (asked.clone(), go.clone());
-            tokio::spawn(async move {
+            spawned(&cached, &key, |cached, key| async move {
                 let parts = futures::stream::once(async move {
                     asked.notify_one();
                     go.notified().await;
@@ -4535,71 +4541,13 @@ mod tests {
         assert_eq!(reader.await.unwrap().unwrap(), frame(1));
         assert_eq!(cached.get(&key).await.unwrap(), frame(1), "the copy kept");
 
-        let (free, busy) = std::sync::mpsc::channel::<()>();
-        let blocker = {
-            let disk = disk.clone();
-            tokio::spawn(async move {
-                disk.run(0, move || {
-                    let _ = busy.recv();
-                    Ok(())
-                })
-                .await
-            })
-        };
-        while disk.run(0, || Ok(())).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let occupied = occupy(&disk).await;
         held.put.release.notify_one();
         assert!(putting.await.unwrap().is_err(), "forgotten in time");
-        free.send(()).unwrap();
-        let _ = blocker.await.unwrap();
+        occupied.free().await;
 
-        let current = async {
-            while !matches!(cached.get(&key).await, Ok(bytes) if bytes == frame(2)) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        let waited = tokio::time::timeout(Duration::from_secs(5), current).await;
-        assert!(
-            waited.is_ok(),
-            "the copy of the file before the put is served"
-        );
-    }
-
-    /// `call` of `cached` for `key`, on a task of its own.
-    fn spawned<T, Call>(
-        cached: &Arc<CachedBlobs>,
-        key: &str,
-        call: impl FnOnce(Arc<CachedBlobs>, String) -> Call,
-    ) -> tokio::task::JoinHandle<Result<T>>
-    where
-        T: Send + 'static,
-        Call: std::future::Future<Output = Result<T>> + Send + 'static,
-    {
-        tokio::spawn(call(cached.clone(), key.to_string()))
-    }
-
-    /// Whether `done` comes to be true before a copy that is to be forgotten
-    /// has been asked of the disk for the last time, and as long again.
-    async fn eventually<Done>(done: impl Fn() -> Done) -> bool
-    where
-        Done: std::future::Future<Output = bool>,
-    {
-        let waited = async {
-            while !done().await {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        let within = FORGOTTEN_AFTER.iter().sum::<Duration>() * 2;
-        tokio::time::timeout(within, waited).await.is_ok()
-    }
-
-    #[track_caller]
-    fn assert_missing(read: Result<Bytes>) {
-        assert!(
-            matches!(read, Err(StorageError::Missing { .. })),
-            "{read:?}"
-        );
+        let served = served_eventually(&cached, &key, |bytes| *bytes == frame(2)).await;
+        assert!(served, "the copy of the file before the put is served");
     }
 
     /// How long a write sent to [`Late`] may land after: longer than any test.
