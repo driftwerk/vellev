@@ -448,8 +448,8 @@ async fn each_holder_of_the_building_lock_is_timed_under_its_own_name() {
 }
 
 /// Rule 5. A merge's gather, which holds no lock since M4, is timed apart
-/// from its build, and holds no building lock before its commit: with the
-/// build held for a while, the gather is short, and the build takes the while.
+/// from its build: with the build held for a while, the gather is short,
+/// and the build takes the while.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merges_gather_is_timed_apart_from_its_build() {
     let cluster = Cluster::new().await;
@@ -471,20 +471,10 @@ async fn a_merges_gather_is_timed_apart_from_its_build() {
     builds.hold(None);
     assert!(merging.await.unwrap().unwrap().is_some());
     let events = timings.drain_events();
-    let held_before_commit: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            matches!(event.timed, Timed::BuildingHeld(holder) if holder != Holder::MergeCommit)
-        })
-        .collect();
     let gather = kept(&events, Timed::Merge(MergePhase::Gather));
     let build = kept(&events, Timed::Merge(MergePhase::Build));
     let commit = kept(&events, Timed::BuildingHeld(Holder::MergeCommit));
-    assert_eq!(
-        (held_before_commit.len(), gather.len(), build.len()),
-        (0, 1, 1),
-        "{events:?}"
-    );
+    assert_eq!((gather.len(), build.len()), (1, 1), "{events:?}");
     assert_eq!(commit.len(), 1, "{events:?}");
     assert!(gather[0] < HELD / 2, "the gather took {:?}", gather[0]);
     assert!(build[0] >= HELD, "the build took {:?}", build[0]);

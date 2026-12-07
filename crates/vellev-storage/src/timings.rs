@@ -120,8 +120,8 @@ pub enum MergeEnd {
     Committed,
     /// Found nothing to merge once its turn is granted and it plans, with no lock.
     Nothing,
-    /// Planned at another epoch than it would commit at: a restore came
-    /// between.
+    /// Planned at another epoch than it would commit at, or as a restore
+    /// was under way, whether or not the restore went through.
     Stale,
     /// Its run was not as planned once it came to commit.
     Changed,

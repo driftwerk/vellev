@@ -316,7 +316,14 @@ async fn a_merge_at_its_plan_not_yet_marked_is_stopped_at_the_take_and_its_tenan
     unused_long_enough().await;
     node.sweep_now().await;
     assert_eq!(node.let_go().idle, 1, "a merge at its plan kept its tenant");
-    assert_ne!(node.merges().stopped, MergesStopped::default());
+    assert_eq!(
+        node.merges().stopped,
+        MergesStopped {
+            let_go: 1,
+            ..MergesStopped::default()
+        },
+        "counted once, and as nothing else"
+    );
     gate.release.notify_one();
     until(30, "the merge never ended", || {
         node.merge_builds().turns_free() == MERGE_BUILDS

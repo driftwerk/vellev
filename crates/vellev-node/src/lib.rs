@@ -1633,9 +1633,8 @@ impl TenantWork {
     /// cuts a clean part way, nor does anything else but what ends the
     /// tenant's task with it. Nothing here runs on a hold that may be lost,
     /// any more than a round is begun on one. A clean holds the building
-    /// lock, and so may hold its own tenant's merge up: at its plan, and at
-    /// its commit, each giving its turn back past
-    /// [`vellev_storage::TURN_IDLE_AT_MOST`].
+    /// lock, and so may hold its own tenant's merge up at its commit, which
+    /// gives its turn back past [`vellev_storage::TURN_IDLE_AT_MOST`].
     async fn tidied_beside_merges(&self, merges_ended: &tokio::sync::Notify, grace: Duration) {
         let every = self.clean_at_least_every.max(TIDIED_AT_LEAST_APART);
         let mut tried = Instant::now();

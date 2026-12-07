@@ -535,7 +535,9 @@ A node of an earlier release does not know the flag and exits with status
   turn goes back and the merge goes on without one. *(From item 13 it is the
   commit's wait only: a merge plans with no lock, and the `merge_plan` holder
   is gone from `vellev_building_held_seconds` and
-  `vellev_building_wait_seconds`.)*
+  `vellev_building_wait_seconds`. A merge that plans while a restore is
+  under way is dropped at once, as `stale` in `vellev_merges_ended_total`,
+  even if the restore is then given up, and is made at a later round.)*
   `vellev_merge_commits_waiting_bytes` is new: what merges hold now that
   gave their turns back to wait to commit. Nothing limits how many do but
   one to a tenant, so a node can hold a built segment for each tenant

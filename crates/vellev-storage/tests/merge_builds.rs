@@ -2198,7 +2198,6 @@ async fn a_merge_stopped_before_it_is_marked_planned_reckons_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merge_plans_while_the_building_lock_is_held() {
     let builds = MergeBuilds::new(1);
-    builds.idle_for(Duration::from_millis(300));
     let cluster = Cluster::new().await;
     let writer = flushed(&cluster, &builds, 2).await;
     writer.timings().keep_events(true);
@@ -2214,8 +2213,6 @@ async fn a_merge_plans_while_the_building_lock_is_held() {
         gate.reached.notified(),
     )
     .await;
-    // Past the bound a turn idles for the lock at most: it is held still.
-    tokio::time::sleep(Duration::from_millis(900)).await;
     assert!(builds.under_way_for(&writer.lease().key));
     assert_eq!(builds.turns_free(), 0, "a turn went back for a plan");
     gate.release.notify_one();
