@@ -21,7 +21,7 @@
 //! is set, as in CI, its absence fails the test; elsewhere it passes
 //! having run nothing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const COSINE_OVER_DOT: f64 = 2.5;
@@ -89,20 +89,25 @@ fn instructions(profile: &str) -> u64 {
         .expect("a summary of instructions in the profile")
 }
 
-/// `kind` run under callgrind; `None` if there is no valgrind to run it.
-fn run(valgrind: &str, kind: &str, directory: &std::path::Path) -> Option<Run> {
+/// Whether `valgrind` runs here; where it is required, it must.
+fn found(valgrind: &str) -> bool {
+    match Command::new(valgrind).arg("--version").output() {
+        Ok(output) if output.status.success() => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required() => false,
+        outcome => panic!("{valgrind} --version: {outcome:?}"),
+    }
+}
+
+/// `kind` run under callgrind.
+fn run(valgrind: &str, example: &Path, kind: &str, directory: &Path) -> Run {
     let profile = directory.join(format!("{kind}.out"));
-    let output = match Command::new(valgrind)
+    let output = Command::new(valgrind)
         .arg("--tool=callgrind")
         .arg(format!("--callgrind-out-file={}", profile.display()))
-        .arg(example())
+        .arg(example)
         .arg(kind)
         .output()
-    {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required() => return None,
-        Err(error) => panic!("{valgrind} could not be run: {error}"),
-    };
+        .unwrap_or_else(|error| panic!("{valgrind} could not be run: {error}"));
     let (said, complained) = (
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
@@ -119,11 +124,11 @@ fn run(valgrind: &str, kind: &str, directory: &std::path::Path) -> Option<Run> {
         scored.unwrap_or_else(|| panic!("{kind} said no count of rows\n{complained}")),
     );
     let profile = std::fs::read_to_string(&profile).expect("the profile callgrind wrote");
-    Some(Run {
+    Run {
         way: way.to_string(),
         scored,
         instructions: instructions(&profile),
-    })
+    }
 }
 
 #[test]
@@ -133,14 +138,15 @@ fn run(valgrind: &str, kind: &str, directory: &std::path::Path) -> Option<Run> {
 )]
 fn scoring_by_cosine_costs_what_a_vectorised_sum_and_one_look_for_a_zero_do() {
     let valgrind = std::env::var("VELLEV_VALGRIND").unwrap_or_else(|_| "valgrind".into());
-    let profiles = Profiles::made();
-    let directory = &profiles.0;
-    let Some(none) = run(&valgrind, "none", directory) else {
+    if !found(&valgrind) {
         println!("no valgrind: nothing run");
         return;
-    };
+    }
+    let (example, profiles) = (example(), Profiles::made());
+    let counted = |kind: &str| run(&valgrind, &example, kind, &profiles.0);
+    let none = counted("none");
     let per_row = |kind: &str| {
-        let run = run(&valgrind, kind, directory).expect("valgrind ran for `none`");
+        let run = counted(kind);
         assert_eq!(run.way, none.way, "the way the sums are made in");
         (run.instructions - none.instructions) as f64 / run.scored as f64
     };
