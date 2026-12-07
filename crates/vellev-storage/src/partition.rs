@@ -1193,10 +1193,6 @@ pub struct Writer {
     /// Where a test holds each merge as it has planned, with its turn and
     /// no lock: see [`Self::hold_merges_at_plan`].
     plan_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
-    /// Where every restore waits as it stops refusing writes, given up,
-    /// committed or failed, if a test has set one: see
-    /// [`Self::hold_refusals`].
-    refusal_gate: std::sync::Mutex<Option<Arc<RefusalGate>>>,
     /// How many flushes have asked for the building lock: see
     /// [`Self::flushes_asked_for_building`].
     flushes_asked: AtomicUsize,
@@ -1308,34 +1304,6 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct MergeGate {
     pub reached: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
-}
-
-/// Where a test holds a restore as it lets writes and merges on again:
-/// `reached` is set when one arrives, and it waits, blocking its thread,
-/// until [`Self::let_go`]. A restore lets them on as it is dropped, which
-/// can wait on nothing else: so `let_go` must come from a thread of its
-/// own, never one a restore may be held on.
-#[doc(hidden)]
-#[derive(Debug, Default)]
-pub struct RefusalGate {
-    pub reached: AtomicBool,
-    released: std::sync::Mutex<bool>,
-    told: std::sync::Condvar,
-}
-
-impl RefusalGate {
-    /// Let the restore held here, and any that comes, go on.
-    pub fn let_go(&self) {
-        *lock(&self.released) = true;
-        self.told.notify_all();
-    }
-
-    fn passed(&self) {
-        self.reached.store(true, Ordering::SeqCst);
-        let released = lock(&self.released);
-        let waited = self.told.wait_while(released, |released| !*released);
-        drop(waited.unwrap_or_else(std::sync::PoisonError::into_inner));
-    }
 }
 
 /// A writer's building lock held, for whom and since when: the hold is
@@ -1611,7 +1579,6 @@ impl Writer {
             keeping: Arc::default(),
             merge_gate: std::sync::Mutex::new(None),
             plan_gate: std::sync::Mutex::new(None),
-            refusal_gate: std::sync::Mutex::default(),
             flushes_asked: AtomicUsize::new(0),
             adopted_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -4184,23 +4151,6 @@ impl Writer {
         *self.merge_gate.lock().expect("gate lock") = None;
     }
 
-    /// Hold every restore from now on as it lets writes and merges on
-    /// again, at the gate given back, until it is let go. For tests that
-    /// make things happen meanwhile.
-    #[doc(hidden)]
-    pub fn hold_refusals(&self) -> Arc<RefusalGate> {
-        let gate = Arc::new(RefusalGate::default());
-        *lock(&self.refusal_gate) = Some(gate.clone());
-        gate
-    }
-
-    /// Hold no restore from now on, as before [`Self::hold_refusals`]. One
-    /// held already waits until its gate is let go.
-    #[doc(hidden)]
-    pub fn stop_holding_refusals(&self) {
-        *lock(&self.refusal_gate) = None;
-    }
-
     /// Delete the partition's files that nothing needs any more: a stale
     /// writer's uploads, and the segments and manifests that merges and
     /// checkpoints have replaced. Everything reached from any head written
@@ -4875,20 +4825,13 @@ impl<'a> Refusing<'a> {
 
 impl Drop for Refusing<'_> {
     fn drop(&mut self) {
-        let gate = lock(&self.0.refusal_gate).clone();
-        if let Some(gate) = gate {
-            gate.passed();
-        }
         self.0.restoring.store(false, Ordering::SeqCst);
     }
 }
 
-/// A restore under way: the building lock held, and writes refused. Held
-/// and dropped whole, never taken apart, so that its fields' order is the
-/// order they are let go in, wherever a restore ends.
+/// A restore under way: the building lock held, and writes refused, let go
+/// together wherever a restore ends.
 struct Restoring<'a> {
-    // Before the lock, as fields drop in order: a merge waiting for the
-    // lock then never finds the restore still refusing it.
     _refusing: Refusing<'a>,
     _building: Building<'a>,
 }
