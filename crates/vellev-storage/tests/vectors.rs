@@ -525,9 +525,11 @@ async fn a_store_outside_the_crate_gives_a_copy_it_keeps() {
 
 /// A store whose deletes fail, deleting nothing, and which says a write it
 /// did not answer may land a minute later.
+#[cfg(unix)]
 #[derive(Debug)]
 struct Undeleting(Arc<dyn Blobs>);
 
+#[cfg(unix)]
 #[async_trait]
 impl Blobs for Undeleting {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
