@@ -1327,13 +1327,11 @@ impl Tenant {
         // task above wherever it is: so a task of its own, which neither
         // reaches, sees it end, and only then loses the hold if the
         // restore closed the writer, which is gone for good.
-        // Holding the tenant, not only its work: a sweep reads the tenant's
-        // holders, and must find the restore's until the hold is lost.
-        let tenant = self.clone();
+        let work = self.work.clone();
         let ended = tokio::spawn(async move {
             let ended = restoring.await;
-            if tenant.work.writer.is_closed() {
-                tenant.work.hold.lose(Lost::Lease);
+            if work.writer.is_closed() {
+                work.hold.lose(Lost::Lease);
             }
             ended.map(|(restored, _ending)| restored)
         });

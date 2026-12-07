@@ -4191,13 +4191,6 @@ impl Writer {
         gate
     }
 
-    /// Hold merges no more at their plan, as before
-    /// [`Self::hold_merges_at_plan`].
-    #[doc(hidden)]
-    pub fn stop_holding_merges_at_plan(&self) {
-        *self.plan_gate.lock().expect("gate lock") = None;
-    }
-
     /// Hold every rows pass from now on off the async threads, holding what
     /// it passes over of the segments, at the gate given back, until it is
     /// released. For tests that make a sweep meet a rows pass there.
