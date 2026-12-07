@@ -2485,3 +2485,136 @@ async fn a_merge_stopped_before_it_is_marked_planned_reckons_nothing() {
     assert_eq!(builds.largest_reckoned(), 0, "a merge stopped was reckoned");
     assert_eq!(builds.draining(), 0);
 }
+
+/// I13-R1: a merge plans while a flush, a clean or a restore holds its
+/// partition's building lock: it waits for nothing, and holds its turn,
+/// idle for no time, for a plan it makes with no lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_plans_while_the_building_lock_is_held() {
+    let builds = MergeBuilds::new(1);
+    builds.idle_for(Duration::from_millis(300));
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    writer.timings().keep_events(true);
+    let gate = writer.hold_merges_at_plan();
+    let lock = writer.building_when_free().await;
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    within(
+        5,
+        "the merge waited for the building lock to plan",
+        gate.reached.notified(),
+    )
+    .await;
+    // Past the bound a turn idles for the lock at most: it is held still.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(builds.under_way_for(&writer.lease().key));
+    assert_eq!(builds.turns_free(), 0, "a turn went back for a plan");
+    gate.release.notify_one();
+    drop(lock);
+    let merged = within(60, "the merge never ended", merging).await;
+    assert!(merged.unwrap().unwrap().is_some());
+    let events = writer.timings().drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.timed == Timed::Merge(MergePhase::TurnIdle)
+                && event.took > Duration::from_millis(100)),
+        "a turn idled for a plan: {events:?}"
+    );
+}
+
+/// I13-R3: a restore under way as the merge has planned drops it as stale,
+/// before it is reckoned: it commits nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_under_way_at_the_plan_drops_the_merge_unreckoned() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let gate = writer.hold_merges_at_plan();
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    within(60, "the merge never planned", gate.reached.notified()).await;
+    let at = cluster.committed().await;
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: at.log_position,
+        from_at: cluster.clock.now(),
+    };
+    let restoring = within(
+        5,
+        "a restore waited for a merge's plan",
+        writer.restore_from(
+            cluster.blobs.clone(),
+            at.manifest.as_ref(),
+            restore,
+            None,
+            &Claimed,
+        ),
+    )
+    .await
+    .unwrap();
+    gate.release.notify_one();
+    let ended = within(60, "the merge never ended", merging).await;
+    assert_eq!(ended.unwrap().unwrap(), None);
+    assert_eq!(builds.largest_reckoned(), 0, "a dropped merge was reckoned");
+    assert_eq!(writer.timings().merges_ended(MergeEnd::Stale), 1);
+    drop(restoring);
+}
+
+/// I13-R4: a restore made after the epoch was read and before the plan is
+/// checked drops the merge as stale, unreckoned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_made_at_the_plan_drops_the_merge_unreckoned() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let gate = writer.hold_merges_at_plan();
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    within(60, "the merge never planned", gate.reached.notified()).await;
+    let at = cluster.committed().await;
+    let restored = writer.restore(at.manifest.as_ref(), at.log_position);
+    within(5, "a restore waited for a merge's plan", restored)
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    let ended = within(60, "the merge never ended", merging).await;
+    assert_eq!(ended.unwrap().unwrap(), None);
+    assert_eq!(builds.largest_reckoned(), 0, "a dropped merge was reckoned");
+    assert_eq!(writer.timings().merges_ended(MergeEnd::Stale), 1);
+}
+
+/// I13-R5: a merge at its plan holds no lock, so a take finds the lock free,
+/// and the merge, not yet marked planned, is stopped there and reckons
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_at_its_plan_leaves_the_building_lock_free_to_a_take() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let gate = writer.hold_merges_at_plan();
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    within(60, "the merge never planned", gate.reached.notified()).await;
+    let free = writer.building_if_free();
+    assert!(free.is_some(), "a merge held the building lock to plan");
+    drop(free);
+    assert_eq!(
+        writer.end_merges_unless_planned(),
+        MergesEnded::Ended { stopped: true }
+    );
+    gate.release.notify_one();
+    let ended = within(60, "the merge never ended", merging).await;
+    assert_eq!(ended.unwrap().unwrap(), None);
+    assert_eq!(builds.largest_reckoned(), 0);
+}
