@@ -1169,7 +1169,7 @@ async fn the_nodes_background_work_is_served_as_it_is_timed() {
         count
     };
     assert_eq!(held("flush"), Some(1.0), "{text}");
-    for holder in ["merge_plan", "merge_commit", "curves", "clean", "restore"] {
+    for holder in ["merge_commit", "curves", "clean", "restore"] {
         assert!(held(holder).is_some(), "{holder}: {text}");
         let waited = sample(
             &text,

@@ -7,7 +7,7 @@
 mod common;
 
 use common::*;
-use vellev_storage::timings::{Holder, MergeEnd, MergePhase, Timed};
+use vellev_storage::timings::{MergeEnd, MergePhase, Timed};
 use vellev_storage::{Holding, MergeBuilds, Merging, Query, GATHERED_AT_ONCE};
 
 /// Rows in each of the two segments merged: several chunks, so that a
@@ -393,13 +393,7 @@ async fn a_gather_is_timed_as_the_copy(builds: Arc<MergeBuilds>) {
     };
     let gather = one(Timed::Merge(MergePhase::Gather));
     let build = one(Timed::Merge(MergePhase::Build));
-    let plan = one(Timed::BuildingHeld(Holder::MergePlan));
     assert!(gather.took >= HELD, "the copy timed {:?}", gather.took);
-    assert!(
-        plan.took < HELD / 2,
-        "the plan held the lock through the gather: {:?}",
-        plan.took
-    );
     assert!(
         build.at - build.took >= gather.at,
         "the build began before the gather ended: it took {:?}",

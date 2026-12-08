@@ -21,8 +21,6 @@ use std::time::{Duration, Instant};
 pub enum Holder {
     /// A flush: from before it copies the memtable's rows to its commit.
     Flush,
-    /// A merge planning, in moments: its gather comes after, with no lock.
-    MergePlan,
     /// A merge committing: its flush along, and its checkpoint.
     MergeCommit,
     /// The curves of segments' rows committed.
@@ -34,9 +32,8 @@ pub enum Holder {
 }
 
 impl Holder {
-    pub const ALL: [Holder; 6] = [
+    pub const ALL: [Holder; 5] = [
         Holder::Flush,
-        Holder::MergePlan,
         Holder::MergeCommit,
         Holder::Curves,
         Holder::Clean,
@@ -46,7 +43,6 @@ impl Holder {
     pub fn name(self) -> &'static str {
         match self {
             Holder::Flush => "flush",
-            Holder::MergePlan => "merge_plan",
             Holder::MergeCommit => "merge_commit",
             Holder::Curves => "curves",
             Holder::Clean => "clean",
@@ -122,10 +118,10 @@ impl MergePhase {
 pub enum MergeEnd {
     /// Committed.
     Committed,
-    /// Found nothing to merge once planned again under the building lock.
+    /// Found nothing to merge once its turn is granted and it plans, with no lock.
     Nothing,
-    /// Planned at another epoch than it would commit at: a restore came
-    /// between.
+    /// Planned at another epoch than it would commit at, or as a restore
+    /// was under way, whether or not the restore went through.
     Stale,
     /// Its run was not as planned once it came to commit.
     Changed,
@@ -168,8 +164,8 @@ impl MergeEnd {
 /// Why a sweep over the memory budget kept a tenant it chose to let go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KeptFor {
-    /// Something else held it: a request, a restore, or a merge that has
-    /// planned.
+    /// Something else held it: a request, a restore, a merge that has
+    /// planned, or a rows pass.
     Held,
     /// Nothing else held it, but its building lock was busy.
     Building,

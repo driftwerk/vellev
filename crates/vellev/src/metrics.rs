@@ -442,7 +442,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     histograms(
         encoder,
         "building_wait_seconds",
-        "How long a tenant's work waited for its partition's building lock, by what it was: a flush, a merge planning or committing, curves committed, cleaning up, or a restore",
+        "How long a tenant's work waited for its partition's building lock, by what it was: a flush, a merge committing, curves committed, cleaning up, or a restore",
         "holder",
         by_holder(Timed::BuildingWait),
     )?;
@@ -485,7 +485,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     histograms(
         encoder,
         "sweep_kept_seconds",
-        "Spells sweeps over budget kept a tenant written for, first keeping sweep to last, so to one sweep's resolution, by reason: held (a request, a restore or a merge that has planned) or building (its building lock busy)",
+        "Spells sweeps over budget kept a tenant written for, first keeping sweep to last, so to one sweep's resolution, by reason: held (a request, a restore, a merge that has planned or a rows pass) or building (its building lock busy)",
         "reason",
         KeptFor::ALL.map(|why| (why.name(), timings.seconds(Timed::Kept(why)))),
     )?;
@@ -504,7 +504,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     let counter = ConstCounter::new(0u64);
     let mut family = encoder.encode_descriptor(
         "merges_ended",
-        "Merges that had a turn among the node's merge builds, by how they ended: committed; with nothing to merge once planned again; dropped as a restore came between (stale), as the run was not as planned (changed), or as a row it held live was missing from what was built (uncovered); stopped; skipped for want of room for its vectors on local disk (no_room); or failed",
+        "Merges that had a turn among the node's merge builds, by how they ended: committed; with nothing to merge once planned again; dropped as a restore came between or was under way (stale), as the run was not as planned (changed), or as a row it held live was missing from what was built (uncovered); stopped; skipped for want of room for its vectors on local disk (no_room); or failed",
         None,
         counter.metric_type(),
     )?;
@@ -732,7 +732,7 @@ impl Collector for Counted {
         let counter = ConstCounter::new(0u64);
         let mut family = encoder.encode_descriptor(
             "sweep_tenants_kept",
-            "Tenants and copies sweeps kept, by reason: held (a request, a restore or a merge that has planned) or building (its building lock busy)",
+            "Tenants and copies sweeps kept, by reason: held (a request, a restore, a merge that has planned or a rows pass) or building (its building lock busy)",
             None,
             counter.metric_type(),
         )?;

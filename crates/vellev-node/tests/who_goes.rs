@@ -1,21 +1,23 @@
 //! Who a sweep lets go (M7b PR 5b): a tenant none of whose merges has
 //! planned, whose building lock is free, goes; its merge queued for a turn
-//! is stopped at the take, counted once, and none begins on it after. A
-//! tenant whose merge has planned is kept, whatever its tasks are doing.
+//! is stopped at the take, counted once, and none begins on it after; so is
+//! one that holds its turn and has not yet marked its plan, which plans with
+//! no lock. A tenant whose merge has planned is kept, whatever its tasks are doing.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
     ObjectId, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{KeptBySweeps, MergesStopped, Node, Settings};
+use vellev_node::{KeptBySweeps, MergesStopped, Node, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
-use vellev_storage::{Holding, MergeGate, Mutation, State, MERGE_BUILDS};
+use vellev_storage::{Holding, Mutation, State, MERGE_BUILDS};
 
 const NOTES: u128 = 10;
 
@@ -58,7 +60,7 @@ fn note(n: u128) -> Mutation {
 #[derive(Debug)]
 struct HeldPuts {
     inner: Arc<dyn Blobs>,
-    holds: Mutex<HashMap<String, Duration>>,
+    holds: Mutex<HashMap<String, Arc<Notify>>>,
 }
 
 impl HeldPuts {
@@ -72,8 +74,14 @@ impl HeldPuts {
         })
     }
 
-    fn hold(&self, tenant: &str, held: Duration) {
-        self.holds.lock().unwrap().insert(tenant.into(), held);
+    /// Hold `tenant`'s next put until the notify given back is told.
+    fn hold(&self, tenant: &str) -> Arc<Notify> {
+        let release = Arc::new(Notify::new());
+        self.holds
+            .lock()
+            .unwrap()
+            .insert(tenant.into(), release.clone());
+        release
     }
 }
 
@@ -82,8 +90,8 @@ impl Blobs for HeldPuts {
     async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
         let tenant = key.split('/').next().unwrap_or_default();
         let held = self.holds.lock().unwrap().remove(tenant);
-        if let Some(held) = held {
-            tokio::time::sleep(held).await;
+        if let Some(release) = held {
+            release.notified().await;
         }
         self.inner.put(key, bytes).await
     }
@@ -135,7 +143,11 @@ async fn until(limit: u64, what: &str, holds: impl Fn() -> bool) {
 /// node: its round then merges them. Not held after.
 async fn four_flushes(node: &Node, name: &str) {
     node.create_tenant(&tenant(name)).await.unwrap();
-    let held = node.tenant(&tenant(name)).await.unwrap();
+    flushed_four_times(&node.tenant(&tenant(name)).await.unwrap()).await;
+}
+
+/// `held` given four flushes' worth of notes, each flushed by its node.
+async fn flushed_four_times(held: &Tenant) {
     held.write(vec![notes()]).await.unwrap();
     for flush in 0..4 {
         let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
@@ -160,9 +172,9 @@ async fn every_turn_taken(node: &Node) {
 }
 
 /// Tenant "b", its merge queued for a turn among those all taken, and three
-/// notes unflushed, so that letting it go flushes: its next put held for
-/// `held`.
-async fn queued_for_a_turn(node: &Node, store: &HeldPuts, held: Duration) {
+/// notes unflushed, so that letting it go flushes: its next put held until
+/// the notify given back is told.
+async fn queued_for_a_turn(node: &Node, store: &HeldPuts) -> Arc<Notify> {
     four_flushes(node, "b").await;
     let b = node.tenant(&tenant("b")).await.unwrap();
     b.write((100..103).map(note).collect::<Vec<Mutation>>())
@@ -173,7 +185,7 @@ async fn queued_for_a_turn(node: &Node, store: &HeldPuts, held: Duration) {
         node.merge_builds().asking() == 1
     })
     .await;
-    store.hold("b", held);
+    store.hold("b")
 }
 
 /// Every tenant unused for longer than a sweep keeps one regardless.
@@ -189,7 +201,7 @@ async fn a_merge_queued_for_a_turn_is_stopped_at_the_take_and_takes_none() {
     let store = HeldPuts::new();
     let node = node_on(store.clone());
     every_turn_taken(&node).await;
-    queued_for_a_turn(&node, &store, Duration::from_secs(3)).await;
+    let b_put = queued_for_a_turn(&node, &store).await;
     let b_key = node
         .tenant(&tenant("b"))
         .await
@@ -202,7 +214,7 @@ async fn a_merge_queued_for_a_turn_is_stopped_at_the_take_and_takes_none() {
         let node = node.clone();
         async move { node.sweep_now().await }
     });
-    until(2, "the merge queued was not stopped at the take", || {
+    until(30, "the merge queued was not stopped at the take", || {
         node.merges().stopped.let_go == 1
     })
     .await;
@@ -211,14 +223,19 @@ async fn a_merge_queued_for_a_turn_is_stopped_at_the_take_and_takes_none() {
     for _ in 0..MERGE_BUILDS {
         builds.let_one_go();
     }
-    // Held again at their starts, so that what takes a turn is seen: not b.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // A build that took a turn now is held at its start: none is.
+    until(30, "the turns were never all free", || {
+        builds.held() == 0 && builds.turns_free() == MERGE_BUILDS
+    })
+    .await;
+    assert_eq!(builds.asking(), 0, "the merge stopped asks for a turn");
     assert!(
         !builds.under_way_for(&b_key),
         "the merge stopped took a turn"
     );
     builds.hold(None);
     assert_eq!(builds.draining(), 0);
+    b_put.notify_one();
     within(30, "the sweep never ended", sweeping).await.unwrap();
     assert_eq!(
         node.merges().stopped,
@@ -238,7 +255,7 @@ async fn a_second_tenants_merge_takes_the_turn_a_tenant_going_would_have() {
     let store = HeldPuts::new();
     let node = node_on(store.clone());
     every_turn_taken(&node).await;
-    queued_for_a_turn(&node, &store, Duration::from_secs(5)).await;
+    let b_put = queued_for_a_turn(&node, &store).await;
     let b_key = node
         .tenant(&tenant("b"))
         .await
@@ -254,7 +271,7 @@ async fn a_second_tenants_merge_takes_the_turn_a_tenant_going_would_have() {
         let node = node.clone();
         async move { node.sweep_now().await }
     });
-    until(2, "the merge queued was not stopped at the take", || {
+    until(30, "the merge queued was not stopped at the take", || {
         node.merges().stopped.let_go == 1
     })
     .await;
@@ -262,15 +279,18 @@ async fn a_second_tenants_merge_takes_the_turn_a_tenant_going_would_have() {
     for _ in 0..MERGE_BUILDS {
         builds.let_one_go();
     }
-    until(3, "the second tenant's merge never took the turn", || {
+    until(30, "the second tenant's merge never took the turn", || {
         builds.under_way_for(c.partition().key())
     })
     .await;
+    assert!(!sweeping.is_finished(), "the let-go's flush was not held");
+    assert_eq!(builds.asking(), 0, "the merge of the tenant going asks");
     assert!(
         !builds.under_way_for(&b_key),
         "the merge of the tenant going took a turn"
     );
     builds.hold(None);
+    b_put.notify_one();
     within(30, "the sweep never ended", sweeping).await.unwrap();
 }
 
@@ -286,47 +306,50 @@ async fn a_tenant_whose_merge_has_planned_is_kept_and_its_merge_goes_on() {
     assert_eq!(node.let_go().idle, 0, "a tenant with a merge planned went");
     assert_eq!(node.merges().stopped, MergesStopped::default());
     assert_eq!(node.merge_builds().draining(), 0);
-    let kept = node.kept_by_sweeps();
-    assert!(kept.held >= 2 && kept.building == 0, "{kept:?}");
+    assert_eq!(
+        node.kept_by_sweeps(),
+        KeptBySweeps {
+            held: 2 * MERGE_BUILDS as u64,
+            building: 0,
+        },
+        "each tenant kept by each sweep, as held"
+    );
     node.merge_builds().hold(None);
+    until(30, "the merges never ended", || {
+        node.merge_builds().turns_free() == MERGE_BUILDS
+    })
+    .await;
+    assert_eq!(node.merges().stopped, MergesStopped::default());
 }
 
-/// M7-R-A, the order at the take: a merge that holds the building lock to
-/// plan, its plan not yet marked, is kept for the lock, not stopped; and
-/// goes on to commit once let go.
+/// M7-R-A, the order at the take, as item 13 leaves it: a merge that holds
+/// its turn and plans with no lock, its plan not yet marked, leaves the lock
+/// free, so a sweep stops it there, as it does one queued for a turn, and
+/// lets its tenant go. The merge, let on, is dropped and reckons nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_merge_planning_under_the_building_lock_is_kept_for_it_and_not_stopped() {
+async fn a_merge_at_its_plan_not_yet_marked_is_stopped_at_the_take_and_its_tenant_goes() {
     let node = node_on(HeldPuts::new());
     node.create_tenant(&tenant("p")).await.unwrap();
     let held = node.tenant(&tenant("p")).await.unwrap();
-    let gate: Arc<MergeGate> = held.hold_merges_at_plan();
-    held.write(vec![notes()]).await.unwrap();
-    for flush in 0..4 {
-        let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
-        held.write(batch).await.unwrap();
-        until(30, "the node never flushed the tenant", || {
-            held.read(State::unflushed) == 0
-        })
-        .await;
-    }
+    let gate = held.hold_merges_at_plan();
+    flushed_four_times(&held).await;
     within(30, "the merge never planned", gate.reached.notified()).await;
     drop(held);
     unused_long_enough().await;
     node.sweep_now().await;
-    assert_eq!(node.let_go().idle, 0, "a tenant planning a merge went");
-    assert_eq!(node.merges().stopped, MergesStopped::default());
+    assert_eq!(node.let_go().idle, 1, "a merge at its plan kept its tenant");
     assert_eq!(
-        node.kept_by_sweeps(),
-        KeptBySweeps {
-            building: 1,
-            held: 0
+        node.merges().stopped,
+        MergesStopped {
+            let_go: 1,
+            ..MergesStopped::default()
         },
-        "kept for the lock"
+        "counted once, and as nothing else"
     );
     gate.release.notify_one();
     until(30, "the merge never ended", || {
-        node.merge_builds().turns_taken() > 0 && node.merge_builds().turns_free() == MERGE_BUILDS
+        node.merge_builds().turns_free() == MERGE_BUILDS
     })
     .await;
-    assert_eq!(node.merges().stopped, MergesStopped::default());
+    assert_eq!(node.merge_builds().largest_reckoned(), 0);
 }

@@ -1001,8 +1001,8 @@ impl Tenant {
         self.work.writer.hold_merges_before_commit()
     }
 
-    /// Hold the tenant's merges as they have planned, holding its building
-    /// lock, until let go. For tests.
+    /// Hold the tenant's merges as they have planned, with their turns and
+    /// no lock, until let go. For tests.
     #[doc(hidden)]
     pub fn hold_merges_at_plan(&self) -> Arc<vellev_storage::MergeGate> {
         self.work.writer.hold_merges_at_plan()
@@ -1327,13 +1327,11 @@ impl Tenant {
         // task above wherever it is: so a task of its own, which neither
         // reaches, sees it end, and only then loses the hold if the
         // restore closed the writer, which is gone for good.
-        // Holding the tenant, not only its work: a sweep reads the tenant's
-        // holders, and must find the restore's until the hold is lost.
-        let tenant = self.clone();
+        let work = self.work.clone();
         let ended = tokio::spawn(async move {
             let ended = restoring.await;
-            if tenant.work.writer.is_closed() {
-                tenant.work.hold.lose(Lost::Lease);
+            if work.writer.is_closed() {
+                work.hold.lose(Lost::Lease);
             }
             ended.map(|(restored, _ending)| restored)
         });
@@ -1633,9 +1631,8 @@ impl TenantWork {
     /// cuts a clean part way, nor does anything else but what ends the
     /// tenant's task with it. Nothing here runs on a hold that may be lost,
     /// any more than a round is begun on one. A clean holds the building
-    /// lock, and so may hold its own tenant's merge up: at its plan, and at
-    /// its commit, each giving its turn back past
-    /// [`vellev_storage::TURN_IDLE_AT_MOST`].
+    /// lock, and so may hold its own tenant's merge up at its commit, which
+    /// gives its turn back past [`vellev_storage::TURN_IDLE_AT_MOST`].
     async fn tidied_beside_merges(&self, merges_ended: &tokio::sync::Notify, grace: Duration) {
         let every = self.clean_at_least_every.max(TIDIED_AT_LEAST_APART);
         let mut tried = Instant::now();
@@ -1961,11 +1958,12 @@ struct Taken {
 impl Taken {
     /// Take `held` out of `open` if it is still the one held and nobody but
     /// the node and this sweep has it, nor is opening it, its building lock
-    /// is free and no merge of its has planned; else keep it, for a later
-    /// sweep to look at, as a sweep waits on no lock of a tenant's. A tenant
-    /// taken has no merge begin on it from then on, and the one queued for a
-    /// turn is stopped and counted here. Counted as taken out for the
-    /// budget, or for being idle.
+    /// is free, no merge of its has planned and no rows pass of its holds
+    /// its segments; else keep it, for a later sweep to look at, as a sweep
+    /// waits on no lock of a tenant's. A tenant taken has no merge or rows
+    /// pass begin on it from then on, and the merge queued for a turn is
+    /// stopped and counted here. Counted as taken out for the budget, or
+    /// for being idle.
     fn take(&mut self, open: &mut Open, held: &Held, for_budget: bool) {
         if !self.taken(open, held, for_budget) {
             return;
@@ -1986,15 +1984,17 @@ impl Taken {
                     .is_some_and(|now| Arc::ptr_eq(now, opening));
                 let unheld = Arc::strong_count(opening) == 2 && Arc::strong_count(tenant) == 2;
                 let free_of_others = same && unheld;
-                // The lock before what is asked of the merges: a merge
-                // sets its mark only holding it, so that a sweep that holds
-                // it sees every plan made.
+                // The lock before what is asked of the merges, so that a
+                // tenant whose lock is busy is kept and no merge is stopped
+                // for nothing. The mark and the stop are ordered by the
+                // merge's own lock, not by this one: a merge that has not
+                // marked yet is stopped here, with its turn.
                 let building = free_of_others
                     .then_some(tenant)
                     .and_then(|tenant| tenant.work.writer.building_if_free());
-                let mut planned = false;
+                let mut worked_on = false;
                 if let Some(building) = building {
-                    match tenant.work.writer.end_merges_unless_planned() {
+                    match tenant.work.writer.end_merges_unless_held() {
                         MergesEnded::Ended { stopped } => {
                             if stopped {
                                 tenant.work.hold.stops.count(Lost::LetGo);
@@ -2005,11 +2005,11 @@ impl Taken {
                             self.freed += held.size;
                             return true;
                         }
-                        MergesEnded::Planned => planned = true,
+                        MergesEnded::Planned | MergesEnded::RowsPassing => worked_on = true,
                     }
                 }
                 if same {
-                    let why = match free_of_others && !planned {
+                    let why = match free_of_others && !worked_on {
                         true => KeptFor::Building,
                         false => KeptFor::Held,
                     };
@@ -2268,7 +2268,7 @@ pub struct LetGo {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeptBySweeps {
     /// Held by something else, as a request or a restore is, or with a
-    /// merge that has planned: looked at first.
+    /// merge that has planned or a rows pass under way: looked at first.
     pub held: u64,
     /// With its building lock busy, nothing else holding it.
     pub building: u64,
@@ -2576,8 +2576,8 @@ impl Node {
 
     /// How many tenants sweeps chose to let go, for being idle or for the
     /// memory budget, but found something else holding, as a request or a
-    /// restore does, or a merge that has planned, or with their building
-    /// lock busy: let go at a later round.
+    /// restore does, or a merge that has planned, or a rows pass, or with
+    /// their building lock busy: let go at a later round.
     pub fn tenants_kept_by_sweeps(&self) -> u64 {
         let KeptBySweeps { held, building } = self.kept_by_sweeps();
         held + building

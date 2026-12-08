@@ -448,8 +448,7 @@ async fn each_holder_of_the_building_lock_is_timed_under_its_own_name() {
 }
 
 /// Rule 5. A merge's gather, which holds no lock since M4, is timed apart
-/// from its build and from the plan's hold of the building lock: with the
-/// build held for a while, the plan's hold and the gather are each short,
+/// from its build: with the build held for a while, the gather is short,
 /// and the build takes the while.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merges_gather_is_timed_apart_from_its_build() {
@@ -472,17 +471,11 @@ async fn a_merges_gather_is_timed_apart_from_its_build() {
     builds.hold(None);
     assert!(merging.await.unwrap().unwrap().is_some());
     let events = timings.drain_events();
-    let plan = kept(&events, Timed::BuildingHeld(Holder::MergePlan));
     let gather = kept(&events, Timed::Merge(MergePhase::Gather));
     let build = kept(&events, Timed::Merge(MergePhase::Build));
     let commit = kept(&events, Timed::BuildingHeld(Holder::MergeCommit));
-    assert_eq!(
-        (plan.len(), gather.len(), build.len()),
-        (1, 1, 1),
-        "{events:?}"
-    );
+    assert_eq!((gather.len(), build.len()), (1, 1), "{events:?}");
     assert_eq!(commit.len(), 1, "{events:?}");
-    assert!(plan[0] < HELD / 2, "the plan held the lock {:?}", plan[0]);
     assert!(gather[0] < HELD / 2, "the gather took {:?}", gather[0]);
     assert!(build[0] >= HELD, "the build took {:?}", build[0]);
     for phase in [MergePhase::Turn, MergePhase::Upload, MergePhase::Load] {
