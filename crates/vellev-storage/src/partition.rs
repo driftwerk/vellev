@@ -704,7 +704,11 @@ impl Partition {
     async fn mapped(&self, key: &str, local: Local, stopping: Option<&Stopping>) -> Result<Mapped> {
         let asked = stopping.cloned();
         let stopping = stopping.cloned();
-        let Local { path, disk } = local;
+        let Local {
+            path,
+            disk,
+            lent: _lent,
+        } = local;
         let unreached = |error: std::io::Error| StorageError::Blob {
             key: key.to_string(),
             source: error.into(),

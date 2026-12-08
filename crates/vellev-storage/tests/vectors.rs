@@ -484,3 +484,101 @@ async fn a_merge_whose_copy_the_cache_cannot_keep_fails_and_changes_nothing() {
     assert!(writer.merge().await.unwrap().is_some());
     assert_eq!(segments_of(&cluster).await.len(), 1);
 }
+
+/// A store outside the crate that keeps a copy of each file on local disk.
+#[derive(Debug)]
+struct Kept(std::path::PathBuf);
+
+#[async_trait]
+impl Blobs for Kept {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        std::fs::write(self.0.join(key), bytes).unwrap();
+        Ok(())
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        Ok(std::fs::read(self.0.join(key)).unwrap().into())
+    }
+    async fn list(&self, _prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        Ok(Vec::new())
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        std::fs::remove_file(self.0.join(key)).unwrap();
+        Ok(())
+    }
+    async fn fetch_local(&self, key: &str) -> vellev_storage::Result<Option<Local>> {
+        let disk = vellev_storage::Disk::shared().clone();
+        Ok(Some(Local::new(self.0.join(key), disk)))
+    }
+}
+
+/// A store outside the crate gives a copy it keeps on local disk.
+#[tokio::test]
+async fn a_store_outside_the_crate_gives_a_copy_it_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept: Arc<dyn Blobs> = Arc::new(Kept(dir.path().to_path_buf()));
+    kept.put("kept", Bytes::from_static(b"kept")).await.unwrap();
+
+    let local = kept.fetch_local("kept").await.unwrap().expect("a copy");
+    assert_eq!(local.path, dir.path().join("kept"));
+    assert_eq!(std::fs::read(&local.path).unwrap(), b"kept");
+}
+
+/// A store whose deletes fail, deleting nothing, and which says a write it
+/// did not answer may land a minute later.
+#[cfg(unix)]
+#[derive(Debug)]
+struct Undeleting(Arc<dyn Blobs>);
+
+#[cfg(unix)]
+#[async_trait]
+impl Blobs for Undeleting {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.0.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.get(key).await
+    }
+    fn parts<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> futures::stream::BoxStream<'a, vellev_storage::Result<Bytes>> {
+        self.0.parts(key)
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        Err(vellev_storage::blobs::unanswered(key, self.lands_within()))
+    }
+    fn lands_within(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+}
+
+/// Vectors loaded while a delete of their file may still land are read,
+/// and the cache keeps no copy of them.
+#[cfg(unix)]
+#[tokio::test]
+async fn vectors_loaded_while_a_delete_of_them_may_land_are_read_and_not_kept() {
+    let cluster = Cluster::new().await;
+    let vectors = flushed(&cluster).await;
+    let dir = tempfile::tempdir().unwrap();
+    let undeleting = Arc::new(Undeleting(cluster.blobs.clone()));
+    let cached = Arc::new(CachedBlobs::new(undeleting, dir.path()));
+    let deleted = cached.delete(&vectors).await;
+    assert!(deleted.is_err(), "the store did not answer");
+
+    let follower = cluster.open_on(cached.clone()).await.unwrap();
+    follower.partition().read(|state| {
+        assert_eq!(vector_of(state, 6), Some(vec![6.0, 0.5]));
+        let hits = state
+            .search(&name("notes"), &Query::nearest(&[7.0, 0.5], 1))
+            .unwrap();
+        assert_eq!(hits[0].object.id, id(7));
+        assert_eq!(hits[0].vector, &[7.0, 0.5]);
+    });
+    assert!(
+        cached.local(&vectors).await.unwrap().is_none(),
+        "no copy kept"
+    );
+}
