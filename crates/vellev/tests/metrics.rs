@@ -17,22 +17,6 @@ use vellev_node::{Settings, LET_GO_FLUSH_WITHIN};
 const HYBRID: &str = "/v1/tenants/{tenant}/collections/{collection}/hybrid";
 const LIST: &str = "/v1/tenants/{tenant}/collections/{collection}/list";
 
-/// The value of the sample `name{labels}`, the labels given in the order
-/// the node writes them; `None` if it has no such sample.
-fn sample(text: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
-    let labels: Vec<String> = labels
-        .iter()
-        .map(|(label, value)| format!("{label}=\"{value}\""))
-        .collect();
-    let wanted = match labels.is_empty() {
-        true => format!("{name} "),
-        false => format!("{name}{{{}}} ", labels.join(",")),
-    };
-    text.lines()
-        .find_map(|line| line.strip_prefix(&wanted))
-        .map(|value| value.trim().parse().unwrap())
-}
-
 fn stage_count(text: &str, route: &str, stage: Stage) -> f64 {
     sample(
         text,

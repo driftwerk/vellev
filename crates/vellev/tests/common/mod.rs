@@ -7,21 +7,24 @@ use object_store::memory::InMemory;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use vellev::identity::IdentityKeys;
 pub use vellev::memory::MemoryFiles;
-use vellev::server::{App, Limits};
+use vellev::server::{App, Limits, Stopping};
 use vellev_core::{NodeId, TenantId};
 use vellev_embed::Embedders;
 use vellev_node::{Node, Served as Tenants, Settings};
 use vellev_storage::blobs::{Blobs, ObjectBlobs};
-use vellev_storage::coordinator::{Clock, MemoryCoordinator};
+use vellev_storage::coordinator::{Clock, Coordinator, MemoryCoordinator};
 
 pub const KEY: &str = "test-key";
 pub const MAX_LIMIT: usize = 50;
 pub const MAX_BODY: usize = 64 * 1024;
 /// How many reads a node under test answers at once.
 pub const READS: usize = 4;
+/// How long a node stopped in a test waits at each wait of handing over:
+/// longer than any test holds a request.
+pub const STOP_WITHIN: Duration = Duration::from_secs(60);
 
 /// How long a node holds a claim on a tenant's backups unless told
 /// otherwise.
@@ -47,7 +50,7 @@ impl Clock for Passing {
 #[derive(Clone)]
 pub struct Cluster {
     clock: Arc<Passing>,
-    coordinator: Arc<MemoryCoordinator>,
+    coordinator: Arc<dyn Coordinator>,
     blobs: Arc<dyn Blobs>,
 }
 
@@ -64,10 +67,22 @@ impl Cluster {
     /// The same cluster as a node reaches it through another store.
     pub fn through(&self, blobs: Arc<dyn Blobs>) -> Self {
         Self {
-            clock: self.clock.clone(),
-            coordinator: self.coordinator.clone(),
             blobs,
+            ..self.clone()
         }
+    }
+
+    /// The same cluster as a node reaches it through another coordinator.
+    pub fn coordinated_through(&self, coordinator: Arc<dyn Coordinator>) -> Self {
+        Self {
+            coordinator,
+            ..self.clone()
+        }
+    }
+
+    /// The cluster's coordinator.
+    pub fn coordinator(&self) -> Arc<dyn Coordinator> {
+        self.coordinator.clone()
     }
 
     /// Have `passed` go by for the cluster's coordinator.
@@ -311,10 +326,16 @@ impl Cluster {
             App::new([KEY.to_string(), "second-key".to_string()].into(), limits)
                 .trusting(IdentityKeys::parse(trusted).unwrap()),
         );
-        let (stop, stopped) = oneshot::channel::<()>();
-        let served = tokio::spawn(vellev::server::serve(listener, app.clone(), async {
-            stopped.await.ok();
-        }));
+        let (stop, stopped) = oneshot::channel::<Stopping>();
+        let hurry = Arc::new(Notify::new());
+        let hurried = hurry.clone();
+        let served = tokio::spawn(vellev::server::serve(
+            listener,
+            app.clone(),
+            async { stopped.await.unwrap_or(Stopping::at_once(STOP_WITHIN)) },
+            async move { hurried.notified().await },
+            async {},
+        ));
         Served {
             url,
             http: reqwest::Client::builder()
@@ -324,6 +345,7 @@ impl Cluster {
             node,
             app,
             stop: Some(stop),
+            hurry,
             served: Some(served),
         }
     }
@@ -334,7 +356,8 @@ pub struct Served {
     pub http: reqwest::Client,
     pub node: Arc<Node>,
     pub app: App,
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<oneshot::Sender<Stopping>>,
+    hurry: Arc<Notify>,
     served: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
@@ -425,8 +448,34 @@ impl Served {
         self.ok(Method::PUT, NOTES, Some(notes(embedding))).await;
     }
 
-    pub async fn stop(mut self) {
-        self.stop.take().unwrap().send(()).unwrap();
+    pub async fn stop(self) {
+        self.stop_within(STOP_WITHIN).await;
+    }
+
+    /// Stop the node as a node is stopped, waiting at each of the waits of
+    /// handing over for at most `drain`.
+    pub async fn stop_within(mut self, drain: Duration) {
+        let _ = self.stop.take().unwrap().send(Stopping::at_once(drain));
+        self.served.take().unwrap().await.unwrap().unwrap();
+    }
+
+    /// Stop the node, and once it refuses new work, ask it again, as a
+    /// second signal does.
+    pub async fn stop_twice(mut self) {
+        let _ = self
+            .stop
+            .take()
+            .unwrap()
+            .send(Stopping::at_once(STOP_WITHIN));
+        let refusing = async {
+            while self.get("/v1/limits").await.0 != StatusCode::SERVICE_UNAVAILABLE {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), refusing)
+            .await
+            .expect("the node begins to refuse");
+        self.hurry.notify_one();
         self.served.take().unwrap().await.unwrap().unwrap();
     }
 }
@@ -462,6 +511,22 @@ pub async fn keyed_embedding_server(key: &'static str) -> String {
 }
 
 pub const NOTES: &str = "/v1/tenants/acme/collections/notes";
+
+/// The value of the sample `name{labels}`, the labels given in the order
+/// the node writes them; `None` if it has no such sample.
+pub fn sample(text: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    let labels: Vec<String> = labels
+        .iter()
+        .map(|(label, value)| format!("{label}=\"{value}\""))
+        .collect();
+    let wanted = match labels.is_empty() {
+        true => format!("{name} "),
+        false => format!("{name}{{{}}} ", labels.join(",")),
+    };
+    text.lines()
+        .find_map(|line| line.strip_prefix(&wanted))
+        .map(|value| value.trim().parse().unwrap())
+}
 
 /// The collection's schema, embedding as given.
 pub fn notes(embedding: Value) -> Value {
