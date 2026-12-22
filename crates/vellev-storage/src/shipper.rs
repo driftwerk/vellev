@@ -261,7 +261,9 @@ pub struct Shipper {
     /// under its key, so each is copied once and not at every checkpoint
     /// after (DW-692). Only the files of the newest checkpoint shipped are
     /// kept, a merged-away file being in no later one. A new shipper, from
-    /// a restart or a handover, copies each once more.
+    /// a restart or a handover, copies each once more. A copy is not
+    /// looked for again, so the backup store's pruning must stay below the
+    /// files of the newest checkpoint shipped.
     copied: Arc<Mutex<std::collections::HashMap<String, Needed>>>,
     /// The most a link with its frame inline may be: see
     /// [`Self::inlining_at_most`].
