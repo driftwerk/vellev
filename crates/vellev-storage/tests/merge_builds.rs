@@ -643,44 +643,76 @@ async fn a_merge_keeps_its_turn_through_its_own_clean_and_builds_before_the_next
     assert!(merged.unwrap().unwrap().is_some());
 }
 
-/// A merge stopped while it waits for the lock with its turn gives the turn
-/// back at once, and is counted as one that had a turn and was stopped.
+/// DW-987. A merge stopped once it holds its turn, its build held at its
+/// start (rows gathered, nothing indexed or encoded), ends `None`, counted
+/// once as stopped, and its turn is free. Held by a test, and not by the
+/// timing of the merge against the stop: the stop would otherwise come
+/// either before the merge's last look at it (this rule) or after (a merge
+/// past loading is never stopped: [`MergeEnd::Stopped`] is not its end).
+/// What this build made is freed off the async threads (merge note §7.7:
+/// the turn goes with the last of what the build made, wherever that is
+/// freed), and nothing is built yet, so the turn is free by the time the
+/// merge has returned; if a gather task is found to hold it longer, wait
+/// for it as the next rule does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_merge_stopped_as_it_waits_with_its_turn_gives_the_turn_back_at_once() {
+async fn a_merge_stopped_before_anything_is_built_gives_the_turn_back_as_it_ends() {
     let builds = MergeBuilds::new(1);
-    let mut cluster = Cluster::new().await;
-    let held = HeldListing::over(cluster.blobs.clone());
-    cluster.blobs = held.clone();
+    builds.hold(Some(Holding::UntilStopped));
+    let cluster = Cluster::new().await;
     let writer = flushed(&cluster, &builds, 2).await;
-    held.armed.store(true, Ordering::SeqCst);
-    let cleaning = tokio::spawn({
-        let writer = writer.clone();
-        async move { writer.clean(Duration::ZERO).await }
-    });
-    until(10, "the clean never began", || {
-        held.listing.load(Ordering::SeqCst)
-    })
-    .await;
     let merging = tokio::spawn({
         let writer = writer.clone();
         async move { writer.merge().await }
     });
-    let key = writer.lease().key.clone();
-    until(10, "the merge never took its turn", || {
-        builds.under_way_for(&key)
+    until(60, "the merge never took its turn and was held", || {
+        builds.held() == 1
     })
     .await;
+    assert_eq!(builds.turns_free(), 0);
     assert!(writer.stop_merges());
     let merged = within(2, "a merge stopped with its turn went on waiting", merging).await;
     assert_eq!(merged.unwrap().unwrap(), None);
     assert_eq!(builds.turns_free(), 1);
     assert_eq!(builds.under_way(), 0);
     assert_eq!(writer.timings().merges_ended(MergeEnd::Stopped), 1);
-    held.armed.store(false, Ordering::SeqCst);
-    within(60, "the clean never ended", cleaning)
-        .await
-        .unwrap()
-        .unwrap();
+}
+
+/// DW-987. A merge stopped after its build has made its segment, held past
+/// the last place the build asks its stop and not yet past loading, ends
+/// `None`, counted once as stopped; its turn comes back once what it built
+/// is freed, which is off the async threads and not waited for (merge note
+/// §7.7: the turn goes with the last of what the build made), so not as the
+/// merge returns. The turn is not free when what it built is dropped, and
+/// is free once that is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_stopped_after_it_built_gives_the_turn_back_once_what_it_built_is_freed() {
+    let builds = MergeBuilds::new(1);
+    builds.probe(true);
+    builds.hold(Some(Holding::BuiltUntilLetGo));
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    until(60, "the merge was never built", || builds.held() == 1).await;
+    assert_eq!(builds.turns_free(), 0);
+    assert!(writer.stop_merges());
+    builds.hold(None);
+    let merged = within(2, "a merge stopped with its turn went on waiting", merging).await;
+    assert_eq!(merged.unwrap().unwrap(), None);
+    assert_eq!(writer.timings().merges_ended(MergeEnd::Stopped), 1);
+    until(30, "the turn was never given back", || {
+        builds.turns_free() == 1 && builds.under_way() == 0
+    })
+    .await;
+    let probed = builds
+        .probed()
+        .expect("what the build made was never dropped");
+    assert_eq!(
+        probed.turns_free, 0,
+        "the build's turn was free before what it built was dropped"
+    );
 }
 
 /// A merge that takes its turn as a restore is under way plans with no lock,

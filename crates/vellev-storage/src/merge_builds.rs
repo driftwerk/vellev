@@ -700,6 +700,30 @@ pub(crate) struct Reservation {
 struct Kept {
     turn: Mutex<Granted>,
     told: tokio::sync::Notify,
+    /// The wait for the turn, held here and not in the task that polls it,
+    /// so that giving the reservation up drops it, and with it the place in
+    /// the semaphore's queue or the turn handed to it, before the drop
+    /// returns, not whenever the task is next run (DW-987). Locked before
+    /// `turn`, and `turn` before `counted`, by all.
+    acquiring: Mutex<Option<Acquiring>>,
+    /// The place's count, until the turn is had or the place is given up.
+    counted: Mutex<Option<Place>>,
+}
+
+struct Acquiring(
+    std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError>,
+                > + Send,
+        >,
+    >,
+);
+
+impl std::fmt::Debug for Acquiring {
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        to.write_str("Acquiring")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -715,14 +739,34 @@ impl Reservation {
     fn new(builds: &Arc<MergeBuilds>) -> Self {
         let kept = Arc::new(Kept::default());
         let parked = *lock(&builds.parked_at_most);
-        let (turns, granted) = (builds.turns.clone(), kept.clone());
-        let counted = Place::counted(&builds.queued);
+        let granted = kept.clone();
+        *lock(&kept.acquiring) = Some(Acquiring(Box::pin(builds.turns.clone().acquire_owned())));
+        *lock(&kept.counted) = Some(Place::counted(&builds.queued));
         let asking = tokio::spawn(async move {
-            let acquired = turns.acquire_owned().await;
-            drop(counted);
-            match acquired {
-                Ok(turn) => *lock(&granted.turn) = Granted::Turn(turn),
-                Err(_) => *lock(&granted.turn) = Granted::Gone,
+            // Polled with the wait's lock held, and the turn put where it is
+            // taken up from in the same step, so that a reservation given up
+            // finds the turn in one place or the other, never in neither.
+            let had = std::future::poll_fn(|cx| {
+                let mut acquiring = lock(&granted.acquiring);
+                let Some(waiting) = acquiring.as_mut() else {
+                    return std::task::Poll::Ready(false);
+                };
+                match waiting.0.as_mut().poll(cx) {
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                    std::task::Poll::Ready(acquired) => {
+                        *acquiring = None;
+                        *lock(&granted.turn) = match acquired {
+                            Ok(turn) => Granted::Turn(turn),
+                            Err(_) => Granted::Gone,
+                        };
+                        lock(&granted.counted).take();
+                        std::task::Poll::Ready(true)
+                    }
+                }
+            })
+            .await;
+            if !had {
+                return;
             }
             granted.told.notify_one();
             tokio::time::sleep(parked).await;
@@ -761,13 +805,20 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.asking.abort();
+        // The wait, the turn and the place are all given up here, in this
+        // call: the task's abort takes effect only when it next runs.
+        let mut acquiring = lock(&self.kept.acquiring);
+        *acquiring = None;
         *lock(&self.kept.turn) = Granted::Gone;
+        lock(&self.kept.counted).take();
+        drop(acquiring);
+        self.asking.abort();
     }
 }
 
 /// A place in the queue for a turn, counted from when it is made until its
 /// turn is had, the turns are closed, or the task asking for it is aborted.
+#[derive(Debug)]
 struct Place(Arc<AtomicUsize>);
 
 impl Place {
@@ -1221,5 +1272,69 @@ mod nesting {
             OnPool::merge(&next).section("after", || rayon::join(|| 1, || 2))
         });
         assert_eq!(ran.await.unwrap(), (1, 2));
+    }
+}
+
+/// DW-987: a place in the queue, or a turn granted to it, is given back
+/// before the drop that gives it up returns, not when a task that held it
+/// is next run: a merge stopped with its turn reads its turn free at once.
+#[cfg(test)]
+mod giving_back {
+    use super::*;
+
+    /// Run the runtime's other tasks until `until` holds.
+    async fn until(what: &str, until: impl Fn() -> bool) {
+        for _ in 0..10_000 {
+            if until() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{what}");
+    }
+
+    /// The turn granted to a reservation, then the reservation dropped
+    /// with nothing run in between: the turn is free.
+    #[tokio::test]
+    async fn a_reservation_dropped_with_its_turn_granted_gives_it_back_at_once() {
+        let builds = MergeBuilds::new(1);
+        let reservation = Reservation::new(&builds);
+        until("the turn was never granted", || builds.turns_free() == 0).await;
+        until("the place was never given up", || builds.asking() == 0).await;
+        drop(reservation);
+        assert_eq!(builds.turns_free(), 1);
+    }
+
+    /// A turn handed to a waiting reservation by another's release, and the
+    /// reservation dropped before its task has run to take it up: the turn
+    /// is free, and the place is gone.
+    #[tokio::test]
+    async fn a_reservation_dropped_as_a_turn_is_handed_to_it_gives_it_back_at_once() {
+        let builds = MergeBuilds::new(1);
+        let holder = builds.turns.clone().acquire_owned().await.unwrap();
+        let reservation = Reservation::new(&builds);
+        until("the place was never asked for", || builds.asking() == 1).await;
+        // Its task has run once and is queued for the turn.
+        tokio::task::yield_now().await;
+        drop(holder);
+        drop(reservation);
+        assert_eq!(builds.turns_free(), 1);
+        assert_eq!(builds.asking(), 0);
+    }
+
+    /// A reservation dropped while it waits leaves no place in the queue
+    /// behind it: the next to ask is granted when the turn is free.
+    #[tokio::test]
+    async fn a_reservation_dropped_while_it_waits_leaves_no_place_behind() {
+        let builds = MergeBuilds::new(1);
+        let holder = builds.turns.clone().acquire_owned().await.unwrap();
+        let reservation = Reservation::new(&builds);
+        until("the place was never asked for", || builds.asking() == 1).await;
+        // Its task has run once and is queued for the turn.
+        tokio::task::yield_now().await;
+        drop(reservation);
+        assert_eq!(builds.asking(), 0);
+        drop(holder);
+        assert_eq!(builds.turns_free(), 1);
     }
 }
