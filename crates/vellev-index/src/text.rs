@@ -607,6 +607,27 @@ mod tests {
         assert_eq!(last_grown_at(57_344), Some(28_672));
     }
 
+    /// What a shape keeps of each row is kept of the rows that have the
+    /// property, not of every row numbered below the last of them.
+    #[test]
+    fn a_shape_keeps_counts_only_of_rows_with_the_property() {
+        let mut index = TextIndex::default();
+        for row in [3, 100_000] {
+            index.insert_tokenized(
+                row,
+                Tokenized {
+                    fields: vec![TokenizedField {
+                        name: "title".to_string(),
+                        length: 3,
+                        frequencies: vec![("a".into(), 2), ("b".into(), 1)],
+                    }],
+                },
+            );
+        }
+        let shapes = index.shapes(1_024, &mut []);
+        assert_eq!(shapes[0].1.per_row, [2, 2]);
+    }
+
     fn words(text: &str) -> Vec<String> {
         super::words(text).collect()
     }

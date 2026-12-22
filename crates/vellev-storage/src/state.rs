@@ -4248,6 +4248,10 @@ mod tests {
                         Property::new("title", DataType::Text).searchable(),
                         Property::new("n", DataType::Int),
                         Property::new("tags", DataType::TextArray),
+                        Property {
+                            filterable: false,
+                            ..Property::new("body", DataType::Text)
+                        },
                     ],
                     embedding: Embedding {
                         dimensions: [2, 8][id as usize],
@@ -4292,6 +4296,20 @@ mod tests {
             let tags = Value::TextArray(tags.to_vec());
             object.properties.insert("tags".to_string(), tags);
         }
+        Op::Upsert { collection, object }
+    }
+
+    /// Row `n` of "a" with a `body`, which is not filtered by.
+    fn with_body(n: u128, body: String) -> Op {
+        let Op::Upsert {
+            collection,
+            mut object,
+        } = with_title(n, "a", &[])
+        else {
+            unreachable!("a row is upserted");
+        };
+        let body = Value::Text(body);
+        object.properties.insert("body".to_string(), body);
         Op::Upsert { collection, object }
     }
 
@@ -4421,6 +4439,20 @@ mod tests {
                 2.0,
             );
         }
+    }
+
+    /// Nor does text no filter indexes count for them, however much of it
+    /// dies.
+    #[test]
+    fn deaths_of_unfiltered_text_take_no_filters() {
+        let row = |n: u128| {
+            let tags: Vec<String> = (0..100).map(|at| format!("t{}", n * 100 + at)).collect();
+            match n % 2 {
+                0 => with_body(n, "b".repeat(30_000)),
+                _ => with_title(n, "a", &tags),
+            }
+        };
+        left_after(1_000, row, |n| n % 2 == 0);
     }
 
     /// Codes, training and an index's file go by each collection's own live
