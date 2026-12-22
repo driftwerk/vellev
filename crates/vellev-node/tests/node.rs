@@ -7994,6 +7994,7 @@ async fn a_node_stopped_in_a_scheduled_backup_has_it_made_and_its_claim_let_go_b
     let node = cluster.node_from(Settings {
         backups: Some(store.clone()),
         backups_looked_for_every: often,
+        release_within: Duration::from_secs(30),
         ..cluster.settings()
     });
     node.create_tenant(&tenant("acme")).await.unwrap();
@@ -8057,14 +8058,10 @@ async fn a_scheduled_backup_that_outlasts_the_stop_is_aborted_and_its_claim_let_
         stopping.elapsed()
     );
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !unclaimed(&cluster.coordinator, &tenant("acme")).await {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the claim is still held"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert!(
+        unclaimed(&cluster.coordinator, &tenant("acme")).await,
+        "the claim is let go by the time the node has stopped"
+    );
 }
 
 #[tokio::test]

@@ -2148,6 +2148,8 @@ struct Inner {
     /// Told as the node shuts down, to end the wait between that task's
     /// rounds.
     backing_stopped: Arc<Notify>,
+    /// The tasks that let go claims on backups dropped unreleased.
+    releasing: backing::Releasing,
     /// When the node was made: how old its census is until its first sweep.
     started: Instant,
     /// How many tenants sweeps chose to let go but kept, by why.
@@ -2450,6 +2452,7 @@ impl Node {
             renewals_stopped: Arc::default(),
             backing: Mutex::default(),
             backing_stopped: Arc::default(),
+            releasing: Arc::default(),
             started: Instant::now(),
             kept_by_sweeps: Mutex::default(),
             kept_since: Mutex::default(),

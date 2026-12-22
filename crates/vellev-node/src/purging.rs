@@ -461,6 +461,7 @@ impl Inner {
             hold,
             within: self.settings.request_bounds.coordinator,
             deleted: Arc::default(),
+            releasing: Arc::default(),
         }
     }
 
