@@ -1428,6 +1428,43 @@ cargo run --release -p vellev-index --example clustered_bench -- 200000 768   # 
 OBJECTS=1000000 cargo run --release -p vellev-storage --example vector_scale  # commit, flush, merge, search
 ```
 
+## Audit log
+
+Every operation only an admin key may do (the tenants and their keys, restore
+points, restoring and backing up) is written to the node's log as one JSON
+line with the target `audit`, by the node that received the request,
+from its answer: so a refusal is written as well as a success.
+
+| field | holds |
+|---|---|
+| `actor` | the admin key's name (`VELLEV_API_KEY_NAMES`), or `admin-N` for the Nth key in `VELLEV_API_KEYS` with none; `tenant:<id>` for a tenant's key refused on an admin route |
+| `action`, `method` | the route as written in the API's description, and the HTTP method |
+| `tenant` | the tenant the path names, empty for the routes of tenants as a whole |
+| `outcome`, `status` | `ok`, `unauthorized`, `forbidden`, `not_found`, `refused` or `error`, and the status behind it |
+| `request_id` | the client's `x-vellev-request` if it sent one, else one the node made |
+
+The log's own `timestamp` says when. A body, a search text, a key, a part of
+one and a hash of one are never written.
+
+Name each admin key: `VELLEV_API_KEY_NAMES=ops,ci` for `VELLEV_API_KEYS=k1,k2`,
+in the same order, each of at most 32 characters of `a-z`, `0-9`, `-` and `_`
+and none the same; fewer names than keys leaves the rest `admin-N`. A bad or
+repeated name stops the node at start-up and the message says which place
+it is, not what it holds. Names are not secrets, so they are set as any other
+setting, with `--secrets-fd` as well. **An unnamed key's label is its place
+in the list, so it changes if the list is reordered**; name them.
+
+A restore for a tenant another node holds is sent on to it: both write an
+event, with the same `request_id`. A duplicate is accepted; a missing event is
+not.
+
+A request with no key at all, or with a key that is nobody's, is no
+operation anyone did, so it is no event: it is counted in
+`vellev_unauthenticated_requests_total` and `vellev_unknown_key_requests_total`
+and written of, with the number kept back, at most once a second (target
+`probe`). Where the logs go, and how long they are kept, is the log
+shipper's: the node keeps no audit store of its own.
+
 ## Metrics
 
 Set `VELLEV_METRICS_LISTEN` (for example `0.0.0.0:9464`) and a node serves
@@ -1463,6 +1500,8 @@ port never serves metrics. Unset, no metrics are served.
   a `copy` to read from.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a
   turn, and waiting for one, now.
+- `vellev_unauthenticated_requests_total`, `vellev_unknown_key_requests_total`:
+  requests with no key, and with a key that is nobody's (see the audit log).
 
 ### Recall on real embeddings
 
