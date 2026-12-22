@@ -3,13 +3,20 @@
 //! a tenant's key where only an admin's will do, and must refuse each
 //! without saying anything of what lies behind it. Inside a tenant, names
 //! and ids that exist only in another are answered as if they existed
-//! nowhere.
+//! nowhere. Inside a ruled collection, every route that reads objects shows
+//! a person only what is theirs or their teams', whatever token comes with
+//! the request and whatever filter it asks by.
 
 mod common;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use common::signer::{claims, Signer};
 use common::*;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
+use vellev_api::IDENTITY;
 
 const OTHER_OBJECT: u64 = 7;
 
@@ -228,4 +235,244 @@ async fn names_and_ids_of_another_tenant_are_nothing_in_ones_own() {
         "{}",
         found.1
     );
+}
+
+const DIARY: &str = "/v1/tenants/acme/collections/diary";
+/// What only bob may read: in none of what anyone else is answered.
+const SECRET: &str = "xylophone";
+const BOBS: u64 = 2;
+
+/// The routes under a collection that answer with objects, or with how
+/// many there are.
+const READS_OF_OBJECTS: [(&str, &str); 6] = [
+    ("GET", "/objects/{id}"),
+    ("POST", "/list"),
+    ("POST", "/nearest"),
+    ("POST", "/keyword"),
+    ("POST", "/hybrid"),
+    ("POST", "/count"),
+];
+
+/// The others: the writes, which a tenant's key is trusted with, and the
+/// routes about the collection itself.
+const NOT_READS_OF_OBJECTS: [(&str, &str); 7] = [
+    ("GET", ""),
+    ("PUT", ""),
+    ("DELETE", ""),
+    ("POST", "/properties"),
+    ("PUT", "/objects/{id}"),
+    ("PATCH", "/objects/{id}"),
+    ("DELETE", "/objects/{id}"),
+];
+
+/// A route added under a collection must be put in one list or the other,
+/// knowingly: one that reads objects is then tried below.
+#[test]
+fn every_route_under_a_collection_is_known_to_read_objects_or_not() {
+    const UNDER: &str = "/v1/tenants/{tenant}/collections/{collection}";
+    let mut described: Vec<(String, String)> = operations()
+        .into_iter()
+        .filter_map(|(method, path)| {
+            let rest = path.strip_prefix(UNDER)?;
+            Some((method.to_string(), rest.to_string()))
+        })
+        .collect();
+    let mut listed: Vec<(String, String)> = READS_OF_OBJECTS
+        .iter()
+        .chain(&NOT_READS_OF_OBJECTS)
+        .map(|(method, rest)| (method.to_string(), rest.to_string()))
+        .collect();
+    described.sort();
+    listed.sort();
+    assert_eq!(described, listed);
+}
+
+/// A diary ruled by owner and team: ada's entry, and bob's which holds the
+/// secret and is shared with team ops; and a key for acme.
+async fn diary(signer: &Signer) -> (Served, String) {
+    let served = Cluster::new()
+        .serve_trusting(std::slice::from_ref(&signer.trusted))
+        .await;
+    served.ok(Method::PUT, "/v1/tenants/acme", None).await;
+    let schema = json!({
+        "name": "diary",
+        "properties": [
+            { "name": "title", "data_type": "text", "searchable": true },
+            { "name": "owner", "data_type": "text" },
+            { "name": "visibility", "data_type": "text" },
+        ],
+        "embedding": supplied(),
+        "distance": "cosine",
+        "access_rule": { "owner": "owner", "team": "visibility", "team_prefix": "team:" },
+    });
+    served.ok(Method::PUT, DIARY, Some(schema)).await;
+    for (n, title, owner, visibility, vector) in [
+        (1, "entry of ada".to_string(), "ada", "private", [0.0, 1.0]),
+        (
+            BOBS,
+            format!("entry {SECRET}"),
+            "bob",
+            "team:ops",
+            [1.0, 0.0],
+        ),
+    ] {
+        let object = json!({
+            "properties": { "title": title, "owner": owner, "visibility": visibility },
+            "vector": vector,
+        });
+        let path = format!("{DIARY}/objects/{}", id(n));
+        served.ok(Method::PUT, &path, Some(object)).await;
+    }
+    let issued = served.ok(Method::POST, "/v1/tenants/acme/keys", None).await;
+    (served, issued["key"].as_str().unwrap().to_string())
+}
+
+/// Each way of asking a read for bob's entry: as it is, and by every filter
+/// that names it or would widen what is allowed.
+fn askings(rest: &str) -> Vec<Option<Value>> {
+    let base = match rest {
+        "/list" => json!({ "limit": 10 }),
+        "/nearest" => json!({ "vector": [1.0, 0.0], "limit": 10 }),
+        "/keyword" => json!({ "text": SECRET, "limit": 10 }),
+        "/hybrid" => json!({ "text": SECRET, "vector": [1.0, 0.0], "limit": 10 }),
+        "/count" => json!({}),
+        _ => return vec![None],
+    };
+    let bobs = json!({ "eq": { "property": "owner", "value": "bob" } });
+    let filters = [
+        bobs.clone(),
+        json!({ "or": [bobs.clone(), { "not": bobs.clone() }] }),
+        json!({ "not": { "eq": { "property": "owner", "value": "nobody" } } }),
+        json!({ "eq": { "property": "visibility", "value": "team:ops" } }),
+    ];
+    std::iter::once(base.clone())
+        .chain(filters.into_iter().map(|filter| {
+            let mut asked = base.clone();
+            asked["filter"] = filter;
+            asked
+        }))
+        .map(Some)
+        .collect()
+}
+
+async fn read_diary(
+    served: &Served,
+    key: &str,
+    method: &str,
+    rest: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
+    let path = format!("{DIARY}{}", rest.replace("{id}", &id(BOBS)));
+    let headers: Vec<(&str, &str)> = token.map(|token| (IDENTITY, token)).into_iter().collect();
+    let method = Method::from_bytes(method.as_bytes()).unwrap();
+    served
+        .call_headed(Some(key), method, &path, body, &headers)
+        .await
+}
+
+/// Whether an answer says anything of bob's entry.
+fn tells_of_bobs(rest: &str, body: &Value) -> bool {
+    match rest {
+        // Ada's own entry is one of those a count may come to.
+        "/count" => body["count"].as_u64().unwrap() > 1,
+        _ => {
+            let body = body.to_string();
+            body.contains(SECRET) || body.contains(&id(BOBS))
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_read_of_a_ruled_collection_shows_a_person_nothing_of_anothers() {
+    let signer = Signer::new("hub-1");
+    let (served, key) = diary(&signer).await;
+    let nobody = None;
+    let ada = Some(signer.token("acme", "ada", &[], 300));
+    // Teams that are not ops, among them ones that only look like it.
+    let near = ["op", "opss", "OPS", "team:ops", " ops", "bob"];
+    let ada_elsewhere = Some(signer.token("acme", "ada", &near, 300));
+    for (method, rest) in READS_OF_OBJECTS {
+        for asked in askings(rest) {
+            for token in [&nobody, &ada, &ada_elsewhere] {
+                let (status, body) =
+                    read_diary(&served, &key, method, rest, asked.clone(), token.as_deref()).await;
+                let expected = match rest {
+                    "/objects/{id}" => StatusCode::NOT_FOUND,
+                    _ => StatusCode::OK,
+                };
+                assert_eq!(status, expected, "{method} {rest} {asked:?}: {body}");
+                let told = match rest {
+                    // Names the id asked for, and says it is not there.
+                    "/objects/{id}" => body.to_string().contains(SECRET),
+                    _ => tells_of_bobs(rest, &body),
+                };
+                assert!(!told, "{method} {rest} {asked:?} {token:?}: {body}");
+            }
+        }
+        // Each read does find the entry for those it is for, or the above
+        // shows nothing.
+        let shared = signer.token("acme", "carl", &["ops"], 300);
+        let owner = signer.token("acme", "bob", &[], 300);
+        for token in [shared, owner] {
+            let asked = askings(rest).swap_remove(0);
+            let (status, body) = read_diary(&served, &key, method, rest, asked, Some(&token)).await;
+            assert_eq!(status, StatusCode::OK, "{method} {rest}: {body}");
+            let found = match rest {
+                "/count" => body["count"] == json!(1),
+                _ => tells_of_bobs(rest, &body),
+            };
+            assert!(found, "{method} {rest}: {body}");
+        }
+    }
+}
+
+/// A token for bob that nobody trusted signed: with no signature at all,
+/// and with one made from the public key as if it were a shared secret.
+fn forged(signer: &Signer) -> [String; 2] {
+    let claims = claims("acme", "bob", &[], 300);
+    let part = |value: &Value| URL_SAFE_NO_PAD.encode(value.to_string());
+    let unsigned = format!(
+        "{}.{}.",
+        part(&json!({ "alg": "none", "typ": "JWT", "kid": signer.kid })),
+        part(&claims)
+    );
+    let public = signer.trusted.split_once('=').unwrap().1;
+    let header = Header {
+        kid: Some(signer.kid.clone()),
+        ..Header::new(Algorithm::HS256)
+    };
+    let public = URL_SAFE_NO_PAD.decode(public).unwrap();
+    let shared =
+        jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(&public)).unwrap();
+    [unsigned, shared]
+}
+
+#[tokio::test]
+async fn every_read_refuses_a_token_that_is_expired_forged_or_anothers() {
+    let signer = Signer::new("hub-1");
+    let (served, key) = diary(&signer).await;
+    let [unsigned, shared] = forged(&signer);
+    let tokens = [
+        ("expired", signer.token("acme", "bob", &[], -120)),
+        ("for another tenant", signer.token("beta", "bob", &[], 300)),
+        (
+            "signed by a stranger",
+            Signer::new("hub-1").token("acme", "bob", &[], 300),
+        ),
+        ("unsigned", unsigned),
+        ("signed with the public key", shared),
+    ];
+    for (method, rest) in READS_OF_OBJECTS {
+        for (why, token) in &tokens {
+            let asked = askings(rest).swap_remove(0);
+            let (status, body) = read_diary(&served, &key, method, rest, asked, Some(token)).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{method} {rest} with a token {why}: {body}"
+            );
+            assert_eq!(code(&body), "unauthorized");
+        }
+    }
 }
