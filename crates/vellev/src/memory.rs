@@ -9,6 +9,7 @@
 //! file is not there (macOS, or no cgroup v2) is not reported at all.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use vellev_node::{AnonBytes, HardLine};
@@ -48,17 +49,38 @@ pub struct Memory {
     pub stat: Vec<(&'static str, u64)>,
 }
 
+/// How far under the hard line, as a share of the limit, arms it again.
+const HARD_LINE_REARMS_UNDER: u64 = 5;
+/// How often the node looks at its memory.
+const HARD_LINE_LOOKS_EVERY: Duration = Duration::from_secs(1);
+/// How long after a stop before the next: jemalloc's default decay, in which
+/// what was freed leaves the anonymous memory.
+const HARD_LINE_SETTLES_FOR: Duration = Duration::from_secs(10);
+
 impl MemoryFiles {
     /// The hard line on anonymous memory at `percent` of the cgroup's limit:
     /// none at 0, or where the cgroup has no limit of its own.
-    pub fn hard_line(self, _percent: u8) -> Option<HardLine> {
-        None
+    pub fn hard_line(self, percent: u8) -> Option<HardLine> {
+        let max = self.read().max.filter(|_| percent > 0)?;
+        let share = |percent: u64| max / 100 * percent + max % 100 * percent / 100;
+        let at = share(u64::from(percent));
+        Some(HardLine {
+            at,
+            rearm_below: at.saturating_sub(share(HARD_LINE_REARMS_UNDER)),
+            every: HARD_LINE_LOOKS_EVERY,
+            settle: HARD_LINE_SETTLES_FOR,
+            anon: Arc::new(self),
+        })
     }
 }
 
+/// The cgroup's anonymous memory, which is what its limit is held against,
+/// or this process's where the cgroup does not say.
 impl AnonBytes for MemoryFiles {
     fn anon(&self) -> Option<u64> {
-        None
+        let memory = self.read();
+        let cgroup = memory.stat.iter().find(|(kind, _)| *kind == "anon");
+        cgroup.map(|(_, bytes)| *bytes).or(memory.anon)
     }
 }
 

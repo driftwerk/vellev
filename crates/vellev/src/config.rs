@@ -14,6 +14,7 @@ use vellev_core::{NodeId, TenantId};
 use vellev_embed::Embedders;
 use vellev_node::{Node, RequestBounds, Served, Settings};
 
+use crate::memory::MemoryFiles;
 use crate::server::Limits;
 use object_store::aws::AmazonS3ConfigKey;
 use object_store::{BackoffConfig, ClientConfigKey, RetryConfig};
@@ -284,7 +285,7 @@ pub struct Config {
     /// past which the node's anonymous memory has merges stopped, the one
     /// planned last first. 50 to 99, or 0 for no line; none either where the
     /// cgroup has no limit.
-    #[arg(long, env = "VELLEV_MEMORY_HARD_LINE_PERCENT", default_value_t = 85)]
+    #[arg(long, env = "VELLEV_MEMORY_HARD_LINE_PERCENT", default_value_t = 85, value_parser = hard_line_percent)]
     pub memory_hard_line_percent: u8,
     /// The tenants this node serves, by id, comma separated; `*`, the
     /// default, for every one. A request for any other is refused with
@@ -709,6 +710,7 @@ impl Config {
                 .memory_mb
                 .map(|megabytes| megabytes.saturating_mul(1024 * 1024)),
             served: self.served()?,
+            hard_line: MemoryFiles::of_this_process().hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };
         if let Some(problem) = settings.request_bounds.grace_problem(settings.grace) {
@@ -725,6 +727,14 @@ impl Config {
             .check()
             .wrap_err("the node's settings cannot be as they are set")?;
         Ok(settings)
+    }
+}
+
+/// A share of the memory limit for the hard line: 0, or 50 to 99.
+fn hard_line_percent(given: &str) -> Result<u8, String> {
+    match given.parse() {
+        Ok(percent @ (0 | 50..=99)) => Ok(percent),
+        _ => Err("give 50 to 99, or 0 for no line".into()),
     }
 }
 
