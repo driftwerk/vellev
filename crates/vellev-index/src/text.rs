@@ -151,6 +151,10 @@ pub struct FieldShape {
     pub postings: usize,
     /// The sketch of its tokens.
     pub vocabulary: Vocabulary,
+    /// How many words its rows hold between them, and about how many bytes
+    /// they make tokenized.
+    pub words: u64,
+    pub held: usize,
 }
 
 /// The least a token's postings hold: a vector's first allocation is of
@@ -431,6 +435,7 @@ impl TextIndex {
             }
             shape.postings = postings.saturating_sub(shape.tokens * LEAST_POSTINGS);
             let words: u64 = field.lengths.iter().map(|words| u64::from(*words)).sum();
+            (shape.words, shape.held) = (words, held);
             let each = held as f64 / words.max(1) as f64;
             for (row, words) in field.rows.iter().zip(&field.lengths) {
                 if let Some(tokens) = tokens.get_mut(*row as usize / every) {

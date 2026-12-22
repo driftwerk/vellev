@@ -543,6 +543,8 @@ struct Segment {
     vectors: Arc<Column>,
     indexes: Arc<Indexes>,
     dead: DeadRows,
+    /// What its dead rows came to of [`Self::parts`].
+    gone: Gone,
     /// About how many bytes the segment takes in memory.
     resident: usize,
     /// What its rows and indexes come to, for a merge's reckoning.
@@ -957,6 +959,57 @@ struct Walked {
     blocks: Vec<Block>,
 }
 
+/// What a segment's dead rows came to, added to as each dies, so that what
+/// its live rows of each collection hold is exact however unevenly they died.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Gone {
+    /// As [`copied_bytes`] and [`encoded_bytes`] count the rows.
+    copied: usize,
+    encoded: usize,
+    /// The bytes of their vectors' values.
+    values: usize,
+    /// How many of each collection's rows.
+    rows: HashMap<CollectionId, usize>,
+    /// How many words they held in each searchable property.
+    words: HashMap<CollectionId, HashMap<String, u64>>,
+}
+
+impl Gone {
+    /// Add row `at`, `row`, its collection's `index` holding its words. A
+    /// collection dropped before its segment was loaded has no index, and
+    /// nothing of its text is reckoned.
+    fn add(&mut self, row: &Row, at: usize, vectors: &Column, index: Option<&LayerIndex>) {
+        let (copied, encoded) = row_sizes(row);
+        self.copied += copied;
+        self.encoded += encoded;
+        self.values += vectors.get(at).map_or(0, std::mem::size_of_val);
+        *self.rows.entry(row.collection).or_default() += 1;
+        let lengths = index
+            .into_iter()
+            .flat_map(|index| index.text.lengths(at as u32));
+        for (property, length) in lengths {
+            let words = self.words.entry(row.collection).or_default();
+            match words.get_mut(property) {
+                Some(words) => *words += u64::from(length),
+                None => {
+                    words.insert(property.to_string(), u64::from(length));
+                }
+            }
+        }
+    }
+
+    /// What the rows `dead` marks come to, of a segment built with them.
+    fn of(dead: &DeadRows, file: &SegmentFile, vectors: &Column, indexes: &Indexes) -> Self {
+        let mut gone = Self::default();
+        for (at, row) in file.rows.iter().enumerate() {
+            if dead.is_dead(at) {
+                gone.add(row, at, vectors, indexes.get(&row.collection));
+            }
+        }
+        gone
+    }
+}
+
 /// What a segment's rows and indexes come to, for a merge's [`Reckoning`]:
 /// worked out once, as the segment is built or loaded, off the state's
 /// lock, so that planning a merge is a walk over its run's segments, not
@@ -972,10 +1025,10 @@ pub(crate) struct Parts {
     copied: usize,
     /// How many tombstones it carries.
     tombstones: usize,
-    /// Its filterable values indexed.
-    filters: usize,
-    /// How many of its rows each collection has.
-    collections: Vec<(CollectionId, usize)>,
+    /// Its frame's rows, as [`encoded_bytes`] counts them.
+    encoded: usize,
+    /// How many rows each collection indexed has, and filterable values.
+    collections: Vec<(CollectionId, usize, usize)>,
     walked: Arc<Walked>,
 }
 
@@ -1001,22 +1054,21 @@ impl Parts {
                 .collect()
         };
         let indexed = || {
-            let (mut filters, mut collections, mut fields) = (0, Vec::new(), Vec::new());
+            let (mut collections, mut fields) = (Vec::new(), Vec::new());
             let mut tokens = vec![0; file.rows.len().div_ceil(ROWS_IN_BLOCK)];
             for (collection, index) in indexes {
                 let (values, shapes) = rayon::join(
                     || index.rows.resident(),
                     || index.text.shapes(ROWS_IN_BLOCK, &mut tokens),
                 );
-                filters += values;
-                collections.push((*collection, index.rows.rows().len() as usize));
+                collections.push((*collection, index.rows.rows().len() as usize, values));
                 for (name, shape) in shapes {
                     fields.push((*collection, name.to_string(), shape));
                 }
             }
-            (filters, collections, fields, tokens)
+            (collections, fields, tokens)
         };
-        let (mut blocks, (filters, collections, fields, tokens)) = rayon::join(rows, indexed);
+        let (mut blocks, (collections, fields, tokens)) = rayon::join(rows, indexed);
         for (block, tokens) in blocks.iter_mut().zip(tokens) {
             block.tokens = tokens;
         }
@@ -1026,7 +1078,7 @@ impl Parts {
             count: file.rows.len(),
             copied: blocks.iter().map(|block| block.copied).sum(),
             tombstones: file.tombstones.len(),
-            filters,
+            encoded: blocks.iter().map(|block| block.encoded).sum(),
             collections,
             walked: Arc::new(Walked { fields, blocks }),
         }
@@ -2513,7 +2565,11 @@ impl State {
             }
             Location::Segment(segment, row) => {
                 let segment = &mut self.segments[segment];
-                segment.dead.mark(row);
+                if segment.dead.mark(row) {
+                    let dying = &segment.file.rows[row];
+                    let index = segment.indexes.get(&dying.collection);
+                    segment.gone.add(dying, row, &segment.vectors, index);
+                }
                 (segment.file.rows.as_slice(), &*segment.indexes, row)
             }
         };
@@ -2607,15 +2663,17 @@ impl State {
                 !live
             })
             .collect();
+        let dead = DeadRows::of(dead.into_iter());
         self.segments.push(Segment {
             #[cfg(test)]
             probe: None,
             resident: segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes),
+            gone: Gone::of(&dead, &file, &vectors, &indexes),
             meta,
             file,
             vectors,
             indexes,
-            dead: DeadRows::of(dead.into_iter()),
+            dead,
             parts,
         });
         Ok(())
@@ -2915,43 +2973,55 @@ impl State {
             if parts.count == 0 {
                 continue;
             }
-            let (mut copied, mut tokens_live, mut tokens_all) = (0.0, 0.0, 0.0);
-            for (at, block) in parts.walked.blocks.iter().enumerate() {
+            let gone = &segment.gone;
+            let live_rows = parts.count - segment.dead.count();
+            let copied = parts.copied.saturating_sub(gone.copied) as f64;
+            reckoning.rows += copied;
+            reckoning.encoded += parts.encoded.saturating_sub(gone.encoded) as f64;
+            // Their values, and where each row's start.
+            let held = segment.vectors.values_bytes().saturating_sub(gone.values);
+            let kept = (held + 8 * live_rows) as f64;
+            reckoning.vectors += kept;
+            frames += kept;
+            values += held as f64;
+            // What of a collection's rows is live.
+            let live_of = |collection: &CollectionId, rows: usize| {
+                rows.saturating_sub(gone.rows.get(collection).copied().unwrap_or(0))
+            };
+            for (collection, rows, filters) in &parts.collections {
+                let live = live_of(collection, *rows);
+                *rows_of.entry(*collection).or_default() += live as f64;
+                besides += *filters as f64 * live as f64 / (*rows).max(1) as f64;
+            }
+            let mut tokens_kept = 0.0;
+            for (collection, name, shape) in &parts.walked.fields {
+                if self.catalog.schema(*collection).is_none() {
+                    continue;
+                }
+                let dead = gone.words.get(collection).and_then(|words| words.get(name));
+                let share = match shape.words {
+                    0 => 0.0,
+                    words => 1.0 - dead.copied().unwrap_or(0) as f64 / words as f64,
+                };
+                tokens_kept += shape.held as f64 * share;
+                fields
+                    .entry((*collection, name.as_str()))
+                    .or_default()
+                    .add(shape, share);
+            }
+            // Which chunk the tokens fall in goes by each block's live rows,
+            // and how many they are by the words left.
+            let in_blocks = parts.walked.blocks.iter().enumerate().map(|(at, block)| {
                 let rows = (parts.count - at * ROWS_IN_BLOCK).min(ROWS_IN_BLOCK);
                 let live = rows - segment.dead.dead_in_block(at);
-                let share = live as f64 / rows as f64;
-                copied += block.copied as f64 * share;
-                reckoning.encoded += block.encoded as f64 * share;
-                tokens_live += block.tokens as f64 * share;
-                tokens_all += block.tokens as f64;
-                tokens.push((live as f64, block.tokens as f64 * share));
-            }
-            let live_rows = parts.count - segment.dead.count();
-            let live = live_rows as f64 / parts.count as f64;
-            reckoning.rows += copied;
-            reckoning.vectors += segment.vectors.bytes() as f64 * live;
-            frames += segment.vectors.bytes() as f64 * live;
-            values += segment.vectors.values_bytes() as f64 * live;
-            besides += parts.filters as f64 * copied / parts.copied.max(1) as f64;
-            // Deaths may all be one collection's, and the marks don't say
-            // whose: each is reckoned as many of its rows as can be live.
-            for (collection, rows) in &parts.collections {
-                *rows_of.entry(*collection).or_default() += (*rows).min(live_rows) as f64;
-            }
-            let live_tokens = match tokens_all > 0.0 {
-                true => tokens_live / tokens_all,
-                false => live,
+                (live, block.tokens as f64 * live as f64 / rows as f64)
+            });
+            let spread: f64 = in_blocks.clone().map(|(_, tokens)| tokens).sum();
+            let scale = match spread > 0.0 && live_rows < parts.count {
+                true => tokens_kept / spread,
+                false => 1.0,
             };
-            for (collection, name, shape) in &parts.walked.fields {
-                // Its rows are dead, but a share of the segment's would
-                // count them, were another collection's rows beside them.
-                if self.catalog.schema(*collection).is_some() {
-                    fields
-                        .entry((*collection, name.as_str()))
-                        .or_default()
-                        .add(shape, live_tokens);
-                }
-            }
+            tokens.extend(in_blocks.map(|(live, those)| (live as f64, those * scale)));
         }
         for (collection, rows) in rows_of {
             let dimensions = self
@@ -3250,15 +3320,17 @@ impl State {
                 }
             }
         }
+        let dead = DeadRows::of(dead.into_iter());
         let merged = Segment {
             #[cfg(test)]
             probe: None,
             resident: segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes),
+            gone: Gone::of(&dead, &file, &vectors, &indexes),
             meta,
             file,
             vectors,
             indexes,
-            dead: DeadRows::of(dead.into_iter()),
+            dead,
             parts,
         };
         let segments: Vec<Segment> = self.segments.splice(run, [merged]).collect();
@@ -3472,15 +3544,17 @@ impl State {
                     !still
                 })
                 .collect();
+            let dead = DeadRows::of(dead.into_iter());
             self.segments.push(Segment {
                 #[cfg(test)]
                 probe: None,
                 resident: segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes),
+                gone: Gone::of(&dead, &file, &vectors, &indexes),
                 meta,
                 file,
                 vectors,
                 indexes,
-                dead: DeadRows::of(dead.into_iter()),
+                dead,
                 parts,
             });
         }
@@ -4294,8 +4368,8 @@ mod tests {
     #[test]
     fn deaths_of_one_length_leave_the_others_length() {
         for short_die in [true, false] {
-            let row = |n: u128| titled(0, n, if n % 2 == 0 { 40 } else { 1 });
-            let dies = |n: u128| (n % 2 == 1) == short_die;
+            let row = |n: u128| titled(0, n, if n.is_multiple_of(2) { 40 } else { 1 });
+            let dies = |n: u128| n.is_multiple_of(2) != short_die;
             let mut built = Built::new(&[]);
             built.commit(two_shapes(&[0]));
             built.commit((0..4_000).map(row).collect());
