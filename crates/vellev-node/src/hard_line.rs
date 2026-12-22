@@ -308,6 +308,17 @@ mod tests {
         }
     }
 
+    /// H3: the climb is from the least memory has been since the stop, the
+    /// line at the lowest, so that one after a fall is acted on as soon.
+    #[test]
+    fn a_climb_after_memory_fell_is_measured_from_where_it_fell_to() {
+        let (mut state, start) = (Line::default(), Instant::now());
+        assert!(acts(&mut state, start, 0, 130));
+        assert!(!acts(&mut state, start, 1, 60));
+        assert!(!acts(&mut state, start, 2, 104), "climbed from under the line");
+        assert!(acts(&mut state, start, 3, 105), "kept the stop's reading");
+    }
+
     /// H3: no stop while a stopped build still runs, its bytes on the way
     /// out, for at most three settles.
     #[test]
