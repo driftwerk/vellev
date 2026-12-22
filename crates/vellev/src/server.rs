@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -12,6 +12,7 @@ use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use futures::FutureExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
@@ -26,6 +27,7 @@ use vellev_node::{Node, NodeError};
 use vellev_storage::coordinator::MAX_RESTORE_WINDOW;
 use vellev_storage::{DEFAULT_CANDIDATES, DEFAULT_OVERSAMPLE, DELETED_AT_MOST};
 
+use crate::admission::Admission;
 use crate::allocator::Allocator;
 use crate::api;
 use crate::identity::{Caller, IdentityKeys};
@@ -110,6 +112,8 @@ pub struct App {
     /// asks callers to close each connection after its answer, for as long
     /// as it serves before it closes its port.
     stopping: Arc<AtomicBool>,
+    /// Which requests are taken on once the node has begun to hand over.
+    admission: Arc<Admission>,
     /// The keys a caller may present; with none, nobody may call.
     keys: Arc<[String]>,
     /// The keys whose identity tokens are trusted.
@@ -178,6 +182,7 @@ impl App {
             memory,
             node,
             stopping: Arc::default(),
+            admission: Arc::default(),
             keys,
             identity_keys: Arc::default(),
             reading,
@@ -410,6 +415,30 @@ async fn closing(Shared(app): Shared<App>, request: Request, next: Next) -> Resp
         );
     }
     response
+}
+
+/// What a caller is told to wait, once the node refuses new work as it
+/// hands its tenants over: the shortest `Retry-After` there is.
+const HANDING_OVER_RETRY: Duration = Duration::from_secs(1);
+
+/// Once the node has begun to hand over, refuse each new request to the
+/// API, saying when to ask again; and cut any that is still open when the
+/// node has waited as long as it means to, as one that may or may not have
+/// been done.
+async fn admitting(Shared(app): Shared<App>, request: Request, next: Next) -> Response {
+    let Some(_admitted) = app.admission.admit() else {
+        return ApiError::unavailable("the node is stopping")
+            .after(HANDING_OVER_RETRY)
+            .into_response();
+    };
+    tokio::select! {
+        biased;
+        response = next.run(request) => response,
+        () = app.admission.cut_made() => {
+            ApiError::new(Code::Uncertain, "the node stopped before this was answered")
+                .into_response()
+        }
+    }
 }
 
 /// Whether two keys are the same, in time that depends on neither where
@@ -758,6 +787,7 @@ pub fn router(app: App) -> Router {
                 .route_layer(from_fn_with_state(app.clone(), forwarded))
                 .route_layer(from_fn_with_state(app.clone(), served))
                 .route_layer(from_fn_with_state(app.clone(), authorized))
+                .route_layer(from_fn_with_state(app.clone(), admitting))
                 .route_layer(from_fn_with_state(app.clone(), metrics::timing)),
         )
         .route("/health/live", get(live))
@@ -778,20 +808,264 @@ pub fn router(app: App) -> Router {
         .with_state(app)
 }
 
-/// Serve until `shutdown` resolves, then finish in-flight requests.
+/// How a stop goes: how long the node serves on, not ready, before it
+/// begins to hand over, and how long it waits at each of the waits of the
+/// hand over (see [`serve`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Stopping {
+    pub delay: Duration,
+    pub drain: Duration,
+}
+
+impl Stopping {
+    pub const fn at_once(drain: Duration) -> Self {
+        Self {
+            delay: Duration::ZERO,
+            drain,
+        }
+    }
+}
+
+/// Serve until `stop` resolves with how to stop, then hand over:
+/// 1. report not ready, and serve on for [`Stopping::delay`];
+/// 2. refuse every new request to the API, have `settled` end and the
+///    node stop warming, and wait for the requests admitted to end, for at
+///    most [`Stopping::drain`], past which they are cut and waited for as
+///    long again;
+/// 3. have the node give up its tenants, so that another may take them up
+///    while this still answers;
+/// 4. close the port, and wait for the connections to end for at most
+///    [`Stopping::drain`], past which they are left.
+///
+/// Once `hurry` resolves, what is open is cut and waited for, for at most
+/// [`Stopping::drain`], and every other wait is skipped; giving up the
+/// tenants is not cut short.
 pub async fn serve(
     listener: TcpListener,
     app: App,
-    shutdown: impl Future<Output = ()> + Send + 'static,
+    stop: impl Future<Output = Stopping> + Send + 'static,
+    hurry: impl Future<Output = ()> + Send + 'static,
+    settled: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    axum::serve(listener, router(app))
-        .with_graceful_shutdown(shutdown)
-        .await
+    let settled = settled.shared();
+    let hurried = async move {
+        hurry.await;
+        tracing::warn!("asked again to stop: cutting what is open and handing over");
+    }
+    .shared();
+    let (close, closed) = tokio::sync::oneshot::channel::<()>();
+    let drained = {
+        let (app, settled, hurried) = (app.clone(), settled.clone(), hurried.clone());
+        async move {
+            let stopping = stop.await;
+            tracing::info!(delay = ?stopping.delay, "stopping: not ready, still serving");
+            app.stopping();
+            unless(hurried.clone(), tokio::time::sleep(stopping.delay)).await;
+            app.admission.drain();
+            settled.await;
+            if let Some(node) = app.started() {
+                node.stop_warming().await;
+            }
+            let emptied = app.admission.emptied(stopping.drain);
+            if unless(hurried, emptied).await.is_none() {
+                app.admission.cut_within(stopping.drain).await;
+            }
+            stopping.drain
+        }
+    };
+    let mut server = Aborting(tokio::spawn(
+        axum::serve(listener, router(app.clone()))
+            .with_graceful_shutdown(async move {
+                let _ = closed.await;
+            })
+            .into_future(),
+    ));
+    tokio::pin!(drained);
+    let ended = tokio::select! {
+        served = &mut server => Err(served),
+        drain = &mut drained => Ok(drain),
+    };
+    settled.await;
+    if let Some(node) = app.started() {
+        node.shutdown().await;
+    }
+    match ended {
+        Err(served) => served_by(served),
+        Ok(drain) => {
+            let _ = close.send(());
+            let closing = tokio::time::timeout(drain, &mut server);
+            unless(hurried, closing)
+                .await
+                .and_then(Result::ok)
+                .map_or(Ok(()), served_by)
+        }
+    }
+}
+
+/// A task, aborted as this is dropped: so that one that is given up, as
+/// `serve` is if it is dropped unfinished, does not live on without it.
+struct Aborting<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Future for Aborting<T> {
+    type Output = <tokio::task::JoinHandle<T> as Future>::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// What the server's task came to: its own result, or its panic carried on.
+fn served_by(task: Result<std::io::Result<()>, tokio::task::JoinError>) -> std::io::Result<()> {
+    task.unwrap_or_else(|failed| match failed.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(failed) => Err(std::io::Error::other(failed)),
+    })
+}
+
+/// What `wait` ends with, unless `hurried` resolves first.
+async fn unless<T>(hurried: impl Future<Output = ()>, wait: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = hurried => None,
+        done = wait => Some(done),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app() -> App {
+        let limits = Limits {
+            results: 10,
+            body: 1024,
+            embedding_urls: Arc::new([]),
+            reads: 1,
+            reads_wait: Duration::from_millis(10),
+        };
+        App::new(Arc::new([]), limits)
+    }
+
+    /// `route` served through `admitting` alone, and the app it asks.
+    async fn admitting_only(route: Router<App>) -> (App, String) {
+        let app = app();
+        let router = route
+            .layer(from_fn_with_state(app.clone(), admitting))
+            .with_state(app.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/held", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (app, url)
+    }
+
+    async fn open(app: &App, requests: usize) {
+        let arrived = async {
+            while app.admission.open() != requests {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), arrived)
+            .await
+            .expect("the requests are admitted");
+    }
+
+    #[tokio::test]
+    async fn a_serve_that_is_dropped_takes_its_server_with_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(serve(
+            listener,
+            app(),
+            std::future::pending(),
+            std::future::pending(),
+            async {},
+        ));
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("the server answers while it serves");
+        serving.abort();
+        let _ = serving.await;
+        let closed = async {
+            while tokio::net::TcpStream::connect(address).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .expect("the port closes with the serve that held it");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_only_the_cut_can_end_is_answered_uncertain_when_it_is_made() {
+        let (app, url) =
+            admitting_only(Router::new().route("/held", get(std::future::pending::<&str>))).await;
+        let asking = tokio::spawn(reqwest::get(url));
+        open(&app, 1).await;
+        app.admission.drain();
+        app.admission.emptied(Duration::ZERO).await;
+        let answer = tokio::time::timeout(Duration::from_secs(10), asking)
+            .await
+            .expect("it is answered")
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = answer.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "uncertain");
+        assert_eq!(
+            app.admission.open(),
+            0,
+            "the request is dropped with its guard"
+        );
+    }
+
+    /// Many at once, so that a race between the handler and the cut that is
+    /// not decided for the handler would be lost by some.
+    #[tokio::test]
+    async fn requests_that_finish_as_the_cut_is_made_are_answered_as_they_finished() {
+        const MANY: usize = 40;
+        let finish = Arc::new(tokio::sync::Semaphore::new(0));
+        let route = Router::new().route(
+            "/held",
+            get({
+                let finish = finish.clone();
+                move || async move {
+                    let _ = finish.acquire().await;
+                    "done"
+                }
+            }),
+        );
+        let (app, url) = admitting_only(route).await;
+        let asking: Vec<_> = (0..MANY)
+            .map(|_| tokio::spawn(reqwest::get(url.clone())))
+            .collect();
+        open(&app, MANY).await;
+        app.admission.drain();
+        finish.add_permits(MANY);
+        app.admission.cut();
+        for asked in asking {
+            assert_eq!(asked.await.unwrap().unwrap().status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn once_draining_a_request_is_refused_with_a_wait_and_never_reaches_its_handler() {
+        let (app, url) =
+            admitting_only(Router::new().route("/held", get(|| async { "done" }))).await;
+        app.admission.drain();
+        let answer = reqwest::get(url).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(answer.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(app.admission.open(), 0);
+    }
 
     #[test]
     fn the_queries_are_routes_that_post_and_nothing_else_that_posts_reads() {

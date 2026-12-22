@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use vellev_index::clustered::ClusteredIndex;
 use vellev_index::vector::VectorIndex;
-use vellev_storage::{Merging, Query};
+use vellev_storage::{MergesEnded, Merging, Query};
 
 const DIMENSIONS: usize = 8;
 const ROWS: u32 = 4_500;
@@ -671,13 +671,7 @@ async fn a_segment_from_before_curves_gets_the_curve_its_build_would_have_given(
     assert_eq!(writer.rows_pass().await.unwrap(), None, "nothing missing");
     drop(writer);
 
-    let (lease, committed) = cluster.lease().await;
-    let older: Arc<dyn Blobs> = Arc::new(Older {
-        inner: cluster.blobs.clone(),
-    });
-    let successor = Writer::open(older, cluster.coordinator.clone(), lease, &committed)
-        .await
-        .unwrap();
+    let successor = read_as_before_curves(&cluster).await;
     let seen: Vec<SegmentMeta> = successor
         .partition()
         .read(|state| state.segments().cloned().collect());
@@ -689,6 +683,65 @@ async fn a_segment_from_before_curves_gets_the_curve_its_build_would_have_given(
         .partition()
         .read(|state| state.segments().cloned().collect());
     assert_eq!(kept[0].probes, built);
+}
+
+/// A writer of `cluster`'s partition, its lease free, that reads its
+/// segments as from before curves.
+async fn read_as_before_curves(cluster: &Cluster) -> Writer {
+    let (lease, committed) = cluster.lease().await;
+    let older: Arc<dyn Blobs> = Arc::new(Older {
+        inner: cluster.blobs.clone(),
+    });
+    Writer::open(older, cluster.coordinator.clone(), lease, &committed)
+        .await
+        .unwrap()
+}
+
+/// A rows pass keeps its writer from being let go for as long as its work
+/// off the async threads holds the segments, even once nothing waits for
+/// it, as when the hold on its tenant is lost and the tenant's task ends;
+/// and no longer once that work ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rows_pass_keeps_its_writer_until_its_work_off_the_async_threads_ends() {
+    let cluster = Cluster::new().await;
+    drop(merged(&cluster, &vectors()).await);
+    let writer = Arc::new(read_as_before_curves(&cluster).await);
+    let gate = writer.hold_rows_passes();
+    let passing = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.rows_pass().await }
+    });
+    tokio::time::timeout(Duration::from_secs(60), gate.reached.notified())
+        .await
+        .expect("the rows pass never began");
+    passing.abort();
+    assert!(passing.await.unwrap_err().is_cancelled());
+    assert_eq!(writer.end_merges_unless_held(), MergesEnded::RowsPassing);
+    gate.release.notify_one();
+    let ended = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match writer.end_merges_unless_held() {
+                MergesEnded::RowsPassing => tokio::time::sleep(Duration::from_millis(5)).await,
+                ended => return ended,
+            }
+        }
+    })
+    .await
+    .expect("the rows pass's work never ended");
+    assert_eq!(ended, MergesEnded::Ended { stopped: false });
+}
+
+/// No rows pass begins on a writer being let go.
+#[tokio::test]
+async fn a_writer_being_let_go_begins_no_rows_pass() {
+    let cluster = Cluster::new().await;
+    drop(merged(&cluster, &vectors()).await);
+    let writer = read_as_before_curves(&cluster).await;
+    assert_eq!(
+        writer.end_merges_unless_held(),
+        MergesEnded::Ended { stopped: false }
+    );
+    assert_eq!(writer.rows_pass().await.unwrap(), None);
 }
 
 /// The clustered indexes a partition holds are counted one for each, by

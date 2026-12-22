@@ -651,20 +651,6 @@ impl MergeBuilds {
         Ok(Some(self.taken(key, stopping, turn)))
     }
 
-    /// A turn for the merge of `key`'s partition that `stopping` stops, if
-    /// one is free this moment, with no wait and no place taken: for a
-    /// merge that holds its building lock, which never waits for a turn
-    /// with that held. A free turn means none is waiting for one, as each
-    /// goes straight to the first in the queue.
-    pub(crate) fn turn_free_now(
-        self: &Arc<Self>,
-        key: &PartitionKey,
-        stopping: &Stopping,
-    ) -> Option<MergeBuild> {
-        let turn = self.turns.clone().try_acquire_owned().ok()?;
-        Some(self.taken(key, stopping, turn))
-    }
-
     /// `turn` taken by the merge of `key`'s partition that `stopping` stops.
     fn taken(
         self: &Arc<Self>,
