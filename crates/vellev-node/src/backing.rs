@@ -479,7 +479,7 @@ impl Inner {
             // The aborts of the uploads it was making are sent on tasks of
             // their own: not stopped until they are answered or given up.
             vellev_storage::blobs::Aborts::process()
-                .finished(self.settings.request_bounds.store)
+                .finished(self.settings.release_within)
                 .await;
         }
     }
