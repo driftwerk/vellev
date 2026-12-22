@@ -2135,13 +2135,14 @@ impl Drop for Forgetting {
     }
 }
 
-/// Whether `path` is a file of the cache still being written, which a cache
-/// does not count among its entries.
+/// Whether `path` is a finished entry of the cache: not a file still being
+/// written, and not a spill, which a merge makes in the directory and drops.
 #[doc(hidden)]
-pub fn is_part_written(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.starts_with(PARTIAL_MARK))
+pub fn is_cache_entry(path: &Path) -> bool {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    !extension.is_some_and(|extension| {
+        extension.starts_with(PARTIAL_MARK) || extension == SPILL_EXTENSION
+    })
 }
 
 /// Delete every file under `dir` left part written [`PARTIAL_STALE`] ago

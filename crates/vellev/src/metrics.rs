@@ -590,19 +590,19 @@ impl Collector for Counted {
             ConstGauge::new(i64::try_from(count).unwrap_or(i64::MAX))
                 .encode(family.encode_family(&[("pool", pool)])?)?;
         }
-        if let Some(seen) = self.sources.cache.as_ref().map(|watch| watch.seen()) {
-            for (name, help, value) in [
+        if let Some(seen) = self.sources.cache.as_ref().and_then(|watch| watch.seen()) {
+            for (name, help, value) in seen.held.into_iter().flat_map(|held| [
                 (
                     "cache_bytes",
-                    "Bytes of the files in the cache directory, not counting those part written, as of the last walk of it (see cache_walk_age_seconds). The cache evicts nothing, so this only falls as files are deleted; the directory may be shared with other processes",
-                    seen.held.bytes,
+                    "Bytes of the finished files in the cache directory (not those part written, nor merges' spills; a file with two names once), as of the last walk of it (see cache_walk_age_seconds). The cache evicts nothing, so this only falls as files are deleted; the directory may be shared with other processes",
+                    held.bytes,
                 ),
                 (
                     "cache_entries",
-                    "Files in the cache directory, not counting those part written, as of the last walk of it",
-                    seen.held.entries,
+                    "Finished files in the cache directory (not those part written, nor merges' spills), as of the last walk of it",
+                    held.entries,
                 ),
-            ] {
+            ]) {
                 let gauge = gauge_of(value);
                 gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
             }

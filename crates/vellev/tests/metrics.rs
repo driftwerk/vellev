@@ -1284,7 +1284,16 @@ async fn a_node_with_a_cache_reports_its_size_and_the_room_on_its_disk_and_one_w
         reads_wait: Duration::from_millis(50),
     };
     let app = vellev::server::App::new([KEY.to_string()].into(), limits).watching_cache(dir.path());
-    let text = app.metrics().encoded();
+    // The first walk is done on a thread of its own: nothing is reported
+    // before it is, and then what it found.
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    let text = loop {
+        let text = app.metrics().encoded();
+        if text.contains("vellev_cache_bytes") || std::time::Instant::now() > until {
+            break text;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(
         sample(&text, "vellev_cache_bytes", &[]),
         Some(500.0),
@@ -1310,4 +1319,22 @@ async fn a_node_with_a_cache_reports_its_size_and_the_room_on_its_disk_and_one_w
         !text.contains("evictions"),
         "a cache that evicts nothing counts none: {text}"
     );
+}
+
+#[tokio::test]
+async fn a_cache_directory_that_cannot_be_read_is_not_reported_as_an_empty_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = vellev::server::Limits {
+        results: MAX_LIMIT,
+        body: MAX_BODY,
+        embedding_urls: Arc::from(Vec::new()),
+        reads: READS,
+        reads_wait: Duration::from_millis(50),
+    };
+    let app = vellev::server::App::new([KEY.to_string()].into(), limits)
+        .watching_cache(dir.path().join("not-there"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let text = app.metrics().encoded();
+    assert!(!text.contains("vellev_cache_bytes"), "{text}");
+    assert!(!text.contains("vellev_cache_entries"), "{text}");
 }
