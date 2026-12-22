@@ -201,6 +201,8 @@ pub struct MergeBuilds {
     slots_free: Mutex<Vec<usize>>,
     /// How many merges have taken a turn: each one's number.
     numbered: AtomicU64,
+    /// How many merges have planned: each plan's place among them.
+    plans: AtomicU64,
     /// How many turns were free as the last slot went back: none more than
     /// before, as a slot goes back before the turn that held it.
     #[cfg(test)]
@@ -349,6 +351,7 @@ impl MergeBuilds {
             slots_free: Mutex::new((0..pools.len()).rev().collect()),
             pools,
             numbered: AtomicU64::new(0),
+            plans: AtomicU64::new(0),
             #[cfg(test)]
             turns_free_at_slot: AtomicUsize::new(usize::MAX),
             largest: AtomicUsize::new(0),
@@ -591,6 +594,11 @@ impl MergeBuilds {
     #[doc(hidden)]
     pub fn probed(&self) -> Option<Probed> {
         *lock(&self.probed)
+    }
+
+    /// The place among the node's plans of the one made now.
+    pub(crate) fn next_plan(&self) -> u64 {
+        self.plans.fetch_add(1, Ordering::SeqCst)
     }
 
     /// A slot for a merge that has its turn, if there are pools to hold.

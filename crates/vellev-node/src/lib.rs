@@ -2713,6 +2713,7 @@ impl Node {
     }
 
     pub fn sweeping(&self) {
+        self.0.watching_hard_line();
         let every = self.0.sweep_every();
         let inner = Arc::downgrade(&self.0);
         tokio::spawn(async move {
@@ -3195,11 +3196,17 @@ impl Inner {
                 );
             }
         }
+        // Held no longer than chosen among, so that what looks for a tenant
+        // nothing holds, as the hard line does, finds it while this flushes.
+        let going = taken.going;
+        drop(taken.kept);
+        drop((idle, older));
+        drop(held);
         let deadline = Instant::now() + self.settings.let_go_flush_within;
         let flushes = Semaphore::new(self.settings.let_go_flushes_at_once);
-        let releases = Releases::new(&self.settings, deadline, taken.going.len());
+        let releases = Releases::new(&self.settings, deadline, going.len());
         let letting_go = |going| self.let_go_of(going, &flushes, deadline, &releases);
-        let sent = join_all(taken.going.into_iter().map(letting_go)).await;
+        let sent = join_all(going.into_iter().map(letting_go)).await;
         warn_unsent(sent, "the sweep's");
     }
 

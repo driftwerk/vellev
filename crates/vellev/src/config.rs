@@ -280,6 +280,12 @@ pub struct Config {
     /// do not count, being the operating system's to page out.
     #[arg(long, env = "VELLEV_MEMORY_MB")]
     pub memory_mb: Option<usize>,
+    /// The share of the cgroup's memory limit (`memory.max`), in percent,
+    /// past which the node's anonymous memory has merges stopped, the one
+    /// planned last first. 50 to 99, or 0 for no line; none either where the
+    /// cgroup has no limit.
+    #[arg(long, env = "VELLEV_MEMORY_HARD_LINE_PERCENT", default_value_t = 85)]
+    pub memory_hard_line_percent: u8,
     /// The tenants this node serves, by id, comma separated; `*`, the
     /// default, for every one. A request for any other is refused with
     /// `not_served_here` (421), read or write, and is sent on to no other
@@ -1200,6 +1206,24 @@ pub(crate) mod tests {
             let builder = s3("s3://bucket", StoreClient::default(), env);
             let conditional = builder.get_config_value(&AmazonS3ConfigKey::ConditionalPut);
             assert_eq!(conditional.as_deref(), Some("etag"), "{given}");
+        }
+    }
+
+    /// The hard line is at 85% unless told otherwise, 0 is off, and a share
+    /// that would be met at once or never is refused.
+    #[test]
+    fn the_hard_line_is_at_85_percent_unless_told_otherwise() {
+        assert_eq!(config(&[]).memory_hard_line_percent, 85);
+        let required = ["vellev", "--database-url", "x", "--store", "memory://"];
+        let asked = |percent| {
+            let line = ["--memory-hard-line-percent", percent];
+            Parsed::try_parse_from(required.into_iter().chain(line))
+        };
+        for percent in ["0", "50", "99"] {
+            assert!(asked(percent).is_ok(), "{percent}");
+        }
+        for percent in ["1", "49", "100"] {
+            assert!(asked(percent).is_err(), "{percent}");
         }
     }
 

@@ -4,13 +4,17 @@
 //! tenant let go if nothing else holds it. It reads what is measured, so it
 //! needs no reckoning of anything.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
+use vellev_storage::{State, StoppedPlanned};
 
-use crate::Node;
+use crate::{Inner, Lost, Node, Open, Tenant};
+
+/// How many settles a stopped build still running holds the next stop back.
+const LEAVING_AT_MOST: u32 = 3;
 
 /// What the process holds in anonymous memory, as measured.
 pub trait AnonBytes: std::fmt::Debug + Send + Sync {
@@ -36,7 +40,9 @@ pub struct HardLine {
 
 impl HardLine {
     pub(crate) fn problem(&self) -> Option<String> {
-        None
+        self.every
+            .is_zero()
+            .then(|| "a hard line looked at without a pause would never let go of a thread".into())
     }
 }
 
@@ -62,11 +68,33 @@ impl Default for Line {
 impl Line {
     /// Whether to stop a merge now, `anon` measured, `leaving` saying that a
     /// stopped build still runs.
-    fn due(&mut self, _of: &HardLine, _anon: u64, _leaving: bool, _now: Instant) -> bool {
-        false
+    fn due(&mut self, of: &HardLine, anon: u64, leaving: bool, now: Instant) -> bool {
+        if anon < of.rearm_below {
+            self.armed = true;
+        }
+        if anon < of.at {
+            self.over_since = None;
+            return false;
+        }
+        let over_since = *self.over_since.get_or_insert(now);
+        if let Some(stopped_at) = self.stopped_at {
+            let since = now.saturating_duration_since(stopped_at);
+            let waits = match leaving {
+                true => of.settle.saturating_mul(LEAVING_AT_MOST),
+                false => of.settle,
+            };
+            if since < waits {
+                return false;
+            }
+        }
+        self.armed || now.saturating_duration_since(over_since) >= of.settle
     }
 
-    fn stopped(&mut self, _now: Instant) {}
+    fn stopped(&mut self, now: Instant) {
+        self.armed = false;
+        self.over_since = Some(now);
+        self.stopped_at = Some(now);
+    }
 }
 
 /// What the watch remembers between its looks, and what it has done.
@@ -83,7 +111,124 @@ impl Node {
     /// the node look of its own accord.
     #[doc(hidden)]
     pub fn check_hard_line(&self) -> bool {
-        false
+        self.0.check_hard_line()
+    }
+}
+
+impl Inner {
+    /// Look at the memory once every [`HardLine::every`] until the node stops
+    /// or is gone.
+    pub(crate) fn watching_hard_line(self: &Arc<Self>) {
+        let Some(every) = self.settings.hard_line.as_ref().map(|line| line.every) else {
+            return;
+        };
+        let inner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(inner) = inner.upgrade() else { return };
+                if inner.opened().stopped {
+                    return;
+                }
+                inner.check_hard_line();
+            }
+        });
+    }
+
+    fn check_hard_line(self: &Arc<Self>) -> bool {
+        let Some(line) = &self.settings.hard_line else {
+            return false;
+        };
+        let Some(anon) = line.anon.anon() else {
+            return false;
+        };
+        let builds = &self.merge_builds;
+        let leaving = builds.draining() > builds.abandoned();
+        let now = Instant::now();
+        let mut state = self.hard_line.line.lock().expect("hard line lock");
+        if !state.due(line, anon, leaving, now) {
+            return false;
+        }
+        let Some(taken) = self.stop_the_last_planned() else {
+            return false;
+        };
+        state.stopped(now);
+        drop(state);
+        self.hard_line.stops.fetch_add(1, Ordering::Relaxed);
+        self.merges_stopped.count(Lost::LetGo);
+        tracing::warn!(
+            anon,
+            line = line.at,
+            "at the memory line: a merge is stopped"
+        );
+        if let Some(taken) = taken {
+            self.let_go_at_the_line(taken);
+        }
+        true
+    }
+
+    /// Stop the merge planned last that a stop still ends, if any, and take
+    /// its tenant out of the node if nothing else holds it and its building
+    /// lock is free. All under the node's lock, no tenant held meanwhile but
+    /// by the node, so that a tenant held by nothing else is found so.
+    fn stop_the_last_planned(&self) -> Option<Option<(Arc<Tenant>, vellev_storage::BuildingHeld)>> {
+        let mut open = self.opened();
+        let Open {
+            tenants, stopped, ..
+        } = &mut *open;
+        if *stopped {
+            return None;
+        }
+        let mut planned: Vec<_> = tenants
+            .iter()
+            .filter_map(|(id, opening)| {
+                let order = opening.get()?.work.writer.planned_at()?;
+                Some((order, id.clone()))
+            })
+            .collect();
+        planned.sort_unstable_by_key(|(order, _)| std::cmp::Reverse(*order));
+        for (order, id) in planned {
+            let Some(opening) = tenants.get(&id) else {
+                continue;
+            };
+            let Some(tenant) = opening.get() else {
+                continue;
+            };
+            let unheld = Arc::strong_count(opening) == 1 && Arc::strong_count(tenant) == 1;
+            let building = unheld
+                .then(|| tenant.work.writer.building_if_free())
+                .flatten();
+            match tenant.work.writer.stop_planned(order, building.is_some()) {
+                StoppedPlanned::Not => continue,
+                StoppedPlanned::Kept => return Some(None),
+                StoppedPlanned::Closed => {
+                    let tenant = tenant.clone();
+                    tenants.remove(&id);
+                    return Some(building.map(|building| (tenant, building)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Let a tenant taken at the line go, unflushed: a flush allocates, and
+    /// what it left in memory is in the log for whoever opens it next. Its
+    /// lease is given up on a task of its own.
+    fn let_go_at_the_line(
+        self: &Arc<Self>,
+        (tenant, building): (Arc<Tenant>, vellev_storage::BuildingHeld),
+    ) {
+        if tenant.work.read(State::unflushed) > 0 {
+            self.let_go_flushes_skipped.fetch_add(1, Ordering::Relaxed);
+        }
+        tenant.work.hold.lose(Lost::LetGo);
+        drop(building);
+        self.hard_line.let_go.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(tenant = %tenant.id(), "let go of a tenant at the memory line");
+        let lease = tenant.work.writer.lease().clone();
+        drop(tenant);
+        let inner = self.clone();
+        tokio::spawn(async move { inner.release(&lease).await });
     }
 }
 
