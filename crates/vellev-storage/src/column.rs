@@ -377,8 +377,10 @@ impl Column {
         }
         let io = |error: std::io::Error| StorageError::corrupt(key, error.to_string());
         let file = std::fs::File::open(path).map_err(io)?;
-        // SAFETY: the file is a cache entry, replaced only by rename or
-        // unlink and never written in place, so the mapping stays valid.
+        // SAFETY: the file is a cache entry, or a fetch's file lent under a
+        // name drawn at random once all of it is written; either is replaced
+        // only by rename or unlink and never written in place, so the mapping
+        // stays valid.
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(io)?;
         let (kind, body, _) = format::open_unsummed(key, &map)?;
         let (values, offsets) = Self::parts(key, kind, body)?;

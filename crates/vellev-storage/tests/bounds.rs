@@ -623,7 +623,7 @@ async fn a_file_too_large_for_the_most_parts_is_refused_before_any_of_it_goes_up
     });
     let refused = blobs.put("huge", Bytes::from(vec![0u8; 10_001])).await;
     assert!(
-        matches!(refused, Err(StorageError::Blob { .. })),
+        matches!(refused, Err(StorageError::Unsent { .. })),
         "{refused:?}"
     );
     assert_eq!(store.whole.load(Ordering::SeqCst), 0);
@@ -682,7 +682,7 @@ async fn a_store_that_does_not_say_how_refuses_a_file_put_a_part_at_a_time() {
     });
     let refused = bare.put_parts("file", untouched.boxed()).await;
     assert!(
-        matches!(&refused, Err(StorageError::Blob { key, .. }) if key == "file"),
+        matches!(&refused, Err(StorageError::Unsent { key, .. }) if key == "file"),
         "{refused:?}"
     );
     assert_eq!(inner.list("").await.unwrap(), []);

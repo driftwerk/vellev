@@ -1463,6 +1463,18 @@ port never serves metrics. Unset, no metrics are served.
   a `copy` to read from.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a
   turn, and waiting for one, now.
+- `vellev_cache_bytes`, `vellev_cache_entries`: the finished files in the
+  cache directory (`VELLEV_CACHE_DIR`), not those part written nor a
+  merge's spills, a file with two names once, found by walking it every
+  minute from a thread of its own; `vellev_cache_walk_age_seconds` says how
+  long ago. Nothing is reported until the first walk is done, and neither
+  of the two while the directory cannot be read (a directory that holds
+  nothing reports 0). The cache evicts nothing, so these only fall as
+  files are deleted, and no evictions are counted.
+  `vellev_cache_disk_free_bytes` and `vellev_cache_disk_bytes` are the room
+  and size of the file system it writes to, spills and all: alert on the
+  room, as a full disk stops the cache writing.
+  None are reported on a node with no cache.
 
 ### Recall on real embeddings
 
@@ -1544,3 +1556,33 @@ started to Docker Hub as `kingsleyh/vellev:sha-<commit>` (linux/amd64). A
 release tag names that same image by its version as well, for example
 `kingsleyh/vellev:0.2.0`. Pin a deployment to the `sha-` name or a version;
 there is no `latest`.
+
+## Instructions per search
+
+A pull request that touches what a search runs is held to the instructions
+each of six searches runs, counted under valgrind's callgrind on the pull
+request's head and on its base, one after the other on one runner
+(`.github/workflows/bench-instructions.yml`). A case may rise by the share
+`crates/vellev-storage/benches/limits.tsv` gives it, two per cent to begin
+with; raising that share is a visible change to that file, reviewed as any
+gate change; the limit applied to a case the base has is the base's, so a pull
+request cannot pass by raising its own (the gate's scripts and workflow are
+the pull request's own, and a change to them runs the gate and is reviewed). Only the instructions in the bench binary's own code
+are counted: libc's memcpy and malloc vary with where a buffer lies, by up to
+a per cent of a search, so they are reported and not gated, and a change that
+costs only in libc (more allocation, more copying) is not caught by this gate.
+The rise is measured against the base, so a run of changes each under its
+limit can add up; `limits.tsv` records the counts expected on main, and a
+case more than a tenth from them is warned of. The head's bench is built on
+the base's code, so a change a new bench needs from the code goes in its own
+pull request first. The gate is skipped for a change to nothing a search
+runs, and a manual run compares a commit with itself, which shows only that
+its counts are the same each time. The base and the head are
+each run twice, and the gate fails if two runs of one commit differ by more
+than a tenth of a per cent, so a count that is not the same each time is
+never believed. Locally:
+
+```sh
+cargo build --release -p vellev-storage --bench search_instructions
+scripts/bench-instructions/run-cases.sh target/release/deps/search_instructions-<hash> /tmp/ir
+```
