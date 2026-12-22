@@ -273,13 +273,9 @@ fn runs_of(key: &[char], view: &Decoded) -> Vec<std::ops::Range<usize>> {
     // How far back from each character the longest run ending there
     // goes.
     let mut back = vec![0usize; view.chars.len()];
-    // The pairs of a character of the view and one of the key set against
-    // each other, one for each time `alike` is asked: counted in tests.
-    let mut pairs = 0usize;
     for (at, c) in view.chars.iter().enumerate() {
         for (of, k) in key.iter().enumerate() {
-            pairs += 1;
-            here[of + 1] = match alike(*c, *k) {
+            here[of + 1] = match alike_counted(*c, *k) {
                 true => before[of] + 1,
                 false => 0,
             };
@@ -287,7 +283,6 @@ fn runs_of(key: &[char], view: &Decoded) -> Vec<std::ops::Range<usize>> {
         back[at] = here.iter().copied().max().unwrap_or_default();
         std::mem::swap(&mut before, &mut here);
     }
-    crate::compared(pairs);
     // Every character within a long enough run ending later is covered.
     let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
     let mut reach = 0;
@@ -306,6 +301,15 @@ fn runs_of(key: &[char], view: &Decoded) -> Vec<std::ops::Range<usize>> {
     }
     spans.reverse();
     spans
+}
+
+/// [`alike`], each time it is asked in looking for the endpoint's own key
+/// counted in tests as a pair of a character of what was said and one of
+/// the key (DW-687): the cost of that search is these pairs, however the
+/// search is made.
+fn alike_counted(a: char, b: char) -> bool {
+    crate::compared(1);
+    alike(a, b)
 }
 
 /// Whether `a` and `b` are the same, but for the case of ASCII letters.
@@ -1241,7 +1245,7 @@ mod tests {
     /// and 34 in a debug one. Counted, not timed (DW-687): each character
     /// of what was said, in each of the two views of it (as it reads and
     /// as it was said), is set against each character of the key once, and
-    /// the pairs are counted where each is asked, in the inner loop.
+    /// the pairs are counted at each time `alike` is asked.
     #[test]
     fn looking_for_the_own_key_costs_no_more_than_the_text_times_the_key() {
         for (key, said) in [
@@ -1258,16 +1262,18 @@ mod tests {
             crate::COMPARED_HERE.with(|compared| compared.set(0));
             let passed = http.opening(&said, true);
             let compared = crate::COMPARED_HERE.with(std::cell::Cell::get);
-            // Of what is said as much as is looked through (all of it, at
-            // most LOOKED_THROUGH bytes, one byte to a character as said
-            // in these cases: the bound would only be loose for others).
-            let looked = said.chars().count().min(LOOKED_THROUGH);
-            assert!(
-                compared <= 2 * looked * key.chars().count(),
-                "{compared} pairs for {looked} characters against {} of the key",
+            // All of what is said is looked through in these cases, each
+            // character of it, as it reads (`%41` is one) and as it was said,
+            // against each of the key once: exactly.
+            assert!(said.len() <= LOOKED_THROUGH);
+            let views = decoded(&said).chars.len() + said.chars().count();
+            let wanted = views * key.chars().count();
+            assert_eq!(
+                compared,
+                wanted,
+                "{compared} pairs for {views} characters in the two views against {} of the key",
                 key.chars().count()
             );
-            assert!(compared > 0, "nothing was compared");
             assert!(!passed.contains(&key[..PIECE]), "{passed}");
         }
     }
