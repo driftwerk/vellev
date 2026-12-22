@@ -1333,8 +1333,16 @@ async fn a_cache_directory_that_cannot_be_read_is_not_reported_as_an_empty_one()
     };
     let app = vellev::server::App::new([KEY.to_string()].into(), limits)
         .watching_cache(dir.path().join("not-there"));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let text = app.metrics().encoded();
+    // The walk is done once its age is reported.
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    let text = loop {
+        let text = app.metrics().encoded();
+        if text.contains("vellev_cache_walk_age_seconds") || std::time::Instant::now() > until {
+            break text;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(text.contains("vellev_cache_walk_age_seconds"), "{text}");
     assert!(!text.contains("vellev_cache_bytes"), "{text}");
     assert!(!text.contains("vellev_cache_entries"), "{text}");
 }
