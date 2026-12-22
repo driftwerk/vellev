@@ -4490,6 +4490,26 @@ mod tests {
         left_after(1_000, row, |n| n % 2 == 0);
     }
 
+    /// A field's postings keep a row for each row that has it, whatever its
+    /// tokens: they go by the larger of the holders and the rows left.
+    #[test]
+    fn a_fields_postings_go_by_the_larger_of_its_holders_and_rows_left() {
+        let shape = FieldShape {
+            holders: 100,
+            postings: 1_000,
+            ..FieldShape::default()
+        };
+        for (holders, rows) in [(0.1, 0.9), (0.9, 0.1)] {
+            let mut field = RunField::default();
+            field.add(&shape, holders, rows);
+            assert_eq!(
+                field.postings, 900.0,
+                "{holders} of holders, {rows} of rows"
+            );
+            assert_eq!(field.live_holders, 100.0 * holders);
+        }
+    }
+
     /// Codes, training and an index's file go by each collection's own live
     /// rows, past where its vectors take them.
     #[test]
