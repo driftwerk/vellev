@@ -1553,9 +1553,18 @@ request's head and on its base, one after the other on one runner
 (`.github/workflows/bench-instructions.yml`). A case may rise by the share
 `crates/vellev-storage/benches/limits.tsv` gives it, two per cent to begin
 with; raising that share is a visible change to that file, reviewed as any
-gate change. Only the instructions in the bench binary's own code are counted:
-libc's memcpy and malloc vary with where a buffer lies, by up to a per cent
-of a search, so they are reported and not gated. The base and the head are
+gate change; the limits applied are the base's, so a pull request cannot
+pass by raising its own. Only the instructions in the bench binary's own code
+are counted: libc's memcpy and malloc vary with where a buffer lies, by up to
+a per cent of a search, so they are reported and not gated, and a change that
+costs only in libc (more allocation, more copying) is not caught by this gate.
+The rise is measured against the base, so a run of changes each under its
+limit can add up; `limits.tsv` records the counts expected on main, and a
+case more than a tenth from them is warned of. The head's bench is built on
+the base's code, so a change a new bench needs from the code goes in its own
+pull request first. The gate is skipped for a change to nothing a search
+runs, and a manual run compares a commit with itself, which shows only that
+its counts are the same each time. The base and the head are
 each run twice, and the gate fails if two runs of one commit differ by more
 than a tenth of a per cent, so a count that is not the same each time is
 never believed. Locally:

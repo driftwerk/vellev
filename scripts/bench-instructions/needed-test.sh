@@ -16,13 +16,13 @@ expect() {
 for path in \
   crates/vellev-storage/src/search.rs crates/vellev-index/src/vector.rs crates/vellev-core/src/lib.rs \
   crates/vellev-storage/benches/search_instructions.rs crates/vellev-storage/benches/limits.tsv \
-  Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml Dockerfile \
+  Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml rust-toolchain scripts/bench-gate/changed.sh \
   scripts/bench-instructions/compare.sh .github/workflows/bench-instructions.yml; do
   expect needed "$path"
   expect needed README.md "$path"
 done
 expect "not needed" README.md docs/runbook.md
-expect "not needed" .github/workflows/ci.yml scripts/bench-gate/needed.sh
+expect "not needed" .github/workflows/ci.yml Dockerfile
 expect "not needed" scripts/bench-instructions.notes crates.md
 expect "not needed"
 exit "$failed"

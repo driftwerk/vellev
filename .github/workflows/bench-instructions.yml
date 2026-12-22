@@ -79,6 +79,8 @@ jobs:
       - name: Run the base
         id: base
         if: steps.changes.outputs.needed == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           base="${{ steps.changes.outputs.base }}"
@@ -87,6 +89,12 @@ jobs:
           # pull request that adds it. Anywhere else a missing or unbuildable
           # base bench is an error.
           if ! git cat-file -e "$base:$bench" 2>/dev/null; then
+            # Only the pull request that adds the bench may skip the base:
+            # once main has it, a branch cut before that must take main in.
+            if git cat-file -e "origin/$BASE_REF:$bench" 2>/dev/null; then
+              echo "$BASE_REF has the bench and this branch's merge base does not: merge $BASE_REF into the branch, so that its base is measured." >&2
+              exit 1
+            fi
             echo "No bench on the base: this change adds it. The head is run twice instead, to prove its counts are the same each time." | tee -a "$GITHUB_STEP_SUMMARY"
             echo "bootstrap=true" >> "$GITHUB_OUTPUT"
             scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/head-bench" "$RUNNER_TEMP/base"
@@ -115,9 +123,21 @@ jobs:
           scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/base-bench" "$RUNNER_TEMP/base-again"
       - name: Compare
         if: steps.changes.outputs.needed == 'true'
+        env:
+          BASE: ${{ steps.changes.outputs.base }}
         run: |
           status=0
-          scripts/bench-instructions/compare.sh crates/vellev-storage/benches/limits.tsv \
+          limits=crates/vellev-storage/benches/limits.tsv
+          # The limits are the base's, so that a pull request cannot pass by
+          # raising its own: a change to them takes hold in the next one.
+          if git cat-file -e "$BASE:$limits" 2>/dev/null; then
+            git show "$BASE:$limits" > "$RUNNER_TEMP/limits.tsv"
+            if ! diff -q "$RUNNER_TEMP/limits.tsv" "$limits" > /dev/null; then
+              echo "This change edits limits.tsv; the base's limits are the ones applied." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+            limits="$RUNNER_TEMP/limits.tsv"
+          fi
+          scripts/bench-instructions/compare.sh "$limits" \
             "$RUNNER_TEMP/base" "$RUNNER_TEMP/base-again" "$RUNNER_TEMP/head" "$RUNNER_TEMP/head-again" > "$RUNNER_TEMP/compare.txt" 2>&1 || status=$?
           { echo '```'; cat "$RUNNER_TEMP/compare.txt"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$status"

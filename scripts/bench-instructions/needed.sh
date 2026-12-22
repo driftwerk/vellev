@@ -10,7 +10,7 @@ answer="not needed"
 while IFS= read -r path; do
   case "$path" in
     crates/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | .cargo/* | \
-      Dockerfile | scripts/bench-instructions/* | .github/workflows/bench-instructions.yml)
+      rust-toolchain | scripts/bench-gate/* | scripts/bench-instructions/* | .github/workflows/bench-instructions.yml)
       answer=needed
       ;;
   esac

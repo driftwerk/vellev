@@ -69,5 +69,5 @@ while IFS=$'\t' read -r name limit expected; do
   if awk -v o="$off" 'BEGIN { exit !(o > 10) }'; then
     echo "warning: $name is $off% from the $expected expected; re-baseline limits.tsv on main" >&2
   fi
-done < <(grep -v '^#' "$limits")
+done < <(grep -Ev '^[[:space:]]*(#|$)' "$limits")
 exit "$failed"
