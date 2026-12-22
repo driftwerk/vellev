@@ -8024,22 +8024,30 @@ async fn a_node_stopped_in_a_scheduled_backup_has_it_made_and_its_claim_let_go_b
     assert!(unclaimed(&cluster.coordinator, &tenant("acme")).await);
 }
 
-/// A backup that outlasts the time a node has to stop is cut off, and its
-/// claim let go, so that another node may take the tenant up at once.
+/// A backup that outlasts the time a node has to stop is cut off, and the
+/// node has not stopped until its claim is let go, so that another node may
+/// take the tenant up at once.
 #[tokio::test]
-async fn a_scheduled_backup_that_outlasts_the_stop_is_aborted_and_its_claim_let_go() {
+async fn a_scheduled_backup_that_outlasts_the_stop_is_aborted_and_the_node_stops_once_its_claim_is_let_go(
+) {
     let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
     let store = Arc::new(SlowStore::new(Duration::from_secs(60 * 60)));
-    let node = cluster.node_from(Settings {
-        backups: Some(store.clone()),
-        backups_looked_for_every: Duration::from_millis(20),
-        release_within: Duration::from_millis(200),
-        request_bounds: RequestBounds {
-            store: Duration::from_secs(24 * 60 * 60),
-            ..RequestBounds::default()
+    let node = Node::new(
+        coordinator.clone(),
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            backups: Some(store.clone()),
+            backups_looked_for_every: Duration::from_millis(20),
+            release_within: Duration::from_millis(200),
+            request_bounds: RequestBounds {
+                store: Duration::from_secs(24 * 60 * 60),
+                ..RequestBounds::default()
+            },
+            ..cluster.settings()
         },
-        ..cluster.settings()
-    });
+    );
     node.create_tenant(&tenant("acme")).await.unwrap();
     noted(&node, 1, "fox").await;
     cluster.clock.advance(hold());
@@ -8049,15 +8057,29 @@ async fn a_scheduled_backup_that_outlasts_the_stop_is_aborted_and_its_claim_let_
         assert!(std::time::Instant::now() < deadline, "no backup began");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    coordinator.releases_wait.store(true, Ordering::SeqCst);
 
-    let stopping = std::time::Instant::now();
-    node.shutdown().await;
+    let stopping = {
+        let node = node.clone();
+        tokio::spawn(async move { node.shutdown().await })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        coordinator.release_asked.notified(),
+    )
+    .await
+    .expect("the claim of the backup aborted is let go");
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        stopping.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        stopping.elapsed()
+        !stopping.is_finished(),
+        "the node stopped with the claim not yet let go"
     );
 
+    coordinator.release_let_through.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), stopping)
+        .await
+        .expect("the node stops once the claim is let go")
+        .unwrap();
     assert!(
         unclaimed(&cluster.coordinator, &tenant("acme")).await,
         "the claim is let go by the time the node has stopped"
