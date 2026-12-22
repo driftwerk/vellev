@@ -10,6 +10,7 @@
 //! node opens; a node reads them for its metrics.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(test))]
 use std::sync::OnceLock;
 
 /// What was asked of the object store.
@@ -126,6 +127,13 @@ impl CoordinatorFault {
     }
 }
 
+const _: () = {
+    assert!(StoreOp::Abort as usize + 1 == StoreOp::ALL.len());
+    assert!(StoreFault::Other as usize + 1 == StoreFault::ALL.len());
+    assert!(CoordinatorOp::Other as usize + 1 == CoordinatorOp::ALL.len());
+    assert!(CoordinatorFault::Other as usize + 1 == CoordinatorFault::ALL.len());
+};
+
 #[derive(Debug, Default)]
 pub struct Failures {
     store: [[AtomicU64; StoreFault::ALL.len()]; StoreOp::ALL.len()],
@@ -134,9 +142,20 @@ pub struct Failures {
 
 impl Failures {
     /// The counts of this process.
+    #[cfg(not(test))]
     pub fn process() -> &'static Failures {
         static PROCESS: OnceLock<Failures> = OnceLock::new();
         PROCESS.get_or_init(Failures::default)
+    }
+
+    /// The counts of this test's thread: a test counts alone, whatever
+    /// else runs in the process.
+    #[cfg(test)]
+    pub fn process() -> &'static Failures {
+        thread_local! {
+            static OF_THIS_TEST: &'static Failures = Box::leak(Box::default());
+        }
+        OF_THIS_TEST.with(|failures| *failures)
     }
 
     pub fn store(&self, op: StoreOp, fault: StoreFault) -> u64 {

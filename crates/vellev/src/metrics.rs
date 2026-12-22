@@ -591,7 +591,7 @@ impl Collector for Counted {
         let counter = ConstCounter::new(0u64);
         let mut family = encoder.encode_descriptor(
             "store_errors",
-            "Requests to the object store that failed, by what was asked and how: the store did not answer in time (timeout), the file was not there (missing, often a normal answer), or any other error",
+            "Requests to the object store that failed, each attempt counted (a request tried again counts every try that failed), by what was asked and how: the store did not answer in time (timeout), the file was not there (missing, often a normal answer), or any other error. Alert on kind other and timeout; a missing file is often an expected answer",
             None,
             counter.metric_type(),
         )?;
@@ -604,7 +604,7 @@ impl Collector for Counted {
         }
         let mut family = encoder.encode_descriptor(
             "coordinator_errors",
-            "Requests to the coordinator's database that failed in the database or the connection, by what was asked and how: no answer in time (timeout) or any other failure. A fenced lease or a refused commit is an answer, and is not counted",
+            "Requests to the coordinator's database that failed in the database or the connection, by what was asked and how: no answer in time (timeout) or any other failure (including a backend error that did not come from the database itself). `other` as an operation is every call but the five named. A fenced lease or a refused commit is an answer, and is not counted",
             None,
             counter.metric_type(),
         )?;

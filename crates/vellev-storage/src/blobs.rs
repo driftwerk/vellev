@@ -1817,10 +1817,7 @@ impl Blobs for ObjectBlobs {
         // The store answers a page at a time, and each file of a page at
         // once: the wait for the next file is the wait for its page.
         loop {
-            let next = tokio::time::timeout(each, listing.try_next())
-                .await
-                .map_err(|_| unanswered(prefix, each))?
-                .map_err(|e| blob_error(prefix, e))?;
+            let next = bounded(StoreOp::List, prefix, each, listing.try_next()).await?;
             match next {
                 Some(meta) => listed.push(Listed {
                     key: meta.location.to_string(),
@@ -3598,5 +3595,42 @@ mod tests {
         assert!(fine.is_ok());
         assert_eq!(failed(StoreOp::Head, StoreFault::Missing), missing + 1);
         assert_eq!(failed(StoreOp::Head, StoreFault::Other), other + 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_already_there_is_an_answer_and_is_not_counted_as_a_failure() {
+        let blobs = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
+        assert_eq!(
+            blobs.put_new("k", Bytes::from_static(b"a")).await.unwrap(),
+            Created::Written
+        );
+        assert_eq!(
+            blobs.put_new("k", Bytes::from_static(b"b")).await.unwrap(),
+            Created::AlreadyThere
+        );
+        for fault in StoreFault::ALL {
+            assert_eq!(failed(StoreOp::Put, fault), 0, "{fault:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_goes_wrong_is_counted_as_a_list() {
+        let blobs = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
+        blobs
+            .list_within("a/", Duration::from_secs(3))
+            .await
+            .unwrap();
+        for fault in StoreFault::ALL {
+            assert_eq!(failed(StoreOp::List, fault), 0, "{fault:?}");
+        }
+        let silent = bounded(
+            StoreOp::List,
+            "a/",
+            Duration::from_millis(1),
+            std::future::pending::<object_store::Result<Option<()>>>(),
+        )
+        .await;
+        assert!(silent.is_err());
+        assert_eq!(failed(StoreOp::List, StoreFault::Timeout), 1);
     }
 }

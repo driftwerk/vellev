@@ -1463,6 +1463,16 @@ port never serves metrics. Unset, no metrics are served.
   a `copy` to read from.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a
   turn, and waiting for one, now.
+- `vellev_store_errors_total{operation,kind}`: requests to the object store
+  that failed, each try of one counted. `operation` is `get`, `put`,
+  `head`, `list`, `delete` or `abort`; `kind` is `timeout` (no answer in
+  time), `missing` (the file was not there, often an expected answer) or
+  `other`. Alert on `timeout` and `other`.
+- `vellev_coordinator_errors_total{operation,kind}`: requests to the
+  coordinator's database that failed in the database or the connection
+  (a fenced lease or a refused commit is an answer, and is not counted).
+  `operation` is `acquire`, `renew`, `release`, `commit`, `read` or
+  `other`, which is every other call; `kind` is `timeout` or `other`.
 
 ### Recall on real embeddings
 
