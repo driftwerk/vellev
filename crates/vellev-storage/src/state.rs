@@ -4244,6 +4244,7 @@ mod tests {
                     properties: vec![
                         Property::new("title", DataType::Text).searchable(),
                         Property::new("n", DataType::Int),
+                        Property::new("tags", DataType::TextArray),
                     ],
                     embedding: Embedding {
                         dimensions: [2, 8][id as usize],
@@ -4271,6 +4272,24 @@ mod tests {
                 vector: Some(vec![1.0; [2, 8][collection as usize]]),
             },
         }
+    }
+
+    /// Row `n` of "a" with `title`, and `tags` to filter by.
+    fn with_title(n: u128, title: &str, tags: &[String]) -> Op {
+        let Op::Upsert {
+            collection,
+            mut object,
+        } = titled(0, n, 0)
+        else {
+            unreachable!("a row is upserted");
+        };
+        let title = Value::Text(title.to_string());
+        object.properties.insert("title".to_string(), title);
+        if !tags.is_empty() {
+            let tags = Value::TextArray(tags.to_vec());
+            object.properties.insert("tags".to_string(), tags);
+        }
+        Op::Upsert { collection, object }
     }
 
     fn reckoned_whole(state: &State) -> Reckoning {
@@ -4386,6 +4405,50 @@ mod tests {
             left.flush();
             comes_to(reckoned_whole(&built.state), reckoned_whole(&left.state));
         }
+    }
+
+    /// `comes_to` a segment of the rows `dies` leaves, of `rows` of "a".
+    fn left_after(rows: u128, row: impl Fn(u128) -> Op, dies: impl Fn(u128) -> bool) {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..rows).map(&row).collect());
+        built.flush();
+        built.commit(
+            (0..rows)
+                .filter(|&n| dies(n))
+                .map(|n| delete(0, n))
+                .collect(),
+        );
+        let mut left = Built::new(&[]);
+        left.commit(two_shapes(&[0]));
+        left.commit((0..rows).filter(|&n| !dies(n)).map(&row).collect());
+        left.flush();
+        comes_to(reckoned_whole(&built.state), reckoned_whole(&left.state));
+    }
+
+    /// A row's postings are its different words, not its words: rows of one
+    /// word over and over leave little when they die.
+    #[test]
+    fn deaths_of_repeated_words_take_few_postings() {
+        let row = |n: u128| match n % 2 {
+            0 => with_title(n, &vec!["again"; 400].join(" "), &[]),
+            _ => titled(0, n, 40),
+        };
+        left_after(4_000, row, |n| n % 2 == 0);
+    }
+
+    /// Filterable values go with the rows that hold them, however many of
+    /// those that hold none die.
+    #[test]
+    fn deaths_of_rows_without_values_take_no_filters() {
+        let row = |n: u128| {
+            let tags: Vec<String> = (0..100).map(|at| format!("t{}", n * 100 + at)).collect();
+            match n % 2 {
+                0 => with_title(n, "a", &[]),
+                _ => with_title(n, "a", &tags),
+            }
+        };
+        left_after(2_000, row, |n| n % 2 == 0);
     }
 
     /// The totals a segment keeps of its dead rows are a walk of its marks,
