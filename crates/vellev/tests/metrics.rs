@@ -1291,8 +1291,20 @@ async fn a_node_with_a_cache_reports_its_size_and_the_room_on_its_disk_and_one_w
         "{text}"
     );
     assert_eq!(sample(&text, "vellev_cache_entries", &[]), Some(2.0));
-    assert!(sample(&text, "vellev_cache_disk_free_bytes", &[]).unwrap() > 0.0);
-    assert!(sample(&text, "vellev_cache_disk_bytes", &[]).unwrap() > 0.0);
+    // The room and the size are those the disk itself gives, the room as
+    // of the scrape give or take what others write meanwhile.
+    let (room, size) = vellev_storage::blobs::disk_room(dir.path()).unwrap();
+    let slack = 256.0 * 1024.0 * 1024.0;
+    let reported = |name: &str| sample(&text, name, &[]).unwrap();
+    assert!(
+        (reported("vellev_cache_disk_free_bytes") - room as f64).abs() < slack,
+        "{text}"
+    );
+    assert_eq!(reported("vellev_cache_disk_bytes"), size as f64, "{text}");
+    assert!(
+        room < size,
+        "the plant check needs a disk with something on it"
+    );
     assert!(sample(&text, "vellev_cache_walk_age_seconds", &[]).unwrap() < 60.0);
     assert!(
         !text.contains("evictions"),
