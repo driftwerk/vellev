@@ -5129,6 +5129,8 @@ struct SlowStore {
     stalls: AtomicBool,
     /// How long each delete of a backup's complete record takes.
     deletes: std::sync::Mutex<Duration>,
+    /// How many writes have begun.
+    begun: AtomicUsize,
 }
 
 impl SlowStore {
@@ -5139,6 +5141,7 @@ impl SlowStore {
             file_reads: std::sync::Mutex::new(Duration::ZERO),
             stalls: AtomicBool::new(false),
             deletes: std::sync::Mutex::new(Duration::ZERO),
+            begun: AtomicUsize::new(0),
         }
     }
 }
@@ -5146,6 +5149,7 @@ impl SlowStore {
 #[async_trait]
 impl Blobs for SlowStore {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.begun.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.slowly).await;
         self.inner.put(key, bytes).await
     }
@@ -7976,6 +7980,179 @@ async fn a_node_backs_tenants_up_and_purges_those_removed_now_and_then_once_told
         tokio::time::sleep(often).await;
     }
     node.shutdown().await;
+}
+
+/// DW-688: a node told to stop while a scheduled backup is being written
+/// ended with the backup still running on a task nothing stopped, its
+/// claim held and its uploads cut off when the process went.
+#[tokio::test]
+async fn a_node_stopped_in_a_scheduled_backup_has_it_made_and_its_claim_let_go_by_the_time_it_has_stopped(
+) {
+    let cluster = Cluster::new();
+    let often = Duration::from_millis(20);
+    let store = Arc::new(SlowStore::new(Duration::from_millis(150)));
+    let node = cluster.node_from(Settings {
+        backups: Some(store.clone()),
+        backups_looked_for_every: often,
+        release_within: Duration::from_secs(30),
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    noted(&node, 1, "fox").await;
+    cluster.clock.advance(hold());
+    node.backing_up();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while store.begun.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "no backup began");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    node.shutdown().await;
+
+    assert_eq!(
+        node.backups(&tenant("acme")).await.unwrap().len(),
+        1,
+        "the backup begun is made by the time the node has stopped"
+    );
+    let begun = store.begun.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        store.begun.load(Ordering::SeqCst),
+        begun,
+        "nothing is written once it has stopped"
+    );
+    assert!(unclaimed(&cluster.coordinator, &tenant("acme")).await);
+}
+
+/// A backup that outlasts the time a node has to stop is cut off, and the
+/// node has not stopped until its claim is let go, so that another node may
+/// take the tenant up at once.
+#[tokio::test]
+async fn a_scheduled_backup_that_outlasts_the_stop_is_aborted_and_the_node_stops_once_its_claim_is_let_go(
+) {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let store = Arc::new(SlowStore::new(Duration::from_secs(60 * 60)));
+    let node = Node::new(
+        coordinator.clone(),
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            backups: Some(store.clone()),
+            backups_looked_for_every: Duration::from_millis(20),
+            release_within: Duration::from_millis(200),
+            request_bounds: RequestBounds {
+                store: Duration::from_secs(24 * 60 * 60),
+                ..RequestBounds::default()
+            },
+            ..cluster.settings()
+        },
+    );
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    noted(&node, 1, "fox").await;
+    cluster.clock.advance(hold());
+    node.backing_up();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while store.begun.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "no backup began");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    coordinator.releases_wait.store(true, Ordering::SeqCst);
+
+    let stopping = {
+        let node = node.clone();
+        tokio::spawn(async move { node.shutdown().await })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        coordinator.release_asked.notified(),
+    )
+    .await
+    .expect("the claim of the backup aborted is let go");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !stopping.is_finished(),
+        "the node stopped with the claim not yet let go"
+    );
+
+    coordinator.release_let_through.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), stopping)
+        .await
+        .expect("the node stops once the claim is let go")
+        .unwrap();
+    assert!(
+        unclaimed(&cluster.coordinator, &tenant("acme")).await,
+        "the claim is let go by the time the node has stopped"
+    );
+}
+
+/// The uploads of a backup aborted past the stop are aborted at the store,
+/// and answered, by the time the node has stopped: no part of one is left
+/// in it.
+#[tokio::test]
+async fn a_backup_aborted_by_the_stop_leaves_no_upload_in_the_store() {
+    let cluster = Cluster::new();
+    let dir = tempfile::tempdir().unwrap();
+    let local = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let stalled = ThrottledStore::new(
+        local,
+        ThrottleConfig {
+            wait_put_per_call: Duration::from_secs(60 * 60),
+            ..ThrottleConfig::default()
+        },
+    );
+    let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(stalled)).transferring(
+        vellev_storage::blobs::Transfers {
+            part_bytes: 16,
+            request_within: Duration::from_secs(60 * 60),
+        },
+    ));
+    let node = cluster.node_from(Settings {
+        backups: Some(store),
+        backups_looked_for_every: Duration::from_millis(20),
+        release_within: Duration::from_millis(300),
+        request_bounds: RequestBounds {
+            store: Duration::from_secs(24 * 60 * 60),
+            ..RequestBounds::default()
+        },
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    noted(&node, 1, "fox").await;
+    cluster.clock.advance(hold());
+    node.backing_up();
+    let staged = || {
+        walk(dir.path())
+            .into_iter()
+            .filter(|path| path.to_string_lossy().contains('#'))
+            .count()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while staged() == 0 {
+        assert!(std::time::Instant::now() < deadline, "no upload began");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    node.shutdown().await;
+
+    assert_eq!(staged(), 0, "an upload's parts are left in the store");
+    assert_eq!(
+        vellev_storage::blobs::Aborts::process().pending(),
+        0,
+        "an abort is still on its way"
+    );
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
 }
 
 #[tokio::test]
