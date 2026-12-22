@@ -8136,6 +8136,11 @@ async fn a_backup_aborted_by_the_stop_leaves_no_upload_in_the_store() {
     node.shutdown().await;
 
     assert_eq!(staged(), 0, "an upload's parts are left in the store");
+    assert_eq!(
+        vellev_storage::blobs::Aborts::process().pending(),
+        0,
+        "an abort is still on its way"
+    );
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
