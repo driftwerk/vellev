@@ -6,10 +6,11 @@
 //!   as the request may yet be made however much later: the id then holds
 //!   what was last acknowledged or that one write.
 //! - Pairs: two objects written in one batch hold the same, or neither does.
-//! - A counter incremented only on the version it was read at: at least the
-//!   acknowledged increments, and no more than those and the unknown ones.
+//! - A counter two writers increment, each only on the version it read it at:
+//!   no two are told they made the same value, and it is never below what
+//!   was acknowledged nor above what was tried.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,10 +47,24 @@ struct Entry {
 struct Ledger {
     /// By tenant, then id.
     entries: BTreeMap<String, BTreeMap<String, Entry>>,
-    /// By tenant: the least and the most the counter may hold.
-    counters: BTreeMap<String, (i64, i64)>,
+    counters: BTreeMap<String, Counter>,
     failures: Vec<String>,
     wrong: Vec<String>,
+}
+
+#[derive(Default)]
+struct Counter {
+    /// The values writers were told they made.
+    made: BTreeSet<i64>,
+    /// The highest value any write has tried to make.
+    tried: i64,
+}
+
+impl Counter {
+    /// The least the counter may hold.
+    fn least(&self) -> i64 {
+        self.made.last().copied().unwrap_or(0)
+    }
 }
 
 pub struct Workload {
@@ -135,6 +150,7 @@ impl Workload {
             let base = (n as u128 + 1) << 64;
             writers.push(tokio::spawn(writer.clone().owned(base)));
             writers.push(tokio::spawn(writer.clone().pairs(base + (1 << 40))));
+            writers.push(tokio::spawn(writer.clone().counter()));
             writers.push(tokio::spawn(writer.counter()));
         }
         Self {
@@ -227,7 +243,9 @@ impl Workload {
                     }
                 }
                 let value = held.get(&counter).copied().unwrap_or(-1);
-                let (least, most) = ledger.counters.get(tenant).copied().unwrap_or_default();
+                let none = Counter::default();
+                let counter = ledger.counters.get(tenant).unwrap_or(&none);
+                let (least, most) = (counter.least(), counter.tried);
                 if value < least || value > most {
                     wrong.push(format!(
                         "{tenant}: counter {value}, not within {least} to {most}"
@@ -463,15 +481,14 @@ impl Writer {
         }
     }
 
-    /// Increment on the version read, holding every read to the least and
-    /// the most the counter may be: what was last acknowledged, and the
-    /// furthest a write not answered may have taken it.
+    /// Increment on the version read, holding every read to what had been
+    /// acknowledged before it was asked and what has been tried since.
     async fn counter(self) {
         let records = self.records();
-        let (mut least, mut most) = (0, 0);
         while self.going() {
             Self::pause().await;
             let _writing = self.gate.read().await;
+            let least = self.counted(|counter| counter.least());
             let found = match records.get(counter_id()).await {
                 Ok(found) => found,
                 Err(error) => {
@@ -486,14 +503,19 @@ impl Writer {
                 self.ledger_wrong("the counter is gone".into());
                 continue;
             };
+            let most = self.counted(|counter| counter.tried);
             if value < least || value > most {
                 self.ledger_wrong(format!("counter {value}, not within {least} to {most}"));
             }
-            let mut content = content(value + 1);
+            let next = value + 1;
+            self.counted(|counter| counter.tried = counter.tried.max(next));
+            let mut content = content(next);
             content.only_if_version = found.version;
             match records.put(counter_id(), &content).await {
                 Ok(_) => {
-                    (least, most) = (value + 1, value + 1);
+                    if !self.counted(|counter| counter.made.insert(next)) {
+                        self.ledger_wrong(format!("two writers were told they made {next}"));
+                    }
                     self.acknowledged(COUNTER);
                 }
                 // Refused for the version it was read at: not made.
@@ -501,14 +523,14 @@ impl Writer {
                     code: Code::Conflict,
                     ..
                 }) => {}
-                Err(error) => {
-                    most = most.max(value + 1);
-                    self.failed("counter write", &error);
-                }
+                Err(error) => self.failed("counter write", &error),
             }
-            let mut ledger = self.ledger.lock().unwrap();
-            ledger.counters.insert(self.tenant.clone(), (least, most));
         }
+    }
+
+    fn counted<T>(&self, ask: impl FnOnce(&mut Counter) -> T) -> T {
+        let mut ledger = self.ledger.lock().unwrap();
+        ask(ledger.counters.entry(self.tenant.clone()).or_default())
     }
 
     fn ledger_wrong(&self, what: String) {

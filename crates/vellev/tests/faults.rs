@@ -35,23 +35,28 @@ enum Fault {
     CutDatabase,
     CutStore,
     StallStore,
-    /// The store stalled and the node then killed, so that what it had not
-    /// stored is gone.
-    KillWithStoreStalled,
+    /// The store cut for longer than any request of it lasts, and the node
+    /// then killed: whatever it answered without storing is gone with it.
+    KillWithStoreCut,
+    /// The holder's database stalled with commits on the way, which arrive
+    /// once another node has written and the writers are quiet: every node
+    /// is then started again, to read what the database now says.
+    LateCommit,
     CutInbound,
     KillAll,
     CutDatabaseForAll,
     Restart,
 }
 
-const FAULTS: [Fault; 11] = [
+const FAULTS: [Fault; 12] = [
     Fault::Kill,
     Fault::Pause,
     Fault::StallDatabase,
     Fault::CutDatabase,
     Fault::CutStore,
     Fault::StallStore,
-    Fault::KillWithStoreStalled,
+    Fault::KillWithStoreCut,
+    Fault::LateCommit,
     Fault::CutInbound,
     Fault::KillAll,
     Fault::CutDatabaseForAll,
@@ -124,13 +129,17 @@ async fn taken_from(shared: &Shared, node: &Node, workload: &Workload, tenant: &
     }
 }
 
+/// Longer than a node goes on trying a request of its store, as set by
+/// [`SETTINGS`].
+const STORE_GIVEN_UP: Duration = Duration::from_secs(15);
+
 /// While its holder cannot store anything, nothing of `tenant` is
 /// acknowledged: an answer given then would be of a write kept nowhere.
-async fn nothing_acknowledged(workload: &Workload, tenant: &str, fault: Fault) {
+async fn nothing_acknowledged(workload: &Workload, tenant: &str, fault: Fault, for_: Duration) {
     // What was stored before the fault may still be on its way back.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let before = workload.acked(tenant);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(for_).await;
     assert_eq!(
         workload.acked(tenant),
         before,
@@ -177,22 +186,40 @@ async fn inflict(
             assert!(link.affected() > before, "{fault:?}");
             link.set(State::Open);
         }
-        Fault::CutStore | Fault::StallStore | Fault::KillWithStoreStalled => {
+        Fault::CutStore | Fault::StallStore => {
             let state = match fault {
                 Fault::CutStore => State::Cut,
                 _ => State::Stalled,
             };
             let before = nodes[at].links.store.affected();
             nodes[at].links.store.set(state);
-            nothing_acknowledged(workload, tenant, fault).await;
+            nothing_acknowledged(workload, tenant, fault, Duration::from_secs(1)).await;
             assert!(nodes[at].links.store.affected() > before, "{fault:?}");
-            if fault == Fault::KillWithStoreStalled {
-                nodes[at].kill();
-                nodes[at].links.store.set(State::Open);
-                restart(&mut nodes[at]).await;
-            } else {
-                nodes[at].links.store.set(State::Open);
+            nodes[at].links.store.set(State::Open);
+        }
+        Fault::KillWithStoreCut => {
+            let before = nodes[at].links.store.affected();
+            nodes[at].links.store.set(State::Cut);
+            nothing_acknowledged(workload, tenant, fault, STORE_GIVEN_UP).await;
+            assert!(nodes[at].links.store.affected() > before, "{fault:?}");
+            nodes[at].kill();
+            nodes[at].links.store.set(State::Open);
+            restart(&mut nodes[at]).await;
+        }
+        Fault::LateCommit => {
+            let before = nodes[at].links.postgres.affected();
+            nodes[at].links.postgres.set(State::Stalled);
+            taken_from(shared, &nodes[at], workload, tenant, fault).await;
+            let quiet = workload.quiesced().await;
+            assert!(nodes[at].links.postgres.affected() > before, "{fault:?}");
+            nodes[at].links.postgres.set(State::Open);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            nodes.iter_mut().for_each(Node::kill);
+            for node in nodes.iter_mut() {
+                restart(node).await;
             }
+            workload.verdict(&nodes[at].url).await;
+            drop(quiet);
         }
         Fault::CutInbound => {
             let link = &nodes[at].links.inbound;
