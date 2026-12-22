@@ -2135,6 +2135,15 @@ impl Drop for Forgetting {
     }
 }
 
+/// Whether `path` is a file of the cache still being written, which a cache
+/// does not count among its entries.
+#[doc(hidden)]
+pub fn is_part_written(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.starts_with(PARTIAL_MARK))
+}
+
 /// Delete every file under `dir` left part written [`PARTIAL_STALE`] ago
 /// or more, and every spill nobody holds, however new, returning how many. A
 /// file or directory that cannot be read, or goes meanwhile, is passed over.

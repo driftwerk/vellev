@@ -1261,3 +1261,41 @@ async fn the_nodes_background_work_is_served_as_it_is_timed() {
     );
     served.stop().await;
 }
+
+#[tokio::test]
+async fn a_node_with_a_cache_reports_its_size_and_the_room_on_its_disk_and_one_without_reports_none(
+) {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    assert!(
+        !text.contains("vellev_cache_"),
+        "no cache, none reported: {text}"
+    );
+    served.stop().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), vec![1u8; 300]).unwrap();
+    std::fs::write(dir.path().join("b"), vec![1u8; 200]).unwrap();
+    let limits = vellev::server::Limits {
+        results: MAX_LIMIT,
+        body: MAX_BODY,
+        embedding_urls: Arc::from(Vec::new()),
+        reads: READS,
+        reads_wait: Duration::from_millis(50),
+    };
+    let app = vellev::server::App::new([KEY.to_string()].into(), limits).watching_cache(dir.path());
+    let text = app.metrics().encoded();
+    assert_eq!(
+        sample(&text, "vellev_cache_bytes", &[]),
+        Some(500.0),
+        "{text}"
+    );
+    assert_eq!(sample(&text, "vellev_cache_entries", &[]), Some(2.0));
+    assert!(sample(&text, "vellev_cache_disk_free_bytes", &[]).unwrap() > 0.0);
+    assert!(sample(&text, "vellev_cache_disk_bytes", &[]).unwrap() > 0.0);
+    assert!(sample(&text, "vellev_cache_walk_age_seconds", &[]).unwrap() < 60.0);
+    assert!(
+        !text.contains("evictions"),
+        "a cache that evicts nothing counts none: {text}"
+    );
+}

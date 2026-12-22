@@ -1463,6 +1463,14 @@ port never serves metrics. Unset, no metrics are served.
   a `copy` to read from.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a
   turn, and waiting for one, now.
+- `vellev_cache_bytes`, `vellev_cache_entries`: the files in the cache
+  directory (`VELLEV_CACHE_DIR`), without those part written, found by
+  walking it every minute; `vellev_cache_walk_age_seconds` says how long
+  ago. The cache evicts nothing, so these only fall as files are deleted,
+  and no evictions are counted. `vellev_cache_disk_free_bytes` and
+  `vellev_cache_disk_bytes` are the room and size of the file system it
+  writes to: alert on the room, as a full disk stops the cache writing.
+  None are reported on a node with no cache.
 
 ### Recall on real embeddings
 
