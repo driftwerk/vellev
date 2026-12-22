@@ -281,9 +281,10 @@ pub struct Config {
     /// do not count, being the operating system's to page out.
     #[arg(long, env = "VELLEV_MEMORY_MB")]
     pub memory_mb: Option<usize>,
-    /// The share of the cgroup's memory limit (`memory.max`), in percent,
-    /// past which the node's anonymous memory has merges stopped, the one
-    /// planned last first. 50 to 99, or 0 for no line; none either where the
+    /// The hard memory line, as a percentage of the cgroup's `memory.max`:
+    /// while the node's anonymous memory is at or past it, merges are
+    /// stopped, the one planned last first, and its tenant is let go if
+    /// nothing is using it. 50 to 99, or 0 for no line; none either where the
     /// cgroup has no limit.
     #[arg(long, env = "VELLEV_MEMORY_HARD_LINE_PERCENT", default_value_t = 85, value_parser = hard_line_percent)]
     pub memory_hard_line_percent: u8,
@@ -643,11 +644,16 @@ impl Config {
             .wrap_err("opening the backup store")?
             .map(|store| Arc::new(store) as Arc<dyn Blobs>);
         let node = NodeId::reachable_at(address.trim_end_matches('/'), &host);
+        let settings = self.settings(node, backups)?;
+        match &settings.hard_line {
+            Some(line) => tracing::info!(bytes = line.at, "the hard memory line is set"),
+            None => tracing::info!("no hard memory line: it is off, or there is no memory.max"),
+        }
         Ok(Node::new(
             Arc::new(Bounded::new(Arc::new(coordinator), within)),
             blobs,
             Arc::new(embedders),
-            self.settings(node, backups)?,
+            settings,
         ))
     }
 
@@ -686,7 +692,7 @@ impl Config {
         &self,
         node: NodeId,
         backups: Option<Arc<dyn Blobs>>,
-        _memory: MemoryFiles,
+        memory: MemoryFiles,
     ) -> Result<Settings> {
         let settings = Settings {
             lease: Duration::from_secs(self.lease_secs),
@@ -720,7 +726,7 @@ impl Config {
                 .memory_mb
                 .map(|megabytes| megabytes.saturating_mul(1024 * 1024)),
             served: self.served()?,
-            hard_line: MemoryFiles::of_this_process().hard_line(self.memory_hard_line_percent),
+            hard_line: memory.hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };
         if let Some(problem) = settings.request_bounds.grace_problem(settings.grace) {

@@ -515,7 +515,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     let let_go = node.let_go();
     let mut family = encoder.encode_descriptor(
         "tenants_let_go",
-        "Tenants, written for or copied, let go: by sweeps, idle for longer than a tenant is kept unused or for the memory budget, and those written for that were let go at the hard line on measured memory",
+        "Tenants, written for or copied, that were let go: idle for longer than a tenant is kept unused, or for the memory budget, by a sweep; or at the hard line on measured memory",
         None,
         counter.metric_type(),
     )?;
@@ -529,7 +529,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     let counter = ConstCounter::new(let_go.flushes_skipped);
     counter.encode(encoder.encode_descriptor(
         "let_go_flushes_skipped",
-        "Let-go flushes not made or not known to have landed: cut or not reached by the sweep's deadline, cut in the commit, or with the writer already closed. Their rows replay unless that commit landed",
+        "Let-go flushes not made or not known to have landed: cut or not reached by the sweep's deadline, cut in the commit, or with the writer already closed; and every flush not made as the hard line let a tenant go. Their rows replay unless that commit landed",
         None,
         counter.metric_type(),
     )?)?;

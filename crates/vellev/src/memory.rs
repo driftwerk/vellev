@@ -49,8 +49,9 @@ pub struct Memory {
     pub stat: Vec<(&'static str, u64)>,
 }
 
-/// How far under the hard line, as a share of the limit, arms it again.
-const HARD_LINE_REARMS_UNDER: u64 = 5;
+/// A climb since the last stop, as a share of the limit, that has the line act
+/// again without waiting.
+const HARD_LINE_RISE: u64 = 2;
 /// How often the node looks at its memory.
 const HARD_LINE_LOOKS_EVERY: Duration = Duration::from_secs(1);
 /// How long after a stop before the next: jemalloc's default decay, in which
@@ -66,7 +67,7 @@ impl MemoryFiles {
         let at = share(u64::from(percent));
         Some(HardLine {
             at,
-            rise: share(HARD_LINE_REARMS_UNDER),
+            rise: share(HARD_LINE_RISE),
             every: HARD_LINE_LOOKS_EVERY,
             settle: HARD_LINE_SETTLES_FOR,
             anon: Arc::new(self),

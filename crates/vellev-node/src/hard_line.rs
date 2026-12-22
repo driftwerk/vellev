@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use vellev_storage::{State, StoppedPlanned};
 
@@ -48,50 +49,34 @@ impl HardLine {
 }
 
 /// When the line acts, from what it was told of the memory and of its stops.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Line {
-    armed: bool,
-    /// Since when every look has found the line met.
-    over_since: Option<Instant>,
-    stopped_at: Option<Instant>,
-}
-
-impl Default for Line {
-    fn default() -> Self {
-        Self {
-            armed: true,
-            over_since: None,
-            stopped_at: None,
-        }
-    }
+    /// When the last stop was made, and what was measured then.
+    stopped: Option<(Instant, u64)>,
 }
 
 impl Line {
     /// Whether to stop a merge now, `anon` measured, `leaving` saying that a
-    /// stopped build still runs.
-    fn due(&mut self, of: &HardLine, anon: u64, leaving: bool, now: Instant) -> bool {
+    /// stopped build still runs. At or past the line: at once, unless the
+    /// last stop was less than a settle ago, or three while a stopped build
+    /// runs, and memory has not climbed by [`HardLine::rise`] since it.
+    fn due(&self, of: &HardLine, anon: u64, leaving: bool, now: Instant) -> bool {
         if anon < of.at {
-            self.over_since = None;
             return false;
         }
-        let over_since = *self.over_since.get_or_insert(now);
-        if let Some(stopped_at) = self.stopped_at {
-            let since = now.saturating_duration_since(stopped_at);
-            let waits = match leaving {
-                true => of.settle.saturating_mul(LEAVING_AT_MOST),
-                false => of.settle,
-            };
-            if since < waits {
-                return false;
-            }
-        }
-        self.armed || now.saturating_duration_since(over_since) >= of.settle
+        let Some((at, measured)) = self.stopped else {
+            return true;
+        };
+        let waits = match leaving {
+            true => of.settle.saturating_mul(LEAVING_AT_MOST),
+            false => of.settle,
+        };
+        now.saturating_duration_since(at) >= waits
+            || anon >= measured.saturating_add(of.rise.max(1))
     }
 
-    fn stopped(&mut self, _anon: u64, now: Instant) {
-        self.armed = false;
-        self.over_since = Some(now);
-        self.stopped_at = Some(now);
+    fn stopped(&mut self, anon: u64, now: Instant) {
+        self.stopped = Some((now, anon));
     }
 }
 
@@ -101,6 +86,8 @@ pub(crate) struct Watch {
     line: Mutex<Line>,
     pub(crate) stops: AtomicU64,
     pub(crate) let_go: AtomicU64,
+    /// The leases of the tenants let go at the line, on their way back.
+    releasing: Mutex<JoinSet<()>>,
 }
 
 impl Node {
@@ -226,7 +213,18 @@ impl Inner {
         let lease = tenant.work.writer.lease().clone();
         drop(tenant);
         let inner = self.clone();
-        tokio::spawn(async move { inner.release(&lease).await });
+        let mut releasing = self.hard_line.releasing.lock().expect("releasing lock");
+        while releasing.try_join_next().is_some() {}
+        releasing.spawn(async move { inner.release(&lease).await });
+    }
+
+    /// Wait for the leases of tenants let go at the line to be given back,
+    /// each bounded as any release is. For a node shutting down, which lets
+    /// none go there from now on.
+    pub(crate) async fn released_at_the_line(&self) {
+        let releasing =
+            std::mem::take(&mut *self.hard_line.releasing.lock().expect("releasing lock"));
+        releasing.join_all().await;
     }
 }
 

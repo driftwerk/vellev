@@ -2252,7 +2252,8 @@ pub struct Merges {
 
 /// How many merges losing a hold on a tenant has stopped, or cut off with
 /// their task past where a stop ends them, since the node started, by why
-/// the hold was lost: a sweep let the tenant go, its lease was lost or its
+/// the hold was lost, the hard line's stops among `let_go` whether or not the
+/// tenant went: a sweep let the tenant go, its lease was lost or its
 /// writer can write no more, it was dropped, or the node shut down. A merge
 /// cut off in its commit may have landed all the same, and is counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2263,15 +2264,17 @@ pub struct MergesStopped {
     pub shutdown: u64,
 }
 
-/// How many tenants sweeps have let go: those idle for
-/// [`Settings::tenant_idle`], and those let go for the memory budget.
+/// How many tenants have been let go: by sweeps, those idle for
+/// [`Settings::tenant_idle`] and those for the memory budget; and by the hard
+/// line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LetGo {
     pub idle: u64,
     pub for_budget: u64,
     /// Let-go flushes not made or not known to have landed: cut or not
     /// reached by the sweep's deadline, cut in the commit, or with the
-    /// writer already closed. Their rows replay unless that commit landed.
+    /// writer already closed; and those not made at the hard line. Their rows
+    /// replay unless that commit landed.
     pub flushes_skipped: u64,
     /// How many tenants the hard line let go.
     pub for_hard_line: u64,
@@ -3059,6 +3062,7 @@ impl Node {
         });
         let sent = join_all(releasing).await.into_iter().flatten();
         warn_unsent(sent, "shutdown's");
+        self.0.released_at_the_line().await;
         if let Err(error) = self.0.coordinator.depart(&self.0.settings.node).await {
             tracing::warn!(%error, "the node could not take itself off the register");
         }
@@ -3196,8 +3200,8 @@ impl Inner {
                 );
             }
         }
-        // Held no longer than chosen among, so that what looks for a tenant
-        // nothing holds, as the hard line does, finds it while this flushes.
+        // Dropped before the flushes, so that the hard line finds these
+        // tenants held by nothing else while this flushes.
         let going = taken.going;
         drop(taken.kept);
         drop((idle, older));
