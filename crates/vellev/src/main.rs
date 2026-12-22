@@ -346,6 +346,10 @@ async fn main() -> Result<ExitCode> {
             let app = App::new(config.keys()?, limits)
                 .trusting(trusted)
                 .running_on(&GLOBAL);
+            let app = match &config.cache_dir {
+                Some(dir) => app.watching_cache(dir),
+                None => app,
+            };
             let listener = TcpListener::bind(listen).await?;
             tracing::info!(%listen, version = env!("CARGO_PKG_VERSION"), "vellev listening");
             let port = listener.local_addr()?.port();

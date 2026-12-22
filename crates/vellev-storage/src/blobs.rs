@@ -2534,6 +2534,16 @@ fn take_away(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether `path` is a finished entry of the cache: not a file still being
+/// written, and not a spill, which a merge makes in the directory and drops.
+#[doc(hidden)]
+pub fn is_cache_entry(path: &Path) -> bool {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    !extension.is_some_and(|extension| {
+        extension.starts_with(PARTIAL_MARK) || extension == SPILL_EXTENSION
+    })
+}
+
 /// Delete every file under `dir` left part written [`PARTIAL_STALE`] ago
 /// or more, and every spill nobody holds, however new, returning how many. A
 /// file or directory that cannot be read, or goes meanwhile, is passed over.
