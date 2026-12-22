@@ -1434,10 +1434,11 @@ Every operation only an admin key may do (the tenants and their keys, restore
 points, the restore window, restoring and backing up) is written to the node's log as one JSON
 line with the target `audit`, by the node that received the request,
 from its answer: so a refusal is written as well as a success. A request the
-node never answers (the client went, the node cut it off while handing over, a
-handler failed) is written as `cancelled`, as it may have been done. One the
-node turns away while it is stopping, before it is taken on, is not written:
-nothing was done.
+node never answers (the client went, or a handler failed) is written as
+`cancelled` with status 0, as it may have been done; one the node cut off
+while handing over is written with the status of the `uncertain` answer it was
+given. One the node turns away while it is stopping, before it is taken on, is
+not written: nothing was done.
 
 | field | holds |
 |---|---|
