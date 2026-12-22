@@ -17,6 +17,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use vellev_api::IDENTITY;
+use vellev_core::TenantId;
 
 const OTHER_OBJECT: u64 = 7;
 
@@ -327,32 +328,65 @@ async fn diary(signer: &Signer) -> (Served, String) {
     (served, issued["key"].as_str().unwrap().to_string())
 }
 
-/// Each way of asking a read for bob's entry: as it is, and by every filter
-/// that names it or would widen what is allowed.
-fn askings(rest: &str) -> Vec<Option<Value>> {
+/// Each way of asking a read for bob's entry, as it is and by every filter
+/// that names it or would widen what is allowed, and whether ada's own
+/// entry passes that filter too. Bob's passes every one.
+fn askings(rest: &str) -> Vec<(Option<Value>, bool)> {
     let base = match rest {
         "/list" => json!({ "limit": 10 }),
         "/nearest" => json!({ "vector": [1.0, 0.0], "limit": 10 }),
         "/keyword" => json!({ "text": SECRET, "limit": 10 }),
         "/hybrid" => json!({ "text": SECRET, "vector": [1.0, 0.0], "limit": 10 }),
         "/count" => json!({}),
-        _ => return vec![None],
+        _ => return vec![(None, true)],
     };
     let bobs = json!({ "eq": { "property": "owner", "value": "bob" } });
     let filters = [
-        bobs.clone(),
-        json!({ "or": [bobs.clone(), { "not": bobs.clone() }] }),
-        json!({ "not": { "eq": { "property": "owner", "value": "nobody" } } }),
-        json!({ "eq": { "property": "visibility", "value": "team:ops" } }),
+        (bobs.clone(), false),
+        (
+            json!({ "or": [bobs.clone(), { "not": bobs.clone() }] }),
+            true,
+        ),
+        (
+            json!({ "not": { "eq": { "property": "owner", "value": "nobody" } } }),
+            true,
+        ),
+        (
+            json!({ "eq": { "property": "visibility", "value": "team:ops" } }),
+            false,
+        ),
     ];
-    std::iter::once(base.clone())
-        .chain(filters.into_iter().map(|filter| {
+    std::iter::once((Some(base.clone()), true))
+        .chain(filters.into_iter().map(|(filter, adas)| {
             let mut asked = base.clone();
             asked["filter"] = filter;
-            asked
+            (Some(asked), adas)
         }))
-        .map(Some)
         .collect()
+}
+
+/// What a read answered with: how many it counted, or the ids it found.
+fn answered(rest: &str, body: &Value) -> Value {
+    let ids = |field: &str| {
+        let found = body[field]
+            .as_array()
+            .unwrap_or_else(|| panic!("no {field}: {body}"));
+        Value::Array(found.iter().map(|found| found["id"].clone()).collect())
+    };
+    match rest {
+        "/count" => body["count"].clone(),
+        "/list" => ids("objects"),
+        _ => ids("results"),
+    }
+}
+
+/// What a read must answer a person who may see one entry, `entry`, or
+/// none.
+fn only(rest: &str, entry: Option<u64>) -> Value {
+    match rest {
+        "/count" => json!(entry.iter().len()),
+        _ => json!(entry.into_iter().map(id).collect::<Vec<_>>()),
+    }
 }
 
 async fn read_diary(
@@ -371,58 +405,62 @@ async fn read_diary(
         .await
 }
 
-/// Whether an answer says anything of bob's entry.
-fn tells_of_bobs(rest: &str, body: &Value) -> bool {
-    match rest {
-        // Ada's own entry is one of those a count may come to.
-        "/count" => body["count"].as_u64().unwrap() > 1,
-        _ => {
-            let body = body.to_string();
-            body.contains(SECRET) || body.contains(&id(BOBS))
-        }
-    }
-}
-
 #[tokio::test]
 async fn every_read_of_a_ruled_collection_shows_a_person_nothing_of_anothers() {
     let signer = Signer::new("hub-1");
     let (served, key) = diary(&signer).await;
-    let nobody = None;
+    every_read_is_narrowed(&served, &key, &signer).await;
+    // And once the entries are read from a segment.
+    let acme = TenantId::new("acme").unwrap();
+    served
+        .node
+        .tenant(&acme)
+        .await
+        .unwrap()
+        .flush()
+        .await
+        .unwrap();
+    every_read_is_narrowed(&served, &key, &signer).await;
+}
+
+async fn every_read_is_narrowed(served: &Served, key: &str, signer: &Signer) {
     let ada = Some(signer.token("acme", "ada", &[], 300));
     // Teams that are not ops, among them ones that only look like it.
     let near = ["op", "opss", "OPS", "team:ops", " ops", "bob"];
     let ada_elsewhere = Some(signer.token("acme", "ada", &near, 300));
+    let callers = [(None, false), (ada, true), (ada_elsewhere, true)];
+    let bobs_readers = [
+        signer.token("acme", "carl", &["ops"], 300),
+        signer.token("acme", "bob", &[], 300),
+    ];
     for (method, rest) in READS_OF_OBJECTS {
-        for asked in askings(rest) {
-            for token in [&nobody, &ada, &ada_elsewhere] {
+        for (asked, adas_passes) in askings(rest) {
+            for (token, is_ada) in &callers {
                 let (status, body) =
-                    read_diary(&served, &key, method, rest, asked.clone(), token.as_deref()).await;
-                let expected = match rest {
-                    "/objects/{id}" => StatusCode::NOT_FOUND,
-                    _ => StatusCode::OK,
-                };
-                assert_eq!(status, expected, "{method} {rest} {asked:?}: {body}");
-                let told = match rest {
-                    // Names the id asked for, and says it is not there.
-                    "/objects/{id}" => body.to_string().contains(SECRET),
-                    _ => tells_of_bobs(rest, &body),
-                };
-                assert!(!told, "{method} {rest} {asked:?} {token:?}: {body}");
+                    read_diary(served, key, method, rest, asked.clone(), token.as_deref()).await;
+                let asking = format!("{method} {rest} {asked:?} {token:?}: {body}");
+                if rest == "/objects/{id}" {
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{asking}");
+                    assert!(!body.to_string().contains(SECRET), "{asking}");
+                    continue;
+                }
+                assert_eq!(status, StatusCode::OK, "{asking}");
+                // Ada's entry has none of the words bob's is searched by.
+                let adas = (*is_ada && adas_passes && rest != "/keyword").then_some(1);
+                assert_eq!(answered(rest, &body), only(rest, adas), "{asking}");
             }
-        }
-        // Each read does find the entry for those it is for, or the above
-        // shows nothing.
-        let shared = signer.token("acme", "carl", &["ops"], 300);
-        let owner = signer.token("acme", "bob", &[], 300);
-        for token in [shared, owner] {
-            let asked = askings(rest).swap_remove(0);
-            let (status, body) = read_diary(&served, &key, method, rest, asked, Some(&token)).await;
-            assert_eq!(status, StatusCode::OK, "{method} {rest}: {body}");
-            let found = match rest {
-                "/count" => body["count"] == json!(1),
-                _ => tells_of_bobs(rest, &body),
-            };
-            assert!(found, "{method} {rest}: {body}");
+            // Asked the same way by those it is for, bob's entry is found,
+            // or the above shows nothing.
+            for token in &bobs_readers {
+                let (status, body) =
+                    read_diary(served, key, method, rest, asked.clone(), Some(token)).await;
+                let asking = format!("{method} {rest} {asked:?}: {body}");
+                assert_eq!(status, StatusCode::OK, "{asking}");
+                match rest {
+                    "/objects/{id}" => assert!(body.to_string().contains(SECRET), "{asking}"),
+                    _ => assert_eq!(answered(rest, &body), only(rest, Some(BOBS)), "{asking}"),
+                }
+            }
         }
     }
 }
@@ -453,6 +491,12 @@ async fn every_read_refuses_a_token_that_is_expired_forged_or_anothers() {
     let signer = Signer::new("hub-1");
     let (served, key) = diary(&signer).await;
     let [unsigned, shared] = forged(&signer);
+    let good = signer.token("acme", "bob", &[], 300);
+    for (method, rest) in READS_OF_OBJECTS {
+        let (asked, _) = askings(rest).swap_remove(0);
+        let (status, body) = read_diary(&served, &key, method, rest, asked, Some(&good)).await;
+        assert_eq!(status, StatusCode::OK, "{method} {rest}: {body}");
+    }
     let tokens = [
         ("expired", signer.token("acme", "bob", &[], -120)),
         ("for another tenant", signer.token("beta", "bob", &[], 300)),
@@ -465,7 +509,7 @@ async fn every_read_refuses_a_token_that_is_expired_forged_or_anothers() {
     ];
     for (method, rest) in READS_OF_OBJECTS {
         for (why, token) in &tokens {
-            let asked = askings(rest).swap_remove(0);
+            let (asked, _) = askings(rest).swap_remove(0);
             let (status, body) = read_diary(&served, &key, method, rest, asked, Some(token)).await;
             assert_eq!(
                 status,
@@ -475,4 +519,54 @@ async fn every_read_refuses_a_token_that_is_expired_forged_or_anothers() {
             assert_eq!(code(&body), "unauthorized");
         }
     }
+}
+
+/// Every route under acme's own name, asked with beta's collection names and
+/// object ids, finds and changes nothing of beta's.
+#[tokio::test]
+async fn no_route_under_ones_own_tenant_reaches_anothers_names_or_ids() {
+    let (served, key) = walled().await;
+    let theirs = format!(
+        "/v1/tenants/beta/collections/notes/objects/{}",
+        id(OTHER_OBJECT)
+    );
+    let before = (
+        served.get("/v1/tenants/beta/collections").await,
+        served.get(&theirs).await,
+    );
+    let object = json!({ "properties": { "title": "acme's", "n": 2 }, "vector": [0.0, 1.0] });
+    let body = |method: &Method, template: &str| match template.rsplit('/').next().unwrap() {
+        "nearest" => Some(json!({ "vector": [1.0, 0.0], "limit": 10 })),
+        "keyword" => Some(json!({ "text": "beta", "limit": 10 })),
+        "hybrid" => Some(json!({ "text": "beta", "vector": [1.0, 0.0], "limit": 10 })),
+        "list" => Some(json!({ "limit": 10 })),
+        "count" => Some(json!({})),
+        "{id}" if *method == Method::PUT => Some(object.clone()),
+        "{id}" if *method == Method::PATCH => Some(json!({ "properties": { "n": 3 } })),
+        _ => None,
+    };
+    for collection in ["secret", "notes"] {
+        for (method, template) in operations() {
+            if !template.starts_with("/v1/tenants/{tenant}/collections/{collection}") {
+                continue;
+            }
+            // Acme's own collection is left in place for the rest.
+            if method == Method::DELETE && collection == "notes" && !template.ends_with("{id}") {
+                continue;
+            }
+            let path = concrete(&template, "acme", collection, &id(OTHER_OBJECT));
+            let (_, answer) = served
+                .call_as(Some(&key), method.clone(), &path, body(&method, &template))
+                .await;
+            assert!(
+                !answer.to_string().contains("beta's own"),
+                "{method} {path}: {answer}"
+            );
+        }
+    }
+    let after = (
+        served.get("/v1/tenants/beta/collections").await,
+        served.get(&theirs).await,
+    );
+    assert_eq!(before, after, "nothing of beta changed");
 }
