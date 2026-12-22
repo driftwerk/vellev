@@ -273,9 +273,12 @@ fn runs_of(key: &[char], view: &Decoded) -> Vec<std::ops::Range<usize>> {
     // How far back from each character the longest run ending there
     // goes.
     let mut back = vec![0usize; view.chars.len()];
+    // The pairs of a character of the view and one of the key set against
+    // each other, one for each time `alike` is asked: counted in tests.
+    let mut pairs = 0usize;
     for (at, c) in view.chars.iter().enumerate() {
-        crate::compared(key.len());
         for (of, k) in key.iter().enumerate() {
+            pairs += 1;
             here[of + 1] = match alike(*c, *k) {
                 true => before[of] + 1,
                 false => 0,
@@ -284,6 +287,7 @@ fn runs_of(key: &[char], view: &Decoded) -> Vec<std::ops::Range<usize>> {
         back[at] = here.iter().copied().max().unwrap_or_default();
         std::mem::swap(&mut before, &mut here);
     }
+    crate::compared(pairs);
     // Every character within a long enough run ending later is covered.
     let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
     let mut reach = 0;
@@ -1174,14 +1178,16 @@ mod tests {
         // looked through, and the characters set against the endpoint's
         // own key (DW-687: not a wall clock, which a loaded machine
         // fails). A pass over all of what was said that looks for nothing,
-        // such as counting its characters, is in neither; the code reads
-        // what is said past its start only for its length and the next
-        // character (`seen_whole`), and that is what these hold it to.
+        // such as counting its characters, is in neither, and nothing here
+        // holds the code to not making one: it reads what is said past
+        // its start only for its length and the next character
+        // (`seen_whole`), as it is written, and these hold every pass that
+        // looks for keys to the start alone.
         let unread_after_the_start = |said: &str, what: &str| {
             let compared_for = |text: &str| {
                 crate::COMPARED_HERE.with(|compared| compared.set(0));
-                let looked = looked(text);
-                (looked, crate::COMPARED_HERE.with(std::cell::Cell::get))
+                let counted = looked(text);
+                (counted, crate::COMPARED_HERE.with(std::cell::Cell::get))
             };
             let ((opening, bytes), compared) = compared_for(said);
             let ((_, of_the_start), compared_of_the_start) =
@@ -1196,7 +1202,7 @@ mod tests {
                 bytes <= (crate::KEYS.len() + 6) * LOOKED_THROUGH,
                 "{what}: {bytes} bytes were looked through"
             );
-            opening
+            (opening, compared)
         };
         // A key lying across where it is cut, however much is said after:
         // sixteen megabytes of it are looked through no further than none.
@@ -1208,12 +1214,15 @@ mod tests {
                 .replace("its-own-key-0123", "<redacted>");
             let cut: String = whole.chars().take(REFUSAL_CHARS).collect();
             let what = format!("with {kept} of the key before the cut");
-            assert_eq!(unread_after_the_start(&said, &what), cut, "{what}");
+            let (opening, compared) = unread_after_the_start(&said, &what);
+            assert_eq!(opening, cut, "{what}");
+            // Where there is a start to look at, it is set against the key.
+            assert!(compared > 0, "{what}: nothing was set against the key");
         }
         // Nor what is found over and over and is never a key.
         for never in ["ask-", "-sk-", " hf_", ".eyJ", "AKIA", " bearer ", "-key="] {
             let said = never.repeat(4 * 1024 * 1024 / never.len());
-            let opening = unread_after_the_start(&said, never);
+            let (opening, _) = unread_after_the_start(&said, never);
             assert!(opening.chars().count() <= REFUSAL_CHARS);
         }
         // What is said is cut where a character ends, wherever that is.
@@ -1231,11 +1240,14 @@ mod tests {
     /// each other one run at a time cost 1.45 seconds in a release build
     /// and 34 in a debug one. Counted, not timed (DW-687): each character
     /// of what was said, in each of the two views of it (as it reads and
-    /// as it was said), is set against each character of the key once.
+    /// as it was said), is set against each character of the key once, and
+    /// the pairs are counted where each is asked, in the inner loop.
     #[test]
     fn looking_for_the_own_key_costs_no_more_than_the_text_times_the_key() {
         for (key, said) in [
             ("a".repeat(1_000), "a".repeat(LOOKED_THROUGH)),
+            // Each `%41` reads as one character and is three as said.
+            ("a".repeat(1_000), "%41".repeat(LOOKED_THROUGH / 3)),
             (
                 format!("sk-{}", "x7".repeat(1_000)),
                 format!("{} and more", "x7".repeat(2_000)),
@@ -1247,7 +1259,8 @@ mod tests {
             let passed = http.opening(&said, true);
             let compared = crate::COMPARED_HERE.with(std::cell::Cell::get);
             // Of what is said as much as is looked through (all of it, at
-            // most LOOKED_THROUGH bytes, all one byte to a character here).
+            // most LOOKED_THROUGH bytes, one byte to a character as said
+            // in these cases: the bound would only be loose for others).
             let looked = said.chars().count().min(LOOKED_THROUGH);
             assert!(
                 compared <= 2 * looked * key.chars().count(),
