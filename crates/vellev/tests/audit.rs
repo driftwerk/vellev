@@ -12,13 +12,26 @@ use serde_json::{json, Value};
 use tracing_subscriber::fmt::MakeWriter;
 use vellev::audit::AdminLabel;
 
-/// What the process's log writes, line by line, while this is held.
+/// What the log writes on this thread, line by line, while the guard of
+/// [`capturing`] is held. One subscriber is set for the whole process and
+/// writes to the buffer of the thread that logs, so that tests running at
+/// once do not change what each other's callsites are interested in.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
-impl io::Write for Captured {
+thread_local! {
+    static HERE: std::cell::RefCell<Option<Captured>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Routed;
+
+impl io::Write for Routed {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        HERE.with(|here| {
+            if let Some(captured) = here.borrow().as_ref() {
+                captured.0.lock().unwrap().extend_from_slice(bytes);
+            }
+        });
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -26,10 +39,12 @@ impl io::Write for Captured {
     }
 }
 
-impl<'a> MakeWriter<'a> for Captured {
-    type Writer = Captured;
-    fn make_writer(&'a self) -> Captured {
-        self.clone()
+struct RoutedWriter;
+
+impl<'a> MakeWriter<'a> for RoutedWriter {
+    type Writer = Routed;
+    fn make_writer(&'a self) -> Routed {
+        Routed
     }
 }
 
@@ -53,16 +68,28 @@ impl Captured {
     }
 }
 
-/// Capture the log of this test's thread, which is the whole of a test on
-/// the default runtime: the node serves on it too.
-fn capturing() -> (Captured, tracing::subscriber::DefaultGuard) {
+/// Stops the capture of this thread's log when dropped.
+struct Capturing;
+
+impl Drop for Capturing {
+    fn drop(&mut self) {
+        HERE.with(|here| *here.borrow_mut() = None);
+    }
+}
+
+fn capturing() -> (Captured, Capturing) {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(RoutedWriter)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("no other subscriber");
+    });
     let captured = Captured::default();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_writer(captured.clone())
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    (captured, tracing::subscriber::set_default(subscriber))
+    HERE.with(|here| *here.borrow_mut() = Some(captured.clone()));
+    (captured, Capturing)
 }
 
 fn is_uuid(text: &Value) -> bool {
@@ -258,7 +285,13 @@ async fn no_event_holds_a_key_a_bearer_string_or_a_body() {
 #[tokio::test]
 async fn a_request_with_no_key_is_counted_and_logged_at_most_once_a_second_with_the_number_skipped()
 {
-    let served = Served::new().await;
+    let cluster = Cluster::new();
+    let served = cluster
+        .serve_made(
+            |settings| settings,
+            |app| app.reporting_unaccounted_every(std::time::Duration::from_secs(3600)),
+        )
+        .await;
     let (captured, _guard) = capturing();
     for _ in 0..5 {
         let (status, _) = served.call_as(None, Method::GET, "/v1/tenants", None).await;
@@ -346,4 +379,24 @@ async fn the_exposition_has_the_counters_of_requests_with_no_key_or_a_wrong_one_
         sample(&text, "vellev_unknown_key_requests_total", &[]),
         Some(0.0)
     );
+}
+
+#[tokio::test]
+async fn the_tenant_is_the_one_the_route_acts_on_and_never_longer_text() {
+    let served = Served::new().await;
+    let (captured, _guard) = capturing();
+    // `%63` is `c`: the route acts on `acme`.
+    served.call(Method::PUT, "/v1/tenants/a%63me", None).await;
+    let long = "x".repeat(5_000);
+    served
+        .call(Method::PUT, &format!("/v1/tenants/{long}"), None)
+        .await;
+    served.call(Method::PUT, "/v1/tenants/A%20b", None).await;
+    let tenants: Vec<String> = captured
+        .audit()
+        .iter()
+        .map(|event| event["tenant"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(tenants, ["acme", "invalid", "invalid"]);
+    assert!(captured.text().len() < 3_000, "a long path in the log");
 }

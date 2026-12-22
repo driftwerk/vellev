@@ -213,6 +213,16 @@ impl App {
         }
     }
 
+    /// Write of requests that no one is accountable for (no key, a key that
+    /// is nobody's) at most once in `every`.
+    pub fn reporting_unaccounted_every(self, every: Duration) -> Self {
+        let memory = Sources {
+            audit_limiter: Arc::new(audit::Limiter::new(every)),
+            ..self.memory.clone()
+        };
+        Self { memory, ..self }
+    }
+
     /// Trust identity tokens signed by `keys`.
     pub fn trusting(self, keys: IdentityKeys) -> Self {
         Self {
@@ -536,6 +546,8 @@ async fn authorized(
         request.extensions_mut().insert(Caller::Admin(label));
         return Ok(next.run(request).await);
     }
+    // If the node cannot say whose key it is, it is not known to be anyone's.
+    tell(Actor::Undetermined);
     let Some(reaches) = metrics::timed(Stage::Auth, app.node()?.key_tenant(presented)).await?
     else {
         tell(Actor::Unknown);
@@ -585,23 +597,132 @@ const AUDIT_ID: &str = "x-vellev-audit-id";
 /// The header a client may name a request by.
 const REQUEST: &str = "x-vellev-request";
 
+/// What the layer that audits knows of a request, until it ends: written
+/// down when it is answered or, if the answer is never made (the client
+/// went, the node cut the request off, a handler panicked), as it is
+/// dropped, so that an operation that may have been done is not left out.
+struct Audit {
+    app: App,
+    slot: ActorSlot,
+    route: Option<String>,
+    method: Method,
+    tenant: String,
+    request_id: Uuid,
+    done: bool,
+}
+
+/// What a request's end comes to, for the audit.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Nothing is written or counted.
+    Nothing,
+    /// A request with no key, to be counted.
+    Unauthenticated,
+    /// A request with a key that is nobody's, to be counted.
+    UnknownKey,
+    /// An admin operation, to be written: its actor, its outcome and the
+    /// status behind it.
+    Event {
+        actor: Actor,
+        outcome: &'static str,
+        status: u16,
+    },
+}
+
+impl Audit {
+    /// What `status` of the answer, or none if it was never made, comes to.
+    fn verdict(&self, status: Option<u16>) -> Verdict {
+        let accountable = self
+            .route
+            .as_deref()
+            .is_some_and(|route| ADMIN_ONLY.contains(&route));
+        match (self.slot.get(), status) {
+            (None, Some(_)) => Verdict::Unauthenticated,
+            (Some(Actor::Unknown), Some(_)) => Verdict::UnknownKey,
+            (Some(Actor::Undetermined) | None, _) | (Some(Actor::Unknown), None) => {
+                Verdict::Nothing
+            }
+            (Some(actor), status) if accountable => Verdict::Event {
+                actor,
+                outcome: status.map_or("cancelled", audit::outcome),
+                status: status.unwrap_or(0),
+            },
+            (Some(_), _) => Verdict::Nothing,
+        }
+    }
+
+    /// Note how the request ended: `status` of its answer, or none if it
+    /// was never answered.
+    fn settle(&mut self, status: Option<u16>) {
+        self.done = true;
+        let counted = |counter: &AtomicU64, kind: &str| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            if let Some(skipped) = self.app.memory.audit_limiter.allow(Instant::now()) {
+                tracing::warn!(target: "probe", kind, skipped, "a request with no usable key");
+            }
+        };
+        match self.verdict(status) {
+            Verdict::Nothing => {}
+            Verdict::Unauthenticated => counted(&self.app.memory.audit.unauthenticated, "no key"),
+            Verdict::UnknownKey => counted(&self.app.memory.audit.unknown_key, "unknown key"),
+            Verdict::Event {
+                actor,
+                outcome,
+                status,
+            } => tracing::info!(
+                target: "audit",
+                %actor,
+                action = self.route.as_deref().unwrap_or(""),
+                method = %self.method,
+                tenant = %self.tenant,
+                outcome,
+                status,
+                request_id = %self.request_id,
+                "admin operation"
+            ),
+        }
+    }
+}
+
+impl Drop for Audit {
+    fn drop(&mut self) {
+        if !self.done {
+            self.settle(None);
+        }
+    }
+}
+
 /// Write down what an admin operation was, who asked and how it ended, once
 /// each, at the node that received it: read from the answer, so that no
 /// route can leave it out and a refusal is written as well as a success.
 /// A request with no key, or a key that is nobody's, is no one's act: it
 /// is counted and written of at most once a second.
-async fn audited(Shared(app): Shared<App>, mut request: Request, next: Next) -> Response {
+async fn audited(Shared(app): Shared<App>, request: Request, next: Next) -> Response {
     let slot = ActorSlot::default();
-    request.extensions_mut().insert(slot.clone());
-    let route = request
-        .extensions()
+    let (mut parts, body) = request.into_parts();
+    parts.extensions.insert(slot.clone());
+    let route = parts
+        .extensions
         .get::<MatchedPath>()
         .map(|route| route.as_str().to_string());
-    let method = request.method().clone();
-    let tenant = audit::tenant_named(request.uri().path()).to_string();
-    let headers = request.headers().clone();
+    // The tenant as the router read it, which is what the route acts on,
+    // and only if it is one that can exist: what is written is bounded.
+    let tenant = RawPathParams::from_request_parts(&mut parts, &app)
+        .await
+        .ok()
+        .and_then(|params| {
+            params
+                .iter()
+                .find(|(name, _)| *name == "tenant")
+                .map(|(_, tenant)| tenant.to_string())
+        })
+        .map_or(String::new(), |tenant| match TenantId::new(&tenant) {
+            Ok(tenant) => tenant.to_string(),
+            Err(_) => "invalid".to_string(),
+        });
     let named = |name: &str| {
-        headers
+        parts
+            .headers
             .get(name)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| Uuid::try_parse(value).ok())
@@ -610,35 +731,19 @@ async fn audited(Shared(app): Shared<App>, mut request: Request, next: Next) -> 
         .or_else(|| named(AUDIT_ID))
         .unwrap_or_else(Uuid::new_v4);
     if let Ok(value) = HeaderValue::from_str(&request_id.to_string()) {
-        request.headers_mut().insert(AUDIT_ID, value);
+        parts.headers.insert(AUDIT_ID, value);
     }
-    let response = next.run(request).await;
-    let status = response.status().as_u16();
-    let accountable = route
-        .as_deref()
-        .is_some_and(|route| ADMIN_ONLY.contains(&route));
-    let counted = |counter: &AtomicU64, kind: &str| {
-        counter.fetch_add(1, Ordering::Relaxed);
-        if let Some(skipped) = app.memory.audit_limiter.allow(Instant::now()) {
-            tracing::warn!(target: "probe", kind, skipped, "a request with no usable key");
-        }
+    let mut audit = Audit {
+        app,
+        slot,
+        route,
+        method: parts.method.clone(),
+        tenant,
+        request_id,
+        done: false,
     };
-    match slot.get() {
-        None => counted(&app.memory.audit.unauthenticated, "no key"),
-        Some(Actor::Unknown) => counted(&app.memory.audit.unknown_key, "unknown key"),
-        Some(actor) if accountable => tracing::info!(
-            target: "audit",
-            %actor,
-            action = route.as_deref().unwrap_or(""),
-            method = %method,
-            %tenant,
-            outcome = audit::outcome(status),
-            status,
-            %request_id,
-            "admin operation"
-        ),
-        Some(_) => {}
-    }
+    let response = next.run(Request::from_parts(parts, body)).await;
+    audit.settle(Some(response.status().as_u16()));
     response
 }
 
@@ -881,8 +986,8 @@ pub fn router(app: App) -> Router {
                 .route_layer(from_fn_with_state(app.clone(), forwarded))
                 .route_layer(from_fn_with_state(app.clone(), served))
                 .route_layer(from_fn_with_state(app.clone(), authorized))
-                .route_layer(from_fn_with_state(app.clone(), audited))
                 .route_layer(from_fn_with_state(app.clone(), admitting))
+                .route_layer(from_fn_with_state(app.clone(), audited))
                 .route_layer(from_fn_with_state(app.clone(), metrics::timing)),
         )
         .route("/health/live", get(live))
@@ -1038,6 +1143,78 @@ async fn unless<T>(hurried: impl Future<Output = ()>, wait: impl Future<Output =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn audit_of(app: App, actor: Option<Actor>, route: &str) -> Audit {
+        let slot = ActorSlot::default();
+        actor.into_iter().for_each(|actor| slot.set(actor));
+        Audit {
+            app,
+            slot,
+            route: Some(route.to_string()),
+            method: Method::POST,
+            tenant: "acme".into(),
+            request_id: Uuid::nil(),
+            done: false,
+        }
+    }
+
+    #[test]
+    fn what_a_request_comes_to_is_read_from_its_actor_its_route_and_whether_it_was_answered() {
+        let admin = Actor::Admin(AdminLabel::unnamed(1));
+        let event = |outcome, status| Verdict::Event {
+            actor: admin.clone(),
+            outcome,
+            status,
+        };
+        let on = |actor: Option<Actor>, route: &str| audit_of(app(), actor, route);
+        let restore = ADMIN_ONLY[6];
+        assert_eq!(
+            on(Some(admin.clone()), restore).verdict(Some(204)),
+            event("ok", 204)
+        );
+        assert_eq!(
+            on(Some(admin.clone()), restore).verdict(Some(404)),
+            event("not_found", 404)
+        );
+        // Never answered: it may have been done, so it is written.
+        assert_eq!(
+            on(Some(admin.clone()), restore).verdict(None),
+            event("cancelled", 0)
+        );
+        // Not an admin route, or no actor, or not known whose: nothing.
+        assert_eq!(
+            on(Some(admin.clone()), "/v1/limits").verdict(Some(200)),
+            Verdict::Nothing
+        );
+        assert_eq!(on(None, restore).verdict(None), Verdict::Nothing);
+        assert_eq!(
+            on(Some(Actor::Undetermined), restore).verdict(Some(503)),
+            Verdict::Nothing
+        );
+        assert_eq!(
+            on(Some(Actor::Unknown), restore).verdict(None),
+            Verdict::Nothing
+        );
+        // Requests no one is accountable for are counted, once answered.
+        assert_eq!(
+            on(None, restore).verdict(Some(401)),
+            Verdict::Unauthenticated
+        );
+        assert_eq!(
+            on(Some(Actor::Unknown), restore).verdict(Some(401)),
+            Verdict::UnknownKey
+        );
+        // A tenant's key refused on an admin route is an event.
+        let tenant = Actor::Tenant(TenantId::new("acme").unwrap());
+        assert_eq!(
+            on(Some(tenant.clone()), restore).verdict(Some(403)),
+            Verdict::Event {
+                actor: tenant,
+                outcome: "forbidden",
+                status: 403
+            }
+        );
+    }
 
     fn app() -> App {
         let limits = Limits {

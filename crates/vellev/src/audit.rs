@@ -99,6 +99,9 @@ pub enum Actor {
     Tenant(vellev_core::TenantId),
     /// A key that is no admin's and no tenant's.
     Unknown,
+    /// A key the node could not say whose it is (it was not ready, or its
+    /// coordinator did not answer): counted as neither.
+    Undetermined,
 }
 
 impl std::fmt::Display for Actor {
@@ -107,6 +110,7 @@ impl std::fmt::Display for Actor {
             Self::Admin(label) => label.fmt(f),
             Self::Tenant(tenant) => write!(f, "tenant:{tenant}"),
             Self::Unknown => f.write_str("unknown"),
+            Self::Undetermined => f.write_str("undetermined"),
         }
     }
 }
@@ -142,14 +146,6 @@ pub fn outcome(status: u16) -> &'static str {
         400..=499 => "refused",
         _ => "error",
     }
-}
-
-/// The tenant an admin route's path names, or none for the routes of
-/// tenants as a whole.
-pub fn tenant_named(path: &str) -> &str {
-    path.strip_prefix("/v1/tenants/")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("")
 }
 
 /// How many requests of the kinds that are no audit event the node has met.
@@ -296,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn outcomes_and_tenants_are_read_from_the_status_and_the_path() {
+    fn outcomes_are_read_from_the_status() {
         assert_eq!(
             [200, 204, 401, 403, 404, 409, 429, 500, 503].map(outcome),
             [
@@ -311,8 +307,5 @@ mod tests {
                 "error"
             ]
         );
-        assert_eq!(tenant_named("/v1/tenants"), "");
-        assert_eq!(tenant_named("/v1/tenants/acme"), "acme");
-        assert_eq!(tenant_named("/v1/tenants/acme/keys/x"), "acme");
     }
 }

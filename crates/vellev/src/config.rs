@@ -514,7 +514,18 @@ impl Config {
     /// What each of [`Self::keys`] is called in the audit log, or why the
     /// names given cannot be used.
     pub fn admin_labels(&self) -> Result<Vec<crate::audit::AdminLabel>> {
-        crate::audit::labels(&self.api_key_names, self.keys()?.len())
+        let keys = self.keys()?;
+        // A key put where a name belongs would be written to the log as
+        // the actor: refused, by place and not by content.
+        for (place, name) in self.api_key_names.iter().enumerate() {
+            if keys.iter().any(|key| key == name.trim()) {
+                bail!(
+                    "admin key name {} is an admin key: names are labels for the audit log, and must not hold a key",
+                    place + 1
+                );
+            }
+        }
+        crate::audit::labels(&self.api_key_names, keys.len())
     }
 
     fn embedding_keys(&self) -> Result<HashMap<String, String>> {
@@ -774,6 +785,21 @@ pub(crate) mod tests {
         );
         let two = super::tests::config(&["--api-keys", "k1", "--api-key-names", "a,b"]);
         assert!(two.admin_labels().is_err());
+    }
+
+    #[test]
+    fn a_key_given_as_a_name_is_refused_without_being_repeated() {
+        let config = config(&[
+            "--api-keys",
+            "abcdef0123456789,k2",
+            "--api-key-names",
+            "ops,abcdef0123456789",
+        ]);
+        let said = config.admin_labels().unwrap_err().to_string();
+        assert!(
+            said.contains("name 2") && !said.contains("abcdef"),
+            "{said}"
+        );
     }
 
     #[test]

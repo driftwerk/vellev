@@ -1431,27 +1431,31 @@ OBJECTS=1000000 cargo run --release -p vellev-storage --example vector_scale  # 
 ## Audit log
 
 Every operation only an admin key may do (the tenants and their keys, restore
-points, restoring and backing up) is written to the node's log as one JSON
+points, the restore window, restoring and backing up) is written to the node's log as one JSON
 line with the target `audit`, by the node that received the request,
-from its answer: so a refusal is written as well as a success.
+from its answer: so a refusal is written as well as a success. A request the
+node never answers (the client went, the node cut it off while handing over, a
+handler failed) is written as `cancelled`, as it may have been done. One the
+node turns away while it is stopping, before it is taken on, is not written:
+nothing was done.
 
 | field | holds |
 |---|---|
-| `actor` | the admin key's name (`VELLEV_API_KEY_NAMES`), or `admin-N` for the Nth key in `VELLEV_API_KEYS` with none; `tenant:<id>` for a tenant's key refused on an admin route |
+| `actor` | the admin key's name (`VELLEV_API_KEY_NAMES`), or `admin-N` for the Nth key in `VELLEV_API_KEYS` (blank entries not counted) with none; `tenant:<id>` for a tenant's key refused on an admin route |
 | `action`, `method` | the route as written in the API's description, and the HTTP method |
-| `tenant` | the tenant the path names, empty for the routes of tenants as a whole |
-| `outcome`, `status` | `ok`, `unauthorized`, `forbidden`, `not_found`, `refused` or `error`, and the status behind it |
-| `request_id` | the client's `x-vellev-request` if it sent one, else one the node made |
+| `tenant` | the tenant the route acts on (as the router read the path), `invalid` if that cannot be a tenant's name, empty for the routes of tenants as a whole |
+| `outcome`, `status` | `ok`, `unauthorized`, `forbidden`, `not_found`, `refused`, `error` or `cancelled`, and the status behind it (0 for cancelled) |
+| `request_id` | the client's `x-vellev-request` if it sent a UUID, else one the node made; the client picks it, so it is a correlation id and not unique or trusted (a replayed request repeats it) |
 
 The log's own `timestamp` says when. A body, a search text, a key, a part of
 one and a hash of one are never written.
 
 Name each admin key: `VELLEV_API_KEY_NAMES=ops,ci` for `VELLEV_API_KEYS=k1,k2`,
-in the same order, each of at most 32 characters of `a-z`, `0-9`, `-` and `_`
+in the same order of the keys that are used (a blank entry in `VELLEV_API_KEYS` is not a key and takes no name), each of at most 32 characters of `a-z`, `0-9`, `-` and `_`
 and none the same; fewer names than keys leaves the rest `admin-N`. A bad or
 repeated name stops the node at start-up and the message says which place
 it is, not what it holds. Names are not secrets, so they are set as any other
-setting, with `--secrets-fd` as well. **An unnamed key's label is its place
+setting, with `--secrets-fd` as well (the pipe takes only the database URL and the keys). A name that is a key is refused. **An unnamed key's label is its place
 in the list, so it changes if the list is reordered**; name them.
 
 A restore for a tenant another node holds is sent on to it: both write an
