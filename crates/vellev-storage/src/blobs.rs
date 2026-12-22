@@ -3613,24 +3613,20 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_listing_that_goes_wrong_is_counted_as_a_list() {
-        let blobs = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
-        blobs
-            .list_within("a/", Duration::from_secs(3))
-            .await
-            .unwrap();
-        for fault in StoreFault::ALL {
-            assert_eq!(failed(StoreOp::List, fault), 0, "{fault:?}");
-        }
-        let silent = bounded(
-            StoreOp::List,
-            "a/",
-            Duration::from_millis(1),
-            std::future::pending::<object_store::Result<Option<()>>>(),
-        )
-        .await;
-        assert!(silent.is_err());
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_the_store_stalls_is_counted_as_a_list_timeout_by_list_within() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let slow = ThrottleConfig {
+            wait_list_per_call: Duration::from_secs(3600),
+            ..ThrottleConfig::default()
+        };
+        let blobs = ObjectBlobs::new(Arc::new(ThrottledStore::new(
+            object_store::memory::InMemory::new(),
+            slow,
+        )));
+        let listed = blobs.list_within("a/", Duration::from_secs(3)).await;
+        assert!(listed.is_err());
         assert_eq!(failed(StoreOp::List, StoreFault::Timeout), 1);
+        assert_eq!(failed(StoreOp::List, StoreFault::Other), 0);
     }
 }
