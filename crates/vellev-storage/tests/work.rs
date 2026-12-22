@@ -219,6 +219,60 @@ async fn a_clustered_segment_counts_the_rows_it_estimated_and_scores_fewer() {
     });
 }
 
+/// A search is exact, and nothing is lost to compare it against, only
+/// where no layer cut the rows it scored: `shortlisted` counts the layers
+/// that did, by their index or their codes.
+#[tokio::test]
+async fn a_search_says_whether_a_layer_shortlisted_the_rows_it_scored() {
+    let (_cluster, writer) = notes().await;
+    writer.partition().read(|state| {
+        assert_eq!(
+            searched(state, &Query::nearest(&EAST, 1)).shortlisted,
+            0,
+            "three rows are all scored"
+        );
+    });
+    writer.flush().await.unwrap();
+    writer.partition().read(|state| {
+        assert_eq!(searched(state, &Query::nearest(&EAST, 1)).shortlisted, 0);
+    });
+
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await.merging_with(Merging {
+        clustered_above: 4_000,
+        ..Merging::default()
+    });
+    let mut random = Random(11);
+    let mut batch = vec![create(NOTES)];
+    for object in 1..=6_000u128 {
+        let vector = random.vector(2);
+        batch.push(note(object, "fox", 0, Some([vector[0], vector[1]])));
+    }
+    writer.commit(batch).await.unwrap();
+    writer.flush().await.unwrap();
+    writer.partition().read(|state| {
+        let query = Query {
+            oversample: 4,
+            ..Query::nearest(&EAST, 10)
+        };
+        let work = searched(state, &query);
+        assert_eq!(work.shortlisted, 1, "the clustered segment: {work:?}");
+        let few = n_is(7);
+        let work = searched(
+            state,
+            &Query {
+                oversample: 4,
+                ..Query::nearest(&EAST, 10).filtered(&few)
+            },
+        );
+        assert_eq!(work.shortlisted, 0, "no row allowed: {work:?}");
+        let mut both = Work::default();
+        both.add(&searched(state, &query));
+        both.add(&searched(state, &query));
+        assert_eq!(both.shortlisted, 2, "adds up");
+    });
+}
+
 #[tokio::test]
 async fn the_keyword_leg_counts_each_posting_it_reads_exactly() {
     let (_cluster, writer) = notes().await;

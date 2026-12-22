@@ -33,6 +33,11 @@ pub struct Work {
     /// How many parts a vector search was split into on the read pool: 1
     /// unsplit, 0 where no vector search ran.
     pub split_parts: u64,
+    /// How many layers a vector search let their index or their codes cut
+    /// the rows to score down to a shortlist. Where it is 0, every allowed
+    /// live row of every layer was scored exactly, and the answer is the
+    /// exact one.
+    pub shortlisted: u64,
 }
 
 impl Work {
@@ -48,6 +53,7 @@ impl Work {
             filtered,
             allowed,
             split_parts,
+            shortlisted,
         } = other;
         self.exact_memtable += exact_memtable;
         self.coded_memtable += coded_memtable;
@@ -58,6 +64,7 @@ impl Work {
         self.filtered += filtered;
         self.allowed += allowed;
         self.split_parts = self.split_parts.max(*split_parts);
+        self.shortlisted += shortlisted;
     }
 
     /// The share of the rows a filter allowed, or `None` where no leg was
