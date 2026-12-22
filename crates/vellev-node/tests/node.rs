@@ -8118,6 +8118,7 @@ async fn a_backup_aborted_by_the_stop_leaves_no_upload_in_the_store() {
     let cluster = Cluster::new();
     let dir = tempfile::tempdir().unwrap();
     let local = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let aborts = vellev_storage::blobs::Aborts::default();
     let stalled = ThrottledStore::new(
         local,
         ThrottleConfig {
@@ -8133,6 +8134,7 @@ async fn a_backup_aborted_by_the_stop_leaves_no_upload_in_the_store() {
     ));
     let node = cluster.node_from(Settings {
         backups: Some(store),
+        aborts: aborts.clone(),
         backups_looked_for_every: Duration::from_millis(20),
         release_within: Duration::from_millis(300),
         request_bounds: RequestBounds {
@@ -8160,11 +8162,7 @@ async fn a_backup_aborted_by_the_stop_leaves_no_upload_in_the_store() {
     node.shutdown().await;
 
     assert_eq!(staged(), 0, "an upload's parts are left in the store");
-    assert_eq!(
-        vellev_storage::blobs::Aborts::process().pending(),
-        0,
-        "an abort is still on its way"
-    );
+    assert_eq!(aborts.pending(), 0, "an abort is still on its way");
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

@@ -479,7 +479,8 @@ impl Inner {
         // they are answered or given up.
         let releases = std::mem::take(&mut *self.releasing.lock().expect("releasing lock"));
         futures::future::join_all(releases).await;
-        vellev_storage::blobs::Aborts::process()
+        self.settings
+            .aborts
             .finished(self.settings.release_within)
             .await;
     }

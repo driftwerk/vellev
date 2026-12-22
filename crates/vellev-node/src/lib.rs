@@ -208,6 +208,9 @@ pub struct Settings {
     pub memory: Option<usize>,
     /// Where tenants are backed up to, if anywhere.
     pub backups: Option<Arc<dyn Blobs>>,
+    /// The aborts of uploads cut off that a stop waits for: those of the
+    /// stores of the process, unless the backup store was given others.
+    pub aborts: vellev_storage::blobs::Aborts,
     /// How often each tenant is backed up.
     pub backup_every: Duration,
     /// Whether the node looks for tenants due a backup of its own accord
@@ -367,6 +370,7 @@ impl Settings {
             writes_per_second: None,
             memory: None,
             backups: None,
+            aborts: vellev_storage::blobs::Aborts::process(),
             backup_every: Duration::from_secs(24 * 60 * 60),
             backups_scheduled: true,
             backups_kept: Duration::from_secs(35 * 24 * 60 * 60),
