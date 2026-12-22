@@ -1158,6 +1158,29 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_key_the_node_cannot_place_for_want_of_a_node_is_counted_as_neither_missing_nor_nobodys(
+    ) {
+        let app = app();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/tenants", listener.local_addr().unwrap());
+        let router = router(app.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let answer = reqwest::Client::new()
+            .get(&url)
+            .bearer_auth("some-tenant-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let counted = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        assert_eq!(counted(&app.memory.audit.unauthenticated), 0);
+        assert_eq!(counted(&app.memory.audit.unknown_key), 0);
+        // And one with no key at all is counted, as the control.
+        reqwest::Client::new().get(&url).send().await.unwrap();
+        assert_eq!(counted(&app.memory.audit.unauthenticated), 1);
+    }
+
     #[test]
     fn what_a_request_comes_to_is_read_from_its_actor_its_route_and_whether_it_was_answered() {
         let admin = Actor::Admin(AdminLabel::unnamed(1));
