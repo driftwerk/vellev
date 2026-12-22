@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 use vellev_api::{Change, Code, Content, CONSISTENCY};
 use vellev_client::{Client, Error, Options, Records};
 use vellev_core::{CollectionName, ObjectId, TenantId};
@@ -49,6 +50,8 @@ pub struct Workload {
     ledger: Arc<Mutex<Ledger>>,
     acked: Arc<BTreeMap<String, AtomicU64>>,
     stop: Arc<AtomicBool>,
+    /// Held shared by a writer for each write, and alone to have none.
+    gate: Arc<RwLock<()>>,
     writers: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -91,6 +94,7 @@ impl Workload {
                 .collect(),
         );
         let stop = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(RwLock::new(()));
         let mut writers = Vec::new();
         for (n, name) in tenants.iter().enumerate() {
             let tenant = client.tenant(&TenantId::new(name.as_str()).unwrap());
@@ -114,6 +118,7 @@ impl Workload {
                 ledger: ledger.clone(),
                 acked: acked.clone(),
                 stop: stop.clone(),
+                gate: gate.clone(),
             };
             let base = (n as u128 + 1) << 64;
             writers.push(tokio::spawn(writer.clone().owned(base)));
@@ -125,8 +130,14 @@ impl Workload {
             ledger,
             acked,
             stop,
+            gate,
             writers,
         }
+    }
+
+    /// Have no write under way, until what is answered is dropped.
+    pub async fn quiesced(&self) -> OwnedRwLockWriteGuard<()> {
+        self.gate.clone().write_owned().await
     }
 
     /// Writes acknowledged so far for `tenant`.
@@ -264,6 +275,7 @@ struct Writer {
     ledger: Arc<Mutex<Ledger>>,
     acked: Arc<BTreeMap<String, AtomicU64>>,
     stop: Arc<AtomicBool>,
+    gate: Arc<RwLock<()>>,
 }
 
 impl Writer {
@@ -309,6 +321,7 @@ impl Writer {
             if !self.going() {
                 return;
             }
+            let writing = self.gate.read().await;
             // Each id is written a few times, the last of them now and then
             // a delete.
             let (wrote, outcome) = match n % 12 == 0 {
@@ -324,6 +337,7 @@ impl Writer {
                 next += 1;
                 current = id(next);
             }
+            drop(writing);
             Self::pause().await;
         }
     }
@@ -349,6 +363,7 @@ impl Writer {
             if !self.going() {
                 return;
             }
+            let writing = self.gate.read().await;
             let first = base + 2 * n as u128;
             let ids = [id(first), id(first + 1)];
             let changes = ids
@@ -360,6 +375,7 @@ impl Writer {
             if outcome.is_ok() {
                 self.acknowledged();
             }
+            drop(writing);
             Self::pause().await;
         }
     }
@@ -368,6 +384,7 @@ impl Writer {
         let records = self.records();
         while self.going() {
             Self::pause().await;
+            let _writing = self.gate.read().await;
             let Ok(Some(found)) = records.get(counter_id()).await else {
                 continue;
             };
