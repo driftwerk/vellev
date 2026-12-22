@@ -3,7 +3,7 @@
 
 use std::net::TcpListener as Probe;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -20,9 +20,13 @@ pub enum State {
     Cut,
 }
 
+/// What stalls a link as it is about to pass, if anything.
+type Trap = Arc<Mutex<Option<Vec<u8>>>>;
+
 pub struct Link {
     pub address: String,
-    state: watch::Sender<State>,
+    state: Arc<watch::Sender<State>>,
+    trap: Trap,
     /// Pieces held while stalled, and connections closed for being cut.
     affected: Arc<AtomicU64>,
     accepting: tokio::task::JoinHandle<()>,
@@ -45,19 +49,24 @@ impl Link {
     pub async fn to(upstream: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let (state, watched) = watch::channel(State::Open);
+        let state = Arc::new(watch::Sender::new(State::Open));
+        let trap = Trap::default();
+        let (watched, stalls, trapped) = (state.clone(), state.clone(), trap.clone());
         let affected = Arc::new(AtomicU64::new(0));
         let (upstream, counted) = (upstream.to_string(), affected.clone());
         let accepting = tokio::spawn(async move {
             loop {
                 let near = accept(&listener).await;
-                let carried = carry(near, upstream.clone(), watched.clone(), counted.clone());
+                let sprung = Some((trapped.clone(), stalls.clone()));
+                let watched = watched.subscribe();
+                let carried = carry(near, upstream.clone(), watched, counted.clone(), sprung);
                 tokio::spawn(carried);
             }
         });
         Self {
             address,
             state,
+            trap,
             affected,
             accepting,
         }
@@ -65,6 +74,21 @@ impl Link {
 
     pub fn set(&self, state: State) {
         self.state.send_replace(state);
+    }
+
+    /// Stall as the first piece holding `needle` is about to go up, so that
+    /// what carries it is on the way and not delivered.
+    pub fn stall_at(&self, needle: &str) {
+        *self.trap.lock().unwrap() = Some(needle.as_bytes().to_vec());
+    }
+
+    /// Wait until the link has stalled.
+    pub async fn stalled(&self) {
+        let mut state = self.state.subscribe();
+        state
+            .wait_for(|state| *state == State::Stalled)
+            .await
+            .unwrap();
     }
 
     /// How much the link's faults have touched so far.
@@ -99,6 +123,7 @@ async fn carry(
     upstream: String,
     state: watch::Receiver<State>,
     affected: Arc<AtomicU64>,
+    sprung: Option<(Trap, Arc<watch::Sender<State>>)>,
 ) {
     if *state.borrow() == State::Cut {
         affected.fetch_add(1, Ordering::SeqCst);
@@ -111,8 +136,9 @@ async fn carry(
     let (from_far, to_far) = far.into_split();
     // Each way on its own, so that one side going away drops nothing still
     // held on its way to the other.
-    tokio::spawn(pump(from_near, to_far, state.clone(), affected.clone()));
-    tokio::spawn(pump(from_far, to_near, state, affected));
+    let up = pump(from_near, to_far, state.clone(), affected.clone(), sprung);
+    tokio::spawn(up);
+    tokio::spawn(pump(from_far, to_near, state, affected, None));
 }
 
 async fn pump(
@@ -120,6 +146,7 @@ async fn pump(
     mut to: OwnedWriteHalf,
     mut state: watch::Receiver<State>,
     affected: Arc<AtomicU64>,
+    sprung: Option<(Trap, Arc<watch::Sender<State>>)>,
 ) {
     let mut cut = state.clone();
     let carried = async {
@@ -128,6 +155,18 @@ async fn pump(
             let read = from.read(&mut buffer).await.unwrap_or(0);
             if read == 0 {
                 return;
+            }
+            if let Some((trap, stalls)) = &sprung {
+                let mut trap = trap.lock().unwrap();
+                let holds = |needle: &Vec<u8>| {
+                    buffer[..read]
+                        .windows(needle.len())
+                        .any(|piece| piece == needle)
+                };
+                if trap.as_ref().is_some_and(holds) {
+                    *trap = None;
+                    stalls.send_replace(State::Stalled);
+                }
             }
             if *state.borrow() == State::Stalled {
                 affected.fetch_add(1, Ordering::SeqCst);

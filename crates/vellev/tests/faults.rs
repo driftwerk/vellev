@@ -207,11 +207,14 @@ async fn inflict(
             restart(&mut nodes[at]).await;
         }
         Fault::LateCommit => {
-            let before = nodes[at].links.postgres.affected();
-            nodes[at].links.postgres.set(State::Stalled);
+            // Only a commit names one of the tenant's head files.
+            let link = &nodes[at].links.postgres;
+            link.stall_at(&format!("{tenant}/0/"));
+            tokio::time::timeout(RECOVERS_WITHIN, link.stalled())
+                .await
+                .expect("the holder commits");
             taken_from(shared, &nodes[at], workload, tenant, fault).await;
             let quiet = workload.quiesced().await;
-            assert!(nodes[at].links.postgres.affected() > before, "{fault:?}");
             nodes[at].links.postgres.set(State::Open);
             tokio::time::sleep(Duration::from_secs(2)).await;
             nodes.iter_mut().for_each(Node::kill);
