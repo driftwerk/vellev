@@ -19,7 +19,7 @@ limits="$1" base="$2" again="$3" head="$4" head_again="${5:-}"
 failed=0
 fail() { echo "FAIL: $*" >&2; failed=1; }
 
-mapfile -t cases < <(grep -v '^#' "$limits" | grep -v '^[[:space:]]*$' | cut -f1)
+mapfile -t cases < <(grep -Ev '^[[:space:]]*(#|$)' "$limits" | cut -f1)
 [ "${#cases[@]}" -gt 0 ] || { echo "FAIL: $limits names no case" >&2; exit 1; }
 
 dups="$(printf '%s\n' "${cases[@]}" | sort | uniq -d | tr '\n' ' ')"

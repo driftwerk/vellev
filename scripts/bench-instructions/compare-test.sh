@@ -98,6 +98,11 @@ bad() {
     failed=1
   fi
 }
+printf '  # an indented note\n\n# case\talpha\nalpha\t2\t1000000\nbeta\t5\t2000000\n' > "$work/noted.tsv"
+if ! "$here/compare.sh" "$work/noted.tsv" "$work/base" "$work/same" "$work/same" > /dev/null 2> "$work/err"; then
+  echo "an indented comment and a blank line in the limits are skipped: $(cat "$work/err")" >&2
+  failed=1
+fi
 bad '' 'names no case' "a limits file naming no case"
 bad 'alpha\t2\t1000000\nalpha\t2\t1000000\nbeta\t5\t2000000\n' 'twice' "a case named twice"
 bad 'alpha\tx\t1000000\nbeta\t5\t2000000\n' 'is not a number' "a limit that is not a number"

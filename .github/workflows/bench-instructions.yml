@@ -40,6 +40,7 @@ jobs:
         run: |
           scripts/bench-instructions/needed-test.sh
           scripts/bench-instructions/compare-test.sh
+          scripts/bench-instructions/limits-applied-test.sh
           python3 scripts/bench-instructions/own-test.py
       - name: Whether this change needs the gate
         id: changes
@@ -131,9 +132,10 @@ jobs:
           # The limits are the base's, so that a pull request cannot pass by
           # raising its own: a change to them takes hold in the next one.
           if git cat-file -e "$BASE:$limits" 2>/dev/null; then
-            git show "$BASE:$limits" > "$RUNNER_TEMP/limits.tsv"
-            if ! diff -q "$RUNNER_TEMP/limits.tsv" "$limits" > /dev/null; then
-              echo "This change edits limits.tsv; the base's limits are the ones applied." | tee -a "$GITHUB_STEP_SUMMARY"
+            git show "$BASE:$limits" > "$RUNNER_TEMP/base-limits.tsv"
+            scripts/bench-instructions/limits-applied.sh "$RUNNER_TEMP/base-limits.tsv" "$limits" > "$RUNNER_TEMP/limits.tsv"
+            if ! diff -q <(grep -Ev '^[[:space:]]*(#|$)' "$limits") "$RUNNER_TEMP/limits.tsv" > /dev/null; then
+              echo "This change edits limits.tsv; the base's limit applies to each case the base has." | tee -a "$GITHUB_STEP_SUMMARY"
             fi
             limits="$RUNNER_TEMP/limits.tsv"
           fi

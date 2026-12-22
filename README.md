@@ -1553,8 +1553,9 @@ request's head and on its base, one after the other on one runner
 (`.github/workflows/bench-instructions.yml`). A case may rise by the share
 `crates/vellev-storage/benches/limits.tsv` gives it, two per cent to begin
 with; raising that share is a visible change to that file, reviewed as any
-gate change; the limits applied are the base's, so a pull request cannot
-pass by raising its own. Only the instructions in the bench binary's own code
+gate change; the limit applied to a case the base has is the base's, so a pull
+request cannot pass by raising its own (the gate's scripts and workflow are
+the pull request's own, and a change to them runs the gate and is reviewed). Only the instructions in the bench binary's own code
 are counted: libc's memcpy and malloc vary with where a buffer lies, by up to
 a per cent of a search, so they are reported and not gated, and a change that
 costs only in libc (more allocation, more copying) is not caught by this gate.
