@@ -5129,6 +5129,8 @@ struct SlowStore {
     stalls: AtomicBool,
     /// How long each delete of a backup's complete record takes.
     deletes: std::sync::Mutex<Duration>,
+    /// How many writes have begun.
+    begun: AtomicUsize,
 }
 
 impl SlowStore {
@@ -5139,6 +5141,7 @@ impl SlowStore {
             file_reads: std::sync::Mutex::new(Duration::ZERO),
             stalls: AtomicBool::new(false),
             deletes: std::sync::Mutex::new(Duration::ZERO),
+            begun: AtomicUsize::new(0),
         }
     }
 }
@@ -5146,6 +5149,7 @@ impl SlowStore {
 #[async_trait]
 impl Blobs for SlowStore {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.begun.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.slowly).await;
         self.inner.put(key, bytes).await
     }
@@ -7976,6 +7980,46 @@ async fn a_node_backs_tenants_up_and_purges_those_removed_now_and_then_once_told
         tokio::time::sleep(often).await;
     }
     node.shutdown().await;
+}
+
+/// DW-688: a node told to stop while a scheduled backup is being written
+/// ended with the backup still running on a task nothing stopped, its
+/// claim held and its uploads cut off when the process went.
+#[tokio::test]
+async fn a_node_stopped_in_a_scheduled_backup_has_it_made_and_its_claim_let_go_by_the_time_it_has_stopped() {
+    let cluster = Cluster::new();
+    let often = Duration::from_millis(20);
+    let store = Arc::new(SlowStore::new(Duration::from_millis(150)));
+    let node = cluster.node_from(Settings {
+        backups: Some(store.clone()),
+        backups_looked_for_every: often,
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    noted(&node, 1, "fox").await;
+    cluster.clock.advance(hold());
+    node.backing_up();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while store.begun.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "no backup began");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    node.shutdown().await;
+
+    assert_eq!(
+        node.backups(&tenant("acme")).await.unwrap().len(),
+        1,
+        "the backup begun is made by the time the node has stopped"
+    );
+    let begun = store.begun.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        store.begun.load(Ordering::SeqCst),
+        begun,
+        "nothing is written once it has stopped"
+    );
+    assert!(unclaimed(&cluster.coordinator, &tenant("acme")).await);
 }
 
 #[tokio::test]
