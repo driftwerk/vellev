@@ -33,6 +33,7 @@ use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use vellev_node::Node;
+use vellev_storage::failures::{CoordinatorFault, CoordinatorOp, Failures, StoreFault, StoreOp};
 use vellev_storage::timings::{Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
 use vellev_storage::Work;
 
@@ -585,6 +586,34 @@ impl Collector for Counted {
         ] {
             ConstGauge::new(i64::try_from(count).unwrap_or(i64::MAX))
                 .encode(family.encode_family(&[("pool", pool)])?)?;
+        }
+        let failures = Failures::process();
+        let counter = ConstCounter::new(0u64);
+        let mut family = encoder.encode_descriptor(
+            "store_errors",
+            "Requests to the object store that failed, by what was asked and how: the store did not answer in time (timeout), the file was not there (missing, often a normal answer), or any other error",
+            None,
+            counter.metric_type(),
+        )?;
+        for op in StoreOp::ALL {
+            for fault in StoreFault::ALL {
+                ConstCounter::new(failures.store(op, fault)).encode(
+                    family.encode_family(&[("operation", op.name()), ("kind", fault.name())])?,
+                )?;
+            }
+        }
+        let mut family = encoder.encode_descriptor(
+            "coordinator_errors",
+            "Requests to the coordinator's database that failed in the database or the connection, by what was asked and how: no answer in time (timeout) or any other failure. A fenced lease or a refused commit is an answer, and is not counted",
+            None,
+            counter.metric_type(),
+        )?;
+        for op in CoordinatorOp::ALL {
+            for fault in CoordinatorFault::ALL {
+                ConstCounter::new(failures.coordinator(op, fault)).encode(
+                    family.encode_family(&[("operation", op.name()), ("kind", fault.name())])?,
+                )?;
+            }
         }
         self.memory(&mut encoder)?;
         let Some(node) = self.node.get() else {

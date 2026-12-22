@@ -9,6 +9,7 @@ mod column;
 pub mod coordinator;
 mod draft;
 mod error;
+pub mod failures;
 #[doc(hidden)]
 pub mod format;
 mod freed;
