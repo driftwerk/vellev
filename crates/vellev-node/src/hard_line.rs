@@ -51,7 +51,8 @@ impl HardLine {
 /// When the line acts, from what it was told of the memory and of its stops.
 #[derive(Debug, Default)]
 struct Line {
-    /// When the last stop was made, and what was measured then.
+    /// When the last stop was made, and the least measured since, the line
+    /// at the lowest.
     stopped: Option<(Instant, u64)>,
 }
 
@@ -60,19 +61,21 @@ impl Line {
     /// stopped build still runs. At or past the line: at once, unless the
     /// last stop was less than a settle ago, or three while a stopped build
     /// runs, and memory has not climbed by [`HardLine::rise`] since it.
-    fn due(&self, of: &HardLine, anon: u64, leaving: bool, now: Instant) -> bool {
+    fn due(&mut self, of: &HardLine, anon: u64, leaving: bool, now: Instant) -> bool {
+        if let Some((_, least)) = &mut self.stopped {
+            *least = (*least).min(anon.max(of.at));
+        }
         if anon < of.at {
             return false;
         }
-        let Some((at, measured)) = self.stopped else {
+        let Some((at, least)) = self.stopped else {
             return true;
         };
         let waits = match leaving {
             true => of.settle.saturating_mul(LEAVING_AT_MOST),
             false => of.settle,
         };
-        now.saturating_duration_since(at) >= waits
-            || anon >= measured.saturating_add(of.rise.max(1))
+        now.saturating_duration_since(at) >= waits || anon >= least.saturating_add(of.rise.max(1))
     }
 
     fn stopped(&mut self, anon: u64, now: Instant) {
@@ -138,7 +141,6 @@ impl Inner {
             return false;
         };
         state.stopped(anon, now);
-        drop(state);
         self.hard_line.stops.fetch_add(1, Ordering::Relaxed);
         self.merges_stopped.count(Lost::LetGo);
         tracing::warn!(
@@ -149,6 +151,8 @@ impl Inner {
         if let Some(taken) = taken {
             self.let_go_at_the_line(taken);
         }
+        // Held until here, so that a shutdown finds the release begun.
+        drop(state);
         true
     }
 
@@ -222,6 +226,7 @@ impl Inner {
     /// each bounded as any release is. For a node shutting down, which lets
     /// none go there from now on.
     pub(crate) async fn released_at_the_line(&self) {
+        drop(self.hard_line.line.lock().expect("hard line lock"));
         let releasing =
             std::mem::take(&mut *self.hard_line.releasing.lock().expect("releasing lock"));
         releasing.join_all().await;
@@ -315,7 +320,10 @@ mod tests {
         let (mut state, start) = (Line::default(), Instant::now());
         assert!(acts(&mut state, start, 0, 130));
         assert!(!acts(&mut state, start, 1, 60));
-        assert!(!acts(&mut state, start, 2, 104), "climbed from under the line");
+        assert!(
+            !acts(&mut state, start, 2, 104),
+            "climbed from under the line"
+        );
         assert!(acts(&mut state, start, 3, 105), "kept the stop's reading");
     }
 
