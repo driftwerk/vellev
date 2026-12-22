@@ -221,7 +221,7 @@ fn main() {
     let case = std::env::args().nth(1).unwrap_or_default();
     match case.as_str() {
         "--list" => return CASES.iter().for_each(|case| println!("{case}")),
-        "--kernel" => return println!("{}", vellev_index::vector::kernel_name()),
+        "--kernel" => return println!("{}", vellev_index::vector::scoring_way()),
         _ => {}
     }
     assert!(CASES.contains(&case.as_str()), "unknown case {case:?}");
