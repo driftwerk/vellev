@@ -159,6 +159,8 @@ async fn a_string_that_is_no_vector_is_refused_as_invalid_wherever_a_vector_goes
         ("too short", json!(one)),
         ("base64 in an array", json!([encode(&[1.0, 2.0])])),
         ("a number", json!(5)),
+        // An array value beyond f32's range is an infinity once read.
+        ("an array holding 1e39", json!([1e39, 0.0])),
     ] {
         let routes = [
             (
@@ -197,6 +199,11 @@ async fn a_string_that_is_no_vector_is_refused_as_invalid_wherever_a_vector_goes
 
 #[tokio::test]
 async fn an_unknown_field_beside_a_string_is_still_refused() {
+    // Two checks guard it, and this holds both: `deny_unknown_fields`, and
+    // `Strict`'s comparison of what was sent with what was understood, which
+    // must let a string through against the array it reads back as (the
+    // other tests in this file, which send strings and are answered, would
+    // fail if it did not) and still find the field that is not understood.
     let served = stocked().await;
     let (status, answer) = served
         .call(
@@ -247,6 +254,12 @@ async fn the_description_says_a_vector_is_an_array_of_numbers_or_a_base64_string
         .iter()
         .map(|one| one["type"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, ["array", "string"], "{vector}");
+    assert_eq!(kinds, ["array", "string", "null"], "{vector}");
+    assert!(vector["description"].is_string(), "{vector}");
+    // Still optional.
+    for schema in ["Content", "Changes", "Nearest", "Hybrid"] {
+        let required = described["components"]["schemas"][schema]["required"].to_string();
+        assert!(!required.contains("\"vector\""), "{schema}: {required}");
+    }
     assert_eq!(vector["oneOf"][1]["format"], "byte");
 }

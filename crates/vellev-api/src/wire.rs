@@ -159,7 +159,13 @@ pub fn vector_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema
             "Little-endian f32s, four bytes each, as standard base64 with padding.",
         ))
         .build();
-    OneOfBuilder::new().item(numbers).item(text).into()
+    let null = ObjectBuilder::new().schema_type(Type::Null).build();
+    OneOfBuilder::new()
+        .item(numbers)
+        .item(text)
+        .item(null)
+        .description(Some("A vector: an array of numbers, or a string of base64 (see the format). Left out or null, none is given."))
+        .into()
 }
 
 #[cfg(test)]
