@@ -151,10 +151,11 @@ pub struct FieldShape {
     pub postings: usize,
     /// The sketch of its tokens.
     pub vocabulary: Vocabulary,
-    /// How many words its rows hold between them, and about how many bytes
-    /// they make tokenized.
-    pub words: u64,
+    /// About how many bytes its rows make tokenized.
     pub held: usize,
+    /// How many of its [`Self::holders`] each row is, by row number: the
+    /// different tokens it holds, up to the most a `u16` says.
+    pub per_row: Vec<u16>,
 }
 
 /// The least a token's postings hold: a vector's first allocation is of
@@ -424,10 +425,18 @@ impl TextIndex {
             };
             let mut postings = field.rows.capacity() * 4 + field.lengths.capacity() * 4;
             let mut held = 0;
+            let rows = field.rows.iter().max().map_or(0, |row| *row as usize + 1);
+            shape.per_row = vec![0u16; rows];
             for (token, of) in &field.postings {
                 shape.vocabulary.add(token);
                 shape.token_bytes += token.len();
                 shape.holders += of.holders.len();
+                for holder in &of.holders {
+                    let row = field.rows.get(*holder as usize);
+                    if let Some(tokens) = row.and_then(|row| shape.per_row.get_mut(*row as usize)) {
+                        *tokens = tokens.saturating_add(1);
+                    }
+                }
                 held += of.holders.len() * (HELD + token.len());
                 postings += of.holders.capacity() * 4
                     + of.frequencies.capacity() * 4
@@ -435,7 +444,7 @@ impl TextIndex {
             }
             shape.postings = postings.saturating_sub(shape.tokens * LEAST_POSTINGS);
             let words: u64 = field.lengths.iter().map(|words| u64::from(*words)).sum();
-            (shape.words, shape.held) = (words, held);
+            shape.held = held;
             let each = held as f64 / words.max(1) as f64;
             for (row, words) in field.rows.iter().zip(&field.lengths) {
                 if let Some(tokens) = tokens.get_mut(*row as usize / every) {

@@ -840,7 +840,7 @@ fn segment_bytes(rows: &[Row], vectors: &Column) -> usize {
 /// What a merge holds at its peak, reckoned by stage (node memory note,
 /// §2.1, and merge note, §7.7): what it gathers, and on top of that the
 /// most of what each stage of its build holds. Each is what the live rows of
-/// the run's segments hold of it, block by block, as it is planned; the
+/// the run's segments hold less what has died in them, as it is planned; the
 /// rows and vectors are what was gathered once they are.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Reckoning {
@@ -936,15 +936,10 @@ impl Reckoning {
 /// How many rows a [`Block`] goes by: 16 words of a segment's [`DeadRows`].
 const ROWS_IN_BLOCK: usize = 1_024;
 
-/// What a run of [`ROWS_IN_BLOCK`] of a segment's rows comes to, so that a
-/// plan can count those still live in each, as rows stay in order through a
-/// merge and neither long rows nor deaths lie evenly.
+/// [`ROWS_IN_BLOCK`] of a segment's rows, so that a plan can say which chunk
+/// the tokens of those still live fall in.
 #[derive(Debug, Clone, Copy, Default)]
 struct Block {
-    /// As [`copied_bytes`] counts them.
-    copied: usize,
-    /// As [`encoded_bytes`] counts them.
-    encoded: usize,
     /// How many bytes of tokens they make.
     tokens: usize,
 }
@@ -959,8 +954,9 @@ struct Walked {
     blocks: Vec<Block>,
 }
 
-/// What a segment's dead rows came to, added to as each dies, so that what
-/// its live rows of each collection hold is exact however unevenly they died.
+/// What a segment's dead rows came to of its [`Parts`], added to as each
+/// dies: live is the one less the other, however unevenly the rows of each
+/// collection died.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Gone {
     /// As [`copied_bytes`] and [`encoded_bytes`] count the rows.
@@ -968,42 +964,35 @@ struct Gone {
     encoded: usize,
     /// The bytes of their vectors' values.
     values: usize,
-    /// How many of each collection's rows.
-    rows: HashMap<CollectionId, usize>,
-    /// How many words they held in each searchable property.
-    words: HashMap<CollectionId, HashMap<String, u64>>,
+    /// How many of each collection's rows, and their [`payload_bytes`].
+    collections: HashMap<CollectionId, (usize, usize)>,
+    /// How many of each field's holders, in the order [`Walked`] has them.
+    holders: Vec<usize>,
 }
 
 impl Gone {
-    /// Add row `at`, `row`, its collection's `index` holding its words. A
-    /// collection dropped before its segment was loaded has no index, and
-    /// nothing of its text is reckoned.
-    fn add(&mut self, row: &Row, at: usize, vectors: &Column, index: Option<&LayerIndex>) {
+    fn add(&mut self, row: &Row, at: usize, vectors: &Column, parts: &Parts) {
         let (copied, encoded) = row_sizes(row);
         self.copied += copied;
         self.encoded += encoded;
         self.values += vectors.get(at).map_or(0, std::mem::size_of_val);
-        *self.rows.entry(row.collection).or_default() += 1;
-        let lengths = index
-            .into_iter()
-            .flat_map(|index| index.text.lengths(at as u32));
-        for (property, length) in lengths {
-            let words = self.words.entry(row.collection).or_default();
-            match words.get_mut(property) {
-                Some(words) => *words += u64::from(length),
-                None => {
-                    words.insert(property.to_string(), u64::from(length));
-                }
+        let of = self.collections.entry(row.collection).or_default();
+        *of = (of.0 + 1, of.1 + payload_bytes(row, copied));
+        self.holders.resize(parts.walked.fields.len(), 0);
+        let fields = parts.walked.fields.iter().zip(&mut self.holders);
+        for ((collection, _, shape), holders) in fields {
+            if *collection == row.collection {
+                *holders += usize::from(shape.per_row.get(at).copied().unwrap_or(0));
             }
         }
     }
 
     /// What the rows `dead` marks come to, of a segment built with them.
-    fn of(dead: &DeadRows, file: &SegmentFile, vectors: &Column, indexes: &Indexes) -> Self {
+    fn of(dead: &DeadRows, file: &SegmentFile, vectors: &Column, parts: &Parts) -> Self {
         let mut gone = Self::default();
         for (at, row) in file.rows.iter().enumerate() {
             if dead.is_dead(at) {
-                gone.add(row, at, vectors, indexes.get(&row.collection));
+                gone.add(row, at, vectors, parts);
             }
         }
         gone
@@ -1027,8 +1016,9 @@ pub(crate) struct Parts {
     tombstones: usize,
     /// Its frame's rows, as [`encoded_bytes`] counts them.
     encoded: usize,
-    /// How many rows each collection indexed has, and filterable values.
-    collections: Vec<(CollectionId, usize, usize)>,
+    /// Of each collection indexed, how many rows it has, their
+    /// [`payload_bytes`], and the bytes of its filter index.
+    collections: Vec<(CollectionId, usize, usize, usize)>,
     walked: Arc<Walked>,
 }
 
@@ -1039,19 +1029,15 @@ impl Parts {
     /// once.
     pub(crate) fn of(file: &SegmentFile, indexes: &Indexes) -> Self {
         use rayon::prelude::*;
-        let rows = || -> Vec<Block> {
-            file.rows
-                .par_chunks(ROWS_IN_BLOCK)
-                .map(|rows| {
-                    let mut block = Block::default();
-                    for row in rows {
-                        let (copied, encoded) = row_sizes(row);
-                        block.copied += copied;
-                        block.encoded += encoded;
-                    }
-                    block
-                })
-                .collect()
+        let rows = || {
+            let sizes = file.rows.par_iter().map(row_sizes);
+            let sizes: Vec<(usize, usize)> = sizes.collect();
+            let mut payloads: HashMap<CollectionId, usize> = HashMap::new();
+            for (row, (copied, _)) in file.rows.iter().zip(&sizes) {
+                *payloads.entry(row.collection).or_default() += payload_bytes(row, *copied);
+            }
+            let (copied, encoded) = sizes.iter().fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
+            (copied, encoded, payloads)
         };
         let indexed = || {
             let (mut collections, mut fields) = (Vec::new(), Vec::new());
@@ -1061,24 +1047,31 @@ impl Parts {
                     || index.rows.resident(),
                     || index.text.shapes(ROWS_IN_BLOCK, &mut tokens),
                 );
-                collections.push((*collection, index.rows.rows().len() as usize, values));
+                let rows = index.rows.rows().len() as usize;
+                collections.push((*collection, rows, values));
                 for (name, shape) in shapes {
                     fields.push((*collection, name.to_string(), shape));
                 }
             }
             (collections, fields, tokens)
         };
-        let (mut blocks, (collections, fields, tokens)) = rayon::join(rows, indexed);
-        for (block, tokens) in blocks.iter_mut().zip(tokens) {
-            block.tokens = tokens;
-        }
+        let ((copied, encoded, payloads), (collections, fields, tokens)) =
+            rayon::join(rows, indexed);
+        let collections = collections
+            .into_iter()
+            .map(|(collection, rows, filters)| {
+                let payload = payloads.get(&collection).copied().unwrap_or(0);
+                (collection, rows, payload, filters)
+            })
+            .collect();
+        let blocks = tokens.into_iter().map(|tokens| Block { tokens }).collect();
         Self {
             #[cfg(test)]
             probe: None,
             count: file.rows.len(),
-            copied: blocks.iter().map(|block| block.copied).sum(),
+            copied,
             tombstones: file.tombstones.len(),
-            encoded: blocks.iter().map(|block| block.encoded).sum(),
+            encoded,
             collections,
             walked: Arc::new(Walked { fields, blocks }),
         }
@@ -1270,6 +1263,12 @@ fn framed_int(value: i64) -> usize {
         -2_147_483_648..=4_294_967_295 => 5,
         _ => 9,
     }
+}
+
+/// What of a row's `copied` bytes is its properties' names and values, past
+/// what every row takes: what a filter index's values go by.
+fn payload_bytes(Row { object, .. }: &Row, copied: usize) -> usize {
+    copied.saturating_sub(std::mem::size_of::<Row>() + map_bytes(object.properties.len()))
 }
 
 /// A row's sizes: about how many bytes a copy of it takes, its vector apart,
@@ -2567,8 +2566,9 @@ impl State {
                 let segment = &mut self.segments[segment];
                 if segment.dead.mark(row) {
                     let dying = &segment.file.rows[row];
-                    let index = segment.indexes.get(&dying.collection);
-                    segment.gone.add(dying, row, &segment.vectors, index);
+                    segment
+                        .gone
+                        .add(dying, row, &segment.vectors, &segment.parts);
                 }
                 (segment.file.rows.as_slice(), &*segment.indexes, row)
             }
@@ -2668,7 +2668,7 @@ impl State {
             #[cfg(test)]
             probe: None,
             resident: segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes),
-            gone: Gone::of(&dead, &file, &vectors, &indexes),
+            gone: Gone::of(&dead, &file, &vectors, &parts),
             meta,
             file,
             vectors,
@@ -2936,8 +2936,8 @@ impl State {
     }
 
     /// What a merge of `merge`'s run is reckoned to hold at its peak, as it
-    /// is planned, before any row is gathered: the live rows' share of what
-    /// the run's segments hold, their vectors wherever they lie, what their
+    /// is planned, before any row is gathered: what the run's segments hold
+    /// less what has died in them, collection by collection, their vectors wherever they lie, what their
     /// text comes to together, and the training of an index for each
     /// collection with more vectors than a shortlist takes, clustered past
     /// `clustered_above`.
@@ -2984,25 +2984,28 @@ impl State {
             reckoning.vectors += kept;
             frames += kept;
             values += held as f64;
-            // What of a collection's rows is live.
-            let live_of = |collection: &CollectionId, rows: usize| {
-                rows.saturating_sub(gone.rows.get(collection).copied().unwrap_or(0))
-            };
-            for (collection, rows, filters) in &parts.collections {
-                let live = live_of(collection, *rows);
+            for (collection, rows, payload, filters) in &parts.collections {
+                let (dead, dead_payload) = gone
+                    .collections
+                    .get(collection)
+                    .copied()
+                    .unwrap_or_default();
+                let live = rows.saturating_sub(dead);
                 *rows_of.entry(*collection).or_default() += live as f64;
-                besides += *filters as f64 * live as f64 / (*rows).max(1) as f64;
+                // Its filter values may lie on its long rows or its short.
+                let by_rows = live as f64 / (*rows).max(1) as f64;
+                let by_payload =
+                    payload.saturating_sub(dead_payload) as f64 / (*payload).max(1) as f64;
+                besides += *filters as f64 * by_rows.max(by_payload);
             }
             let mut tokens_kept = 0.0;
-            for (collection, name, shape) in &parts.walked.fields {
+            for (at, (collection, name, shape)) in parts.walked.fields.iter().enumerate() {
+                // A dropped collection's text counts for nothing.
                 if self.catalog.schema(*collection).is_none() {
                     continue;
                 }
-                let dead = gone.words.get(collection).and_then(|words| words.get(name));
-                let share = match shape.words {
-                    0 => 0.0,
-                    words => 1.0 - dead.copied().unwrap_or(0) as f64 / words as f64,
-                };
+                let dead = gone.holders.get(at).copied().unwrap_or(0);
+                let share = 1.0 - dead as f64 / shape.holders.max(1) as f64;
                 tokens_kept += shape.held as f64 * share;
                 fields
                     .entry((*collection, name.as_str()))
@@ -3010,7 +3013,7 @@ impl State {
                     .add(shape, share);
             }
             // Which chunk the tokens fall in goes by each block's live rows,
-            // and how many they are by the words left.
+            // and how many they are by the holders left.
             let in_blocks = parts.walked.blocks.iter().enumerate().map(|(at, block)| {
                 let rows = (parts.count - at * ROWS_IN_BLOCK).min(ROWS_IN_BLOCK);
                 let live = rows - segment.dead.dead_in_block(at);
@@ -3325,7 +3328,7 @@ impl State {
             #[cfg(test)]
             probe: None,
             resident: segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes),
-            gone: Gone::of(&dead, &file, &vectors, &indexes),
+            gone: Gone::of(&dead, &file, &vectors, &parts),
             meta,
             file,
             vectors,
@@ -3549,7 +3552,7 @@ impl State {
                 #[cfg(test)]
                 probe: None,
                 resident: segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes),
-                gone: Gone::of(&dead, &file, &vectors, &indexes),
+                gone: Gone::of(&dead, &file, &vectors, &parts),
                 meta,
                 file,
                 vectors,
@@ -4109,7 +4112,7 @@ mod tests {
         assert_eq!(map_bytes(30), 4 * MAP_LEAF + MAP_NODE);
     }
 
-    /// Rows that die together are counted block by block: a plan of a
+    /// Rows that die together are counted as they are: a plan of a
     /// segment whose short rows have gone reckons what the long rows
     /// left hold, and one whose long rows have gone, what the short ones do.
     #[test]
@@ -4129,7 +4132,7 @@ mod tests {
             built.state.merge_reckoning(&plan, CLUSTERED_ABOVE, None)
         };
         let (long, short) = (plan_with(at_once..2 * at_once), plan_with(0..at_once));
-        // Reckoned alike were each block given one share of the segment.
+        // Reckoned alike were the dead given one share of the segment.
         assert!(long.rows > 1.2 * short.rows, "{long:?}, {short:?}");
         assert!(long.encoded > 3.0 * short.encoded, "{long:?}, {short:?}");
         assert!(long.indexing > 2.0 * short.indexing, "{long:?}, {short:?}");
@@ -4301,21 +4304,29 @@ mod tests {
     }
 
     /// `got`, of a segment with dead rows, comes to what `want`, of one of
-    /// its live rows alone, does: its rows, frame and vectors to a fiftieth,
-    /// its indexes no further short than a tenth nor over by half.
-    fn comes_to(got: Reckoning, want: Reckoning) {
+    /// its live rows alone, does: each sum to a fiftieth, its indexes no
+    /// further short than `under` nor over than `over`.
+    fn comes_to_within(got: Reckoning, want: Reckoning, under: f64, over: f64) {
         for (name, got, want, under, over) in [
             ("rows", got.rows, want.rows, 0.98, 1.02),
             ("encoded", got.encoded, want.encoded, 0.98, 1.02),
             ("vectors", got.vectors, want.vectors, 0.98, 1.02),
-            ("indexed", got.indexed, want.indexed, 0.9, 1.5),
-            ("indexing", got.indexing, want.indexing, 0.9, 1.5),
+            ("indexed", got.indexed, want.indexed, under, over),
+            ("indexing", got.indexing, want.indexing, under, over),
+            ("index file", got.index_file, want.index_file, 0.98, 1.02),
+            ("training", got.training, want.training, 0.98, 1.02),
         ] {
             assert!(
                 got >= under * want && got <= over * want,
                 "{name}: {got}, of {want}"
             );
         }
+    }
+
+    /// As [`comes_to_within`], its indexes to a fiftieth too: nothing of a
+    /// survivor has died.
+    fn comes_to(got: Reckoning, want: Reckoning) {
+        comes_to_within(got, want, 0.98, 1.02);
     }
 
     /// Nine rows of ten are "b"'s, long, between "a"'s short ones.
@@ -4403,8 +4414,62 @@ mod tests {
             left.commit(two_shapes(&[0]));
             left.commit((0..4_000).filter(|&n| !dies(n)).map(row).collect());
             left.flush();
-            comes_to(reckoned_whole(&built.state), reckoned_whole(&left.state));
+            comes_to_within(
+                reckoned_whole(&built.state),
+                reckoned_whole(&left.state),
+                0.95,
+                2.0,
+            );
         }
+    }
+
+    /// Codes, training and an index's file go by each collection's own live
+    /// rows, past where its vectors take them.
+    #[test]
+    fn a_collections_index_is_reckoned_for_its_own_live_rows() {
+        let row = |n: u128| titled(u64::from(n.is_multiple_of(7)), n, 1);
+        let dies = |n: u128| !n.is_multiple_of(7) && n % 4 == 1;
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0, 1]));
+        built.commit((0..7_000).map(row).collect());
+        built.flush();
+        built.commit(
+            (0..7_000)
+                .filter(|&n| dies(n))
+                .map(|n| delete(0, n))
+                .collect(),
+        );
+        let mut left = Built::new(&[]);
+        left.commit(two_shapes(&[0, 1]));
+        left.commit((0..7_000).filter(|&n| !dies(n)).map(row).collect());
+        left.flush();
+        let plan = Merge {
+            run: 0..1,
+            keys: Vec::new(),
+        };
+        let of = |built: &Built| built.state.merge_reckoning(&plan, 1_000, None);
+        assert!(of(&left).index_file > 0.0, "{:?}", of(&left));
+        comes_to_within(of(&built), of(&left), 0.95, 2.0);
+    }
+
+    /// Rows that die as their flush builds are dead in its segment.
+    #[test]
+    fn deaths_as_a_flush_builds_are_counted() {
+        let row = |n: u128| titled(0, n, 20);
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..500).map(row).collect());
+        built.flush_while((250..500).map(|n| delete(0, n)).collect());
+        let mut left = Built::new(&[]);
+        left.commit(two_shapes(&[0]));
+        left.commit((0..250).map(row).collect());
+        left.flush();
+        comes_to_within(
+            reckoned_whole(&built.state),
+            reckoned_whole(&left.state),
+            0.95,
+            2.0,
+        );
     }
 
     /// `comes_to` a segment of the rows `dies` leaves, of `rows` of "a".
@@ -4423,7 +4488,12 @@ mod tests {
         left.commit(two_shapes(&[0]));
         left.commit((0..rows).filter(|&n| !dies(n)).map(&row).collect());
         left.flush();
-        comes_to(reckoned_whole(&built.state), reckoned_whole(&left.state));
+        comes_to_within(
+            reckoned_whole(&built.state),
+            reckoned_whole(&left.state),
+            0.95,
+            2.0,
+        );
     }
 
     /// A row's postings are its different words, not its words: rows of one
@@ -4452,8 +4522,8 @@ mod tests {
     }
 
     /// The totals a segment keeps of its dead rows are a walk of its marks,
-    /// however they died: by delete, by upsert, by a later segment's flush,
-    /// by a merge they died under, or by their collection's drop.
+    /// however they died: by delete, by upsert, as their flush or a merge of
+    /// them built, or by their collection's drop.
     #[test]
     fn a_segments_dead_totals_are_a_walk_of_its_marks() {
         let mut built = Built::new(&[]);
@@ -4464,7 +4534,7 @@ mod tests {
                     &segment.dead,
                     &segment.file,
                     &segment.vectors,
-                    &segment.indexes,
+                    &segment.parts,
                 );
                 assert_eq!(segment.gone, walked);
             }
@@ -4479,7 +4549,7 @@ mod tests {
                     .map(|n| delete(n as u64 % 2, n))
                     .collect(),
             );
-            built.flush();
+            built.flush_while((from..from + 300).step_by(11).map(row).collect());
             held(&built);
             built.commit((from..from + 300).step_by(5).map(row).collect());
             held(&built);
@@ -5009,6 +5079,11 @@ mod tests {
         }
 
         fn flush(&mut self) {
+            self.flush_while(Vec::new());
+        }
+
+        /// Flush, `ops` committed as the segment is built.
+        fn flush_while(&mut self, ops: Vec<Op>) {
             let Some(mut snapshot) = self.state.snapshot() else {
                 return;
             };
@@ -5023,6 +5098,9 @@ mod tests {
                 let catalog = snapshot.catalog.clone();
                 self.fit(file, &catalog)
             });
+            if !ops.is_empty() {
+                self.commit(ops);
+            }
             let position = self.state.position().next().unwrap();
             self.state.flushed(
                 &format!("manifest-{}", position.0),
