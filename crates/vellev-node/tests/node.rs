@@ -7100,6 +7100,30 @@ async fn a_cluster_that_lost_a_tenant_takes_it_up_again_from_a_backup_only_when_
     assert!(matches!(refused, Err(NodeError::NotLost(_))), "{refused:?}");
 }
 
+/// DW-667: a backup holds the log written since the tenant's last
+/// checkpoint, so that every write acknowledged before it comes back in a
+/// fresh cluster, though nothing flushed it.
+#[tokio::test]
+async fn a_backup_of_a_tenant_not_flushed_since_its_last_writes_brings_them_back_in_a_fresh_cluster(
+) {
+    let (store, backup) = backed_up_elsewhere_with_a_segment().await;
+    assert!(
+        backup.files().any(|key| key.contains("/log/")),
+        "the backup lists the log written since the segment: {:?}",
+        backup.files().collect::<Vec<_>>()
+    );
+    let cluster = Cluster::new();
+    let node = backing_up_to(&cluster, store);
+    node.adopt_backup(&tenant("acme"), backup.id, true, RequestId::generate())
+        .await
+        .unwrap();
+    assert_eq!(
+        notes_held(&node).await,
+        [true, true],
+        "the note flushed into the segment, and the one written after it"
+    );
+}
+
 #[tokio::test]
 async fn a_tenant_never_written_to_takes_up_a_backup_when_asked_and_not_while_its_name_is_purged() {
     let (store, backup) = backed_up_elsewhere().await;
