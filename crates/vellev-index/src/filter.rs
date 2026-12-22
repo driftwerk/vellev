@@ -496,6 +496,11 @@ pub struct RowIndex {
 }
 
 impl RowIndex {
+    /// The properties it holds values of.
+    pub fn properties(&self) -> impl Iterator<Item = &str> {
+        self.properties.keys().map(String::as_str)
+    }
+
     /// About how many bytes the index takes in memory: every row recorded,
     /// and each property's values, with the text of each, the rows holding
     /// each, and the runs over them. Rough, and a walk over every value, a

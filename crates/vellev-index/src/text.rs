@@ -153,8 +153,10 @@ pub struct FieldShape {
     pub vocabulary: Vocabulary,
     /// About how many bytes its rows make tokenized.
     pub held: usize,
-    /// How many of its [`Self::holders`] each row is, by row number: the
-    /// different tokens it holds, up to the most a `u16` says.
+    /// The rows that have it, ascending, and how many of its
+    /// [`Self::holders`] each of them is: the different tokens it holds, up
+    /// to the most a `u16` says.
+    pub rows: Vec<u32>,
     pub per_row: Vec<u16>,
 }
 
@@ -425,15 +427,14 @@ impl TextIndex {
             };
             let mut postings = field.rows.capacity() * 4 + field.lengths.capacity() * 4;
             let mut held = 0;
-            let rows = field.rows.iter().max().map_or(0, |row| *row as usize + 1);
-            shape.per_row = vec![0u16; rows];
+            shape.rows = field.rows.clone();
+            shape.per_row = vec![0u16; field.rows.len()];
             for (token, of) in &field.postings {
                 shape.vocabulary.add(token);
                 shape.token_bytes += token.len();
                 shape.holders += of.holders.len();
                 for holder in &of.holders {
-                    let row = field.rows.get(*holder as usize);
-                    if let Some(tokens) = row.and_then(|row| shape.per_row.get_mut(*row as usize)) {
+                    if let Some(tokens) = shape.per_row.get_mut(*holder as usize) {
                         *tokens = tokens.saturating_add(1);
                     }
                 }

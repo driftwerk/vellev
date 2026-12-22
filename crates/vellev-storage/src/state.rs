@@ -948,8 +948,10 @@ struct Block {
 /// what adds up: shared, as it is walked only once.
 #[derive(Debug, Clone, Default)]
 struct Walked {
-    /// Each searchable property.
+    /// Each searchable property, by collection.
     fields: Vec<(CollectionId, String, FieldShape)>,
+    /// The properties each collection's filter index holds values of.
+    filtered: HashMap<CollectionId, HashSet<String>>,
     /// Its rows, in order.
     blocks: Vec<Block>,
 }
@@ -977,12 +979,16 @@ impl Gone {
         self.encoded += encoded;
         self.values += vectors.get(at).map_or(0, std::mem::size_of_val);
         let of = self.collections.entry(row.collection).or_default();
-        *of = (of.0 + 1, of.1 + payload_bytes(row, copied));
+        *of = (of.0 + 1, of.1 + payload_bytes(row, &parts.walked.filtered));
         self.holders.resize(parts.walked.fields.len(), 0);
-        let fields = parts.walked.fields.iter().zip(&mut self.holders);
-        for ((collection, _, shape), holders) in fields {
-            if *collection == row.collection {
-                *holders += usize::from(shape.per_row.get(at).copied().unwrap_or(0));
+        let fields = &parts.walked.fields;
+        let first = fields.partition_point(|(collection, ..)| *collection < row.collection);
+        let its = fields[first..]
+            .iter()
+            .take_while(|(collection, ..)| *collection == row.collection);
+        for ((_, _, shape), holders) in its.zip(&mut self.holders[first..]) {
+            if let Ok(of) = shape.rows.binary_search(&(at as u32)) {
+                *holders += usize::from(shape.per_row[of]);
             }
         }
     }
@@ -1029,12 +1035,19 @@ impl Parts {
     /// once.
     pub(crate) fn of(file: &SegmentFile, indexes: &Indexes) -> Self {
         use rayon::prelude::*;
+        let filtered: HashMap<CollectionId, HashSet<String>> = indexes
+            .iter()
+            .map(|(collection, index)| {
+                let names = index.rows.properties().map(str::to_string);
+                (*collection, names.collect())
+            })
+            .collect();
         let rows = || {
             let sizes = file.rows.par_iter().map(row_sizes);
             let sizes: Vec<(usize, usize)> = sizes.collect();
             let mut payloads: HashMap<CollectionId, usize> = HashMap::new();
-            for (row, (copied, _)) in file.rows.iter().zip(&sizes) {
-                *payloads.entry(row.collection).or_default() += payload_bytes(row, *copied);
+            for row in &file.rows {
+                *payloads.entry(row.collection).or_default() += payload_bytes(row, &filtered);
             }
             let (copied, encoded) = sizes.iter().fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
             (copied, encoded, payloads)
@@ -1073,7 +1086,15 @@ impl Parts {
             tombstones: file.tombstones.len(),
             encoded,
             collections,
-            walked: Arc::new(Walked { fields, blocks }),
+            walked: Arc::new(Walked {
+                fields: {
+                    let mut fields = fields;
+                    fields.sort_by_key(|(collection, ..)| *collection);
+                    fields
+                },
+                blocks,
+                filtered,
+            }),
         }
     }
 }
@@ -1097,15 +1118,16 @@ struct RunField {
 }
 
 impl RunField {
-    /// Add a segment's `shape`, of which `live` of the tokens are in live
-    /// rows.
-    fn add(&mut self, shape: &FieldShape, live: f64) {
+    /// Add a segment's `shape`, of which `live` of the holders are in live
+    /// rows, `rows` of the collection's being live: its postings keep a row
+    /// each whatever its tokens, so go by the larger.
+    fn add(&mut self, shape: &FieldShape, live: f64, rows: f64) {
         self.segments += 1;
         self.most_tokens = self.most_tokens.max(shape.tokens);
         self.tokens += shape.tokens;
         self.token_bytes += shape.token_bytes;
         self.live_holders += shape.holders as f64 * live;
-        self.postings += shape.postings as f64 * live;
+        self.postings += shape.postings as f64 * live.max(rows);
         self.vocabulary.union(&shape.vocabulary);
     }
 
@@ -1265,16 +1287,26 @@ fn framed_int(value: i64) -> usize {
     }
 }
 
-/// What of a row's `copied` bytes is its properties' names and values, past
-/// what every row takes: what a filter index's values go by.
-fn payload_bytes(Row { object, .. }: &Row, copied: usize) -> usize {
-    copied.saturating_sub(std::mem::size_of::<Row>() + map_bytes(object.properties.len()))
+/// The bytes of a row's values that its collection's filter index holds,
+/// `filtered` naming them: what that index's share of them goes by.
+fn payload_bytes(row: &Row, filtered: &HashMap<CollectionId, HashSet<String>>) -> usize {
+    let Some(filtered) = filtered.get(&row.collection) else {
+        return 0;
+    };
+    let values = row.object.properties.iter();
+    let values = values.filter(|(name, _)| filtered.contains(*name));
+    values
+        .map(|(_, value)| match value {
+            Value::Text(text) => text.len(),
+            Value::TextArray(texts) => texts
+                .iter()
+                .map(|text| std::mem::size_of::<String>() + text.len())
+                .sum(),
+            _ => std::mem::size_of::<i64>(),
+        })
+        .sum()
 }
 
-/// A row's sizes: about how many bytes a copy of it takes, its vector apart,
-/// and how many it takes in its segment's frame. What a merge gathers of it
-/// and what it encodes, where [`row_bytes`] counts what indexes it besides.
-/// A walk over every property.
 fn row_sizes(Row { object, .. }: &Row) -> (usize, usize) {
     // The field names of a row and its object, written in full.
     const FRAMED_ROW: usize = 62;
@@ -2984,6 +3016,7 @@ impl State {
             reckoning.vectors += kept;
             frames += kept;
             values += held as f64;
+            let mut live_of = HashMap::new();
             for (collection, rows, payload, filters) in &parts.collections {
                 let (dead, dead_payload) = gone
                     .collections
@@ -2992,6 +3025,7 @@ impl State {
                     .unwrap_or_default();
                 let live = rows.saturating_sub(dead);
                 *rows_of.entry(*collection).or_default() += live as f64;
+                live_of.insert(*collection, live as f64 / (*rows).max(1) as f64);
                 // Its filter values may lie on its long rows or its short.
                 let by_rows = live as f64 / (*rows).max(1) as f64;
                 let by_payload =
@@ -3007,10 +3041,11 @@ impl State {
                 let dead = gone.holders.get(at).copied().unwrap_or(0);
                 let share = 1.0 - dead as f64 / shape.holders.max(1) as f64;
                 tokens_kept += shape.held as f64 * share;
-                fields
-                    .entry((*collection, name.as_str()))
-                    .or_default()
-                    .add(shape, share);
+                fields.entry((*collection, name.as_str())).or_default().add(
+                    shape,
+                    share,
+                    live_of.get(collection).copied().unwrap_or(0.0),
+                );
             }
             // Which chunk the tokens fall in goes by each block's live rows,
             // and how many they are by the holders left.
