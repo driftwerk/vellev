@@ -33,6 +33,7 @@ use vellev_storage::{
 mod backing;
 pub use backing::LANDED_AFTER;
 mod claim_clock;
+mod hard_line;
 mod keys;
 mod limits;
 mod purging;
@@ -44,6 +45,7 @@ use limits::Asked;
 use limits::Limits;
 
 pub use claim_clock::{BootClock, ClaimClock};
+pub use hard_line::{AnonBytes, HardLine};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
 pub use reading::{Freshness, Reader};
@@ -274,6 +276,9 @@ pub struct Settings {
     /// How many leases a sweep gives up at once, at least one:
     /// [`RELEASES_AT_ONCE`] unless told otherwise.
     pub releases_at_once: usize,
+    /// The line on the process's measured memory past which merges are
+    /// stopped, if there is one.
+    pub hard_line: Option<HardLine>,
 }
 
 /// The threads a node builds its merges on.
@@ -384,6 +389,7 @@ impl Settings {
             let_go_flushes_at_once: LET_GO_FLUSHES_AT_ONCE,
             release_within: RELEASE_WITHIN,
             releases_at_once: RELEASES_AT_ONCE,
+            hard_line: None,
         }
     }
 
@@ -399,6 +405,7 @@ impl Settings {
             .or_else(|| self.backlog_problem())
             .or_else(|| self.merge_pool.problem(MERGE_BUILDS))
             .or_else(|| self.let_go_problem())
+            .or_else(|| self.hard_line.as_ref().and_then(HardLine::problem))
             .map_or(Ok(()), |problem| Err(NodeError::Settings(problem)))
     }
 
@@ -2160,6 +2167,8 @@ struct Inner {
     let_go_idle: AtomicU64,
     let_go_for_budget: AtomicU64,
     let_go_flushes_skipped: AtomicU64,
+    /// What the watch of the hard line remembers between its looks.
+    hard_line: hard_line::Watch,
     /// How many tenants were given up as their maintenance panicked.
     given_up: Arc<AtomicU64>,
     /// Where every writer this node opens times its background work.
@@ -2226,6 +2235,9 @@ pub struct Merges {
     /// a stop came too late for, which goes on to commit. None is among
     /// [`Self::stopped`].
     pub stopped_for_budget: u64,
+    /// How many merges the hard line has stopped since the node started:
+    /// each once, and counted in [`Self::stopped`] too, as `let_go`.
+    pub hard_line_stops: u64,
     /// How many merges losing a hold on a tenant has stopped or cut off
     /// since the node started, each once, by what first stopped it.
     pub stopped: MergesStopped,
@@ -2261,6 +2273,8 @@ pub struct LetGo {
     /// reached by the sweep's deadline, cut in the commit, or with the
     /// writer already closed. Their rows replay unless that commit landed.
     pub flushes_skipped: u64,
+    /// How many tenants the hard line let go.
+    pub for_hard_line: u64,
 }
 
 /// The tenants sweeps chose to let go but kept, by why: each counted once,
@@ -2450,6 +2464,7 @@ impl Node {
             let_go_idle: AtomicU64::new(0),
             let_go_for_budget: AtomicU64::new(0),
             let_go_flushes_skipped: AtomicU64::new(0),
+            hard_line: hard_line::Watch::default(),
             given_up: Arc::default(),
             timings: Arc::default(),
             limits: Arc::new(Limits::new(
@@ -2646,6 +2661,7 @@ impl Node {
             held_let_go: builds.held_let_go(),
             stopped_for_budget: self.0.stopped_for_budget.load(Ordering::Relaxed),
             stopped: self.0.merges_stopped.counted(),
+            hard_line_stops: self.0.hard_line.stops.load(Ordering::Relaxed),
             largest: builds.largest_reckoned(),
             waiting_to_commit: builds.waiting_to_commit(),
         }
@@ -2672,6 +2688,7 @@ impl Node {
             idle: self.0.let_go_idle.load(Ordering::Relaxed),
             for_budget: self.0.let_go_for_budget.load(Ordering::Relaxed),
             flushes_skipped: self.0.let_go_flushes_skipped.load(Ordering::Relaxed),
+            for_hard_line: self.0.hard_line.let_go.load(Ordering::Relaxed),
         }
     }
 
