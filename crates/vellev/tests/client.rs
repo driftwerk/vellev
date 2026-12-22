@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::{Method as Asked, StatusCode as Answered, Uri};
 use common::*;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use vellev_api::{
     Bounded, Change, Changes, Code, Content, Hybrid, Keyword, Limit, Missing, Nearest, OnlyIf,
@@ -721,6 +721,756 @@ async fn many_objects_are_stored_a_few_requests_at_a_time() {
     assert_eq!(by_count.count(None).await.unwrap(), 10);
 }
 
+/// Holds the next call, among those it is armed for, until it is let go.
+#[derive(Debug, Default)]
+struct Gate {
+    /// What the key of the call to hold begins with, while armed.
+    armed: Mutex<Option<String>>,
+    held: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Gate {
+    /// Hold the next call whose key begins with `prefix`.
+    fn arm(&self, prefix: &str) {
+        *self.armed.lock().unwrap() = Some(prefix.to_string());
+    }
+
+    async fn pass(&self, key: &str) {
+        let holds = {
+            let mut armed = self.armed.lock().unwrap();
+            let holds = armed
+                .as_deref()
+                .is_some_and(|prefix| key.starts_with(prefix));
+            if holds {
+                *armed = None;
+            }
+            holds
+        };
+        if holds {
+            self.held.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    async fn held(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.held.notified())
+            .await
+            .expect("the call is held");
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+/// A node's way to the cluster's store, holding its calls as its gates
+/// are armed: one for puts, one for fetches.
+#[derive(Debug)]
+struct Holding {
+    store: Arc<dyn vellev_storage::blobs::Blobs>,
+    puts: Gate,
+    fetches: Gate,
+}
+
+impl Holding {
+    fn to(cluster: &Cluster) -> Arc<Self> {
+        Arc::new(Self {
+            store: cluster.blobs(),
+            puts: Gate::default(),
+            fetches: Gate::default(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl vellev_storage::blobs::Blobs for Holding {
+    async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
+        self.puts.pass(key).await;
+        self.store.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<bytes::Bytes> {
+        self.fetches.pass(key).await;
+        self.store.get(key).await
+    }
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> vellev_storage::Result<Vec<vellev_storage::blobs::Listed>> {
+        self.fetches.pass(prefix).await;
+        self.store.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.store.delete(key).await
+    }
+}
+
+/// What a caller is answered, said without the client that tries again.
+async fn answered(
+    http: &reqwest::Client,
+    method: Method,
+    url: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let request = http
+        .request(method, format!("{url}{path}"))
+        .bearer_auth(KEY);
+    let request = body
+        .into_iter()
+        .fold(request, |request, body| request.json(&body));
+    let response = request.send().await.expect("the node answers");
+    let status = response.status();
+    let wait = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .map(|wait| wait.to_str().unwrap().to_string());
+    let body = response.json().await.unwrap_or(Value::Null);
+    (status, wait, body)
+}
+
+/// The cluster's coordinator as a node reaches it, holding its releases of
+/// leases as its gate is armed.
+mod releasing {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use uuid::Uuid;
+    use vellev_core::{NodeId, RequestId, TenantId};
+    use vellev_storage::coordinator::{
+        Acquired, Adoption, Cleaned, ClusterId, Commit, Committed, Coordinator, Forgotten,
+        Generation, Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef, PartitionKey,
+        Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, ShipBase, Shipping,
+        TenantKey, Unshipped, Versions,
+    };
+
+    use super::{Cluster, Gate};
+
+    #[derive(Debug)]
+    pub(super) struct Releasing {
+        inner: Arc<dyn Coordinator>,
+        pub(super) releases: Gate,
+    }
+
+    impl Releasing {
+        pub(super) fn to(cluster: &Cluster) -> Arc<Self> {
+            Arc::new(Self {
+                inner: cluster.coordinator(),
+                releases: Gate::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Coordinator for Releasing {
+        async fn register(&self, key: &PartitionKey) -> Result<()> {
+            self.inner.register(key).await
+        }
+
+        async fn remove(&self, key: &PartitionKey) -> Result<bool> {
+            self.inner.remove(key).await
+        }
+
+        async fn acquire(
+            &self,
+            key: &PartitionKey,
+            holder: &NodeId,
+            ttl: Duration,
+        ) -> Result<Acquired> {
+            self.inner.acquire(key, holder, ttl).await
+        }
+
+        async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease> {
+            self.inner.renew(lease, ttl).await
+        }
+
+        async fn release(&self, lease: &Lease) -> Result<()> {
+            self.releases.pass(&lease.key.tenant.to_string()).await;
+            self.inner.release(lease).await
+        }
+
+        async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed> {
+            self.inner.commit(lease, commit).await
+        }
+
+        async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
+            self.inner.committed(key).await
+        }
+
+        async fn cleaned(&self, key: &PartitionKey) -> Result<Option<Cleaned>> {
+            self.inner.cleaned(key).await
+        }
+
+        async fn clean_below(
+            &self,
+            lease: &Lease,
+            base: &ManifestRef,
+            position: LogPosition,
+        ) -> Result<Cleaned> {
+            self.inner.clean_below(lease, base, position).await
+        }
+
+        async fn shipping(&self, key: &PartitionKey) -> Result<Shipping> {
+            self.inner.shipping(key).await
+        }
+        async fn hold_for_shipping(
+            &self,
+            key: &PartitionKey,
+            incarnation: Incarnation,
+            cap: LogPosition,
+        ) -> Result<Shipping> {
+            self.inner.hold_for_shipping(key, incarnation, cap).await
+        }
+        async fn record_base(
+            &self,
+            key: &PartitionKey,
+            incarnation: Incarnation,
+            base: &ShipBase,
+        ) -> Result<Shipping> {
+            self.inner.record_base(key, incarnation, base).await
+        }
+        async fn raise_ship_cap(
+            &self,
+            key: &PartitionKey,
+            incarnation: Incarnation,
+            base: LogPosition,
+            cap: LogPosition,
+        ) -> Result<Shipping> {
+            self.inner.raise_ship_cap(key, incarnation, base, cap).await
+        }
+        async fn note_shipped(
+            &self,
+            key: &PartitionKey,
+            incarnation: Incarnation,
+            base: LogPosition,
+            position: LogPosition,
+        ) -> Result<Shipping> {
+            self.inner
+                .note_shipped(key, incarnation, base, position)
+                .await
+        }
+        async fn stall_shipping(
+            &self,
+            key: &PartitionKey,
+            incarnation: Incarnation,
+            base: LogPosition,
+            seen: Option<LogPosition>,
+            through: Option<LogPosition>,
+            reason: &str,
+        ) -> Result<Shipping> {
+            self.inner
+                .stall_shipping(key, incarnation, base, seen, through, reason)
+                .await
+        }
+
+        async fn commits_after(
+            &self,
+            key: &PartitionKey,
+            incarnation: Incarnation,
+            after: LogPosition,
+            limit: usize,
+        ) -> Result<Vec<RestorePoint>> {
+            self.inner
+                .commits_after(key, incarnation, after, limit)
+                .await
+        }
+
+        async fn commits_to_ship(
+            &self,
+            key: &PartitionKey,
+            incarnation: Incarnation,
+            base: LogPosition,
+            seen: Option<LogPosition>,
+            limit: usize,
+        ) -> Result<Vec<RestorePoint>> {
+            self.inner
+                .commits_to_ship(key, incarnation, base, seen, limit)
+                .await
+        }
+
+        async fn unshipped(
+            &self,
+            after: Option<&PartitionKey>,
+            limit: usize,
+        ) -> Result<Vec<Unshipped>> {
+            self.inner.unshipped(after, limit).await
+        }
+
+        async fn partitions(
+            &self,
+            after: Option<&PartitionKey>,
+            limit: usize,
+        ) -> Result<Vec<PartitionKey>> {
+            self.inner.partitions(after, limit).await
+        }
+
+        async fn ping(&self) -> Result<()> {
+            self.inner.ping().await
+        }
+
+        async fn announce(&self, node: &NodeId, versions: Versions) -> Result<u16> {
+            self.inner.announce(node, versions).await
+        }
+
+        async fn depart(&self, node: &NodeId) -> Result<()> {
+            self.inner.depart(node).await
+        }
+
+        async fn oldest(&self) -> Result<Option<Versions>> {
+            self.inner.oldest().await
+        }
+
+        async fn format(&self) -> Result<u16> {
+            self.inner.format().await
+        }
+
+        async fn raise_format(&self, format: u16) -> Result<u16> {
+            self.inner.raise_format(format).await
+        }
+
+        async fn issue_key(
+            &self,
+            tenant: &TenantId,
+            id: Uuid,
+            hash: &KeyHash,
+        ) -> Result<Option<TenantKey>> {
+            self.inner.issue_key(tenant, id, hash).await
+        }
+
+        async fn keys(&self, tenant: &TenantId) -> Result<Vec<TenantKey>> {
+            self.inner.keys(tenant).await
+        }
+
+        async fn revoke_key(&self, tenant: &TenantId, id: Uuid) -> Result<bool> {
+            self.inner.revoke_key(tenant, id).await
+        }
+
+        async fn key_tenant(&self, hash: &KeyHash) -> Result<Option<TenantId>> {
+            self.inner.key_tenant(hash).await
+        }
+
+        async fn restore_point(
+            &self,
+            key: &PartitionKey,
+            point: Point,
+            window: Duration,
+        ) -> Result<Option<RestorePoint>> {
+            self.inner.restore_point(key, point, window).await
+        }
+
+        async fn restore_points(
+            &self,
+            key: &PartitionKey,
+            window: Duration,
+        ) -> Result<Option<(RestorePoint, RestorePoint)>> {
+            self.inner.restore_points(key, window).await
+        }
+
+        async fn forget_history(&self, key: &PartitionKey, window: Duration) -> Result<u64> {
+            self.inner.forget_history(key, window).await
+        }
+
+        async fn restored(
+            &self,
+            key: &PartitionKey,
+            request: RequestId,
+        ) -> Result<Option<Restored>> {
+            self.inner.restored(key, request).await
+        }
+
+        async fn forget_removed(
+            &self,
+            key: &PartitionKey,
+            after: Option<Forgotten>,
+            limit: usize,
+        ) -> Result<Option<Forgotten>> {
+            self.inner.forget_removed(key, after, limit).await
+        }
+
+        async fn forget_restores(&self) -> Result<u64> {
+            self.inner.forget_restores().await
+        }
+
+        async fn identity(&self, tenant: &TenantId) -> Result<Option<Identity>> {
+            self.inner.identity(tenant).await
+        }
+
+        async fn cluster(&self) -> Result<ClusterId> {
+            self.inner.cluster().await
+        }
+
+        async fn adopt_on_commit(
+            &self,
+            key: &PartitionKey,
+            generation: Generation,
+            adoption: &Adoption,
+        ) -> Result<bool> {
+            self.inner.adopt_on_commit(key, generation, adoption).await
+        }
+
+        async fn adopt_no_more(&self, key: &PartitionKey, generation: Generation) -> Result<()> {
+            self.inner.adopt_no_more(key, generation).await
+        }
+
+        async fn claim_backup(
+            &self,
+            tenant: &TenantId,
+            claim: Uuid,
+            due: Option<Duration>,
+            hold: Duration,
+        ) -> Result<bool> {
+            self.inner.claim_backup(tenant, claim, due, hold).await
+        }
+
+        async fn renew_backup(
+            &self,
+            tenant: &TenantId,
+            claim: Uuid,
+            hold: Duration,
+        ) -> Result<bool> {
+            self.inner.renew_backup(tenant, claim, hold).await
+        }
+
+        async fn release_backup(&self, tenant: &TenantId, claim: Uuid, made: bool) -> Result<()> {
+            self.inner.release_backup(tenant, claim, made).await
+        }
+
+        async fn purges(&self, due: Duration, lately: Duration) -> Result<Purges> {
+            self.inner.purges(due, lately).await
+        }
+
+        async fn claim_purge(
+            &self,
+            tenant: &TenantId,
+            due: Duration,
+            hold: Duration,
+        ) -> Result<Option<PurgeClaim>> {
+            self.inner.claim_purge(tenant, due, hold).await
+        }
+
+        async fn renew_purge(
+            &self,
+            tenant: &TenantId,
+            claim: Uuid,
+            hold: Duration,
+        ) -> Result<bool> {
+            self.inner.renew_purge(tenant, claim, hold).await
+        }
+
+        async fn release_purge(&self, tenant: &TenantId, claim: Uuid) -> Result<()> {
+            self.inner.release_purge(tenant, claim).await
+        }
+
+        async fn reopen_purge(&self, tenant: &TenantId) -> Result<bool> {
+            self.inner.reopen_purge(tenant).await
+        }
+
+        async fn look_overs(
+            &self,
+            lately: Duration,
+            every: Duration,
+            limit: usize,
+        ) -> Result<Vec<Removed>> {
+            self.inner.look_overs(lately, every, limit).await
+        }
+
+        async fn purged(
+            &self,
+            tenant: &TenantId,
+            claim: Uuid,
+            forget_after: Duration,
+        ) -> Result<()> {
+            self.inner.purged(tenant, claim, forget_after).await
+        }
+
+        async fn restore_window(&self, tenant: &TenantId) -> Result<Option<Duration>> {
+            self.inner.restore_window(tenant).await
+        }
+
+        async fn set_restore_window(
+            &self,
+            tenant: &TenantId,
+            window: Option<Duration>,
+        ) -> Result<bool> {
+            self.inner.set_restore_window(tenant, window).await
+        }
+    }
+}
+
+/// A caller's answer: its status, how long it is asked to wait, its body.
+type Answer = (StatusCode, Option<String>, Value);
+
+/// What the held write stores.
+fn stored() -> Value {
+    json!({ "properties": { "title": "fox", "n": 1 }, "vector": [1.0, 0.0] })
+}
+
+/// A node to stop, reaching the cluster's store through `holding`, and a
+/// peer reaching it directly.
+async fn leaving_and_staying() -> (Arc<Holding>, Served, Served) {
+    let cluster = Cluster::new();
+    let holding = Holding::to(&cluster);
+    let leaving = cluster.through(holding.clone()).serve().await;
+    (holding, leaving, cluster.serve().await)
+}
+
+/// A write of [`stored`] to the notes at `node`, held in flight at its put.
+async fn a_write_held(node: &Served, holding: &Holding) -> tokio::task::JoinHandle<Answer> {
+    node.with_notes(supplied()).await;
+    holding.puts.arm("acme/");
+    let (http, url) = (node.http.clone(), node.url.clone());
+    let write = tokio::spawn(async move {
+        answered(&http, Method::PUT, &url, &object(1), Some(stored())).await
+    });
+    holding.puts.held().await;
+    write
+}
+
+/// How many requests of `method` to `route` the node answered `5xx`.
+fn failed(measured: &str, method: &str, route: &str) -> Option<f64> {
+    let labels = [("route", route), ("method", method), ("status", "5xx")];
+    sample(measured, "vellev_request_seconds_count", &labels)
+}
+
+const OBJECT: &str = "/v1/tenants/{tenant}/collections/{collection}/objects/{id}";
+
+#[tokio::test]
+async fn a_stopping_node_refuses_new_work_with_a_retry_and_finishes_what_it_was_doing() {
+    let (holding, leaving, staying) = leaving_and_staying().await;
+    let write = a_write_held(&leaving, &holding).await;
+    let (http, url, other) = (
+        leaving.http.clone(),
+        leaving.url.clone(),
+        staying.url.clone(),
+    );
+    let app = leaving.app.clone();
+    assert_eq!(failed(&app.metrics().encoded(), "GET", "/v1/limits"), None);
+    let stopping = tokio::spawn(leaving.stop());
+
+    let draining = async {
+        loop {
+            let (status, wait, _) = answered(&http, Method::GET, &url, "/v1/limits", None).await;
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                break wait;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let refused = tokio::time::timeout(Duration::from_secs(30), draining)
+        .await
+        .expect("the stopping node begins to refuse");
+    assert!(refused.is_some(), "told when to ask again");
+    assert_eq!(
+        failed(&app.metrics().encoded(), "GET", "/v1/limits"),
+        Some(1.0),
+        "a refusal is measured"
+    );
+
+    let (status, wait, _) = answered(&http, Method::PUT, &url, &object(2), Some(stored())).await;
+    assert_eq!(
+        (status, wait.is_some()),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "asked of the node"
+    );
+    let (status, wait, _) = answered(&http, Method::PUT, &other, &object(2), Some(stored())).await;
+    assert_eq!(
+        (status, wait.is_some()),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "sent on by a peer"
+    );
+    let (status, _, _) = answered(&http, Method::GET, &url, "/health/ready", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    for (path, expected) in [
+        ("/health/live", StatusCode::OK),
+        ("/openapi.json", StatusCode::OK),
+        ("/no/such/route", StatusCode::NOT_FOUND),
+    ] {
+        let (status, _, _) = answered(&http, Method::GET, &url, path, None).await;
+        assert_eq!(status, expected, "{path}");
+    }
+
+    holding.puts.release();
+    let (status, _, _) = write.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "what was being done is finished");
+    stopping.await.unwrap();
+
+    let (status, _, _) = answered(&http, Method::GET, &other, &object(1), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a peer holds the tenant now, and has the write"
+    );
+    let (status, _, _) = answered(&http, Method::PUT, &other, &object(2), Some(stored())).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// What became of a write held in flight for ever at a node stopped as
+/// `stop` stops it.
+struct HandedOver {
+    /// What the held write was answered.
+    cut: (StatusCode, Value),
+    /// What a peer then answered a write to the tenant.
+    peer: StatusCode,
+    /// What the stopped node measured.
+    measured: String,
+}
+
+async fn handed_over<F>(stop: impl FnOnce(Served) -> F) -> HandedOver
+where
+    F: std::future::Future<Output = ()>,
+{
+    let (holding, leaving, staying) = leaving_and_staying().await;
+    let write = a_write_held(&leaving, &holding).await;
+    let (http, other, app) = (
+        leaving.http.clone(),
+        staying.url.clone(),
+        leaving.app.clone(),
+    );
+    assert_eq!(failed(&app.metrics().encoded(), "PUT", OBJECT), None);
+    assert!(!write.is_finished(), "the write is open as the node stops");
+
+    let handing_over = tokio::time::timeout(Duration::from_secs(30), async {
+        stop(leaving).await;
+        let (status, _, _) = answered(&http, Method::PUT, &other, &object(2), Some(stored())).await;
+        status
+    });
+    let (cut, peer) = tokio::join!(write, handing_over);
+    holding.puts.release();
+    let (status, _, body) = cut.unwrap();
+    HandedOver {
+        cut: (status, body),
+        peer: peer.expect("the handover is not held up"),
+        measured: app.metrics().encoded(),
+    }
+}
+
+/// Asserts that the write was cut, as one that may or may not have been
+/// done, and that a peer took the tenant up.
+fn cut_and_taken_up(handed: &HandedOver) {
+    let (status, body) = &handed.cut;
+    assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "uncertain");
+    assert_eq!(handed.peer, StatusCode::OK, "a peer takes the tenant up");
+}
+
+#[tokio::test]
+async fn a_request_open_at_the_bound_is_cut_and_does_not_hold_up_the_handover() {
+    let handed = handed_over(|leaving| leaving.stop_within(Duration::from_millis(100))).await;
+    cut_and_taken_up(&handed);
+    assert_eq!(
+        failed(&handed.measured, "PUT", OBJECT),
+        Some(1.0),
+        "the cut is measured"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_with_no_drain_cuts_what_is_open_at_once() {
+    cut_and_taken_up(&handed_over(|leaving| leaving.stop_within(Duration::ZERO)).await);
+}
+
+#[tokio::test]
+async fn a_node_asked_again_to_stop_cuts_what_is_open_and_hands_over_at_once() {
+    cut_and_taken_up(&handed_over(Served::stop_twice).await);
+}
+
+#[tokio::test]
+async fn a_node_stops_warming_as_it_begins_to_hand_over() {
+    let cluster = Cluster::new();
+    let staying = cluster.serve().await;
+    staying.ok(Method::PUT, "/v1/tenants/warmed", None).await;
+    let warmed_notes = "/v1/tenants/warmed/collections/notes";
+    staying
+        .ok(Method::PUT, warmed_notes, Some(notes(supplied())))
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("warm-tenants.json");
+    std::fs::write(&list, json!([{ "tenant": "warmed" }]).to_string()).unwrap();
+
+    let holding = Holding::to(&cluster);
+    holding.fetches.arm("warmed/");
+    let leaving = cluster
+        .through(holding.clone())
+        .serve_made(
+            |settings| vellev_node::Settings {
+                warm: Some(list),
+                ..settings
+            },
+            |app| app,
+        )
+        .await;
+    holding.fetches.held().await;
+    assert!(leaving.node.warming_now(), "warming waits on its fetch");
+    let write = a_write_held(&leaving, &holding).await;
+
+    let node = leaving.node.clone();
+    let stopping = tokio::spawn(leaving.stop());
+    let stopped_warming = async {
+        while node.warming_now() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), stopped_warming)
+        .await
+        .expect("warming stops as the drain begins");
+    assert!(!write.is_finished(), "the drain has not ended");
+
+    holding.puts.release();
+    holding.fetches.release();
+    let (status, _, _) = write.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    stopping.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_node_answers_new_connections_while_it_gives_up_its_tenants() {
+    let cluster = Cluster::new();
+    let releasing = releasing::Releasing::to(&cluster);
+    let leaving = cluster
+        .coordinated_through(releasing.clone())
+        .serve_made(
+            |settings| vellev_node::Settings {
+                release_within: STOP_WITHIN,
+                ..settings
+            },
+            |app| app,
+        )
+        .await;
+    leaving.with_notes(supplied()).await;
+    releasing.releases.arm("acme");
+    let url = leaving.url.clone();
+    let stopping = tokio::spawn(leaving.stop());
+    releasing.releases.held().await;
+
+    let fresh = reqwest::Client::new();
+    let asked = answered(&fresh, Method::GET, &url, "/v1/limits", None);
+    let (status, wait, _) = tokio::time::timeout(Duration::from_secs(10), asked)
+        .await
+        .expect("a new connection is answered while the tenants go");
+    assert_eq!(
+        (status, wait.is_some()),
+        (StatusCode::SERVICE_UNAVAILABLE, true)
+    );
+    assert!(
+        !stopping.is_finished(),
+        "answered while the tenants still go"
+    );
+    releasing.releases.release();
+    tokio::time::timeout(Duration::from_secs(30), stopping)
+        .await
+        .expect("it stops")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_node_that_never_started_stops_without_a_hand_over() {
+    let unstarted = Cluster::new().unstarted(&[], None).await;
+    tokio::time::timeout(Duration::from_secs(30), unstarted.stop())
+        .await
+        .expect("it stops");
+}
+
 #[tokio::test]
 async fn a_node_stopped_and_replaced_under_load_fails_no_request() {
     let cluster = Cluster::new();
@@ -790,9 +1540,7 @@ async fn a_node_stopped_and_replaced_under_load_fails_no_request() {
         Some("close"),
         "callers are asked to close the connection"
     );
-    let node = leaving.node.clone();
     leaving.stop().await;
-    node.shutdown().await;
     replacement.app.start(replacement.node.clone());
 
     let mut failures = Vec::new();
