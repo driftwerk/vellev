@@ -4556,8 +4556,10 @@ mod tests {
             // Deaths as the merge builds, which its commit carries out.
             if built.state.segments.len() > 1 {
                 let (plan, fit) = built.planned();
-                // Every run holds rows of these.
-                built.commit((0..from + 300).step_by(3).map(row).collect());
+                // Every third of the rows it merged.
+                let dying = fit.file.rows.iter().step_by(3);
+                let deletes = dying.map(|row| delete(row.collection.0, row.object.id.0.as_u128()));
+                built.commit(deletes.collect());
                 built.state.compacted(&plan, fit);
                 let merged = &built.state.segments[plan.run.start];
                 assert!(merged.dead.count() > 0, "none died as it merged");
