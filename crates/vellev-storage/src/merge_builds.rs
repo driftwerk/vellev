@@ -1223,3 +1223,67 @@ mod nesting {
         assert_eq!(ran.await.unwrap(), (1, 2));
     }
 }
+
+/// DW-987: a place in the queue, or a turn granted to it, is given back
+/// before the drop that gives it up returns, not when a task that held it
+/// is next run: a merge stopped with its turn reads its turn free at once.
+#[cfg(test)]
+mod giving_back {
+    use super::*;
+
+    /// Run the runtime's other tasks until `until` holds.
+    async fn until(what: &str, until: impl Fn() -> bool) {
+        for _ in 0..10_000 {
+            if until() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{what}");
+    }
+
+    /// The turn granted to a reservation, then the reservation dropped
+    /// with nothing run in between: the turn is free.
+    #[tokio::test]
+    async fn a_reservation_dropped_with_its_turn_granted_gives_it_back_at_once() {
+        let builds = MergeBuilds::new(1);
+        let reservation = Reservation::new(&builds);
+        until("the turn was never granted", || builds.turns_free() == 0).await;
+        until("the place was never given up", || builds.asking() == 0).await;
+        drop(reservation);
+        assert_eq!(builds.turns_free(), 1);
+    }
+
+    /// A turn handed to a waiting reservation by another's release, and the
+    /// reservation dropped before its task has run to take it up: the turn
+    /// is free, and the place is gone.
+    #[tokio::test]
+    async fn a_reservation_dropped_as_a_turn_is_handed_to_it_gives_it_back_at_once() {
+        let builds = MergeBuilds::new(1);
+        let holder = builds.turns.clone().acquire_owned().await.unwrap();
+        let reservation = Reservation::new(&builds);
+        until("the place was never asked for", || builds.asking() == 1).await;
+        // Its task has run once and is queued for the turn.
+        tokio::task::yield_now().await;
+        drop(holder);
+        drop(reservation);
+        assert_eq!(builds.turns_free(), 1);
+        assert_eq!(builds.asking(), 0);
+    }
+
+    /// A reservation dropped while it waits leaves no place in the queue
+    /// behind it: the next to ask is granted when the turn is free.
+    #[tokio::test]
+    async fn a_reservation_dropped_while_it_waits_leaves_no_place_behind() {
+        let builds = MergeBuilds::new(1);
+        let holder = builds.turns.clone().acquire_owned().await.unwrap();
+        let reservation = Reservation::new(&builds);
+        until("the place was never asked for", || builds.asking() == 1).await;
+        // Its task has run once and is queued for the turn.
+        tokio::task::yield_now().await;
+        drop(reservation);
+        assert_eq!(builds.asking(), 0);
+        drop(holder);
+        assert_eq!(builds.turns_free(), 1);
+    }
+}
