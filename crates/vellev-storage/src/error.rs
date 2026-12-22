@@ -34,6 +34,10 @@ pub enum StorageError {
     /// key in one request: asking again is refused again.
     #[error("{prefix} was not listed from a key: {reason}")]
     NotListed { prefix: String, reason: String },
+    /// A put refused before anything that could put the file was sent: none
+    /// of it lands, however late, and asking again is refused again.
+    #[error("{key} was not put, and nothing that could put it was sent: {reason}")]
+    Unsent { key: String, reason: String },
     /// A fact about the backup, for whoever asked to restore from it: it
     /// lists a file that is no longer in the backup store, and cannot be
     /// restored from by a cluster that does not have the file itself.
