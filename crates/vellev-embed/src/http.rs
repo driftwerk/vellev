@@ -274,6 +274,7 @@ fn runs_of(key: &[char], view: &Decoded) -> Vec<std::ops::Range<usize>> {
     // goes.
     let mut back = vec![0usize; view.chars.len()];
     for (at, c) in view.chars.iter().enumerate() {
+        crate::compared(key.len());
         for (of, k) in key.iter().enumerate() {
             here[of + 1] = match alike(*c, *k) {
                 true => before[of] + 1,
@@ -1169,19 +1170,27 @@ mod tests {
         // few more, however much follows, and those are no more than a
         // look through it for each shape of key and a few besides.
         //
-        // The count is of the passes that look for keys. A pass over all
-        // of what was said that looks for nothing, such as counting its
-        // characters, is not counted; the backstop for it is a wall
-        // clock, and a generous one so that a loaded machine does not
-        // fail it: a pass over sixteen megabytes takes some tens of
-        // milliseconds, and the limit is two seconds.
+        // The counts are of the passes that look for keys: the bytes
+        // looked through, and the characters set against the endpoint's
+        // own key (DW-687: not a wall clock, which a loaded machine
+        // fails). A pass over all of what was said that looks for nothing,
+        // such as counting its characters, is in neither; the code reads
+        // what is said past its start only for its length and the next
+        // character (`seen_whole`), and that is what these hold it to.
         let unread_after_the_start = |said: &str, what: &str| {
-            let began = std::time::Instant::now();
-            let (opening, bytes) = looked(said);
-            let took = began.elapsed();
-            assert!(took < Duration::from_secs(2), "{what}: it took {took:?}");
-            let (_, of_the_start) = looked(&said[..LOOKED_THROUGH + 64]);
+            let compared_for = |text: &str| {
+                crate::COMPARED_HERE.with(|compared| compared.set(0));
+                let looked = looked(text);
+                (looked, crate::COMPARED_HERE.with(std::cell::Cell::get))
+            };
+            let ((opening, bytes), compared) = compared_for(said);
+            let ((_, of_the_start), compared_of_the_start) =
+                compared_for(&said[..LOOKED_THROUGH + 64]);
             assert_eq!(bytes, of_the_start, "{what}: the rest was read");
+            assert_eq!(
+                compared, compared_of_the_start,
+                "{what}: the rest was set against the key"
+            );
             assert!(bytes > 0, "{what}: nothing was counted");
             assert!(
                 bytes <= (crate::KEYS.len() + 6) * LOOKED_THROUGH,
@@ -1220,8 +1229,9 @@ mod tests {
     /// said times the key's, whatever both are made of: a key of a
     /// thousand `a`s against four kilobytes of them, which set against
     /// each other one run at a time cost 1.45 seconds in a release build
-    /// and 34 in a debug one, take milliseconds in a release build and
-    /// under a second in a debug one.
+    /// and 34 in a debug one. Counted, not timed (DW-687): each character
+    /// of what was said, in each of the two views of it (as it reads and
+    /// as it was said), is set against each character of the key once.
     #[test]
     fn looking_for_the_own_key_costs_no_more_than_the_text_times_the_key() {
         for (key, said) in [
@@ -1233,12 +1243,18 @@ mod tests {
         ] {
             let http = Http::new("http://e.test", HttpApi::Openai, "m", Some(key.clone()))
                 .expect("an endpoint");
-            let began = std::time::Instant::now();
+            crate::COMPARED_HERE.with(|compared| compared.set(0));
             let passed = http.opening(&said, true);
-            let took = began.elapsed();
-            // Well short of the 34 seconds a debug build took before, on
-            // a busy machine.
-            assert!(took < Duration::from_secs(5), "it took {took:?}");
+            let compared = crate::COMPARED_HERE.with(std::cell::Cell::get);
+            // Of what is said as much as is looked through (all of it, at
+            // most LOOKED_THROUGH bytes, all one byte to a character here).
+            let looked = said.chars().count().min(LOOKED_THROUGH);
+            assert!(
+                compared <= 2 * looked * key.chars().count(),
+                "{compared} pairs for {looked} characters against {} of the key",
+                key.chars().count()
+            );
+            assert!(compared > 0, "nothing was compared");
             assert!(!passed.contains(&key[..PIECE]), "{passed}");
         }
     }

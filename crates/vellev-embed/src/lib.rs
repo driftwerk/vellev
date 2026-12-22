@@ -343,6 +343,25 @@ pub(crate) fn looked_through(bytes: usize) {
 #[inline(always)]
 pub(crate) fn looked_through(_bytes: usize) {}
 
+/// Counts, in tests and on this thread, `pairs` of a character of what was
+/// said set against a character of a key: so a test can hold what looking
+/// for the endpoint's own key costs to the text's length times the key's,
+/// which no timing does on a loaded machine (DW-687).
+#[cfg(test)]
+pub(crate) fn compared(pairs: usize) {
+    COMPARED_HERE.with(|compared| compared.set(compared.get() + pairs));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn compared(_pairs: usize) {}
+
+#[cfg(test)]
+thread_local! {
+    /// How many pairs [`compared`] has counted on this thread.
+    pub(crate) static COMPARED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many bytes [`looked_through`] has counted on this thread.
