@@ -4388,6 +4388,54 @@ mod tests {
         }
     }
 
+    /// The totals a segment keeps of its dead rows are a walk of its marks,
+    /// however they died: by delete, by upsert, by a later segment's flush,
+    /// by a merge they died under, or by their collection's drop.
+    #[test]
+    fn a_segments_dead_totals_are_a_walk_of_its_marks() {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0, 1]));
+        let held = |built: &Built| {
+            for segment in &built.state.segments {
+                let walked = Gone::of(
+                    &segment.dead,
+                    &segment.file,
+                    &segment.vectors,
+                    &segment.indexes,
+                );
+                assert_eq!(segment.gone, walked);
+            }
+        };
+        let row = |n: u128| titled(n as u64 % 2, n, 1 + n % 7);
+        for round in 0..6u128 {
+            let from = round * 150;
+            built.commit((from..from + 300).map(row).collect());
+            built.commit(
+                (from..from + 300)
+                    .step_by(7)
+                    .map(|n| delete(n as u64 % 2, n))
+                    .collect(),
+            );
+            built.flush();
+            held(&built);
+            built.commit((from..from + 300).step_by(5).map(row).collect());
+            held(&built);
+            // Deaths as the merge builds, which its commit carries out.
+            if built.state.segments.len() > 1 {
+                let (plan, fit) = built.planned();
+                built.commit((from..from + 300).step_by(3).map(row).collect());
+                built.state.compacted(&plan, fit);
+                held(&built);
+            }
+        }
+        built.commit(vec![Op::DropCollection {
+            collection: CollectionId(1),
+        }]);
+        held(&built);
+        let dead: usize = built.state.segments.iter().map(|s| s.dead.count()).sum();
+        assert!(dead > 500, "{dead} rows died");
+    }
+
     /// A run of tombstones alone is what they take, when anything older is
     /// left for them to act on, not nothing.
     #[test]
