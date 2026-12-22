@@ -37,6 +37,7 @@ use vellev_storage::timings::{Holder, KeptFor, MergeEnd, MergePhase, Seconds, Ti
 use vellev_storage::Work;
 
 use crate::allocator::Allocator;
+use crate::cache_watch::CacheWatch;
 use crate::memory::{Memory, MemoryFiles};
 use crate::server::App;
 use crate::turns::Turns;
@@ -144,6 +145,8 @@ pub(crate) struct Sources {
     pub audit: Arc<crate::audit::Counts>,
     /// How often such a request is written of.
     pub audit_limiter: Arc<crate::audit::Limiter>,
+    /// The cache directory's size and disk, if the node has a cache.
+    pub cache: Option<Arc<CacheWatch>>,
 }
 
 impl Default for Sources {
@@ -155,6 +158,7 @@ impl Default for Sources {
             audit_limiter: Arc::new(crate::audit::Limiter::new(std::time::Duration::from_secs(
                 1,
             ))),
+            cache: None,
         }
     }
 }
@@ -608,6 +612,52 @@ impl Collector for Counted {
         ] {
             let counter = ConstCounter::new(count.load(std::sync::atomic::Ordering::Relaxed));
             counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
+        }
+        if let Some(seen) = self.sources.cache.as_ref().and_then(|watch| watch.seen()) {
+            for (name, help, value) in seen.held.into_iter().flat_map(|held| [
+                (
+                    "cache_bytes",
+                    "Bytes of the finished files in the cache directory (not those part written, nor merges' spills; a file with two names once), as of the last walk of it (see cache_walk_age_seconds). The cache evicts nothing, so this only falls as files are deleted; the directory may be shared with other processes",
+                    held.bytes,
+                ),
+                (
+                    "cache_entries",
+                    "Finished files in the cache directory (not those part written, nor merges' spills), as of the last walk of it",
+                    held.entries,
+                ),
+            ]) {
+                let gauge = gauge_of(value);
+                gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
+            }
+            let age = ConstGauge::new(seen.at.elapsed().as_secs_f64());
+            age.encode(encoder.encode_descriptor(
+                "cache_walk_age_seconds",
+                "How long ago the cache directory was last walked for its size: it is walked every minute, so a figure far above that says the walk has stopped",
+                None,
+                age.metric_type(),
+            )?)?;
+            for (name, help, value) in [
+                (
+                    "cache_disk_free_bytes",
+                    "Room left on the file system the cache writes to, for a process with no privilege, as of the last walk. A disk that fills stops the cache writing; alert on it",
+                    seen.disk.map(|(free, _)| free),
+                ),
+                (
+                    "cache_disk_bytes",
+                    "Size of the file system the cache writes to",
+                    seen.disk.map(|(_, size)| size),
+                ),
+            ] {
+                if let Some(value) = value {
+                    let gauge = gauge_of(value);
+                    gauge.encode(encoder.encode_descriptor(
+                        name,
+                        help,
+                        None,
+                        gauge.metric_type(),
+                    )?)?;
+                }
+            }
         }
         self.memory(&mut encoder)?;
         let Some(node) = self.node.get() else {

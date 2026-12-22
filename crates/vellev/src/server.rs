@@ -257,6 +257,16 @@ impl App {
         self.measuring(memory)
     }
 
+    /// Report the size of the cache directory `dir` and the room its disk
+    /// has left. Walks it now, and every minute after.
+    pub fn watching_cache(self, dir: impl Into<std::path::PathBuf>) -> Self {
+        let memory = Sources {
+            cache: Some(crate::cache_watch::CacheWatch::new(dir)),
+            ..self.memory.clone()
+        };
+        self.measuring(memory)
+    }
+
     /// Read the process's and its cgroup's memory from `files`, in place
     /// of this process's own.
     pub fn reading_memory_from(self, files: MemoryFiles) -> Self {

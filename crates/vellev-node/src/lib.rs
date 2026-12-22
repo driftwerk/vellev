@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
 use futures::future::join_all;
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, watch, OnceCell, Semaphore};
-use tokio::task::AbortHandle;
+use tokio::sync::{mpsc, watch, Notify, OnceCell, Semaphore};
+use tokio::task::{AbortHandle, JoinHandle};
 use vellev_core::{Embedding, ModelFault, NodeId, Partition, RequestId, TenantId};
 use vellev_embed::{EmbedError, Embedders};
 use vellev_storage::blobs::{Blobs, SpillFigures};
@@ -2142,6 +2142,14 @@ struct Inner {
     sweep_hold: Mutex<Option<Arc<SweepHold>>>,
     /// Set as the node shuts down: from then on it renews no hold.
     renewals_stopped: Arc<AtomicBool>,
+    /// The task that backs tenants up of the node's own accord, while there
+    /// is one (DW-688).
+    backing: Mutex<Option<JoinHandle<()>>>,
+    /// Told as the node shuts down, to end the wait between that task's
+    /// rounds.
+    backing_stopped: Arc<Notify>,
+    /// The tasks that let go claims on backups dropped unreleased.
+    releasing: backing::Releasing,
     /// When the node was made: how old its census is until its first sweep.
     started: Instant,
     /// How many tenants sweeps chose to let go but kept, by why.
@@ -2442,6 +2450,9 @@ impl Node {
             sweep_on_time: AtomicBool::new(false),
             sweep_hold: Mutex::default(),
             renewals_stopped: Arc::default(),
+            backing: Mutex::default(),
+            backing_stopped: Arc::default(),
+            releasing: Arc::default(),
             started: Instant::now(),
             kept_by_sweeps: Mutex::default(),
             kept_since: Mutex::default(),
@@ -3019,6 +3030,7 @@ impl Node {
             open.tenants.drain().map(|(_, opening)| opening).collect()
         };
         let releases = Releases::unflushed(&self.0.settings);
+        let backing = self.0.backing_ended(releases.over());
         let releasing = openings.into_iter().map(|opening| {
             let releases = &releases;
             async move {
@@ -3039,7 +3051,10 @@ impl Node {
                 }
             }
         });
-        let sent = join_all(releasing).await.into_iter().flatten();
+        let (sent, ()) = tokio::join!(
+            async { join_all(releasing).await.into_iter().flatten() },
+            backing
+        );
         warn_unsent(sent, "shutdown's");
         if let Err(error) = self.0.coordinator.depart(&self.0.settings.node).await {
             tracing::warn!(%error, "the node could not take itself off the register");

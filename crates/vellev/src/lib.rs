@@ -4,6 +4,7 @@ mod admission;
 pub mod allocator;
 mod api;
 pub mod audit;
+pub mod cache_watch;
 pub mod config;
 pub mod identity;
 pub mod import;
