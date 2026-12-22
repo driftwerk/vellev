@@ -4160,6 +4160,160 @@ mod tests {
         );
     }
 
+    /// "a" and "b", each with a searchable title and a filterable number,
+    /// with vectors of 2 and 8 dimensions.
+    fn two_shapes(ids: &[u64]) -> Vec<Op> {
+        ids.iter()
+            .map(|&id| Op::CreateCollection {
+                id: CollectionId(id),
+                schema: Box::new(Collection {
+                    properties: vec![
+                        Property::new("title", DataType::Text).searchable(),
+                        Property::new("n", DataType::Int),
+                    ],
+                    embedding: Embedding {
+                        dimensions: [2, 8][id as usize],
+                        ..schema("any").embedding
+                    },
+                    ..schema(["a", "b"][id as usize])
+                }),
+            })
+            .collect()
+    }
+
+    /// Row `n` of `collection`, of [`two_shapes`], its title `words` words.
+    fn titled(collection: u64, n: u128, words: u128) -> Op {
+        let title: Vec<String> = (0..words)
+            .map(|at| format!("w{}", (n + at) % 500))
+            .collect();
+        Op::Upsert {
+            collection: CollectionId(collection),
+            object: Object {
+                id: oid(n),
+                properties: BTreeMap::from([
+                    ("title".to_string(), Value::Text(title.join(" "))),
+                    ("n".to_string(), Value::Int(n as i64)),
+                ]),
+                vector: Some(vec![1.0; [2, 8][collection as usize]]),
+            },
+        }
+    }
+
+    fn reckoned_whole(state: &State) -> Reckoning {
+        let plan = Merge {
+            run: 0..1,
+            keys: Vec::new(),
+        };
+        state.merge_reckoning(&plan, CLUSTERED_ABOVE, None)
+    }
+
+    /// `got`, of a segment with dead rows, comes to what `want`, of one of
+    /// its live rows alone, does: its rows, frame and vectors to a fiftieth,
+    /// its indexes no further short than a tenth nor over by half.
+    fn comes_to(got: Reckoning, want: Reckoning) {
+        for (name, got, want, under, over) in [
+            ("rows", got.rows, want.rows, 0.98, 1.02),
+            ("encoded", got.encoded, want.encoded, 0.98, 1.02),
+            ("vectors", got.vectors, want.vectors, 0.98, 1.02),
+            ("indexed", got.indexed, want.indexed, 0.9, 1.5),
+            ("indexing", got.indexing, want.indexing, 0.9, 1.5),
+        ] {
+            assert!(
+                got >= under * want && got <= over * want,
+                "{name}: {got}, of {want}"
+            );
+        }
+    }
+
+    /// Nine rows of ten are "b"'s, long, between "a"'s short ones.
+    fn mostly_b(n: u128) -> Op {
+        match n % 10 {
+            0 => titled(0, n, 2),
+            _ => titled(1, n, 40),
+        }
+    }
+
+    fn only_a() -> Reckoning {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..4_000).step_by(10).map(mostly_b).collect());
+        built.flush();
+        reckoned_whole(&built.state)
+    }
+
+    /// §2.9 item 9: a survivor is reckoned as what it holds, however many of
+    /// another collection's rows beside it have died.
+    #[test]
+    fn deaths_all_of_one_collection_shrink_nothing_of_another() {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0, 1]));
+        built.commit((0..4_000).map(mostly_b).collect());
+        built.flush();
+        built.commit(
+            (0..4_000)
+                .filter(|n| n % 10 != 0)
+                .map(|n| delete(1, n))
+                .collect(),
+        );
+        comes_to(reckoned_whole(&built.state), only_a());
+    }
+
+    /// A collection dropped before its segment was loaded has no index, and
+    /// its rows are dead: the survivor is reckoned as what it holds.
+    #[test]
+    fn a_segment_loaded_with_a_dropped_collection_reckons_the_others_whole() {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0, 1]));
+        built.commit((0..4_000).map(mostly_b).collect());
+        built.flush();
+        let segment = &built.state.segments[0];
+        let mut rows = segment.file.rows.clone();
+        for (at, row) in rows.iter_mut().enumerate() {
+            row.object.vector = segment.vectors.get(at).map(<[f32]>::to_vec);
+        }
+        let column = Column::taken_from(&mut rows);
+        let file = SegmentFile {
+            position: segment.file.position,
+            rows,
+            tombstones: Vec::new(),
+        };
+        let mut loaded = Built::new(&[]);
+        loaded.commit(two_shapes(&[0]));
+        loaded
+            .state
+            .attach(
+                segment.meta.clone(),
+                Loaded::fresh(file, column, Stored::default()),
+            )
+            .unwrap();
+        comes_to(reckoned_whole(&loaded.state), only_a());
+    }
+
+    /// Deaths uneven within a collection: the long rows left when the short
+    /// ones went are reckoned as long, and the short ones as short.
+    #[test]
+    fn deaths_of_one_length_leave_the_others_length() {
+        for short_die in [true, false] {
+            let row = |n: u128| titled(0, n, if n % 2 == 0 { 40 } else { 1 });
+            let dies = |n: u128| (n % 2 == 1) == short_die;
+            let mut built = Built::new(&[]);
+            built.commit(two_shapes(&[0]));
+            built.commit((0..4_000).map(row).collect());
+            built.flush();
+            built.commit(
+                (0..4_000)
+                    .filter(|&n| dies(n))
+                    .map(|n| delete(0, n))
+                    .collect(),
+            );
+            let mut left = Built::new(&[]);
+            left.commit(two_shapes(&[0]));
+            left.commit((0..4_000).filter(|&n| !dies(n)).map(row).collect());
+            left.flush();
+            comes_to(reckoned_whole(&built.state), reckoned_whole(&left.state));
+        }
+    }
+
     /// A run of tombstones alone is what they take, when anything older is
     /// left for them to act on, not nothing.
     #[test]
