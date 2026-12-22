@@ -825,6 +825,9 @@ impl Blobs for Within {
     fn creates_at_most(&self) -> Option<usize> {
         self.inner.creates_at_most()
     }
+    fn lands_within(&self) -> Duration {
+        self.inner.lands_within()
+    }
     /// The store is given `within` each time it is left to itself: from
     /// when it is asked until it asks for the first part, from each part
     /// it is handed until it asks for the next, and from the end of them
@@ -935,6 +938,9 @@ impl Blobs for Deleting {
     }
     fn creates_at_most(&self) -> Option<usize> {
         self.inner.creates_at_most()
+    }
+    fn lands_within(&self) -> Duration {
+        self.inner.lands_within()
     }
     async fn put_parts(
         &self,

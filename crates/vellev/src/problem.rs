@@ -183,6 +183,7 @@ fn code(error: &StorageError) -> Code {
         E::Missing { .. }
         | E::Corrupt { .. }
         | E::NotCreated { .. }
+        | E::Unsent { .. }
         | E::NotListed { .. }
         | E::UnusableRecords { .. }
         | E::UnsupportedVersion { .. }
@@ -435,6 +436,12 @@ mod tests {
         );
         assert_eq!(told(StorageError::Closed), unavailable);
         assert_eq!(told(blob()), unavailable);
+        let unsent = StorageError::Unsent {
+            key: "k".into(),
+            reason: "too large".into(),
+        };
+        let internal = (StatusCode::INTERNAL_SERVER_ERROR, Code::Internal);
+        assert_eq!(told(unsent), internal);
         let unembedded = || StorageError::Embedding {
             model: "m".into(),
             reason: "away".into(),

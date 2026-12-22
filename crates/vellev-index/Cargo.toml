@@ -8,9 +8,14 @@ publish = true
 description = "Vector, keyword and filter indexes of the vellev vector database"
 keywords = ["vector", "database", "search", "embeddings"]
 categories = ["database"]
+# The instruction-count guard runs only in this repository's CI.
+exclude = ["examples/score_cost.rs", "tests/score_cost.rs"]
 
 [features]
 openapi = ["dep:utoipa", "vellev-core/openapi"]
+# The way the sums over vectors are made in, said by `vector::scoring_way`:
+# for the `score_cost` example the instruction-count guard runs.
+scoring-way = []
 
 [dependencies]
 vellev-core.workspace = true
@@ -30,6 +35,8 @@ utoipa = { workspace = true, optional = true }
 libc = "0.2"
 
 [dev-dependencies]
+# Its `score_cost` example says the way its sums are made in.
+vellev-index = { path = ".", features = ["scoring-way"] }
 libc = "0.2"
 proptest.workspace = true
 rmp-serde.workspace = true
