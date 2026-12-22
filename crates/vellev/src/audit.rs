@@ -128,6 +128,14 @@ impl ActorSlot {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(actor);
     }
 
+    /// Say who, unless it is said already.
+    pub fn set_if_empty(&self, actor: Actor) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert(actor);
+    }
+
     pub fn get(&self) -> Option<Actor> {
         self.0
             .lock()

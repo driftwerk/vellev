@@ -454,7 +454,15 @@ const HANDING_OVER_RETRY: Duration = Duration::from_secs(1);
 /// node has waited as long as it means to, as one that may or may not have
 /// been done.
 async fn admitting(Shared(app): Shared<App>, request: Request, next: Next) -> Response {
+    // A request turned away or cut off here has not had its key read: it is
+    // nobody's, for the audit, and not a request that came with none.
+    let slot = request.extensions().get::<ActorSlot>().cloned();
+    let unplaced = || {
+        slot.iter()
+            .for_each(|slot| slot.set_if_empty(Actor::Undetermined))
+    };
     let Some(_admitted) = app.admission.admit() else {
+        unplaced();
         return ApiError::unavailable("the node is stopping")
             .after(HANDING_OVER_RETRY)
             .into_response();
@@ -463,6 +471,7 @@ async fn admitting(Shared(app): Shared<App>, request: Request, next: Next) -> Re
         biased;
         response = next.run(request) => response,
         () = app.admission.cut_made() => {
+            unplaced();
             ApiError::new(Code::Uncertain, "the node stopped before this was answered")
                 .into_response()
         }
@@ -1156,6 +1165,26 @@ mod tests {
             request_id: Uuid::nil(),
             done: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_turned_away_while_the_node_stops_is_counted_as_neither_missing_nor_nobodys()
+    {
+        let app = app();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/tenants", listener.local_addr().unwrap());
+        let router = router(app.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        app.admission.drain();
+        let answer = reqwest::Client::new()
+            .get(&url)
+            .bearer_auth("a-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(app.memory.audit.unauthenticated.load(Ordering::Relaxed), 0);
+        assert_eq!(app.memory.audit.unknown_key.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
