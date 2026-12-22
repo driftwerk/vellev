@@ -8153,7 +8153,7 @@ impl<S: object_store::ObjectStore> object_store::ObjectStore for SlowAbort<S> {
     async fn put_multipart_opts(
         &self,
         location: &object_store::path::Path,
-        opts: object_store::PutMultipartOpts,
+        opts: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
         let upload = self.0.put_multipart_opts(location, opts).await?;
         Ok(Box::new(SlowAborting(upload)))
@@ -8212,12 +8212,14 @@ async fn a_backup_aborted_by_the_stop_leaves_no_upload_in_the_store() {
             ..ThrottleConfig::default()
         },
     ));
-    let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(stalled)).transferring(
-        vellev_storage::blobs::Transfers {
-            part_bytes: 16,
-            request_within: Duration::from_secs(60 * 60),
-        },
-    ));
+    let store: Arc<dyn Blobs> = Arc::new(
+        ObjectBlobs::new(Arc::new(stalled))
+            .transferring(vellev_storage::blobs::Transfers {
+                part_bytes: 16,
+                request_within: Duration::from_secs(60 * 60),
+            })
+            .aborting(aborts.clone()),
+    );
     let node = cluster.node_from(Settings {
         backups: Some(store),
         aborts: aborts.clone(),
