@@ -189,13 +189,13 @@ impl Node {
         let by = Instant::now() + Duration::from_secs(30);
         loop {
             let asked = http.get(&url).timeout(Duration::from_secs(1)).send().await;
-            if asked.is_ok_and(|answer| answer.status().is_success()) {
+            if matches!(&asked, Ok(answer) if answer.status().is_success()) {
                 return;
             }
             let exited = self.child.as_mut().and_then(|c| c.try_wait().unwrap());
             assert!(
                 exited.is_none() && Instant::now() < by,
-                "{} never became ready ({exited:?}):\n{}",
+                "{} never became ready ({exited:?}, last answered {asked:?}):\n{}",
                 self.name,
                 self.tail()
             );

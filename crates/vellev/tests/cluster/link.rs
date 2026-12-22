@@ -28,10 +28,17 @@ pub struct Link {
     accepting: tokio::task::JoinHandle<()>,
 }
 
-/// An address nothing listens on.
+/// An address nothing listens on, for a node to listen on and come back to:
+/// below the ports the system gives connections of its own, so that none
+/// takes it while the node is down.
 pub fn free_address() -> String {
-    let probe = Probe::bind("127.0.0.1:0").unwrap();
-    probe.local_addr().unwrap().to_string()
+    loop {
+        let port = 20_000 + (uuid::Uuid::new_v4().as_u128() % 10_000) as u16;
+        let address = format!("127.0.0.1:{port}");
+        if Probe::bind(&address).is_ok() {
+            return address;
+        }
+    }
 }
 
 impl Link {
@@ -42,7 +49,8 @@ impl Link {
         let affected = Arc::new(AtomicU64::new(0));
         let (upstream, counted) = (upstream.to_string(), affected.clone());
         let accepting = tokio::spawn(async move {
-            while let Ok((near, _)) = listener.accept().await {
+            loop {
+                let near = accept(&listener).await;
                 let carried = carry(near, upstream.clone(), watched.clone(), counted.clone());
                 tokio::spawn(carried);
             }
@@ -69,6 +77,20 @@ impl Drop for Link {
     fn drop(&mut self) {
         self.accepting.abort();
         self.set(State::Cut);
+    }
+}
+
+/// The next connection. A failure to take one is waited out: a link that
+/// gave up listening would be a fault no test put there.
+async fn accept(listener: &TcpListener) -> TcpStream {
+    loop {
+        match listener.accept().await {
+            Ok((near, _)) => return near,
+            Err(error) => {
+                eprintln!("a link could not accept: {error}");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
     }
 }
 

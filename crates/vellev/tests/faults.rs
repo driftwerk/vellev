@@ -98,21 +98,29 @@ async fn holder(shared: &Shared, nodes: &[Node], tenant: &str) -> usize {
     }
 }
 
-/// Wait until `tenant` is no longer held by `node`: the fault has bitten.
-async fn taken_from(shared: &Shared, node: &Node, tenant: &str, fault: Fault) {
+/// Wait until another node holds `tenant` and has had writes of it
+/// acknowledged: the node at fault is superseded, not merely late.
+async fn taken_from(shared: &Shared, node: &Node, workload: &Workload, tenant: &str, fault: Fault) {
     let by = Instant::now() + RECOVERS_WITHIN;
-    while shared
-        .holders(tenant)
-        .await
-        .iter()
-        .any(|h| h.starts_with(&node.url))
-    {
+    loop {
+        let holders = shared.holders(tenant).await;
+        if !holders.is_empty() && !holders.iter().any(|h| h.starts_with(&node.url)) {
+            break;
+        }
         assert!(
             Instant::now() < by,
             "{fault:?}: {tenant} never left {}",
             node.name
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let before: u64 = workload.acked(tenant).iter().sum();
+    while workload.acked(tenant).iter().sum::<u64>() < before + 5 {
+        assert!(
+            Instant::now() < by,
+            "{fault:?}: {tenant} is taken by nobody"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -148,14 +156,12 @@ async fn inflict(
     match fault {
         Fault::Kill => {
             nodes[at].kill();
-            taken_from(shared, &nodes[at], tenant, fault).await;
+            taken_from(shared, &nodes[at], workload, tenant, fault).await;
             restart(&mut nodes[at]).await;
         }
         Fault::Pause => {
             nodes[at].pause();
-            taken_from(shared, &nodes[at], tenant, fault).await;
-            // Others take writes before it comes back.
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            taken_from(shared, &nodes[at], workload, tenant, fault).await;
             nodes[at].resume();
         }
         Fault::StallDatabase | Fault::CutDatabase => {
@@ -166,7 +172,7 @@ async fn inflict(
             let link = &nodes[at].links.postgres;
             let before = link.affected();
             link.set(state);
-            taken_from(shared, &nodes[at], tenant, fault).await;
+            taken_from(shared, &nodes[at], workload, tenant, fault).await;
             tokio::time::sleep(Duration::from_secs(3)).await;
             assert!(link.affected() > before, "{fault:?}");
             link.set(State::Open);
@@ -203,8 +209,12 @@ async fn inflict(
             }
         }
         Fault::CutDatabaseForAll => {
+            let before: Vec<u64> = nodes.iter().map(|n| n.links.postgres.affected()).collect();
             nodes.iter().for_each(|n| n.links.postgres.set(State::Cut));
             tokio::time::sleep(Duration::from_secs(5)).await;
+            for (node, before) in nodes.iter().zip(before) {
+                assert!(node.links.postgres.affected() > before, "{fault:?}");
+            }
             nodes.iter().for_each(|n| n.links.postgres.set(State::Open));
         }
         Fault::Restart => {

@@ -185,14 +185,23 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
+          # A release is held to the release before it, once that is one
+          # that hands its tenants over as it stops (DW-682, 6a4db19).
+          if [[ "$GITHUB_REF" == refs/tags/v* ]] &&
+             tag=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null) &&
+             git merge-base --is-ancestor 6a4db19 "$tag"; then
+            BASE=$tag
+          fi
           if ! git cat-file -e "${BASE:-none}^{commit}" 2>/dev/null; then
             BASE=$(git rev-parse HEAD^)
           fi
           echo "The build before: $BASE"
           git worktree add --detach "$RUNNER_TEMP/before" "$BASE"
-          CARGO_TARGET_DIR="$PWD/target" cargo build --locked -p vellev \
+          # Built apart from this one's: in one target directory cargo takes
+          # the older sources of this checkout for already built.
+          CARGO_TARGET_DIR="$RUNNER_TEMP/before-target" cargo build --locked -p vellev \
             --manifest-path "$RUNNER_TEMP/before/Cargo.toml"
-          cp target/debug/vellev "$RUNNER_TEMP/vellev-before"
+          cp "$RUNNER_TEMP/before-target/debug/vellev" "$RUNNER_TEMP/vellev-before"
       - name: Faults and a rolling upgrade
         env:
           VELLEV_BASELINE_BIN: ${{ runner.temp }}/vellev-before

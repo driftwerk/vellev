@@ -16,13 +16,20 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
-use vellev_api::{Change, Code, Content, CONSISTENCY};
+use vellev_api::{Change, Changes, Code, Content, CONSISTENCY};
 use vellev_client::{Client, Error, Options, Records};
 use vellev_core::{CollectionName, ObjectId, TenantId};
 
 use super::KEY;
 
 const COLLECTION: &str = "notes";
+
+/// The kinds of writer, each of which must go on being acknowledged.
+const KINDS: usize = 3;
+const OWNED: usize = 0;
+const PAIRS: usize = 1;
+const COUNTER: usize = 2;
+type Tally = [AtomicU64; KINDS];
 
 /// What an id may hold: the number written, or nothing.
 type Held = Option<i64>;
@@ -39,8 +46,8 @@ struct Entry {
 struct Ledger {
     /// By tenant, then id.
     entries: BTreeMap<String, BTreeMap<String, Entry>>,
-    counter_acked: BTreeMap<String, i64>,
-    counter_unknown: BTreeMap<String, i64>,
+    /// By tenant: the least and the most the counter may hold.
+    counters: BTreeMap<String, (i64, i64)>,
     failures: Vec<String>,
     wrong: Vec<String>,
 }
@@ -48,7 +55,7 @@ struct Ledger {
 pub struct Workload {
     pub tenants: Vec<String>,
     ledger: Arc<Mutex<Ledger>>,
-    acked: Arc<BTreeMap<String, AtomicU64>>,
+    acked: Arc<BTreeMap<String, Tally>>,
     stop: Arc<AtomicBool>,
     /// Held shared by a writer for each write, and alone to have none.
     gate: Arc<RwLock<()>>,
@@ -66,6 +73,11 @@ fn id(n: u128) -> ObjectId {
 
 fn counter_id() -> ObjectId {
     id(1)
+}
+
+fn changes(n: i64) -> Changes {
+    let properties = json!({ "title": format!("note {n}"), "n": n });
+    serde_json::from_value(json!({ "properties": properties })).unwrap()
 }
 
 fn content(n: i64) -> Content {
@@ -87,10 +99,10 @@ impl Workload {
             .map(|n| format!("t{n}-{}", &run[..8]))
             .collect();
         let ledger = Arc::new(Mutex::new(Ledger::default()));
-        let acked: Arc<BTreeMap<String, AtomicU64>> = Arc::new(
+        let acked: Arc<BTreeMap<String, Tally>> = Arc::new(
             tenants
                 .iter()
-                .map(|tenant| (tenant.clone(), AtomicU64::new(0)))
+                .map(|tenant| (tenant.clone(), Tally::default()))
                 .collect(),
         );
         let stop = Arc::new(AtomicBool::new(false));
@@ -140,17 +152,22 @@ impl Workload {
         self.gate.clone().write_owned().await
     }
 
-    /// Writes acknowledged so far for `tenant`.
-    pub fn acked(&self, tenant: &str) -> u64 {
-        self.acked[tenant].load(Ordering::SeqCst)
+    /// Writes acknowledged so far for `tenant`, by each kind of writer.
+    pub fn acked(&self, tenant: &str) -> [u64; KINDS] {
+        std::array::from_fn(|kind| self.acked[tenant][kind].load(Ordering::SeqCst))
     }
 
-    /// Wait until every tenant has had `more` writes acknowledged.
+    /// Wait until every writer of every tenant has had `more` writes
+    /// acknowledged.
     pub async fn progresses(&self, more: u64, within: Duration, after: &str) {
-        let wanted: Vec<u64> = self.tenants.iter().map(|t| self.acked(t) + more).collect();
+        let wanted: Vec<[u64; KINDS]> = self
+            .tenants
+            .iter()
+            .map(|t| self.acked(t).map(|acked| acked + more))
+            .collect();
         let by = Instant::now() + within;
         for (tenant, wanted) in self.tenants.iter().zip(wanted) {
-            while self.acked(tenant) < wanted {
+            while self.acked(tenant).iter().zip(wanted).any(|(a, w)| *a < w) {
                 assert!(
                     Instant::now() < by,
                     "{after}: {tenant} takes no writes; last failures: {:#?}",
@@ -186,36 +203,38 @@ impl Workload {
         let mut acknowledged = 0;
         for tenant in &self.tenants {
             let held = list(&http, node, tenant).await;
-            let ledger = self.ledger.lock().unwrap();
-            let empty = BTreeMap::new();
-            let entries = ledger.entries.get(tenant).unwrap_or(&empty);
-            for (id, entry) in entries {
-                let found = held.get(id).copied();
-                if found != entry.acked && Some(found) != entry.unknown {
-                    wrong.push(format!("{tenant}/{id} holds {found:?}, told {entry:?}"));
+            {
+                let ledger = self.ledger.lock().unwrap();
+                let empty = BTreeMap::new();
+                let entries = ledger.entries.get(tenant).unwrap_or(&empty);
+                for (id, entry) in entries {
+                    let found = held.get(id).copied();
+                    if found != entry.acked && Some(found) != entry.unknown {
+                        wrong.push(format!("{tenant}/{id} holds {found:?}, told {entry:?}"));
+                    }
+                    if let Some(pair) = &entry.pair {
+                        let other = held.get(pair).copied();
+                        if other != found {
+                            wrong.push(format!("{tenant}: half a batch: {found:?} and {other:?}"));
+                        }
+                    }
+                    acknowledged += usize::from(entry.acked.is_some());
                 }
-                if let Some(pair) = &entry.pair {
-                    let other = held.get(pair).copied();
-                    if other != found {
-                        wrong.push(format!("{tenant}: half a batch: {found:?} and {other:?}"));
+                let counter = counter_id().to_string();
+                for id in held.keys() {
+                    if *id != counter && !entries.contains_key(id) {
+                        wrong.push(format!("{tenant}/{id} is held and was never written"));
                     }
                 }
-                acknowledged += usize::from(entry.acked.is_some());
-            }
-            let counter = counter_id().to_string();
-            for id in held.keys() {
-                if *id != counter && !entries.contains_key(id) {
-                    wrong.push(format!("{tenant}/{id} is held and was never written"));
+                let value = held.get(&counter).copied().unwrap_or(-1);
+                let (least, most) = ledger.counters.get(tenant).copied().unwrap_or_default();
+                if value < least || value > most {
+                    wrong.push(format!(
+                        "{tenant}: counter {value}, not within {least} to {most}"
+                    ));
                 }
             }
-            let value = held.get(&counter).copied().unwrap_or(-1);
-            let acked = ledger.counter_acked.get(tenant).copied().unwrap_or(0);
-            let unknown = ledger.counter_unknown.get(tenant).copied().unwrap_or(0);
-            if value < acked || value > acked + unknown {
-                wrong.push(format!(
-                    "{tenant}: counter {value}, {acked} acknowledged and {unknown} unknown"
-                ));
-            }
+            wrong.extend(searched(&http, node, tenant, &held).await);
         }
         assert!(acknowledged > 0, "nothing was acknowledged to hold");
         assert!(
@@ -228,33 +247,73 @@ impl Workload {
     }
 }
 
+/// What is wrong with what `node` finds by searching `tenant`, against what
+/// it lists: a search reads the indexes, which another build may have made.
+async fn searched(
+    http: &reqwest::Client,
+    node: &str,
+    tenant: &str,
+    held: &BTreeMap<String, i64>,
+) -> Vec<String> {
+    const LIMIT: usize = 100;
+    let collection = format!("{node}/v1/tenants/{tenant}/collections/{COLLECTION}");
+    let mut wrong = Vec::new();
+    for (kind, asked) in [
+        ("nearest", json!({ "vector": [1.0, 0.0], "limit": LIMIT })),
+        ("keyword", json!({ "text": "note", "limit": LIMIT })),
+    ] {
+        let answer = strongly(http, &format!("{collection}/{kind}"), &asked).await;
+        let results = answer["results"].as_array().unwrap();
+        if results.len() != held.len().min(LIMIT) {
+            wrong.push(format!(
+                "{tenant}: {kind} finds {} of {}",
+                results.len(),
+                held.len()
+            ));
+        }
+        for found in results {
+            let id = found["id"].as_str().unwrap();
+            if held.get(id).copied() != found["properties"]["n"].as_i64() {
+                wrong.push(format!("{tenant}: {kind} finds {found}, not as listed"));
+            }
+        }
+    }
+    wrong
+}
+
+/// What a query is answered when read strongly, asked until it is.
+async fn strongly(http: &reqwest::Client, url: &str, asked: &Value) -> Value {
+    let by = Instant::now() + Duration::from_secs(60);
+    loop {
+        let answered = http
+            .post(url)
+            .bearer_auth(KEY)
+            .header(CONSISTENCY, "strong")
+            .timeout(Duration::from_secs(10))
+            .json(asked)
+            .send()
+            .await;
+        match answered {
+            Ok(answer) if answer.status().is_success() => return answer.json().await.unwrap(),
+            other => {
+                assert!(Instant::now() < by, "{url} is never answered: {other:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
 /// Every object of `tenant` as `node` holds it now, by id.
 async fn list(http: &reqwest::Client, node: &str, tenant: &str) -> BTreeMap<String, i64> {
     let url = format!("{node}/v1/tenants/{tenant}/collections/{COLLECTION}/list");
     let mut held = BTreeMap::new();
     let mut after: Option<Value> = None;
-    let by = Instant::now() + Duration::from_secs(60);
     loop {
         let mut page = json!({ "limit": 500 });
         if let Some(after) = &after {
             page["after"] = after.clone();
         }
-        let asked = http
-            .post(&url)
-            .bearer_auth(KEY)
-            .header(CONSISTENCY, "strong")
-            .timeout(Duration::from_secs(10))
-            .json(&page)
-            .send()
-            .await;
-        let answer: Value = match asked {
-            Ok(answer) if answer.status().is_success() => answer.json().await.unwrap(),
-            other => {
-                assert!(Instant::now() < by, "{url} is never answered: {other:?}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
+        let answer = strongly(http, &url, &page).await;
         for object in answer["objects"].as_array().unwrap() {
             held.insert(
                 object["id"].as_str().unwrap().to_string(),
@@ -273,7 +332,7 @@ struct Writer {
     client: Client,
     tenant: String,
     ledger: Arc<Mutex<Ledger>>,
-    acked: Arc<BTreeMap<String, AtomicU64>>,
+    acked: Arc<BTreeMap<String, Tally>>,
     stop: Arc<AtomicBool>,
     gate: Arc<RwLock<()>>,
 }
@@ -292,14 +351,21 @@ impl Writer {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    fn acknowledged(&self) {
-        self.acked[&self.tenant].fetch_add(1, Ordering::SeqCst);
+    fn acknowledged(&self, kind: usize) {
+        self.acked[&self.tenant][kind].fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A request that failed, which a rolling upgrade is to have none of.
+    fn failed(&self, what: &str, error: &Error) {
+        let failure = format!("{} {what}: {error:?}", self.tenant);
+        self.ledger.lock().unwrap().failures.push(failure);
     }
 
     fn record(&self, ids: &[ObjectId], wrote: Held, outcome: Result<(), &Error>) {
         let mut ledger = self.ledger.lock().unwrap();
         if let Err(error) = outcome {
-            ledger.failures.push(format!("{}: {error:?}", self.tenant));
+            let failure = format!("{} write: {error:?}", self.tenant);
+            ledger.failures.push(failure);
         }
         let entries = ledger.entries.entry(self.tenant.clone()).or_default();
         for (n, id) in ids.iter().enumerate() {
@@ -324,14 +390,19 @@ impl Writer {
             let writing = self.gate.read().await;
             // Each id is written a few times, the last of them now and then
             // a delete.
-            let (wrote, outcome) = match n % 12 == 0 {
-                true => (None, records.delete(current).await),
-                false => (Some(n), records.put(current, &content(n)).await),
+            // The second write to an id is a patch.
+            let (wrote, outcome) = match (n % 12, n % 4) {
+                (0, _) => (None, records.delete(current).await),
+                (_, 2) => (Some(n), records.patch(current, &changes(n)).await),
+                _ => (Some(n), records.put(current, &content(n)).await),
             };
             self.record(&[current], wrote, outcome.as_ref().map(drop));
             if outcome.is_ok() {
-                self.acknowledged();
+                self.acknowledged(OWNED);
                 self.reads_back(&records, current, wrote).await;
+            }
+            if n % 5 == 0 {
+                self.searches(&records).await;
             }
             if outcome.is_err() || n % 4 == 0 {
                 next += 1;
@@ -344,8 +415,9 @@ impl Writer {
 
     /// A read that is answered sees the write acknowledged just before it.
     async fn reads_back(&self, records: &Records, id: ObjectId, wrote: Held) {
-        let Ok(found) = records.get(id).await else {
-            return;
+        let found = match records.get(id).await {
+            Ok(found) => found,
+            Err(error) => return self.failed("read", &error),
         };
         let found = found.and_then(|found| found.properties["n"].as_i64());
         if found != wrote {
@@ -353,6 +425,17 @@ impl Writer {
                 "{}/{id}: read {found:?} after {wrote:?} was acknowledged",
                 self.tenant
             ));
+        }
+    }
+
+    async fn searches(&self, records: &Records) {
+        let nearest = serde_json::from_value(json!({ "vector": [1.0, 0.0], "limit": 5 }));
+        if let Err(error) = records.nearest(&nearest.unwrap()).await {
+            self.failed("nearest", &error);
+        }
+        let keyword = serde_json::from_value(json!({ "text": "note", "limit": 5 }));
+        if let Err(error) = records.keyword(&keyword.unwrap()).await {
+            self.failed("keyword", &error);
         }
     }
 
@@ -373,32 +456,45 @@ impl Writer {
             let outcome = tenant.apply(changes).await;
             self.record(&ids, Some(n), outcome.as_ref().map(drop));
             if outcome.is_ok() {
-                self.acknowledged();
+                self.acknowledged(PAIRS);
             }
             drop(writing);
             Self::pause().await;
         }
     }
 
+    /// Increment on the version read, holding every read to the least and
+    /// the most the counter may be: what was last acknowledged, and the
+    /// furthest a write not answered may have taken it.
     async fn counter(self) {
         let records = self.records();
+        let (mut least, mut most) = (0, 0);
         while self.going() {
             Self::pause().await;
             let _writing = self.gate.read().await;
-            let Ok(Some(found)) = records.get(counter_id()).await else {
+            let found = match records.get(counter_id()).await {
+                Ok(found) => found,
+                Err(error) => {
+                    self.failed("counter read", &error);
+                    continue;
+                }
+            };
+            let value = found
+                .as_ref()
+                .and_then(|found| found.properties["n"].as_i64());
+            let Some((found, value)) = found.zip(value) else {
+                self.ledger_wrong("the counter is gone".into());
                 continue;
             };
-            let value = found.properties["n"].as_i64().unwrap();
+            if value < least || value > most {
+                self.ledger_wrong(format!("counter {value}, not within {least} to {most}"));
+            }
             let mut content = content(value + 1);
             content.only_if_version = found.version;
-            let outcome = records.put(counter_id(), &content).await;
-            let mut ledger = self.ledger.lock().unwrap();
-            match outcome {
+            match records.put(counter_id(), &content).await {
                 Ok(_) => {
-                    let acked = ledger.counter_acked.entry(self.tenant.clone());
-                    *acked.or_default() += 1;
-                    drop(ledger);
-                    self.acknowledged();
+                    (least, most) = (value + 1, value + 1);
+                    self.acknowledged(COUNTER);
                 }
                 // Refused for the version it was read at: not made.
                 Err(Error::Api {
@@ -406,11 +502,17 @@ impl Writer {
                     ..
                 }) => {}
                 Err(error) => {
-                    let unknown = ledger.counter_unknown.entry(self.tenant.clone());
-                    *unknown.or_default() += 1;
-                    ledger.failures.push(format!("{}: {error:?}", self.tenant));
+                    most = most.max(value + 1);
+                    self.failed("counter write", &error);
                 }
             }
+            let mut ledger = self.ledger.lock().unwrap();
+            ledger.counters.insert(self.tenant.clone(), (least, most));
         }
+    }
+
+    fn ledger_wrong(&self, what: String) {
+        let wrong = format!("{}: {what}", self.tenant);
+        self.ledger.lock().unwrap().wrong.push(wrong);
     }
 }

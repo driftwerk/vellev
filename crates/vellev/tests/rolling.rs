@@ -13,12 +13,16 @@ use std::time::{Duration, Instant};
 
 use cluster::balancer::Balancer;
 use cluster::workload::Workload;
-use cluster::{required, Node, Shared, BUILT};
+use cluster::{required, Node, Shared, BUILT, KEY};
+use serde_json::{json, Value};
+use uuid::Uuid;
+use vellev_api::REQUEST;
 use vellev_client::Options;
 
 /// Longer than the balancer takes to see a node is not ready.
 const SETTINGS: [(&str, &str); 1] = [("VELLEV_STOP_DELAY_SECS", "2")];
 const WITHIN: Duration = Duration::from_secs(60);
+const REPLAYED: &str = "/v1/tenants/replayed/collections/notes";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Build {
@@ -59,6 +63,10 @@ impl Deployment {
     /// Replace the node at `at` by one of `build`, as a start-first update
     /// does: the new one ready, then the old one told to stop.
     async fn replace(&mut self, at: usize, build: Build) {
+        // A write answered before the node that made it is gone, made again
+        // after: it is answered as it was, not made twice.
+        let request = Uuid::new_v4().to_string();
+        let answered = self.write_named(&request).await;
         let new = self.join(build).await;
         let mut old = std::mem::replace(&mut self.members[at], new);
         let began = Instant::now();
@@ -71,12 +79,57 @@ impl Deployment {
             began.elapsed(),
             self.members[at].node.name
         );
+        assert_eq!(self.write_named(&request).await, answered, "made again");
+    }
+
+    /// Put the object of [`REPLAYED`] as the request `request`, and answer
+    /// with what the cluster said.
+    async fn write_named(&self, request: &str) -> Value {
+        let url = format!("{}{REPLAYED}/objects/{}", self.balancer.url, Uuid::nil());
+        let content = json!({ "properties": { "title": request } });
+        let answer = reqwest::Client::new()
+            .put(url)
+            .bearer_auth(KEY)
+            .header(REQUEST, request)
+            .timeout(Duration::from_secs(30))
+            .json(&content)
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
+        answer.json().await.unwrap()
+    }
+
+    async fn put(&self, path: &str, body: Option<Value>) {
+        let mut request = reqwest::Client::new()
+            .put(format!("{}{path}", self.balancer.url))
+            .bearer_auth(KEY)
+            .timeout(Duration::from_secs(30));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let answer = request.send().await.unwrap();
+        assert!(answer.status().is_success(), "{path}: {}", answer.status());
+    }
+
+    /// The tenant and collection [`Self::write_named`] writes to.
+    async fn make_replayed(&self) {
+        self.put("/v1/tenants/replayed", None).await;
+        let schema = json!({
+            "name": "notes",
+            "properties": [{ "name": "title", "data_type": "text" }],
+            "embedding": { "provider": "none", "model": "client", "dimensions": 2 },
+            "distance": "cosine",
+        });
+        self.put(REPLAYED, Some(schema)).await;
     }
 
     /// While both builds run: each reads, strongly and directly, all that
     /// has been acknowledged, whichever wrote it.
     async fn each_reads_the_others(&mut self, workload: &Workload) {
+        let began = Instant::now();
         let quiet = workload.quiesced().await;
+        eprintln!("quiesced in {:?}", began.elapsed());
         for tenant in &workload.tenants {
             let holders = self.shared.holders(tenant).await;
             for member in &self.members {
@@ -85,18 +138,24 @@ impl Deployment {
                 }
             }
         }
+        // A tenant is made while both run.
+        let made = format!("mixed-{}", Uuid::new_v4().simple());
+        self.put(&format!("/v1/tenants/{made}"), None).await;
         for build in [Build::Before, Build::This] {
             let member = self.members.iter().find(|m| m.build == build);
             workload.verdict(&member.expect("both run").node.url).await;
         }
         drop(quiet);
+        eprintln!("each read the others in {:?}", began.elapsed());
     }
 
     async fn roll(&mut self, to: Build, workload: &Workload) {
         for at in 0..self.members.len() {
             self.replace(at, to).await;
             let step = format!("{} of {to:?} in", at + 1);
+            let began = Instant::now();
             workload.progresses(10, WITHIN, &step).await;
+            eprintln!("{step}: progressed in {:?}", began.elapsed());
             if at + 1 < self.members.len() {
                 self.each_reads_the_others(workload).await;
             }
@@ -121,6 +180,7 @@ async fn upgrading_and_rolling_back_fails_no_request_and_loses_no_write() {
         let member = deployment.join(Build::Before).await;
         deployment.members.push(member);
     }
+    deployment.make_replayed().await;
     let balanced = [deployment.balancer.url.clone()];
     let mut workload = Workload::start(&balanced, 6, Options::default()).await;
     workload.progresses(20, WITHIN, "before the upgrade").await;
