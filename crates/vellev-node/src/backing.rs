@@ -472,16 +472,16 @@ impl Inner {
         if crate::unless(over, &mut task.0).await.is_none() {
             task.0.abort();
             let _ = (&mut task.0).await;
-            let releases = std::mem::take(&mut *self.releasing.lock().expect("releasing lock"));
-            for release in releases {
-                let _ = release.await;
-            }
-            // The aborts of the uploads it was making are sent on tasks of
-            // their own: not stopped until they are answered or given up.
-            vellev_storage::blobs::Aborts::process()
-                .finished(self.settings.release_within)
-                .await;
         }
+        // Whichever way it ended, a backup that failed or was cut off has
+        // dropped its claim, which is let go on a task of its own, and its
+        // uploads' aborts are sent on tasks of their own: not stopped until
+        // they are answered or given up.
+        let releases = std::mem::take(&mut *self.releasing.lock().expect("releasing lock"));
+        futures::future::join_all(releases).await;
+        vellev_storage::blobs::Aborts::process()
+            .finished(self.settings.release_within)
+            .await;
     }
 
     /// The backup store, each request to it given up after as long as a
