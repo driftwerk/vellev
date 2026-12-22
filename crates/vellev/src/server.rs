@@ -1,13 +1,13 @@
 use std::future::{Future, IntoFuture};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{
     DefaultBodyLimit, FromRequestParts, MatchedPath, RawPathParams, Request, State as Shared,
 };
 use axum::http::header::{self, HeaderMap, HeaderName, AUTHORIZATION};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -21,6 +21,7 @@ use utoipa::openapi::OpenApi;
 use utoipa::{Modify, OpenApi as _};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
+use uuid::Uuid;
 use vellev_api::{Bounded, Code, Missing};
 use vellev_core::{Collection, EmbeddingProvider, TenantId};
 use vellev_node::{Node, NodeError};
@@ -30,6 +31,7 @@ use vellev_storage::{DEFAULT_CANDIDATES, DEFAULT_OVERSAMPLE, DELETED_AT_MOST};
 use crate::admission::Admission;
 use crate::allocator::Allocator;
 use crate::api;
+use crate::audit::{self, Actor, ActorSlot, AdminLabel};
 use crate::identity::{Caller, IdentityKeys};
 use crate::memory::MemoryFiles;
 use crate::metrics::{self, Metrics, Sources, Stage};
@@ -116,6 +118,8 @@ pub struct App {
     admission: Arc<Admission>,
     /// The keys a caller may present; with none, nobody may call.
     keys: Arc<[String]>,
+    /// What each of `keys` is called in the audit log.
+    labels: Arc<[AdminLabel]>,
     /// The keys whose identity tokens are trusted.
     pub(crate) identity_keys: Arc<IdentityKeys>,
     limits: Limits,
@@ -183,6 +187,7 @@ impl App {
             node,
             stopping: Arc::default(),
             admission: Arc::default(),
+            labels: (1..=keys.len()).map(AdminLabel::unnamed).collect(),
             keys,
             identity_keys: Arc::default(),
             reading,
@@ -192,6 +197,19 @@ impl App {
                 .timeout(FORWARD_TIMEOUT)
                 .build()
                 .expect("an HTTP client with default settings"),
+        }
+    }
+
+    /// Call the admin keys by `labels` in the audit log, one for each, in
+    /// the order of the keys.
+    ///
+    /// # Panics
+    /// If they are not as many as the keys, which the configuration checks.
+    pub fn naming(self, labels: Vec<AdminLabel>) -> Self {
+        assert_eq!(labels.len(), self.keys.len(), "a label for each admin key");
+        Self {
+            labels: labels.into(),
+            ..self
         }
     }
 
@@ -501,17 +519,29 @@ async fn authorized(
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map(|(_, key)| key)
         .ok_or_else(unauthorized)?;
+    // Every key is compared, whichever matches, so the time taken says
+    // nothing of where in the list a key is.
     let admin = app
         .keys
         .iter()
-        .fold(false, |known, key| known | same(key, presented));
-    if admin {
-        request.extensions_mut().insert(Caller::Admin);
+        .zip(app.labels.iter())
+        .fold(None, |known, (key, label)| {
+            let matches = same(key, presented);
+            known.or(matches.then(|| label.clone()))
+        });
+    let slot = request.extensions().get::<ActorSlot>().cloned();
+    let tell = |actor: Actor| slot.iter().for_each(|slot| slot.set(actor.clone()));
+    if let Some(label) = admin {
+        tell(Actor::Admin(label.clone()));
+        request.extensions_mut().insert(Caller::Admin(label));
         return Ok(next.run(request).await);
     }
-    let reaches = metrics::timed(Stage::Auth, app.node()?.key_tenant(presented))
-        .await?
-        .ok_or_else(unauthorized)?;
+    let Some(reaches) = metrics::timed(Stage::Auth, app.node()?.key_tenant(presented)).await?
+    else {
+        tell(Actor::Unknown);
+        return Err(unauthorized());
+    };
+    tell(Actor::Tenant(reaches.clone()));
     let route = request
         .extensions()
         .get::<MatchedPath>()
@@ -546,6 +576,70 @@ async fn authorized(
         )),
         None => Err(forbidden()),
     }
+}
+
+/// The header the node that first receives a request puts a request id of
+/// its own in, if the client sent none, so that the node it is sent on to
+/// writes the same one.
+const AUDIT_ID: &str = "x-vellev-audit-id";
+/// The header a client may name a request by.
+const REQUEST: &str = "x-vellev-request";
+
+/// Write down what an admin operation was, who asked and how it ended, once
+/// each, at the node that received it: read from the answer, so that no
+/// route can leave it out and a refusal is written as well as a success.
+/// A request with no key, or a key that is nobody's, is no one's act: it
+/// is counted and written of at most once a second.
+async fn audited(Shared(app): Shared<App>, mut request: Request, next: Next) -> Response {
+    let slot = ActorSlot::default();
+    request.extensions_mut().insert(slot.clone());
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|route| route.as_str().to_string());
+    let method = request.method().clone();
+    let tenant = audit::tenant_named(request.uri().path()).to_string();
+    let headers = request.headers().clone();
+    let named = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| Uuid::try_parse(value).ok())
+    };
+    let request_id = named(REQUEST)
+        .or_else(|| named(AUDIT_ID))
+        .unwrap_or_else(Uuid::new_v4);
+    if let Ok(value) = HeaderValue::from_str(&request_id.to_string()) {
+        request.headers_mut().insert(AUDIT_ID, value);
+    }
+    let response = next.run(request).await;
+    let status = response.status().as_u16();
+    let accountable = route
+        .as_deref()
+        .is_some_and(|route| ADMIN_ONLY.contains(&route));
+    let counted = |counter: &AtomicU64, kind: &str| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        if let Some(skipped) = app.memory.audit_limiter.allow(Instant::now()) {
+            tracing::warn!(target: "probe", kind, skipped, "a request with no usable key");
+        }
+    };
+    match slot.get() {
+        None => counted(&app.memory.audit.unauthenticated, "no key"),
+        Some(Actor::Unknown) => counted(&app.memory.audit.unknown_key, "unknown key"),
+        Some(actor) if accountable => tracing::info!(
+            target: "audit",
+            %actor,
+            action = route.as_deref().unwrap_or(""),
+            method = %method,
+            %tenant,
+            outcome = audit::outcome(status),
+            status,
+            %request_id,
+            "admin operation"
+        ),
+        Some(_) => {}
+    }
+    response
 }
 
 /// The tenant whose data a request's path names: one with something after
@@ -787,6 +881,7 @@ pub fn router(app: App) -> Router {
                 .route_layer(from_fn_with_state(app.clone(), forwarded))
                 .route_layer(from_fn_with_state(app.clone(), served))
                 .route_layer(from_fn_with_state(app.clone(), authorized))
+                .route_layer(from_fn_with_state(app.clone(), audited))
                 .route_layer(from_fn_with_state(app.clone(), admitting))
                 .route_layer(from_fn_with_state(app.clone(), metrics::timing)),
         )

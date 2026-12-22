@@ -3,6 +3,7 @@
 mod admission;
 pub mod allocator;
 mod api;
+pub mod audit;
 pub mod config;
 pub mod identity;
 pub mod import;

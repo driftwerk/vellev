@@ -140,6 +140,10 @@ fn shares() -> Histogram {
 pub(crate) struct Sources {
     pub allocator: Option<&'static Allocator>,
     pub files: MemoryFiles,
+    /// Requests that are no one's act, counted as the audit layer meets them.
+    pub audit: Arc<crate::audit::Counts>,
+    /// How often such a request is written of.
+    pub audit_limiter: Arc<crate::audit::Limiter>,
 }
 
 impl Default for Sources {
@@ -147,6 +151,10 @@ impl Default for Sources {
         Self {
             allocator: None,
             files: MemoryFiles::of_this_process(),
+            audit: Arc::default(),
+            audit_limiter: Arc::new(crate::audit::Limiter::new(std::time::Duration::from_secs(
+                1,
+            ))),
         }
     }
 }
@@ -585,6 +593,21 @@ impl Collector for Counted {
         ] {
             ConstGauge::new(i64::try_from(count).unwrap_or(i64::MAX))
                 .encode(family.encode_family(&[("pool", pool)])?)?;
+        }
+        for (name, help, count) in [
+            (
+                "unauthenticated_requests",
+                "Requests to a route that needs a key, made with none (or not as a bearer token); a probe, and no audit event",
+                &self.sources.audit.unauthenticated,
+            ),
+            (
+                "unknown_key_requests",
+                "Requests made with a key that is no admin's and no tenant's; no audit event, and the key is never written down",
+                &self.sources.audit.unknown_key,
+            ),
+        ] {
+            let counter = ConstCounter::new(count.load(std::sync::atomic::Ordering::Relaxed));
+            counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
         }
         self.memory(&mut encoder)?;
         let Some(node) = self.node.get() else {
