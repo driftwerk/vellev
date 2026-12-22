@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod signer;
+
 use std::sync::Arc;
 use std::time::Duration;
 

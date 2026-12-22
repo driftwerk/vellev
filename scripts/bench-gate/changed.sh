@@ -3,4 +3,4 @@
 # rename is listed as both its old path and its new one (--no-renames), so
 # a file moved out of what the gates measure still counts as changing it.
 set -euo pipefail
-git diff --no-renames --name-only "$1" "$2"
+git -c core.quotepath=off diff --no-renames --name-only "$1" "$2"
