@@ -8086,6 +8086,70 @@ async fn a_scheduled_backup_that_outlasts_the_stop_is_aborted_and_the_node_stops
     );
 }
 
+/// The uploads of a backup aborted past the stop are aborted at the store,
+/// and answered, by the time the node has stopped: no part of one is left
+/// in it.
+#[tokio::test]
+async fn a_backup_aborted_by_the_stop_leaves_no_upload_in_the_store() {
+    let cluster = Cluster::new();
+    let dir = tempfile::tempdir().unwrap();
+    let local = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let stalled = ThrottledStore::new(
+        local,
+        ThrottleConfig {
+            wait_put_per_call: Duration::from_secs(60 * 60),
+            ..ThrottleConfig::default()
+        },
+    );
+    let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(stalled)).transferring(
+        vellev_storage::blobs::Transfers {
+            part_bytes: 16,
+            request_within: Duration::from_secs(60 * 60),
+        },
+    ));
+    let node = cluster.node_from(Settings {
+        backups: Some(store),
+        backups_looked_for_every: Duration::from_millis(20),
+        release_within: Duration::from_millis(300),
+        request_bounds: RequestBounds {
+            store: Duration::from_secs(24 * 60 * 60),
+            ..RequestBounds::default()
+        },
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    noted(&node, 1, "fox").await;
+    cluster.clock.advance(hold());
+    node.backing_up();
+    let staged = || {
+        walk(dir.path())
+            .into_iter()
+            .filter(|path| path.to_string_lossy().contains('#'))
+            .count()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while staged() == 0 {
+        assert!(std::time::Instant::now() < deadline, "no upload began");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    node.shutdown().await;
+
+    assert_eq!(staged(), 0, "an upload's parts are left in the store");
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
+}
+
 #[tokio::test]
 async fn a_listing_of_the_backup_store_is_given_up_by_how_long_an_answer_takes_not_the_whole() {
     let cluster = Cluster::new();
