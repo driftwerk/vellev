@@ -700,6 +700,30 @@ pub(crate) struct Reservation {
 struct Kept {
     turn: Mutex<Granted>,
     told: tokio::sync::Notify,
+    /// The wait for the turn, held here and not in the task that polls it,
+    /// so that giving the reservation up drops it, and with it the place in
+    /// the semaphore's queue or the turn handed to it, before the drop
+    /// returns, not whenever the task is next run (DW-987). Locked before
+    /// `turn`, and `turn` before `counted`, by all.
+    acquiring: Mutex<Option<Acquiring>>,
+    /// The place's count, until the turn is had or the place is given up.
+    counted: Mutex<Option<Place>>,
+}
+
+struct Acquiring(
+    std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError>,
+                > + Send,
+        >,
+    >,
+);
+
+impl std::fmt::Debug for Acquiring {
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        to.write_str("Acquiring")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -715,14 +739,34 @@ impl Reservation {
     fn new(builds: &Arc<MergeBuilds>) -> Self {
         let kept = Arc::new(Kept::default());
         let parked = *lock(&builds.parked_at_most);
-        let (turns, granted) = (builds.turns.clone(), kept.clone());
-        let counted = Place::counted(&builds.queued);
+        let granted = kept.clone();
+        *lock(&kept.acquiring) = Some(Acquiring(Box::pin(builds.turns.clone().acquire_owned())));
+        *lock(&kept.counted) = Some(Place::counted(&builds.queued));
         let asking = tokio::spawn(async move {
-            let acquired = turns.acquire_owned().await;
-            drop(counted);
-            match acquired {
-                Ok(turn) => *lock(&granted.turn) = Granted::Turn(turn),
-                Err(_) => *lock(&granted.turn) = Granted::Gone,
+            // Polled with the wait's lock held, and the turn put where it is
+            // taken up from in the same step, so that a reservation given up
+            // finds the turn in one place or the other, never in neither.
+            let had = std::future::poll_fn(|cx| {
+                let mut acquiring = lock(&granted.acquiring);
+                let Some(waiting) = acquiring.as_mut() else {
+                    return std::task::Poll::Ready(false);
+                };
+                match waiting.0.as_mut().poll(cx) {
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                    std::task::Poll::Ready(acquired) => {
+                        *acquiring = None;
+                        *lock(&granted.turn) = match acquired {
+                            Ok(turn) => Granted::Turn(turn),
+                            Err(_) => Granted::Gone,
+                        };
+                        lock(&granted.counted).take();
+                        std::task::Poll::Ready(true)
+                    }
+                }
+            })
+            .await;
+            if !had {
+                return;
             }
             granted.told.notify_one();
             tokio::time::sleep(parked).await;
@@ -761,13 +805,20 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.asking.abort();
+        // The wait, the turn and the place are all given up here, in this
+        // call: the task's abort takes effect only when it next runs.
+        let mut acquiring = lock(&self.kept.acquiring);
+        *acquiring = None;
         *lock(&self.kept.turn) = Granted::Gone;
+        lock(&self.kept.counted).take();
+        drop(acquiring);
+        self.asking.abort();
     }
 }
 
 /// A place in the queue for a turn, counted from when it is made until its
 /// turn is had, the turns are closed, or the task asking for it is aborted.
+#[derive(Debug)]
 struct Place(Arc<AtomicUsize>);
 
 impl Place {
