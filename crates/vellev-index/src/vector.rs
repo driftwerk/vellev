@@ -32,6 +32,13 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     (f32s::chosen().dot)(a, b)
 }
 
+/// The name of the way the sums are made on this machine, `avx2` or
+/// `portable`: for the instruction bench to say which it measured.
+#[doc(hidden)]
+pub fn kernel_name() -> &'static str {
+    f32s::chosen().name
+}
+
 pub fn squared_l2(a: &[f32], b: &[f32]) -> f32 {
     // Of other lengths the ways would pair other elements in the tail.
     debug_assert_eq!(a.len(), b.len());
@@ -62,7 +69,6 @@ pub(crate) mod f32s {
     #[derive(Clone, Copy)]
     pub(crate) struct Way {
         /// What the rules call it.
-        #[cfg_attr(not(test), allow(dead_code))]
         pub name: &'static str,
         pub dot: fn(&[f32], &[f32]) -> f32,
         pub squared_l2: fn(&[f32], &[f32]) -> f32,

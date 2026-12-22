@@ -1,0 +1,7 @@
+# case	the most it may rise over the base, in percent	the count it is expected to be about
+vector_default	2	1000000
+vector_hybrid_pool	2	1000000
+vector_filtered_mid	2	1000000
+vector_clustered	2	1000000
+keyword	2	1000000
+hybrid_broad	2	1000000

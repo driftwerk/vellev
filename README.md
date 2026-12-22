@@ -1539,6 +1539,22 @@ PROPTEST_CASES=20000 cargo test --release -p vellev-storage --test simulation   
 CI runs `cargo fmt --check`, `cargo clippy -D warnings`, the tests, a licence
 check (`cargo deny check`, config in `deny.toml`) and an image build.
 
+## Instructions per search
+
+A pull request that touches what a search runs is held to the instructions
+each of six searches runs, counted under valgrind's callgrind on the pull
+request's head and on its base, one after the other on one runner
+(`.github/workflows/bench-instructions.yml`). A case may rise by the share
+`crates/vellev-storage/benches/limits.tsv` gives it, two per cent to begin
+with; raising that share is a visible change to that file, reviewed as any
+gate change. The base is run twice and the gate fails if its two counts differ,
+so a count that is not the same each time is never believed. Locally:
+
+```sh
+cargo build --release -p vellev-storage --bench search_instructions
+scripts/bench-instructions/run-cases.sh target/release/deps/search_instructions-<hash> /tmp/ir
+```
+
 Once every check has passed on main, CI pushes the image it built and
 started to Docker Hub as `kingsleyh/vellev:sha-<commit>` (linux/amd64). A
 release tag names that same image by its version as well, for example

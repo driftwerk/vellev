@@ -39,3 +39,8 @@ serde_bytes.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+# Run under valgrind by scripts/bench-instructions, one case at a time.
+[[bench]]
+name = "search_instructions"
+harness = false

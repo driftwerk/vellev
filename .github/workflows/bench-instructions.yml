@@ -1,0 +1,116 @@
+name: Instruction gate
+
+# What a search costs in instructions, on the pull request's head and on
+# its base, run one after the other on the one runner (T6c of the burst
+# plan). Instruction counts under valgrind do not wobble as wall time does,
+# so a rise of two per cent is a finding. See
+# crates/vellev-storage/benches/search_instructions.rs for what is run and
+# scripts/bench-instructions/compare.sh for what fails.
+#
+# It runs on every pull request, and the first step decides whether the
+# change needs it (scripts/bench-instructions/needed.sh, its rule tested
+# first); a change that does not ends the job in success as "not needed",
+# so the job can be a required check.
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: bench-instructions-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  gate:
+    name: Instructions per search
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: The rules the gate keeps
+        run: |
+          scripts/bench-instructions/needed-test.sh
+          scripts/bench-instructions/compare-test.sh
+      - name: Whether this change needs the gate
+        id: changes
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            answer=needed
+            base="$(git rev-parse HEAD)"
+          else
+            base="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
+            answer="$(scripts/bench-gate/changed.sh "$base" HEAD | scripts/bench-instructions/needed.sh)"
+          fi
+          echo "$answer"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "needed=$([ "$answer" = needed ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          if [ "$answer" != needed ]; then
+            echo "Not needed: nothing this change touches can alter the instructions a search runs." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: Swatinem/rust-cache@v2
+        if: steps.changes.outputs.needed == 'true'
+      - name: Install valgrind
+        if: steps.changes.outputs.needed == 'true'
+        run: sudo apt-get update && sudo apt-get install -y valgrind && valgrind --version
+      - name: Run the head
+        if: steps.changes.outputs.needed == 'true'
+        run: |
+          set -euo pipefail
+          # Both sides are built with the head's toolchain.
+          toolchain="$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' rust-toolchain.toml)"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          export RUSTUP_TOOLCHAIN="$toolchain"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cargo build --release --locked -p vellev-storage --bench search_instructions
+          cp "$(ls -t "$CARGO_TARGET_DIR"/release/deps/search_instructions-* | grep -v '\.d$' | head -1)" "$RUNNER_TEMP/head-bench"
+          scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/head-bench" "$RUNNER_TEMP/head"
+      - name: Run the base
+        id: base
+        if: steps.changes.outputs.needed == 'true'
+        run: |
+          set -euo pipefail
+          base="${{ steps.changes.outputs.base }}"
+          bench=crates/vellev-storage/benches/search_instructions.rs
+          # Skipped only where the base has no bench at all, which is the
+          # pull request that adds it. Anywhere else a missing or unbuildable
+          # base bench is an error.
+          if ! git cat-file -e "$base:$bench" 2>/dev/null; then
+            echo "No bench on the base: this change adds it. The head is run twice instead, to prove its counts are the same each time." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "bootstrap=true" >> "$GITHUB_OUTPUT"
+            scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/head-bench" "$RUNNER_TEMP/base"
+            scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/head-bench" "$RUNNER_TEMP/base-again"
+            exit 0
+          fi
+          export RUSTUP_TOOLCHAIN
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target-base"
+          git worktree add "$RUNNER_TEMP/base-tree" "$base"
+          # What is measured is the head's bench, on the base's code.
+          rm -rf "$RUNNER_TEMP/base-tree/crates/vellev-storage/benches"
+          cp -r crates/vellev-storage/benches "$RUNNER_TEMP/base-tree/crates/vellev-storage/benches"
+          cd "$RUNNER_TEMP/base-tree"
+          if ! cargo build --release --locked -p vellev-storage --bench search_instructions; then
+            echo "The head's bench does not build on the base. A change to what the bench calls goes in its own pull request first." >&2
+            exit 1
+          fi
+          cp "$(ls -t "$CARGO_TARGET_DIR"/release/deps/search_instructions-* | grep -v '\.d$' | head -1)" "$RUNNER_TEMP/base-bench"
+          cd - > /dev/null
+          scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/base-bench" "$RUNNER_TEMP/base"
+          scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/base-bench" "$RUNNER_TEMP/base-again"
+      - name: Compare
+        if: steps.changes.outputs.needed == 'true'
+        run: |
+          status=0
+          scripts/bench-instructions/compare.sh crates/vellev-storage/benches/limits.tsv \
+            "$RUNNER_TEMP/base" "$RUNNER_TEMP/base-again" "$RUNNER_TEMP/head" > "$RUNNER_TEMP/compare.txt" 2>&1 || status=$?
+          { echo '```'; cat "$RUNNER_TEMP/compare.txt"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
