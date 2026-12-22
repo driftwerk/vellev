@@ -42,13 +42,15 @@ jobs:
           scripts/bench-instructions/compare-test.sh
       - name: Whether this change needs the gate
         id: changes
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             answer=needed
             base="$(git rev-parse HEAD)"
           else
-            base="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
+            base="$(git merge-base "origin/$BASE_REF" HEAD)"
             answer="$(scripts/bench-gate/changed.sh "$base" HEAD | scripts/bench-instructions/needed.sh)"
           fi
           echo "$answer"
@@ -57,8 +59,6 @@ jobs:
           if [ "$answer" != needed ]; then
             echo "Not needed: nothing this change touches can alter the instructions a search runs." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - uses: Swatinem/rust-cache@v2
-        if: steps.changes.outputs.needed == 'true'
       - name: Install valgrind
         if: steps.changes.outputs.needed == 'true'
         run: sudo apt-get update && sudo apt-get install -y valgrind && valgrind --version
@@ -74,6 +74,7 @@ jobs:
           cargo build --release --locked -p vellev-storage --bench search_instructions
           cp "$(ls -t "$CARGO_TARGET_DIR"/release/deps/search_instructions-* | grep -v '\.d$' | head -1)" "$RUNNER_TEMP/head-bench"
           scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/head-bench" "$RUNNER_TEMP/head"
+          scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/head-bench" "$RUNNER_TEMP/head-again"
       - name: Run the base
         id: base
         if: steps.changes.outputs.needed == 'true'
@@ -98,11 +99,16 @@ jobs:
           rm -rf "$RUNNER_TEMP/base-tree/crates/vellev-storage/benches"
           cp -r crates/vellev-storage/benches "$RUNNER_TEMP/base-tree/crates/vellev-storage/benches"
           cd "$RUNNER_TEMP/base-tree"
+          if ! grep -q 'name = "search_instructions"' crates/vellev-storage/Cargo.toml; then
+            echo "The base's vellev-storage has no [[bench]] entry for search_instructions: a change to the bench's manifest entry goes in its own pull request first." >&2
+            exit 1
+          fi
           if ! cargo build --release --locked -p vellev-storage --bench search_instructions; then
             echo "The head's bench does not build on the base. A change to what the bench calls goes in its own pull request first." >&2
             exit 1
           fi
           cp "$(ls -t "$CARGO_TARGET_DIR"/release/deps/search_instructions-* | grep -v '\.d$' | head -1)" "$RUNNER_TEMP/base-bench"
+          [ -n "$("$RUNNER_TEMP/base-bench" --list)" ] || { echo "The base's bench lists no case: it was not built with harness = false." >&2; exit 1; }
           cd - > /dev/null
           scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/base-bench" "$RUNNER_TEMP/base"
           scripts/bench-instructions/run-cases.sh "$RUNNER_TEMP/base-bench" "$RUNNER_TEMP/base-again"
@@ -111,6 +117,6 @@ jobs:
         run: |
           status=0
           scripts/bench-instructions/compare.sh crates/vellev-storage/benches/limits.tsv \
-            "$RUNNER_TEMP/base" "$RUNNER_TEMP/base-again" "$RUNNER_TEMP/head" > "$RUNNER_TEMP/compare.txt" 2>&1 || status=$?
+            "$RUNNER_TEMP/base" "$RUNNER_TEMP/base-again" "$RUNNER_TEMP/head" "$RUNNER_TEMP/head-again" > "$RUNNER_TEMP/compare.txt" 2>&1 || status=$?
           { echo '```'; cat "$RUNNER_TEMP/compare.txt"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$status"

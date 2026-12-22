@@ -301,5 +301,27 @@ fn main() {
     let work = std::cell::RefCell::new(Work::default());
     let found = vellev_measured_search(&|| run(&mut work.borrow_mut()));
     assert!(found > 0, "the case's search found nothing");
-    eprintln!("{case}: {found} results, {:?}", work.borrow());
+    let work = work.into_inner();
+    eprintln!("{case}: {found} results, {work:?}");
+    // The path the case's description says it takes, so that a change to a
+    // threshold cannot move it to another and leave it passing.
+    let path = match case.as_str() {
+        "vector_default" => {
+            work.exact_memtable == MEMTABLE_ROWS as u64
+                && work.exact_segments == 1_280
+                && work.estimated == 0
+        }
+        "vector_hybrid_pool" => {
+            work.exact_memtable == MEMTABLE_ROWS as u64 && work.exact_segments == 2_000
+        }
+        "vector_filtered_mid" => {
+            work.allowed == (SEGMENT_ROWS / 10) as u64
+                && work.exact_segments == work.allowed
+                && work.estimated == 0
+        }
+        "vector_clustered" => work.estimated > 0 && work.exact_segments == 1_280,
+        "keyword" => work.postings > 0 && work.keyword_rows > 0,
+        _ => work.keyword_rows > 0 && work.exact_segments == 1_280 && work.allowed > 0,
+    };
+    assert!(path, "{case} did not take the path it names: {work:?}");
 }
