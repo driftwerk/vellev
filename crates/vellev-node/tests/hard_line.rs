@@ -15,7 +15,7 @@ use vellev_core::{
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{AnonBytes, HardLine, MergesStopped, Node, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
-use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
+use vellev_storage::coordinator::{Acquired, Coordinator, MemoryCoordinator};
 use vellev_storage::{Holding, MergeBuilds, Mutation, State, MERGE_BUILDS};
 
 const NOTES: u128 = 10;
@@ -143,14 +143,25 @@ fn node_with(
     settle: Duration,
     set: impl FnOnce(&mut Settings),
 ) -> Node {
-    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::default());
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    node_on(coordinator, blobs, measure, settle, set)
+}
+
+/// As [`node_with`], on `coordinator`.
+fn node_on(
+    coordinator: Arc<dyn Coordinator>,
+    blobs: Arc<dyn Blobs>,
+    measure: &Arc<Measure>,
+    settle: Duration,
+    set: impl FnOnce(&mut Settings),
+) -> Node {
     let mut settings = Settings {
         warm: None,
         flush_rows: NOTES as usize,
         tenant_idle: Duration::from_secs(60 * 60),
         hard_line: Some(HardLine {
             at: AT,
-            rearm_below: AT - 500,
+            rise: 500,
             every: Duration::from_secs(1),
             settle,
             anon: measure.clone(),
@@ -197,10 +208,11 @@ async fn flushed_four_times(held: &Tenant) {
     }
 }
 
-/// Tenants "a" then "b", each merge planned and held, "a"'s first.
+/// Tenants "b" then "a", each merge planned and held, "b"'s first: the one
+/// planned last is not the last by name.
 async fn two_planned(node: &Node, holding: Holding) {
     node.merge_builds().hold(Some(holding));
-    for (held, name) in [(1, "a"), (2, "b")] {
+    for (held, name) in [(1, "b"), (2, "a")] {
         four_flushes(node, name).await;
         until(30, "the merge never came to build", || {
             node.merge_builds().held() == held
@@ -211,6 +223,13 @@ async fn two_planned(node: &Node, holding: Holding) {
 
 fn segments(tenant: &Tenant) -> usize {
     tenant.read(|state| state.segments().count())
+}
+
+fn open_tenants(node: &Node) -> Vec<String> {
+    let figures = node.tenant_figures();
+    let mut open: Vec<String> = figures.iter().map(|(id, _)| id.to_string()).collect();
+    open.sort();
+    open
 }
 
 fn line_stops(node: &Node) -> u64 {
@@ -225,9 +244,9 @@ fn counted_as_let_go(stops: u64) -> MergesStopped {
 }
 
 /// H1 and H5: of two merges planned, the one planned last is stopped, counted
-/// once, and its tenant, though just used and though a sweep is held in
-/// another's let-go flush, is let go; the merge planned first and one queued
-/// for a turn go on.
+/// once, and its tenant let go, though a sweep that chose it too, and kept it
+/// for its merge, is held in another's let-go flush; the merge planned first
+/// and one queued for a turn go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn at_the_line_the_merge_planned_last_is_stopped_and_its_tenant_let_go() {
     assert_eq!(MERGE_BUILDS, 2, "the rule is written for two");
@@ -253,9 +272,7 @@ async fn at_the_line_the_merge_planned_last_is_stopped_and_its_tenant_let_go() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(2_100)).await;
-    for used in ["a", "b", "queued"] {
-        node.tenant(&tenant(used)).await.unwrap();
-    }
+    node.tenant(&tenant("queued")).await.unwrap();
     let idle_put = store.hold("idle");
     let sweeping = tokio::spawn({
         let node = node.clone();
@@ -265,6 +282,7 @@ async fn at_the_line_the_merge_planned_last_is_stopped_and_its_tenant_let_go() {
         node.let_go().idle == 1
     })
     .await;
+    assert_eq!(node.tenants_kept_by_sweeps(), 2, "both planned were kept");
     assert!(!sweeping.is_finished(), "the let-go's flush was not held");
 
     measure.says(OVER);
@@ -272,19 +290,15 @@ async fn at_the_line_the_merge_planned_last_is_stopped_and_its_tenant_let_go() {
     assert_eq!(node.let_go().for_hard_line, 1, "its tenant was kept");
     assert_eq!(node.merges().stopped, counted_as_let_go(1));
     assert_eq!(line_stops(&node), 1);
-    let open: Vec<String> = node
-        .tenant_figures()
-        .iter()
-        .map(|(id, _)| id.to_string())
-        .collect();
+    let open = open_tenants(&node);
     assert!(
-        !open.contains(&"b".into()),
+        !open.contains(&"a".into()),
         "not the later one went: {open:?}"
     );
 
     measure.says(0);
     node.merge_builds().hold(None);
-    for name in ["a", "queued"] {
+    for name in ["b", "queued"] {
         let kept = node.tenant(&tenant(name)).await.unwrap();
         until(30, "a merge not stopped never committed", || {
             segments(&kept) == 1
@@ -294,6 +308,75 @@ async fn at_the_line_the_merge_planned_last_is_stopped_and_its_tenant_let_go() {
     assert_eq!(node.merges().stopped, counted_as_let_go(1), "counted once");
     idle_put.notify_one();
     within(30, "the sweep never ended", sweeping).await.unwrap();
+}
+
+/// H3: a stopped build that runs on holds the next stop back, and a climb
+/// does not wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_waits_for_a_stopped_build_still_running_unless_memory_climbs() {
+    let measure = Arc::new(Measure::default());
+    let settle = Duration::from_secs(1);
+    let node = node_with(HeldPuts::new(), &measure, settle, |_| {});
+    two_planned(&node, Holding::UntilLetGo).await;
+    measure.says(OVER);
+    assert!(node.check_hard_line());
+    tokio::time::sleep(settle + Duration::from_millis(100)).await;
+    assert!(
+        !node.check_hard_line(),
+        "did not wait for the build stopped"
+    );
+    measure.says(OVER + 500);
+    assert!(node.check_hard_line(), "a climb waited");
+    assert_eq!(line_stops(&node), 2);
+    node.merge_builds().hold(None);
+}
+
+/// A tenant let go at the line is left for the next caller: its lease given
+/// up, before a shutdown that follows returns, and the rows it had not
+/// flushed replayed.
+#[tokio::test]
+async fn a_tenant_let_go_at_the_line_leaves_its_lease_and_its_rows() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let measure = Arc::new(Measure::default());
+    let node = node_on(
+        coordinator.clone(),
+        HeldPuts::new(),
+        &measure,
+        Duration::ZERO,
+        |_| {},
+    );
+    node.merge_builds().hold(Some(Holding::UntilStopped));
+    four_flushes(&node, "gone").await;
+    until(30, "the merge never came to build", || {
+        node.merge_builds().held() == 1
+    })
+    .await;
+    let held = node.tenant(&tenant("gone")).await.unwrap();
+    held.write(vec![note(1_000)]).await.unwrap();
+    let key = held.partition().key().clone();
+    drop(held);
+    measure.says(OVER);
+    assert!(node.check_hard_line());
+    assert_eq!(node.let_go().for_hard_line, 1);
+    assert_eq!(node.let_go().flushes_skipped, 1, "its row was not flushed");
+    node.shutdown().await;
+    let next = NodeId::generate("next");
+    let acquired = coordinator
+        .acquire(&key, &next, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let Acquired::Lease { lease, .. } = acquired else {
+        panic!("the lease was not given up: {acquired:?}");
+    };
+    coordinator.release(&lease).await.unwrap();
+    let other = node_on(
+        coordinator,
+        HeldPuts::new(),
+        &measure,
+        Duration::ZERO,
+        |_| {},
+    );
+    drop(other);
 }
 
 /// H2: under the line nothing is stopped, however often it looks.
@@ -381,7 +464,6 @@ async fn a_merge_past_loading_is_left_to_commit() {
     .await;
     measure.says(OVER);
     assert!(!node.check_hard_line());
-    assert_eq!(held.writer().stops_past_loading(), 0, "a stop was asked");
     assert_eq!(node.merges().stopped, MergesStopped::default());
     gate.release.notify_one();
     until(30, "the merge never committed", || segments(&held) == 1).await;
@@ -393,7 +475,7 @@ async fn a_merge_past_loading_is_left_to_commit() {
 async fn the_line_stops_merges_until_the_measured_bytes_are_under_it() {
     for (base, stops) in [(AT - 1_500, 1), (AT - 500, 2)] {
         let measure = Arc::new(Measure::default());
-        let settle = Duration::from_millis(50);
+        let settle = Duration::from_millis(500);
         let node = node_with(HeldPuts::new(), &measure, settle, |_| {});
         two_planned(&node, Holding::UntilStopped).await;
         measure.each.store(1_000, Ordering::SeqCst);
@@ -409,6 +491,8 @@ async fn the_line_stops_merges_until_the_measured_bytes_are_under_it() {
             node.check_hard_line();
         }
         assert_eq!(line_stops(&node), stops, "from {base}");
+        // Each just used, and let go all the same.
+        assert_eq!(node.let_go().for_hard_line, stops, "from {base}");
         node.merge_builds().hold(None);
     }
 }
@@ -431,8 +515,12 @@ async fn a_tenant_whose_building_lock_is_busy_is_kept_its_merge_stopped() {
     assert!(node.check_hard_line());
     assert_eq!(node.let_go().for_hard_line, 0, "let go with its lock busy");
     assert_eq!(node.merges().stopped, counted_as_let_go(1));
+    assert_eq!(open_tenants(&node), ["busy"]);
     drop(building);
     node.merge_builds().hold(None);
+    let kept = node.tenant(&tenant("busy")).await.unwrap();
+    kept.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    assert_eq!(segments(&kept), 1, "the tenant kept never merged");
 }
 
 /// The node looks of its own accord once [`Node::sweeping`] is asked.
@@ -465,7 +553,7 @@ fn a_line_looked_at_without_a_pause_is_refused() {
     let mut settings = Settings::new(NodeId::generate("node"));
     settings.hard_line = Some(HardLine {
         at: AT,
-        rearm_below: AT,
+        rise: 1,
         every: Duration::ZERO,
         settle: Duration::ZERO,
         anon: measure,

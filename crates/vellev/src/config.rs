@@ -678,6 +678,16 @@ impl Config {
     /// How `node` is to run, backing tenants up to `backups` if anywhere:
     /// refused if a node could not run so.
     fn settings(&self, node: NodeId, backups: Option<Arc<dyn Blobs>>) -> Result<Settings> {
+        self.settings_reading(node, backups, MemoryFiles::of_this_process())
+    }
+
+    /// As [`Self::settings`], the node's memory read from `memory`.
+    fn settings_reading(
+        &self,
+        node: NodeId,
+        backups: Option<Arc<dyn Blobs>>,
+        _memory: MemoryFiles,
+    ) -> Result<Settings> {
         let settings = Settings {
             lease: Duration::from_secs(self.lease_secs),
             flush_rows: self.flush_rows,
@@ -1235,6 +1245,22 @@ pub(crate) mod tests {
         for percent in ["1", "49", "100"] {
             assert!(asked(percent).is_err(), "{percent}");
         }
+    }
+
+    /// A node is set up with the line its memory files and settings give.
+    #[test]
+    fn a_node_is_set_up_with_its_hard_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.max"), "1000000\n").unwrap();
+        let files = MemoryFiles::at(dir.path().join("status"), Some(dir.path().into()));
+        let line = |args: &[&str]| {
+            let node = NodeId::generate("node");
+            let settings = config(args).settings_reading(node, None, files.clone());
+            settings.unwrap().hard_line.map(|line| line.at)
+        };
+        assert_eq!(line(&[]), Some(850_000));
+        assert_eq!(line(&["--memory-hard-line-percent", "60"]), Some(600_000));
+        assert_eq!(line(&["--memory-hard-line-percent", "0"]), None);
     }
 
     #[test]

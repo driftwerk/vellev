@@ -5382,6 +5382,37 @@ mod tests {
         clustered_above: state::CLUSTERED_ABOVE,
     };
 
+    /// The hard line's stop (node memory note, §2.7): only the planned
+    /// merge it names, short of loading back and not stopped already; and
+    /// a rows pass under way leaves the writer merging, its merge stopped.
+    #[tokio::test]
+    async fn a_planned_merge_is_stopped_only_as_it_was_found() {
+        let writer = writer().await;
+        let planned = |order: u64| {
+            *lock(&writer.merge_stop) = Some(Stop::default());
+            writer.merge_planned_mark.store(true, Ordering::SeqCst);
+            writer.merge_planned_order.store(order, Ordering::SeqCst);
+            writer.merge_past_loading.store(false, Ordering::SeqCst);
+        };
+        planned(7);
+        assert_eq!(writer.planned_at(), Some(7));
+        assert_eq!(writer.stop_planned(6, true), StoppedPlanned::Not);
+        writer.merge_past_loading.store(true, Ordering::SeqCst);
+        assert_eq!(writer.stop_planned(7, true), StoppedPlanned::Not);
+        planned(8);
+        let passing = writer.rows_passing().unwrap();
+        assert_eq!(writer.stop_planned(8, true), StoppedPlanned::Kept);
+        assert_eq!(writer.stop_planned(8, true), StoppedPlanned::Not);
+        drop(passing);
+        assert!(
+            writer.rows_passing().is_some(),
+            "closed with a pass under way"
+        );
+        planned(9);
+        assert_eq!(writer.stop_planned(9, true), StoppedPlanned::Closed);
+        assert!(writer.rows_passing().is_none(), "not closed");
+    }
+
     /// Blobs that tell of each segment they are given and keep it waiting
     /// until let go.
     #[derive(Debug)]

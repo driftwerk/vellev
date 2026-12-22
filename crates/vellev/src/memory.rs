@@ -66,7 +66,7 @@ impl MemoryFiles {
         let at = share(u64::from(percent));
         Some(HardLine {
             at,
-            rearm_below: at.saturating_sub(share(HARD_LINE_REARMS_UNDER)),
+            rise: share(HARD_LINE_REARMS_UNDER),
             every: HARD_LINE_LOOKS_EVERY,
             settle: HARD_LINE_SETTLES_FOR,
             anon: Arc::new(self),
@@ -261,14 +261,14 @@ mod tests {
         (dir, files)
     }
 
-    /// The hard line is the share asked of the cgroup's limit, armed again
-    /// a twentieth of the limit under it, and measured by the cgroup's
+    /// The hard line is the share asked of the cgroup's limit, acting again
+    /// at once on a climb of a fiftieth of the limit, and measured by the cgroup's
     /// anonymous memory, or the process's where it says none.
     #[test]
     fn the_hard_line_is_a_share_of_the_cgroups_limit() {
         let (_dir, limited) = files("1000000\n", Some("anon 4096\nfile 9\n"));
         let line = limited.clone().hard_line(85).unwrap();
-        assert_eq!((line.at, line.rearm_below), (850_000, 800_000));
+        assert_eq!((line.at, line.rise), (850_000, 20_000));
         assert_eq!(line.every, Duration::from_secs(1));
         assert_eq!(line.settle, Duration::from_secs(10));
         assert_eq!(line.anon.anon(), Some(4096));

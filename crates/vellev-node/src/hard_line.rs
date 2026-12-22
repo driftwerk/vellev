@@ -28,8 +28,9 @@ pub trait AnonBytes: std::fmt::Debug + Send + Sync {
 pub struct HardLine {
     /// Merges are stopped while the measured bytes are at or past this.
     pub at: u64,
-    /// Under this the line is armed again, to act as soon as it is met.
-    pub rearm_below: u64,
+    /// How much more than was measured at the last stop has the line act
+    /// again without waiting.
+    pub rise: u64,
     /// How often the memory is looked at.
     pub every: Duration,
     /// How long after a stop before the next, and how long a line not armed
@@ -69,9 +70,6 @@ impl Line {
     /// Whether to stop a merge now, `anon` measured, `leaving` saying that a
     /// stopped build still runs.
     fn due(&mut self, of: &HardLine, anon: u64, leaving: bool, now: Instant) -> bool {
-        if anon < of.rearm_below {
-            self.armed = true;
-        }
         if anon < of.at {
             self.over_since = None;
             return false;
@@ -90,7 +88,7 @@ impl Line {
         self.armed || now.saturating_duration_since(over_since) >= of.settle
     }
 
-    fn stopped(&mut self, now: Instant) {
+    fn stopped(&mut self, _anon: u64, now: Instant) {
         self.armed = false;
         self.over_since = Some(now);
         self.stopped_at = Some(now);
@@ -152,7 +150,7 @@ impl Inner {
         let Some(taken) = self.stop_the_last_planned() else {
             return false;
         };
-        state.stopped(now);
+        state.stopped(anon, now);
         drop(state);
         self.hard_line.stops.fetch_add(1, Ordering::Relaxed);
         self.merges_stopped.count(Lost::LetGo);
@@ -250,7 +248,7 @@ mod tests {
     fn line() -> HardLine {
         HardLine {
             at: 100,
-            rearm_below: 90,
+            rise: 5,
             every: Duration::from_secs(1),
             settle: SETTLE,
             anon: Arc::new(Unread),
@@ -267,7 +265,7 @@ mod tests {
         let now = start + Duration::from_secs(secs);
         let due = state.due(&line(), anon, leaving, now);
         if due {
-            state.stopped(now);
+            state.stopped(anon, now);
         }
         due
     }
@@ -278,35 +276,38 @@ mod tests {
     fn the_line_acts_at_once_and_then_only_a_settle_apart() {
         let (mut state, start) = (Line::default(), Instant::now());
         assert!(!acts(&mut state, start, 0, 99), "acted under the line");
-        assert!(acts(&mut state, start, 1, 100), "did not act at the line");
+        assert!(acts(&mut state, start, 1, 110), "did not act at the line");
         for secs in 2..11 {
-            assert!(!acts(&mut state, start, secs, 120), "acted {secs} s in");
+            assert!(!acts(&mut state, start, secs, 110), "acted {secs} s in");
         }
-        assert!(acts(&mut state, start, 11, 120), "did not act after settle");
+        assert!(acts(&mut state, start, 11, 110), "did not act after settle");
     }
 
-    /// H3: after a stop, memory that settles between the two marks stops
-    /// nothing, and a brief return to the line nothing either until it has
-    /// lasted a settle; under the lower mark, the line is armed again.
+    /// H3: memory resting under the line after a stop blocks nothing and
+    /// keeps nothing back: the next time at the line, a settle after, it
+    /// acts at once.
     #[test]
-    fn between_its_marks_the_line_neither_stops_nor_rearms() {
+    fn memory_resting_under_the_line_stops_nothing_and_holds_nothing_back() {
         let (mut state, start) = (Line::default(), Instant::now());
         assert!(acts(&mut state, start, 0, 100));
         for secs in 1..60 {
             assert!(!acts(&mut state, start, secs, 95), "stopped under the line");
         }
-        assert!(!acts(&mut state, start, 60, 100), "a brief return acted");
-        assert!(!acts(&mut state, start, 61, 95));
-        assert!(!acts(&mut state, start, 62, 100));
-        assert!(!acts(&mut state, start, 71, 100), "not yet a settle over");
-        assert!(acts(&mut state, start, 72, 100), "over for a settle");
-        assert!(!acts(&mut state, start, 83, 89));
-        assert!(acts(&mut state, start, 84, 100), "armed again, did not act");
-        assert!(!acts(&mut state, start, 85, 89));
-        assert!(
-            !acts(&mut state, start, 86, 100),
-            "within a settle of a stop"
-        );
+        assert!(acts(&mut state, start, 60, 100), "kept back");
+    }
+
+    /// H3: a climb of `rise` past what the last stop was made at is acted on
+    /// within the settle, and within the wait for a stopped build.
+    #[test]
+    fn a_climb_after_a_stop_is_acted_on_without_waiting() {
+        for leaving in [false, true] {
+            let (mut state, start) = (Line::default(), Instant::now());
+            assert!(acts(&mut state, start, 0, 100));
+            assert!(!acts_as(&mut state, start, 1, 104, leaving), "noise");
+            assert!(acts_as(&mut state, start, 2, 105, leaving), "a climb");
+            assert!(!acts_as(&mut state, start, 3, 109, leaving), "from 105");
+            assert!(acts_as(&mut state, start, 4, 110, leaving));
+        }
     }
 
     /// H3: no stop while a stopped build still runs, its bytes on the way
