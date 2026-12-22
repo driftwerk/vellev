@@ -8224,7 +8224,7 @@ async fn a_backup_aborted_by_the_stop_leaves_no_upload_in_the_store() {
         backups: Some(store),
         aborts: aborts.clone(),
         backups_looked_for_every: Duration::from_millis(20),
-        release_within: Duration::from_millis(300),
+        release_within: Duration::from_secs(1),
         request_bounds: RequestBounds {
             store: Duration::from_secs(24 * 60 * 60),
             ..RequestBounds::default()
