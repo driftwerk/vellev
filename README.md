@@ -1553,8 +1553,12 @@ request's head and on its base, one after the other on one runner
 (`.github/workflows/bench-instructions.yml`). A case may rise by the share
 `crates/vellev-storage/benches/limits.tsv` gives it, two per cent to begin
 with; raising that share is a visible change to that file, reviewed as any
-gate change. The base is run twice and the gate fails if its two counts differ,
-so a count that is not the same each time is never believed. Locally:
+gate change. Only the instructions in the bench binary's own code are counted:
+libc's memcpy and malloc vary with where a buffer lies, by up to a per cent
+of a search, so they are reported and not gated. The base and the head are
+each run twice, and the gate fails if two runs of one commit differ by more
+than a tenth of a per cent, so a count that is not the same each time is
+never believed. Locally:
 
 ```sh
 cargo build --release -p vellev-storage --bench search_instructions

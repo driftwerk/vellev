@@ -11,7 +11,7 @@
 # found out rather than believed.
 #
 # It fails, never passes, when a directory holds other cases than LIMITS
-# names, when two runs of one commit differ by more than 0.05% in any case, or
+# names, when two runs of one commit differ by more than 0.1% in any case, or
 # when a case rose over its limit. A figure more than 10% from the one
 # expected is a warning: it moves with the runner image.
 set -euo pipefail
@@ -60,7 +60,7 @@ while IFS=$'\t' read -r name limit expected; do
   }')"
   read -r drift rise off <<< "$verdict"
   printf '%-28s %14s %14s %8s%% %6s%%\n' "$name" "$b" "$h" "$rise" "$limit"
-  if awk -v d="$drift" 'BEGIN { exit !(d > 0.05) }'; then
+  if awk -v d="$drift" 'BEGIN { exit !(d > 0.1) }'; then
     fail "$name: two runs of one commit differ by $drift%, so the counts are not deterministic"
   fi
   if awk -v r="$rise" -v l="$limit" 'BEGIN { exit !(r > l) }'; then

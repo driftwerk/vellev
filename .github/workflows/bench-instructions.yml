@@ -40,6 +40,7 @@ jobs:
         run: |
           scripts/bench-instructions/needed-test.sh
           scripts/bench-instructions/compare-test.sh
+          python3 scripts/bench-instructions/own-test.py
       - name: Whether this change needs the gate
         id: changes
         env:

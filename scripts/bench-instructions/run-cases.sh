@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Runs every case of the instruction bench under callgrind and writes the
-# instructions each search ran to OUT/<case>.ir, one integer each.
+# instructions each search ran in the bench binary's own code to
+# OUT/<case>.ir, one integer each. What libc ran for it (memcpy, malloc)
+# goes to OUT/<case>.libc and is not gated: it moves with where a buffer
+# lies, by up to a per cent of a search, from one run of a commit to the
+# next. See own.py.
 #
 #   run-cases.sh BENCH_BINARY OUT
 #
@@ -24,10 +28,11 @@ for case in $("$bench" --list); do
     echo "FAIL: $case did not run" >&2
     exit 1
   }
-  total="$(sed -n 's/^summary: \([0-9][0-9]*\).*/\1/p' "$out/$case.callgrind" | head -1)"
+  read -r total libc < <(python3 "$(dirname "$0")/own.py" "$out/$case.callgrind" "$(basename "$bench")")
   case "$total" in
-    '' | 0) echo "FAIL: $case counted no instructions (is vellev_measured_search reached?)" >&2; exit 1 ;;
+    '' | 0) echo "FAIL: $case counted no instructions in $(basename "$bench") (is vellev_measured_search reached?)" >&2; exit 1 ;;
   esac
   printf '%s' "$total" > "$out/$case.ir"
-  echo "$case: $total instructions"
+  printf '%s' "$libc" > "$out/$case.libc"
+  echo "$case: $total instructions of its own, $libc in libc"
 done

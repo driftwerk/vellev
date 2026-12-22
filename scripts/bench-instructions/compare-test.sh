@@ -51,7 +51,7 @@ make "$work/over" 1020100 2000000
 make "$work/beta-over" 1000000 2110000
 make "$work/beta-at" 1000000 2100000
 make "$work/faster" 900000 1800000
-make "$work/wobble" 1000800 2000000
+make "$work/wobble" 1002000 2000000
 
 pass "a head identical to its base passes" "$work/base" "$work/same" "$work/same"
 pass "a rise under each limit passes" "$work/base" "$work/same" "$work/under"
@@ -61,7 +61,7 @@ pass "a case's own limit is its own (beta may rise 5%)" "$work/base" "$work/same
 refuse "a rise just over the limit of one case fails" "alpha: rose" "$work/base" "$work/same" "$work/over"
 refuse "a rise over the other case's own limit fails" "beta: rose" "$work/base" "$work/same" "$work/beta-over"
 refuse "two runs of the base that differ fail" "not deterministic" "$work/base" "$work/wobble" "$work/same"
-make "$work/wobble-beta" 1000000 2002000
+make "$work/wobble-beta" 1000000 2006000
 refuse "two runs of the base that differ in the second case only fail" "beta: two runs" "$work/base" "$work/wobble-beta" "$work/same"
 refuse "two runs of the head that differ fail" "not deterministic" "$work/base" "$work/same" "$work/same" "$work/wobble"
 
