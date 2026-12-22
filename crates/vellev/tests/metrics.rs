@@ -1263,6 +1263,91 @@ async fn the_nodes_background_work_is_served_as_it_is_timed() {
 }
 
 #[tokio::test]
+async fn a_node_with_a_cache_reports_its_size_and_the_room_on_its_disk_and_one_without_reports_none(
+) {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    assert!(
+        !text.contains("vellev_cache_"),
+        "no cache, none reported: {text}"
+    );
+    served.stop().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), vec![1u8; 300]).unwrap();
+    std::fs::write(dir.path().join("b"), vec![1u8; 200]).unwrap();
+    let limits = vellev::server::Limits {
+        results: MAX_LIMIT,
+        body: MAX_BODY,
+        embedding_urls: Arc::from(Vec::new()),
+        reads: READS,
+        reads_wait: Duration::from_millis(50),
+    };
+    let app = vellev::server::App::new([KEY.to_string()].into(), limits).watching_cache(dir.path());
+    // The first walk is done on a thread of its own: nothing is reported
+    // before it is, and then what it found.
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    let text = loop {
+        let text = app.metrics().encoded();
+        if text.contains("vellev_cache_bytes") || std::time::Instant::now() > until {
+            break text;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        sample(&text, "vellev_cache_bytes", &[]),
+        Some(500.0),
+        "{text}"
+    );
+    assert_eq!(sample(&text, "vellev_cache_entries", &[]), Some(2.0));
+    // The room and the size are those the disk itself gives, the room as
+    // of the scrape give or take what others write meanwhile.
+    let (room, size) = vellev_storage::blobs::disk_room(dir.path()).unwrap();
+    let slack = 256.0 * 1024.0 * 1024.0;
+    let reported = |name: &str| sample(&text, name, &[]).unwrap();
+    assert!(
+        (reported("vellev_cache_disk_free_bytes") - room as f64).abs() < slack,
+        "{text}"
+    );
+    assert_eq!(reported("vellev_cache_disk_bytes"), size as f64, "{text}");
+    assert!(
+        room < size,
+        "the plant check needs a disk with something on it"
+    );
+    assert!(sample(&text, "vellev_cache_walk_age_seconds", &[]).unwrap() < 60.0);
+    assert!(
+        !text.contains("evictions"),
+        "a cache that evicts nothing counts none: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_cache_directory_that_cannot_be_read_is_not_reported_as_an_empty_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = vellev::server::Limits {
+        results: MAX_LIMIT,
+        body: MAX_BODY,
+        embedding_urls: Arc::from(Vec::new()),
+        reads: READS,
+        reads_wait: Duration::from_millis(50),
+    };
+    let app = vellev::server::App::new([KEY.to_string()].into(), limits)
+        .watching_cache(dir.path().join("not-there"));
+    // The walk is done once its age is reported.
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    let text = loop {
+        let text = app.metrics().encoded();
+        if text.contains("vellev_cache_walk_age_seconds") || std::time::Instant::now() > until {
+            break text;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(text.contains("vellev_cache_walk_age_seconds"), "{text}");
+    assert!(!text.contains("vellev_cache_bytes"), "{text}");
+    assert!(!text.contains("vellev_cache_entries"), "{text}");
+}
+
+#[tokio::test]
 async fn every_way_the_store_and_the_coordinator_can_fail_has_a_series_from_the_start() {
     let (served, _) = embedded().await;
     let text = served.app.metrics().encoded();

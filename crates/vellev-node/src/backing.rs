@@ -411,11 +411,27 @@ impl Node {
         if settings.backups.is_none() || !settings.backups_scheduled {
             return;
         }
+        let mut backing = self.0.backing.lock().expect("backing lock");
+        if backing.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
         let inner = Arc::downgrade(&self.0);
+        let stopped = self.0.backing_stopped.clone();
         let every = self.0.settings.backups_looked_for_every;
         let first = every.mul_f64(f64::from(Uuid::new_v4().as_u128() as u16) / 65_536.0);
-        tokio::spawn(async move {
-            tokio::time::sleep(first).await;
+        let task = tokio::spawn(async move {
+            let waited = |wait: Duration| {
+                let stopped = stopped.clone();
+                async move {
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => true,
+                        () = stopped.notified() => false,
+                    }
+                }
+            };
+            if !waited(first).await {
+                return;
+            }
             loop {
                 let Some(node) = inner.upgrade() else { return };
                 if node.opened().stopped {
@@ -425,13 +441,49 @@ impl Node {
                     tracing::warn!(%error, "could not look for tenants to back up");
                 }
                 drop(node);
-                tokio::time::sleep(every).await;
+                if !waited(every).await {
+                    return;
+                }
             }
         });
+        *backing = Some(task);
+    }
+}
+
+/// A task aborted if this is dropped, as a wait for it given up is.
+struct AbortedOnDrop(JoinHandle<()>);
+
+impl Drop for AbortedOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
 impl Inner {
+    /// Have the task that backs tenants up of the node's own accord stop,
+    /// the backup it is in the middle of made first, and wait for it, until
+    /// `over`: past which it is aborted, its claim let go as it is dropped.
+    pub(crate) async fn backing_ended(&self, over: impl Future<Output = ()>) {
+        let Some(task) = self.backing.lock().expect("backing lock").take() else {
+            return;
+        };
+        let mut task = AbortedOnDrop(task);
+        self.backing_stopped.notify_one();
+        if crate::unless(over, &mut task.0).await.is_none() {
+            task.0.abort();
+            let _ = (&mut task.0).await;
+        }
+        // Whichever way it ended, a backup that failed or was cut off has
+        // dropped its claim, which is let go on a task of its own, and its
+        // uploads' aborts are sent on tasks of their own: not stopped until
+        // they are answered or given up.
+        let releases = std::mem::take(&mut *self.releasing.lock().expect("releasing lock"));
+        futures::future::join_all(releases).await;
+        vellev_storage::blobs::Aborts::process()
+            .finished(self.settings.release_within)
+            .await;
+    }
+
     /// The backup store, each request to it given up after as long as a
     /// request to object storage may take: the bound a claim's margin is
     /// checked against is the one the node keeps to.
@@ -603,6 +655,7 @@ impl Inner {
             hold: self.settings.backup_claim,
             within: self.settings.request_bounds.coordinator,
             deleted: Arc::default(),
+            releasing: self.releasing.clone(),
         };
         let asked = self.settings.claim_clock.now();
         let (id, hold, within) = (claimed.id, claimed.hold, claimed.within);
@@ -1000,7 +1053,13 @@ pub(crate) struct Claimed {
     /// Whether a delete was sent under the claim, through a store that
     /// says so ([`Claim::deleting_through`]).
     pub(crate) deleted: Arc<AtomicBool>,
+    /// The tasks that let go a claim dropped before it was let go, for
+    /// whoever must wait for them ([`Inner::backing_ended`]).
+    pub(crate) releasing: Releasing,
 }
+
+/// Tasks letting go claims dropped unreleased.
+pub(crate) type Releasing = Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>;
 
 impl Claimed {
     /// Until when the claim, asked for or renewed at `asked` on its clock,
@@ -1217,7 +1276,11 @@ impl Drop for Claim {
         }
         let of = self.of.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { of.released(false).await });
+            let releasing = of.releasing.clone();
+            let release = runtime.spawn(async move { of.released(false).await });
+            let mut releasing = releasing.lock().expect("releasing lock");
+            releasing.retain(|release| !release.is_finished());
+            releasing.push(release);
         }
     }
 }
