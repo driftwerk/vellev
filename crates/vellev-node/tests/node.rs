@@ -7986,7 +7986,8 @@ async fn a_node_backs_tenants_up_and_purges_those_removed_now_and_then_once_told
 /// ended with the backup still running on a task nothing stopped, its
 /// claim held and its uploads cut off when the process went.
 #[tokio::test]
-async fn a_node_stopped_in_a_scheduled_backup_has_it_made_and_its_claim_let_go_by_the_time_it_has_stopped() {
+async fn a_node_stopped_in_a_scheduled_backup_has_it_made_and_its_claim_let_go_by_the_time_it_has_stopped(
+) {
     let cluster = Cluster::new();
     let often = Duration::from_millis(20);
     let store = Arc::new(SlowStore::new(Duration::from_millis(150)));
@@ -8020,6 +8021,50 @@ async fn a_node_stopped_in_a_scheduled_backup_has_it_made_and_its_claim_let_go_b
         "nothing is written once it has stopped"
     );
     assert!(unclaimed(&cluster.coordinator, &tenant("acme")).await);
+}
+
+/// A backup that outlasts the time a node has to stop is cut off, and its
+/// claim let go, so that another node may take the tenant up at once.
+#[tokio::test]
+async fn a_scheduled_backup_that_outlasts_the_stop_is_aborted_and_its_claim_let_go() {
+    let cluster = Cluster::new();
+    let store = Arc::new(SlowStore::new(Duration::from_secs(60 * 60)));
+    let node = cluster.node_from(Settings {
+        backups: Some(store.clone()),
+        backups_looked_for_every: Duration::from_millis(20),
+        release_within: Duration::from_millis(200),
+        request_bounds: RequestBounds {
+            store: Duration::from_secs(24 * 60 * 60),
+            ..RequestBounds::default()
+        },
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    noted(&node, 1, "fox").await;
+    cluster.clock.advance(hold());
+    node.backing_up();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while store.begun.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "no backup began");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let stopping = std::time::Instant::now();
+    node.shutdown().await;
+    assert!(
+        stopping.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        stopping.elapsed()
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !unclaimed(&cluster.coordinator, &tenant("acme")).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the claim is still held"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

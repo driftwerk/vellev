@@ -412,10 +412,22 @@ impl Node {
             return;
         }
         let inner = Arc::downgrade(&self.0);
+        let stopped = self.0.backing_stopped.clone();
         let every = self.0.settings.backups_looked_for_every;
         let first = every.mul_f64(f64::from(Uuid::new_v4().as_u128() as u16) / 65_536.0);
-        tokio::spawn(async move {
-            tokio::time::sleep(first).await;
+        let task = tokio::spawn(async move {
+            let waited = |wait: Duration| {
+                let stopped = stopped.clone();
+                async move {
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => true,
+                        () = stopped.notified() => false,
+                    }
+                }
+            };
+            if !waited(first).await {
+                return;
+            }
             loop {
                 let Some(node) = inner.upgrade() else { return };
                 if node.opened().stopped {
@@ -425,13 +437,30 @@ impl Node {
                     tracing::warn!(%error, "could not look for tenants to back up");
                 }
                 drop(node);
-                tokio::time::sleep(every).await;
+                if !waited(every).await {
+                    return;
+                }
             }
         });
+        *self.0.backing.lock().expect("backing lock") = Some(task);
     }
 }
 
 impl Inner {
+    /// Have the task that backs tenants up of the node's own accord stop,
+    /// the backup it is in the middle of made first, and wait for it, until
+    /// `over`: past which it is aborted, its claim let go as it is dropped.
+    pub(crate) async fn backing_ended(&self, over: impl Future<Output = ()>) {
+        let Some(mut task) = self.backing.lock().expect("backing lock").take() else {
+            return;
+        };
+        self.backing_stopped.notify_one();
+        if crate::unless(over, &mut task).await.is_none() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     /// The backup store, each request to it given up after as long as a
     /// request to object storage may take: the bound a claim's margin is
     /// checked against is the one the node keeps to.
