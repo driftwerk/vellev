@@ -828,7 +828,10 @@ dead connection passes to another node rather than waiting with it:
   for the cache. A share is read again from the disk at the first pass of the cache
   after an hour. The limit needs file locks to tell which files are in
   use, so the node does not start on a file system whose locks do not hold
-  (some FUSE mounts), and says so: put `VELLEV_CACHE_DIR` on a local disk.
+  (some FUSE mounts), and says so: put `VELLEV_CACHE_DIR` on a local disk
+  (ext4, xfs, tmpfs and a container's overlayfs pass). Give the store and
+  the models directories of their own, beside it and not in it, as the
+  image does (`/var/lib/vellev/cache`, `/var/lib/vellev/models`).
   NFS is not supported. One host only: a directory shared between hosts is
   not covered. **The directory is the cache and nothing else**: the limit
   deletes files in it, so the node does not start if `VELLEV_MODEL_DIR` or a
@@ -1624,7 +1627,17 @@ port never serves metrics. Unset, no metrics are served.
   of the two while the directory cannot be read (a directory that holds
   nothing reports 0). With the cache's size limit (`VELLEV_CACHE_MAX`) the
   bytes stay near the limit once the cache is full, and fall as files are
-  evicted or deleted; the count of evictions has no series yet.
+  evicted or deleted. `vellev_cache_budget_bytes` is the limit as
+  resolved, `vellev_cache_evictions_total` and
+  `vellev_cache_evicted_bytes_total` count the files taken away and their
+  bytes, `vellev_cache_writes_skipped_total` the files not copied for want
+  of room, or while the directory is being walked (the first walk after a
+  start, or another process's: a figure that climbs for long says the
+  limit is too small for what is read, or the directory busy), and `vellev_cache_held_unnamed_bytes` the bytes of files this
+  process maps whose names are gone, which count inside the limit, as of
+  the last pass. The counters read 0 from the first scrape, before the node
+  has reached Postgres and made its cache; the budget is reported once it
+  is made.
   `vellev_cache_disk_free_bytes` and `vellev_cache_disk_bytes` are the room
   and size of the file system it writes to, spills and all: alert on the
   room, as a full disk stops the cache writing.
