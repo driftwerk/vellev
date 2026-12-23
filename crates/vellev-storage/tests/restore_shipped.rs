@@ -6,9 +6,10 @@ mod common;
 use common::*;
 use vellev_storage::backups::Held;
 use vellev_storage::coordinator::{ClusterId, Lineage, Restore, ShipBase};
-use vellev_storage::link::Timeline;
+use vellev_storage::link::{self, Before, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point};
 use vellev_storage::shipper::{Batch, Shipper};
+use vellev_storage::Transfers;
 
 struct Always;
 
@@ -32,6 +33,16 @@ fn cluster_id() -> ClusterId {
 
 fn a_backup() -> Arc<dyn Blobs> {
     Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())))
+}
+
+/// A backup store that creates files of `part_bytes` at most, so that a
+/// frame above it is spilled beside its link.
+fn backup_of(part_bytes: usize) -> Arc<dyn Blobs> {
+    let transfers = Transfers {
+        part_bytes,
+        ..Transfers::default()
+    };
+    Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())).transferring(transfers))
 }
 
 fn ns(state: &State, objects: &[u8]) -> Vec<Option<i64>> {
@@ -302,4 +313,54 @@ async fn nothing_shipped_is_nothing_to_restore() {
     };
     let refused = assemble(&a_backup(), &timeline, Point::Latest).await;
     assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn a_spilled_frame_that_is_not_what_its_link_sums_is_refused() {
+    let (cluster, _writer) = written().await;
+    let backup = backup_of(1000);
+    let timeline = shipped(&cluster, &backup).await;
+    let frames = backup
+        .list(&format!("{}frames/", timeline.prefix()))
+        .await
+        .unwrap();
+    assert!(!frames.is_empty(), "frames are spilled at this size");
+    for frame in &frames {
+        let mut bytes = backup.get(&frame.key).await.unwrap().to_vec();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        backup.put(&frame.key, Bytes::from(bytes)).await.unwrap();
+    }
+    assert!(
+        assemble(&backup, &timeline, Point::Position(LogPosition(6)))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_link_that_names_another_commit_before_it_is_refused() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let key = timeline.link(LogPosition(6));
+    let mut link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+    let before = link.header.before.clone().unwrap();
+    link.header.before = Some(Before {
+        sum: Sum::of(b"another commit"),
+        ..before
+    });
+    let frame = link.frame.clone();
+    backup
+        .put(&key, link::encode(&link.header, frame.as_deref()).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        assemble(&backup, &timeline, Point::Position(LogPosition(6)))
+            .await
+            .is_err()
+    );
+    // The newest unbroken is then the one before.
+    let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(latest.position, LogPosition(5));
 }
