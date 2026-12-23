@@ -69,6 +69,15 @@ pub struct Config {
         value_delimiter = ','
     )]
     pub api_keys: Vec<String>,
+    /// What each admin key is called in the audit log, in the order of
+    /// `VELLEV_API_KEYS`, separated by commas; fewer names than keys, or an
+    /// empty one, leaves the rest as `admin-N`, N their place in the list.
+    /// A name is at most 32 characters of `a-z`, `0-9`, `-` and `_`, and no
+    /// two are the same. Names are not secret, so this one is given as any
+    /// other setting, with `--secrets-fd` as well. Naming each key is
+    /// advised: an unnamed key's label moves if the list is reordered.
+    #[arg(long, env = "VELLEV_API_KEY_NAMES", value_delimiter = ',')]
+    pub api_key_names: Vec<String>,
     /// The most results a search or a page may ask for.
     #[arg(long, env = "VELLEV_MAX_LIMIT", default_value_t = 1_000, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_limit: u32,
@@ -510,6 +519,23 @@ impl Config {
         Ok(keys)
     }
 
+    /// What each of [`Self::keys`] is called in the audit log, or why the
+    /// names given cannot be used.
+    pub fn admin_labels(&self) -> Result<Vec<crate::audit::AdminLabel>> {
+        let keys = self.keys()?;
+        // A key put where a name belongs would be written to the log as
+        // the actor: refused, by place and not by content.
+        for (place, name) in self.api_key_names.iter().enumerate() {
+            if keys.iter().any(|key| key == name.trim()) {
+                bail!(
+                    "admin key name {} is an admin key: names are labels for the audit log, and must not hold a key",
+                    place + 1
+                );
+            }
+        }
+        crate::audit::labels(&self.api_key_names, keys.len())
+    }
+
     fn embedding_keys(&self) -> Result<HashMap<String, String>> {
         self.embedding_keys
             .iter()
@@ -764,6 +790,61 @@ pub(crate) mod tests {
     struct Parsed {
         #[command(flatten)]
         config: Config,
+    }
+
+    #[test]
+    fn admin_keys_are_named_in_order_and_the_rest_by_their_place() {
+        let config = config(&["--api-keys", "k1,k2,k3", "--api-key-names", "ops,,ci"]);
+        let labels: Vec<_> = config
+            .admin_labels()
+            .unwrap()
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(labels, ["ops", "admin-2", "ci"]);
+        let unnamed = super::tests::config(&["--api-keys", "k1,k2"]);
+        assert_eq!(unnamed.admin_labels().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_used_stops_the_node_and_the_reason_holds_no_key() {
+        let config = config(&["--api-keys", "sk-SECRETKEY", "--api-key-names", "Bad Name"]);
+        let said = config.admin_labels().unwrap_err().to_string();
+        assert!(said.contains("name 1"), "{said}");
+        assert!(
+            !said.contains("SECRET") && !said.contains("Bad Name"),
+            "{said}"
+        );
+        let two = super::tests::config(&["--api-keys", "k1", "--api-key-names", "a,b"]);
+        assert!(two.admin_labels().is_err());
+    }
+
+    #[test]
+    fn a_key_given_as_a_name_is_refused_without_being_repeated() {
+        let config = config(&[
+            "--api-keys",
+            "abcdef0123456789,k2",
+            "--api-key-names",
+            "ops,abcdef0123456789",
+        ]);
+        let said = config.admin_labels().unwrap_err().to_string();
+        assert!(
+            said.contains("name 2") && !said.contains("abcdef"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn names_count_against_the_keys_that_are_used_not_the_blanks_among_them() {
+        // `keys()` drops an empty key, so the second name is the second key used.
+        let config = config(&["--api-keys", "k1,,k2", "--api-key-names", "ops,ci"]);
+        let labels: Vec<_> = config
+            .admin_labels()
+            .unwrap()
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(labels, ["ops", "ci"]);
     }
 
     #[test]
