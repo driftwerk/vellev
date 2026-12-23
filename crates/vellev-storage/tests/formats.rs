@@ -250,6 +250,7 @@ fn committed(dir: &Path) -> Committed {
         manifest: described["manifest"]
             .as_str()
             .map(|head| ManifestRef(head.to_string())),
+        epoch: Default::default(),
     }
 }
 

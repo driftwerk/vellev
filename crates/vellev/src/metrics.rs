@@ -900,6 +900,20 @@ impl Collector for Counted {
         ] {
             ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
         }
+        let leases = node.leases();
+        let mut family = encoder.encode_descriptor(
+            "lease_changes",
+            "Leases on tenants this node took (acquired), lost (its renewal was refused or ran out, or its writer could write no more) and gave back (released), each lease once: a lease lost is not also counted as given back. A node that keeps losing tenants shows here as a rate",
+            None,
+            counter.metric_type(),
+        )?;
+        for (change, count) in [
+            ("acquired", leases.acquired),
+            ("lost", leases.lost),
+            ("released", leases.released),
+        ] {
+            ConstCounter::new(count).encode(family.encode_family(&[("change", change)])?)?;
+        }
         let counter = ConstCounter::new(merges.hard_line_stops);
         counter.encode(encoder.encode_descriptor(
             "hard_line_stops",
@@ -951,6 +965,27 @@ impl Collector for Counted {
             None,
             gauge.metric_type(),
         )?)?;
+        let timings = node.embed_timings();
+        let mut family = encoder.encode_descriptor(
+            "embed_seconds",
+            "Each call to an embedding model, by who runs it (local, http, bedrock) and what it is for (search: a query; write: documents to store), timed where the model is called: a text answered from a vector kept, from one another call is having made, or blank asks the model nothing and is not counted. A call that fails is counted, as slow as it was",
+            None,
+            MetricType::Histogram,
+        )?;
+        for provider in vellev_embed::ProviderKind::ALL {
+            for path in vellev_embed::EmbedPath::ALL {
+                let seconds = timings.seconds(provider, path);
+                let seconds = Seconds {
+                    count: seconds.count,
+                    sum: seconds.sum,
+                    buckets: seconds.buckets,
+                };
+                ConstSeconds(seconds).encode(
+                    family
+                        .encode_family(&[("provider", provider.name()), ("path", path.name())])?,
+                )?;
+            }
+        }
         let gauge = gauge_of(node.local_models_loaded());
         gauge.encode(encoder.encode_descriptor(
             "local_models_loaded",

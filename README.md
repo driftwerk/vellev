@@ -1536,6 +1536,20 @@ port never serves metrics. Unset, no metrics are served.
   (a fenced lease or a refused commit is an answer, and is not counted).
   `operation` is `acquire`, `renew`, `release`, `commit`, `read` or
   `other`, which is every other call; `kind` is `timeout` or `other`.
+- `vellev_embed_seconds{provider,path}`: a histogram of each call to an
+  embedding model, by who runs it (`local`, `http`, `bedrock`) and what it
+  is for (`search`: a query; `write`: documents to store, all of a write's
+  texts in one call). Timed where the model is called, so a query answered
+  from a vector kept, one that waits for another's, and blank text, which
+  ask the model nothing, are not counted; a call that fails is, as slow as
+  it was. A search's `embed` stage in `vellev_stage_seconds` is the whole
+  wait, kept or not.
+- `vellev_lease_changes_total{change}`: the leases on tenants this node
+  took (`acquired`), lost (`lost`: its renewal was refused or ran out, or
+  its writer could write no more) and gave back (`released`: a tenant let
+  go, dropped or shut down), each lease once; a lease counted lost is not
+  counted again as given back. A node that keeps losing tenants shows as a
+  rate of `lost`.
 - `vellev_commit_seconds{kind}`: a histogram of each try of a commit to the
   coordinator, from handing it over to its answer (or to the bound that
   gave it up), by `kind`: `write` (a write's log file), `flush`, `curves`,
@@ -1573,7 +1587,9 @@ port never serves metrics. Unset, no metrics are served.
 A search shortlists, so it can miss a near neighbour, and the benchmark
 that says how often does it on a fixture. `VELLEV_RECALL_SAMPLE` (a share
 from 0 to 1, default 0, which starts nothing) has the node run that share
-of its `nearest` searches again exactly, in the background, and compare
+of its `nearest` searches again exactly, in the background (and the
+vector leg of its `hybrid` searches: the nearest `candidates` the leg
+offered for fusing, not the fused answer, which the words reorder), and compare
 the nearest ten each found. A row of the search as near as the exact tenth
 agrees, as rows at one distance are as much the nearest as each other.
 
@@ -1610,6 +1626,13 @@ What it does not say, and how that shows:
   `VELLEV_RECALL_SAMPLE_MAX_BYTES` of vectors (4 GiB) is `too_large`,
   known before a row is read.
 - Only `nearest` is sampled; a hybrid search's vector leg is not yet.
+
+A hybrid search counts as the default configuration, as a `nearest` one
+does, when it names no `oversample` (and offers at most 100 `candidates` for
+fusing, which the node's default limits ensure); otherwise it is `custom`. Both kinds of search on one collection
+feed that collection's one recall figure, as both run on the one index; a
+hybrid search's own oversample is smaller for a large `limit`, so a
+collection that gets both is read as the mix of the two.
 
 ### Recall on real embeddings
 

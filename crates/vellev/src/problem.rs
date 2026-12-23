@@ -280,6 +280,7 @@ impl From<NodeError> for ApiError {
                 Self::refused(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
             }
             NodeError::Elsewhere { .. }
+            | NodeError::OlderNode { .. }
             | NodeError::Outdated { .. }
             | NodeError::Stopped
             | NodeError::Busy

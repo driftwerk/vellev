@@ -37,7 +37,8 @@ pub use error::{Capped, Lacking, Over, Refusal, Refused, Result, StorageError};
 pub use exact::ExactScan;
 pub use group::{GroupCommitter, GROUP_MOST};
 pub use hybrid::{
-    default_oversample, Fused, Hybrid, DEFAULT_ALPHA, DEFAULT_CANDIDATES, HYBRID_DEFAULT_RESCORE,
+    default_oversample, Fused, Hybrid, VectorLeg, DEFAULT_ALPHA, DEFAULT_CANDIDATES,
+    HYBRID_DEFAULT_RESCORE,
 };
 pub use keyword::{Keywords, Scored, MAX_WEIGHT};
 pub use merge_builds::{
