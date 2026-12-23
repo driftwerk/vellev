@@ -6649,6 +6649,7 @@ async fn a_password_sqlx_cannot_prepare_is_refused_without_repeating_it() {
         source = error.source();
     }
     assert!(said.contains("SASLprep"), "{said}");
+    assert!(said.contains("VELLEV_DATABASE_URL"), "{said}");
     assert!(!said.contains('\u{1F511}'), "{said}");
 }
 

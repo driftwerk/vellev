@@ -74,9 +74,10 @@ fn repeating_no_secret(error: sqlx::Error) -> CoordinatorError {
     match &error {
         sqlx::Error::Configuration(why) if why.to_string().starts_with("Failed to saslprep") => {
             CoordinatorError::InvalidArgument(
-                "the database user name or password holds a character SASLprep does not \
-                 allow, such as an emoji or a control character, which the database driver \
-                 refuses: change it"
+                "the database password or user name (in VELLEV_DATABASE_URL, or else from \
+                 PGPASSWORD, PGUSER or ~/.pgpass) holds a character SASLprep does not allow, such \
+                 as an emoji or a control character, which the database driver refuses under \
+                 SCRAM: change it to printable ASCII"
                     .into(),
             )
         }

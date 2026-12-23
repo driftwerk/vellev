@@ -152,14 +152,14 @@ differently:
   host either (unset, or a directory), or if `PGHOSTADDR` is not an IP
   address: the driver could reach a local Postgres, or the wrong host.
 - `sslmode=verify-ca` now connects. In earlier releases the node panicked on
-  it. **Use `verify-full`**: under `verify-ca` the name in the certificate is
-  not checked, and the public certificate authorities are trusted as well as
-  `sslrootcert`, so a certificate anyone obtained from one of them for their
-  own name is accepted.
-- **Before upgrading, change a database password or user name that holds an
-  emoji, a control or private-use character, or a mix of right-to-left and
-  left-to-right text.** Under SCRAM authentication the driver now refuses it,
-  and the node does not start.
+  it. **It does not prove which server the node reached**: it does not check
+  the server's name, and it accepts any certificate from a trusted public
+  authority as well as from `sslrootcert`. Use `verify-full`.
+- **Before upgrading, check the database password and user name: change one
+  that holds anything outside printable ASCII** (letters, digits, punctuation
+  and space). Under SCRAM authentication the driver now refuses emoji, control
+  and private-use characters, mixed right-to-left and left-to-right text and
+  some others, and the node does not start.
 - A value given as `options[name]=value` has its spaces and backslashes
   escaped by the driver. Remove any escaping done by hand, or it is doubled.
 - Backslash escapes in a `~/.pgpass` password are now undone, as other
