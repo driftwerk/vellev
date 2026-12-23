@@ -1416,6 +1416,18 @@ impl Follower {
     }
 }
 
+/// What a test has run at a step.
+#[cfg(test)]
+#[derive(Clone)]
+struct Hook(Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
+}
+
 /// The one node allowed to change a partition, for as long as its lease's
 /// generation is current. Nothing it writes is visible, here or anywhere,
 /// until the coordinator has accepted the commit.
@@ -1500,9 +1512,12 @@ pub struct Writer {
     /// A probe for what the next merge builds, if a test has set one.
     #[cfg(test)]
     built_probe: std::sync::Mutex<Option<Arc<state::Probe>>>,
-    /// The threads that have encoded a segment's index file, in order.
+    /// What a test has run where a segment is encoded, just before it is.
     #[cfg(test)]
-    encoded_on: Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
+    encoding: std::sync::Mutex<Option<Hook>>,
+    /// What a test has run before an encode waits for its turn.
+    #[cfg(test)]
+    before_encoding: std::sync::Mutex<Option<Hook>>,
     /// The stop of the merge under way, if one is: see
     /// [`Self::stop_merges`].
     merge_stop: Arc<std::sync::Mutex<Option<Stop>>>,
@@ -1939,7 +1954,9 @@ impl Writer {
             #[cfg(test)]
             built_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
-            encoded_on: Arc::default(),
+            encoding: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_encoding: std::sync::Mutex::new(None),
             merge_stop: Arc::default(),
             merge_stop_at: std::sync::Mutex::new(None),
             merges_stopped: AtomicU64::new(0),
@@ -3492,14 +3509,17 @@ impl Writer {
         let built = FreedOff::new(built).of(build);
         let format = self.writes();
         #[cfg(test)]
-        let encoded_on = self.encoded_on.clone();
+        if let Some(Hook(before)) = self.before_encoding.lock().expect("hook lock").clone() {
+            before();
+        }
+        #[cfg(test)]
+        let encoding = self.encoding.lock().expect("hook lock").clone();
         blocking(move || {
-            let prepared = Self::encoded(meta, built.into_inner(), format);
             #[cfg(test)]
-            if matches!(&prepared, Ok(prepared) if prepared.index.is_some()) {
-                lock(&encoded_on).push(std::thread::current().id());
+            if let Some(Hook(encoding)) = encoding {
+                encoding();
             }
-            prepared
+            Self::encoded(meta, built.into_inner(), format)
         })
         .await?
     }
@@ -6302,24 +6322,130 @@ mod tests {
             .collect()
     }
 
+    /// A writer whose segments of [`indexable`] rows are clustered, with
+    /// one commit of them made.
+    async fn indexing(builds: &Arc<MergeBuilds>) -> Writer {
+        let writer = writer().await.merging_among(builds.clone());
+        let writer = writer.merging_with(Merging {
+            clustered_above: state::SHORTLIST_ABOVE,
+            ..MERGING
+        });
+        writer.commit(vec![create()]).await.unwrap();
+        writer.commit(indexable(0)).await.unwrap();
+        writer
+    }
+
+    /// Have `writer` run `then` as each segment is about to be encoded.
+    fn at_encoding(writer: &Writer, then: impl Fn() + Send + Sync + 'static) {
+        *writer.encoding.lock().unwrap() = Some(Hook(Arc::new(then)));
+    }
+
+    /// Hold the next encode: told as it is reached, and held until let go.
+    fn holding_encode(
+        writer: &Writer,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, at_encode) = std::sync::mpsc::channel();
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        at_encoding(writer, move || {
+            let _ = reached.send(());
+            let _ = held.lock().unwrap().recv_timeout(FREE_HELD);
+        });
+        (at_encode, let_go)
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(ANSWERED, async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(what);
+    }
+
     /// A segment's clustered index is encoded off the async threads, as it
     /// is flushed and as it is merged: encoding one of 300k rows held a
     /// worker 0.2 to 0.6 s (node memory note, §2.9 item 6).
     #[tokio::test(flavor = "current_thread")]
     async fn a_segments_index_is_encoded_off_the_async_threads() {
-        let writer = writer().await.merging_with(Merging {
-            clustered_above: state::SHORTLIST_ABOVE,
-            ..MERGING
+        let writer = indexing(&MergeBuilds::new(1)).await;
+        let on: Arc<std::sync::Mutex<Vec<_>>> = Arc::default();
+        let seen = on.clone();
+        at_encoding(&writer, move || {
+            seen.lock().unwrap().push(std::thread::current().id());
         });
-        writer.commit(vec![create()]).await.unwrap();
-        for from in [0, 10_000] {
-            writer.commit(indexable(from)).await.unwrap();
-            writer.flush().await.unwrap();
-        }
+        writer.flush().await.unwrap();
+        writer.commit(indexable(10_000)).await.unwrap();
+        writer.flush().await.unwrap();
         writer.merge().await.unwrap().expect("a merge");
-        let on = writer.encoded_on.lock().unwrap().clone();
+        let on = on.lock().unwrap().clone();
         assert_eq!(on.len(), 3, "two flushes and a merge: {on:?}");
         assert!(!on.contains(&std::thread::current().id()), "{on:?}");
+    }
+
+    /// A merge dropped as its segment is encoded holds its turn until the
+    /// encode ends: what it built is held until then.
+    #[tokio::test]
+    async fn a_merge_dropped_as_it_encodes_holds_its_turn_until_the_encode_ends() {
+        let builds = MergeBuilds::new(1);
+        let writer = Arc::new(indexing(&builds).await);
+        writer.flush().await.unwrap();
+        writer.commit(indexable(10_000)).await.unwrap();
+        writer.flush().await.unwrap();
+        let (at_encode, let_go) = holding_encode(&writer);
+        let merge = tokio::spawn({
+            let writer = writer.clone();
+            async move { writer.merge().await }
+        });
+        until("the encode reached", || at_encode.try_recv().is_ok()).await;
+        merge.abort();
+        assert!(merge.await.unwrap_err().is_cancelled());
+        // Long enough for what the merge sent off to be freed.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(builds.under_way(), 1, "its turn let go while it encodes");
+        drop(let_go);
+        until("its turn let go", || builds.under_way() == 0).await;
+    }
+
+    /// A flush dropped as its segment is encoded is counted until the encode
+    /// ends.
+    #[tokio::test]
+    async fn a_flush_dropped_as_it_encodes_is_counted_until_the_encode_ends() {
+        let builds = MergeBuilds::new(1);
+        let writer = Arc::new(indexing(&builds).await);
+        let (at_encode, let_go) = holding_encode(&writer);
+        let flush = tokio::spawn({
+            let writer = writer.clone();
+            async move { writer.flush().await.map(|_| ()) }
+        });
+        until("the encode reached", || at_encode.try_recv().is_ok()).await;
+        flush.abort();
+        assert!(flush.await.unwrap_err().is_cancelled());
+        assert!(builds.flush_build_bytes() > 0, "not counted as it encodes");
+        drop(let_go);
+        until("no longer counted", || builds.flush_build_bytes() == 0).await;
+    }
+
+    /// A merge stopped as it waits its turn to encode gives up there, with
+    /// nothing encoded.
+    #[tokio::test]
+    async fn a_merge_stopped_before_its_encode_does_not_encode() {
+        let writer = Arc::new(indexing(&MergeBuilds::new(1)).await);
+        writer.flush().await.unwrap();
+        writer.commit(indexable(10_000)).await.unwrap();
+        writer.flush().await.unwrap();
+        let weak = Arc::downgrade(&writer);
+        *writer.before_encoding.lock().unwrap() = Some(Hook(Arc::new(move || {
+            if let Some(writer) = weak.upgrade() {
+                writer.stop_merges();
+            }
+        })));
+        let encoded = Arc::new(AtomicBool::new(false));
+        let seen = encoded.clone();
+        at_encoding(&writer, move || seen.store(true, Ordering::SeqCst));
+        assert_eq!(writer.merge().await.unwrap(), None);
+        assert!(!encoded.load(Ordering::SeqCst), "encoded though stopped");
     }
 
     async fn writer() -> Writer {
