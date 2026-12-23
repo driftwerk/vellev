@@ -659,7 +659,7 @@ pub enum NodeError {
     )]
     Backlogged { tenant: TenantId, wait: Duration },
     #[error(
-        "tenant {tenant}: the node holds as many bytes of unflushed rows as it may; \
+        "tenant {tenant}: the node has no memory for more writes now; \
          try again in {wait:?}"
     )]
     Full { tenant: TenantId, wait: Duration },
