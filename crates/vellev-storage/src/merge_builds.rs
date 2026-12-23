@@ -467,14 +467,15 @@ impl MergeBuilds {
         self.over_cap.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// How many merges have gathered what is reckoned past what a plan under
-    /// the cap allows for.
+    /// How many merges have gathered what is reckoned over [`OVER_PLAN`]
+    /// times what was planned for them.
     pub fn over_plan(&self) -> u64 {
         self.over_plan.load(Ordering::SeqCst)
     }
 
     /// Count a merge that `planned` bytes and gathered `gathered` if that is
-    /// past what a plan under the cap allows for, and say whether it was.
+    /// over [`OVER_PLAN`] times its plan, cap or none, and say whether it
+    /// was.
     pub(crate) fn gathered_over_plan(&self, planned: usize, gathered: usize) -> bool {
         let times = self.gathered_times_above_one.load(Ordering::SeqCst) + 1;
         let over = gathered.saturating_mul(times) as f64 > planned as f64 * OVER_PLAN;
@@ -484,8 +485,16 @@ impl MergeBuilds {
         over
     }
 
-    /// Have each merge's gathered reckoning read `times` what it is, for a
-    /// test.
+    /// Add to [`Self::over_cap`] and [`Self::over_plan`], for a test of
+    /// what reads them.
+    #[doc(hidden)]
+    pub fn count_over(&self, cap: u64, plan: u64) {
+        self.over_cap.fetch_add(cap, Ordering::SeqCst);
+        self.over_plan.fetch_add(plan, Ordering::SeqCst);
+    }
+
+    /// Have each merge's gathered reckoning read `times` what it is to the
+    /// check against its plan, for a test.
     #[doc(hidden)]
     pub fn reckon_gathered_times(&self, times: usize) {
         self.gathered_times_above_one
@@ -1198,6 +1207,20 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod over_plan {
+    use super::MergeBuilds;
+
+    /// M2-R4's threshold: over 2.6 times the plan, not at it.
+    #[test]
+    fn a_merge_is_over_its_plan_past_two_point_six_times_it() {
+        let builds = MergeBuilds::new(1);
+        assert!(!builds.gathered_over_plan(1_000, 2_600));
+        assert!(builds.gathered_over_plan(1_000, 2_601));
+        assert_eq!(builds.over_plan(), 1);
+    }
 }
 
 #[cfg(test)]

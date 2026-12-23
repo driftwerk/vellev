@@ -831,7 +831,7 @@ impl Collector for Counted {
         )?)?;
         let mut family = encoder.encode_descriptor(
             "merges_skipped",
-            "Merges not started, by why: over_cap, a half-dead segment whose rewrite is reckoned over the cap on a merge's build, counted once each time its tenant is opened",
+            "Merges not started, by why: over_cap, a half-dead segment whose rewrite is reckoned over the cap on a merge's build, counted at most once for each opening of its tenant",
             None,
             ConstCounter::new(0u64).metric_type(),
         )?;
@@ -840,7 +840,7 @@ impl Collector for Counted {
         let counter = ConstCounter::new(merges.over_plan);
         counter.encode(encoder.encode_descriptor(
             "merge_reckoning_over_plan",
-            "Merges whose gathered reckoning came to more than 2.6 times what was planned, each built all the same",
+            "Merges whose gathered reckoning came to more than 2.6 times what was planned, none dropped for it",
             None,
             counter.metric_type(),
         )?)?;

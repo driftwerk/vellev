@@ -1147,6 +1147,21 @@ async fn the_memory_held_as_the_node_started_is_kept_as_its_baseline() {
 /// merge; and every measure is there before anything has happened, the
 /// histograms with every bucket and one past them all that holds the
 /// whole count.
+/// M2-R5 and R4: each of the two counts is served as its own.
+#[tokio::test]
+async fn skipped_rewrites_and_over_plan_merges_are_served_apart() {
+    let (served, _key) = embedded().await;
+    served.node.merge_builds().count_over(2, 3);
+    let text = served.app.metrics().encoded();
+    let skipped = sample(
+        &text,
+        "vellev_merges_skipped_total",
+        &[("reason", "over_cap")],
+    );
+    let over_plan = sample(&text, "vellev_merge_reckoning_over_plan_total", &[]);
+    assert_eq!((skipped, over_plan), (Some(2.0), Some(3.0)), "{text}");
+}
+
 #[tokio::test]
 async fn the_nodes_background_work_is_served_as_it_is_timed() {
     let (served, _key) = embedded().await;

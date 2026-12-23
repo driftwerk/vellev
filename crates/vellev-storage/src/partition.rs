@@ -3892,7 +3892,8 @@ impl Writer {
 
     /// The merge most worth doing, as the state stands, with all it takes
     /// of the state: all a merge does, with no lock but the state's read, before
-    /// it gathers, a walk of its run's segments.
+    /// it gathers, a walk of its run's segments, and of each run the plan
+    /// tries where a cap is set.
     fn merge_planned(&self) -> Option<MergePlanned> {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);
