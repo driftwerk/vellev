@@ -185,15 +185,15 @@ jobs:
           # Blank means the default of one; 0 is the no-write half of the A/B
           # and must stay 0, which `|| 1` in an expression would turn into 1.
           STAGE_B_WRITERS: ${{ inputs.stage_b_writers }}
-          # Blank means 16; spaces are dropped.
-          STAGE_B_BURST: ${{ inputs.stage_b_burst || '16' }}
+          # Spaces are dropped, and what is left blank means 16.
+          STAGE_B_BURST: ${{ inputs.stage_b_burst }}
         run: |
           set -o pipefail
           taskset -c 3 target/release/vellev-bench \
             --fixture "$RUNNER_TEMP/fixture" --truth "$RUNNER_TEMP/fixture/truth/truth.jsonl" \
             --rows 14000 --out "$RUNNER_TEMP/results" --data "$RUNNER_TEMP/engines" \
             --vellev-image vellev:bench --weaviate-image "$WEAVIATE_IMAGE" --postgres-image "$POSTGRES_IMAGE" \
-            --reps 3 --only vellev --stage-b --stage-b-writers "${STAGE_B_WRITERS:-1}" --stage-b-burst "${STAGE_B_BURST// /}" --bursts 50 2>&1 | tee "$RUNNER_TEMP/run.log"
+            --reps 3 --only vellev --stage-b --stage-b-writers "${STAGE_B_WRITERS:-1}" --stage-b-burst "$(b="${STAGE_B_BURST// /}"; echo "${b:-16}")" --bursts 50 2>&1 | tee "$RUNNER_TEMP/run.log"
       - if: always()
         run: cat "$RUNNER_TEMP/results/stageb.md" >> "$GITHUB_STEP_SUMMARY" || true
       - if: always()

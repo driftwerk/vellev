@@ -411,6 +411,10 @@ async fn vellev(
                     reports.push(report);
                     // What has been measured survives a later phase failing.
                     std::fs::write(args.out.join("stageb.md"), &table)?;
+                    std::fs::write(
+                        args.out.join("stageb.json"),
+                        serde_json::to_vec_pretty(&reports)?,
+                    )?;
                 }
                 println!("{table}");
                 serde_json::to_value(&reports)?
