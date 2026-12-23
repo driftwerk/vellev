@@ -29,6 +29,7 @@ use vellev_storage::{
 use crate::identity::Viewer;
 use crate::metrics::{self, Stage};
 use crate::problem::ApiError;
+use crate::sampler::Drawn;
 use crate::server::App;
 
 type Answer<T> = Result<Json<T>, ApiError>;
@@ -386,6 +387,23 @@ async fn read<T: Send + 'static>(
     reader: Reader,
     f: impl FnOnce(&State, &mut Work, usize) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
+    read_sighted(app, tenant, reader, move |state, work, split, _| {
+        f(state, work, split)
+    })
+    .await
+}
+
+/// As [`read`], the closure also given a sighting of the partition read,
+/// taken in the same look at the state: for a search that may be sampled
+/// for its recall.
+async fn read_sighted<T: Send + 'static>(
+    app: &App,
+    tenant: &TenantId,
+    reader: Reader,
+    f: impl FnOnce(&State, &mut Work, usize, vellev_node::Sighting<'_>) -> Result<T, ApiError>
+        + Send
+        + 'static,
+) -> Result<T, ApiError> {
     let turn = match app.reading(tenant).await {
         Ok(turn) => turn,
         Err(turned_away) => {
@@ -399,7 +417,7 @@ async fn read<T: Send + 'static>(
     let (read, work) = turn
         .run(move || {
             let mut work = Work::default();
-            let read = reader.read(|state| f(state, &mut work, split));
+            let read = reader.read_sighted(|state, sighting| f(state, &mut work, split, sighting));
             (read, work)
         })
         .await?;
@@ -1050,22 +1068,56 @@ pub async fn nearest(
             })?,
         _ => return Err(ApiError::invalid("send either a vector or a text")),
     };
-    let results = read(&app, &tenant, reader, move |state, work, split| {
-        let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
-        let query = VectorQuery {
-            vector: &vector,
-            limit,
-            filter: filter.as_ref(),
-            oversample,
-            split,
-        };
-        let hits = state.search_counted(&collection, &query, work)?;
-        Ok(hits
-            .into_iter()
-            .map(|found| hit(found, asked.vectors))
-            .collect())
-    })
+    let sampling = app.sampler().cloned();
+    let (named, own_oversample) = (collection.clone(), asked.oversample.is_some());
+    let (results, drawn) = read_sighted(
+        &app,
+        &tenant,
+        reader,
+        move |state, work, split, sighting| {
+            let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
+            let query = VectorQuery {
+                vector: &vector,
+                limit,
+                filter: filter.as_ref(),
+                oversample,
+                split,
+            };
+            let hits = state.search_counted(&collection, &query, work)?;
+            // A few searches are drawn to be run again, exactly, off this
+            // thread: all a search pays is the draw, and for those drawn the
+            // ids it found, taken here. The sample is queued after the
+            // partition's lock is let go.
+            let returned = sampling
+                .as_ref()
+                .filter(|sampler| sampler.draws())
+                .map(|_| {
+                    hits.iter()
+                        .map(|found| (found.object.id, found.distance))
+                        .collect::<Vec<_>>()
+                });
+            let results: Vec<_> = hits
+                .into_iter()
+                .map(|found| hit(found, asked.vectors))
+                .collect();
+            let drawn = returned.map(|returned| Drawn {
+                vector,
+                filter,
+                limit,
+                default_oversample: !own_oversample,
+                shortlisted: work.shortlisted > 0,
+                returned,
+                observer: sighting.observer(),
+                position: state.position(),
+                generation: sighting.generation,
+            });
+            Ok((results, drawn))
+        },
+    )
     .await?;
+    if let (Some(sampler), Some(drawn)) = (app.sampler(), drawn) {
+        sampler.take(&tenant, &named, drawn);
+    }
     Ok(Json(Results::found(results)))
 }
 
