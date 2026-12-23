@@ -1213,6 +1213,13 @@ impl Collector for Counted {
                 )?;
             }
         }
+        let gauge = gauge_of(node.merge_builds().flush_build_bytes());
+        gauge.encode(encoder.encode_descriptor(
+            "flush_build_bytes",
+            "About how many bytes the flushes under way are reckoned to hold at their peaks, past the rows in memory they write: held to no budget",
+            None,
+            gauge.metric_type(),
+        )?)?;
         let gauge = gauge_of(node.unusable_models());
         gauge.encode(encoder.encode_descriptor(
             "embedding_models_unusable",
