@@ -10,7 +10,7 @@ use vellev_storage::chain;
 use vellev_storage::coordinator::{ClusterId, Lineage, ShipBase};
 use vellev_storage::format::{decode_head, Head as Stored};
 use vellev_storage::link::{self, Body, Header, Link, Timeline};
-use vellev_storage::shipper::{replay_start, Batch, Begin, Idle, Shipper, Stall};
+use vellev_storage::shipper::{replay_in_place, replay_start, Batch, Begin, Idle, Shipper, Stall};
 use vellev_storage::Transfers;
 
 fn lineage() -> Lineage {
@@ -2541,6 +2541,18 @@ async fn a_run_that_replays_logs_starts_at_the_first_it_replays() {
         answered: vec![],
     };
     assert_eq!(replay_start(&manifest(vec![], 0)), LogPosition(20));
+    assert!(replay_in_place(&manifest(vec![], 0)));
+    // Replaying 15 to 19 before a checkpoint at 20: in place; one short or
+    // one over, or at the end of the positions, not.
+    let logs = |n: usize| (0..n).map(|n| format!("log{n}")).collect::<Vec<_>>();
+    assert!(replay_in_place(&manifest(logs(5), 14)));
+    assert!(!replay_in_place(&manifest(logs(4), 14)));
+    assert!(!replay_in_place(&manifest(logs(6), 14)));
+    assert!(!replay_in_place(&manifest(logs(2), u64::MAX)));
+    assert_eq!(
+        replay_start(&manifest(logs(2), u64::MAX)),
+        LogPosition(u64::MAX)
+    );
     assert_eq!(
         replay_start(&manifest(vec!["a".into(), "b".into()], 14)),
         LogPosition(15)
