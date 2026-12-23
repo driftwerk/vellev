@@ -533,7 +533,8 @@ async fn a_partition_whose_primary_files_are_lost_is_put_back_from_what_was_ship
         .unwrap();
     // Nothing but a restore from another store is allowed of it: a write
     // on what it does not hold would commit on top of what is committed.
-    assert!(writer.commit(vec![upsert("notes", 9, 9)]).await.is_err());
+    // A collection made would be committed, on what is not there.
+    assert!(writer.commit(vec![create("other")]).await.is_err());
     assert!(writer.flush().await.is_err());
     assert!(writer.merge().await.is_err());
     assert!(writer.clean(Duration::ZERO).await.is_err());
