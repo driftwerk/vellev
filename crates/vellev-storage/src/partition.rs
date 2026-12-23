@@ -1470,6 +1470,12 @@ pub struct Writer {
     /// to begin on it: set and read only under `merge_stop`'s lock, and
     /// never cleared.
     merges_closed: AtomicBool,
+    /// Set while a sweep spares the tenant for the merge under way, so that
+    /// no other merge or rows pass begins: read and set under `merge_stop`'s
+    /// lock, and cleared by a use of the tenant.
+    merges_spared: AtomicBool,
+    /// Merges refused for that.
+    merges_refused: AtomicU64,
     /// How many rows passes hold the writer's segments off the async
     /// threads: one begins only under `merge_stop`'s lock, and is read
     /// under it.
@@ -1679,6 +1685,13 @@ impl Drop for Cuttable<'_> {
     }
 }
 
+/// What came of marking a merge as planned.
+enum Marking {
+    Planned,
+    Stopped,
+    Spared,
+}
+
 /// How a merge that had its turn ended.
 enum Ended {
     Committed(LogPosition),
@@ -1867,6 +1880,8 @@ impl Writer {
             merge_planned_order: AtomicU64::new(0),
             over_cap: std::sync::Mutex::default(),
             merges_closed: AtomicBool::new(false),
+            merges_spared: AtomicBool::new(false),
+            merges_refused: AtomicU64::new(0),
             rows_passes: Arc::default(),
             merge_task: std::sync::Mutex::new(None),
             merge_builds: MergeBuilds::new(MERGE_BUILDS),
@@ -3558,7 +3573,9 @@ impl Writer {
     /// A rows pass counted as under way, unless the writer is being let go.
     fn rows_passing(&self) -> Option<RowsPassUnderWay> {
         let _under_way = lock(&self.merge_stop);
-        (!self.merges_closed.load(Ordering::SeqCst)).then(|| {
+        let ended =
+            self.merges_closed.load(Ordering::SeqCst) || self.merges_spared.load(Ordering::SeqCst);
+        (!ended).then(|| {
             self.rows_passes.fetch_add(1, Ordering::SeqCst);
             RowsPassUnderWay(self.rows_passes.clone())
         })
@@ -3730,6 +3747,10 @@ impl Writer {
             if self.merges_closed.load(Ordering::SeqCst) {
                 return Ok(None);
             }
+            if self.merges_spared.load(Ordering::SeqCst) {
+                self.refuse_merge();
+                return Ok(None);
+            }
             self.merge_past_loading.store(false, Ordering::SeqCst);
             self.merge_planned_mark.store(false, Ordering::SeqCst);
             *lock(&self.merge_task) = tokio::task::try_id();
@@ -3840,16 +3861,71 @@ impl Writer {
         })
     }
 
-    /// Mark the merge under way planned, unless it is stopped.
-    fn marked_planned(&self, stopping: &Stopping) -> bool {
+    /// Mark the merge under way planned, unless it is stopped or the tenant
+    /// has been spared since it began, when it is refused.
+    fn marked_planned(&self, stopping: &Stopping) -> Marking {
         let _under_way = lock(&self.merge_stop);
-        let stopped = stopping.is_stopped();
-        if !stopped {
-            let order = self.merge_builds.next_plan();
-            self.merge_planned_order.store(order, Ordering::SeqCst);
-            self.merge_planned_mark.store(true, Ordering::SeqCst);
+        if stopping.is_stopped() {
+            return Marking::Stopped;
         }
-        !stopped
+        if self.merges_spared.load(Ordering::SeqCst) {
+            self.refuse_merge();
+            return Marking::Spared;
+        }
+        let order = self.merge_builds.next_plan();
+        self.merge_planned_order.store(order, Ordering::SeqCst);
+        self.merge_planned_mark.store(true, Ordering::SeqCst);
+        Marking::Planned
+    }
+
+    /// Count a merge refused as its tenant is spared, and give up its place
+    /// among those waiting for a turn, or the turn kept for it. Under
+    /// `merge_stop`'s lock.
+    fn refuse_merge(&self) {
+        self.merges_refused.fetch_add(1, Ordering::SeqCst);
+        lock(&self.merge_place).take();
+    }
+
+    /// How many merges have been refused as the tenant was spared.
+    #[doc(hidden)]
+    pub fn merges_refused(&self) -> u64 {
+        self.merges_refused.load(Ordering::SeqCst)
+    }
+
+    /// Whether the tenant is spared: see [`Self::spare_merges`].
+    #[doc(hidden)]
+    pub fn merges_spared(&self) -> bool {
+        self.merges_spared.load(Ordering::SeqCst)
+    }
+
+    /// Have no merge plan and no rows pass begin from now on, until
+    /// [`Self::unspare_merges`]: a merge that has planned goes on. As a
+    /// sweep does with a tenant it would let go and whose building lock is
+    /// busy.
+    #[doc(hidden)]
+    pub fn spare_merges(&self) {
+        let under_way = lock(&self.merge_stop);
+        self.merges_spared.store(true, Ordering::SeqCst);
+        if under_way.is_none() || !self.merge_planned_mark.load(Ordering::SeqCst) {
+            lock(&self.merge_place).take();
+        }
+    }
+
+    /// Let merges and rows passes begin again.
+    #[doc(hidden)]
+    pub fn unspare_merges(&self) {
+        let _under_way = lock(&self.merge_stop);
+        self.merges_spared.store(false, Ordering::SeqCst);
+    }
+
+    /// Have no merge or rows pass begin ever again, and stop the merge under
+    /// way, planned or not, as for a tenant taken out at the end of its
+    /// spare. Says whether this stopped one.
+    #[doc(hidden)]
+    pub fn close_merges(&self) -> bool {
+        let under_way = lock(&self.merge_stop);
+        self.merges_closed.store(true, Ordering::SeqCst);
+        self.stopping_merges_under(&under_way).stopped
     }
 
     /// How a merge planned at the epoch `planned` ended, that gave up as it
@@ -3908,8 +3984,10 @@ impl Writer {
         // Marked planned, under the lock a stop is asked under, and the stop
         // looked at first, so that a merge a sweep stopped before this is
         // dropped here and never reckoned.
-        if !self.marked_planned(stopping) {
-            return Ok(self.given_up(planned));
+        match self.marked_planned(stopping) {
+            Marking::Planned => {}
+            Marking::Stopped => return Ok(self.given_up(planned)),
+            Marking::Spared => return Ok(Ended::Dropped(MergeEnd::Nothing)),
         }
         let MergePlanned {
             merge,
@@ -4456,8 +4534,9 @@ impl Writer {
     /// What a sweep does to the merges of a tenant it takes out to let go,
     /// in one call under the lock a merge's stop is asked under.
     ///
-    /// A merge that has planned, or a rows pass under way, leaves the
-    /// writer as it is. Otherwise no merge or rows pass begins on the
+    /// A merge that has planned, unless stopped already, has the tenant
+    /// spared for it (see [`Self::spare_merges`]); a rows pass under way
+    /// leaves the writer as it is. Otherwise no merge or rows pass begins on the
     /// writer from now on, and the merge under way, queued for a turn or
     /// yet to find there is nothing to do, is stopped: this says whether it
     /// was this that stopped it, so that it is counted once. The lock a
@@ -4466,7 +4545,10 @@ impl Writer {
     #[doc(hidden)]
     pub fn end_merges_unless_held(&self) -> MergesEnded {
         let under_way = lock(&self.merge_stop);
-        if under_way.is_some() && self.merge_planned_mark.load(Ordering::SeqCst) {
+        let planned = under_way.as_ref().is_some_and(|stop| !stop.is_stopped())
+            && self.merge_planned_mark.load(Ordering::SeqCst);
+        if planned {
+            self.merges_spared.store(true, Ordering::SeqCst);
             return MergesEnded::Planned;
         }
         if self.rows_passes.load(Ordering::SeqCst) > 0 {
@@ -5805,6 +5887,34 @@ mod tests {
         flush_rows: 50_000,
         build_at_most: usize::MAX,
     };
+
+    /// A spare gives up the place or turn kept for the next merge, begins
+    /// no rows pass, and ends with a use; and a merge stopped already is not
+    /// spared for.
+    #[tokio::test]
+    async fn a_spare_keeps_no_place_begins_no_pass_and_is_not_for_a_stopped_merge() {
+        let writer = writer().await;
+        let kept = || Reservation::new(&writer.merge_builds, 0);
+        *lock(&writer.merge_place) = Some(kept());
+        writer.spare_merges();
+        assert!(lock(&writer.merge_place).is_none(), "spared, a place kept");
+        assert!(writer.rows_passing().is_none(), "a pass began");
+
+        *lock(&writer.merge_place) = Some(kept());
+        assert_eq!(writer.merge().await.unwrap(), None);
+        assert!(lock(&writer.merge_place).is_none(), "refused, a place kept");
+        assert_eq!(writer.merges_refused(), 1);
+        writer.unspare_merges();
+        assert!(writer.rows_passing().is_some(), "spared still");
+
+        let stop = Stop::default();
+        stop.stop();
+        *lock(&writer.merge_stop) = Some(stop);
+        writer.merge_planned_mark.store(true, Ordering::SeqCst);
+        let ended = writer.end_merges_unless_held();
+        assert_eq!(ended, MergesEnded::Ended { stopped: false });
+        assert!(!writer.merges_spared());
+    }
 
     /// The hard line's stop (node memory note, §2.7): only the planned
     /// merge it names, short of loading back and not stopped already; and
