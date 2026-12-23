@@ -2165,6 +2165,73 @@ async fn the_newest_link_below_a_position_is_found_on_a_store_that_lists_in_no_o
     }
 }
 
+/// A backup store that deletes `victim` just before its `nth` request to
+/// list from a key: a link gone between two asks.
+#[derive(Debug)]
+struct Vanishing {
+    inner: Arc<dyn Blobs>,
+    asked: AtomicUsize,
+    nth: usize,
+    victim: String,
+}
+
+#[async_trait]
+impl Blobs for Vanishing {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == self.nth {
+            self.inner.delete(&self.victim).await?;
+        }
+        self.inner.list_from(prefix, after, limit).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn links_that_change_while_the_newest_below_is_looked_for_are_an_error_not_an_answer() {
+    let (cluster, _writer) = written().await;
+    let inner = a_backup();
+    let timeline = shipper_of(&cluster, &inner).timeline(cluster.committed().await.incarnation);
+    for at in [1, 8] {
+        inner
+            .put(&timeline.link(LogPosition(at)), Bytes::from_static(b"link"))
+            .await
+            .unwrap();
+    }
+    // Looking below 10: 1 is the first; the link at 8 is seen by the third
+    // ask and gone by the fourth.
+    let vanishing: Arc<dyn Blobs> = Arc::new(Vanishing {
+        inner: inner.clone(),
+        asked: AtomicUsize::new(0),
+        nth: 3,
+        victim: timeline.link(LogPosition(8)),
+    });
+    let shipper = shipper_of(&cluster, &vanishing);
+    let looked = shipper.newest_link_below(&timeline, LogPosition(10)).await;
+    assert!(
+        matches!(&looked, Err(StorageError::Blob { .. })),
+        "{looked:?}"
+    );
+    // Asked again with the links as they are, it is answered.
+    let looked = shipper.newest_link_below(&timeline, LogPosition(10)).await;
+    assert_eq!(looked.unwrap(), Some(LogPosition(1)));
+}
+
 #[tokio::test]
 async fn a_stall_names_a_lost_head_only_where_a_log_or_a_checkpoint_is_what_is_missing() {
     let (cluster, _writer) = written().await;
