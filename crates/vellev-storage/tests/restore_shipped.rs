@@ -502,3 +502,87 @@ async fn a_checkpoint_that_says_it_replays_from_far_below_is_refused_before_it_i
         "no link below the checkpoint is fetched on its say-so: {asked:?}"
     );
 }
+
+/// `cluster` with a primary store that has lost everything it held, the
+/// coordinator still saying what is committed.
+fn primary_lost(cluster: &Cluster) -> Cluster {
+    Cluster {
+        key: cluster.key.clone(),
+        blobs: a_backup(),
+        clock: cluster.clock.clone(),
+        coordinator: cluster.coordinator.clone(),
+    }
+}
+
+#[tokio::test]
+async fn a_partition_whose_primary_files_are_lost_is_put_back_from_what_was_shipped() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let committed = cluster.committed().await;
+    let lost = primary_lost(&cluster);
+
+    // An ordinary open cannot: what is committed is not there.
+    let (lease, at) = lost.lease().await;
+    let opened = Writer::open(lost.blobs.clone(), lost.coordinator.clone(), lease, &at).await;
+    assert!(opened.is_err(), "nothing to load");
+
+    let (lease, at) = lost.lease().await;
+    let writer = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
+        .await
+        .unwrap();
+    // Nothing but a restore from another store is allowed of it: a write
+    // on what it does not hold would commit on top of what is committed.
+    assert!(writer.commit(vec![upsert("notes", 9, 9)]).await.is_err());
+    assert!(writer.flush().await.is_err());
+    assert!(writer.merge().await.is_err());
+    assert!(writer.clean(Duration::ZERO).await.is_err());
+    assert!(writer.restore(None, LogPosition(1)).await.is_err());
+    let now = lost.committed().await;
+    assert_eq!(
+        (now.log_position, now.manifest),
+        (committed.log_position, committed.manifest.clone()),
+        "nothing was committed"
+    );
+
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = writer
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    let restored = ready.commit().await.unwrap();
+    assert_eq!(
+        restored,
+        LogPosition(committed.log_position.0 + 1),
+        "a commit after the one the lost store had"
+    );
+
+    // What a node with nothing but the new files reads.
+    let follower = Follower::open(
+        lost.key.clone(),
+        lost.blobs.clone(),
+        &lost.committed().await,
+    )
+    .await
+    .unwrap();
+    let held = follower
+        .partition()
+        .read(|state| ns(state, &[1, 2, 3, 4, 5]));
+    assert_eq!(held, [Some(1), Some(2), Some(3), Some(4), Some(5)]);
+
+    // The writer is a writer like any other from then on.
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    writer.flush().await.unwrap();
+}

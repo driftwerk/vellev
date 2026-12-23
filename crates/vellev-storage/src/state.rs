@@ -2381,6 +2381,14 @@ impl State {
         Some(format!("{era}.{}.{restores}.{}", incarnation.0, id.0))
     }
 
+    /// Say the state is at `position`, the head `head`, with nothing
+    /// loaded: the state of a writer opened where the files of what is
+    /// committed are lost (see [`crate::Writer::open_lost`]).
+    pub(crate) fn lost_at(&mut self, position: LogPosition, head: Option<String>) {
+        self.position = position;
+        self.head = head;
+    }
+
     pub(crate) fn set_epoch(&mut self, epoch: Epoch) {
         self.epoch = epoch;
     }
