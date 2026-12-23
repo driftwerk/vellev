@@ -2837,10 +2837,21 @@ async fn embedding_server_down_for(down: &'static str) -> String {
             .get("authorization")
             .and_then(|key| key.to_str().ok());
         if presented == Some(format!("Bearer {down}").as_str()) {
-            return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({})));
+            // Asked again at once, so that the holder gives up, and
+            // answers by the words, within the time it is given.
+            let again = [("retry-after", "0")];
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                again,
+                axum::Json(json!({})),
+            );
         }
         let refusal = json!({ "error": { "message": "no such key", "code": "invalid_api_key" } });
-        (StatusCode::UNAUTHORIZED, axum::Json(refusal))
+        (
+            StatusCode::UNAUTHORIZED,
+            [("retry-after", "0")],
+            axum::Json(refusal),
+        )
     };
     let router = axum::Router::new().route("/v1/embeddings", axum::routing::post(embed));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
