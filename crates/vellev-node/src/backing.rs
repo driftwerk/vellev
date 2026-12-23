@@ -106,7 +106,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vellev_core::{RequestId, TenantId};
-use vellev_storage::backups::{Backup, Backups, Held, Owner};
+use vellev_storage::backups::{Backup, Backups, Held, Owner, Retention};
 use vellev_storage::blobs::{unanswered, Blobs, Created, Listed};
 use vellev_storage::coordinator::{
     Adoption, Coordinator, CoordinatorError, Generation, Identity, LogPosition, ManifestRef,
@@ -712,7 +712,11 @@ impl Inner {
             return Err(NodeError::UnknownTenant(tenant));
         }
         self.made_sure_of(backups, claim, &backup).await?;
-        let pruning = backups.prune(&owner, self.settings.backups_kept, &*claim);
+        let retention = match self.settings.backup_tiers.as_slice() {
+            [] => Retention::Age(self.settings.backups_kept),
+            tiers => Retention::Tiers(tiers.to_vec()),
+        };
+        let pruning = backups.prune(&owner, retention, &*claim);
         match claim.during(async { Ok(pruning.await?) }).await {
             Ok(pruned) => tracing::info!(%tenant, backup = %backup.id, pruned, "backed up"),
             Err(NodeError::ClaimLost(_) | NodeError::Storage(StorageError::Unheld(_))) => {

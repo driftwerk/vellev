@@ -206,14 +206,11 @@ pub(crate) mod f32s {
 
     #[inline]
     fn lanes(a: &[f32], b: &[f32], term: impl Fn(f32, f32) -> f32) -> f32 {
-        let (a_chunks, b_chunks) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-        let tail: f32 = a_chunks
-            .remainder()
-            .iter()
-            .zip(b_chunks.remainder())
-            .map(|(x, y)| term(*x, *y))
-            .sum();
+        let ((a_chunks, a_rest), (b_chunks, b_rest)) =
+            (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+        let tail: f32 = a_rest.iter().zip(b_rest).map(|(x, y)| term(*x, *y)).sum();
         let sums = a_chunks
+            .iter()
             .zip(b_chunks)
             .fold([0.0f32; LANES], |mut sums, (x, y)| {
                 for lane in 0..LANES {
@@ -225,23 +222,25 @@ pub(crate) mod f32s {
     }
 
     fn dot_and_norm_portably(a: &[f32], b: &[f32]) -> (f32, f32) {
-        let (a_chunks, b_chunks) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-        let tail = a_chunks
-            .remainder()
+        let ((a_chunks, a_rest), (b_chunks, b_rest)) =
+            (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+        let tail = a_rest
             .iter()
-            .zip(b_chunks.remainder())
+            .zip(b_rest)
             .fold((0.0, 0.0), |(dot, norm), (x, y)| {
                 (dot + x * y, norm + y * y)
             });
-        let sums = a_chunks
-            .zip(b_chunks)
-            .fold([(0.0f32, 0.0f32); LANES], |mut sums, (x, y)| {
-                for lane in 0..LANES {
-                    sums[lane].0 += x[lane] * y[lane];
-                    sums[lane].1 += y[lane] * y[lane];
-                }
-                sums
-            });
+        let sums =
+            a_chunks
+                .iter()
+                .zip(b_chunks)
+                .fold([(0.0f32, 0.0f32); LANES], |mut sums, (x, y)| {
+                    for lane in 0..LANES {
+                        sums[lane].0 += x[lane] * y[lane];
+                        sums[lane].1 += y[lane] * y[lane];
+                    }
+                    sums
+                });
         sums.iter()
             .fold(tail, |(dot, norm), (d, n)| (dot + d, norm + n))
     }
@@ -336,15 +335,16 @@ pub(crate) mod f32s {
 fn wide_dot_and_norm(a: &[f32], b: &[f32]) -> (f64, f64) {
     #[cfg(test)]
     passes::note(|made| made.wide += 1);
-    let (a_chunks, b_chunks) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    let tail = a_chunks.remainder().iter().zip(b_chunks.remainder()).fold(
-        (0.0, 0.0),
-        |(dot, norm), (x, y)| {
+    let ((a_chunks, a_rest), (b_chunks, b_rest)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+    let tail = a_rest
+        .iter()
+        .zip(b_rest)
+        .fold((0.0, 0.0), |(dot, norm), (x, y)| {
             let (x, y) = (f64::from(*x), f64::from(*y));
             (dot + x * y, norm + y * y)
-        },
-    );
+        });
     let sums = a_chunks
+        .iter()
         .zip(b_chunks)
         .fold([(0.0f64, 0.0f64); LANES], |mut sums, (x, y)| {
             for lane in 0..LANES {

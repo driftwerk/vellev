@@ -3129,13 +3129,13 @@ impl Unrenewing {
         self.renewals.fetch_add(1, Ordering::SeqCst);
         let failing = self
             .renewals_failing
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if failing.is_ok() {
             return Err(CoordinatorError::Backend("connection reset".into()));
         }
-        let answered =
-            self.renewals_answered
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        let answered = self
+            .renewals_answered
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if answered.is_err() {
             tokio::time::sleep(Duration::from_secs(60 * 60)).await;
         }
@@ -3239,7 +3239,7 @@ impl Coordinator for Unrenewing {
         }
         let lost = self
             .lose_answers
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         match lost {
             true => Err(CoordinatorError::Backend("connection reset".into())),
@@ -11351,4 +11351,38 @@ async fn the_segments_a_node_holds_are_counted_with_their_rows() {
     assert_eq!(held.plain, acme.read(|state| state.segments().count()));
     assert_eq!(held.plain_rows, rows);
     assert_eq!(rows, 15);
+}
+
+#[tokio::test]
+async fn backups_are_thinned_by_the_tiers_given_and_by_age_alone_without_them() {
+    let hour = Duration::from_secs(60 * 60);
+    let tiered = |tiers: Vec<vellev_storage::backups::Tier>| async move {
+        let cluster = Cluster::new();
+        let node = cluster.node_from(Settings {
+            backups: Some(backup_store()),
+            // Far longer than the run: only the tiers can drop one.
+            backups_kept: 100 * 24 * hour,
+            backup_tiers: tiers,
+            clock: cluster.clock.clone(),
+            ..cluster.settings()
+        });
+        let acme = tenant("acme");
+        written_and_backed_up(&node).await;
+        cluster.clock.advance(2 * hour);
+        noted(&node, 3, "owl").await;
+        node.back_up(&acme).await.unwrap();
+        cluster.clock.advance(2 * hour);
+        noted(&node, 4, "elk").await;
+        let third = node.back_up(&acme).await.unwrap();
+        (node.backups(&acme).await.unwrap(), third)
+    };
+    let (all, _) = tiered(Vec::new()).await;
+    assert_eq!(all.len(), 3, "with no tiers, age alone");
+    // A tier that keeps every backup for an hour and none after.
+    let (left, third) = tiered(vec![vellev_storage::backups::Tier {
+        until: hour,
+        every: Duration::ZERO,
+    }])
+    .await;
+    assert_eq!(left, [third], "the newest alone is left");
 }

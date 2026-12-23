@@ -393,7 +393,7 @@ impl Coordinator for Unreliable {
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed, CoordinatorError> {
         let take = |counter: &AtomicUsize| {
             counter
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
         };
         if self.unanswered.load(Ordering::SeqCst) {

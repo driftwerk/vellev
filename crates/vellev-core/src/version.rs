@@ -96,8 +96,8 @@ impl Version {
                 // time spends longer taking them in than hashing them.
                 let mut block = [0_u8; 1_024];
                 for numbers in vector.chunks(block.len() / 4) {
-                    for (bytes, n) in block.chunks_exact_mut(4).zip(numbers) {
-                        bytes.copy_from_slice(&f32_bits(*n));
+                    for (bytes, n) in block.as_chunks_mut::<4>().0.iter_mut().zip(numbers) {
+                        *bytes = f32_bits(*n);
                     }
                     hasher.update(&block[..numbers.len() * 4]);
                 }

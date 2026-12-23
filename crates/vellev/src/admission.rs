@@ -36,7 +36,7 @@ impl Default for Admission {
 impl Admission {
     pub(crate) fn admit(self: &Arc<Self>) -> Option<Admitted> {
         self.state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
                 (state & DRAINING == 0).then_some(state + 1)
             })
             .ok()
