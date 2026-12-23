@@ -645,6 +645,13 @@ impl MergeBuilds {
         self.abandoned.load(Ordering::SeqCst)
     }
 
+    /// Count `bytes` as a store keeping them of an abandoned merge would.
+    /// For tests: a store keeps them that long only after minutes.
+    #[doc(hidden)]
+    pub fn count_as_abandoned(&self, bytes: usize) {
+        self.abandoned.fetch_add(bytes, Ordering::SeqCst);
+    }
+
     /// How many rows the gather last to come to a chunk had copied by
     /// then. For tests that show how soon a gather gives up.
     #[doc(hidden)]
@@ -819,7 +826,7 @@ enum Granted {
 
 impl Reservation {
     /// A place at the back of `builds`' queue.
-    fn new(builds: &Arc<MergeBuilds>, bytes: usize) -> Self {
+    pub(crate) fn new(builds: &Arc<MergeBuilds>, bytes: usize) -> Self {
         let kept = Arc::new(Kept::default());
         let parked = *lock(&builds.parked_at_most);
         let granted = kept.clone();
