@@ -645,3 +645,66 @@ async fn nothing_is_put_back_from_what_was_shipped_where_nothing_is_shipped_to()
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(titles(&served).await, ["note 1"]);
 }
+
+#[tokio::test]
+async fn a_collection_left_out_is_named_by_listings_and_restores() {
+    let served = Cluster::new().serve_backing_up_in_format(memory(), 3).await;
+    served.with_notes(supplied()).await;
+    let code = "/v1/tenants/acme/collections/code";
+    let mut schema = served.ok(Method::GET, NOTES, None).await;
+    let schema = schema.as_object_mut().unwrap();
+    schema.remove("version");
+    schema.insert("name".into(), json!("code"));
+    schema.insert("backup".into(), json!(false));
+    served
+        .ok(Method::PUT, code, Some(Value::Object(schema.clone())))
+        .await;
+    served.ok(Method::PUT, &object(1), Some(titled(1))).await;
+
+    let backup = served.ok(Method::POST, BACKUPS, None).await;
+    assert_eq!(backup["left_out"], json!(["code"]));
+    let listed = served.ok(Method::GET, BACKUPS, None).await;
+    assert_eq!(listed["backups"][0]["left_out"], json!(["code"]));
+
+    let whole = json!({ "collections": { "code": true } });
+    let whole = served.ok(Method::POST, BACKUPS, Some(whole)).await;
+    assert_eq!(whole.get("left_out"), None);
+    let misspelt = json!({ "collection": { "code": true } });
+    let (status, _) = served.call(Method::POST, BACKUPS, Some(misspelt)).await;
+    assert!(status.is_client_error(), "{status}");
+
+    let restored = served
+        .ok(
+            Method::POST,
+            RESTORE,
+            Some(json!({ "backup": backup["id"] })),
+        )
+        .await;
+    assert_eq!(restored["left_out"], json!(["code"]));
+    let (status, _) = served.call(Method::GET, code, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_empty_chunked_body_asks_for_nothing_in_particular() {
+    let served = Cluster::new().serve_backing_up_to(memory()).await;
+    served.with_notes(supplied()).await;
+    let empty = reqwest::Body::wrap_stream(futures::stream::empty::<std::io::Result<Vec<u8>>>());
+    let answer = reqwest::Client::new()
+        .post(format!("{}{BACKUPS}", served.url))
+        .bearer_auth(KEY)
+        .body(empty)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn an_over_large_body_is_too_large_as_on_any_route() {
+    let served = Cluster::new().serve_backing_up_to(memory()).await;
+    served.with_notes(supplied()).await;
+    let large = json!({ "collections": { "x".repeat(64 << 20): true } });
+    let (status, body) = served.call(Method::POST, BACKUPS, Some(large)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+}

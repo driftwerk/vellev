@@ -125,6 +125,18 @@ keeping it is not worth paying. It needs file format 3 (see
 `docs/compatibility.md`), is set when the collection is made, and cannot be
 changed after; drop the collection and make it again to change it.
 
+- A backup asked for by hand may differ for that once: `POST
+  /v1/tenants/{tenant}/backups` with
+  `{"collections": {"code": true, "scratch": false}}` holds `code` and
+  leaves `scratch` out. Leaving something out this way also needs format 3.
+  Such a backup is not counted by the schedule, which takes its own when
+  due. Nor does it stand in for a whole one as backups are pruned: the
+  newest whole one holding data is kept, however old, and tiers thin the two
+  kinds apart. While a rolling upgrade runs, send such a request only to
+  upgraded nodes: an older one reads no body and backs up everything.
+- Backup listings and the answers of restores from a backup say what was
+  left out, as `left_out`. A restore asked again after its backup was pruned
+  is answered without it.
 - **After a restore from a backup the collection is not there**, its schema
   included. Make it and load it again from whatever it was built from.
 - A restore to a point of the restore window (not from a backup) is made

@@ -272,6 +272,11 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
         "{text}"
     );
     assert_eq!(value("vellev_merge_draining_bytes"), Some(0.0), "{text}");
+    assert_eq!(value("vellev_tenants_spared_bytes"), Some(0.0), "{text}");
+    for how in ["merge_ended", "used", "bound", "line"] {
+        let spared = sample(&text, "vellev_let_go_spares_total", &[("how", how)]);
+        assert_eq!(spared, Some(0.0), "{how}: {text}");
+    }
     assert_eq!(
         value("vellev_merge_commits_waiting_bytes"),
         Some(0.0),
@@ -679,10 +684,9 @@ async fn the_segments_and_what_waits_are_as_they_are_when_scraped() {
 }
 
 /// Review of #165, M1: reading the metrics never changes what the node
-/// does. A sweep lets a tenant go only if nothing but the node holds it,
-/// and over the budget stops the merges of those it must keep; a scrape
-/// that held the tenants as it read them would keep them, and have their
-/// merges stopped. So would asking what the node holds, as warming does.
+/// does. A sweep lets a tenant go only if nothing but the node holds it; a
+/// scrape that held the tenants as it read them would keep them. So would
+/// asking what the node holds, as warming does.
 /// Scraped and asked without let-up from four threads while 32 idle
 /// tenants put the node over its budget, three times over, every one is
 /// let go each time: no sweep finds one held, and no merge is stopped.

@@ -20,10 +20,10 @@ use reqwest::{Method, StatusCode};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Serialize;
 use vellev_api::{
-    After, Backup, Backups, Batch, Bounded, Change, Changes, Code, Collections, Content, Counted,
-    Described, Failure, Hybrid, IssuedKey, Keyword, Limit, Limits, Missing, Nearest, Objects, Page,
-    Reason, RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Stored, TenantKey,
-    TenantKeys, Tenants, VectorFormat, Written, AFTER, REQUEST, ROOT,
+    After, Backup, BackupRequest, Backups, Batch, Bounded, Change, Changes, Code, Collections,
+    Content, Counted, Described, Failure, Hybrid, IssuedKey, Keyword, Limit, Limits, Missing,
+    Nearest, Objects, Page, Reason, RestorePoints, RestoreTo, RestoreWindow, Restored, Results,
+    Stored, TenantKey, TenantKeys, Tenants, VectorFormat, Written, AFTER, REQUEST, ROOT,
 };
 use vellev_core::{Collection, CollectionName, ObjectId, Property, RequestId, TenantId, Version};
 use vellev_index::filter::Filter;
@@ -866,6 +866,12 @@ impl Tenant {
     /// another backup, or is refused as a conflict while the first runs.
     pub async fn back_up(&self) -> Result<Backup> {
         self.repeated(Method::POST, "/backups", None::<&()>).await
+    }
+
+    /// [`Self::back_up`], holding or leaving out the collections `asked`
+    /// names, for this backup alone.
+    pub async fn back_up_choosing(&self, asked: &BackupRequest) -> Result<Backup> {
+        self.repeated(Method::POST, "/backups", Some(asked)).await
     }
 
     /// This tenant's backups, oldest first; needs an admin key.
