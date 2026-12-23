@@ -359,6 +359,7 @@ impl App {
         allowed.restore_window_secs = MAX_RESTORE_WINDOW.as_secs();
         allowed.deleted = DELETED_AT_MOST as u64;
         allowed.reads_at_once = self.reading.most() as u64;
+        allowed.vector_base64 = true;
         allowed
     }
 
