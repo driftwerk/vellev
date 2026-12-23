@@ -441,12 +441,13 @@ takes none from `~/.pgpass`.
 Only these two secrets take the pipe; others, such as `--embedding-keys`
 (`VELLEV_EMBEDDING_KEYS`) and the object store's AWS credentials, do not. On
 Linux, another process of the same user can open the pipe through `/proc`,
-from when the supervisor makes it until the node has read it, and so copy the
+from when the supervisor makes it until the node, started, has made itself
+undumpable (which it stays only until the pipe is read), and so copy the
 payload or replace it whole undetected: the pipe shortens the exposure rather
 than closing it. Once read, the two secrets, like the node's other settings,
 are held in its memory as plain text, so a process of the same user that can
-debug the node or read a core dump of it can still get them: the node neither
-wipes them nor marks itself non-dumpable.
+debug the node or read a core dump of it can still get them: the node does
+not wipe them, and does not stay non-dumpable.
 
 `VELLEV_API_KEYS` are admin keys: they reach every tenant, and only they
 create, drop and list tenants. Give each tenant's caller a key of its own,

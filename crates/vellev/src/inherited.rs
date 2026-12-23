@@ -29,9 +29,9 @@
 //! position, never a value, nor a name the node doesn't take.
 //!
 //! Only these two take the pipe. On Linux, another process of the same user
-//! can open the pipe through `/proc/<pid>/fd/<n>`, the supervisor's or the
-//! node's, from when the pipe is made until the node has read it, so the
-//! pipe shortens the exposure the environment had but does not close it.
+//! can open the pipe through `/proc/<pid>/fd/<n>`: the supervisor's, or the
+//! node's from its start until it is made undumpable to read the pipe. So
+//! the pipe shortens the exposure the environment had but does not close it.
 //! Such a process can copy the payload without taking it (`tee(2)`), or
 //! replace it whole, and neither is seen; taking it without writing a whole
 //! frame back, adding bytes, or holding a write end open fails the start.
@@ -99,6 +99,9 @@ impl Inherited {
     /// that number while this runs: it is checked, then taken, and closed
     /// once read.
     pub unsafe fn from_descriptor(fd: RawFd) -> Result<Self> {
+        // Held until the pipe is read and closed.
+        #[cfg(target_os = "linux")]
+        let _unseen = Unseen::begin()?;
         // SAFETY: passed on from this function's own contract.
         let owned = unsafe { Self::adopt(fd) }?;
         Self::read(owned, READ_WITHIN)
@@ -334,6 +337,45 @@ impl Inherited {
         config.database_url = self.database_url.unwrap_or_default();
         config.api_keys = self.api_keys;
         Ok(())
+    }
+}
+
+/// The process made undumpable (`PR_SET_DUMPABLE`), so that no other
+/// process of the same user can open the pipe through `/proc/<pid>/fd`;
+/// as it was again when dropped. Not for longer: an undumpable process
+/// leaves no core dump, can't be traced or profiled by its own user, and
+/// hides its `/proc/<pid>/cwd`, by which Desk Helper tells a node it left
+/// running.
+#[cfg(target_os = "linux")]
+struct Unseen {
+    before: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl Unseen {
+    fn begin() -> Result<Self> {
+        // SAFETY: reads and sets a flag of this process; no pointers.
+        let before = unsafe { libc::prctl(libc::PR_GET_DUMPABLE) };
+        // SAFETY: as above.
+        if before == -1 || unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } == -1 {
+            bail!(
+                "the secrets' pipe can't be kept from other processes: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(Self { before })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Unseen {
+    fn drop(&mut self) {
+        // 1 is the only value `PR_SET_DUMPABLE` takes besides 0: a process
+        // that was dumpable by root alone (2) stays undumpable.
+        if self.before == 1 {
+            // SAFETY: sets a flag of this process; no pointers.
+            unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1) };
+        }
     }
 }
 

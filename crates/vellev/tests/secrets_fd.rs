@@ -173,6 +173,13 @@ fn start(payload: &[u8], env: &[(&str, &str)]) -> Running {
     let (reader, mut writer) = std::io::pipe().unwrap();
     writer.write_all(&framed(payload)).unwrap();
     drop(writer);
+    let running = start_from(reader, env);
+    drop(spawns);
+    running
+}
+
+/// Starts the node with `reader` on descriptor 3; see [`start`].
+fn start_from(reader: std::io::PipeReader, env: &[(&str, &str)]) -> Running {
     let from = reader.as_raw_fd();
     let mut command = Command::new(env!("CARGO_BIN_EXE_vellev"));
     command
@@ -202,7 +209,6 @@ fn start(payload: &[u8], env: &[(&str, &str)]) -> Running {
         .spawn()
         .unwrap();
     drop(reader);
-    drop(spawns);
     Running(child)
 }
 
@@ -324,6 +330,53 @@ fn a_good_payload_is_taken_and_never_repeated() {
         assert!(!said.contains(secret), "stdout: {said}");
         assert!(!err.contains(secret), "stderr: {err}");
     }
+}
+
+/// While the node waits for its secrets, another process of the same user
+/// can't open the pipe through `/proc`; once they are read and the pipe is
+/// closed, the node is as open to inspection as before (Desk Helper tells
+/// its own node by `/proc/<pid>/cwd`).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_pipe_cannot_be_reopened_through_proc_while_it_is_read() {
+    // SAFETY: reads this process's effective user.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("running as root, which reads any /proc entry: skipped");
+        return;
+    }
+    let spawns = SPAWNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut node = start_from(reader, &[]);
+    drop(spawns);
+    let pipe = format!("/proc/{}/fd/3", node.0.id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        match std::fs::read_link(&pipe) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => break,
+            seen => assert!(
+                std::time::Instant::now() < deadline,
+                "the node's pipe stayed in reach: {seen:?}"
+            ),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    writer
+        .write_all(&framed(
+            br#"{"VELLEV_DATABASE_URL":"postgres://u:pw-fixture@127.0.0.1:1/db","VELLEV_API_KEYS":"k-fixture"}"#,
+        ))
+        .unwrap();
+    drop(writer);
+    let out = lines(node.0.stdout.take().unwrap());
+    loop {
+        match out.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Said::Line(line)) if logged(&line).0 == "vellev listening" => break,
+            Ok(Said::Line(_)) => {}
+            _ => panic!("the node didn't listen"),
+        }
+    }
+    std::fs::read_link(format!("/proc/{}/cwd", node.0.id())).unwrap();
 }
 
 /// Starts the node and gives its output once it has said it can't reach its
