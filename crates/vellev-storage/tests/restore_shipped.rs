@@ -605,14 +605,6 @@ async fn shipping_goes_on_from_the_restore_over_the_commits_that_were_lost() {
     let backup = a_backup();
     let timeline = shipped(&cluster, &backup).await;
     let now = cluster.committed().await.incarnation;
-    let shipper = Shipper::new(
-        cluster.blobs.clone(),
-        backup.clone(),
-        cluster.coordinator.clone(),
-        cluster.key.clone(),
-        lineage(),
-        cluster_id(),
-    );
     // Two more commits that are never shipped, and then the store is lost.
     writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
     writer.commit(vec![upsert("notes", 7, 7)]).await.unwrap();
