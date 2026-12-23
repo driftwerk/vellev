@@ -2307,7 +2307,7 @@ impl CachedBlobs {
         // made the copy is not made, and what copy there was is taken away
         // by a write, as the store holds a file the copy is not.
         let reserved = match &self.budget {
-            Some(budget) => match budget.room_for(&self.disk, bytes.len() as u64, None).await {
+            Some(budget) => match budget.room_for(bytes.len() as u64, None).await {
                 Some(reserved) => Some(reserved),
                 None => {
                     if !wrote {
@@ -2371,7 +2371,7 @@ impl CachedBlobs {
             Ok(()) => {
                 if let (Some(budget), Some(reserved)) = (&self.budget, reserved) {
                     reserved.installed();
-                    budget.settle(&self.disk).await;
+                    budget.settle().await;
                 }
                 true
             }
@@ -2482,7 +2482,7 @@ impl CachedBlobs {
                 // over the budget is taken from the entries not held.
                 if let Some(budget) = &self.budget {
                     budget.landed(frame_len);
-                    budget.settle(&self.disk).await;
+                    budget.settle().await;
                 }
                 true
             }
@@ -2876,10 +2876,7 @@ impl Blobs for CachedBlobs {
             // there is none the file is lent as it is, and no copy is kept.
             let written = std::fs::metadata(&partial).map_or(0, |meta| meta.len());
             let reserved = match &self.budget {
-                Some(budget) => match budget
-                    .room_for(&self.disk, written, Some(partial.clone()))
-                    .await
-                {
+                Some(budget) => match budget.room_for(written, Some(partial.clone())).await {
                     Some(reserved) => Some(reserved),
                     None => return Ok::<_, StorageError>((false, None)),
                 },
@@ -2903,7 +2900,7 @@ impl Blobs for CachedBlobs {
         if let (Some(budget), Some(reserved)) = (&self.budget, reserved) {
             reserved.installed();
             budget.read(&path);
-            budget.settle(&self.disk).await;
+            budget.settle().await;
         }
         let disk = self.disk.clone();
         Ok(Some(match kept {

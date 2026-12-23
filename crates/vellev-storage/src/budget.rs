@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::blobs::{is_cache_entry, Disk};
+use crate::blobs::is_cache_entry;
 
 /// How far under the budget a pass that has to evict takes the folder, so
 /// that passes are amortised and a write does not make one each time.
@@ -394,7 +394,6 @@ impl Budget {
     /// file the write is writing already, which is not among what is there.
     pub(crate) async fn room_for(
         self: &Arc<Self>,
-        disk: &Disk,
         need: u64,
         own: Option<PathBuf>,
     ) -> Option<Reserved<'_>> {
@@ -415,7 +414,7 @@ impl Budget {
         if self.backed_off(need) {
             return self.skipped();
         }
-        match self.pass(disk, need, own).await {
+        match self.pass(need, own).await {
             true => match self.reserve_if_fits(need) {
                 Some(reserved) => Some(reserved),
                 // Others took what was made: this one has none.
@@ -450,13 +449,13 @@ impl Budget {
     /// After a write or a fetch that landed: if the folder is over its
     /// budget (what was held then could not be taken away, or another
     /// process wrote meanwhile), bring it back under.
-    pub(crate) async fn settle(self: &Arc<Self>, disk: &Disk) {
+    pub(crate) async fn settle(self: &Arc<Self>) {
         if self.fits(0) || self.backed_off(0) {
             return;
         }
         let _passing = self.passing.lock().await;
         if !self.fits(0) && !self.backed_off(0) {
-            self.pass(disk, 0, None).await;
+            self.pass(0, None).await;
         }
     }
 
@@ -464,20 +463,20 @@ impl Budget {
     /// it over its budget, take away entries, those read least recently
     /// first, until it is under by [`HEADROOM_PERCENT`] or, if that is more
     /// than the budget leaves `need`, just fits. True if `need` fits.
-    async fn pass(self: &Arc<Self>, disk: &Disk, need: u64, own: Option<PathBuf>) -> bool {
+    async fn pass(self: &Arc<Self>, need: u64, own: Option<PathBuf>) -> bool {
         // On a task of its own, so that it ends, and says what it found,
         // whoever stops waiting for it: a walk of a large cache may take
         // longer than anyone will wait, and one given up is not walked
         // again from the start while it is still going (it holds the
         // folder's lock until it ends).
-        let (this, disk) = (self.clone(), disk.clone());
-        let task = tokio::spawn(async move { this.pass_to_its_end(&disk, need, own).await });
+        let this = self.clone();
+        let task = tokio::spawn(async move { this.pass_to_its_end(need, own).await });
         task.await.unwrap_or(false)
     }
 
-    async fn pass_to_its_end(&self, disk: &Disk, need: u64, own: Option<PathBuf>) -> bool {
+    async fn pass_to_its_end(&self, need: u64, own: Option<PathBuf>) -> bool {
         self.read_share();
-        let Some(_locked) = self.other_processes_pass_ended(disk).await else {
+        let Some(_locked) = self.other_processes_pass_ended().await else {
             // Another process has gone on passing for as long as this waits:
             // writes do not queue behind it each for as long.
             self.back_off(0);
@@ -544,28 +543,27 @@ impl Budget {
 
     /// The folder's own lock, taken so that one process at a time passes
     /// over it; waited for a while, then given up.
-    async fn other_processes_pass_ended(&self, disk: &Disk) -> Option<File> {
+    async fn other_processes_pass_ended(&self) -> Option<File> {
         let began = Instant::now();
         loop {
             let dir = self.dir.clone();
-            let tried = disk
-                .run(0, move || {
-                    std::fs::create_dir_all(&dir)?;
-                    let lock = File::options()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(false)
-                        .open(dir.join(EVICT_LOCK))?;
-                    Ok(match lock.try_lock() {
-                        Ok(()) => Some(lock),
-                        Err(_) => None,
-                    })
+            let tried = tokio::task::spawn_blocking(move || {
+                std::fs::create_dir_all(&dir)?;
+                let lock = File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(dir.join(EVICT_LOCK))?;
+                std::io::Result::Ok(match lock.try_lock() {
+                    Ok(()) => Some(lock),
+                    Err(_) => None,
                 })
-                .await;
+            })
+            .await;
             match tried {
-                Ok(Some(lock)) => return Some(lock),
-                Ok(None) if began.elapsed() < EVICTOR_WAIT => {
+                Ok(Ok(Some(lock))) => return Some(lock),
+                Ok(Ok(None)) if began.elapsed() < EVICTOR_WAIT => {
                     tokio::time::sleep(Duration::from_millis(50)).await
                 }
                 _ => return None,
@@ -1324,6 +1322,37 @@ mod tests {
             "read by get last, evicted first"
         );
         assert!(!there(dir.path(), "b.vectors") && !there(dir.path(), "c.vectors"));
+    }
+
+    /// A pass is not given up with the caller that asked for it, nor with
+    /// any bound of the disk's: it ends, with the folder under its limit and
+    /// what it found noted, whoever stopped waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_ends_and_says_what_it_found_though_the_caller_stops_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..4_000 {
+            std::fs::write(dir.path().join(format!("f{i}")), file_of(100)).unwrap();
+        }
+        let budget = Arc::new(Budget::new(
+            dir.path().to_path_buf(),
+            CacheMax::Bytes(100_000),
+            100_000,
+        ));
+        let asked = tokio::time::timeout(Duration::from_micros(1), budget.room_for(10, None)).await;
+        let until = Instant::now() + Duration::from_secs(30);
+        while budget.walked_at.lock().unwrap().is_none() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            budget.walked_at.lock().unwrap().is_some(),
+            "no walk noted ({asked:?})"
+        );
+        assert!(
+            named_bytes(dir.path()) <= 100_000,
+            "{}",
+            named_bytes(dir.path())
+        );
+        assert!(budget.stats().evictions > 0);
     }
 
     #[test]
