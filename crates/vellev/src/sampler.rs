@@ -759,6 +759,15 @@ impl Inner {
     }
 }
 
+/// What a scrape copies of a pair, so that it writes with no lock held.
+struct Copied {
+    tenant: TenantId,
+    collection: CollectionName,
+    outcomes: [u64; Outcome::ALL.len()],
+    mean: Option<f64>,
+    last_compared: Option<Duration>,
+}
+
 type Written = Result<(), std::fmt::Error>;
 
 impl Sampler {
@@ -839,31 +848,23 @@ impl Sampler {
         let now = Instant::now();
         let (mut kept, not_tracked) = {
             let pairs = locked(&inner.pairs);
-            let kept: Vec<(
-                TenantId,
-                CollectionName,
-                [u64; Outcome::ALL.len()],
-                Option<f64>,
-                Option<Duration>,
-            )> = pairs
+            let kept: Vec<Copied> = pairs
                 .by_pair
                 .iter()
-                .map(|((tenant, collection), pair)| {
-                    (
-                        tenant.clone(),
-                        collection.clone(),
-                        pair.outcomes,
-                        pair.mean(now),
-                        pair.last_compared.map(|at| now.duration_since(at)),
-                    )
+                .map(|((tenant, collection), pair)| Copied {
+                    tenant: tenant.clone(),
+                    collection: collection.clone(),
+                    outcomes: pair.outcomes,
+                    mean: pair.mean(now),
+                    last_compared: pair.last_compared.map(|at| now.duration_since(at)),
                 })
                 .collect();
             (kept, pairs.not_tracked)
         };
-        kept.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        kept.sort_by(|a, b| (&a.tenant, &a.collection).cmp(&(&b.tenant, &b.collection)));
         let mut reported: Vec<(&TenantId, &CollectionName, f64)> = kept
             .iter()
-            .filter_map(|(tenant, collection, _, mean, _)| Some((tenant, collection, (*mean)?)))
+            .filter_map(|c| Some((&c.tenant, &c.collection, c.mean?)))
             .collect();
         reported.sort_by(|a, b| {
             a.2.total_cmp(&b.2)
@@ -890,13 +891,15 @@ impl Sampler {
             None,
             counter.metric_type(),
         )?;
-        for (tenant, collection, outcomes, _, _) in &kept {
+        for copied in &kept {
             for outcome in Outcome::ALL {
-                ConstCounter::new(outcomes[outcome.at()]).encode(family.encode_family(&[
-                    ("tenant", tenant.as_str()),
-                    ("collection", collection.as_str()),
-                    ("outcome", outcome.name()),
-                ])?)?;
+                ConstCounter::new(copied.outcomes[outcome.at()]).encode(family.encode_family(
+                    &[
+                        ("tenant", copied.tenant.as_str()),
+                        ("collection", copied.collection.as_str()),
+                        ("outcome", outcome.name()),
+                    ],
+                )?)?;
             }
         }
         let gauge = ConstGauge::new(0.0f64);
@@ -906,11 +909,11 @@ impl Sampler {
             None,
             gauge.metric_type(),
         )?;
-        for (tenant, collection, _, _, age) in &kept {
-            if let Some(age) = age {
+        for copied in &kept {
+            if let Some(age) = copied.last_compared {
                 ConstGauge::new(age.as_secs_f64()).encode(family.encode_family(&[
-                    ("tenant", tenant.as_str()),
-                    ("collection", collection.as_str()),
+                    ("tenant", copied.tenant.as_str()),
+                    ("collection", copied.collection.as_str()),
                 ])?)?;
             }
         }
