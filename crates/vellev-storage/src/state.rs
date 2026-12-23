@@ -71,6 +71,43 @@ impl Default for Merging {
     }
 }
 
+/// The run of segments to merge next, of segments oldest first as
+/// `(rows, live rows)`, if any is due.
+fn planned_run(segments: &[(usize, usize)], merging: &Merging) -> Option<std::ops::Range<usize>> {
+    let fanout = merging.fanout.max(2);
+    let stale = segments.iter().position(|&(rows, live)| {
+        let dead = rows - live;
+        dead > 0 && dead as f64 >= rows as f64 * merging.stale
+    });
+    if let Some(at) = stale {
+        return Some(at..at + 1);
+    }
+    // A segment is small while it holds under half a merge's worth of
+    // rows. A run of small ones is merged once it is `fanout` long, or
+    // once it is as large as it can grow, the next being too many to
+    // add: flushes take in what is written while they build, so they
+    // do not come out a neat fraction of a merge.
+    let small = |live: usize| live < merging.rows / 2;
+    let mut start = 0;
+    while start < segments.len() {
+        let mut end = start;
+        let mut rows = 0;
+        while end < segments.len()
+            && small(segments[end].1)
+            && rows + segments[end].1 <= merging.rows
+        {
+            rows += segments[end].1;
+            end += 1;
+        }
+        let full = end < segments.len() && small(segments[end].1) || rows >= merging.rows / 2;
+        if end - start >= fanout || end - start >= 2 && full {
+            return Some(start..end);
+        }
+        start = end.max(start + 1);
+    }
+    None
+}
+
 /// A run of adjacent segments to be replaced by one holding their live rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Merge {
@@ -2817,47 +2854,22 @@ impl State {
     /// The merge most worth doing, if any: a stale segment on its own, else
     /// the oldest run of enough adjacent small segments.
     pub(crate) fn merge_plan(&self, merging: &Merging) -> Option<Merge> {
-        let fanout = merging.fanout.max(2);
-        let live: Vec<usize> = self
-            .segments
-            .iter()
-            .map(|segment| segment.dead.rows() - segment.dead.count())
+        let sizes = self.segments.iter();
+        let sizes: Vec<(usize, usize)> = sizes
+            .map(|segment| {
+                (
+                    segment.file.rows.len(),
+                    segment.dead.rows() - segment.dead.count(),
+                )
+            })
             .collect();
-        let plan = |run: std::ops::Range<usize>| Merge {
+        planned_run(&sizes, merging).map(|run| Merge {
             keys: self.segments[run.clone()]
                 .iter()
                 .map(|segment| segment.meta.key.clone())
                 .collect(),
             run,
-        };
-        let stale = self.segments.iter().zip(&live).position(|(segment, live)| {
-            let dead = segment.file.rows.len() - live;
-            dead > 0 && dead as f64 >= segment.file.rows.len() as f64 * merging.stale
-        });
-        if let Some(at) = stale {
-            return Some(plan(at..at + 1));
-        }
-        // A segment is small while it holds under half a merge's worth of
-        // rows. A run of small ones is merged once it is `fanout` long, or
-        // once it is as large as it can grow, the next being too many to
-        // add: flushes take in what is written while they build, so they
-        // do not come out a neat fraction of a merge.
-        let small = |live: usize| live < merging.rows / 2;
-        let mut start = 0;
-        while start < live.len() {
-            let mut end = start;
-            let mut rows = 0;
-            while end < live.len() && small(live[end]) && rows + live[end] <= merging.rows {
-                rows += live[end];
-                end += 1;
-            }
-            let full = end < live.len() && small(live[end]) || rows >= merging.rows / 2;
-            if end - start >= fanout || end - start >= 2 && full {
-                return Some(plan(start..end));
-            }
-            start = end.max(start + 1);
-        }
-        None
+        })
     }
 
     /// What gathering `merge`'s run takes of its segments, in moments, as
