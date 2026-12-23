@@ -12035,6 +12035,75 @@ async fn shipping_is_off_unless_set() {
     assert_eq!(node.shipping_report().lag, None);
 }
 
+/// Markers (DW-668 retention) are the shipper's alone: a node with shipping
+/// off, the default, writes none and nothing else of their format, so it can
+/// be put back to the release before as it was. Over a tenant written to,
+/// flushed (a checkpoint) and swept, as a node that shipped would be.
+#[tokio::test]
+async fn a_node_with_shipping_off_writes_no_marker_and_nothing_in_their_format() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = shipping_node(&cluster, backup.clone(), false);
+    let acme = written_acme(&node).await;
+    acme.write(vec![note(2, "owl", None)]).await.unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let keys: Vec<String> = backup
+        .list("")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|file| file.key)
+        .collect();
+    assert_eq!(keys, Vec::<String>::new(), "a node with shipping off wrote");
+}
+
+/// And one that ships puts them only beside its links, under `ship/`: nowhere
+/// a release before lists or reads for anything but shipping.
+#[tokio::test]
+async fn a_node_that_ships_puts_markers_only_beside_its_links() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = shipping_node(&cluster, backup.clone(), true);
+    let acme = written_acme(&node).await;
+    acme.write(vec![note(2, "owl", None)]).await.unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let keys: Vec<String> = backup
+        .list("")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|file| file.key)
+        .collect();
+    let markers: Vec<&String> = keys
+        .iter()
+        .filter(|key| key.contains("/manifests/") || key.ends_with("/markers"))
+        .collect();
+    assert!(
+        markers.iter().any(|key| key.ends_with("/markers")),
+        "the timeline is declared: {keys:?}"
+    );
+    assert!(
+        markers.iter().any(|key| key.contains("/manifests/")),
+        "a checkpoint has a marker: {keys:?}"
+    );
+    for key in &markers {
+        let (before, _) = key
+            .rsplit_once("/manifests/")
+            .or_else(|| key.rsplit_once("/markers"))
+            .unwrap();
+        assert!(before.contains("/ship/"), "{key} is not under a timeline");
+        assert!(
+            keys.iter()
+                .any(|link| link.starts_with(&format!("{before}/links/"))),
+            "{key} has no links beside it"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_tenant_the_node_holds_is_flushed_begun_and_shipped_up_to_what_is_committed() {
     let cluster = Cluster::new();
