@@ -93,25 +93,26 @@ pub fn fuse<K: Copy + Ord + std::hash::Hash>(
         .iter()
         .zip(fusion.shares(1.0 - alpha, &wording))
         .map(|(&(key, value), share)| (key, share, None, Some(value)));
-    let mut fused: Vec<Fused<K>> = meant
-        .chain(worded)
-        .fold(
-            std::collections::HashMap::<K, Fused<K>>::new(),
-            |mut fused, (key, share, nearness, keyword)| {
-                let entry = fused.entry(key).or_insert(Fused {
-                    key,
-                    score: 0.0,
-                    nearness: None,
-                    keyword: None,
-                });
-                entry.score += share;
-                entry.nearness = nearness.or(entry.nearness);
-                entry.keyword = keyword.or(entry.keyword);
-                fused
-            },
-        )
-        .into_values()
-        .collect();
+    // In the order first offered, not a map's, which differs from one run of
+    // a process to the next: the sort below does more or less work by the
+    // order it is given (DW-1001).
+    let mut fused: Vec<Fused<K>> = Vec::with_capacity(by_meaning.len() + by_wording.len());
+    let mut places = std::collections::HashMap::<K, usize>::new();
+    for (key, share, nearness, keyword) in meant.chain(worded) {
+        let place = *places.entry(key).or_insert_with(|| {
+            fused.push(Fused {
+                key,
+                score: 0.0,
+                nearness: None,
+                keyword: None,
+            });
+            fused.len() - 1
+        });
+        let entry = &mut fused[place];
+        entry.score += share;
+        entry.nearness = nearness.or(entry.nearness);
+        entry.keyword = keyword.or(entry.keyword);
+    }
     fused.sort_unstable_by(|a, b| {
         b.score
             .total_cmp(&a.score)
