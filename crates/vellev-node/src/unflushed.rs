@@ -17,7 +17,7 @@
 //! it, by what failing tenants hold past their share, by rows replayed as a
 //! tenant is opened, and by what deletes add.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 

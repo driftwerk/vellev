@@ -506,10 +506,6 @@ impl MergeBuilds {
         let _ = self.room.set(room);
     }
 
-    pub(crate) fn measures_room(&self) -> bool {
-        self.room.get().is_some()
-    }
-
     /// The most a build begun now may be reckoned to hold: what is left
     /// under the line beside the builds under way, [`usize::MAX`] where
     /// nothing is measured.

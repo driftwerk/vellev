@@ -4560,7 +4560,7 @@ impl Writer {
         }
         self.merge_builds.passed_over_for_room();
         let times = self.passed_over.fetch_add(1, Ordering::SeqCst) + 1;
-        if times % SAID_PASSED_OVER == 0 {
+        if times.is_multiple_of(SAID_PASSED_OVER) {
             tracing::warn!(
                 partition = %self.lease.key,
                 times,
@@ -6171,6 +6171,7 @@ mod tests {
         clustered_above: state::CLUSTERED_ABOVE,
         flush_rows: 50_000,
         build_at_most: usize::MAX,
+        room: usize::MAX,
     };
 
     /// A spare gives up the place or turn kept for the next merge, begins
