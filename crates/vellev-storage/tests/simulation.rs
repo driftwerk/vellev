@@ -2455,6 +2455,7 @@ const MERGING: Merging = Merging {
     rows: 1_000_000,
     clustered_above: 200_000,
     flush_rows: 50_000,
+    build_at_most: usize::MAX,
 };
 
 /// How many steps the coordinator's clock and the node's are ahead of

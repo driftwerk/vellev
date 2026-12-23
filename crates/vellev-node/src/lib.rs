@@ -2290,6 +2290,11 @@ pub struct Merges {
     /// How many merges the hard line has stopped since the node started:
     /// each once, and counted in [`Self::stopped`] too, as `let_go`.
     pub hard_line_stops: u64,
+    /// How many stale segments have been left as they were, their rewrite
+    /// reckoned over the cap on a merge's build.
+    pub over_cap: u64,
+    /// How many merges gathered far more than was planned for them.
+    pub over_plan: u64,
     /// How many merges losing a hold on a tenant has stopped or cut off
     /// since the node started, each once, by what first stopped it.
     pub stopped: MergesStopped,
@@ -2783,6 +2788,8 @@ impl Node {
             stopped_for_budget: self.0.stopped_for_budget.load(Ordering::Relaxed),
             stopped: self.0.merges_stopped.counted(),
             hard_line_stops: self.0.hard_line.stops.load(Ordering::Relaxed),
+            over_cap: builds.over_cap(),
+            over_plan: builds.over_plan(),
             largest: builds.largest_reckoned(),
             waiting_to_commit: builds.waiting_to_commit(),
         }
