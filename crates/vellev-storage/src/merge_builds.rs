@@ -228,6 +228,33 @@ pub struct MergeBuilds {
     last_flush_reckoned: AtomicUsize,
 }
 
+/// A flush's reckoning, counted in its node's
+/// [`MergeBuilds::flush_build_bytes`] for as long as it is kept: by the
+/// flush's snapshot until its segment is adopted or it fails, and by its
+/// build off the async threads until that ends, awaited or not.
+#[derive(Debug)]
+pub(crate) struct FlushShare {
+    builds: Arc<MergeBuilds>,
+    bytes: usize,
+}
+
+impl FlushShare {
+    pub(crate) fn new(builds: &Arc<MergeBuilds>, bytes: usize) -> Arc<Self> {
+        builds.flushing.fetch_add(bytes, Ordering::SeqCst);
+        builds.last_flush_reckoned.store(bytes, Ordering::SeqCst);
+        Arc::new(Self {
+            builds: builds.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for FlushShare {
+    fn drop(&mut self) {
+        self.builds.flushing.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
 /// What one build under way is reckoned to hold, and the stop of its merge.
 #[derive(Debug)]
 struct Reckoned {

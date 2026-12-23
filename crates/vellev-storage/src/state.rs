@@ -26,6 +26,7 @@ use crate::format::{
 };
 use crate::freed::off_the_async_threads;
 use crate::gate::Charge;
+use crate::merge_builds::FlushShare;
 use crate::merge_builds::MergeBuilds;
 use crate::merge_builds::OnPool;
 use crate::published::FreesHeld;
@@ -1570,6 +1571,25 @@ fn row_bytes(Row { object, .. }: &Row) -> usize {
     ROW + properties + object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
 }
 
+/// What the memtable's rows come to, as [`row_sizes`] counts each and by
+/// their vectors' bytes: added to as each is applied, dead or not.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sizes {
+    copied: usize,
+    encoded: usize,
+    values: usize,
+}
+
+impl Sizes {
+    fn add(&mut self, row: &Row) {
+        let (copied, encoded) = row_sizes(row);
+        self.copied += copied;
+        self.encoded += encoded;
+        let vector = row.object.vector.as_deref();
+        self.values += vector.map_or(0, std::mem::size_of_val);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Memtable {
     rows: Vec<Row>,
@@ -1579,6 +1599,8 @@ struct Memtable {
     indexes: Indexes,
     /// About how many bytes `rows` take, with what indexes them.
     bytes: usize,
+    /// What `rows` come to for a flush's reckoning.
+    sizes: Sizes,
     /// For each collection, how many versions of its rows with a vector
     /// have been applied since the checkpoint, dead or not: what decides
     /// when its rows are coded (see [`CODE_FROM`]). It only rises.
@@ -1888,6 +1910,9 @@ pub(crate) struct Snapshot {
     held: usize,
     /// How many of the logs since the checkpoint it covers.
     logs: usize,
+    /// What the flush of it is counted to hold, until it is adopted or
+    /// dropped: see [`FlushShare`].
+    pub share: Option<Arc<FlushShare>>,
 }
 
 #[cfg(test)]
@@ -3145,6 +3170,7 @@ impl State {
                         object: object.clone(),
                     };
                     self.memtable.bytes += row_bytes(&row);
+                    self.memtable.sizes.add(&row);
                     self.memtable.rows.push(row);
                     self.memtable.dead.push(false);
                     self.code(*collection, at, prepared.codes.remove(&op_at));
@@ -3242,6 +3268,73 @@ impl State {
             #[cfg(test)]
             freed_on: None,
         }
+    }
+
+    /// What a flush of `snapshot` is reckoned to hold at its peak beyond
+    /// the rows in memory it writes, which stay until it is adopted (node
+    /// memory note, M9): a copy of those rows, their vectors gathered, and
+    /// their segment built as a merge's is, by the same parts. From running
+    /// totals of the memtable, its dead rows and any applied since the
+    /// snapshot taken out of each by the share of rows it takes.
+    pub(crate) fn flush_reckoning(&self, snapshot: &Snapshot, clustered_above: usize) -> usize {
+        let memtable = &self.memtable;
+        let taken = snapshot.at.len();
+        let share = taken as f64 / memtable.rows.len().max(1) as f64;
+        let sizes = memtable.sizes;
+        let tombstones = snapshot.tombstones.len();
+        let mut reckoning = Reckoning {
+            rows: sizes.copied as f64 * share,
+            vectors: sizes.values as f64 * share + (8 * taken) as f64,
+            tombstones: (tombstones * std::mem::size_of::<RowKey>()) as f64,
+            encoded: sizes.encoded as f64 * share + (tombstones * FRAMED_TOMBSTONE) as f64,
+            ..Reckoning::default()
+        };
+        let (mut besides, mut tokenized) = (0.0, 0.0);
+        let mut fields = Vec::new();
+        for (collection, index) in &memtable.indexes {
+            // A dropped collection's rows are dead, and no more is made of
+            // them.
+            let Some(schema) = self.catalog.schema(*collection) else {
+                continue;
+            };
+            let rows = index.rows.rows().len() as f64 * share;
+            besides += index.rows.resident() as f64 * share;
+            for tally in index.text.tallies() {
+                let postings = (tally.holders * 2 * std::mem::size_of::<u32>()) as f64;
+                let of_rows = (tally.rows * ROW_AND_LENGTH) as f64;
+                fields.push(RunField {
+                    segments: 1,
+                    most_tokens: tally.tokens,
+                    tokens: tally.tokens,
+                    token_bytes: tally.token_bytes,
+                    live_holders: tally.holders as f64 * share,
+                    postings: (postings + of_rows) * share,
+                    vocabulary: Vocabulary::default(),
+                });
+                tokenized += tally.tokenized_bytes as f64 * share;
+            }
+            let dimensions = schema.embedding.dimensions as usize;
+            if rows <= SHORTLIST_ABOVE as f64 || dimensions == 0 {
+                continue;
+            }
+            besides += coded_bytes(rows, dimensions);
+            let clustered = rows > clustered_above as f64;
+            if clustered {
+                reckoning.index_file += index_file_bytes(rows, dimensions);
+            }
+            reckoning.training = reckoning.training.max(match clustered {
+                true => training_bytes(rows, dimensions),
+                false => coding_bytes(rows, dimensions),
+            });
+        }
+        let text: f64 = fields
+            .iter()
+            .map(|field| field.dictionary() + field.postings)
+            .sum();
+        reckoning.indexed = besides + text;
+        let chunks = chunked(std::iter::once((taken as f64, tokenized)));
+        reckoning.indexing = indexing_crest(&chunks, &fields, besides);
+        reckoning.peak()
     }
 
     /// What a merge of `merge`'s run is reckoned to hold at its peak, as it
@@ -3689,6 +3782,7 @@ impl State {
             at,
             held: self.memtable.rows.len(),
             logs: self.since.len(),
+            share: None,
         }
     }
 
@@ -3947,6 +4041,7 @@ impl State {
             deaths,
             indexes,
             bytes,
+            sizes,
             applied,
             ..
         } = &mut self.memtable;
@@ -3963,6 +4058,8 @@ impl State {
         };
         *bytes = rows.iter().map(row_bytes).sum();
         discarded.bytes -= *bytes;
+        *sizes = Sizes::default();
+        rows.iter().for_each(|row| sizes.add(row));
         dead.drain(..held);
         *deaths -= held;
         if let Some(Kept {
