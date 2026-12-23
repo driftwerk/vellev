@@ -92,7 +92,7 @@ impl Account {
         };
         Accounted {
             future: ManuallyDrop::new(future),
-            account: self.clone(),
+            account: Some(self.clone()),
         }
     }
 }
@@ -158,6 +158,20 @@ pub(crate) fn taken<T: Clone>(theirs: T) -> T {
     let ours = theirs.clone();
     unbooked(|| drop(theirs));
     ours
+}
+
+/// The future `make` makes, made, polled and dropped booking nothing: for
+/// a call to the object store or the coordinator, which keeps connections,
+/// and what it needs for them, that are no one load's (node memory note,
+/// M6b). What it gives back and a load keeps must be copied into the load's
+/// own (see [`taken`]), and what it gives back and a load lets go, let go
+/// [`unbooked`].
+pub(crate) fn unaccounted<F: Future>(make: impl FnOnce() -> F) -> Accounted<F> {
+    let future = unbooked(|| Box::pin(make()));
+    Accounted {
+        future: ManuallyDrop::new(future),
+        account: None,
+    }
 }
 
 /// Run `f` booking nothing.
@@ -294,21 +308,22 @@ impl Drop for Entered {
 /// See [`Account::of`].
 pub struct Accounted<F> {
     future: ManuallyDrop<Pin<Box<F>>>,
-    account: Arc<Account>,
+    /// None for one that books nothing: see [`unaccounted`].
+    account: Option<Arc<Account>>,
 }
 
 impl<F: Future> Future for Accounted<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
-        let _entered = self.account.enter();
+        let _entered = Entered::of(self.account.clone());
         self.future.as_mut().poll(context)
     }
 }
 
 impl<F> Drop for Accounted<F> {
     fn drop(&mut self) {
-        let _entered = Entered::of(Some(self.account.clone()));
+        let _entered = Entered::of(self.account.clone());
         // SAFETY: dropped once, here, and not used after.
         unsafe { ManuallyDrop::drop(&mut self.future) }
     }

@@ -221,10 +221,11 @@ pub struct Partition {
     incarnation: Incarnation,
     blobs: Arc<dyn Blobs>,
     /// The state, changed only so that what it comes to is published.
-    state: Published,
+    /// Shared with a replay under way off the async threads.
+    state: Arc<Published>,
     /// Serialises catch-up, and remembers the newest coordinator generation
     /// seen so an older reading of the committed state is recognised as stale.
-    seen: Mutex<Generation>,
+    seen: Arc<Mutex<Generation>>,
     /// What a test has run as logs are replayed into this copy.
     #[cfg(test)]
     replaying: std::sync::Mutex<Option<Hook>>,
@@ -352,16 +353,14 @@ impl Ahead {
             return None;
         }
         let (below, window) = next_window(self.from, self.window, position);
-        let asked = commits
-            .commits_after(
-                &partition.key,
-                self.incarnation,
-                LogPosition(below),
-                (self.from - below) as usize,
-            )
-            .await;
+        let limit = (self.from - below) as usize;
+        let (key, incarnation) = (&partition.key, self.incarnation);
+        let asked = account::unaccounted(|| {
+            commits.commits_after(key, incarnation, LogPosition(below), limit)
+        })
+        .await;
         let points = match asked {
-            Ok(points) => points,
+            Ok(points) => account::taken(points),
             Err(error) => {
                 tracing::warn!(partition = %partition.key, %error, "the commits to load could not be listed; fetching them one by one");
                 self.from = 0;
@@ -615,8 +614,8 @@ impl Partition {
             loads: Default::default(),
             incarnation,
             blobs,
-            state: Published::default(),
-            seen: Mutex::new(Generation(0)),
+            state: Arc::default(),
+            seen: Arc::new(Mutex::new(Generation(0))),
             #[cfg(test)]
             replaying: std::sync::Mutex::new(None),
             commits: None,
@@ -1062,7 +1061,7 @@ impl Partition {
         committed: &Committed,
         loading: Loading<'_>,
     ) -> Result<LogPosition> {
-        let mut seen = self.seen.lock().await;
+        let mut seen = self.seen.clone().lock_owned().await;
         let (position, head) = self.read(State::at);
         let target = committed.manifest.as_ref().map(|head| head.0.as_str());
         let stale = committed.generation < *seen
@@ -1114,12 +1113,23 @@ impl Partition {
                         let threads =
                             account::Threads::of_the_current_account(Decodes::shared().slots());
                         let threads = threads.map_err(StorageError::Background)?;
+                        let logs = match ours {
+                            true => tail.logs,
+                            false => account::taken(tail.logs),
+                        };
                         #[cfg(test)]
-                        if let Some(Hook(then)) = self.replaying.lock().expect("hook lock").clone()
-                        {
-                            then();
-                        }
-                        let together = threads.run(|| state.apply_together(&tail.logs))?;
+                        let replaying = self.replaying.lock().expect("hook lock").clone();
+                        // The turn to catch up is held until what is replayed is
+                        // published, or this is given up and the replay ends.
+                        let (state, together, _seen) = at_once(move || {
+                            #[cfg(test)]
+                            if let Some(Hook(then)) = replaying {
+                                then();
+                            }
+                            let together = threads.run(|| state.apply_together(&logs))?;
+                            Ok::<_, StorageError>((state, together, seen))
+                        })
+                        .await??;
                         self.replayed_together(together);
                         let replaced = self.changing(|now| std::mem::replace(now, state));
                         // What is replaced was not this load's to hold, and its
@@ -1138,24 +1148,40 @@ impl Partition {
                 // during it codes its rows as they are applied.
                 let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
                 let threads = threads.map_err(StorageError::Background)?;
-                for run in tail.logs.chunks(REPLAYED_TOGETHER) {
-                    #[cfg(test)]
-                    if let Some(Hook(then)) = self.replaying.lock().expect("hook lock").clone() {
-                        then();
-                    }
-                    let prepared: Vec<state::Prepared> = self.read(|state| {
-                        let (prepared, most) = threads.run(|| state.prepared_together(run));
-                        self.replayed_together(state::Together {
-                            tokenized_on: most,
-                            coded_on: if state.coding_anything() { most } else { 0 },
+                // Off the async threads, holding the turn to catch up until
+                // it ends: given up or not, no other replay runs beside it.
+                let (published, logs) = (self.state.clone(), tail.logs);
+                let epoch = committed.epoch;
+                #[cfg(test)]
+                let replaying = self.replaying.lock().expect("hook lock").clone();
+                let together = at_once(move || {
+                    let _seen = seen;
+                    let mut most = state::Together::default();
+                    for run in logs.chunks(REPLAYED_TOGETHER) {
+                        #[cfg(test)]
+                        if let Some(Hook(then)) = &replaying {
+                            then();
+                        }
+                        let prepared: Vec<state::Prepared> = published.read(|state| {
+                            let (prepared, tokenized) =
+                                threads.run(|| state.prepared_together(run));
+                            most.tokenized_on = most.tokenized_on.max(tokenized);
+                            if state.coding_anything() {
+                                most.coded_on = most.coded_on.max(tokenized);
+                            }
+                            prepared
                         });
-                        prepared
-                    });
-                    for ((key, log), prepared) in run.iter().zip(prepared) {
-                        self.applying(|state| state.apply_prepared(key, log, prepared))?;
+                        for ((key, log), prepared) in run.iter().zip(prepared) {
+                            published.applying(|state| state.apply_prepared(key, log, prepared))?;
+                        }
                     }
-                }
-                self.with_epoch(committed.epoch);
+                    if published.read(State::epoch) != epoch {
+                        published.applying(|state| state.set_epoch(epoch));
+                    }
+                    Ok::<_, StorageError>(most)
+                })
+                .await??;
+                self.replayed_together(together);
             }
         }
         Ok(committed.log_position)

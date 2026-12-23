@@ -1351,7 +1351,10 @@ impl ObjectBlobs {
     /// it can be asked for to tell.
     async fn empty(&self, key: &str, path: &ObjectPath) -> bool {
         let within = self.transfers.request_within;
-        matches!(bounded(StoreOp::Head, key, within, self.store.head(path)).await, Ok(meta) if meta.size == 0)
+        let size = crate::account::unaccounted(|| async {
+            self.store.head(path).await.map(|meta| meta.size)
+        });
+        matches!(bounded(StoreOp::Head, key, within, size).await, Ok(0))
     }
 }
 
@@ -1400,19 +1403,25 @@ impl Reading {
         upto: u64,
     ) -> object_store::Result<()> {
         use futures::{StreamExt, TryStreamExt};
-        let options = GetOptions {
-            range: Some(GetRange::Bounded(self.at()..upto)),
-            if_match: self.of.as_ref().and_then(|(version, _)| version.clone()),
-            ..GetOptions::default()
-        };
-        let found = store.get_opts(path, options).await?;
+        // The store's own calls book nothing (see [`crate::account`]): what
+        // is kept of an answer is copied here.
+        let found = crate::account::unaccounted(|| {
+            let options = GetOptions {
+                range: Some(GetRange::Bounded(self.at()..upto)),
+                if_match: self.of.as_ref().and_then(|(version, _)| version.clone()),
+                ..GetOptions::default()
+            };
+            store.get_opts(path, options)
+        })
+        .await?;
         let (version, size) = (found.meta.e_tag.clone(), found.meta.size);
         match &self.of {
             Some((_, pinned)) if *pinned != size => {
+                crate::account::unbooked(|| drop(found));
                 return Err(object_store::Error::Generic {
                     store: "vellev",
                     source: format!("{path} was {pinned} bytes and is now {size}").into(),
-                })
+                });
             }
             Some(_) => {}
             None => {
@@ -1425,20 +1434,20 @@ impl Reading {
             }
         }
         // A file on local disk is read in one go; any other as it arrives.
-        let (mut arriving, filling) = match &found.payload {
+        let (mut arriving, filling) = crate::account::unbooked(|| match &found.payload {
             GetResultPayload::Stream(_) => (found.into_stream(), 0),
             _ => {
                 let asked = found.range.end - found.range.start;
                 let asked = usize::try_from(asked).unwrap_or(usize::MAX);
                 (futures::stream::once(found.bytes()).boxed(), asked)
             }
-        };
+        });
         // Made by another thread: an open's to hold while it is here, and
         // neither its allocation nor its free the open's to book. It is noted
         // while still pending, so that no allocation between finds it neither.
         let mut arrive = async || {
             let _filled = crate::account::Pending::of(filling);
-            let piece = arriving.try_next().await;
+            let piece = crate::account::unaccounted(|| arriving.try_next()).await;
             if let Ok(Some(piece)) = &piece {
                 crate::account::note(piece.len() as isize);
             }
@@ -1453,6 +1462,7 @@ impl Reading {
             crate::account::note(-held);
             crate::account::unbooked(|| drop(piece));
         }
+        crate::account::unbooked(|| drop(arriving));
         Ok(())
     }
 
