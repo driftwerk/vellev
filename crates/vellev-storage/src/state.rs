@@ -4791,7 +4791,20 @@ mod tests {
             };
             with_title(n, "a", &[tag])
         };
-        left_after(4_000, row, |n| n % 2 == 1);
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..4_000).map(row).collect());
+        built.flush();
+        built.commit((1..4_000).step_by(2).map(|n| delete(0, n)).collect());
+        let mut left = Built::new(&[]);
+        left.commit(two_shapes(&[0]));
+        left.commit((0..4_000).step_by(2).map(row).collect());
+        left.flush();
+        let (got, want) = (reckoned_whole(&built.state), reckoned_whole(&left.state));
+        // All the index keeps besides its values is kept whole, so this
+        // reads no shorter at all.
+        assert!(got.indexed >= want.indexed, "{got:?}, of {want:?}");
+        assert!(got.indexed <= 1.2 * want.indexed, "{got:?}, of {want:?}");
     }
 
     /// Rows of short words die beside rows of long ones: each takes its own
