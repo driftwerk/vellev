@@ -8545,8 +8545,9 @@ impl Blobs for Listing {
 async fn thousands_of_purged_tenants_are_looked_over_once_each_between_nodes_and_many_together() {
     const PURGED: usize = 5_000;
     const LATENCY: Duration = Duration::from_millis(50);
-    /// A listing of a tenant's files, and two of what is kept of it.
-    const LISTINGS: usize = 3;
+    /// A listing of a tenant's files, and three of what is kept of it: its
+    /// records, its files, and what was shipped (DW-668).
+    const LISTINGS: usize = 4;
     let cluster = Cluster::new();
     let coordinator = &cluster.coordinator;
     let purged: Vec<PartitionKey> = (0..PURGED)
