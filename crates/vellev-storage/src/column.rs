@@ -36,7 +36,10 @@ pub(crate) struct Column {
 #[derive(Debug)]
 enum Values {
     Memory(Vec<f32>),
-    #[allow(dead_code, reason = "the hold is only to be held, until the column goes")]
+    #[allow(
+        dead_code,
+        reason = "the hold is only to be held, until the column goes"
+    )]
     Mapped(memmap2::Mmap, Range<usize>, Hold),
     /// In the frame they are written as, gathered there: see [`Gathering`].
     Framed(std::sync::Arc<Frame>, Range<usize>),
@@ -63,7 +66,10 @@ pub(crate) struct Hold {
 static HELD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// How many bytes of files mapped as columns are held in this process.
-#[allow(dead_code, reason = "read by the cache's budget, in the next change of DW-986")]
+#[allow(
+    dead_code,
+    reason = "read by the cache's budget, in the next change of DW-986"
+)]
 pub(crate) fn held_bytes() -> u64 {
     HELD_BYTES.load(Ordering::SeqCst)
 }
@@ -827,7 +833,12 @@ mod tests {
         std::fs::write(&path, b"not a column at all, but a file of some length").unwrap();
         assert!(Column::map_counted("k", &path, &COUNTED).is_err());
         assert_eq!(COUNTED.load(Ordering::SeqCst), 0);
-        assert!(File::options().write(true).open(&path).unwrap().try_lock().is_ok());
+        assert!(File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .try_lock()
+            .is_ok());
     }
 
     /// A file an evictor holds is not mapped: it is on its way out, and a
