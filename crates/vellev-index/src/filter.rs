@@ -518,31 +518,30 @@ pub struct RowIndex {
 }
 
 impl RowIndex {
-    /// The properties it holds values of.
-    pub fn properties(&self) -> impl Iterator<Item = &str> {
-        self.properties.keys().map(String::as_str)
-    }
-
     /// What each row holding a value has of [`Self::resident`], rows
     /// ascending, and the bytes of all the values, each counted once.
     pub fn held_by_row(&self) -> (Vec<RowValues>, usize) {
-        let mut rows = std::collections::BTreeMap::<u32, (usize, usize)>::new();
+        // By row, as far as the last one recorded.
+        let numbered = self.rows.max().map_or(0, |row| row as usize + 1);
+        let mut rows = vec![(0usize, 0usize); numbered];
         let mut all = 0;
         for index in self.properties.values() {
             for (key, holders) in &index.values {
                 let bytes = value_bytes(key, holders);
                 all += bytes;
                 for row in holders {
-                    let of = rows.entry(row).or_default();
-                    of.1 += bytes;
-                    if holders.len() == 1 {
-                        of.0 += bytes;
+                    if let Some(of) = rows.get_mut(row as usize) {
+                        of.1 += bytes;
+                        if holders.len() == 1 {
+                            of.0 += bytes;
+                        }
                     }
                 }
             }
         }
         let said = |bytes: usize| u32::try_from(bytes).unwrap_or(u32::MAX);
-        let rows = rows.into_iter().map(|(row, (alone, held))| RowValues {
+        let rows = (0..).zip(rows).filter(|(_, (_, held))| *held > 0);
+        let rows = rows.map(|(row, (alone, held))| RowValues {
             row,
             alone: said(alone),
             held: said(held),

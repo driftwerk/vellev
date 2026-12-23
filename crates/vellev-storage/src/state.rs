@@ -567,7 +567,8 @@ impl Fit {
             self.vectors.clone(),
             self.indexes.clone(),
         );
-        move || segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes)
+        let parts = self.parts.resident();
+        move || segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes) + parts
     }
 }
 
@@ -1069,7 +1070,7 @@ impl Gone {
                 *holders += shape.per_row[of] as usize;
                 *with_field += 1;
                 if let Some(tokens) = self.tokens.get_mut(at / ROWS_IN_BLOCK) {
-                    *tokens += shape.held_by(shape.per_row[of]);
+                    *tokens += shape.row_bytes[of] as usize;
                 }
             }
         }
@@ -1096,7 +1097,7 @@ struct Filtered {
     /// and what each row holds of the values, with their sum.
     index: usize,
     rest: usize,
-    by_row: Vec<RowValues>,
+    by_row: Arc<Vec<RowValues>>,
     held: usize,
 }
 
@@ -1122,6 +1123,18 @@ pub(crate) struct Parts {
 }
 
 impl Parts {
+    /// About how many bytes it takes in memory.
+    fn resident(&self) -> usize {
+        let values: usize = self
+            .collections
+            .iter()
+            .map(|filtered| std::mem::size_of_val(filtered.by_row.as_slice()))
+            .sum();
+        let fields = self.walked.fields.iter();
+        let fields: usize = fields.map(|(.., shape)| shape.resident()).sum();
+        values + fields + std::mem::size_of_val(self.walked.blocks.as_slice())
+    }
+
     /// Of a segment of `file`'s rows, indexed as `indexes`. A walk over
     /// every row, token and value, each once, on as many threads as there
     /// are to take them: the rows, a property's values and its tokens all at
@@ -1149,7 +1162,7 @@ impl Parts {
                     index: bytes,
                     rest: bytes.saturating_sub(values),
                     held: by_row.iter().map(|of| of.held as usize).sum(),
-                    by_row,
+                    by_row: Arc::new(by_row),
                 });
                 for (name, shape) in shapes {
                     fields.push((*collection, name.to_string(), shape));
@@ -2764,7 +2777,9 @@ impl State {
         self.segments.push(Segment {
             #[cfg(test)]
             probe: None,
-            resident: segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes),
+            resident: segment_bytes(&file.rows, &vectors)
+                + indexes_bytes(&indexes)
+                + parts.resident(),
             gone: Gone::of(&dead, &file, &vectors, &parts),
             meta,
             file,
@@ -3391,7 +3406,9 @@ impl State {
         let merged = Segment {
             #[cfg(test)]
             probe: None,
-            resident: segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes),
+            resident: segment_bytes(&file.rows, &vectors)
+                + indexes_bytes(&indexes)
+                + parts.resident(),
             gone: Gone::of(&dead, &file, &vectors, &parts),
             meta,
             file,
@@ -3615,7 +3632,9 @@ impl State {
             self.segments.push(Segment {
                 #[cfg(test)]
                 probe: None,
-                resident: segment_bytes(&file.rows, &vectors) + indexes_bytes(&indexes),
+                resident: segment_bytes(&file.rows, &vectors)
+                    + indexes_bytes(&indexes)
+                    + parts.resident(),
                 gone: Gone::of(&dead, &file, &vectors, &parts),
                 meta,
                 file,
@@ -4780,7 +4799,7 @@ mod tests {
     #[test]
     fn deaths_of_short_words_leave_the_long_ones_bytes() {
         let row = |n: u128| {
-            let long = if n % 2 == 0 {
+            let long = if n.is_multiple_of(2) {
                 "l".repeat(200)
             } else {
                 String::new()

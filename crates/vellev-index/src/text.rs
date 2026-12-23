@@ -151,18 +151,19 @@ pub struct FieldShape {
     pub postings: usize,
     /// The sketch of its tokens.
     pub vocabulary: Vocabulary,
-    /// About how many bytes its rows make tokenized.
-    pub held: usize,
     /// The rows that have it, ascending, and how many of its
     /// [`Self::holders`] each of them is: the different tokens it holds.
     pub rows: Vec<u32>,
     pub per_row: Vec<u32>,
+    /// About how many bytes each of them makes tokenized.
+    pub row_bytes: Vec<u32>,
 }
 
 impl FieldShape {
-    /// About how many bytes of [`Self::held`] a row of `holders` is.
-    pub fn held_by(&self, holders: u32) -> usize {
-        (u128::from(holders) * self.held as u128 / self.holders.max(1) as u128) as usize
+    /// About how many bytes it takes in memory.
+    pub fn resident(&self) -> usize {
+        let per_row = self.rows.capacity() + self.per_row.capacity() + self.row_bytes.capacity();
+        4 * per_row + REGISTERS
     }
 }
 
@@ -421,8 +422,7 @@ impl TextIndex {
 
     /// What a merge's reckoning takes of each property, adding to `tokens`
     /// about how many bytes each `every` rows take tokenized, as
-    /// [`Self::tokenized_resident`] counts them, their share going by how
-    /// many different tokens each row holds. Bytes for rows past its end are left out. A
+    /// [`Self::tokenized_resident`] counts them, each row's by its own tokens. Bytes for rows past its end are left out. A
     /// walk over every token and every row holding text, once.
     pub fn shapes(&self, every: usize, tokens: &mut [usize]) -> Vec<(&str, FieldShape)> {
         const HELD: usize = std::mem::size_of::<(String, u32)>();
@@ -432,9 +432,9 @@ impl TextIndex {
                 ..FieldShape::default()
             };
             let mut postings = field.rows.capacity() * 4 + field.lengths.capacity() * 4;
-            let mut held = 0;
             shape.rows = field.rows.clone();
             shape.per_row = vec![0u32; field.rows.len()];
+            shape.row_bytes = vec![0u32; field.rows.len()];
             for (token, of) in &field.postings {
                 shape.vocabulary.add(token);
                 shape.token_bytes += token.len();
@@ -443,17 +443,19 @@ impl TextIndex {
                     if let Some(tokens) = shape.per_row.get_mut(*holder as usize) {
                         *tokens = tokens.saturating_add(1);
                     }
+                    if let Some(bytes) = shape.row_bytes.get_mut(*holder as usize) {
+                        let token = u32::try_from(HELD + token.len()).unwrap_or(u32::MAX);
+                        *bytes = bytes.saturating_add(token);
+                    }
                 }
-                held += of.holders.len() * (HELD + token.len());
                 postings += of.holders.capacity() * 4
                     + of.frequencies.capacity() * 4
                     + of.blocks.capacity() * std::mem::size_of::<Block>();
             }
             shape.postings = postings.saturating_sub(shape.tokens * LEAST_POSTINGS);
-            shape.held = held;
-            for (row, holders) in field.rows.iter().zip(&shape.per_row) {
+            for (row, bytes) in field.rows.iter().zip(&shape.row_bytes) {
                 if let Some(tokens) = tokens.get_mut(*row as usize / every) {
-                    *tokens += shape.held_by(*holders);
+                    *tokens += *bytes as usize;
                 }
             }
             shape
