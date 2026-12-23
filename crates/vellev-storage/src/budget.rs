@@ -218,7 +218,10 @@ pub(crate) struct Budget {
     /// One pass at a time in this process.
     passing: Arc<tokio::sync::Mutex<()>>,
     /// When a pass that freed nothing was last made.
-    nothing_to_evict: Mutex<Option<(Instant, u64, Duration)>>,
+    nothing_to_evict: Mutex<Option<(Instant, u64)>>,
+    /// Until when writes of any size skip their copy, another process
+    /// holding the folder's lock for a walk.
+    lock_busy: Mutex<Option<Instant>>,
     /// When each entry was last read here, as a time of the file system's
     /// kind, to be set against the time it was written.
     reads: Mutex<HashMap<PathBuf, SystemTime>>,
@@ -340,6 +343,7 @@ impl Budget {
             good_for: WALK_GOOD_FOR,
             passing: Arc::default(),
             nothing_to_evict: Mutex::new(None),
+            lock_busy: Mutex::new(None),
             reads: Mutex::default(),
             unnamed: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -473,7 +477,13 @@ impl Budget {
             .is_some();
         match walked {
             true => Some(turn.await),
-            false => tokio::time::timeout(FIRST_WALK_WAIT, turn).await.ok(),
+            false => {
+                let turn = tokio::time::timeout(FIRST_WALK_WAIT, turn).await.ok();
+                if turn.is_none() {
+                    self.lock_busy_for(LOCK_BUSY_FOR);
+                }
+                turn
+            }
         }
     }
 
@@ -491,9 +501,15 @@ impl Budget {
             .unwrap_or_else(|e| e.into_inner())
             .is_none();
         match first {
-            true => tokio::time::timeout(FIRST_WALK_WAIT, self.pass(need, own, passing))
-                .await
-                .unwrap_or(false),
+            true => {
+                let ended = tokio::time::timeout(FIRST_WALK_WAIT, self.pass(need, own, passing))
+                    .await
+                    .ok();
+                if ended.is_none() {
+                    self.lock_busy_for(LOCK_BUSY_FOR);
+                }
+                ended.unwrap_or(false)
+            }
             false => self.pass(need, own, passing).await,
         }
     }
@@ -501,34 +517,40 @@ impl Budget {
     /// Writes of `need` bytes or more skip their copy for a while: those of
     /// fewer may yet be made room for.
     fn back_off(&self, need: u64) {
-        self.back_off_for(need, NOTHING_TO_EVICT_FOR);
-    }
-
-    /// As [`Self::back_off`], for as long as `for_how_long`.
-    fn back_off_for(&self, need: u64, for_how_long: Duration) {
         let mut backoff = self
             .nothing_to_evict
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // A longer back-off is not cut short by one that is shorter.
-        if let Some((at, _, lasts)) = *backoff {
-            if lasts.saturating_sub(at.elapsed()) > for_how_long {
-                return;
-            }
-        }
         let from = match *backoff {
-            Some((at, before, lasts)) if at.elapsed() < lasts => need.min(before),
+            Some((at, before)) if at.elapsed() < NOTHING_TO_EVICT_FOR => need.min(before),
             _ => need,
         };
-        *backoff = Some((Instant::now(), from, for_how_long));
+        *backoff = Some((Instant::now(), from));
+    }
+
+    /// Writes of every size skip their copy for `for_how_long`: the folder's
+    /// lock is not to be had, or the first walk of it is not over. Of its own
+    /// beside [`Self::back_off`], which it neither replaces nor is hidden by.
+    fn lock_busy_for(&self, for_how_long: Duration) {
+        let mut busy = self.lock_busy.lock().unwrap_or_else(|e| e.into_inner());
+        let until = Instant::now() + for_how_long;
+        if busy.is_none_or(|before| before < until) {
+            *busy = Some(until);
+        }
     }
 
     fn backed_off(&self, need: u64) -> bool {
+        let busy = self
+            .lock_busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|until| Instant::now() < until);
         let backoff = self
             .nothing_to_evict
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        backoff.is_some_and(|(at, from, lasts)| at.elapsed() < lasts && need >= from)
+        busy || backoff
+            .is_some_and(|(at, from)| at.elapsed() < NOTHING_TO_EVICT_FOR && need >= from)
     }
 
     /// After a write or a fetch that landed: if the folder is over its
@@ -577,7 +599,7 @@ impl Budget {
         let Some(_locked) = self.other_processes_pass_ended().await else {
             // Another process has gone on passing for as long as this waits:
             // writes do not queue behind it each for as long.
-            self.back_off_for(0, LOCK_BUSY_FOR);
+            self.lock_busy_for(LOCK_BUSY_FOR);
             return false;
         };
         let landed_before = self.landed_total();
@@ -753,8 +775,8 @@ fn make_room(
         if held.contains(&found.inode) {
             continue;
         }
-        match evict(&found) {
-            Some(freed) => {
+        match try_evict(&found) {
+            Ok(freed) => {
                 total = total.saturating_sub(freed);
                 made.evicted += 1;
                 made.evicted_bytes += freed;
@@ -763,7 +785,8 @@ fn make_room(
             // known here, so the headroom may be out of reach, and the
             // pass takes what the write needs and no more, not every
             // entry there is in the hope of it.
-            None => ceiling = max,
+            Err(Refused::Held) => ceiling = max,
+            Err(Refused::Gone) => {}
         }
     }
     made.total = total;
@@ -783,33 +806,52 @@ fn make_room(
 /// file moved is then looked at, and put back if it is not the one locked
 /// (by a link, which never replaces, and removed from the tombstone name).
 /// Only then is it unlinked.
-fn evict(found: &Found) -> Option<u64> {
+fn try_evict(found: &Found) -> Result<u64, Refused> {
     let file = File::options()
         .read(true)
         .write(true)
         .open(&found.path)
-        .ok()?;
-    file.try_lock().ok()?;
-    let locked = file.metadata().ok()?;
+        .map_err(|_| Refused::Gone)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(Refused::Held),
+        Err(_) => return Err(Refused::Gone),
+    }
+    let locked = file.metadata().map_err(|_| Refused::Gone)?;
     let (inode, links) = identity(&locked);
     let names = |path: &Path| std::fs::metadata(path).ok().map(|meta| identity(&meta).0);
     if inode != found.inode || names(&found.path) != Some(inode) {
-        return None;
+        return Err(Refused::Gone);
     }
     let tombstone = found
         .path
         .with_extension(format!("{EVICTING_MARK}{}", uuid::Uuid::new_v4().simple()));
-    std::fs::rename(&found.path, &tombstone).ok()?;
+    std::fs::rename(&found.path, &tombstone).map_err(|_| Refused::Gone)?;
     if names(&tombstone) != Some(inode) {
         // A put's file, moved by mistake: back where it was, unless a newer
         // one has come since, which is then the cache's copy as it stands.
         let _ = std::fs::hard_link(&tombstone, &found.path);
         let _ = std::fs::remove_file(&tombstone);
-        return None;
+        return Err(Refused::Gone);
     }
     crate::column::forget_summed(&found.path);
-    std::fs::remove_file(&tombstone).ok()?;
-    Some(if links <= 1 { locked.len() } else { 0 })
+    std::fs::remove_file(&tombstone).map_err(|_| Refused::Gone)?;
+    Ok(if links <= 1 { locked.len() } else { 0 })
+}
+
+/// Why an entry was not taken away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// Locked by a column mapped on it, in another process.
+    Held,
+    /// Not there, not the file that was walked, or not to be had.
+    Gone,
+}
+
+/// [`try_evict`], for what it freed: none if it was refused.
+#[cfg(test)]
+fn evict(found: &Found) -> Option<u64> {
+    try_evict(found).ok()
 }
 
 /// Whether, on the file system of `dir`, files may be locked as the cache's
@@ -1467,7 +1509,7 @@ mod tests {
     fn a_back_off_lasts_as_long_as_it_was_told() {
         let dir = tempfile::tempdir().unwrap();
         let budget = Budget::new(dir.path().to_path_buf(), CacheMax::Bytes(100), 100);
-        budget.back_off_for(0, Duration::from_millis(50));
+        budget.lock_busy_for(Duration::from_millis(50));
         assert!(budget.backed_off(1));
         std::thread::sleep(Duration::from_millis(120));
         assert!(!budget.backed_off(1));
@@ -1481,19 +1523,47 @@ mod tests {
         assert!(error.contains("1 MiB"), "{error}");
     }
 
-    /// A longer back-off is not cut short by a shorter one after it.
+    /// A back-off for the folder's lock is of its own: it neither replaces
+    /// the back-off for a size, nor is it hidden by one.
     #[test]
     fn a_back_off_is_not_cut_short_by_a_shorter_one() {
         let dir = tempfile::tempdir().unwrap();
         let budget = Budget::new(dir.path().to_path_buf(), CacheMax::Bytes(100), 100);
-        budget.back_off_for(50, Duration::from_secs(30));
-        budget.back_off_for(0, Duration::from_millis(10));
+        budget.back_off(50);
+        budget.lock_busy_for(Duration::from_millis(10));
         std::thread::sleep(Duration::from_millis(60));
         assert!(budget.backed_off(60), "the long back-off was replaced");
         assert!(
             !budget.backed_off(10),
             "and the small one was not meant to be stopped"
         );
+        budget.lock_busy_for(Duration::from_secs(5));
+        assert!(
+            budget.backed_off(10),
+            "a write of any size waits for the lock"
+        );
+    }
+
+    /// A refusal that is not a lock another process holds (the file gone,
+    /// another one renamed over it) is told from one that is, so that only
+    /// the lock gives up the headroom.
+    #[test]
+    fn a_refusal_by_a_lock_is_told_from_an_entry_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["held", "gone"] {
+            std::fs::write(dir.path().join(name), vec![0u8; 1_000]).unwrap();
+        }
+        let found = walk(dir.path(), None).entries;
+        let of = |name: &str| found.iter().find(|f| f.path.ends_with(name)).unwrap();
+        let other = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("held"))
+            .unwrap();
+        other.try_lock_shared().unwrap();
+        assert_eq!(try_evict(of("held")), Err(Refused::Held));
+        std::fs::remove_file(dir.path().join("gone")).unwrap();
+        assert_eq!(try_evict(of("gone")), Err(Refused::Gone));
     }
 
     /// Until the folder has been walked once, a write does not wait on the
@@ -1516,10 +1586,18 @@ mod tests {
             "{:?}",
             began.elapsed()
         );
+        // Those after it do not each wait for the walk as long.
+        let began = Instant::now();
+        assert!(budget.room_for(10, None).await.is_none());
+        assert!(
+            began.elapsed() < FIRST_WALK_WAIT / 2,
+            "{:?}",
+            began.elapsed()
+        );
         let began = Instant::now();
         budget.settle().await;
         assert!(
-            began.elapsed() < Duration::from_secs(5),
+            began.elapsed() < FIRST_WALK_WAIT / 2,
             "{:?}",
             began.elapsed()
         );
