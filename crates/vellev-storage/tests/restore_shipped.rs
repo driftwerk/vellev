@@ -514,6 +514,115 @@ async fn a_checkpoint_that_says_it_replays_from_far_below_is_refused_before_it_i
     );
 }
 
+/// What was shipped, the history 3 to 6 of `written`, with positions 4 and
+/// 5 lost: the link at 6 starts the run again, and declares them.
+async fn shipped_with_a_gap(
+    gap_after: u64,
+) -> (Arc<dyn Blobs>, Timeline, Vec<chrono::DateTime<chrono::Utc>>) {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let mut times = Vec::new();
+    for position in 3..=6 {
+        let key = timeline.link(LogPosition(position));
+        let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+        times.push(link.header.committed_at);
+    }
+    let key = timeline.link(LogPosition(6));
+    let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+    let header = link::Header {
+        before: None,
+        gap: Some(link::Gap {
+            after: LogPosition(gap_after),
+        }),
+        ..link.header
+    };
+    let bytes = link::encode(&header, link.frame.as_deref()).unwrap();
+    backup.put(&key, bytes).await.unwrap();
+    for position in [4, 5] {
+        backup
+            .delete(&timeline.link(LogPosition(position)))
+            .await
+            .unwrap();
+    }
+    (backup, timeline, times)
+}
+
+#[tokio::test]
+async fn a_position_that_was_committed_and_lost_is_told_as_lost_and_nothing_is_restored_across_it()
+{
+    let (backup, timeline, _) = shipped_with_a_gap(3).await;
+    let told = |error: StorageError| match error {
+        StorageError::NotShipped { reason } => reason,
+        other => panic!("{other:?}"),
+    };
+    for lost in [4, 5] {
+        let refused = assemble(&backup, &timeline, Point::Position(LogPosition(lost))).await;
+        let reason = told(refused.unwrap_err());
+        assert!(
+            reason.contains("committed and lost") && reason.contains("positions 4 to 5"),
+            "{lost}: {reason}"
+        );
+    }
+    // The link that declares them rests on what was lost.
+    let across = assemble(&backup, &timeline, Point::Position(LogPosition(6))).await;
+    let reason = told(across.unwrap_err());
+    assert!(reason.contains("positions 4 to 5"), "{reason}");
+    // What was shipped before them is as restorable as it was.
+    let before = assemble(&backup, &timeline, Point::Position(LogPosition(3)))
+        .await
+        .unwrap();
+    assert_eq!(before.position, LogPosition(3));
+    // The latest is the newest that does not rest on them, and says what
+    // was shipped beyond it.
+    let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(latest.position, LogPosition(3));
+    assert_eq!(latest.newest_shipped, LogPosition(6));
+}
+
+#[tokio::test]
+async fn a_moment_where_commits_were_lost_is_refused_and_one_at_the_last_before_them_is_not() {
+    let (backup, timeline, times) = shipped_with_a_gap(3).await;
+    // The commit at 3 was made at `times[0]`, 4 and 5 (lost) after it.
+    let at = |moment| assemble(&backup, &timeline, Point::At(moment));
+    let exactly = at(times[0]).await.unwrap();
+    assert_eq!(exactly.position, LogPosition(3));
+    let between = at(times[0] + chrono::Duration::seconds(5)).await;
+    assert!(
+        matches!(between, Err(StorageError::NotShipped { ref reason }) if reason.contains("positions 4 to 5")),
+        "{between:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_gap_that_names_a_position_that_was_shipped_is_refused() {
+    // 2 is not the newest shipped below 6, which is 3: it would name 3 as lost.
+    let (backup, timeline, _) = shipped_with_a_gap(2).await;
+    let refused = assemble(&backup, &timeline, Point::Position(LogPosition(6))).await;
+    assert!(
+        matches!(refused, Err(StorageError::Corrupt { ref reason, .. }) if reason.contains("was shipped below it")),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_latest_is_not_an_older_point_where_the_newest_link_is_of_a_version_not_read() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let key = timeline.link(LogPosition(6));
+    let mut newer = backup.get(&key).await.unwrap().to_vec();
+    newer[4..6].copy_from_slice(&(link::LINK_VERSION + 1).to_le_bytes());
+    backup.put(&key, newer.into()).await.unwrap();
+    // Told as what it is, not looked past to the position before it, which
+    // would be told as the newest.
+    let refused = assemble(&backup, &timeline, Point::Latest).await;
+    assert!(
+        matches!(refused, Err(StorageError::UnsupportedVersion { .. })),
+        "{refused:?}"
+    );
+}
+
 /// `cluster` with a primary store that has lost everything it held, the
 /// coordinator still saying what is committed.
 fn primary_lost(cluster: &Cluster) -> Cluster {

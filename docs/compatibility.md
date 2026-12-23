@@ -301,8 +301,9 @@ Continuous backup (DW-668) ships one link per committed head to the
 backup store, under
 `_backups/{tenant}/ship/{lineage}/{cluster}/{incarnation}/{partition}/`:
 `links/{position}.link`, and, for a frame too large to go inline,
-`frames/{original key}` (`vellev_storage::link`). Nothing ships links
-yet; this says what holds once something does.
+`frames/{original key}` (`vellev_storage::link`). Shipping is off unless
+`VELLEV_BACKUP_SHIPPING` is set; this says what holds for the links it
+makes.
 
 A link is not a file of the cluster's format. It has its own magic
 (`VLNK`), its own version (`vellev_storage::link::LINK_VERSION`) and a
@@ -339,6 +340,62 @@ of each version before compares with one of the new: by the fields both
 carry, unless what the new field says can be told for the older link
 too. A test pins the encoding of link version 1 byte for byte, so a
 field added without a new version fails it.
+
+### Link version 2 (DW-1031): a gap
+
+A link of version 2 declares a **gap**: `gap: {after}`, in its header,
+says that the positions after `after` and before the link's own were
+committed and lost. It is for the link that starts a run of shipping
+again after a partition was put back from what was shipped where its
+primary files were lost (the commits between the last one shipped and the
+restore's checkpoint have no files left to ship), and for no other. It is
+the version-2 header's one added field. This release reads and refuses
+version 2 as below; the code that writes a link that declares a gap is a
+later change, and until it is in, no link is written as version 2.
+
+- **Version 1 is untouched.** A link that declares no gap is written as
+  version 1, byte for byte as before: the field is left out of the
+  header, and the version bytes are 1. Nothing already stored is
+  rewritten, and the fixtures of version 1 are read and written back by
+  this release as they were. A release that reads only version 1 reads
+  every link written but those that declare a gap, and refuses one of
+  version 2 as `UnsupportedVersion`: it is not read as damage, and nothing
+  is restored across it.
+- **A version says what the header holds**: the least version that can
+  hold it. A link of version 2 with no gap, and a link of version 1 that
+  carries one, are corrupt. A later version that writes every link as
+  itself changes this rule, and says so. A gap is
+  declared only by a link with no commit before it (`before` none), over
+  at least one position (`after` at least two below the link's own
+  position); anything else is corrupt.
+- **Nothing is replayed across a gap.** A restore walks down from its
+  target by `before`, and stops at the start it needs. A link that
+  declares a gap has nothing before it, so a walk that would go on below
+  it is refused (`chain::Broken::CrossesGap`), and a restore to such a
+  point is refused as `NotShipped`, saying which positions were lost. A
+  point at or after the link's checkpoint, and every point before the
+  gap, are restored as they were.
+- **Comparing two links of one commit.** A gap is a difference between
+  two links at one position only where both say one: a commit shipped
+  without one by a node that read version 1 and shipped again with one by
+  a node that took the tenant over is one commit, and two links that
+  declare other gaps are a fork. A link is created where there is none, so
+  the one stored first stands: where a link without a gap was stored first,
+  the declaration is not stored, and a restore that needs it is told its
+  history is broken, not that positions were lost.
+- **A gap holds only against what was shipped.** A restore refuses a link
+  whose `after` is not the newest position shipped below it (or, where
+  none is, whatever it says), so that it never names shipped positions as
+  lost. A moment that falls where positions were lost is refused, naming
+  them, as the commit lost may be at or before it.
+- **Rollout.** Written only while every node registered speaks protocol 3
+  (see "Between nodes"). A release that reads only version 1 refuses a
+  link of version 2 wherever it meets one: its shipping stops with a stall
+  that names a newer version, and a restore to a position that needs the
+  link fails. **A restore to the latest** by a release of the shipped log
+  before this one (the first that restores from it) looks past a link it
+  cannot read as it does past a damaged one, and restores the newest
+  position it can: during a rollback ask for an explicit position.
 
 Its tests carry fixtures of every link version under
 `crates/vellev-storage/tests/fixtures/link-N`, which a test reads and
@@ -493,6 +550,13 @@ registers the protocol it speaks.
 A release whose requests may hold something the previous one does not
 understand raises the protocol and sends such a request on only once
 every node registered speaks it.
+
+Protocol 3 (DW-1031): a node reads links of version 2 (see "Links"). While
+a node that speaks less is registered, shipping is paused, as it is for 2,
+so that a link of version 2, once something writes one, is written only
+while every node registered reads it. A restore is not made while a node
+of a lower protocol has been heard from within a lease, as for 2: finish a
+deploy that adds 3 before asking for a restore.
 
 Protocol 2 (DW-672): a restore is counted by the coordinator, in the
 commit that makes it, so that a collection's identity changes with it. A

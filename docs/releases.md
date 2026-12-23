@@ -295,6 +295,10 @@ percent-encoded. Check the URL a node is given before it takes this release.
   (503); `hybrid` answers by the words alone, with `degraded_by:
   "unavailable"`. Searchers waiting on the same text are all told the
   first asker's failure at once, where each used to ask in turn.
+- **`VELLEV_LOCAL_THREADS` caps the threads a local model runs on.** Unset,
+  a model takes all the node's cores but one, as it always did; a lower
+  number leaves more cores to searches while the node embeds, and a number
+  above the node's cores is the cores. No default has changed.
 - **A node embeds only with what it is set up for.** Its own local model
   (`VELLEV_LOCAL_MODEL`) and those it allows
   (`VELLEV_LOCAL_MODELS_ALLOWED`), as many loaded at once as
@@ -801,6 +805,15 @@ Breaking:
   `Retry-After`, as a node does that is answering as many reads as it
   does at once: every other address is asked first, and the wait before
   any is asked a second time is no shorter than the one given.
+
+- **A change given up after a try that may have made it says so.** Where
+  its last try failed in a way that had no effect (`unavailable`, turned
+  away, a conflict), the error is the new `Error::Unsettled`, holding that
+  failure, and `Error::is_unknown_outcome()` is true, where it was false.
+  `Error::code()`, `limit()`, `missing()`, `reason()` and `version()` answer
+  as they did; a `match` on the variant has to look inside it. So
+  `Tenant::drop` and `revoke_key` fail this way, where they answered
+  `Ok(false)`, when a later try finds nothing to remove.
 
 New:
 

@@ -164,6 +164,11 @@ pub struct Config {
     /// unused before it is let go, in seconds.
     #[arg(long, env = "VELLEV_LOCAL_MODEL_IDLE_SECS", default_value_t = vellev_embed::LOCAL_MODEL_IDLE.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
     pub local_model_idle_secs: u64,
+    /// The threads a local embedding model runs on at most. By default it
+    /// takes all of the node's cores but one; a lower number leaves more
+    /// of them to searches while the node embeds.
+    #[arg(long, env = "VELLEV_LOCAL_THREADS", value_parser = clap::value_parser!(u64).range(1..=1024))]
+    pub local_threads: Option<u64>,
     /// How long an embedding model is given to answer a search, in
     /// seconds; a search it has not answered by then is `unavailable`.
     /// Two minutes at the most, which is what it was before it was ten
@@ -629,6 +634,7 @@ impl Config {
             },
             local_models: usize::try_from(self.local_models).unwrap_or(usize::MAX),
             local_model_idle: Duration::from_secs(self.local_model_idle_secs),
+            local_threads: self.local_threads.and_then(|n| usize::try_from(n).ok()),
             query_within: Duration::from_secs(self.embed_query_secs),
             documents_within: Duration::from_secs(self.embed_documents_secs),
             ..Default::default()
@@ -1266,6 +1272,7 @@ pub(crate) mod tests {
         assert_eq!(untold.local_model.as_deref(), Some("BAAI/bge-base-en-v1.5"));
         assert!(untold.local_models_allowed.is_empty());
         assert!(untold.bedrock_regions.is_empty());
+        assert_eq!(untold.local_threads, None);
         assert_eq!(
             (untold.local_models, untold.local_model_idle),
             (2, seconds(900))
@@ -1307,6 +1314,35 @@ pub(crate) mod tests {
         assert_eq!((told.local_models, told.local_model_idle), (3, seconds(60)));
         assert_eq!(told.query_within, seconds(4));
         assert_eq!(told.documents_within, seconds(120));
+        assert_eq!(
+            config(&["--local-threads", "1"])
+                .embedding_in(None)
+                .unwrap()
+                .local_threads,
+            Some(1)
+        );
+        // No threads at all is not a way to embed, nor are more than a node
+        // could use.
+        assert!(Parsed::try_parse_from([
+            "vellev",
+            "--database-url",
+            "postgres://db",
+            "--store",
+            "memory://",
+            "--local-threads",
+            "1025"
+        ])
+        .is_err());
+        assert!(Parsed::try_parse_from([
+            "vellev",
+            "--database-url",
+            "postgres://db",
+            "--store",
+            "memory://",
+            "--local-threads",
+            "0"
+        ])
+        .is_err());
         assert!(config(&["--embedding-keys", "no-token"])
             .embedding_in(None)
             .is_err());

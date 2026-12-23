@@ -894,6 +894,9 @@ impl Shipper {
             before: made_on.clone(),
             files,
             body,
+            // Nothing here declares a gap yet (DW-1031): a run that
+            // starts again after one will.
+            gap: None,
         };
         // A log is read a part at a time, and spilled as it comes if it is
         // too large to go inline (amendment 1, A2); a checkpoint, which is

@@ -1406,3 +1406,188 @@ async fn a_flush_and_an_open_hold_a_chunk_of_tokens_at_once_and_an_open_saves_th
         );
     }
 }
+
+/// Rows in memory to flush: how many, of how many dimensions, what they
+/// hold, how many collections they go to, and what else is so of them.
+type Unflushed = (usize, usize, Text, usize, So);
+
+/// What else is so of rows in memory to flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum So {
+    /// Nothing else.
+    Plain,
+    /// This many of the first written are then deleted, dead in memory.
+    Dead(usize),
+    /// As many rows again go to a second collection and are all deleted:
+    /// the dead lie in one collection and the live in the other.
+    AnotherDead,
+    /// Past this many rows a flush's segment is clustered.
+    Clustered(usize),
+    /// A flush before, of as many rows, during which these were written:
+    /// what is measured is the second flush.
+    Second,
+}
+
+/// The rows at a tenant's backlog, four flushes' worth, as a node's default
+/// settings have it.
+const BACKLOG: usize = 200_000;
+
+/// The flushes the reckoning is held to: of the shapes the merges are (M3's
+/// R9), each held in memory whole, and one at the backlog.
+const FLUSHED: [Unflushed; 27] = [
+    (FEWER, WIDE, Text::Short, 1, So::Plain),
+    (MORE, WIDE, Text::Short, 1, So::Plain),
+    (FEWER, NARROW, Text::Short, 1, So::Plain),
+    (MORE, NARROW, Text::Short, 1, So::Plain),
+    (TEXTS, NARROW, Text::Unique, 1, So::Plain),
+    (TEXTS, WIDE, Text::Unique, 1, So::Plain),
+    (TEXTS, NARROW, Text::LongUnique, 1, So::Plain),
+    (TEXTS, NARROW, Text::Wide, 1, So::Plain),
+    (TEXTS, NARROW, Text::Few, 1, So::Plain),
+    (FEWER, NARROW, Text::Short, 1, So::Dead(FEWER / 2)),
+    (7_000, WIDE, Text::Short, 1, So::AnotherDead),
+    (MORE, WIDE, Text::Short, 1, So::Clustered(5_000)),
+    (TRAINED, WIDE, Text::Short, 1, So::Clustered(5_000)),
+    (MORE, WIDE, Text::Short, 1, So::Second),
+    (TEXTS, NARROW, Text::Unique, 1, So::Second),
+    // Few tokens in the dictionary, and many in the rows.
+    (CHUNKED, NARROW, Text::Few, 1, So::Plain),
+    // Long documents written together, whose tokens one chunk holds all of.
+    (
+        CHUNKED_MORE,
+        NARROW,
+        Text::Block {
+            from: CHUNKED_MORE - AT_ONCE,
+            to: CHUNKED_MORE,
+            words: 1_600,
+            short: true,
+            unfiltered: true,
+        },
+        1,
+        So::Plain,
+    ),
+    (CHUNKED, NARROW, Text::Passage, 1, So::Plain),
+    (CHUNKED, WIDE, Text::Passage, 1, So::Plain),
+    (CHUNKED, NARROW, Text::Even, 1, So::Plain),
+    (TEXTS, NARROW, Text::Bodied, 1, So::Plain),
+    (15_000, WIDE, Text::Short, 3, So::Plain),
+    (40_000, WIDE, Text::Short, 8, So::Plain),
+    (FEWER, NARROW, Text::Properties(WIDEST_SCHEMA), 1, So::Plain),
+    (FEWER, NARROW, Text::Properties(12), 1, So::Plain),
+    (FEWER, NARROW, Text::Tags(12), 1, So::Plain),
+    (BACKLOG, WIDE, Text::Short, 1, So::Plain),
+];
+
+/// What a flush of `of` holds at its peak beyond the rows in memory it
+/// writes, and what it was reckoned to hold.
+async fn flush_reckoned(of: Unflushed) -> (usize, usize) {
+    let (rows, dimensions, text, collections, so) = of;
+    let dir = tempfile::tempdir().unwrap();
+    let opened = within(WRITTEN_WITHIN, "the writer opened", on_disk(dir.path()));
+    let (_cluster, writer) = opened.await;
+    let builds = vellev_storage::MergeBuilds::new(1);
+    let mut writer = writer.merging_among(builds.clone());
+    if let So::Clustered(clustered_above) = so {
+        writer = writer.merging_with(vellev_storage::Merging {
+            clustered_above,
+            ..vellev_storage::Merging::default()
+        });
+    }
+    let writer = std::sync::Arc::new(writer);
+    let mut random = Random(7);
+    let mut writes = Writes {
+        rows,
+        dimensions,
+        first: 0,
+        place: 0,
+        text,
+        rewriting: None,
+        collections,
+    };
+    let written = async {
+        let of_dead = usize::from(so == So::AnotherDead);
+        let create = (0..collections + of_dead).map(|of| collection(of, dimensions));
+        writer.commit(create.collect()).await.unwrap();
+        let mut flushing = None;
+        if so == So::Second {
+            committed(&writer, &mut random, writes).await;
+            builds.hold(Some(vellev_storage::Holding::FlushUntilStopped));
+            let first = writer.clone();
+            flushing = Some(tokio::spawn(async move { first.flush().await }));
+            while builds.held() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            writes.first = rows;
+        }
+        committed(&writer, &mut random, writes).await;
+        if let Some(flushing) = flushing {
+            builds.hold(None);
+            flushing.await.unwrap().unwrap();
+        }
+        let mut dead = Vec::new();
+        if let So::Dead(many) = so {
+            dead.extend((0..many).map(|n| (docs(n % collections), writes.id(n))));
+        }
+        if so == So::AnotherDead {
+            // Its own ids, past the others'.
+            let other = Writes {
+                first: rows,
+                collections: 1,
+                ..writes
+            };
+            let commit = (rows..2 * rows).map(|n| Mutation::Upsert {
+                collection: docs(collections),
+                id: other.id(n),
+                properties: text.properties(n, n, &mut random),
+                vector: Some(random.vector(dimensions)),
+                only_if_version: None,
+            });
+            for commit in commit.collect::<Vec<_>>().chunks(500) {
+                writer.commit(commit.to_vec()).await.unwrap();
+            }
+            dead.extend((rows..2 * rows).map(|n| (docs(collections), other.id(n))));
+        }
+        for dead in dead.chunks(500) {
+            let delete = dead.iter().map(|(collection, id)| Mutation::Delete {
+                collection: collection.clone(),
+                id: *id,
+                only_if_version: None,
+            });
+            writer.commit(delete.collect()).await.unwrap();
+        }
+    };
+    within(WRITTEN_WITHIN, "the rows written", written).await;
+    count_settled().await;
+    COUNTING.reset_peak();
+    let before = COUNTING.now();
+    let flushed = within(MERGED_WITHIN, "the flush ended", writer.flush()).await;
+    flushed.unwrap();
+    (COUNTING.peak() - before, builds.last_flush_reckoned())
+}
+
+/// M9-R1. A flush's reckoning is within 30% of what it holds at its peak
+/// beyond the rows in memory it writes.
+///
+/// As the merges' rule: run optimised, in CI's Test job.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "measured optimised, in CI's Test job"]
+async fn a_flush_reckons_what_it_holds_at_its_peak_within_thirty_percent() {
+    let _alone = ALONE.lock().await;
+    let mut measured = Vec::new();
+    for of in FLUSHED {
+        let (peak, reckoned) = flush_reckoned(of).await;
+        let off = (reckoned as f64 - peak as f64) / peak as f64;
+        eprintln!(
+            "a flush of {of:?} held {peak} bytes at its peak, reckoned {reckoned} ({:+.0}%)",
+            off * 100.0
+        );
+        measured.push((of, peak, reckoned, off));
+    }
+    for (of, peak, reckoned, off) in measured {
+        assert!(
+            off.abs() <= 0.3,
+            "a flush of {of:?} reckoned {reckoned} bytes, held {peak} at its peak: {:+.0}%",
+            off * 100.0
+        );
+    }
+}
