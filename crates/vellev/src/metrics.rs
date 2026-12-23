@@ -484,6 +484,53 @@ fn histograms(
     Ok(())
 }
 
+/// How continuous backup is going: how far behind the commits it has yet
+/// to ship are, and the runs it cannot ship on. Only on a node that ships.
+fn shipping(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt::Error> {
+    let report = node.shipping_report();
+    let Some(lag) = report.lag else {
+        return Ok(());
+    };
+    ConstGauge::new(lag.as_secs_f64()).encode(encoder.encode_descriptor(
+        "shipping_lag_seconds",
+        "How long the oldest commit not yet shipped to the backup store had waited, of the partitions this node ships, as its last sweep found it: 0 if none waited. A commit is lost if the primary store is lost before it is shipped, so this is the recovery point in time",
+        None,
+        MetricType::Gauge,
+    )?)?;
+    for (name, help, value) in [
+        (
+            "shipping_partitions_behind",
+            "Partitions this node ships that had commits waiting, as its last sweep found them",
+            report.behind,
+        ),
+        (
+            "shipping_partitions_waiting_for_flush",
+            "Partitions waiting to begin shipping until the node that holds their tenant flushes it once",
+            report.waiting_for_flush,
+        ),
+        (
+            "shipping_partitions_stalled",
+            "Partitions whose run of shipping has stalled and waits for an operator, of every partition as the node's last look at them found",
+            report.stalled,
+        ),
+        (
+            "shipping_partitions_stopped",
+            "Partitions this node has stopped shipping for a reason of its own (its store, how it is set up), as its last sweep found them",
+            report.stopped,
+        ),
+    ] {
+        gauge_of(value).encode(encoder.encode_descriptor(name, help, None, MetricType::Gauge)?)?;
+    }
+    let counter = ConstCounter::new(report.failed);
+    counter.encode(encoder.encode_descriptor(
+        "shipping_failures",
+        "Batches of continuous backup that failed, since the node started: the backup store, the primary or the coordinator did not answer",
+        None,
+        counter.metric_type(),
+    )?)?;
+    Ok(())
+}
+
 /// How backups are going: how long tenants have gone without one, the pass
 /// that makes them and how they fail. The tenants are counted of every
 /// tenant of the cluster, overdue or not, and named only as the worst are,
@@ -639,6 +686,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
             .encode(family.encode_family(&[("outcome", end.name())])?)?;
     }
     backups(encoder, node)?;
+    shipping(encoder, node)?;
     let stalls = vellev_storage::shipper::stalls_taken();
     let mut family = encoder.encode_descriptor(
         "shipping_stalls",
@@ -1290,6 +1338,12 @@ pub(crate) fn read_ended(work: &Work) {
         timing.metrics.work(&timing.route, work);
         *timing.read_ended.lock().expect("timing lock") = Some(Instant::now());
     });
+}
+
+/// The answer is to be another node's: what follows a read here is the
+/// wait for it, not the serialising of this node's own.
+pub(crate) fn sent_on() {
+    with(|timing| *timing.read_ended.lock().expect("timing lock") = None);
 }
 
 fn status_class(response: &Response) -> &'static str {

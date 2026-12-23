@@ -636,6 +636,12 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     async fn acquire(&self, key: &PartitionKey, holder: &NodeId, ttl: Duration)
         -> Result<Acquired>;
 
+    /// Who holds the partition's lease and has not let it run out, if
+    /// anyone does. Only looks: nothing is taken, renewed or fenced, and
+    /// by the time it is read the lease may have moved. None for a
+    /// partition not registered.
+    async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>>;
+
     /// Extend the lease. Succeeds while the generation is still current, even
     /// after the lease expired, because the generation is the fence: an
     /// expired lease nobody has taken over cannot have been written past.

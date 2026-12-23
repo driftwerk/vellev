@@ -149,6 +149,18 @@ impl Cluster {
         served
     }
 
+    /// As [`Self::serve_advertising`], with collections allowed to name
+    /// these embedding endpoints.
+    pub async fn serve_advertising_embedding_through(
+        &self,
+        address: &str,
+        urls: &[String],
+    ) -> Served {
+        let served = self.unstarted(urls, Some(address)).await;
+        served.app.start(served.node.clone());
+        served
+    }
+
     /// A node that backs tenants up to `store` when it is asked to, and
     /// at no moment of its own choosing: so that a test has the backups
     /// it took and no other.
@@ -174,6 +186,24 @@ impl Cluster {
                 backups: Some(store),
                 backups_looked_for_every: often,
                 purges_looked_for_every: often,
+                ..settings
+            })
+            .await;
+        served.app.start(served.node.clone());
+        served
+    }
+
+    /// As [`Self::serve_started_backing_up_to`], and shipping each commit to
+    /// the same store as it is made.
+    pub async fn serve_started_shipping_to(&self, store: Arc<dyn Blobs>) -> Served {
+        let often = Duration::from_millis(20);
+        let served = self
+            .unstarted_with(&[], None, &[], |settings| Settings {
+                backups: Some(store),
+                backups_scheduled: false,
+                shipping: true,
+                ship_every: often,
+                ship_begin_every: often,
                 ..settings
             })
             .await;

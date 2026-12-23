@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, State as Shared};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
-use axum::Json;
+use axum::{Extension, Json};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value as Document;
@@ -30,7 +30,7 @@ use crate::identity::Viewer;
 use crate::metrics::{self, Stage};
 use crate::problem::ApiError;
 use crate::sampler::Drawn;
-use crate::server::App;
+use crate::server::{App, WordsAlone};
 
 type Answer<T> = Result<Json<T>, ApiError>;
 
@@ -1213,7 +1213,7 @@ pub async fn hybrid(
     Fresh(fresh): Fresh,
     viewer: Viewer,
     Body(asked): Body<Hybrid>,
-) -> Answer<Results> {
+) -> Result<(Option<Extension<WordsAlone>>, Json<Results>), ApiError> {
     let limit = app.limit(asked.limit)?;
     let carry = Carry::asked(asked.vectors, asked.vector_format);
     let candidates = app.candidates(asked.candidates)?;
@@ -1296,10 +1296,15 @@ pub async fn hybrid(
     if let (Some(sampler), Some(drawn)) = (app.sampler(), drawn) {
         sampler.take(&tenant, &named, drawn);
     }
-    Ok(Json(match degraded_by {
-        Some(refused) => Results::by_words(results, refused),
-        None => Results::found(results),
-    }))
+    let words_alone =
+        (degraded_by == Some(Code::ModelUnavailable)).then_some(Extension(WordsAlone));
+    Ok((
+        words_alone,
+        Json(match degraded_by {
+            Some(refused) => Results::by_words(results, refused),
+            None => Results::found(results),
+        }),
+    ))
 }
 
 /// One page of a collection in id order.

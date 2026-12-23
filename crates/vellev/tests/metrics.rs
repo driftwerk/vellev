@@ -1734,3 +1734,43 @@ async fn a_node_that_backs_up_of_its_own_accord_reads_the_ages_itself() {
     );
     served.stop().await;
 }
+
+/// A node that ships says how far behind it is, and shows nothing at all
+/// where it does not ship.
+#[tokio::test]
+async fn a_node_that_ships_says_how_far_behind_it_is() {
+    let store: Arc<dyn vellev_storage::blobs::Blobs> = Arc::new(
+        vellev_storage::blobs::ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+    );
+    let not = Cluster::new()
+        .serve_started_backing_up_to(store.clone())
+        .await;
+    let text = not.app.metrics().encoded();
+    assert!(!text.contains("vellev_shipping_lag_seconds"), "{text}");
+    not.stop().await;
+
+    let served = Cluster::new().serve_started_shipping_to(store).await;
+    note_in(&served, "acme", 1).await;
+    let mut text = String::new();
+    for _ in 0..200 {
+        text = served.app.metrics().encoded();
+        if sample(&text, "vellev_shipping_lag_seconds", &[]).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        sample(&text, "vellev_shipping_lag_seconds", &[]).is_some(),
+        "{text}"
+    );
+    for name in [
+        "vellev_shipping_partitions_behind",
+        "vellev_shipping_partitions_waiting_for_flush",
+        "vellev_shipping_partitions_stalled",
+        "vellev_shipping_partitions_stopped",
+        "vellev_shipping_failures_total",
+    ] {
+        assert!(sample(&text, name, &[]).is_some(), "{name}: {text}");
+    }
+    served.stop().await;
+}

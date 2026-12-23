@@ -89,6 +89,9 @@ impl Coordinator for SlowCoordinator {
         tokio::time::sleep(self.commit).await;
         self.inner.commit(lease, commit).await
     }
+    async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>, CoordinatorError> {
+        self.inner.holder(key).await
+    }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
         self.inner.committed(key).await
     }

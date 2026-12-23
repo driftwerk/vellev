@@ -32,7 +32,9 @@ use vellev_storage::{
 };
 
 mod backing;
+mod shipping;
 pub use backing::{BackupReport, BackupStage, LANDED_AFTER, WORST_BACKUPS};
+pub use shipping::ShippingReport;
 mod claim_clock;
 mod hard_line;
 mod keys;
@@ -260,6 +262,15 @@ pub struct Settings {
     /// [`Node::back_up_due`]: for whoever times backups itself, as a test
     /// does that counts them.
     pub backups_scheduled: bool,
+    /// Whether the node ships what it serves to the backup store as it is
+    /// committed (DW-668), where every node registered may be shipped
+    /// beside. Off unless set.
+    pub shipping: bool,
+    /// How often the runs with commits to ship are shipped.
+    pub ship_every: Duration,
+    /// How often every partition is looked at, to begin shipping those that
+    /// have not.
+    pub ship_begin_every: Duration,
     /// How long a backup is kept; the newest of a tenant always is.
     pub backups_kept: Duration,
     /// How backups are thinned as they age, if they are; with none, every
@@ -423,6 +434,9 @@ impl Settings {
             aborts: vellev_storage::blobs::Aborts::process(),
             backup_every: Duration::from_secs(24 * 60 * 60),
             backups_scheduled: true,
+            shipping: false,
+            ship_every: Duration::from_secs(2),
+            ship_begin_every: Duration::from_secs(60),
             backups_kept: Duration::from_secs(35 * 24 * 60 * 60),
             backup_tiers: Vec::new(),
             backup_claim: Duration::from_secs(15 * 60),
@@ -2410,6 +2424,7 @@ struct Inner {
     /// What the node has to report of backups: how they have gone, and how
     /// long tenants have gone without one.
     backup_stats: backing::Stats,
+    shipping: shipping::Shipping,
     /// What the watch of the hard line remembers between its looks.
     hard_line: hard_line::Watch,
     /// How many tenants were given up as their maintenance panicked.
@@ -2755,6 +2770,7 @@ impl Node {
             let_go_for_budget: AtomicU64::new(0),
             let_go_flushes_skipped: AtomicU64::new(0),
             backup_stats: backing::Stats::default(),
+            shipping: shipping::Shipping::default(),
             hard_line: hard_line::Watch::default(),
             given_up: Arc::default(),
             timings: Arc::default(),
@@ -3379,6 +3395,14 @@ impl Node {
             }
         }
         opened
+    }
+
+    /// The other node that holds `tenant` now, if one does. Takes and
+    /// opens nothing.
+    pub async fn holder(&self, tenant: &TenantId) -> Result<Option<NodeId>> {
+        self.0.served(tenant)?;
+        let holder = self.0.coordinator.holder(&key(tenant)).await?;
+        Ok(holder.filter(|holder| *holder != self.0.settings.node))
     }
 
     /// Give up every tenant, so that another node can write for them at

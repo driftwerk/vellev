@@ -76,3 +76,12 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 # runs fast (with its assertions on), in a dev build as in a test.
 [profile.dev.package.vellev-index]
 opt-level = 3
+
+# What the workspace depends on (tokio, serde, hashing, compression) is built
+# optimised too, in a dev build and so in the tests; the workspace's own
+# crates are not (the index above is the one exception), so their code, and
+# every assertion in it, runs as it did. Debug assertions of the
+# dependencies are untouched. The simulation test, one thread of paused-clock
+# histories, spent about half its time in them (DW-993).
+[profile.dev.package."*"]
+opt-level = 2
