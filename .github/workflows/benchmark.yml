@@ -238,7 +238,8 @@ jobs:
   history:
     name: History
     needs: benchmark
-    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.benchmark.outputs.gate != 'not-reached'
+    # A gate-only run has a gate and no comparison: nothing for the history.
+    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.gate_only && needs.benchmark.outputs.gate != 'not-reached'
     runs-on: ubuntu-latest
     permissions:
       contents: write
