@@ -1162,6 +1162,49 @@ async fn a_merge_past_loading_at_the_bound_is_cut_off_and_counted_once() {
     );
 }
 
+/// At the bound the merge is stopped as the tenant is taken, not once its
+/// flush before letting go is done: it does not run on beside that flush.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_the_bound_a_merge_is_stopped_before_the_flush_ahead_of_letting_go() {
+    let store = failing_flushes();
+    let node = node_on(store.clone(), |settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+        settings.spared_at_most = Duration::from_secs(1);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilStopped));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    // A row left for the let-go to flush, that flush held.
+    node.tenant(&tenant("merging"))
+        .await
+        .unwrap()
+        .write(vec![note(9_999)])
+        .await
+        .unwrap();
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    tokio::time::sleep(RESIDENT_PAST).await;
+    store.holding.store(true, Ordering::SeqCst);
+    let sweep = tokio::spawn({
+        let node = node.clone();
+        async move { node.sweep_now().await }
+    });
+    until(10, "the flush before letting go never began", || {
+        store.held.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    until(5, "the merge ran on beside the flush", || {
+        builds.under_way() == 0
+    })
+    .await;
+    store.holding.store(false, Ordering::SeqCst);
+    within(30, "the sweep never ended", sweep).await.unwrap();
+    assert_eq!(node.merges().stopped.let_go, 1);
+}
+
 /// M7-R17: a spared tenant's merge is its last: a second one due as the
 /// first ends never takes a turn, and the tenant goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
