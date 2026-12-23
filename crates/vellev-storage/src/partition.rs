@@ -662,10 +662,15 @@ impl Partition {
             false => None,
         };
         match fetched {
-            Some(mapped) => mapped.read().ok_or_else(|| {
-                StorageError::corrupt(key, "as fetched to local disk it is no vectors file")
-            }),
-            None => {
+            Some(Mapped::Read(column)) => Ok(column),
+            Some(Mapped::NotWhole | Mapped::Stopped) => Err(StorageError::corrupt(
+                key,
+                "as fetched to local disk it is no vectors file",
+            )),
+            // Taken away each time it was fetched, as a cache with too
+            // little room may: read from the store into memory, slowly,
+            // and not failed as a damaged file.
+            None | Some(Mapped::Gone) => {
                 let (name, bytes) = (key.to_string(), self.blobs.get(key).await?);
                 blocking(move || Column::decode(&name, &bytes)).await?
             }
@@ -737,10 +742,13 @@ impl Partition {
                 None => Ok(None),
                 Some(Mapped::Read(column)) => Ok(Some(column)),
                 Some(Mapped::Stopped) => Err(stopped()),
-                Some(Mapped::NotWhole | Mapped::Gone) => Err(StorageError::corrupt(
+                Some(Mapped::NotWhole) => Err(StorageError::corrupt(
                     key,
                     "as fetched to local disk it is no vectors file",
                 )),
+                // Taken away each time it was fetched: the caller reads the
+                // file as it reads one with no copy on local disk.
+                Some(Mapped::Gone) => Ok(None),
             }
         };
         match read.await {
@@ -7280,6 +7288,8 @@ mod tests {
         inner: Arc<dyn Blobs>,
         armed: std::sync::atomic::AtomicBool,
         fetches: std::sync::atomic::AtomicUsize,
+        /// How many fetched copies it takes away.
+        takes: usize,
     }
 
     #[async_trait::async_trait]
@@ -7316,7 +7326,7 @@ mod tests {
                 && self
                     .fetches
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    == 0
+                    < self.takes
             {
                 if let Some(local) = &fetched {
                     std::fs::remove_file(&local.path).unwrap();
@@ -7346,6 +7356,7 @@ mod tests {
             inner: cached,
             armed: Default::default(),
             fetches: Default::default(),
+            takes: 1,
         });
         let (writer, _) = flushed_twice(taking.clone()).await;
         let key = vectors_named(&writer.partition).pop().unwrap();
@@ -7353,6 +7364,27 @@ mod tests {
         let column = writer.partition.column(&key, None).await;
         assert!(column.is_ok(), "{column:?}");
         assert_eq!(taking.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    /// A copy taken away every time it is fetched is read from the store
+    /// into memory instead, and the read does not fail as a damaged file.
+    #[tokio::test]
+    async fn a_copy_taken_away_each_time_it_is_fetched_is_read_into_memory() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let cached: Arc<dyn Blobs> = Arc::new(crate::blobs::CachedBlobs::new(memory(), dir.path()));
+        let taking = Arc::new(TakesTheFirstFetch {
+            inner: cached,
+            armed: Default::default(),
+            fetches: Default::default(),
+            takes: usize::MAX,
+        });
+        let (writer, _) = flushed_twice(taking.clone()).await;
+        let key = vectors_named(&writer.partition).pop().unwrap();
+        taking.armed.store(true, Ordering::SeqCst);
+        let column = writer.partition.column(&key, None).await;
+        assert!(column.is_ok(), "{column:?}");
+        assert_eq!(taking.fetches.load(Ordering::SeqCst), 3);
     }
 
     /// The vectors files the partition's segments name.
