@@ -14,6 +14,7 @@ pub mod failures;
 #[doc(hidden)]
 pub mod format;
 mod freed;
+mod gate;
 mod group;
 mod hybrid;
 mod keyword;
