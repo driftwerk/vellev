@@ -120,9 +120,9 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     stage_b_writers: usize,
     /// Queries asked at once in stage B, one phase for each size in the
-    /// order given (a size may come twice, to show drift): 16 is section
-    /// 6's condition, and the default. Each size asks as many requests as
-    /// 50 bursts of 16 per repetition do.
+    /// order given (a size may come twice, to show drift; no spaces): 16 is
+    /// section 6's condition, and the default. Each size asks as many
+    /// requests per repetition as `--bursts` bursts of 16 do.
     #[arg(
         long,
         value_delimiter = ',',
@@ -391,6 +391,11 @@ async fn vellev(
                 let mut reports = Vec::new();
                 let mut table = String::new();
                 for (place, size) in args.stage_b_burst.iter().enumerate() {
+                    if place > 0 {
+                        // The last phase's flushes and merges end before
+                        // the next one is measured.
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    }
                     let report = vellev_bench::stageb::run(
                         &engine,
                         queries,
@@ -404,8 +409,9 @@ async fn vellev(
                     table.push_str(&vellev_bench::stageb::markdown(&report));
                     table.push('\n');
                     reports.push(report);
+                    // What has been measured survives a later phase failing.
+                    std::fs::write(args.out.join("stageb.md"), &table)?;
                 }
-                std::fs::write(args.out.join("stageb.md"), &table)?;
                 println!("{table}");
                 serde_json::to_value(&reports)?
             }

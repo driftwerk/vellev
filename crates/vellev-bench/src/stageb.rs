@@ -25,6 +25,16 @@ use crate::run::{burst, Burst};
 /// Queries asked at once by default: section 6's condition.
 pub const BURST: usize = 16;
 
+/// The requests asked, before the writer starts, to warm a phase: the
+/// same for every size, so that a size asked first is not the cold one by
+/// having been warmed with fewer.
+pub const WARM_REQUESTS: usize = 200;
+
+/// Bursts of `size` that ask at least [`WARM_REQUESTS`] requests.
+pub fn warm_bursts(size: usize) -> usize {
+    WARM_REQUESTS.div_ceil(size.max(1)).max(1)
+}
+
 /// How many bursts of `size` ask as many requests as `count` bursts of the
 /// default size do, rounded up: the p99 of any size rests on as many
 /// requests as another's.
@@ -238,6 +248,8 @@ pub struct Report {
     /// 1), so that a size asked twice shows whether the node drifted.
     pub size: usize,
     pub order: usize,
+    /// Bursts asked in each repetition.
+    pub bursts: usize,
     /// The burst's own p99 at the client, with the harness in it, beside.
     pub client_p99_ms: crate::run::Repeated,
     pub refused: u64,
@@ -342,8 +354,12 @@ pub fn markdown(report: &Report) -> String {
         ),
     };
     out.push_str(&format!(
-        "Bursts of {} (phase {}), a broad filter, a tenant key, {writing}; {} requests counted, {} objects written meanwhile. A p99 is the bucket it falls in: held only if all of it is at or under the target, over only if all of it is at or over, otherwise unresolved.\n\n",
-        report.size, report.order, report.requests, report.written,
+        "Bursts of {} (phase {}), {} bursts a repetition, a broad filter, a tenant key, {writing}; {} requests counted, {} objects written meanwhile. A p99 is the bucket it falls in: held only if all of it is at or under the target, over only if all of it is at or over, otherwise unresolved.\n\n",
+        report.size,
+        report.order,
+        report.bursts,
+        report.requests,
+        report.written,
     ));
     out.push_str("| stage | target ms | p99 falls in (ms) | | n |\n|---|---|---|---|---|\n");
     for row in &report.rows {
@@ -398,7 +414,7 @@ pub async fn run(
         Case::Broad,
         crate::engine::Knob::VellevDefault,
         size,
-        2,
+        warm_bursts(size),
         1,
     )
     .await
@@ -531,6 +547,7 @@ pub async fn run(
         writers,
         size,
         order,
+        bursts: bursts_for(size, count),
         client_p99_ms: asked.p99_ms,
         refused: asked.refused,
     })
@@ -769,6 +786,18 @@ mod tests {
     }
 
     #[test]
+    fn the_warm_up_is_as_many_requests_for_every_size() {
+        // Not as many bursts: two bursts of 1 would warm nothing.
+        assert_eq!(warm_bursts(16), 13);
+        assert_eq!(warm_bursts(1), 200);
+        assert_eq!(warm_bursts(4), 50);
+        assert_eq!(warm_bursts(256), 1);
+        for size in [1, 2, 3, 4, 8, 16, 100, 256] {
+            assert!(warm_bursts(size) * size >= WARM_REQUESTS, "{size}");
+        }
+    }
+
+    #[test]
     fn the_table_says_the_size_and_the_place_of_its_phase() {
         let report = |size, order| Report {
             rows: vec![],
@@ -777,11 +806,13 @@ mod tests {
             writers: 1,
             size,
             order,
+            bursts: 50,
             client_p99_ms: crate::run::Repeated::of(&[1.0]),
             refused: 0,
         };
         let first = markdown(&report(16, 1));
         assert!(first.contains("Bursts of 16 (phase 1)"), "{first}");
+        assert!(first.contains("a repetition"), "{first}");
         let again = markdown(&report(1, 6));
         assert!(again.contains("Bursts of 1 (phase 6)"), "{again}");
     }
@@ -795,6 +826,7 @@ mod tests {
             writers,
             size: 16,
             order: 1,
+            bursts: 50,
             client_p99_ms: crate::run::Repeated::of(&[1.0]),
             refused: 0,
         };
@@ -833,6 +865,7 @@ mod tests {
             writers: 1,
             size: 16,
             order: 1,
+            bursts: 50,
             client_p99_ms: crate::run::Repeated::of(&[30.0]),
             refused: 0,
         };
