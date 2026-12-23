@@ -1527,6 +1527,12 @@ port never serves metrics. Unset, no metrics are served.
   (a fenced lease or a refused commit is an answer, and is not counted).
   `operation` is `acquire`, `renew`, `release`, `commit`, `read` or
   `other`, which is every other call; `kind` is `timeout` or `other`.
+- `vellev_commit_seconds{kind}`: a histogram of each try of a commit to the
+  coordinator, from handing it over to its answer (or to the bound that
+  gave it up), by `kind`: `write` (a write's log file), `flush`, `curves`,
+  `merge` or `restore`. A retried commit counts each try, and a refused one
+  counts too: a database slow to say no is slow. It is the database's and
+  the network's time, not the whole write's.
 - `vellev_cache_bytes`, `vellev_cache_entries`: the finished files in the
   cache directory (`VELLEV_CACHE_DIR`), not those part written nor a
   merge's spills, a file with two names once, found by walking it every
