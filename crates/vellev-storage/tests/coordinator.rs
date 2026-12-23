@@ -191,6 +191,11 @@ impl Harness for Pg {
         .execute(&self.pool)
         .await
         .expect("rewind purges");
+        sqlx::query("UPDATE vellev.nodes SET seen_at = seen_at - make_interval(secs => $1)")
+            .bind(duration.as_secs_f64())
+            .execute(&self.pool)
+            .await
+            .expect("rewind nodes");
     }
 }
 
@@ -249,7 +254,7 @@ fn commit(position: u64, manifest: &str) -> Commit {
 fn adopting_commit(position: u64, manifest: &str, lineage: Lineage) -> Commit {
     Commit {
         adopting: Some(lineage),
-        ..commit(position, manifest)
+        ..restoring_commit(position, manifest)
     }
 }
 
@@ -3517,6 +3522,123 @@ async fn a_partition_made_again_counts_restores_from_nothing_under_one_era(h: &d
     assert!(remade.incarnation > first.incarnation);
 }
 
+const ANNOUNCED_WITHIN: Duration = Duration::from_secs(30);
+
+/// DW-672: what a restore must not be made past: a node of an older
+/// release that is still running.
+async fn a_live_node_of_an_older_protocol_is_found_and_no_other_is(h: &dyn Harness) {
+    let c = h.coordinator();
+    let at = |protocol| Versions {
+        format: 1,
+        protocol,
+    };
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+    let (new, newer, old) = (node("new"), node("newer"), node("old"));
+    c.announce(&new, at(2)).await.unwrap();
+    c.announce(&newer, at(3)).await.unwrap();
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+
+    c.announce(&old, at(1)).await.unwrap();
+    let found = c.older_node(2, ANNOUNCED_WITHIN).await.unwrap().unwrap();
+    assert_eq!(found.node, old);
+    assert_eq!(found.protocol, 1);
+
+    // Gone once it stops.
+    c.depart(&old).await.unwrap();
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+}
+
+async fn a_node_not_heard_from_lately_is_no_older_node_though_its_row_remains(h: &dyn Harness) {
+    let c = h.coordinator();
+    let key = registered(h).await;
+    c.announce(
+        &node("crashed"),
+        Versions {
+            format: 1,
+            protocol: 1,
+        },
+    )
+    .await
+    .unwrap();
+    h.pass(&key, ANNOUNCED_WITHIN * 2).await;
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+    // Its row is still the oldest's, for the format's sake.
+    assert_eq!(c.oldest().await.unwrap().unwrap().protocol, 1);
+    // Heard from again, it counts again.
+    c.announce(
+        &node("crashed"),
+        Versions {
+            format: 1,
+            protocol: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap().is_some());
+}
+
+async fn a_node_rolled_back_to_an_older_release_counts_as_old_again(h: &dyn Harness) {
+    let c = h.coordinator();
+    let at = |protocol| Versions {
+        format: 1,
+        protocol,
+    };
+    let n = node("n");
+    c.announce(&n, at(2)).await.unwrap();
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+    // The same name, announced by the release before.
+    c.announce(&n, at(1)).await.unwrap();
+    let found = c.older_node(2, ANNOUNCED_WITHIN).await.unwrap().unwrap();
+    assert_eq!(found.node, n);
+    // And forward again.
+    c.announce(&n, at(2)).await.unwrap();
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+}
+
+async fn the_older_node_named_is_the_one_seen_most_lately(h: &dyn Harness) {
+    let c = h.coordinator();
+    let key = registered(h).await;
+    let at = Versions {
+        format: 1,
+        protocol: 1,
+    };
+    let (first, second) = (node("first"), node("second"));
+    c.announce(&first, at).await.unwrap();
+    h.pass(&key, Duration::from_secs(10)).await;
+    c.announce(&second, at).await.unwrap();
+    let found = c.older_node(2, ANNOUNCED_WITHIN).await.unwrap().unwrap();
+    assert_eq!(found.node, second);
+}
+
+/// DW-672: a commit that takes a backup up is a restore, and says so, so
+/// that the restores a partition has had are every way its content goes
+/// back.
+async fn a_commit_that_adopts_a_backup_without_being_a_restore_is_refused(h: &dyn Harness) {
+    let key = registered(h).await;
+    let c = h.coordinator();
+    let (held, _) = lease(h, &key, &node("a")).await;
+    let to_be = adoption(2);
+    assert!(c
+        .adopt_on_commit(&key, held.generation, &to_be)
+        .await
+        .unwrap());
+    let bare = Commit {
+        adopting: Some(to_be.lineage),
+        ..commit(1, "m1")
+    };
+    assert!(matches!(
+        c.commit(&held, bare).await,
+        Err(CoordinatorError::Unrestored(_))
+    ));
+    // Nothing was made, and the noted adoption stands for the restore.
+    assert_eq!(
+        c.committed(&key).await.unwrap().unwrap().log_position,
+        LogPosition(0)
+    );
+    let restoring = adopting_commit(1, "m1", to_be.lineage);
+    assert_eq!(c.commit(&held, restoring).await.unwrap().epoch.restores, 1);
+}
+
 async fn ping_succeeds(h: &dyn Harness) {
     h.coordinator().ping().await.unwrap();
 }
@@ -3572,6 +3694,11 @@ conformance! {
     a_partition_made_again_keeps_its_history_while_the_old_is_forgotten,
     a_restore_asked_for_again_after_its_record_lapsed_is_recorded_again,
     a_restore_commit_counts_one_restore_and_no_other_commit_does,
+    a_commit_that_adopts_a_backup_without_being_a_restore_is_refused,
+    a_live_node_of_an_older_protocol_is_found_and_no_other_is,
+    a_node_not_heard_from_lately_is_no_older_node_though_its_row_remains,
+    a_node_rolled_back_to_an_older_release_counts_as_old_again,
+    the_older_node_named_is_the_one_seen_most_lately,
     a_partition_made_again_counts_restores_from_nothing_under_one_era,
     a_restore_is_recorded_with_its_commit_for_a_day_and_for_its_incarnation,
     restores_a_day_old_are_forgotten_whether_or_not_their_partition_is_kept_up,

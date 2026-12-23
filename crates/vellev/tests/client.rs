@@ -1021,6 +1021,17 @@ mod releasing {
             self.inner.oldest().await
         }
 
+        async fn older_node(
+            &self,
+
+            protocol: u16,
+
+            seen_within: std::time::Duration,
+        ) -> vellev_storage::coordinator::Result<Option<vellev_storage::coordinator::OlderNode>>
+        {
+            self.inner.older_node(protocol, seen_within).await
+        }
+
         async fn format(&self) -> Result<u16> {
             self.inner.format().await
         }

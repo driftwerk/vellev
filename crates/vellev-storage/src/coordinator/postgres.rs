@@ -14,7 +14,7 @@ use super::{
     base_decision, checked_hold, checked_note, checked_ship_base, checked_ttl, checked_window,
     hold_decision, past_shipped, same_incarnation, Acquired, Adoption, Cleaned, ClusterId, Commit,
     Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten, Generation, Identity,
-    Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, PartitionKey, Point,
+    Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, OlderNode, PartitionKey, Point,
     PurgeClaim, Purges, Removed, Restore, RestorePoint, Restored, Result, Ship, ShipBase,
     ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
 };
@@ -1130,6 +1130,9 @@ impl Coordinator for PostgresCoordinator {
     }
 
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed> {
+        if commit.adopting.is_some() && commit.restore.is_none() {
+            return Err(CoordinatorError::Unrestored(lease.key.tenant.clone()));
+        }
         // A commit that says it adopts goes straight to the row, held, to
         // be made with what is noted there or refused.
         let done = match commit.adopting {
@@ -1691,6 +1694,26 @@ impl Coordinator for PostgresCoordinator {
             })),
             _ => Ok(None),
         }
+    }
+
+    async fn older_node(&self, protocol: u16, seen_within: Duration) -> Result<Option<OlderNode>> {
+        let row: Option<(String, i32, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT node, protocol, seen_at FROM vellev.nodes
+             WHERE protocol < $1 AND seen_at >= now() - make_interval(secs => $2)
+             ORDER BY seen_at DESC, node LIMIT 1",
+        )
+        .bind(i32::from(protocol))
+        .bind(seen_within.as_secs_f64())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(node, protocol, seen_at)| {
+            Ok(OlderNode {
+                node: NodeId::from(node),
+                protocol: version(protocol)?,
+                seen_at,
+            })
+        })
+        .transpose()
     }
 
     async fn format(&self) -> Result<u16> {

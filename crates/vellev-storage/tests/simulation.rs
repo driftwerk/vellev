@@ -965,6 +965,14 @@ impl Coordinator for StaleView {
     async fn oldest(&self) -> Result<Option<Versions>, CoordinatorError> {
         self.inner.oldest().await
     }
+
+    async fn older_node(
+        &self,
+        protocol: u16,
+        seen_within: std::time::Duration,
+    ) -> vellev_storage::coordinator::Result<Option<vellev_storage::coordinator::OlderNode>> {
+        self.inner.older_node(protocol, seen_within).await
+    }
     async fn format(&self) -> Result<u16, CoordinatorError> {
         self.inner.format().await
     }
@@ -1518,6 +1526,14 @@ impl Coordinator for SimCoordinator {
     }
     async fn oldest(&self) -> Result<Option<Versions>, CoordinatorError> {
         self.clean.oldest().await
+    }
+
+    async fn older_node(
+        &self,
+        protocol: u16,
+        seen_within: std::time::Duration,
+    ) -> vellev_storage::coordinator::Result<Option<vellev_storage::coordinator::OlderNode>> {
+        self.clean.older_node(protocol, seen_within).await
     }
     async fn format(&self) -> Result<u16, CoordinatorError> {
         self.clean.format().await

@@ -15,9 +15,9 @@ use super::{
     base_decision, checked_hold, checked_note, checked_ship_base, checked_ttl, checked_window,
     hold_decision, past_shipped, same_incarnation, window_start, Acquired, Adoption, Cleaned,
     ClusterId, Commit, Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten, Generation,
-    Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, PartitionKey, Point,
-    PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, Ship, ShipBase, ShipFacts,
-    Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
+    Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, OlderNode,
+    PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, Ship,
+    ShipBase, ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
 };
 
 pub trait Clock: fmt::Debug + Send + Sync {
@@ -168,7 +168,7 @@ pub struct MemoryCoordinator {
     clock: Arc<dyn Clock>,
     generations: AtomicU64,
     rows: Mutex<HashMap<PartitionKey, Row>>,
-    nodes: Mutex<HashMap<NodeId, Versions>>,
+    nodes: Mutex<HashMap<NodeId, (Versions, DateTime<Utc>)>>,
     format: Mutex<u16>,
     keys: Mutex<Vec<(TenantId, KeyHash, TenantKey)>>,
     purges: Mutex<HashMap<TenantId, Purge>>,
@@ -473,6 +473,9 @@ impl Coordinator for MemoryCoordinator {
     }
 
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed> {
+        if commit.adopting.is_some() && commit.restore.is_none() {
+            return Err(CoordinatorError::Unrestored(lease.key.tenant.clone()));
+        }
         let now = self.now();
         let tenant = &lease.key.tenant;
         let mut rows = self.rows.lock().expect("coordinator lock");
@@ -799,7 +802,7 @@ impl Coordinator for MemoryCoordinator {
 
     async fn announce(&self, node: &NodeId, versions: Versions) -> Result<u16> {
         let mut nodes = self.nodes.lock().expect("coordinator lock");
-        nodes.insert(node.clone(), versions);
+        nodes.insert(node.clone(), (versions, self.now()));
         Ok(*self.format.lock().expect("coordinator lock"))
     }
 
@@ -814,8 +817,26 @@ impl Coordinator for MemoryCoordinator {
             .lock()
             .expect("coordinator lock")
             .values()
-            .copied()
+            .map(|(versions, _)| *versions)
             .reduce(Versions::least))
+    }
+
+    async fn older_node(&self, protocol: u16, seen_within: Duration) -> Result<Option<OlderNode>> {
+        let since = chrono::Duration::from_std(seen_within)
+            .ok()
+            .and_then(|within| self.now().checked_sub_signed(within));
+        let nodes = self.nodes.lock().expect("coordinator lock");
+        Ok(nodes
+            .iter()
+            .filter(|(_, (versions, seen))| {
+                versions.protocol < protocol && since.map_or(true, |since| *seen >= since)
+            })
+            .max_by_key(|(_, (_, seen))| *seen)
+            .map(|(node, (versions, seen))| OlderNode {
+                node: node.clone(),
+                protocol: versions.protocol,
+                seen_at: *seen,
+            }))
     }
 
     async fn format(&self) -> Result<u16> {
@@ -825,7 +846,7 @@ impl Coordinator for MemoryCoordinator {
     async fn raise_format(&self, format: u16) -> Result<u16> {
         let nodes = self.nodes.lock().expect("coordinator lock");
         let mut current = self.format.lock().expect("coordinator lock");
-        if *current < format && nodes.values().all(|node| node.format >= format) {
+        if *current < format && nodes.values().all(|(node, _)| node.format >= format) {
             *current = format;
         }
         Ok(*current)
