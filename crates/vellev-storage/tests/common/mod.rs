@@ -687,6 +687,14 @@ impl Coordinator for Unreliable {
         self.inner.restore_window(tenant).await
     }
 
+    async fn backup_ages(
+        &self,
+        worst: usize,
+        overdue_over: Duration,
+    ) -> Result<vellev_storage::coordinator::BackupAges, CoordinatorError> {
+        self.inner.backup_ages(worst, overdue_over).await
+    }
+
     async fn purges(
         &self,
         due: Duration,

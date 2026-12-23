@@ -117,6 +117,40 @@ What follows for operators:
   safe. A client that keeps retrying a restore that keeps failing leaves a
   tenant's worth of such copies each time.
 
+## Alerting on backups
+
+A backup that has not been made is found by `vellev_backups_overdue`, not
+by a failed backup: a node that is down, a tenant no node serves, or a
+claim nothing takes leaves no failure to count. These are the rules for
+the infra repo, which owns the alerts, and the numbers they stand on:
+
+- **Overdue.** `max(vellev_backups_overdue) > 0` for 10 minutes. It counts
+  every tenant that holds data and has gone over twice
+  `VELLEV_BACKUP_EVERY_SECS` without a backup (30 minutes at the 15 minutes
+  this is to be run at), whichever node is scraped: every node reads the
+  cluster's, so the maximum over the nodes is the one to take, and a node
+  that has not run a pass yet has no series and says nothing. Which tenants
+  is in `vellev_backup_age_seconds{tenant}`, the 20 longest only.
+  A tenant never backed up is counted from the first commit the
+  coordinator still keeps, and commits older than the tenant's restore
+  window are forgotten bar one: with a restore window shorter than twice
+  the interval, such a tenant's time stops growing short of overdue and
+  it is not counted. The default window is far longer.
+- **Gone quiet.** `absent(vellev_backups_overdue)` for an hour on a cluster
+  that backs up, as no node is running the loop or none can read the
+  coordinator; `increase(vellev_backup_failures_total{stage="ages"}[1h]) > 0`
+  says it is the second.
+- **Failing.** `increase(vellev_backup_failures_total[1h]) > 0` is a
+  warning, not a page: `claim` is the coordinator, `backup` is the backup
+  store or a tenant's own, `prune` leaves old backups and costs only space.
+- **Slow.** `vellev_backup_pass_seconds` over half of
+  `VELLEV_BACKUP_EVERY_SECS` means tenants are no longer backed up as often
+  as that: the pass is behind, and backups it makes late are made later
+  still. `vellev_backup_longest_seconds` says whether it is one tenant. A
+  backup claim is held for `VELLEV_BACKUP_CLAIM_SECS`, which must be less
+  than the interval (`VELLEV_BACKUP_CLAIM_SECS=660` is to ship in the same
+  deploy as `VELLEV_BACKUP_EVERY_SECS=900`).
+
 ## Clocks
 
 Three clocks matter, and nothing checks that they agree:
