@@ -1404,6 +1404,50 @@ mod tests {
         assert!(error.contains("1 MiB"), "{error}");
     }
 
+    /// A longer back-off is not cut short by a shorter one after it.
+    #[test]
+    fn a_back_off_is_not_cut_short_by_a_shorter_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(dir.path().to_path_buf(), CacheMax::Bytes(100), 100);
+        budget.back_off_for(50, Duration::from_secs(30));
+        budget.back_off_for(0, Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(budget.backed_off(60), "the long back-off was replaced");
+        assert!(
+            !budget.backed_off(10),
+            "and the small one was not meant to be stopped"
+        );
+    }
+
+    /// Until the folder has been walked once, a write does not wait on the
+    /// walk for more than a moment: a node restarted over a large cache is
+    /// not stalled by it, its copies are skipped until the walk has ended.
+    #[tokio::test]
+    async fn before_the_first_walk_ends_a_write_does_not_wait_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Arc::new(Budget::new(
+            dir.path().to_path_buf(),
+            CacheMax::Bytes(100_000),
+            100_000,
+        ));
+        let _walking = budget.passing.clone().lock_owned().await;
+        let began = Instant::now();
+        let room = budget.room_for(10, None).await;
+        assert!(room.is_none());
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+        let began = Instant::now();
+        budget.settle().await;
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
     #[test]
     fn the_setting_is_bytes_a_size_or_a_share_and_never_unlimited() {
         assert_eq!(CacheMax::parse("50%"), Ok(CacheMax::Share(50.0)));
