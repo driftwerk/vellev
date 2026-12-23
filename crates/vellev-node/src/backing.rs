@@ -2530,7 +2530,11 @@ mod tests {
         let store = claim.deleting_through(in_memory());
         store.delete("a-file").await.unwrap();
         claim.let_go(false).await;
-        assert_eq!(released(&releasing), 0, "a claim let go is not released twice");
+        assert_eq!(
+            released(&releasing),
+            0,
+            "a claim let go is not released twice"
+        );
     }
 
     /// A claim to purge answers only for the deletes sent through
