@@ -93,20 +93,24 @@ async fn phase(
 ) -> Result<Row> {
     let Shape { size, count, reps } = shape;
     let stop = Arc::new(AtomicBool::new(false));
-    // Batches written and embedded, over the whole phase.
+    // Objects written and embedded, over the whole phase, and how many
+    // writers have had a first batch embedded.
     let done = Arc::new(AtomicU64::new(0));
+    let primed = Arc::new(AtomicU64::new(0));
     let texts: Arc<Vec<String>> =
         Arc::new(queries.iter().map(|query| query.text.clone()).collect());
     let tasks: Vec<_> = (0..writers)
         .map(|_| {
-            let (engine, stop, done, texts, ids) = (
+            let (engine, stop, done, primed, texts, ids) = (
                 engine.clone(),
                 stop.clone(),
                 done.clone(),
+                primed.clone(),
                 texts.clone(),
                 ids.clone(),
             );
             tokio::spawn(async move {
+                let mut first_batch = true;
                 while !stop.load(Ordering::Relaxed) {
                     // Every object new, and its text its own: an upsert of
                     // what is stored is answered `unchanged` and embeds
@@ -120,6 +124,9 @@ async fn phase(
                         .collect();
                     engine.write_memories(&batch).await?;
                     done.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    if std::mem::take(&mut first_batch) {
+                        primed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 eyre::Ok(())
             })
@@ -128,22 +135,27 @@ async fn phase(
     // The bursts begin once every writer has had a batch embedded: from
     // then each has the next in flight back to back, so the node embeds
     // throughout, whatever the length of the bursts. A writer that failed
-    // before that ends the wait, and its error is the phase's.
-    let primed = Instant::now();
-    while done.load(Ordering::Relaxed) < (writers * WRITE_BATCH) as u64
-        && !tasks.iter().any(|task| task.is_finished())
-    {
-        ensure!(
-            primed.elapsed() < PRIME_WITHIN,
-            "{label}, bursts of {size}: no writer had a batch embedded within {PRIME_WITHIN:?}: the node is not embedding, and the numbers would be idle ones"
-        );
+    // before that ends the wait, and so does the time allowed; the writers
+    // are stopped and joined below in every case.
+    let waiting = Instant::now();
+    let mut unprimed = None;
+    while primed.load(Ordering::Relaxed) < writers as u64 {
+        if tasks.iter().any(|task| task.is_finished()) {
+            unprimed = Some(eyre::eyre!("a writer stopped before the bursts began"));
+            break;
+        }
+        if waiting.elapsed() >= PRIME_WITHIN {
+            unprimed = Some(eyre::eyre!(
+                "not every writer had a batch embedded within {PRIME_WITHIN:?}: the node is not embedding, and the numbers would be idle ones"
+            ));
+            break;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let before = done.load(Ordering::Relaxed);
-    let burst = if tasks.iter().any(|task| task.is_finished()) && writers > 0 {
-        Err(eyre::eyre!("a writer stopped before the bursts began"))
-    } else {
-        hybrid_burst(engine.as_ref(), queries, size, count, reps).await
+    let burst = match unprimed {
+        Some(error) => Err(error),
+        None => hybrid_burst(engine.as_ref(), queries, size, count, reps).await,
     };
     let written = done.load(Ordering::Relaxed) - before;
     stop.store(true, Ordering::Relaxed);
@@ -157,12 +169,22 @@ async fn phase(
             Err(error) => writer_errors.push(format!("a writer panicked: {error}")),
         }
     }
+    // The bursts' error comes first, with the writers' beside it.
+    let (burst, refused, asked) = match burst {
+        Ok(done) => done,
+        Err(error) => {
+            let error = error.wrap_err(format!("{label}, bursts of {size}"));
+            return Err(match writer_errors.is_empty() {
+                true => error,
+                false => error.wrap_err(format!("and the writers: {}", writer_errors.join("; "))),
+            });
+        }
+    };
     ensure!(
         writer_errors.is_empty(),
         "{label}, bursts of {size}: {}",
         writer_errors.join("; ")
     );
-    let (burst, refused, asked) = burst.wrap_err_with(|| format!("{label}, bursts of {size}"))?;
     Ok(Row {
         label: label.into(),
         size,
