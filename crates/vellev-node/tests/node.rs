@@ -11807,7 +11807,7 @@ async fn written_acme(node: &Node) -> Arc<Tenant> {
 fn acme_key() -> PartitionKey {
     PartitionKey {
         tenant: tenant("acme"),
-        partition: vellev_storage::coordinator::Partition(0),
+        partition: vellev_core::Partition(0),
     }
 }
 
@@ -11904,7 +11904,7 @@ async fn nothing_ships_while_a_node_of_a_release_before_the_guards_is_registered
     let backup = Flaky::new();
     let node = shipping_node(&cluster, backup.clone(), true);
     written_acme(&node).await;
-    let old = vellev_storage::coordinator::NodeId::generate("old");
+    let old = vellev_core::NodeId::generate("old");
     cluster
         .coordinator
         .announce(
