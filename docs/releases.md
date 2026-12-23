@@ -535,9 +535,11 @@ A node of an earlier release does not know the flag and exits with status
   rest together, one of fewer rows than `flush_rows` counting as that many.
   A large tenant has merges write far less, and can have more segments for a
   search to visit. A segment half dead is still rewritten on its own.
-- **`vellev_merges_skipped_total{reason="over_cap"}` and
-  `vellev_merge_reckoning_over_plan_total` are new**, for a cap on what a
-  merge's build may hold, which nothing sets yet.
+- **`vellev_merges_skipped_total{reason="over_cap"}` is new**, for a cap on
+  what a merge's build may hold, which nothing sets yet. So is
+  `vellev_merge_reckoning_over_plan_total`, which counts, cap or none, a
+  merge that gathers over 2.6 times what was planned for it, and logs it as
+  an error.
 - **A tenant's flushes no longer wait behind its merges.** They run on a
   task of their own, so a flush due while the tenant's merge builds
   commits in a flush's own time, where it waited for the build. A merge
