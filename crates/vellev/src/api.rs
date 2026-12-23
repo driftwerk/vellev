@@ -12,9 +12,9 @@ use serde_json::Value as Document;
 use vellev_api::{
     After, Backup, Backups, Batch, Bounded, Change, Changes, Code, Collections, Consistency,
     Content, Counted, Counting, Described as CollectionDescribed, Failure, Found, Hybrid,
-    IssuedKey, Keyword, Limits, Missing, Nearest, Objects, OnlyIf, Outcome, Page, RestorePoint,
-    RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Stored, TenantKey, TenantKeys,
-    TenantPage, Tenants, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
+    IssuedKey, Keyword, Limits, Missing, Nearest, ObjectQuery, Objects, OnlyIf, Outcome, Page,
+    RestorePoint, RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Stored, TenantKey,
+    TenantKeys, TenantPage, Tenants, VectorFormat, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
 };
 use vellev_core::{
     Collection, CollectionName, Object, ObjectId, Property, RequestId, TenantId, Version,
@@ -231,13 +231,36 @@ impl<S: Send + Sync> FromRequestParts<S> for Fresh {
 /// `object` as it is answered, with its vector if `vectors` and its
 /// `version` either way: what found the object says it is, of the vector
 /// stored, which a row in a segment keeps apart from the object.
-fn stored(object: &Object, vector: Option<&[f32]>, vectors: bool, version: Version) -> Stored {
-    Stored::new(
-        object.id,
-        object.properties_json(),
-        vector.filter(|_| vectors).map(<[f32]>::to_vec),
-        version,
-    )
+fn stored(object: &Object, vector: Option<&[f32]>, carry: Carry, version: Version) -> Stored {
+    let (id, properties) = (object.id, object.properties_json());
+    match (carry, vector) {
+        (Carry::Json, Some(vector)) => Stored::new(id, properties, Some(vector.to_vec()), version),
+        (Carry::Base64, Some(vector)) => Stored::new(id, properties, None, version)
+            .with_vector_base64(vellev_api::wire::encode(vector)),
+        _ => Stored::new(id, properties, None, version),
+    }
+}
+
+/// How an answer carries the vector of each object it holds, if it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carry {
+    No,
+    Json,
+    Base64,
+}
+
+impl Carry {
+    /// What a request asks: no vector unless `vectors`, then the array
+    /// unless it asks for base64.
+    fn asked(vectors: bool, format: Option<VectorFormat>) -> Self {
+        match (vectors, format.unwrap_or_default()) {
+            (false, _) => Carry::No,
+            (true, VectorFormat::Json) => Carry::Json,
+            (true, VectorFormat::Base64) => Carry::Base64,
+            // A format a later release adds: this one answers as it always did.
+            (true, _) => Carry::Json,
+        }
+    }
 }
 
 fn written(receipt: Receipt) -> Written {
@@ -894,7 +917,7 @@ pub async fn add_property(
 #[utoipa::path(
     get,
     path = "/v1/tenants/{tenant}/collections/{collection}/objects/{id}",
-    params(ReadHeaders, ("tenant" = TenantId, Path,), ("collection" = CollectionName, Path,), ("id" = ObjectId, Path,)),
+    params(ReadHeaders, ObjectQuery, ("tenant" = TenantId, Path,), ("collection" = CollectionName, Path,), ("id" = ObjectId, Path,)),
     responses((status = OK, body = Stored), (status = "4XX", body = Failure),
         (status = "5XX", body = Failure)
     )
@@ -904,7 +927,9 @@ pub async fn object(
     Named((tenant, collection, id)): Named<(TenantId, CollectionName, ObjectId)>,
     Fresh(fresh): Fresh,
     viewer: Viewer,
+    Asked(query): Asked<ObjectQuery>,
 ) -> Answer<Stored> {
+    let carry = Carry::asked(true, query.vector_format);
     let tenant = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
     tenant
         .read(|state| {
@@ -912,7 +937,7 @@ pub async fn object(
             let found = state
                 .get(&collection, id)
                 .filter(|found| viewer.sees(&schema, found.object))
-                .map(|found| stored(found.object, found.vector, true, found.version()));
+                .map(|found| stored(found.object, found.vector, carry, found.version()));
             found.ok_or_else(|| {
                 ApiError::not_found(
                     Missing::Object,
@@ -1025,7 +1050,7 @@ pub async fn delete_object(
     write(&app, &tenant, request, vec![delete]).await
 }
 
-fn hit(hit: Hit<'_>, vectors: bool) -> Found {
+fn hit(hit: Hit<'_>, vectors: Carry) -> Found {
     let version = hit.version();
     let mut found = Found::new(stored(hit.object, Some(hit.vector), vectors, version));
     found.distance = Some(hit.distance);
@@ -1033,14 +1058,14 @@ fn hit(hit: Hit<'_>, vectors: bool) -> Found {
     found
 }
 
-fn scored(scored: Scored<'_>, vectors: bool) -> Found {
+fn scored(scored: Scored<'_>, vectors: Carry) -> Found {
     let version = scored.version();
     let mut found = Found::new(stored(scored.object, scored.vector, vectors, version));
     found.keyword = Some(scored.score);
     found
 }
 
-fn fused(fused: Fused<'_>, vectors: bool) -> Found {
+fn fused(fused: Fused<'_>, vectors: Carry) -> Found {
     let version = fused.version();
     let mut found = Found::new(stored(fused.object, fused.vector, vectors, version));
     found.score = Some(fused.score);
@@ -1068,6 +1093,7 @@ pub async fn nearest(
     Body(asked): Body<Nearest>,
 ) -> Answer<Results> {
     let limit = app.limit(asked.limit)?;
+    let carry = Carry::asked(asked.vectors, asked.vector_format);
     let oversample = app.oversample(asked.oversample)?;
     let reader = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
     let vector = match (asked.vector, &asked.text) {
@@ -1109,10 +1135,7 @@ pub async fn nearest(
                         .map(|found| (found.object.id, found.distance))
                         .collect::<Vec<_>>()
                 });
-            let results: Vec<_> = hits
-                .into_iter()
-                .map(|found| hit(found, asked.vectors))
-                .collect();
+            let results: Vec<_> = hits.into_iter().map(|found| hit(found, carry)).collect();
             let drawn = returned.map(|returned| Drawn {
                 vector,
                 filter,
@@ -1152,6 +1175,7 @@ pub async fn keyword(
     Body(asked): Body<Keyword>,
 ) -> Answer<Results> {
     let limit = app.limit(asked.limit)?;
+    let carry = Carry::asked(asked.vectors, asked.vector_format);
     let reader = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
     let results = read(&app, &tenant, reader, move |state, work, _split| {
         let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
@@ -1164,7 +1188,7 @@ pub async fn keyword(
         let found = state.keyword_counted(&collection, &query, work)?;
         Ok(found
             .into_iter()
-            .map(|found| scored(found, asked.vectors))
+            .map(|found| scored(found, carry))
             .collect())
     })
     .await?;
@@ -1191,6 +1215,7 @@ pub async fn hybrid(
     Body(asked): Body<Hybrid>,
 ) -> Answer<Results> {
     let limit = app.limit(asked.limit)?;
+    let carry = Carry::asked(asked.vectors, asked.vector_format);
     let candidates = app.candidates(asked.candidates)?;
     let oversample = app.hybrid_oversample(asked.oversample, limit)?;
     let alpha = asked.alpha.unwrap_or(DEFAULT_ALPHA);
@@ -1244,10 +1269,7 @@ pub async fn hybrid(
                 split,
             };
             let (found, leg) = state.hybrid_with_leg(&collection, &query, work)?;
-            let results: Vec<_> = found
-                .into_iter()
-                .map(|found| fused(found, asked.vectors))
-                .collect();
+            let results: Vec<_> = found.into_iter().map(|found| fused(found, carry)).collect();
             // The vector leg is what a sampler measures the recall of, not
             // the fused answer: the leg's own list, and the pool it offered
             // for fusing as the limit of the exact scan to compare it to.
@@ -1298,6 +1320,7 @@ pub async fn list(
     Body(page): Body<Page>,
 ) -> Answer<Objects> {
     let limit = app.limit(page.limit)?;
+    let carry = Carry::asked(page.vectors, page.vector_format);
     let reader = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
     read(&app, &tenant, reader, move |state, _work, _split| {
         let filter = viewer.narrowed(&schema(state, &collection)?, page.filter);
@@ -1306,7 +1329,7 @@ pub async fn list(
         let objects = found
             .into_iter()
             .take(limit)
-            .map(|found| stored(found.object, found.vector, page.vectors, found.version()))
+            .map(|found| stored(found.object, found.vector, carry, found.version()))
             .collect();
         Ok(Json(Objects::new(objects, next)))
     })

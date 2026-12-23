@@ -1788,6 +1788,7 @@ async fn a_failure_says_what_was_asked_too_much_of_or_is_missing_and_any_key_lea
             "restore_window_secs": 10 * 366 * 24 * 60 * 60,
             "deleted": 8_192,
             "reads_at_once": READS,
+            "vector_base64": true,
         })
     );
     assert_eq!(limits.max(Bounded::Deleted), Some(8_192));

@@ -267,6 +267,20 @@ impl App {
         self.measuring(memory)
     }
 
+    /// Report what the cache's size limit has done, as `stats` says: none
+    /// where it says none. The node passes [`crate::metrics::node_cache_stats`],
+    /// which says zeros until its cache is made.
+    pub fn counting_cache(
+        self,
+        stats: impl Fn() -> Option<vellev_storage::budget::CacheStats> + Send + Sync + 'static,
+    ) -> Self {
+        let memory = Sources {
+            cache_stats: Some(crate::metrics::CacheStatsSource::new(stats)),
+            ..self.memory.clone()
+        };
+        self.measuring(memory)
+    }
+
     /// Sample a share of the vector searches for their recall: see
     /// [`crate::sampler`].
     pub fn sampling(self, sampler: crate::sampler::Sampler) -> Self {
@@ -359,6 +373,7 @@ impl App {
         allowed.restore_window_secs = MAX_RESTORE_WINDOW.as_secs();
         allowed.deleted = DELETED_AT_MOST as u64;
         allowed.reads_at_once = self.reading.most() as u64;
+        allowed.vector_base64 = true;
         allowed
     }
 

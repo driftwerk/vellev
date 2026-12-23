@@ -466,13 +466,21 @@ impl Spill {
         // given the lock, and the shared one is then not had. The file is
         // then one any evictor may take as it may any nobody maps, and what
         // needs it reads it from the store.
-        if let Some(file) = &self.file {
-            if let Err(error) = file.try_lock_shared() {
-                tracing::debug!(%error, "a spill is taken up without its lock lowered");
-            }
-        }
+        let lowered = self
+            .file
+            .as_ref()
+            .map(|file| file.try_lock_shared().is_ok());
         std::fs::rename(from, path)?;
         name.given_up();
+        // The sweep may have asked for the lock in the gap of the conversion,
+        // and been given it: it has let go by now, as it finds the file is no
+        // spill's name any more, and the lock is taken again.
+        if lowered == Some(false) {
+            let again = self.file.as_ref().map(|file| file.try_lock_shared());
+            if let Some(Err(error)) = again {
+                tracing::warn!(%error, "a spill taken up as an entry is not held against eviction");
+            }
+        }
         Ok(was)
     }
 }

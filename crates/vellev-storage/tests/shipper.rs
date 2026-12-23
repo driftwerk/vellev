@@ -10,7 +10,7 @@ use vellev_storage::chain;
 use vellev_storage::coordinator::{ClusterId, Lineage, ShipBase};
 use vellev_storage::format::{decode_head, Head as Stored};
 use vellev_storage::link::{self, Body, Header, Link, Timeline};
-use vellev_storage::shipper::{Batch, Idle, Shipper, Stall};
+use vellev_storage::shipper::{replay_in_place, replay_start, Batch, Begin, Idle, Shipper, Stall};
 use vellev_storage::Transfers;
 
 fn lineage() -> Lineage {
@@ -2382,4 +2382,255 @@ async fn a_checkpoint_file_that_is_not_a_whole_frame_is_never_linked_over() {
         );
         drop(base);
     }
+}
+
+// ---- Beginning shipping (DW-668): the hold, then a base, recorded --------
+
+async fn begin(shipper: &Shipper, cluster: &Cluster) -> Begin {
+    let now = cluster.committed().await.incarnation;
+    shipper.begin(now).await.unwrap()
+}
+
+#[tokio::test]
+async fn beginning_holds_the_rows_then_bases_at_the_newest_checkpoint_and_the_run_ships_on_from_it()
+{
+    let (cluster, _writer) = written().await;
+    let (at, checkpoint) = newest_checkpoint(&cluster).await;
+    let shipper = shipper_of(&cluster, &a_backup());
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!((shipping.hold_from, shipping.base.clone()), (None, None));
+
+    let begun = begin(&shipper, &cluster).await;
+    let base = ShipBase {
+        position: at,
+        checkpoint,
+        checkpoint_at: at,
+    };
+    assert_eq!(begun, Begin::Based(base.clone()));
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(shipping.base, Some(base.clone()));
+    assert_eq!(shipping.cap, Some(at), "held at the checkpoint found");
+    assert!(shipping.hold_from.is_some_and(|from| from <= at));
+
+    // And the run ships from it, to a chain a restore can walk.
+    let committed = cluster.committed().await;
+    let batch = ship(&shipper, &cluster, 100).await;
+    assert_eq!(
+        batch,
+        Batch::Shipped {
+            through: Some(committed.log_position),
+            stalled: None
+        }
+    );
+}
+
+#[tokio::test]
+async fn beginning_again_or_from_two_shippers_at_once_gives_the_one_base() {
+    let (cluster, _writer) = written().await;
+    let (one, other) = (
+        shipper_of(&cluster, &a_backup()),
+        shipper_of(&cluster, &a_backup()),
+    );
+    let now = cluster.committed().await.incarnation;
+    let (a, b) = tokio::join!(one.begin(now), other.begin(now));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let based = |begun: &Begin| match begun {
+        Begin::Based(base) | Begin::Already(base) => base.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(based(&a), based(&b), "{a:?} {b:?}");
+    let again = begin(&one, &cluster).await;
+    assert_eq!(again, Begin::Already(based(&a)));
+}
+
+#[tokio::test]
+async fn a_partition_with_no_checkpoint_is_held_and_waits_for_a_flush() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![create("notes"), upsert("notes", 1, 1)])
+        .await
+        .unwrap();
+    let shipper = shipper_of(&cluster, &a_backup());
+    assert_eq!(begin(&shipper, &cluster).await, Begin::NeedsFlush);
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(shipping.base, None);
+    assert_eq!(
+        shipping.cap,
+        Some(LogPosition(0)),
+        "held with no checkpoint"
+    );
+    assert!(shipping.hold_from.is_some());
+
+    writer.flush().await.unwrap();
+    let begun = begin(&shipper, &cluster).await;
+    let (at, _) = newest_checkpoint(&cluster).await;
+    assert!(
+        matches!(&begun, Begin::Based(base) if base.checkpoint_at == at),
+        "{begun:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_checkpoint_whose_manifest_is_gone_is_skipped_but_one_that_cannot_be_read_ends_the_attempt(
+) {
+    let (cluster, writer) = written().await;
+    let (first_at, first) = newest_checkpoint(&cluster).await;
+    // Held at the first checkpoint, then a newer one is made.
+    let holder = shipper_of(&cluster, &a_backup());
+    let now = cluster.committed().await.incarnation;
+    cluster
+        .coordinator
+        .hold_for_shipping(&cluster.key, now, first_at)
+        .await
+        .unwrap();
+    writer.commit(vec![upsert("notes", 5, 5)]).await.unwrap();
+    writer.flush().await.unwrap();
+    let (second_at, second) = newest_checkpoint(&cluster).await;
+    assert!(second_at > first_at);
+
+    // The newer manifest cannot be read: the attempt ends, nothing based.
+    let unreadable: Arc<dyn Blobs> = Arc::new(Unreadable {
+        inner: cluster.blobs.clone(),
+        failing: Box::leak(second.0.clone().into_boxed_str()),
+    });
+    let failing = Shipper::new(
+        unreadable,
+        a_backup(),
+        cluster.coordinator.clone(),
+        cluster.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    let failed = failing.begin(now).await;
+    assert!(
+        matches!(failed, Err(StorageError::Blob { .. })),
+        "{failed:?}"
+    );
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(shipping.base, None, "no base recorded on a failed read");
+    assert_eq!(
+        shipping.cap,
+        Some(first_at),
+        "held at the newest checkpoint when it began, though no base was recorded"
+    );
+
+    // Gone, as a clean deletes it: the one before is used.
+    cluster.blobs.delete(&second.0).await.unwrap();
+    let begun = holder.begin(now).await.unwrap();
+    assert_eq!(
+        begun,
+        Begin::Based(ShipBase {
+            position: first_at,
+            checkpoint: first,
+            checkpoint_at: first_at,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_run_that_replays_logs_starts_at_the_first_it_replays() {
+    let manifest = |replay: Vec<String>, replay_after: u64| vellev_storage::format::Manifest {
+        position: LogPosition(20),
+        prev: None,
+        next_collection_id: 1,
+        collections: vec![],
+        segments: vec![],
+        replay,
+        replay_after: LogPosition(replay_after),
+        answered: vec![],
+    };
+    assert_eq!(replay_start(&manifest(vec![], 0)), LogPosition(20));
+    assert!(replay_in_place(&manifest(vec![], 0)));
+    // Replaying 15 to 19 before a checkpoint at 20: in place; one short or
+    // one over, or at the end of the positions, not.
+    let logs = |n: usize| (0..n).map(|n| format!("log{n}")).collect::<Vec<_>>();
+    assert!(replay_in_place(&manifest(logs(5), 14)));
+    assert!(!replay_in_place(&manifest(logs(4), 14)));
+    assert!(!replay_in_place(&manifest(logs(6), 14)));
+    assert!(!replay_in_place(&manifest(logs(2), u64::MAX)));
+    assert_eq!(
+        replay_start(&manifest(logs(2), u64::MAX)),
+        LogPosition(u64::MAX)
+    );
+    assert_eq!(
+        replay_start(&manifest(vec!["a".into(), "b".into()], 14)),
+        LogPosition(15)
+    );
+}
+
+#[tokio::test]
+async fn a_partition_of_another_incarnation_is_left_alone() {
+    let (cluster, _writer) = written().await;
+    let shipper = shipper_of(&cluster, &a_backup());
+    let now = cluster.committed().await.incarnation;
+    let other = vellev_storage::coordinator::Incarnation(now.0 + 1);
+    let begun = shipper.begin(other).await.unwrap();
+    assert_eq!(begun, Begin::Idle(Idle::OtherIncarnation));
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(shipping.hold_from, None, "nothing taken");
+}
+
+/// A store that serves each file once and refuses it after, for the keys
+/// containing `of`.
+#[derive(Debug)]
+struct ReadOnce {
+    inner: Arc<dyn Blobs>,
+    of: &'static str,
+    read: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+#[async_trait]
+impl Blobs for ReadOnce {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if key.contains(self.of) && !self.read.lock().unwrap().insert(key.to_string()) {
+            return Err(StorageError::Blob {
+                key: key.into(),
+                source: "the store could not be reached".into(),
+            });
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn the_hold_is_taken_at_the_newest_checkpoint_before_a_base_is_chosen() {
+    let (cluster, _writer) = written().await;
+    let (at, _) = newest_checkpoint(&cluster).await;
+    let primary: Arc<dyn Blobs> = Arc::new(ReadOnce {
+        inner: cluster.blobs.clone(),
+        of: "/manifest/",
+        read: Default::default(),
+    });
+    let shipper = Shipper::new(
+        primary,
+        a_backup(),
+        cluster.coordinator.clone(),
+        cluster.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    let now = cluster.committed().await.incarnation;
+    let failed = shipper.begin(now).await;
+    assert!(
+        matches!(failed, Err(StorageError::Blob { .. })),
+        "{failed:?}"
+    );
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(shipping.base, None);
+    assert_eq!(
+        shipping.cap,
+        Some(at),
+        "held where the head's walk found it"
+    );
+    assert!(shipping.hold_from.is_some());
 }

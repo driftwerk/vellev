@@ -3,6 +3,7 @@
 mod answers;
 pub mod backups;
 pub mod blobs;
+pub mod budget;
 mod catalog;
 pub mod chain;
 mod column;
@@ -24,6 +25,7 @@ mod mutation;
 mod partition;
 pub mod prefix;
 mod published;
+pub mod restore_shipped;
 mod search;
 pub mod shipper;
 mod spill;

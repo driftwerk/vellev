@@ -366,7 +366,9 @@ async fn main() -> Result<ExitCode> {
                 .trusting(trusted)
                 .running_on(&GLOBAL);
             let app = match &config.cache_dir {
-                Some(dir) => app.watching_cache(dir),
+                Some(dir) => app
+                    .watching_cache(dir)
+                    .counting_cache(vellev::metrics::node_cache_stats),
                 None => app,
             };
             let app = match config.sampler() {

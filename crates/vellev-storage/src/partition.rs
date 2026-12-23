@@ -663,14 +663,19 @@ impl Partition {
             (Ok(None), None) => {}
         }
         let fetched = match in_place {
-            true => self.blobs.fetch_local(key).await?,
+            true => self.fetched_and_mapped(key, None).await?,
             false => None,
         };
         match fetched {
-            Some(local) => self.mapped(key, local, None).await?.read().ok_or_else(|| {
-                StorageError::corrupt(key, "as fetched to local disk it is no vectors file")
-            }),
-            None => {
+            Some(Mapped::Read(column)) => Ok(column),
+            Some(Mapped::NotWhole | Mapped::Stopped) => Err(StorageError::corrupt(
+                key,
+                "as fetched to local disk it is no vectors file",
+            )),
+            // Taken away each time it was fetched, as a cache with too
+            // little room may: read from the store into memory, slowly,
+            // and not failed as a damaged file.
+            None | Some(Mapped::Gone) => {
                 let (name, bytes) = (key.to_string(), self.blobs.get(key).await?);
                 blocking(move || Column::decode(&name, &bytes)).await?
             }
@@ -735,19 +740,20 @@ impl Partition {
                 match self.mapped(key, local, stopping).await? {
                     Mapped::Read(column) => return Ok(Some(column)),
                     Mapped::Stopped => return Err(stopped()),
-                    Mapped::NotWhole => {}
+                    Mapped::NotWhole | Mapped::Gone => {}
                 }
             }
-            match self.blobs.fetch_local(key).await? {
+            match self.fetched_and_mapped(key, stopping).await? {
                 None => Ok(None),
-                Some(local) => match self.mapped(key, local, stopping).await? {
-                    Mapped::Read(column) => Ok(Some(column)),
-                    Mapped::Stopped => Err(stopped()),
-                    Mapped::NotWhole => Err(StorageError::corrupt(
-                        key,
-                        "as fetched to local disk it is no vectors file",
-                    )),
-                },
+                Some(Mapped::Read(column)) => Ok(Some(column)),
+                Some(Mapped::Stopped) => Err(stopped()),
+                Some(Mapped::NotWhole) => Err(StorageError::corrupt(
+                    key,
+                    "as fetched to local disk it is no vectors file",
+                )),
+                // Taken away each time it was fetched: the caller reads the
+                // file as it reads one with no copy on local disk.
+                Some(Mapped::Gone) => Ok(None),
             }
         };
         match read.await {
@@ -762,6 +768,28 @@ impl Partition {
                 Err(error)
             }
         }
+    }
+
+    /// The copy of `key` fetched to local disk and read in place. A cache
+    /// with a size limit may take the copy away between its fetch and its
+    /// map, when nothing yet holds it (DW-986): it is then fetched again,
+    /// a few times, and no more, so that a file that is not whole is not
+    /// fetched for ever. `None` where nothing is fetched.
+    async fn fetched_and_mapped(
+        &self,
+        key: &str,
+        stopping: Option<&Stopping>,
+    ) -> Result<Option<Mapped>> {
+        for _ in 0..FETCHED_TAKEN_AWAY_TRIES {
+            let Some(local) = self.blobs.fetch_local(key).await? else {
+                return Ok(None);
+            };
+            match self.mapped(key, local, stopping).await? {
+                Mapped::Gone => continue,
+                mapped => return Ok(Some(mapped)),
+            }
+        }
+        Ok(Some(Mapped::Gone))
     }
 
     /// The vectors under `key` read in place from the store's copy `local`,
@@ -796,9 +824,7 @@ impl Partition {
         });
         let file = match looked_at.await {
             Ok(file) => file,
-            Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Mapped::NotWhole)
-            }
+            Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => return Ok(Mapped::Gone),
             Err(error) => return Err(unreached(error)),
         };
         let name = key.to_string();
@@ -833,6 +859,7 @@ impl Partition {
             // Given up as the merge it was summed for was stopped: the copy
             // is not found wanting.
             Ok(Err(_)) if asked.as_ref().is_some_and(Stopping::is_stopped) => Ok(Mapped::Stopped),
+            Ok(Err(error)) if column::taken_away(&error) => Ok(Mapped::Gone),
             Ok(Err(error)) => {
                 tracing::warn!(key, %error, "a vectors file on local disk is not read in place");
                 Ok(Mapped::NotWhole)
@@ -1145,11 +1172,18 @@ async fn at_once<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
         .map_err(|error| StorageError::Background(error.to_string()))
 }
 
+/// How many times a copy fetched to local disk, and taken away before it
+/// is mapped, is fetched again before the read fails.
+const FETCHED_TAKEN_AWAY_TRIES: usize = 3;
+
 /// What reading a vectors file's local copy in place came to.
 enum Mapped {
     Read(Column),
     /// Not a whole vectors file, or not there: to be fetched afresh.
     NotWhole,
+    /// Taken away from under the open, by the cache's size limit or a put
+    /// over it: to be fetched afresh, and, if that is the copy taken, again.
+    Gone,
     /// Given up, its summing cut short by the stop of the merge it was read
     /// back for.
     Stopped,
@@ -1160,7 +1194,7 @@ impl Mapped {
     fn read(self) -> Option<Column> {
         match self {
             Mapped::Read(column) => Some(column),
-            Mapped::NotWhole | Mapped::Stopped => None,
+            Mapped::NotWhole | Mapped::Gone | Mapped::Stopped => None,
         }
     }
 }
@@ -7437,6 +7471,113 @@ mod tests {
         async fn link_local(&self, _from: &str, _to: &str) -> Result<Linked> {
             Ok(Linked::Unlinked)
         }
+    }
+
+    /// A store over another whose first fetched copy is taken away before
+    /// it is read, as a cache with a size limit may take it (DW-986), and
+    /// that finds no copy otherwise.
+    #[derive(Debug)]
+    struct TakesTheFirstFetch {
+        inner: Arc<dyn Blobs>,
+        armed: std::sync::atomic::AtomicBool,
+        fetches: std::sync::atomic::AtomicUsize,
+        /// How many fetched copies it takes away.
+        takes: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for TakesTheFirstFetch {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn put_parts(
+            &self,
+            key: &str,
+            parts: futures::stream::BoxStream<'_, Result<Bytes>>,
+        ) -> Result<()> {
+            self.inner.put_parts(key, parts).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+        async fn local(&self, key: &str) -> Result<Option<Local>> {
+            match self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                true => Ok(None),
+                false => self.inner.local(key).await,
+            }
+        }
+        async fn fetch_local(&self, key: &str) -> Result<Option<Local>> {
+            let fetched = self.inner.fetch_local(key).await?;
+            let armed = self.armed.load(std::sync::atomic::Ordering::SeqCst);
+            if armed
+                && self
+                    .fetches
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    < self.takes
+            {
+                if let Some(local) = &fetched {
+                    std::fs::remove_file(&local.path).unwrap();
+                }
+            }
+            Ok(fetched)
+        }
+        fn parts<'a>(&'a self, key: &'a str) -> futures::stream::BoxStream<'a, Result<Bytes>> {
+            self.inner.parts(key)
+        }
+        async fn forget_local(&self, prefix: &str) -> Result<()> {
+            self.inner.forget_local(prefix).await
+        }
+        async fn link_local(&self, _from: &str, _to: &str) -> Result<Linked> {
+            Ok(Linked::Unlinked)
+        }
+    }
+
+    /// A vectors file fetched and taken away from the cache before it is
+    /// mapped is fetched again, not failed as no vectors file.
+    #[tokio::test]
+    async fn a_copy_fetched_and_taken_away_before_it_is_read_is_fetched_again() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let cached: Arc<dyn Blobs> = Arc::new(crate::blobs::CachedBlobs::new(memory(), dir.path()));
+        let taking = Arc::new(TakesTheFirstFetch {
+            inner: cached,
+            armed: Default::default(),
+            fetches: Default::default(),
+            takes: 1,
+        });
+        let (writer, _) = flushed_twice(taking.clone()).await;
+        let key = vectors_named(&writer.partition).pop().unwrap();
+        taking.armed.store(true, Ordering::SeqCst);
+        let column = writer.partition.column(&key, None).await;
+        assert!(column.is_ok(), "{column:?}");
+        assert_eq!(taking.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    /// A copy taken away every time it is fetched is read from the store
+    /// into memory instead, and the read does not fail as a damaged file.
+    #[tokio::test]
+    async fn a_copy_taken_away_each_time_it_is_fetched_is_read_into_memory() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let cached: Arc<dyn Blobs> = Arc::new(crate::blobs::CachedBlobs::new(memory(), dir.path()));
+        let taking = Arc::new(TakesTheFirstFetch {
+            inner: cached,
+            armed: Default::default(),
+            fetches: Default::default(),
+            takes: usize::MAX,
+        });
+        let (writer, _) = flushed_twice(taking.clone()).await;
+        let key = vectors_named(&writer.partition).pop().unwrap();
+        taking.armed.store(true, Ordering::SeqCst);
+        let column = writer.partition.column(&key, None).await;
+        assert!(column.is_ok(), "{column:?}");
+        assert_eq!(taking.fetches.load(Ordering::SeqCst), 3);
     }
 
     /// The vectors files the partition's segments name.
