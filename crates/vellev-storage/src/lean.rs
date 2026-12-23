@@ -12,7 +12,8 @@
 //! - the checkpoint's manifest does not name those collections, so their
 //!   rows are dead as a dropped collection's are;
 //! - a log writes and deletes nothing of them, and drops one it creates as
-//!   soon as it has, which keeps its id from being given out again.
+//!   soon as it has, which keeps its id from being given out again;
+//! - neither the manifest nor a log keeps what requests were answered.
 //!
 //! A file never changes, and neither does whether its collections are left
 //! out, so a copy is made once, and made again the same if it is lost.
@@ -178,6 +179,9 @@ impl Lean {
         manifest
             .collections
             .retain(|(id, _)| !self.out.contains(id));
+        // An answer does not say what it wrote, and may hold a value it came
+        // to; a restore keeps the answers of the tenant it is made into.
+        manifest.answered.clear();
         for segment in &mut manifest.segments {
             segment.probes.retain(|p| !self.out.contains(&p.collection));
         }
@@ -205,6 +209,7 @@ impl Lean {
                 }
             }
             log.ops = ops;
+            log.answered.clear();
             encode_as(Kind::Log, stamped(&bytes), &log)
         })
         .await

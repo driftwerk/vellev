@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU16;
 use common::*;
 use vellev_storage::backups::{Backup, Backups, Held, Owner};
 use vellev_storage::coordinator::{Clock, Restore};
-use vellev_storage::Merging;
+use vellev_storage::{Batch, Embedded, Merging};
 
 /// What every object of the collection left out holds, to be looked for.
 const MARK: &str = "rebuildable-marker";
@@ -428,4 +428,37 @@ async fn an_index_that_cannot_be_read_does_not_fail_the_backup() {
     cluster.open().await.partition().read(|state| {
         assert_eq!(state.rows(), ROWS as usize);
     });
+}
+
+/// What a request was answered is kept for a try of it again, and an
+/// increment's answer is the value it came to.
+#[tokio::test]
+async fn an_answer_to_a_write_of_what_is_left_out_is_not_kept() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    let count = || Batch {
+        request: Some(RequestId::generate()),
+        mutations: vec![Mutation::Increment {
+            collection: name("code"),
+            id: id(2),
+            property: "score".into(),
+            by: 776_656.0,
+        }],
+    };
+    let answered = async |writer: &Writer| {
+        let made = writer.commit_batches(vec![count()], Embedded::new()).await;
+        assert!(made.unwrap().iter().all(Result::is_ok));
+    };
+    // One in the checkpoint, and one in a log after it.
+    answered(&writer).await;
+    writer.flush().await.unwrap();
+    answered(&writer).await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    take(&backups, &cluster).await;
+    for (key, bytes) in kept(&store).await {
+        for value in [776_656.0_f64, 1_553_312.0] {
+            assert!(!holds(&bytes, &value.to_be_bytes()), "{key} holds {value}");
+        }
+    }
 }
