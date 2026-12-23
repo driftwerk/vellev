@@ -2389,6 +2389,7 @@ async fn the_limits_are_told_to_every_key_and_to_no_caller_without_one() {
         "restore_window_secs": 10 * 366 * 24 * 60 * 60,
         "deleted": 8_192,
         "reads_at_once": READS,
+        "vector_base64": true,
     });
     for key in [KEY, tenants_key] {
         let told = served
