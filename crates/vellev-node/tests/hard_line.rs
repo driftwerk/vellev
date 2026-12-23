@@ -13,7 +13,7 @@ use vellev_core::{
     ObjectId, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{AnonBytes, HardLine, MergesStopped, Node, Settings, Tenant};
+use vellev_node::{AnonBytes, HardLine, MergesStopped, Node, NodeError, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{Acquired, Coordinator, MemoryCoordinator};
 use vellev_storage::{Holding, MergeBuilds, Mutation, State, MERGE_BUILDS};
@@ -61,6 +61,8 @@ fn note(n: u128) -> Mutation {
 struct HeldPuts {
     inner: Arc<dyn Blobs>,
     holds: Mutex<HashMap<String, Arc<Notify>>>,
+    /// How many listings have been asked for, as a clean asks.
+    listings: AtomicU64,
 }
 
 impl HeldPuts {
@@ -71,6 +73,7 @@ impl HeldPuts {
         Arc::new(Self {
             inner,
             holds: Mutex::default(),
+            listings: AtomicU64::new(0),
         })
     }
 
@@ -99,6 +102,7 @@ impl Blobs for HeldPuts {
         self.inner.get(key).await
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.listings.fetch_add(1, Ordering::SeqCst);
         self.inner.list(prefix).await
     }
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
@@ -417,13 +421,15 @@ async fn under_the_line_nothing_is_stopped() {
     node.merge_builds().hold(None);
 }
 
-/// H4: a merge a request makes is stopped as any, the tenant it holds kept,
-/// and a `compact` queued behind it merges all the same.
+/// H4: a merge a request makes is stopped as any, the tenant it holds kept.
+/// The `compact` that asked for it is told so and cleans nothing up, and one
+/// queued behind it merges all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_merge_a_request_makes_is_stopped_and_its_tenant_kept() {
     let measure = Arc::new(Measure::default());
+    let store = HeldPuts::new();
     let node = node_with(
-        HeldPuts::new(),
+        store.clone(),
         &measure,
         Duration::from_secs(60),
         |settings| {
@@ -431,7 +437,7 @@ async fn a_merge_a_request_makes_is_stopped_and_its_tenant_kept() {
             settings.flush_rows = 1_000;
         },
     );
-    node.merge_builds().hold(Some(Holding::UntilLetGo));
+    node.merge_builds().hold(Some(Holding::UntilStopped));
     node.create_tenant(&tenant("asked")).await.unwrap();
     let held = node.tenant(&tenant("asked")).await.unwrap();
     held.write(vec![notes()]).await.unwrap();
@@ -451,6 +457,7 @@ async fn a_merge_a_request_makes_is_stopped_and_its_tenant_kept() {
     .await;
     let second = compacting();
     tokio::time::sleep(Duration::from_millis(100)).await;
+    let listed = store.listings.load(Ordering::SeqCst);
     measure.says(OVER);
     assert!(
         node.check_hard_line(),
@@ -458,17 +465,50 @@ async fn a_merge_a_request_makes_is_stopped_and_its_tenant_kept() {
     );
     measure.says(0);
     assert_eq!(node.let_go().for_hard_line, 0, "a held tenant was let go");
+    let answered = within(30, "the first never ended", first).await.unwrap();
+    assert!(
+        matches!(&answered, Err(NodeError::MergeStopped(of)) if *of == tenant("asked")),
+        "a compact whose merge was stopped was answered {answered:?}"
+    );
+    assert_eq!(
+        store.listings.load(Ordering::SeqCst),
+        listed,
+        "a compact whose merge was stopped went on to clean"
+    );
     node.merge_builds().hold(None);
-    within(30, "the first never ended", first)
-        .await
-        .unwrap()
-        .unwrap();
     within(30, "the second never ended", second)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(segments(&held), 1, "the request queued behind never merged");
     assert_eq!(node.merges().stopped, counted_as_let_go(1));
+}
+
+/// A round whose merge the line stops, its tenant kept, does not count as
+/// made: the tenant has a merge due still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_whose_merge_the_line_stops_leaves_its_tenant_unsettled() {
+    let measure = Arc::new(Measure::default());
+    let node = node_with(HeldPuts::new(), &measure, Duration::from_secs(60), |_| {});
+    node.merge_builds().hold(Some(Holding::UntilStopped));
+    four_flushes(&node, "busy").await;
+    until(30, "the merge never came to build", || {
+        node.merge_builds().held() == 1
+    })
+    .await;
+    // Held, so that it is kept.
+    let kept = node.tenant(&tenant("busy")).await.unwrap();
+    measure.says(OVER);
+    assert!(node.check_hard_line());
+    measure.says(0);
+    until(10, "the stopped merge never ended", || {
+        node.merge_builds().under_way() == 0
+    })
+    .await;
+    // Long enough for the round to end.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(segments(&kept) > 1, "merged after all");
+    assert_eq!(node.unsettled(), 1, "counted as having no merge due");
 }
 
 /// H5: a merge past loading is never stopped, nor asked to.

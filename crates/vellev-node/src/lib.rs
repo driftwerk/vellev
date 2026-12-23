@@ -27,8 +27,8 @@ use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION, LEFT_OUT_FORMAT
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
 use vellev_storage::{
     merge_builds_for, Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds,
-    MergesEnded, Merging, Mutation, Receipt, State, Stop, StorageError, Transfers, Unembedded,
-    Vectorize, Writer, CLUSTERED_ABOVE, MERGE_BUILDS, MERGE_ROW_BYTES, PLANNED_FACTOR,
+    MergeOutcome, MergesEnded, Merging, Mutation, Receipt, State, Stop, StorageError, Transfers,
+    Unembedded, Vectorize, Writer, CLUSTERED_ABOVE, MERGE_BUILDS, MERGE_ROW_BYTES, PLANNED_FACTOR,
 };
 
 mod backing;
@@ -650,6 +650,10 @@ pub enum NodeError {
     Backlogged { tenant: TenantId, wait: Duration },
     #[error("this node's hold on tenant {0} was lost; ask again")]
     Lost(TenantId),
+    /// A merge asked for was stopped before it was made, as at the
+    /// memory line, with the tenant still held: nothing was merged by it.
+    #[error("a merge of tenant {0} was stopped before it was made; ask again")]
+    MergeStopped(TenantId),
     #[error("this node has not caught up with tenant {0} as far as asked")]
     Behind(TenantId),
     #[error("the point asked for is past anything committed to tenant {0}")]
@@ -1489,7 +1493,8 @@ impl Tenant {
     /// the files nothing needs any more, as [`Writer::clean`] with `grace`,
     /// which deletes so many at once, until one finds fewer than that.
     /// Refused with [`StorageError::Closed`] once the hold on the tenant is
-    /// lost.
+    /// lost, and with [`NodeError::MergeStopped`], with nothing cleaned up,
+    /// if a merge is stopped before it is made, as at the memory line.
     ///
     /// `grace` is taken as it is given, and nothing here checks it. A node
     /// looking after its tenants gives the tenant's restore window and
@@ -1819,7 +1824,9 @@ impl TenantWork {
         }
     }
 
-    /// Merge segments until a merge finds nothing to do. Nothing waits for
+    /// Merge segments until a merge finds nothing to do. Refused with
+    /// [`NodeError::MergeStopped`] if one is stopped, or with
+    /// [`StorageError::Closed`] if the hold is lost. Nothing waits for
     /// a merge, so none gives way, flushes being on a task of their own and
     /// what is left of a round going on beside it: giving way is left for
     /// the bench to show it is not missed (node memory note, D7).
@@ -1847,8 +1854,13 @@ impl TenantWork {
                 .merge_giving_way(&|| self.hold.is_lost(), &|| false, flush_first)
                 .await
                 .map_err(|error| self.failed(error))?;
-            if merged.is_none() {
-                return self.not_lost();
+            match merged {
+                MergeOutcome::Made(_) => {}
+                MergeOutcome::Nothing => return self.not_lost(),
+                MergeOutcome::Stopped => {
+                    self.not_lost()?;
+                    return Err(NodeError::MergeStopped(self.id.clone()));
+                }
             }
         }
     }
@@ -1992,6 +2004,12 @@ impl TenantWork {
         // that disk: so it comes all the same, and the failure is the
         // round's once it has. One that was skipped for want of room found
         // nothing to fail on, and comes here as any other.
+        // A round whose merge was stopped does not count as made, with a
+        // merge due still, and ends with no clean or rows pass, as the stop
+        // may be for memory.
+        if matches!(merged, Err(NodeError::MergeStopped(_))) {
+            return Ok(None);
+        }
         if self.writer.is_closed() {
             merged?;
             return Ok(Some(0));
