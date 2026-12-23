@@ -46,7 +46,7 @@ use limits::Limits;
 pub use claim_clock::{BootClock, ClaimClock};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
-pub use reading::{Freshness, Reader};
+pub use reading::{Freshness, Reader, Sighting};
 
 /// The node-to-node protocol this release speaks: what a request one node
 /// sends on to another may hold. A release that lets requests hold
@@ -1061,6 +1061,11 @@ impl Tenant {
     /// Run `f` against the tenant's data as of its last commit.
     pub fn read<T>(&self, f: impl FnOnce(&State) -> T) -> T {
         self.work.read(f)
+    }
+
+    /// The tenant's partition, which its writer holds.
+    pub(crate) fn partition(&self) -> &Arc<vellev_storage::Partition> {
+        self.work.writer.partition()
     }
 
     /// The vectors `mutations` will need made, for as many as can be made
