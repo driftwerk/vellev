@@ -262,8 +262,7 @@ writes go on.
   cluster that ships: no node is running the loop, or it is off, or no
   node can read the coordinator.
 
-The recovery point, from what is measured, is stated in the restore
-section once restore from the shipped log is in.
+The recovery point is stated under "Restoring from the shipped log" below.
 
 ### Restoring from the shipped log (DW-668)
 
@@ -290,9 +289,54 @@ under a key of its own; it needs the backup store and refuses without one.
   is not a 404: it is an error of the node's, in its log.
 - **Only the tenant's current incarnation is read.** Shipping begins at a
   checkpoint, so nothing before the first one is a point to restore to.
-- **A tenant whose primary files are lost is not covered by this yet.**
-  The restore opens the tenant first, and cannot. That is the next piece
-  of DW-668.
+- **A tenant whose primary files are lost is put back by the same
+  call**, from the shipped log or from a backup. Where opening the tenant
+  fails for a file that is missing or corrupt, the node opens it as lost:
+  it takes the lease, loads nothing, refuses everything but this restore
+  (no write, flush, merge or clean), copies the files in from the backup
+  store under keys of the restore's own, commits the restore's checkpoint
+  after the commit the primary had, and gives the lease back, so that the
+  next request opens the tenant as any other. The primary store may be a
+  new, empty one. Nothing is needed from the lost cluster but the
+  coordinator's database.
+  - What the lost store held beyond what was shipped is gone: the commits
+    from the last shipped one to the one committed. They are not
+    restorable, and the restore says so by being at the latest shipped
+    position, not the committed one.
+  - Shipping starts over at the restore's checkpoint. The positions
+    between the last shipped link and that checkpoint are a gap: they were
+    committed and lost. A restore to a position inside it is a 404
+    `restore_point`, and the shipped history before it stays restorable.
+  - If the node stops between the restore's commit and shipping being
+    based again, shipping shows as stopped
+    (`vellev_shipping_partitions_stalled`). Ask the same restore again,
+    with the same request id: it is answered as it was, and a stopped run
+    is based at the restore's checkpoint.
+  - One restore of a lost tenant runs at a time; another is told a restore
+    is running.
+
+### The recovery point (DW-668)
+
+If the primary store is lost together with the node, what is lost is the
+commits acknowledged since the last one shipped. The kill test
+(`killing_the_primary_store_mid_write_loses_only_what_was_not_shipped` in
+`crates/vellev-node/tests/node.rs`) writes 23 acknowledged commits at one a
+second, ships every fifth, kills the primary store with a write in flight,
+and restores into a store of nothing on a node that has none of the old
+one's: 20 are kept, and the 3 acknowledged after the last shipped (21 to
+23) are lost, none else; the write in flight was never acknowledged and is
+not there. Restore is then a commit of its own, and the tenant takes
+writes, which are shipped.
+
+So the recovery point is the shipped lag of the tenant when the store was
+lost, as `vellev_shipping_lag_seconds` says: a sweep runs every
+`ship_every` (2 s by default) and ships each commit once it is made, so the
+lag is a sweep and a copy to the backup store, and the alert (30 s by
+default, see above) is the bound to hold it to. **What this measures, and
+what it does not:** the count is exact, in memory, with a store that does
+not delay; the seconds a real backup store adds to a commit were not
+measured here. Measure them with the lag metric when shipping is turned on,
+and state the recovery point of the cluster from that, not from this.
 
 ## What a backup pass costs (DW-667)
 
