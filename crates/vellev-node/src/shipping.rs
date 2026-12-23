@@ -383,15 +383,15 @@ impl Inner {
             stalled: None,
             begins: None,
         };
-        if !self.settings.shipping || self.settings.backups.is_none() {
-            status.state = ShippingState::Off;
-            return Ok(status);
-        }
+        // A node that does not ship still tells what the coordinator has of
+        // a run: a stall is for an operator whichever node is asked.
+        let off = !self.settings.shipping || self.settings.backups.is_none();
         let Some(committed) = committed.filter(|committed| committed.manifest.is_some()) else {
             // Nothing committed, or nothing yet to begin from: nothing waits.
-            status.state = match status.committed {
-                Some(_) => ShippingState::Bootstrapping,
-                None => ShippingState::Ok,
+            status.state = match (off, status.committed) {
+                (true, _) => ShippingState::Off,
+                (false, Some(_)) => ShippingState::Bootstrapping,
+                (false, None) => ShippingState::Ok,
             };
             return Ok(status);
         };
@@ -400,7 +400,11 @@ impl Inner {
         let run = shipping.incarnation == committed.incarnation;
         status.stalled = shipping.stalled.clone().filter(|_| run);
         let Some(base) = shipping.base.filter(|_| run) else {
-            status.state = ShippingState::Bootstrapping;
+            status.state = match (&status.stalled, off) {
+                (Some(_), _) => ShippingState::Stalled,
+                (None, true) => ShippingState::Off,
+                (None, false) => ShippingState::Bootstrapping,
+            };
             return Ok(status);
         };
         status.begins = Some(base.position);
@@ -422,15 +426,17 @@ impl Inner {
         }
         let lag = self.waited(key, committed.incarnation).await?;
         status.lag = Some(lag.unwrap_or_default());
-        status.state = match (&status.stalled, self.may_ship().await?) {
-            (Some(_), _) => ShippingState::Stalled,
-            (None, false) => ShippingState::Paused,
-            (None, true)
-                if status.lag > Some(self.settings.ship_every * 3 - Duration::from_nanos(1)) =>
+        let may = !off && self.may_ship().await?;
+        status.state = match (&status.stalled, off, may) {
+            (Some(_), _, _) => ShippingState::Stalled,
+            (None, true, _) => ShippingState::Off,
+            (None, false, false) => ShippingState::Paused,
+            (None, false, true)
+                if status.lag >= Some(self.settings.ship_every.saturating_mul(3)) =>
             {
                 ShippingState::Behind
             }
-            (None, true) => ShippingState::Ok,
+            (None, false, true) => ShippingState::Ok,
         };
         Ok(status)
     }

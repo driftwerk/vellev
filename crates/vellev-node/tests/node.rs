@@ -12450,4 +12450,31 @@ async fn shipping_is_told_as_off_where_the_node_does_not_ship_and_as_paused_whil
     let status = not.shipping_status(&acme).await.unwrap();
     assert_eq!(status.state, Off);
     assert!(status.committed.is_some());
+
+    // But a stall is for an operator whichever node is asked, and a node
+    // that does not ship tells it.
+    let run = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    cluster
+        .coordinator
+        .stall_shipping(
+            &acme_key(),
+            run.incarnation,
+            run.base.expect("begun").position,
+            run.shipped,
+            run.shipped,
+            "fork: of another",
+        )
+        .await
+        .unwrap();
+    let status = not.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, vellev_node::ShippingState::Stalled);
+    assert_eq!(status.stalled.as_deref(), Some("fork: of another"));
+    // Paused while stalled is still stalled.
+    cluster
+        .coordinator
+        .announce(&old, older(&shipping))
+        .await
+        .unwrap();
+    let status = shipping.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, vellev_node::ShippingState::Stalled);
 }
