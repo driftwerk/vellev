@@ -1159,6 +1159,9 @@ impl Parts {
     }
 }
 
+/// What a field keeps for each row that has it: the row and its length.
+const ROW_AND_LENGTH: usize = 2 * std::mem::size_of::<u32>();
+
 /// One property of a run's text: what its segments come to together.
 #[derive(Debug, Default)]
 struct RunField {
@@ -1179,15 +1182,17 @@ struct RunField {
 
 impl RunField {
     /// Add a segment's `shape`, of which `live` of the holders are in live
-    /// rows, `rows` of the collection's being live: its postings keep a row
-    /// each whatever its tokens, so go by the larger.
+    /// rows, `rows` of the collection's being live. Of what it holds past
+    /// its dictionary, a row and a length for each row that has the field go
+    /// by the rows, and the postings by the holders.
     fn add(&mut self, shape: &FieldShape, live: f64, rows: f64) {
         self.segments += 1;
         self.most_tokens = self.most_tokens.max(shape.tokens);
         self.tokens += shape.tokens;
         self.token_bytes += shape.token_bytes;
         self.live_holders += shape.holders as f64 * live;
-        self.postings += shape.postings as f64 * live.max(rows);
+        let of_rows = (shape.rows.len() * ROW_AND_LENGTH).min(shape.postings);
+        self.postings += of_rows as f64 * rows + (shape.postings - of_rows) as f64 * live;
         self.vocabulary.union(&shape.vocabulary);
     }
 
