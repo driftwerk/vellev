@@ -2743,6 +2743,12 @@ impl Node {
     }
 
     /// How many local embedding models are loaded, or loading.
+    /// How long calls to embedding models have taken, by who runs the model
+    /// and what it was for.
+    pub fn embed_timings(&self) -> Arc<vellev_embed::EmbedTimings> {
+        self.0.embedders.timings().clone()
+    }
+
     pub fn local_models_loaded(&self) -> usize {
         self.0.embedders.local_models_loaded()
     }
