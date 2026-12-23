@@ -22,7 +22,8 @@ pub const CONSISTENCY: &str = "x-vellev-consistency";
 
 /// A request header naming the person a read is for, inside a tenant: a
 /// JWT signed with Ed25519 by a key the node trusts, naming the tenant, the
-/// person's `identity_id` and `teams`, and when it expires (`exp`).
+/// person's `identity_id` and `teams`, when it expires (`exp`) and, if it
+/// says, the time before which it is not good (`nbf`).
 pub const IDENTITY: &str = "x-vellev-identity";
 
 /// A request header naming a write with a UUID, the same on every try of
