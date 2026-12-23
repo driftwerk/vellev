@@ -597,7 +597,7 @@ mod readying {
 #[cfg(test)]
 fn planes_of(levels: &[u8], words: usize) -> Vec<u64> {
     let mut planes = vec![0u64; words * QUERY_BITS as usize];
-    for (word, chunk) in levels.chunks_exact(64).enumerate() {
+    for (word, chunk) in levels.as_chunks::<64>().0.iter().enumerate() {
         let mut bits = [0u64; QUERY_BITS as usize];
         for (at, level) in chunk.iter().enumerate() {
             let level = u64::from(*level);
@@ -1019,7 +1019,9 @@ impl ClusteredIndex {
                         rotated.iter().zip(centroid).map(|(v, c)| v - c).collect();
                     let norm = dot(&residual, &residual).sqrt();
                     let code: Vec<u64> = residual
-                        .chunks_exact(64)
+                        .as_chunks::<64>()
+                        .0
+                        .iter()
                         .map(|values| {
                             values.iter().enumerate().fold(0u64, |word, (bit, value)| {
                                 word | (u64::from(*value > 0.0) << bit)

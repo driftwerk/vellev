@@ -608,7 +608,16 @@ node is told not to look for backups to take of its own accord
 (`VELLEV_BACKUPS_SCHEDULED=false`, for a cluster whose backups some nodes
 take and others do not; such a node still backs up when asked and purges
 removed tenants), and backups
-are kept 35 days (`VELLEV_BACKUPS_KEPT_SECS`), the newest always. One node
+are kept 35 days (`VELLEV_BACKUPS_KEPT_SECS`), the newest always. Set
+`VELLEV_BACKUP_TIERS` to thin them instead as they age, as `until:every` in
+seconds, comma-separated: `86400:0,604800:3600,3024000:86400` keeps every
+backup for a day, then the oldest of each hour to a week, then the oldest of
+each day to 35 days, and none after. Off unless set, so an upgrade deletes
+nothing today's 35 days keeps; a tenant's newest backup, and its newest
+holding data, are kept whatever the tiers say. The claim hold
+(`VELLEV_BACKUP_CLAIM_SECS`) must be shorter than `VELLEV_BACKUP_EVERY_SECS`:
+a node refuses to start otherwise, so a backup every 900 seconds needs the
+hold at 660 in the same deploy. One node
 at a time backs a tenant up or restores it, by a claim it renews while it
 works; `VELLEV_BACKUP_CLAIM_SECS` (fifteen minutes, at least three times
 what one request to the store may take with its tries and half a minute
@@ -1438,6 +1447,48 @@ cargo run --release -p vellev-index --example clustered_bench -- 200000 768   # 
 OBJECTS=1000000 cargo run --release -p vellev-storage --example vector_scale  # commit, flush, merge, search
 ```
 
+## Audit log
+
+Every operation only an admin key may do (the tenants and their keys, restore
+points, the restore window, restoring and backing up) is written to the node's log as one JSON
+line with the target `audit`, by the node that received the request,
+from its answer: so a refusal is written as well as a success. A request the
+node never answers (the client went, or a handler failed) is written as
+`cancelled` with status 0, as it may have been done; one the node cut off
+while handing over is written with the status of the `uncertain` answer it was
+given. One the node turns away while it is stopping, before it is taken on, is
+not written: nothing was done.
+
+| field | holds |
+|---|---|
+| `actor` | the admin key's name (`VELLEV_API_KEY_NAMES`), or `admin-N` for the Nth key in `VELLEV_API_KEYS` (blank entries not counted) with none; `tenant:<id>` for a tenant's key refused on an admin route |
+| `action`, `method` | the route as written in the API's description, and the HTTP method |
+| `tenant` | the tenant the route acts on (as the router read the path), `invalid` if that cannot be a tenant's name, empty for the routes of tenants as a whole |
+| `outcome`, `status` | `ok`, `unauthorized`, `forbidden`, `not_found`, `refused`, `error` or `cancelled`, and the status behind it (0 for cancelled) |
+| `request_id` | the client's `x-vellev-request` if it sent a UUID, else one the node made; the client picks it, so it is a correlation id and not unique or trusted (a replayed request repeats it) |
+
+The log's own `timestamp` says when. A body, a search text, a key, a part of
+one and a hash of one are never written.
+
+Name each admin key: `VELLEV_API_KEY_NAMES=ops,ci` for `VELLEV_API_KEYS=k1,k2`,
+in the same order of the keys that are used (a blank entry in `VELLEV_API_KEYS` is not a key and takes no name), each of at most 32 characters of `a-z`, `0-9`, `-` and `_`
+and none the same; fewer names than keys leaves the rest `admin-N`. A bad or
+repeated name stops the node at start-up and the message says which place
+it is, not what it holds. Names are not secrets, so they are set as any other
+setting, with `--secrets-fd` as well (the pipe takes only the database URL and the keys). A name that is a key is refused. **An unnamed key's label is its place
+in the list, so it changes if the list is reordered**; name them.
+
+A restore for a tenant another node holds is sent on to it: both write an
+event, with the same `request_id`. A duplicate is accepted; a missing event is
+not.
+
+A request with no key at all, or with a key that is nobody's, is no
+operation anyone did, so it is no event: it is counted in
+`vellev_unauthenticated_requests_total` and `vellev_unknown_key_requests_total`
+and written of, with the number kept back, at most once a second (target
+`probe`). Where the logs go, and how long they are kept, is the log
+shipper's: the node keeps no audit store of its own.
+
 ## Metrics
 
 Set `VELLEV_METRICS_LISTEN` (for example `0.0.0.0:9464`) and a node serves
@@ -1473,6 +1524,18 @@ port never serves metrics. Unset, no metrics are served.
   a `copy` to read from.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a
   turn, and waiting for one, now.
+- `vellev_unauthenticated_requests_total`, `vellev_unknown_key_requests_total`:
+  requests with no key, and with a key that is nobody's (see the audit log).
+- `vellev_store_errors_total{operation,kind}`: requests to the object store
+  that failed, each try of one counted. `operation` is `get`, `put`,
+  `head`, `list`, `delete` or `abort`; `kind` is `timeout` (no answer in
+  time), `missing` (the file was not there, often an expected answer) or
+  `other`. Alert on `timeout` and `other`.
+- `vellev_coordinator_errors_total{operation,kind}`: requests to the
+  coordinator's database that failed in the database or the connection
+  (a fenced lease or a refused commit is an answer, and is not counted).
+  `operation` is `acquire`, `renew`, `release`, `commit`, `read` or
+  `other`, which is every other call; `kind` is `timeout` or `other`.
 - `vellev_cache_bytes`, `vellev_cache_entries`: the finished files in the
   cache directory (`VELLEV_CACHE_DIR`), not those part written nor a
   merge's spills, a file with two names once, found by walking it every

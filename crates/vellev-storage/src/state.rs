@@ -1061,8 +1061,10 @@ struct Gone {
     values: usize,
     /// How many of each collection's rows, and their [`payload_bytes`].
     collections: HashMap<CollectionId, (usize, usize)>,
-    /// How many of each field's holders, in the order [`Walked`] has them.
+    /// How many of each field's holders, and of the rows that have it, in
+    /// the order [`Walked`] has them.
     holders: Vec<usize>,
+    with_field: Vec<usize>,
 }
 
 impl Gone {
@@ -1074,14 +1076,19 @@ impl Gone {
         let of = self.collections.entry(row.collection).or_default();
         *of = (of.0 + 1, of.1 + payload_bytes(row, &parts.walked.filtered));
         self.holders.resize(parts.walked.fields.len(), 0);
+        self.with_field.resize(parts.walked.fields.len(), 0);
         let fields = &parts.walked.fields;
         let first = fields.partition_point(|(collection, ..)| *collection < row.collection);
         let its = fields[first..]
             .iter()
             .take_while(|(collection, ..)| *collection == row.collection);
-        for ((_, _, shape), holders) in its.zip(&mut self.holders[first..]) {
+        let counts = self.holders[first..]
+            .iter_mut()
+            .zip(&mut self.with_field[first..]);
+        for ((_, _, shape), (holders, with_field)) in its.zip(counts) {
             if let Ok(of) = shape.rows.binary_search(&(at as u32)) {
                 *holders += usize::from(shape.per_row[of]);
+                *with_field += 1;
             }
         }
     }
@@ -1192,6 +1199,9 @@ impl Parts {
     }
 }
 
+/// What a field keeps for each row that has it: the row and its length.
+const ROW_AND_LENGTH: usize = 2 * std::mem::size_of::<u32>();
+
 /// One property of a run's text: what its segments come to together.
 #[derive(Debug, Default)]
 struct RunField {
@@ -1212,15 +1222,17 @@ struct RunField {
 
 impl RunField {
     /// Add a segment's `shape`, of which `live` of the holders are in live
-    /// rows, `rows` of the collection's being live: its postings keep a row
-    /// each whatever its tokens, so go by the larger.
+    /// rows, and `rows` of the rows that have the field are live. Of what it holds past
+    /// its dictionary, a row and a length for each row that has the field go
+    /// by the rows, and the postings by the holders.
     fn add(&mut self, shape: &FieldShape, live: f64, rows: f64) {
         self.segments += 1;
         self.most_tokens = self.most_tokens.max(shape.tokens);
         self.tokens += shape.tokens;
         self.token_bytes += shape.token_bytes;
         self.live_holders += shape.holders as f64 * live;
-        self.postings += shape.postings as f64 * live.max(rows);
+        let of_rows = (shape.rows.len() * ROW_AND_LENGTH).min(shape.postings);
+        self.postings += of_rows as f64 * rows + (shape.postings - of_rows) as f64 * live;
         self.vocabulary.union(&shape.vocabulary);
     }
 
@@ -3106,7 +3118,6 @@ impl State {
             reckoning.vectors += kept;
             frames += kept;
             values += held as f64;
-            let mut live_of = HashMap::new();
             for (collection, rows, payload, filters) in &parts.collections {
                 let (dead, dead_payload) = gone
                     .collections
@@ -3115,7 +3126,6 @@ impl State {
                     .unwrap_or_default();
                 let live = rows.saturating_sub(dead);
                 *rows_of.entry(*collection).or_default() += live as f64;
-                live_of.insert(*collection, live as f64 / (*rows).max(1) as f64);
                 // Its filter values may lie on its long rows or its short.
                 let by_rows = live as f64 / (*rows).max(1) as f64;
                 let by_payload =
@@ -3131,11 +3141,10 @@ impl State {
                 let dead = gone.holders.get(at).copied().unwrap_or(0);
                 let share = 1.0 - dead as f64 / shape.holders.max(1) as f64;
                 tokens_kept += shape.held as f64 * share;
-                fields.entry((*collection, name.as_str())).or_default().add(
-                    shape,
-                    share,
-                    live_of.get(collection).copied().unwrap_or(0.0),
-                );
+                let dead = gone.with_field.get(at).copied().unwrap_or(0);
+                let rows = 1.0 - dead as f64 / shape.rows.len().max(1) as f64;
+                let field = fields.entry((*collection, name.as_str())).or_default();
+                field.add(shape, share, rows);
             }
             // Which chunk the tokens fall in goes by each block's live rows,
             // and how many they are by the holders left.
@@ -4978,24 +4987,83 @@ mod tests {
         left_after(1_000, row, |n| n % 2 == 0);
     }
 
-    /// A field's postings keep a row for each row that has it, whatever its
-    /// tokens: they go by the larger of the holders and the rows left.
+    /// A field keeps a row and a length for each row that has it, which go by
+    /// the rows left; its postings past those go by the holders left.
     #[test]
-    fn a_fields_postings_go_by_the_larger_of_its_holders_and_rows_left() {
+    fn a_fields_rows_go_by_rows_left_and_its_postings_by_holders_left() {
         let shape = FieldShape {
-            holders: 100,
-            postings: 1_000,
+            holders: 300,
+            postings: 1_800,
+            rows: (0..100).collect(),
             ..FieldShape::default()
         };
         for (holders, rows) in [(0.1, 0.9), (0.9, 0.1)] {
             let mut field = RunField::default();
             field.add(&shape, holders, rows);
             assert_eq!(
-                field.postings, 900.0,
+                field.postings,
+                800.0 * rows + 1_000.0 * holders,
                 "{holders} of holders, {rows} of rows"
             );
-            assert_eq!(field.live_holders, 100.0 * holders);
+            assert_eq!(field.live_holders, 300.0 * holders);
         }
+    }
+
+    /// Row `n` of "a" holding `title`, if any, and nothing else.
+    fn only_a_title(n: u128, title: Option<&str>) -> Op {
+        let Op::Upsert {
+            collection,
+            mut object,
+        } = titled(0, n, 0)
+        else {
+            unreachable!("a row is upserted");
+        };
+        object.properties.clear();
+        if let Some(title) = title {
+            let title = Value::Text(title.to_string());
+            object.properties.insert("title".to_string(), title);
+        }
+        Op::Upsert { collection, object }
+    }
+
+    /// The rows that die have no title: the field keeps every row it had,
+    /// however few of the collection's are left.
+    #[test]
+    fn deaths_of_rows_without_a_field_leave_the_fields_rows() {
+        let row = |n: u128| only_a_title(n, n.is_multiple_of(10).then_some("a"));
+        left_after(20_000, row, |n| !n.is_multiple_of(10));
+    }
+
+    /// Rows of words each in no other die, beside rows that say a few words
+    /// over and over between them: what is left reads no shorter for it.
+    #[test]
+    fn deaths_of_words_said_once_leave_what_the_rest_share() {
+        let row = |n: u128| match n % 2 {
+            0 => {
+                let own: Vec<String> = (0..400).map(|at| format!("u{}", n * 400 + at)).collect();
+                with_title(n, &own.join(" "), &[])
+            }
+            _ => titled(0, n, 100),
+        };
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..2_000).map(row).collect());
+        built.flush();
+        built.commit((0..2_000).step_by(2).map(|n| delete(0, n)).collect());
+        let mut left = Built::new(&[]);
+        left.commit(two_shapes(&[0]));
+        left.commit((1..2_000).step_by(2).map(row).collect());
+        left.flush();
+        let (got, want) = (reckoned_whole(&built.state), reckoned_whole(&left.state));
+        assert!(got.indexed >= 0.95 * want.indexed, "{got:?}, of {want:?}");
+    }
+
+    /// Long rows, most of a segment's, die and short ones stay: what is left
+    /// is reckoned as the short rows, not as a share of the long rows'.
+    #[test]
+    fn deaths_of_most_rows_that_hold_nearly_all_the_tokens_leave_little() {
+        let row = |n: u128| titled(0, n, if n < 2_000 { 400 } else { 1 });
+        left_after(3_000, row, |n| n < 2_000);
     }
 
     /// Codes, training and an index's file go by each collection's own live

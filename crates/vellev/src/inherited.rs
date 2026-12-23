@@ -8,7 +8,9 @@
 //! big-endian), then one JSON object holding `VELLEV_DATABASE_URL` and
 //! `VELLEV_API_KEYS` (comma-separated), as the environment would. Both are
 //! required, and with a pipe it is their only source: either one also set
-//! on the command line or in the environment is refused.
+//! on the command line or in the environment is refused. Only these two
+//! take the pipe: the names of the admin keys for the audit log
+//! (`VELLEV_API_KEY_NAMES`) are no secret and are set as any other setting.
 //!
 //! The descriptor must be the read end of a pipe the node inherited (not
 //! close-on-exec), and anything else is refused untouched; once taken it is

@@ -69,6 +69,15 @@ pub struct Config {
         value_delimiter = ','
     )]
     pub api_keys: Vec<String>,
+    /// What each admin key is called in the audit log, in the order of
+    /// `VELLEV_API_KEYS`, separated by commas; fewer names than keys, or an
+    /// empty one, leaves the rest as `admin-N`, N their place in the list.
+    /// A name is at most 32 characters of `a-z`, `0-9`, `-` and `_`, and no
+    /// two are the same. Names are not secret, so this one is given as any
+    /// other setting, with `--secrets-fd` as well. Naming each key is
+    /// advised: an unnamed key's label moves if the list is reordered.
+    #[arg(long, env = "VELLEV_API_KEY_NAMES", value_delimiter = ',')]
+    pub api_key_names: Vec<String>,
     /// The most results a search or a page may ask for.
     #[arg(long, env = "VELLEV_MAX_LIMIT", default_value_t = 1_000, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_limit: u32,
@@ -194,6 +203,16 @@ pub struct Config {
     /// How long a backup is kept, in seconds; a tenant's newest always is.
     #[arg(long, env = "VELLEV_BACKUPS_KEPT_SECS", default_value_t = 35 * 24 * 60 * 60)]
     pub backups_kept_secs: u64,
+    /// How backups are thinned as they age, in place of keeping all of them
+    /// for `VELLEV_BACKUPS_KEPT_SECS`: tiers of `until:every`, in seconds,
+    /// separated by commas. A backup younger than a tier's `until` is kept
+    /// one to each `every`, or all of them for 0; none past the last
+    /// `until`. `86400:0,604800:3600,3024000:86400` keeps every backup for
+    /// a day, one an hour to a week, one a day to 35 days. Off unless
+    /// set; a tenant's newest backup, and its newest holding data, are
+    /// kept whatever the tiers say.
+    #[arg(long, env = "VELLEV_BACKUP_TIERS")]
+    pub backup_tiers: Option<String>,
     /// Whether this node looks for tenants due a backup of its own accord.
     /// Off, it backs a tenant up only when asked to, and purges removed
     /// tenants as any node does: for a cluster whose backups are to be
@@ -510,6 +529,23 @@ impl Config {
         Ok(keys)
     }
 
+    /// What each of [`Self::keys`] is called in the audit log, or why the
+    /// names given cannot be used.
+    pub fn admin_labels(&self) -> Result<Vec<crate::audit::AdminLabel>> {
+        let keys = self.keys()?;
+        // A key put where a name belongs would be written to the log as
+        // the actor: refused, by place and not by content.
+        for (place, name) in self.api_key_names.iter().enumerate() {
+            if keys.iter().any(|key| key == name.trim()) {
+                bail!(
+                    "admin key name {} is an admin key: names are labels for the audit log, and must not hold a key",
+                    place + 1
+                );
+            }
+        }
+        crate::audit::labels(&self.api_key_names, keys.len())
+    }
+
     fn embedding_keys(&self) -> Result<HashMap<String, String>> {
         self.embedding_keys
             .iter()
@@ -709,6 +745,13 @@ impl Config {
             backups,
             backup_every: Duration::from_secs(self.backup_every_secs),
             backups_kept: Duration::from_secs(self.backups_kept_secs),
+            backup_tiers: self
+                .backup_tiers
+                .as_deref()
+                .map(backup_tiers)
+                .transpose()
+                .wrap_err("VELLEV_BACKUP_TIERS cannot be as it is set")?
+                .unwrap_or_default(),
             backups_scheduled: self.backups_scheduled,
             backup_claim: Duration::from_secs(self.backup_claim_secs),
             purge_after: Duration::from_secs(self.purge_after_secs),
@@ -735,6 +778,14 @@ impl Config {
         if let Some(problem) = settings.backlog_problem() {
             bail!("VELLEV_BACKLOG_ROWS cannot be as it is set: {problem}");
         }
+        if settings.backup_claim >= settings.backup_every {
+            bail!(
+                "VELLEV_BACKUP_CLAIM_SECS ({}) cannot be as long as VELLEV_BACKUP_EVERY_SECS ({}) \
+                 or longer: a tenant's claim would last as long as it takes to come due again",
+                settings.backup_claim.as_secs(),
+                settings.backup_every.as_secs()
+            );
+        }
         let claim = settings.backup_claim;
         if let Some(problem) = settings.request_bounds.claim_problem(claim) {
             bail!("VELLEV_BACKUP_CLAIM_SECS cannot be as it is set: {problem}");
@@ -744,6 +795,37 @@ impl Config {
             .wrap_err("the node's settings cannot be as they are set")?;
         Ok(settings)
     }
+}
+
+/// Tiers of `until:every` in seconds, as `VELLEV_BACKUP_TIERS` gives them:
+/// each ends later than the one before it, and none steps by more than it
+/// lasts.
+fn backup_tiers(given: &str) -> Result<Vec<vellev_storage::backups::Tier>> {
+    let mut tiers: Vec<vellev_storage::backups::Tier> = Vec::new();
+    for tier in given.split(',') {
+        let (until, every) = tier
+            .split_once(':')
+            .ok_or_else(|| eyre!("{tier:?} is not `until:every` in seconds"))?;
+        let secs = |what: &str, text: &str| -> Result<Duration> {
+            let secs: u64 = text
+                .trim()
+                .parse()
+                .map_err(|_| eyre!("{what} of {tier:?} is not a whole number of seconds"))?;
+            Ok(Duration::from_secs(secs))
+        };
+        let (until, every) = (secs("until", until)?, secs("every", every)?);
+        if until.is_zero() {
+            bail!("{tier:?} ends at once");
+        }
+        if every > until {
+            bail!("{tier:?} steps by more than it lasts");
+        }
+        if tiers.last().is_some_and(|last| last.until >= until) {
+            bail!("{tier:?} does not end later than the tier before it");
+        }
+        tiers.push(vellev_storage::backups::Tier { until, every });
+    }
+    Ok(tiers)
 }
 
 /// A share of the memory limit for the hard line: 0, or 50 to 99.
@@ -764,6 +846,61 @@ pub(crate) mod tests {
     struct Parsed {
         #[command(flatten)]
         config: Config,
+    }
+
+    #[test]
+    fn admin_keys_are_named_in_order_and_the_rest_by_their_place() {
+        let config = config(&["--api-keys", "k1,k2,k3", "--api-key-names", "ops,,ci"]);
+        let labels: Vec<_> = config
+            .admin_labels()
+            .unwrap()
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(labels, ["ops", "admin-2", "ci"]);
+        let unnamed = super::tests::config(&["--api-keys", "k1,k2"]);
+        assert_eq!(unnamed.admin_labels().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_used_stops_the_node_and_the_reason_holds_no_key() {
+        let config = config(&["--api-keys", "sk-SECRETKEY", "--api-key-names", "Bad Name"]);
+        let said = config.admin_labels().unwrap_err().to_string();
+        assert!(said.contains("name 1"), "{said}");
+        assert!(
+            !said.contains("SECRET") && !said.contains("Bad Name"),
+            "{said}"
+        );
+        let two = super::tests::config(&["--api-keys", "k1", "--api-key-names", "a,b"]);
+        assert!(two.admin_labels().is_err());
+    }
+
+    #[test]
+    fn a_key_given_as_a_name_is_refused_without_being_repeated() {
+        let config = config(&[
+            "--api-keys",
+            "abcdef0123456789,k2",
+            "--api-key-names",
+            "ops,abcdef0123456789",
+        ]);
+        let said = config.admin_labels().unwrap_err().to_string();
+        assert!(
+            said.contains("name 2") && !said.contains("abcdef"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn names_count_against_the_keys_that_are_used_not_the_blanks_among_them() {
+        // `keys()` drops an empty key, so the second name is the second key used.
+        let config = config(&["--api-keys", "k1,,k2", "--api-key-names", "ops,ci"]);
+        let labels: Vec<_> = config
+            .admin_labels()
+            .unwrap()
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(labels, ["ops", "ci"]);
     }
 
     #[test]
@@ -1279,6 +1416,68 @@ pub(crate) mod tests {
         assert!(scheduled(&[]));
         assert!(!scheduled(&["--backups-scheduled", "false"]));
         assert!(scheduled(&["--backups-scheduled", "true"]));
+    }
+
+    #[test]
+    fn backup_tiers_are_off_unless_set_and_the_default_start() {
+        let defaults = config(&[])
+            .settings(NodeId::generate("node"), None)
+            .unwrap();
+        assert!(defaults.backup_tiers.is_empty(), "off unless set");
+        assert_eq!(defaults.backups_kept, Duration::from_secs(35 * 86_400));
+    }
+
+    #[test]
+    fn backup_tiers_are_read_as_until_and_every_in_seconds() {
+        let set = config(&["--backup-tiers", "86400:0,604800:3600,3024000:86400"]);
+        let tiers = set
+            .settings(NodeId::generate("node"), None)
+            .unwrap()
+            .backup_tiers;
+        let secs =
+            |tier: &vellev_storage::backups::Tier| (tier.until.as_secs(), tier.every.as_secs());
+        let read: Vec<_> = tiers.iter().map(secs).collect();
+        assert_eq!(read, [(86_400, 0), (604_800, 3_600), (3_024_000, 86_400)]);
+    }
+
+    #[test]
+    fn backup_tiers_that_make_no_sense_are_refused_by_name() {
+        for bad in [
+            "",
+            "86400",
+            "86400:x",
+            "0:0",
+            "604800:0,86400:0",
+            "86400:0,86400:3600",
+            "3600:7200",
+        ] {
+            let refused = config(&["--backup-tiers", bad])
+                .settings(NodeId::generate("node"), None)
+                .unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("VELLEV_BACKUP_TIERS"),
+                "{bad:?}: {refused:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claim_hold_at_or_over_the_backup_interval_is_refused_naming_both() {
+        let refused = config(&["--backup-every-secs", "900"])
+            .settings(NodeId::generate("node"), None)
+            .unwrap_err();
+        let said = format!("{refused:#}");
+        assert!(said.contains("VELLEV_BACKUP_CLAIM_SECS"), "{said}");
+        assert!(said.contains("VELLEV_BACKUP_EVERY_SECS"), "{said}");
+        assert!(said.contains("900"), "{said}");
+        for (every, claim) in [("900", "660"), ("86400", "900"), ("1200", "1199")] {
+            config(&["--backup-every-secs", every, "--backup-claim-secs", claim])
+                .settings(NodeId::generate("node"), None)
+                .unwrap();
+        }
+        let equal = config(&["--backup-every-secs", "1200", "--backup-claim-secs", "1200"])
+            .settings(NodeId::generate("node"), None);
+        assert!(equal.is_err());
     }
 
     #[test]

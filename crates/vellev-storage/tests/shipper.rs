@@ -935,7 +935,7 @@ impl Blobs for FalselyThere {
     async fn put_new(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<Created> {
         let falsely = self
             .creates
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |more| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |more| {
                 more.checked_sub(1)
             });
         match falsely {
@@ -2310,4 +2310,76 @@ async fn a_file_a_run_has_copied_is_not_copied_again_for_the_next_checkpoint() {
         }
     }
     assert!(listed >= 3, "the links name the files they need");
+}
+
+/// DW-692: a checkpoint file is read as a frame as it is copied, so that a
+/// link is never made over one that does not hold together: the run
+/// stalls on it, and what had been copied of it is not left in the backup
+/// store.
+#[tokio::test]
+async fn a_checkpoint_file_that_is_not_a_whole_frame_is_never_linked_over() {
+    for damage in ["flipped", "truncated"] {
+        let (cluster, writer) = written().await;
+        let base = begun(&cluster).await;
+        let before = cluster.blobs.list("").await.unwrap();
+        writer.commit(vec![upsert("notes", 5, 5)]).await.unwrap();
+        writer.flush().await.unwrap();
+        let fresh: Vec<_> = cluster
+            .blobs
+            .list("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|file| file.key)
+            .filter(|key| key.contains("/segment/"))
+            .filter(|key| !before.iter().any(|file| &file.key == key))
+            .collect();
+        assert_eq!(fresh.len(), 1, "the flush wrote one segment: {fresh:?}");
+        let key = &fresh[0];
+        let bytes = cluster.blobs.get(key).await.unwrap();
+        let damaged = match damage {
+            "flipped" => {
+                let mut bytes = bytes.to_vec();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xff;
+                Bytes::from(bytes)
+            }
+            _ => bytes.slice(..bytes.len() - 1),
+        };
+        cluster.blobs.put(key, damaged).await.unwrap();
+
+        let backup = a_backup();
+        let shipper = shipper_of(&cluster, &backup);
+        let corrupt = || vellev_storage::shipper::stalls_taken()[4];
+        let counted = corrupt();
+        let batch = ship(&shipper, &cluster, 100).await;
+        assert!(corrupt() > counted, "{damage}: the stall is counted");
+        match &batch {
+            Batch::Shipped {
+                stalled: Some(Stall::Corrupt { key: named, .. }),
+                ..
+            } => assert_eq!(named, key, "{damage}"),
+            other => panic!("{damage}: {other:?}"),
+        }
+        let now = cluster.committed().await.incarnation;
+        let timeline = shipper.timeline(now);
+        let committed = cluster.committed().await.log_position;
+        assert!(
+            !links(&backup, &timeline).await.contains_key(&committed),
+            "{damage}: no link is made over the corrupt file"
+        );
+        assert_eq!(
+            backup.list(&timeline.file(key)).await.unwrap(),
+            [],
+            "{damage}: nothing of it is left in the backup store"
+        );
+        let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+        assert!(shipping.stalled.is_some(), "{damage}: the run is stalled");
+        assert_eq!(
+            ship(&shipper, &cluster, 100).await,
+            Batch::Idle(Idle::Stalled(shipping.stalled.unwrap())),
+            "{damage}: it ships no more"
+        );
+        drop(base);
+    }
 }
