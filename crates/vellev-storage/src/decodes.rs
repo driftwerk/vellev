@@ -92,7 +92,9 @@ impl Decodes {
     /// Leave to fetch a segment's files, held until the segment is decoded:
     /// one of the open's `own`, or one of those spare. So a lone open
     /// fetches its own beyond one for each slot, and all opens together no
-    /// more than their own and one for each slot.
+    /// more than their own and one for each slot. An open given up or
+    /// failed lets its leaves go at once, while what it is decoding keeps
+    /// its files until it ends: at most one segment more for each slot.
     pub(crate) async fn fetching<'a>(&'a self, own: &'a Semaphore) -> Option<SemaphorePermit<'a>> {
         tokio::select! {
             biased;

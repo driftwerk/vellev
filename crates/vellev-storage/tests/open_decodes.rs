@@ -113,9 +113,17 @@ async fn opens_decode_no_more_segments_at_once_than_there_are_slots() {
         decodes.held().iter().sum::<usize>() == 3
     })
     .await;
+    comes("the open never fetched ahead", || {
+        read.read.load(Ordering::SeqCst) >= 5
+    })
+    .await;
     a_while().await;
     assert_eq!(read.read.load(Ordering::SeqCst), 5, "fetched ahead");
     let second = open(&other);
+    comes("the second open never fetched its own", || {
+        others.read.load(Ordering::SeqCst) >= 2
+    })
+    .await;
     a_while().await;
     assert_eq!(decodes.peak(), 3);
     // The second has its own two, and none of the node's to share.

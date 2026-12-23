@@ -1215,7 +1215,7 @@ impl Partition {
                         Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
                     })
                     .await?;
-                    // Counted against the open until it is decoded.
+                    // Held until it is decoded, unless the open ends first.
                     drop(fetching);
                     loaded
                 }
