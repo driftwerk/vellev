@@ -240,6 +240,7 @@ async fn at_the_bound_writes_are_refused_until_a_flush_frees_room() {
 async fn writes_are_refused_while_the_memory_is_at_their_line() {
     let measure: Arc<Measure> = Arc::default();
     let node = node_with(|settings| {
+        settings.unflushed_bytes = Some(160 * 1024);
         settings.hard_line = Some(HardLine {
             at: 2_000_000,
             writes_at: 1_000_000,
@@ -399,7 +400,10 @@ async fn with_every_tenant_s_flushes_failing_all_are_refused() {
 async fn a_memory_that_stays_past_the_line_does_not_refuse_for_ever() {
     let measure: Arc<Measure> = Arc::default();
     measure.0.store(1_500_000, Ordering::SeqCst);
-    let node = node_with(|settings| settings.hard_line = Some(line(&measure)));
+    let node = node_with(|settings| {
+        settings.unflushed_bytes = Some(160 * 1024);
+        settings.hard_line = Some(line(&measure));
+    });
     let acme = tenant(&node, "acme").await;
     for n in 0..3 {
         written(&acme, n * 10..(n + 1) * 10).await;
@@ -417,6 +421,7 @@ async fn at_the_memory_line_tenants_are_flushed_two_at_a_time() {
     let store = Store::new();
     let measure: Arc<Measure> = Arc::default();
     let node = node_on(store.clone(), |settings| {
+        settings.unflushed_bytes = Some(160 * 1024);
         settings.hard_line = Some(line(&measure));
     });
     let mut tenants = Vec::new();
@@ -488,6 +493,7 @@ async fn at_the_line_a_failing_tenant_holding_all_that_is_held_stops_only_itself
     let store = Store::new();
     let measure: Arc<Measure> = Arc::default();
     let node = node_on(store.clone(), |settings| {
+        settings.unflushed_bytes = Some(160 * 1024);
         settings.hard_line = Some(line(&measure));
         settings.flush_backoff = Duration::from_millis(50);
     });
@@ -604,7 +610,10 @@ async fn writes_waiting_on_a_slow_embedder_do_not_stop_the_others() {
 async fn at_the_hard_line_nothing_is_taken() {
     let measure: Arc<Measure> = Arc::default();
     measure.0.store(1_999_999, Ordering::SeqCst);
-    let node = node_with(|settings| settings.hard_line = Some(line(&measure)));
+    let node = node_with(|settings| {
+        settings.unflushed_bytes = Some(160 * 1024);
+        settings.hard_line = Some(line(&measure));
+    });
     let acme = tenant(&node, "acme").await;
     written(&acme, 0..10).await;
     until("the write taken was never flushed", || {
@@ -753,4 +762,50 @@ async fn a_write_whose_caller_has_gone_waits_no_more() {
     let next =
         tokio::time::timeout(Duration::from_secs(1), acme.write(unembedded(1000..1160))).await;
     assert!(next.is_err(), "{next:?}");
+}
+
+/// At the line for writes, rows too few to be worth a flush are not flushed
+/// on their own, and writes are taken until they are.
+#[tokio::test]
+async fn at_the_line_little_is_not_flushed_by_itself() {
+    let measure: Arc<Measure> = Arc::default();
+    measure.0.store(1_500_000, Ordering::SeqCst);
+    // A flush at the line is worth a sixteenth of the bound: 100 KiB.
+    let node = node_with(|settings| {
+        settings.unflushed_bytes = Some(1600 * 1024);
+        settings.hard_line = Some(line(&measure));
+    });
+    let acme = tenant(&node, "acme").await;
+    written(&acme, 0..10).await;
+    written(&acme, 10..20).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(acme.read(State::unflushed), 20, "flushed for a little");
+}
+
+/// Many tenants, each holding too little to be worth a flush and more than
+/// that between them at the line, are flushed, and every write gets in.
+#[tokio::test]
+async fn at_the_line_many_small_tenants_are_flushed_and_all_get_in() {
+    let measure: Arc<Measure> = Arc::default();
+    let node = node_with(|settings| {
+        settings.unflushed_bytes = Some(1600 * 1024);
+        settings.hard_line = Some(line(&measure));
+    });
+    let mut tenants = Vec::new();
+    for n in 0..12 {
+        let tenant = tenant(&node, &format!("t{n}")).await;
+        written(&tenant, 0..10).await;
+        tenants.push(tenant);
+    }
+    measure.0.store(1_500_000, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for tenant in &tenants {
+            while !offered(tenant, 10..20).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await
+    .expect("a write never got in");
 }
