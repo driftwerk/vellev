@@ -1093,6 +1093,7 @@ fn a_backup_says_where_its_default_partition_was() {
             taken(PartitionNumber::DEFAULT, 3),
         ],
         left_out: Vec::new(),
+        partial: false,
         keys: Vec::new(),
         restore_window: None,
     };
@@ -1424,7 +1425,9 @@ async fn nothing_this_release_keeps_lies_where_the_release_before_looks() {
     for prefix in listed {
         assert!(
             prefix.starts_with(&format!("{listed_records}{lineage}/{by}/"))
-                || prefix.starts_with(&format!("{listed_files}{lineage}/{by}/")),
+                || prefix.starts_with(&format!("{listed_files}{lineage}/{by}/"))
+                // What was shipped (DW-668), under the same lineage and cluster.
+                || prefix.starts_with(&format!("_backups/{tenant}/ship/{lineage}/{by}/")),
             "{prefix} was listed"
         );
     }
@@ -2364,4 +2367,67 @@ async fn a_backup_pass_lists_the_files_it_keeps_no_more_than_three_times() {
         .filter(|(asked, key)| *asked == "list" && *key == files)
         .count();
     assert!(listed == 3, "listed the files {listed} times in one pass");
+}
+
+#[tokio::test]
+async fn a_purge_deletes_what_its_cluster_shipped_of_the_tenant_and_nothing_else() {
+    let store = memory();
+    let gone = Owner {
+        tenant: TenantId::new("acme").unwrap(),
+        lineage: Lineage(uuid::Uuid::new_v4()),
+        cluster: ClusterId(uuid::Uuid::new_v4()),
+    };
+    let ship = |tenant: &str, lineage: &Lineage, cluster: &ClusterId, rest: &str| {
+        format!("_backups/{tenant}/ship/{lineage}/{cluster}/{rest}")
+    };
+    let own = [
+        ship(
+            "acme",
+            &gone.lineage,
+            &gone.cluster,
+            "3/0/links/00000000000000000007.link",
+        ),
+        ship("acme", &gone.lineage, &gone.cluster, "3/0/frames/a"),
+        ship(
+            "acme",
+            &gone.lineage,
+            &gone.cluster,
+            "4/0/files/acme/0/segment/1.segment",
+        ),
+    ];
+    let other_cluster = ClusterId(uuid::Uuid::new_v4());
+    let other_lineage = Lineage(uuid::Uuid::new_v4());
+    let kept = [
+        ship(
+            "acme",
+            &gone.lineage,
+            &other_cluster,
+            "3/0/links/00000000000000000007.link",
+        ),
+        ship(
+            "acme",
+            &other_lineage,
+            &gone.cluster,
+            "3/0/links/00000000000000000007.link",
+        ),
+        ship(
+            "acme-two",
+            &gone.lineage,
+            &gone.cluster,
+            "3/0/links/00000000000000000007.link",
+        ),
+    ];
+    for key in own.iter().chain(&kept) {
+        store.put(key, Bytes::from("shipped")).await.unwrap();
+    }
+    let backups = Backups::new(store.clone());
+    assert!(backups.any_kept(&gone).await.unwrap(), "shipped is kept");
+    let purged = backups.purge(&gone, &Claimed(true)).await.unwrap();
+    assert_eq!(purged, own.len());
+    assert_eq!(
+        keys(&store, "").await,
+        kept.iter().cloned().collect::<BTreeSet<_>>(),
+        "only what this cluster shipped of this tenant went"
+    );
+    assert!(!backups.any_kept(&gone).await.unwrap());
 }

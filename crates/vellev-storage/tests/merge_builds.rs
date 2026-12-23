@@ -1494,8 +1494,8 @@ async fn a_tenant_flushes_one_at_a_time_whoever_asks() {
 /// long hold, as a clean's of up to two minutes on a slow store, it holds
 /// its turn no longer than a merge waiting to plan does: the turn goes back
 /// and another tenant's merge takes it. It keeps its place for the lock, and
-/// what it holds stays counted, as draining, against the node's budget, as
-/// no turn stands for it now, until it commits.
+/// what it holds stays counted, as draining, as no turn stands for it now,
+/// until it commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_behind_a_long_hold_gives_its_turn_back_and_stays_counted() {
     let builds = MergeBuilds::new(1);
@@ -2183,8 +2183,8 @@ async fn taking_the_merges_of_a_writer_with_none_planned_stops_the_one_queued_an
     assert_eq!(builds.turns_taken(), taken, "a merge took a turn");
 }
 
-/// M7-R-C, at the writer: a merge that has planned is not taken, and nothing
-/// of it is changed: it is not stopped, and commits.
+/// M7-R-C, at the writer: a merge that has planned is not taken: it is not
+/// stopped, and commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn taking_the_merges_of_a_writer_whose_merge_has_planned_changes_nothing() {
     let builds = MergeBuilds::new(1);

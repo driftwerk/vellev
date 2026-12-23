@@ -105,8 +105,8 @@ use futures::stream::{self, BoxStream, StreamExt};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
-use vellev_core::{RequestId, TenantId};
-use vellev_storage::backups::{Backup, Backups, Held, Owner, Retention};
+use vellev_core::{CollectionName, RequestId, TenantId};
+use vellev_storage::backups::{Backup, Backups, Choices, Held, Owner, Retention};
 use vellev_storage::blobs::{unanswered, Blobs, Created, Listed};
 use vellev_storage::coordinator::{
     Adoption, BackupAges, Coordinator, CoordinatorError, Generation, Identity, LogPosition,
@@ -304,7 +304,18 @@ fn claim_problem(hold: Duration, bounds: RequestBounds) -> Option<String> {
 impl Node {
     /// Back `tenant` up now, whenever it was last backed up.
     pub async fn back_up(&self, tenant: &TenantId) -> Result<Backup> {
+        self.back_up_choosing(tenant, Choices::new()).await
+    }
+
+    /// [`Self::back_up`], holding or leaving out the collections `choices`
+    /// names, for this backup alone. One asked to leave something out is not
+    /// counted as the tenant's backup by the schedule, which still takes its
+    /// own when due.
+    pub async fn back_up_choosing(&self, tenant: &TenantId, choices: Choices) -> Result<Backup> {
         self.0.served(tenant)?;
+        if choices.values().any(|held| !held) {
+            self.0.can_leave_out()?;
+        }
         let backups = self.0.backups()?;
         if self.0.coordinator.identity(tenant).await?.is_none() {
             return Err(NodeError::UnknownTenant(tenant.clone()));
@@ -315,7 +326,7 @@ impl Node {
                 inner.backup_stats.failed(BackupStage::Claim);
             })?;
             let claim = claim.ok_or_else(|| NodeError::BackingUp(tenant.clone()))?;
-            inner.backed_up(&backups, claim).await
+            inner.backed_up(&backups, claim, &choices).await
         })
         .await
     }
@@ -335,6 +346,14 @@ impl Node {
             Some((now, owner)) if now.committed => Ok(backups.list(&owner).await?),
             _ => Ok(backups.of_any(tenant).await?),
         }
+    }
+
+    /// The collections backup `id` of those [`Self::backups`] lists left
+    /// out; none if it is not listed, as one pruned since is not.
+    pub async fn left_out_of(&self, tenant: &TenantId, id: Uuid) -> Result<Vec<CollectionName>> {
+        let listed = self.backups(tenant).await?;
+        let found = listed.into_iter().find(|backup| backup.id == id);
+        Ok(found.map(|backup| backup.left_out).unwrap_or_default())
     }
 
     /// Put `tenant` back as its own backup `id` took it, as a new commit,
@@ -933,7 +952,8 @@ impl Inner {
                     }
                 }
                 match self.claim(&key.tenant, due).await {
-                    Ok(Some(claim)) => match self.backed_up(&backups, claim).await {
+                    Ok(Some(claim)) => match self.backed_up(&backups, claim, &Choices::new()).await
+                    {
                         Ok(_) | Err(NodeError::Empty(_)) => {}
                         Err(error) => tracing::warn!(tenant = %key.tenant, %error, "backup failed"),
                     },
@@ -983,10 +1003,16 @@ impl Inner {
 
     /// Back up the tenant `claim` is on, under it, prune its backups, and
     /// let the claim go.
-    async fn backed_up(&self, backups: &Backups, mut claim: Claim) -> Result<Backup> {
+    async fn backed_up(
+        &self,
+        backups: &Backups,
+        mut claim: Claim,
+        choices: &Choices,
+    ) -> Result<Backup> {
         let began = tokio::time::Instant::now();
-        let made = self.backed_up_under(backups, &mut claim).await;
-        claim.let_go(made.is_ok()).await;
+        let made = self.backed_up_under(backups, &mut claim, choices).await;
+        let whole = choices.values().all(|held| *held);
+        claim.let_go(made.is_ok() && whole).await;
         if made.is_ok() {
             self.backup_stats.backup_took(began.elapsed());
         }
@@ -999,15 +1025,27 @@ impl Inner {
     /// removed while it was copied is forgotten: its files lie under that
     /// tenant's lineage, which its purge deletes, and looks over again for
     /// a day after.
-    async fn backed_up_under(&self, backups: &Backups, claim: &mut Claim) -> Result<Backup> {
+    async fn backed_up_under(
+        &self,
+        backups: &Backups,
+        claim: &mut Claim,
+        choices: &Choices,
+    ) -> Result<Backup> {
         let tenant = claim.of.tenant.clone();
         let (backup, owner) = self
-            .backup_made(backups, claim)
+            .backup_made(backups, claim, choices)
             .await
             .inspect_err(|error| {
                 // A tenant removed meanwhile, or with nothing to back up, has
                 // no backup to have failed at.
-                if !matches!(error, NodeError::UnknownTenant(_) | NodeError::Empty(_)) {
+                // Nor has one asked for by a collection there is not.
+                let asked_wrongly = matches!(
+                    error,
+                    NodeError::Storage(StorageError::UnknownCollection(_))
+                );
+                if !asked_wrongly
+                    && !matches!(error, NodeError::UnknownTenant(_) | NodeError::Empty(_))
+                {
                     self.backup_stats.failed(BackupStage::Backup);
                 }
             })?;
@@ -1041,16 +1079,22 @@ impl Inner {
     }
 
     /// [`Self::backed_up_under`] up to the backup made and looked at again.
-    async fn backup_made(&self, backups: &Backups, claim: &mut Claim) -> Result<(Backup, Owner)> {
+    async fn backup_made(
+        &self,
+        backups: &Backups,
+        claim: &mut Claim,
+        choices: &Choices,
+    ) -> Result<(Backup, Owner)> {
         let tenant = claim.of.tenant.clone();
         let known = self.known(&tenant).await?;
         let (_, owner) = known.ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
         let partitions = [key(&tenant)];
-        let copying = backups.copy(
+        let copying = backups.copy_choosing(
             &self.blobs,
             self.coordinator.as_ref(),
             &owner,
             &partitions,
+            choices,
             &*claim,
         );
         let copied = claim
@@ -2123,6 +2167,7 @@ mod tests {
                 left_out: Vec::new(),
             }],
             left_out: Vec::new(),
+            partial: false,
             keys: Vec::new(),
             restore_window: None,
         };

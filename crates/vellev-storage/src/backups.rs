@@ -53,7 +53,7 @@
 //! lost file no later backup lists is never mended, and fails at restore
 //! for as long as it is kept.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -145,6 +145,10 @@ impl Owner {
     }
 }
 
+/// Whether a backup is to hold each collection named, whatever the
+/// collection's own setting says; one not named goes by its setting.
+pub type Choices = BTreeMap<CollectionName, bool>;
+
 /// The version of the records this release writes, and the newest it
 /// reads. A field added to a record has a default, so that records
 /// written before it still read, and releases before it read the record
@@ -172,6 +176,11 @@ pub struct Backup {
     /// The collections it left out: a restore from it does not have them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<CollectionName>,
+    /// Whether it leaves out something the collections' settings hold, as
+    /// whoever asked for it chose. Such a one stands in for no other as
+    /// backups are pruned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     /// The tenant's keys, by the hashes of their secrets.
     #[serde(default)]
     pub keys: Vec<TenantKey>,
@@ -286,6 +295,18 @@ impl Home {
             self.cluster
         )
     }
+
+    /// What this cluster shipped of the tenant as it was committed
+    /// (DW-668): the links, spilled frames and checkpoint files of every
+    /// incarnation and partition, under the layout of [`crate::link`].
+    fn shipped(&self) -> String {
+        format!(
+            "{}ship/{}/{}/",
+            named(&self.tenant),
+            self.lineage,
+            self.cluster
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -345,10 +366,27 @@ impl Backups {
         partitions: &[PartitionKey],
         held: &dyn Held,
     ) -> Result<Option<Copied>> {
+        let choices = Choices::new();
+        self.copy_choosing(primary, coordinator, owner, partitions, &choices, held)
+            .await
+    }
+
+    /// [`Self::copy`], holding each collection `choices` names or leaving it
+    /// out as they say, for this backup alone. Refused, copying nothing, if
+    /// they name one there is not.
+    pub async fn copy_choosing(
+        &self,
+        primary: &Arc<dyn Blobs>,
+        coordinator: &dyn Coordinator,
+        owner: &Owner,
+        partitions: &[PartitionKey],
+        choices: &Choices,
+        held: &dyn Held,
+    ) -> Result<Option<Copied>> {
         let mut attempt = 1;
         loop {
             match self
-                .attempt(primary, coordinator, owner, partitions, held)
+                .attempt(primary, coordinator, owner, partitions, choices, held)
                 .await
             {
                 Err(StorageError::Missing { key }) if attempt < ATTEMPTS => {
@@ -366,10 +404,12 @@ impl Backups {
         coordinator: &dyn Coordinator,
         owner: &Owner,
         partitions: &[PartitionKey],
+        choices: &Choices,
         held: &dyn Held,
     ) -> Result<Option<Copied>> {
         let now = self.clock.now();
-        let Some(backup) = taken(primary, coordinator, owner, partitions, now).await? else {
+        let taking = taken(primary, coordinator, owner, partitions, choices, now);
+        let Some(backup) = taking.await? else {
             return Ok(None);
         };
         let pending = record(&backup, PENDING);
@@ -641,14 +681,26 @@ impl Backups {
         };
         let mut by_time: Vec<&(String, Backup)> = complete().collect();
         by_time.sort_by_key(|(_, backup)| backup.taken_at);
-        let times: Vec<_> = by_time.iter().map(|(_, backup)| backup.taken_at).collect();
-        let kept_whatever = [newest(|_| true), newest(Backup::holds_data)];
+        // Partial ones are thinned among themselves, so that none takes the
+        // place of a whole one in a tier, and the newest whole one holding
+        // anything is kept whatever its age.
+        let (partial, whole): (Vec<_>, Vec<_>) = by_time
+            .iter()
+            .copied()
+            .partition(|(_, backup)| backup.partial);
+        let dropped = [whole, partial].into_iter().flat_map(|group| {
+            let times: Vec<_> = group.iter().map(|(_, backup)| backup.taken_at).collect();
+            let drops = keep.drops(now, &times);
+            group.into_iter().zip(drops).filter(|(_, dropped)| *dropped)
+        });
+        let kept_whatever = [
+            newest(|_| true),
+            newest(Backup::holds_data),
+            newest(|backup| backup.holds_data() && !backup.partial),
+        ];
         let aged = Aged {
             now,
-            dropped: by_time
-                .iter()
-                .zip(keep.drops(now, &times))
-                .filter(|(_, dropped)| *dropped)
+            dropped: dropped
                 .map(|((key, _), _)| key.clone())
                 .filter(|key| !kept_whatever.iter().flatten().any(|kept| kept == key))
                 .collect(),
@@ -744,9 +796,10 @@ impl Backups {
     /// records, usable or not, and files.
     async fn kept_of(&self, owner: &Owner) -> Result<Vec<String>> {
         let home = owner.home();
-        let (records, files) = (home.records(), home.files());
-        let (records, files) = futures::try_join!(self.keys(&records), self.keys(&files))?;
-        Ok(records.into_iter().chain(files).collect())
+        let (records, files, shipped) = (home.records(), home.files(), home.shipped());
+        let (records, files, shipped) =
+            futures::try_join!(self.keys(&records), self.keys(&files), self.keys(&shipped))?;
+        Ok(records.into_iter().chain(files).chain(shipped).collect())
     }
 
     async fn keys(&self, prefix: &str) -> Result<HashSet<String>> {
@@ -1002,19 +1055,28 @@ async fn taken(
     coordinator: &dyn Coordinator,
     owner: &Owner,
     partitions: &[PartitionKey],
+    choices: &Choices,
     now: DateTime<Utc>,
 ) -> Result<Option<Backup>> {
     let mut taken = Vec::with_capacity(partitions.len());
     let mut left_out = Vec::new();
+    let mut names = HashSet::new();
+    let mut partial = false;
     for key in partitions {
         let committed = coordinator
             .committed(key)
             .await?
             .ok_or_else(|| crate::coordinator::CoordinatorError::UnknownPartition(key.clone()))?;
-        let contents = Partition::contents(key.clone(), primary.clone(), &committed).await?;
+        let contents =
+            Partition::contents(key.clone(), primary.clone(), &committed, choices).await?;
+        names.extend(contents.names);
+        partial |= contents.partial;
         let files = match contents.left_out.is_empty() {
             true => contents.files,
-            false => contents.files.iter().map(|key| lean::marked(key)).collect(),
+            false => {
+                let marked = |key: &String| lean::marked(key, &contents.left_out, contents.as_set);
+                contents.files.iter().map(marked).collect()
+            }
         };
         left_out.extend(contents.left_out_names);
         taken.push(Taken {
@@ -1028,6 +1090,9 @@ async fn taken(
     }
     if !taken.iter().any(|taken| taken.head.is_some()) {
         return Ok(None);
+    }
+    if let Some(unknown) = choices.keys().find(|name| !names.contains(*name)) {
+        return Err(StorageError::UnknownCollection(unknown.clone()));
     }
     left_out.sort();
     left_out.dedup();
@@ -1044,6 +1109,7 @@ async fn taken(
         taken_at: taken_at(now),
         partitions: taken,
         left_out,
+        partial,
         keys: coordinator.keys(&owner.tenant).await?,
         restore_window: coordinator.restore_window(&owner.tenant).await?,
     }))

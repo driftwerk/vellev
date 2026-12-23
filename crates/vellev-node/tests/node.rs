@@ -8545,8 +8545,9 @@ impl Blobs for Listing {
 async fn thousands_of_purged_tenants_are_looked_over_once_each_between_nodes_and_many_together() {
     const PURGED: usize = 5_000;
     const LATENCY: Duration = Duration::from_millis(50);
-    /// A listing of a tenant's files, and two of what is kept of it.
-    const LISTINGS: usize = 3;
+    /// A listing of a tenant's files, and three of what is kept of it: its
+    /// records, its files, and what was shipped (DW-668).
+    const LISTINGS: usize = 4;
     let cluster = Cluster::new();
     let coordinator = &cluster.coordinator;
     let purged: Vec<PartitionKey> = (0..PURGED)
@@ -11469,6 +11470,46 @@ async fn a_tenant_is_unsettled_until_its_flushes_and_merges_are_done() {
     node.shutdown().await;
 }
 
+/// Bench signals: a flush is under way until the node has noted it for its
+/// merges, not only until its rows are out of memory: held in between, the
+/// tenant is not settled, and nor is it if whoever asked for the flush stops
+/// waiting there (DW-1016).
+#[tokio::test]
+async fn a_tenant_stays_unsettled_between_a_flushs_checkpoint_and_its_merges() {
+    let cluster = Cluster::new();
+    let node = cluster.node_with(10);
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    let gate = acme.writer().hold_checkpoints_once_adopted();
+
+    // The flush the node makes itself.
+    written_in_batches(&acme, 0, 10, 10).await;
+    gate.reached.notified().await;
+    assert_eq!(acme.read(State::unflushed), 0, "its rows are out of memory");
+    assert_eq!(node.unsettled(), 1, "its merges are still to be looked at");
+    gate.release.notify_one();
+    assert!(settled_within(&node, Duration::from_secs(10)).await);
+
+    // One asked for, and given up on there.
+    written_in_batches(&acme, 10, 15, 5).await;
+    tokio::select! {
+        biased;
+        flushed = acme.flush() => panic!("held at its checkpoint, not {flushed:?}"),
+        () = gate.reached.notified() => {}
+    }
+    // Dropped there, with nothing run since.
+    assert_eq!(acme.read(State::unflushed), 0);
+    assert_eq!(node.unsettled(), 1, "made, and no round since");
+    assert!(
+        settled_within(&node, Duration::from_secs(10)).await,
+        "no round was asked for"
+    );
+    node.shutdown().await;
+}
+
 /// Bench signals: a flush under way is not settled, however long it takes.
 #[tokio::test]
 async fn a_tenant_whose_flush_never_answers_stays_unsettled() {
@@ -12175,4 +12216,27 @@ async fn a_stalled_run_still_counts_in_the_lag() {
         report.lag.is_some_and(|lag| lag >= Duration::from_secs(40)),
         "a stalled run's commits wait: {report:?}"
     );
+}
+
+#[tokio::test]
+async fn what_was_shipped_of_a_removed_tenant_is_purged_with_the_rest() {
+    let (cluster, node, backup) = shipping_cluster();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    node.tenant(&acme)
+        .await
+        .unwrap()
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    shipped_through(&cluster, &node, &backup, &acme).await;
+    assert!(
+        !listed(&backup, "_backups/acme/ship/").await.is_empty(),
+        "something was shipped"
+    );
+
+    assert!(node.drop_tenant(&acme).await.unwrap());
+    cluster.clock.advance(hold());
+    node.purge_due().await.unwrap();
+    assert_eq!(listed(&backup, "_backups/acme/").await, [] as [String; 0]);
 }

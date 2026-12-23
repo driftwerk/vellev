@@ -80,7 +80,7 @@ impl IdentityKeys {
     }
 
     /// The person `token` names, if it is signed by a trusted key, has not
-    /// expired, and is for `tenant`.
+    /// expired, is past its `nbf` if it has one, and is for `tenant`.
     fn verify(&self, token: &str, tenant: &TenantId) -> std::result::Result<Identity, ApiError> {
         let invalid = |why: &str| {
             ApiError::new(
@@ -103,6 +103,12 @@ impl IdentityKeys {
         let claims = jsonwebtoken::decode::<Claims>(token, key, &validation)
             .map_err(|error| invalid(&error.to_string()))?
             .claims;
+        // Checked here: `jsonwebtoken` passes over an `nbf` it cannot read
+        // as a `u64`. The leeway is the one it gives expiry.
+        let latest = jsonwebtoken::get_current_timestamp() + validation.leeway;
+        if claims.not_before.is_some_and(|from| from > latest as f64) {
+            return Err(invalid("not yet good"));
+        }
         if claims.tenant != tenant.as_str() {
             return Err(invalid("for another tenant"));
         }
@@ -125,6 +131,8 @@ struct Claims {
     identity_id: String,
     #[serde(default)]
     teams: Vec<String>,
+    #[serde(default, rename = "nbf")]
+    not_before: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +168,12 @@ impl Viewer {
             return filter;
         };
         Some(match filter {
+            // Joined into the caller's own `and`, so that what it holds
+            // nests no deeper than it did without the rule.
+            Some(Filter::And(mut all)) => {
+                all.insert(0, rule);
+                Filter::And(all)
+            }
             Some(filter) => Filter::And(vec![rule, filter]),
             None => rule,
         })

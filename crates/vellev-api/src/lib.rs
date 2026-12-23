@@ -22,7 +22,8 @@ pub const CONSISTENCY: &str = "x-vellev-consistency";
 
 /// A request header naming the person a read is for, inside a tenant: a
 /// JWT signed with Ed25519 by a key the node trusts, naming the tenant, the
-/// person's `identity_id` and `teams`, and when it expires (`exp`).
+/// person's `identity_id` and `teams`, when it expires (`exp`) and, if it
+/// says, the time before which it is not good (`nbf`).
 pub const IDENTITY: &str = "x-vellev-identity";
 
 /// A request header naming a write with a UUID, the same on every try of
@@ -490,6 +491,17 @@ pub struct Adopt {
     pub with_keys: bool,
 }
 
+/// What a backup asked for now is to hold that differs from what each
+/// collection's `backup` setting says.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupRequest {
+    /// Collections by name: true to hold one, false to leave it out. One not
+    /// named goes by its setting.
+    #[serde(default)]
+    pub collections: std::collections::BTreeMap<String, bool>,
+}
+
 /// A copy of a tenant kept in the backup store.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +523,9 @@ pub struct Backup {
     /// How many files it is kept as, each shared with the backups that
     /// need it too.
     pub files: usize,
+    /// The collections it left out: a restore from it does not have them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -532,6 +547,10 @@ pub struct Restored {
     #[serde(default)]
     pub incarnation: u64,
     pub position: u64,
+    /// Of a restore from a backup, the collections the backup left out,
+    /// which the tenant no longer has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
 }
 
 impl Restored {
@@ -1474,6 +1493,7 @@ impl Backup {
             taken_at,
             position,
             files,
+            left_out: Vec::new(),
         }
     }
 }
@@ -1490,6 +1510,7 @@ impl Restored {
             from,
             incarnation,
             position,
+            left_out: Vec::new(),
         }
     }
 }

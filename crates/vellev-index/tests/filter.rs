@@ -329,6 +329,17 @@ fn nesting_is_bounded() {
         nested(MAX_DEPTH).compile(&collection()),
         Err(FilterError::TooDeep)
     );
+    // An `and` at the root is not counted, and no other is passed over.
+    let joined = |depth| Filter::And(vec![nested(depth)]);
+    assert!(joined(MAX_DEPTH - 1).compile(&collection()).is_ok());
+    assert_eq!(
+        joined(MAX_DEPTH).compile(&collection()),
+        Err(FilterError::TooDeep)
+    );
+    assert_eq!(
+        Filter::And(vec![joined(MAX_DEPTH - 1)]).compile(&collection()),
+        Err(FilterError::TooDeep)
+    );
 }
 
 const OWNERS: [&str; 3] = ["ada", "bob", "team:core"];
