@@ -2509,6 +2509,11 @@ async fn a_checkpoint_whose_manifest_is_gone_is_skipped_but_one_that_cannot_be_r
     );
     let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
     assert_eq!(shipping.base, None, "no base recorded on a failed read");
+    assert_eq!(
+        shipping.cap,
+        Some(first_at),
+        "held at the newest checkpoint when it began, though no base was recorded"
+    );
 
     // Gone, as a clean deletes it: the one before is used.
     cluster.blobs.delete(&second.0).await.unwrap();
