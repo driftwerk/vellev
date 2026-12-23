@@ -1598,6 +1598,13 @@ What it does not say, and how that shows:
   known before a row is read.
 - Only `nearest` is sampled; a hybrid search's vector leg is not yet.
 
+A hybrid search counts as the default configuration, as a `nearest` one
+does, when it names no `oversample` (and offers at most 100 `candidates` for
+fusing, which the node's default limits ensure); otherwise it is `custom`. Both kinds of search on one collection
+feed that collection's one recall figure, as both run on the one index; a
+hybrid search's own oversample is smaller for a large `limit`, so a
+collection that gets both is read as the mix of the two.
+
 ### Recall on real embeddings
 
 The default rescore budget is held to a recall gate on real embeddings,

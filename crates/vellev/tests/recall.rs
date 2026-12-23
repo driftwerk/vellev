@@ -267,6 +267,33 @@ async fn a_hybrid_search_is_sampled_for_its_vector_leg_and_not_its_fused_answer(
     served.stop().await;
 }
 
+/// A hybrid search that names its oversample is not the default
+/// configuration, and is counted as that and not scanned: as a `nearest`
+/// search is. (More than 100 candidates, which the node refuses unless its
+/// limits are raised, is `custom` too.)
+#[tokio::test]
+async fn a_hybrid_search_with_its_own_oversample_is_custom() {
+    let (served, sampler) = sampling(1.0).await;
+    for (n, extra) in [
+        json!({ "oversample": 4 }),
+        json!({ "oversample": 2, "candidates": 50 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = json!({ "text": "fox", "vector": [1.0, 0.0], "limit": 10 });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, answer) = served.post(HYBRID, body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(sampler.count(Outcome::Custom), n as u64 + 1);
+    }
+    assert_eq!(sampler.queued(), 0);
+    assert_eq!(sampler.count(Outcome::Compared), 0);
+    served.stop().await;
+}
+
 /// Words alone, or no weight on the meaning, run no vector leg: nothing to
 /// sample, and nothing counted.
 #[tokio::test]
