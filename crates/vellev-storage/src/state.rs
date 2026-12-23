@@ -4228,6 +4228,14 @@ mod tests {
         assert_eq!(planned_run(&tail, &sized(1)), None);
     }
 
+    /// A run the ratio cuts short is not a full one: it waits to be
+    /// `fanout` long, though the run it was cut from could grow no further.
+    #[test]
+    fn a_run_cut_short_by_the_ratio_is_not_full() {
+        let sizes = whole(&[200_000, 200_000, 450_000, 450_000]);
+        assert_eq!(planned_run(&sizes, &sized(10_000)), Some(2..4));
+    }
+
     /// Writes to a tenant: rows flushed, some upserted over or deleted from
     /// the segments there are, then merged until nothing is due. What the
     /// merges wrote, and the segments left.
@@ -4246,6 +4254,18 @@ mod tests {
             }
         }
         (written, segments)
+    }
+
+    /// M2-R3: under steady flushes a row is written by merges about once
+    /// each time its segment doubles or more, however much the tenant holds.
+    #[test]
+    fn steady_flushes_are_each_merged_a_few_times() {
+        let merging = Merging {
+            rows: 1_024_000,
+            ..sized(1_000)
+        };
+        let (written, _) = simulated(&[(1_000, 0); 500], &merging);
+        assert!(written <= 6 * 500_000, "{written} rows written for 500,000");
     }
 
     proptest::proptest! {
