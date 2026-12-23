@@ -37,8 +37,8 @@ use crate::format::{
 };
 use crate::freed::{off_the_async_threads, FreedOff};
 use crate::merge_builds::{
-    HeldAt, MergeBuild, MergeBuilds, OnPool, Probe, Reservation, UnlessDeleted, Uploading,
-    ASKS_EVERY, MERGE_BUILDS,
+    FlushShare, HeldAt, MergeBuild, MergeBuilds, OnPool, Probe, Reservation, UnlessDeleted,
+    Uploading, ASKS_EVERY, MERGE_BUILDS,
 };
 use crate::mutation::{Batch, Mutation, Receipt, Unembedded, Vectorize, Weight};
 use crate::published::{FreesHeld, Published};
@@ -2681,6 +2681,12 @@ impl Writer {
         stopping: &Stopping,
         held_at: Option<HeldAt>,
     ) -> Result<(Snapshot, Option<Fit>)> {
+        // Counted from here until the snapshot is adopted or dropped (M9):
+        // every flush comes this way, a merge's flush-along among them.
+        let reckoned = self
+            .partition
+            .read(|state| state.flush_reckoning(&snapshot, self.merging.clustered_above));
+        snapshot.share = Some(FlushShare::new(&self.merge_builds, reckoned));
         while self
             .partition
             .read(|state| state.copy_rows(&mut snapshot, COPIED_AT_ONCE))
@@ -3271,16 +3277,27 @@ impl Writer {
             Ok(Some((file, Some(vectors), ())))
         };
         let catalog = snapshot.catalog.clone();
+        // The build holds its share too, so that one no longer awaited is
+        // counted until it ends.
+        let share = snapshot.share.clone();
+        let rows = move |stopping: &Stopping, build: Option<&MergeBuild>, on: OnPool<'_>| {
+            rows(stopping, build, on)
+                .map(|made| made.map(|(file, vectors, ())| (file, vectors, share)))
+        };
         let built = self.built_stopping(rows, catalog, stopping, None, held_at);
         let built = built.await?;
-        let Some((built, ())) = built else {
+        let Some((built, _share)) = built else {
             return Err(stopped());
         };
         let prepared = Self::prepared(names.meta(shape), built, self.writes())?;
-        if !self
+        staged.flushing = snapshot.share.clone();
+        let uploaded = self
             .upload_stopping(&prepared, staged, stopping, None)
-            .await?
-        {
+            .await;
+        // Each upload under way holds its own: once they are waited for,
+        // the snapshot's is the flush's.
+        staged.flushing = None;
+        if !uploaded? {
             return Err(stopped());
         }
         Ok(Some(prepared))
@@ -3294,6 +3311,7 @@ impl Writer {
             keys: Vec::new(),
             putting: Vec::new(),
             carrying: None,
+            flushing: None,
         }
     }
 
@@ -3480,7 +3498,9 @@ impl Writer {
                 None => bytes.clone(),
             };
             let (blobs, owned) = (self.partition.blobs.clone(), key.to_string());
+            let flushing = staged.flushing.clone();
             staged.putting.push(tokio::spawn(async move {
+                let _flushing = flushing;
                 match spill {
                     Some(spill) => blobs.put_spilled(&owned, bytes, spill).await,
                     None => blobs.put(&owned, bytes).await,
@@ -5361,6 +5381,9 @@ struct Staged {
     putting: Vec<tokio::task::JoinHandle<Result<()>>>,
     /// A merge's share in what it uploads: see [`UnlessDeleted`].
     carrying: Option<Arc<Uploading>>,
+    /// A flush's, which each of its uploads keeps until it ends, awaited or
+    /// not.
+    flushing: Option<Arc<FlushShare>>,
 }
 
 impl Staged {

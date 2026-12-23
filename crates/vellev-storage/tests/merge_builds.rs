@@ -2366,3 +2366,226 @@ async fn a_merge_at_its_plan_leaves_the_building_lock_free_to_a_take() {
     assert_eq!(builds.largest_reckoned(), 0);
     assert_eq!(writer.timings().merges_ended(MergeEnd::Stopped), 1);
 }
+
+/// A store that, once armed, holds the next upload of one kind of file,
+/// a merged segment's apart, until let go.
+#[derive(Debug)]
+struct HeldFlushes {
+    inner: Arc<dyn Blobs>,
+    kind: fn(&str) -> bool,
+    armed: AtomicBool,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl HeldFlushes {
+    /// Holding a flushed segment's upload.
+    fn over(cluster: &mut Cluster) -> Arc<Self> {
+        Self::of(cluster, |key| {
+            key.ends_with(".segment") && !key.contains("-merged")
+        })
+    }
+
+    /// Holding a checkpoint's, which names what was uploaded before it.
+    fn over_the_checkpoint(cluster: &mut Cluster) -> Arc<Self> {
+        Self::of(cluster, |key| key.contains("/manifest/"))
+    }
+
+    fn of(cluster: &mut Cluster, kind: fn(&str) -> bool) -> Arc<Self> {
+        let held = Arc::new(Self {
+            inner: cluster.blobs.clone(),
+            kind,
+            armed: AtomicBool::new(false),
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        cluster.blobs = held.clone();
+        held
+    }
+}
+
+#[async_trait]
+impl Blobs for HeldFlushes {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if (self.kind)(key) && self.armed.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// Wait until `done`, asking often.
+async fn comes(what: &str, done: impl Fn() -> bool) {
+    within(60, what, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// M9-R2. While a flush's build is held, what the node's flushes hold is its
+/// reckoning, and two flushes' is both; nothing once they have committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_is_counted_while_it_builds_and_not_once_committed() {
+    let builds = MergeBuilds::new(1);
+    let (one, other) = (Cluster::new().await, Cluster::new().await);
+    let writers = [
+        flushed(&one, &builds, 0).await,
+        flushed(&other, &builds, 0).await,
+    ];
+    for writer in &writers {
+        more_notes(writer, 0, 1_000).await;
+    }
+    assert_eq!(builds.flush_build_bytes(), 0);
+    builds.hold(Some(Holding::FlushUntilStopped));
+    let flush = |writer: &Arc<Writer>| {
+        let writer = writer.clone();
+        tokio::spawn(async move { writer.flush().await })
+    };
+    let first = flush(&writers[0]);
+    comes("the first flush never built", || builds.held() == 1).await;
+    let alone = builds.flush_build_bytes();
+    assert!(alone > 0, "a flush under way is not counted");
+    assert_eq!(alone, builds.last_flush_reckoned());
+    let second = flush(&writers[1]);
+    comes("the second flush never built", || builds.held() == 2).await;
+    assert_eq!(
+        builds.flush_build_bytes(),
+        alone + builds.last_flush_reckoned()
+    );
+    builds.hold(None);
+    for flushing in [first, second] {
+        within(60, "a flush never ended", flushing)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(builds.flush_build_bytes(), 0);
+}
+
+/// M9-R2. A flush whose upload fails holds nothing once it has failed.
+#[tokio::test]
+async fn a_flush_that_fails_is_counted_no_more() {
+    let builds = MergeBuilds::new(1);
+    let mut cluster = Cluster::new().await;
+    let observed = cluster.observed();
+    cluster.blobs = observed.clone();
+    let writer = flushed(&cluster, &builds, 0).await;
+    more_notes(&writer, 0, 1_000).await;
+    observed.fail_puts.store(true, Ordering::SeqCst);
+    assert!(writer.flush().await.is_err());
+    assert!(builds.last_flush_reckoned() > 0, "it was never counted");
+    assert_eq!(builds.flush_build_bytes(), 0);
+}
+
+/// M9-R2. A flush no longer awaited, as its build runs on, is counted until
+/// the build has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_dropped_is_counted_until_its_build_has_ended() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 0).await;
+    more_notes(&writer, 0, 1_000).await;
+    builds.hold(Some(Holding::FlushUntilStopped));
+    let flushing = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.flush().await }
+    });
+    comes("the flush never built", || builds.held() == 1).await;
+    let counted = builds.flush_build_bytes();
+    assert!(counted > 0, "a flush under way is not counted");
+    flushing.abort();
+    assert!(flushing.await.unwrap_err().is_cancelled());
+    assert_eq!(builds.flush_build_bytes(), counted);
+    builds.hold(None);
+    comes("the build dropped is counted still", || {
+        builds.flush_build_bytes() == 0
+    })
+    .await;
+}
+
+/// M9-R2. The rows a merge flushes along with its commit are counted while
+/// that flush is under way, and not once the merge has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_along_with_a_merge_is_counted_while_under_way() {
+    let builds = MergeBuilds::new(1);
+    let mut cluster = Cluster::new().await;
+    let held = HeldFlushes::over(&mut cluster);
+    let writer = flushed(&cluster, &builds, 2).await;
+    let (gate, merging) = at_its_gate(&writer).await;
+    let before = builds.last_flush_reckoned();
+    more_notes(&writer, 10_000, 1_000).await;
+    held.armed.store(true, Ordering::SeqCst);
+    gate.release.notify_one();
+    within(60, "the merge flushed nothing", held.reached.notified()).await;
+    assert_ne!(builds.last_flush_reckoned(), before);
+    assert_eq!(builds.flush_build_bytes(), builds.last_flush_reckoned());
+    held.release.notify_one();
+    let merged = within(60, "the merge never ended", merging).await;
+    assert!(merged.unwrap().unwrap().is_some());
+    assert_eq!(builds.flush_build_bytes(), 0);
+}
+
+/// M9-R2. A flush is counted past its upload, until its segment is adopted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_is_counted_until_its_segment_is_adopted() {
+    let builds = MergeBuilds::new(1);
+    let mut cluster = Cluster::new().await;
+    let held = HeldFlushes::over_the_checkpoint(&mut cluster);
+    let writer = flushed(&cluster, &builds, 0).await;
+    more_notes(&writer, 0, 1_000).await;
+    held.armed.store(true, Ordering::SeqCst);
+    let flushing = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.flush().await }
+    });
+    within(60, "the flush never committed", held.reached.notified()).await;
+    assert!(
+        builds.flush_build_bytes() > 0,
+        "uploaded, and counted no more"
+    );
+    held.release.notify_one();
+    within(60, "the flush never ended", flushing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(builds.flush_build_bytes(), 0);
+}
+
+/// M9-R2. So is the flush a node makes of a tenant it lets go, under the
+/// building lock it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_let_go_s_flush_is_counted_while_it_builds() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 0).await;
+    more_notes(&writer, 0, 1_000).await;
+    builds.hold(Some(Holding::FlushUntilStopped));
+    let stop = vellev_index::stop::Stop::new();
+    let flushing = tokio::spawn({
+        let (writer, stop) = (writer.clone(), stop.clone());
+        async move {
+            let mut building = writer.building_if_free().expect("nothing builds");
+            building.flush(&stop).await
+        }
+    });
+    comes("the flush never built", || builds.held() == 1).await;
+    assert!(builds.flush_build_bytes() > 0, "not counted");
+    builds.hold(None);
+    within(60, "the flush never ended", flushing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(builds.flush_build_bytes(), 0);
+}

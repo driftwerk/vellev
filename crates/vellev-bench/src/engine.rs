@@ -186,6 +186,22 @@ impl Vellev {
         })
     }
 
+    /// A key that reaches this tenant alone, issued by the admin key this
+    /// was made with. Its secret is the only place it is shown.
+    pub async fn issue_key(&self) -> Result<String> {
+        let path = format!("/v1/tenants/{}/keys", self.tenant);
+        let issued = self.call(reqwest::Method::POST, &path, None).await?;
+        let key = issued["key"]
+            .as_str()
+            .ok_or_else(|| eyre!("no key in the answer to {path}"))?;
+        Ok(key.to_string())
+    }
+
+    /// The same node and tenant, reached with `key`.
+    pub fn with_key(&self, key: &str) -> Result<Vellev> {
+        Vellev::new(&self.url, &self.metrics, key, &self.tenant)
+    }
+
     async fn call(
         &self,
         method: reqwest::Method,
