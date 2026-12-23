@@ -2550,3 +2550,30 @@ async fn a_flush_is_counted_until_its_segment_is_adopted() {
         .unwrap();
     assert_eq!(builds.flush_build_bytes(), 0);
 }
+
+/// M9-R2. So is the flush a node makes of a tenant it lets go, under the
+/// building lock it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_let_go_s_flush_is_counted_while_it_builds() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 0).await;
+    more_notes(&writer, 0, 1_000).await;
+    builds.hold(Some(Holding::FlushUntilStopped));
+    let stop = vellev_index::stop::Stop::new();
+    let flushing = tokio::spawn({
+        let (writer, stop) = (writer.clone(), stop.clone());
+        async move {
+            let mut building = writer.building_if_free().expect("nothing builds");
+            building.flush(&stop).await
+        }
+    });
+    comes("the flush never built", || builds.held() == 1).await;
+    assert!(builds.flush_build_bytes() > 0, "not counted");
+    builds.hold(None);
+    within(60, "the flush never ended", flushing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(builds.flush_build_bytes(), 0);
+}
