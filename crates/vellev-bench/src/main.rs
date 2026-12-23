@@ -109,6 +109,12 @@ struct Args {
     /// Writers of the recheck's phases; the first, 0, is the idle one.
     #[arg(long, value_delimiter = ',', default_value = "0,1,2")]
     f5_writers: Vec<usize>,
+    /// Section 6's stage B (burst plan r2): the stages' p99 of bursts of 16
+    /// with a tenant's key and a writer going, against the plan's targets,
+    /// after the ordinary run, vellev only. Written to stageb.md and
+    /// results.json.
+    #[arg(long)]
+    stage_b: bool,
 }
 
 fn shell(command: &str) -> String {
@@ -364,6 +370,19 @@ async fn vellev(
             false => Value::Null,
         };
         settings["f5"] = f5;
+        let stage_b = match args.stage_b {
+            true => {
+                sampler.phase("stage_b");
+                let report =
+                    vellev_bench::stageb::run(&engine, queries, args.bursts, plan.reps).await?;
+                let table = vellev_bench::stageb::markdown(&report);
+                std::fs::write(args.out.join("stageb.md"), &table)?;
+                println!("{table}");
+                serde_json::to_value(&report)?
+            }
+            false => Value::Null,
+        };
+        settings["stage_b"] = stage_b;
         let memory = memory(at_rest, sampler.stop());
         eyre::Ok(EngineRun {
             settings,
@@ -854,6 +873,11 @@ async fn main() -> Result<()> {
                 && args.f5_writers.first() == Some(&0)
                 && args.f5_writers.iter().any(|&writers| writers > 0)),
         "--f5 needs a burst size, and --f5-writers starting with 0, the idle phase the others are held to, and then a count above 0"
+    );
+    ensure!(
+        !args.stage_b
+            || (!args.gate_only && args.only.as_deref().is_none_or(|only| only == "vellev")),
+        "--stage-b is a measure of vellev's, in an ordinary run: not with --gate-only, and not with --only weaviate"
     );
     if args.gate_only {
         return gate_only(

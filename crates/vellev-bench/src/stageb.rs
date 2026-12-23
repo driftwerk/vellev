@@ -1,0 +1,534 @@
+//! Section 6, stage B (burst plan r2): what each stage of a search takes at
+//! the conditions the targets were set for: bursts of 16, a broad filter,
+//! writes going on at the same time, a tenant's key (so that `auth` is
+//! timed: an admin key has none), on the pinned cores. The stage figures
+//! are the node's own histograms, taken from `/metrics` before and after
+//! and subtracted, so they are those of this phase alone.
+//!
+//! A histogram's p99 is a bucket, not a number, and a target is not at a
+//! bucket's edge. So a stage holds only when the whole bucket the p99 falls
+//! in is at or under the target, is over only when the whole bucket is at
+//! or over it, and is otherwise unresolved: it is not rounded either way.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use eyre::{ensure, Result, WrapErr};
+use serde::Serialize;
+
+use crate::engine::Vellev;
+use crate::fixture::{Case, Query, Row};
+use crate::run::{burst, Burst};
+
+/// Queries asked at once.
+pub const BURST: usize = 16;
+
+/// Objects the writer puts in one request, and how long it waits between
+/// requests: a steady few hundred a second, so that flushes and merges go
+/// on under the searches, not a flood.
+const WRITE_BATCH: usize = 8;
+const WRITE_EVERY: Duration = Duration::from_millis(50);
+
+/// The writer's objects count up from here, clear of the fixture's ids.
+const FIRST_ID: u64 = 1 << 40;
+
+/// A histogram as `(upper edge in seconds, cumulative count)`, the edges
+/// rising and the last `+Inf`.
+pub type Buckets = Vec<(f64, f64)>;
+
+/// What a stage's p99 may be, in milliseconds, by the plan's stage B.
+pub const TARGETS: [(&str, f64); 6] = [
+    ("read", 10.0),
+    ("queue + turn", 5.0),
+    ("auth", 1.0),
+    ("reader", 0.5),
+    ("serialise", 2.0),
+    ("request", 25.0),
+];
+
+/// The histograms of the stages of the requests to `route_end` (the last
+/// part of the route), by stage, and the request's own as `request`, in
+/// the node's `/metrics` text.
+pub fn histograms(text: &str, route_end: &str) -> BTreeMap<String, Buckets> {
+    let mut found: BTreeMap<String, Buckets> = BTreeMap::new();
+    for line in text.lines() {
+        let (family, stage) = if line.starts_with("vellev_stage_seconds_bucket{") {
+            ("stage", None)
+        } else if line.starts_with("vellev_request_seconds_bucket{") {
+            ("request", Some("request".to_string()))
+        } else {
+            continue;
+        };
+        let Some((labels, count)) = line.rsplit_once("} ") else {
+            continue;
+        };
+        let label = |name: &str| -> Option<&str> {
+            let at = labels.find(&format!("{name}=\""))? + name.len() + 2;
+            labels[at..].split('"').next()
+        };
+        let Some(route) = label("route") else {
+            continue;
+        };
+        if route.rsplit('/').next() != Some(route_end) {
+            continue;
+        }
+        // A request that was not answered is not the one the target is for.
+        if family == "request" && label("status") != Some("2xx") {
+            continue;
+        }
+        let stage = match stage.or_else(|| label("stage").map(String::from)) {
+            Some(stage) => stage,
+            None => continue,
+        };
+        let Some(edge) = label("le") else { continue };
+        let edge = match edge {
+            "+Inf" => f64::INFINITY,
+            number => match number.parse() {
+                Ok(edge) => edge,
+                Err(_) => continue,
+            },
+        };
+        let Ok(count) = count.trim().parse::<f64>() else {
+            continue;
+        };
+        found.entry(stage).or_default().push((edge, count));
+    }
+    for buckets in found.values_mut() {
+        buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    found
+}
+
+/// What `after` counted that `before` had not: the phase's own.
+pub fn since(after: &Buckets, before: &Buckets) -> Buckets {
+    after
+        .iter()
+        .map(|(edge, count)| {
+            let was = before
+                .iter()
+                .find(|(was, _)| was == edge)
+                .map_or(0.0, |(_, count)| *count);
+            (*edge, count - was)
+        })
+        .collect()
+}
+
+/// The requests a histogram counted.
+pub fn total(buckets: &Buckets) -> f64 {
+    buckets.last().map_or(0.0, |(_, count)| *count)
+}
+
+/// The bucket the `q`th quantile falls in, as its lower and upper edges in
+/// seconds: none if nothing was counted. The first bucket starts at 0 and
+/// the last may end at infinity.
+pub fn quantile_bucket(buckets: &Buckets, q: f64) -> Option<(f64, f64)> {
+    let all = total(buckets);
+    if all <= 0.0 {
+        return None;
+    }
+    let mut lower = 0.0;
+    for (edge, count) in buckets {
+        if *count >= q * all {
+            return Some((lower, *edge));
+        }
+        lower = *edge;
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// The whole bucket is at or under the target.
+    Held,
+    /// The whole bucket is at or over it.
+    Over,
+    /// The target is inside the bucket: the histogram cannot say.
+    Unresolved,
+}
+
+/// `lower` and `upper` are the bucket's edges and `target` what it is held
+/// to, in one unit.
+pub fn verdict(lower: f64, upper: f64, target: f64) -> Verdict {
+    if upper <= target {
+        Verdict::Held
+    } else if lower >= target {
+        Verdict::Over
+    } else {
+        Verdict::Unresolved
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StageRow {
+    pub stage: String,
+    pub target_ms: f64,
+    /// The p99's bucket, in ms; none if nothing was counted, and the upper
+    /// edge none if the p99 is in the last, unbounded bucket.
+    pub p99_from_ms: Option<f64>,
+    pub p99_to_ms: Option<f64>,
+    pub verdict: Option<Verdict>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub rows: Vec<StageRow>,
+    /// Requests the node counted in the phase.
+    pub requests: u64,
+    /// Objects the writer put during the phase.
+    pub written: u64,
+    /// The burst's own p99 at the client, with the harness in it, beside.
+    pub client_p99_ms: crate::run::Repeated,
+    pub refused: u64,
+}
+
+fn ms(seconds: f64) -> f64 {
+    seconds * 1e3
+}
+
+fn row(stage: &str, target: f64, bucket: Option<(f64, f64)>, verdict: Option<Verdict>) -> StageRow {
+    StageRow {
+        stage: stage.into(),
+        target_ms: target,
+        p99_from_ms: bucket.map(|(from, _)| ms(from)),
+        p99_to_ms: bucket.map(|(_, to)| ms(to)).filter(|to| to.is_finite()),
+        verdict,
+    }
+}
+
+/// The table of stages against the targets, from the phase's histograms by
+/// stage. A stage nothing was counted for has no verdict: it is not held.
+///
+/// `queue + turn` is the plan's one target for two stages. It holds when
+/// the two buckets' upper edges sum to at most the target (by the union
+/// bound, the sum is then at most that at p98 or better), is over when
+/// either alone is over it (the sum is at least each), and is otherwise
+/// unresolved.
+pub fn table(phase: &BTreeMap<String, Buckets>) -> Vec<StageRow> {
+    let bucket = |stage: &str| phase.get(stage).and_then(|b| quantile_bucket(b, 0.99));
+    TARGETS
+        .iter()
+        .map(|&(stage, target)| {
+            if stage == "queue + turn" {
+                let (queue, turn) = (bucket("queue"), bucket("turn"));
+                return match (queue, turn) {
+                    (Some(queue), Some(turn)) => {
+                        let (from, to) = (ms(queue.0.max(turn.0)), ms(queue.1 + turn.1));
+                        let verdict = if to <= target {
+                            Verdict::Held
+                        } else if ms(queue.0) >= target || ms(turn.0) >= target {
+                            Verdict::Over
+                        } else {
+                            Verdict::Unresolved
+                        };
+                        StageRow {
+                            stage: stage.into(),
+                            target_ms: target,
+                            p99_from_ms: Some(from),
+                            p99_to_ms: Some(to).filter(|to| to.is_finite()),
+                            verdict: Some(verdict),
+                        }
+                    }
+                    _ => row(stage, target, None, None),
+                };
+            }
+            let found = bucket(stage);
+            let judged = found.map(|(from, to)| verdict(ms(from), ms(to), target));
+            row(stage, target, found, judged)
+        })
+        .collect()
+}
+
+pub fn markdown(report: &Report) -> String {
+    let mut out = String::from("## Stage B: the stages' p99 at the target's conditions\n\n");
+    out.push_str(&format!(
+        "Bursts of {BURST}, a broad filter, a tenant key, a writer putting {WRITE_BATCH} objects every {} ms; {} requests counted, {} objects written meanwhile. A p99 is the bucket it falls in: held only if all of it is at or under the target, over only if all of it is at or over, otherwise unresolved.\n\n",
+        WRITE_EVERY.as_millis(),
+        report.requests,
+        report.written,
+    ));
+    out.push_str("| stage | target ms | p99 falls in (ms) | |\n|---|---|---|---|\n");
+    for row in &report.rows {
+        let bucket = match (row.p99_from_ms, row.p99_to_ms) {
+            (None, _) => "nothing counted".to_string(),
+            (Some(from), Some(to)) => format!("{from:.2} to {to:.2}"),
+            (Some(from), None) => format!("over {from:.2}"),
+        };
+        let word = match row.verdict {
+            Some(Verdict::Held) => "held",
+            Some(Verdict::Over) => "**over**",
+            Some(Verdict::Unresolved) => "unresolved",
+            None => "not held",
+        };
+        out.push_str(&format!(
+            "| {} | {} | {bucket} | {word} |\n",
+            row.stage, row.target_ms
+        ));
+    }
+    out.push_str(&format!(
+        "\nThe burst's p99 at the client, harness included: {:.2} ms (median of the repetitions).\n",
+        report.client_p99_ms.median
+    ));
+    out
+}
+
+/// Asks the bursts with a tenant's key while one writer puts objects in,
+/// and reports the stages of just those.
+pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -> Result<Report> {
+    ensure!(
+        !queries.is_empty() && count > 0 && reps > 0,
+        "nothing to ask"
+    );
+    let tenant = Arc::new(admin.with_key(&admin.issue_key().await?)?);
+    // Warm: the first requests with a key look it up.
+    burst(
+        tenant.as_ref(),
+        queries,
+        Case::Broad,
+        crate::engine::Knob::VellevDefault,
+        BURST,
+        2,
+        1,
+    )
+    .await
+    .wrap_err("the warm-up bursts")?;
+    let before = histograms(&admin.metrics().await?, "nearest");
+    let stop = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicU64::new(0));
+    let writer = {
+        let (tenant, stop, written) = (tenant.clone(), stop.clone(), written.clone());
+        let queries = queries.to_vec();
+        tokio::spawn(async move {
+            let mut next = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let rows: Vec<Row> = (0..WRITE_BATCH as u64)
+                    .map(|n| {
+                        let query = &queries[((next + n) as usize) % queries.len()];
+                        Row {
+                            id: FIRST_ID + next + n,
+                            text: query.text.clone(),
+                            bucket: 0,
+                            owner: query.owner,
+                            deleted: false,
+                            vector: query.vector.clone(),
+                        }
+                    })
+                    .collect();
+                crate::engine::Engine::load(tenant.as_ref(), &rows).await?;
+                next += WRITE_BATCH as u64;
+                written.fetch_add(WRITE_BATCH as u64, Ordering::Relaxed);
+                tokio::time::sleep(WRITE_EVERY).await;
+            }
+            eyre::Ok(())
+        })
+    };
+    let asked: Result<Burst> = burst(
+        tenant.as_ref(),
+        queries,
+        Case::Broad,
+        crate::engine::Knob::VellevDefault,
+        BURST,
+        count,
+        reps,
+    )
+    .await;
+    let after = admin.metrics().await;
+    stop.store(true, Ordering::Relaxed);
+    let wrote = writer.await;
+    let asked = asked.wrap_err("the bursts")?;
+    wrote
+        .wrap_err("the writer panicked")?
+        .wrap_err("the writer")?;
+    let after = histograms(&after?, "nearest");
+    let phase: BTreeMap<String, Buckets> = after
+        .iter()
+        .map(|(stage, buckets)| {
+            let was = before.get(stage).cloned().unwrap_or_default();
+            (stage.clone(), since(buckets, &was))
+        })
+        .collect();
+    let written = written.load(Ordering::Relaxed);
+    ensure!(
+        written > 0,
+        "the writer put nothing in while the bursts were asked, so the numbers are not those of a node taking writes"
+    );
+    let requests = phase.get("request").map_or(0.0, total) as u64;
+    ensure!(
+        requests >= asked.asked - asked.refused,
+        "the node counted {requests} requests of the {} asked: the histograms are not this phase's",
+        asked.asked - asked.refused
+    );
+    Ok(Report {
+        rows: table(&phase),
+        requests,
+        written,
+        client_p99_ms: asked.p99_ms,
+        refused: asked.refused,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(stage: &str, counts: &[(&str, u64)]) -> String {
+        counts
+            .iter()
+            .map(|(le, n)| {
+                format!(
+                    "vellev_stage_seconds_bucket{{le=\"{le}\",route=\"/v1/tenants/{{tenant}}/collections/{{collection}}/nearest\",stage=\"{stage}\"}} {n}\n"
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_bucket_is_held_over_or_unresolved_by_all_of_it() {
+        // Held: all of it at or under the target (a target on the edge too).
+        assert_eq!(verdict(3.2, 6.4, 10.0), Verdict::Held);
+        assert_eq!(verdict(6.4, 10.0, 10.0), Verdict::Held);
+        // Over: all of it at or over it.
+        assert_eq!(verdict(12.8, 25.6, 10.0), Verdict::Over);
+        assert_eq!(verdict(10.0, 12.8, 10.0), Verdict::Over);
+        // The target inside the bucket: the histogram cannot say.
+        assert_eq!(verdict(6.4, 12.8, 10.0), Verdict::Unresolved);
+        // An unbounded last bucket is over once it starts at the target.
+        assert_eq!(verdict(10.0, f64::INFINITY, 10.0), Verdict::Over);
+        assert_eq!(verdict(6.4, f64::INFINITY, 10.0), Verdict::Unresolved);
+    }
+
+    #[test]
+    fn the_p99_is_the_first_bucket_holding_99_in_100() {
+        let b: Buckets = vec![
+            (0.001, 90.0),
+            (0.002, 98.0),
+            (0.004, 99.0),
+            (f64::INFINITY, 100.0),
+        ];
+        // 99 of 100 are at or under the third edge: its bucket is (2, 4] ms.
+        assert_eq!(quantile_bucket(&b, 0.99), Some((0.002, 0.004)));
+        assert_eq!(quantile_bucket(&b, 0.5), Some((0.0, 0.001)));
+        // A hundredth over, and the p99 is in the last bucket.
+        let c: Buckets = vec![
+            (0.001, 90.0),
+            (0.002, 98.0),
+            (0.004, 98.0),
+            (f64::INFINITY, 100.0),
+        ];
+        assert_eq!(quantile_bucket(&c, 0.99), Some((0.004, f64::INFINITY)));
+        assert_eq!(
+            quantile_bucket(&vec![(0.001, 0.0), (f64::INFINITY, 0.0)], 0.99),
+            None
+        );
+    }
+
+    #[test]
+    fn what_the_phase_counted_is_what_the_second_scrape_has_over_the_first() {
+        let before = histograms(
+            &text("read", &[("0.001", 100), ("0.002", 150), ("+Inf", 150)]),
+            "nearest",
+        );
+        let after = histograms(
+            &text("read", &[("0.001", 130), ("0.002", 250), ("+Inf", 250)]),
+            "nearest",
+        );
+        let phase = since(&after["read"], &before["read"]);
+        assert_eq!(
+            phase,
+            vec![(0.001, 30.0), (0.002, 100.0), (f64::INFINITY, 100.0)]
+        );
+        assert_eq!(total(&phase), 100.0);
+    }
+
+    #[test]
+    fn only_the_nearest_routes_stages_and_its_answered_requests_are_read() {
+        let mut metrics = text("read", &[("0.001", 5), ("+Inf", 5)]);
+        metrics.push_str("vellev_stage_seconds_bucket{le=\"0.001\",route=\"/v1/tenants/{tenant}/collections/{collection}/hybrid\",stage=\"read\"} 99\n");
+        metrics.push_str("vellev_request_seconds_bucket{le=\"0.001\",route=\"/v1/tenants/{tenant}/collections/{collection}/nearest\",method=\"POST\",status=\"4xx\"} 7\n");
+        metrics.push_str("vellev_request_seconds_bucket{le=\"0.001\",route=\"/v1/tenants/{tenant}/collections/{collection}/nearest\",method=\"POST\",status=\"2xx\"} 3\n");
+        metrics.push_str("vellev_stage_seconds_count{route=\"/v1/tenants/{tenant}/collections/{collection}/nearest\",stage=\"read\"} 5\n");
+        let found = histograms(&metrics, "nearest");
+        assert_eq!(found["read"], vec![(0.001, 5.0), (f64::INFINITY, 5.0)]);
+        assert_eq!(found["request"], vec![(0.001, 3.0)]);
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn queue_plus_turn_holds_only_when_both_edges_sum_under_it_and_is_over_when_either_is() {
+        let phase = |queue: Buckets, turn: Buckets| {
+            BTreeMap::from([("queue".to_string(), queue), ("turn".to_string(), turn)])
+        };
+        let all_at = |edge: f64| -> Buckets { vec![(edge, 100.0), (f64::INFINITY, 100.0)] };
+        let queue_turn = |phase: &BTreeMap<String, Buckets>| {
+            table(phase)
+                .into_iter()
+                .find(|row| row.stage == "queue + turn")
+                .unwrap()
+        };
+        // 1.6 + 3.2 ms edges: 4.8 ms at most, under 5.
+        assert_eq!(
+            queue_turn(&phase(all_at(0.0016), all_at(0.0032))).verdict,
+            Some(Verdict::Held)
+        );
+        // 3.2 + 3.2: 6.4 ms edges could be over 5, and neither alone is.
+        assert_eq!(
+            queue_turn(&phase(all_at(0.0032), all_at(0.0032))).verdict,
+            Some(Verdict::Unresolved)
+        );
+        // The queue alone starts at 6.4 ms: over, whatever the turn.
+        let slow: Buckets = vec![
+            (0.0032, 0.0),
+            (0.0064, 0.0),
+            (0.0128, 100.0),
+            (f64::INFINITY, 100.0),
+        ];
+        assert_eq!(
+            queue_turn(&phase(slow, all_at(0.0001))).verdict,
+            Some(Verdict::Over)
+        );
+        // A stage nothing was counted for is not held, and says so.
+        let none = table(&BTreeMap::new());
+        assert!(none.iter().all(|row| row.verdict.is_none()));
+        assert_eq!(none.len(), TARGETS.len());
+    }
+
+    #[test]
+    fn the_table_says_what_each_row_is() {
+        let report = Report {
+            rows: vec![
+                row(
+                    "read",
+                    10.0,
+                    Some((0.0064, 0.0128)),
+                    Some(Verdict::Unresolved),
+                ),
+                row("auth", 1.0, None, None),
+                row(
+                    "request",
+                    25.0,
+                    Some((0.0256, f64::INFINITY)),
+                    Some(Verdict::Over),
+                ),
+            ],
+            requests: 1000,
+            written: 640,
+            client_p99_ms: crate::run::Repeated::of(&[30.0]),
+            refused: 0,
+        };
+        let table = markdown(&report);
+        assert!(
+            table.contains("| read | 10 | 6.40 to 12.80 | unresolved |"),
+            "{table}"
+        );
+        assert!(
+            table.contains("| auth | 1 | nothing counted | not held |"),
+            "{table}"
+        );
+        assert!(
+            table.contains("| request | 25 | over 25.60 | **over** |"),
+            "{table}"
+        );
+    }
+}
