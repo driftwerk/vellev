@@ -62,6 +62,9 @@ pub struct Merging {
     /// How many rows a flush makes: in the size ratio, a segment of fewer
     /// live rows counts as this many.
     pub flush_rows: usize,
+    /// The most a merge's build is reckoned to hold at its peak, in bytes,
+    /// as it is planned: [`usize::MAX`] for no cap.
+    pub build_at_most: usize,
 }
 
 impl Default for Merging {
@@ -72,6 +75,7 @@ impl Default for Merging {
             rows: 1_000_000,
             clustered_above: CLUSTERED_ABOVE,
             flush_rows: 50_000,
+            build_at_most: usize::MAX,
         }
     }
 }
@@ -87,9 +91,31 @@ fn balanced(run: &[(usize, usize)], merging: &Merging) -> bool {
     most <= all - most
 }
 
+/// What a plan comes to: the run of segments to merge next, if any is due.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Planned {
+    run: Option<std::ops::Range<usize>>,
+    /// The stale segments left as they are, their rewrite reckoned over the
+    /// cap, by their places in the list.
+    over_cap: Vec<usize>,
+}
+
 /// The run of segments to merge next, of segments oldest first as
-/// `(rows, live rows)`, if any is due.
-fn planned_run(segments: &[(usize, usize)], merging: &Merging) -> Option<std::ops::Range<usize>> {
+/// `(rows, live rows)`, `reckoned` saying what a merge of a run of them is
+/// reckoned to hold.
+fn planned_run(
+    segments: &[(usize, usize)],
+    merging: &Merging,
+    reckoned: &dyn Fn(std::ops::Range<usize>) -> usize,
+) -> Planned {
+    let _ = reckoned;
+    Planned {
+        run: due_run(segments, merging),
+        over_cap: Vec::new(),
+    }
+}
+
+fn due_run(segments: &[(usize, usize)], merging: &Merging) -> Option<std::ops::Range<usize>> {
     let fanout = merging.fanout.max(2);
     let stale = segments.iter().position(|&(rows, live)| {
         let dead = rows - live;
@@ -2975,7 +3001,7 @@ impl State {
                 )
             })
             .collect();
-        planned_run(&sizes, merging).map(|run| Merge {
+        planned_run(&sizes, merging, &|_| 0).run.map(|run| Merge {
             keys: self.segments[run.clone()]
                 .iter()
                 .map(|segment| segment.meta.key.clone())
@@ -4323,10 +4349,10 @@ mod tests {
     #[test]
     fn a_large_segment_waits_for_the_rest_of_its_run_to_come_to_as_much() {
         let t0 = whole(&[400_000, 60_000, 60_000, 60_000, 10_000]);
-        assert_eq!(planned_run(&t0, &sized(10_000)), Some(1..5));
+        assert_eq!(uncapped(&t0, &sized(10_000)), Some(1..5));
         // Once they come to as much, it is taken in.
         let grown = whole(&[200_000, 60_000, 60_000, 60_000, 20_000]);
-        assert_eq!(planned_run(&grown, &sized(10_000)), Some(0..5));
+        assert_eq!(uncapped(&grown, &sized(10_000)), Some(0..5));
         // Its live rows are what it holds, those dead short of stale aside.
         let part_dead = [
             (100_000, 60_000),
@@ -4334,10 +4360,10 @@ mod tests {
             (20_000, 20_000),
             (20_000, 20_000),
         ];
-        assert_eq!(planned_run(&part_dead, &sized(10_000)), Some(0..4));
+        assert_eq!(uncapped(&part_dead, &sized(10_000)), Some(0..4));
         // The longest of a run that holds to it, not all or nothing.
         let after = whole(&[40_000, 40_000, 40_000, 40_000, 400_000]);
-        assert_eq!(planned_run(&after, &sized(10_000)), Some(0..4));
+        assert_eq!(uncapped(&after, &sized(10_000)), Some(0..4));
     }
 
     /// M2-R2, invariant (iii): a segment under a flush's rows counts as one,
@@ -4345,11 +4371,11 @@ mod tests {
     #[test]
     fn segments_under_a_flush_count_as_one() {
         let tail = whole(&[9_000, 10, 1, 500]);
-        assert_eq!(planned_run(&tail, &sized(10_000)), Some(0..4));
-        assert_eq!(planned_run(&tail, &sized(1)), None);
+        assert_eq!(uncapped(&tail, &sized(10_000)), Some(0..4));
+        assert_eq!(uncapped(&tail, &sized(1)), None);
         // However large a flush, the sum of those counted holds.
         let tail = whole(&[10; 12]);
-        assert_eq!(planned_run(&tail, &sized(usize::MAX / 8)), Some(0..12));
+        assert_eq!(uncapped(&tail, &sized(usize::MAX / 8)), Some(0..12));
     }
 
     /// A run the ratio cuts short is not a full one: it waits to be
@@ -4357,7 +4383,12 @@ mod tests {
     #[test]
     fn a_run_cut_short_by_the_ratio_is_not_full() {
         let sizes = whole(&[200_000, 200_000, 450_000, 450_000]);
-        assert_eq!(planned_run(&sizes, &sized(10_000)), Some(2..4));
+        assert_eq!(uncapped(&sizes, &sized(10_000)), Some(2..4));
+    }
+
+    /// As [`planned_run`], with no cap: the run.
+    fn uncapped(sizes: &[(usize, usize)], merging: &Merging) -> Option<std::ops::Range<usize>> {
+        planned_run(sizes, merging, &|_| 0).run
     }
 
     /// Writes to a tenant: rows flushed, some upserted over or deleted from
@@ -4374,7 +4405,7 @@ mod tests {
                 (*live, killed) = (*live - taken, killed - taken);
             }
             segments.push((rows, rows));
-            while let Some(run) = planned_run(&segments, merging) {
+            while let Some(run) = uncapped(&segments, merging) {
                 let live: usize = segments[run.clone()].iter().map(|&(_, live)| live).sum();
                 written += live;
                 segments.splice(run, (live > 0).then_some((live, live)));
@@ -4428,7 +4459,7 @@ mod tests {
             sizes in proptest::collection::vec(1usize..100_000, 0..24),
         ) {
             let merging = sized(1_000);
-            if let Some(run) = planned_run(&whole(&sizes), &merging) {
+            if let Some(run) = uncapped(&whole(&sizes), &merging) {
                 let counted = sizes[run].iter().map(|&rows| rows.max(merging.flush_rows));
                 let (all, most) = counted.fold((0, 0), |(all, most), rows| {
                     (all + rows, most.max(rows))
