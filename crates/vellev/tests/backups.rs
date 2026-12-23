@@ -499,3 +499,76 @@ async fn removing_a_tenant_purges_its_files_backups_and_restore_points() {
     let listed = served.ok(Method::GET, BACKUPS, None).await;
     assert_eq!(listed["backups"], json!([]), "nor any backup");
 }
+
+/// DW-667 item 5: the restore drill in docs/runbook.md ("A restore drill"),
+/// followed step by step with the command line, on made-up data: a tenant
+/// with a segment and rows still in the log is backed up to a store of its
+/// own, a cluster with nothing of it adopts the backup, and what is read
+/// back is what was written.
+#[tokio::test]
+async fn the_restore_drill_brings_a_tenant_back_whole_into_a_cluster_that_has_nothing() {
+    let backups = memory();
+    let source = Cluster::new().serve_backing_up_to(backups.clone()).await;
+    source.with_notes(supplied()).await;
+    let acme = vellev_core::TenantId::new("acme").unwrap();
+    for n in 1..=30 {
+        source.ok(Method::PUT, &object(n), Some(titled(n))).await;
+        if n == 20 {
+            // The first twenty are a segment; the rest are in the log.
+            source
+                .node
+                .tenant(&acme)
+                .await
+                .unwrap()
+                .flush()
+                .await
+                .unwrap();
+        }
+    }
+
+    // 1. Take a backup, and see it listed with the position it was taken at.
+    let taken = command(&source, &["take"]).await.unwrap();
+    let id = taken["id"].as_str().unwrap();
+    assert_eq!(command(&source, &["list"]).await.unwrap(), json!([taken]));
+
+    // 2. A cluster of its own: no coordinator, no tenant store, no tenant.
+    let fresh = Cluster::new().serve_backing_up_to(backups).await;
+    let (status, _) = fresh.post(&format!("{NOTES}/count"), json!({})).await;
+    assert_ne!(status, StatusCode::OK, "the new cluster has no such tenant");
+    assert_eq!(command(&fresh, &["list"]).await.unwrap(), json!([taken]));
+
+    // 3. Adopt the backup.
+    let adopted = command(&fresh, &["restore", "--adopt", id]).await.unwrap();
+    assert_eq!(adopted["from"]["position"], taken["position"]);
+
+    // 4. Compare: the same count, the same notes, one of the segment and
+    // one of the log read by id, and a filtered listing.
+    let (_, counted) = fresh.post(&format!("{NOTES}/count"), json!({})).await;
+    assert_eq!(counted["count"], 30, "{counted}");
+    for n in [5, 25] {
+        let found = fresh.ok(Method::GET, &object(n), None).await;
+        assert_eq!(found["properties"]["title"], format!("note {n}"), "{found}");
+    }
+    let listed = fresh
+        .ok(
+            Method::POST,
+            &format!("{NOTES}/list"),
+            Some(json!({ "limit": 50 })),
+        )
+        .await;
+    let mut seen: Vec<String> = listed["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|found| found["properties"]["title"].as_str().unwrap().to_string())
+        .collect();
+    seen.sort();
+    let mut written: Vec<String> = (1..=30).map(|n| format!("note {n}")).collect();
+    written.sort();
+    assert_eq!(seen, written);
+
+    // 5. The restored tenant takes writes of its own.
+    fresh.ok(Method::PUT, &object(31), Some(titled(31))).await;
+    let (_, counted) = fresh.post(&format!("{NOTES}/count"), json!({})).await;
+    assert_eq!(counted["count"], 31);
+}
