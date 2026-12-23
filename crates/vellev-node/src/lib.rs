@@ -32,7 +32,7 @@ use vellev_storage::{
 };
 
 mod backing;
-pub use backing::LANDED_AFTER;
+pub use backing::{BackupReport, BackupStage, LANDED_AFTER, WORST_BACKUPS};
 mod claim_clock;
 mod hard_line;
 mod keys;
@@ -2216,6 +2216,9 @@ struct Inner {
     let_go_idle: AtomicU64,
     let_go_for_budget: AtomicU64,
     let_go_flushes_skipped: AtomicU64,
+    /// What the node has to report of backups: how they have gone, and how
+    /// long tenants have gone without one.
+    backup_stats: backing::Stats,
     /// What the watch of the hard line remembers between its looks.
     hard_line: hard_line::Watch,
     /// How many tenants were given up as their maintenance panicked.
@@ -2539,6 +2542,7 @@ impl Node {
             let_go_idle: AtomicU64::new(0),
             let_go_for_budget: AtomicU64::new(0),
             let_go_flushes_skipped: AtomicU64::new(0),
+            backup_stats: backing::Stats::default(),
             hard_line: hard_line::Watch::default(),
             given_up: Arc::default(),
             timings: Arc::default(),

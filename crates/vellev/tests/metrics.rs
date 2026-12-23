@@ -1492,3 +1492,114 @@ async fn the_stalls_of_continuous_backup_are_reported_by_reason() {
         );
     }
 }
+
+/// DW-667: how long tenants have gone without a backup, how long the last
+/// pass took, and how backups fail, are reported, with the tenants named
+/// only as the worst are, and the overdue counted of all.
+#[tokio::test]
+async fn how_long_tenants_have_gone_without_a_backup_and_how_backups_fail_are_reported() {
+    let store: Arc<dyn vellev_storage::blobs::Blobs> = Arc::new(
+        vellev_storage::blobs::ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+    );
+    let served = Cluster::new().serve_backing_up_to(store).await;
+    let before = served.app.metrics().encoded();
+    for name in [
+        "vellev_backups_overdue",
+        "vellev_backup_tenants",
+        "vellev_backup_oldest_age_seconds",
+    ] {
+        assert!(
+            sample(&before, name, &[]).is_none(),
+            "{name} before it is read: {before}"
+        );
+    }
+    for stage in ["claim", "backup", "prune", "ages"] {
+        assert_eq!(
+            sample(&before, "vellev_backup_failures_total", &[("stage", stage)]),
+            Some(0.0),
+            "{stage}: {before}"
+        );
+    }
+
+    note_in(&served, "acme", 1).await;
+    note_in(&served, "beta", 1).await;
+    served.node.back_up_due().await.unwrap();
+    served.node.read_backup_ages().await.unwrap();
+    let text = served.app.metrics().encoded();
+    assert_eq!(
+        sample(&text, "vellev_backup_tenants", &[]),
+        Some(2.0),
+        "{text}"
+    );
+    assert_eq!(
+        sample(&text, "vellev_backups_overdue", &[]),
+        Some(0.0),
+        "{text}"
+    );
+    assert!(
+        sample(&text, "vellev_backup_oldest_age_seconds", &[]).is_some(),
+        "{text}"
+    );
+    assert!(
+        sample(&text, "vellev_backup_pass_seconds", &[]).is_some(),
+        "{text}"
+    );
+    assert!(
+        sample(&text, "vellev_backup_longest_seconds", &[]).is_some(),
+        "{text}"
+    );
+    for tenant in ["acme", "beta"] {
+        assert!(
+            sample(&text, "vellev_backup_age_seconds", &[("tenant", tenant)]).is_some(),
+            "{tenant}: {text}"
+        );
+    }
+
+    // A tenant removed has left the worst, and its series with it.
+    served.ok(Method::DELETE, "/v1/tenants/beta", None).await;
+    served.node.read_backup_ages().await.unwrap();
+    let after = served.app.metrics().encoded();
+    assert_eq!(
+        sample(&after, "vellev_backup_tenants", &[]),
+        Some(1.0),
+        "{after}"
+    );
+    assert!(
+        sample(&after, "vellev_backup_age_seconds", &[("tenant", "beta")]).is_none(),
+        "{after}"
+    );
+    assert!(
+        sample(&after, "vellev_backup_age_seconds", &[("tenant", "acme")]).is_some(),
+        "{after}"
+    );
+    served.stop().await;
+}
+
+/// A node that runs as it is deployed reads the ages itself, once a pass
+/// has looked for tenants to back up.
+#[tokio::test]
+async fn a_node_that_backs_up_of_its_own_accord_reads_the_ages_itself() {
+    let store: Arc<dyn vellev_storage::blobs::Blobs> = Arc::new(
+        vellev_storage::blobs::ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+    );
+    let served = Cluster::new().serve_started_backing_up_to(store).await;
+    note_in(&served, "acme", 1).await;
+    let mut text = String::new();
+    for _ in 0..200 {
+        text = served.app.metrics().encoded();
+        if sample(&text, "vellev_backup_age_seconds", &[("tenant", "acme")]).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        sample(&text, "vellev_backup_tenants", &[]),
+        Some(1.0),
+        "{text}"
+    );
+    assert!(
+        sample(&text, "vellev_backup_age_seconds", &[("tenant", "acme")]).is_some(),
+        "{text}"
+    );
+    served.stop().await;
+}
