@@ -11352,3 +11352,37 @@ async fn the_segments_a_node_holds_are_counted_with_their_rows() {
     assert_eq!(held.plain_rows, rows);
     assert_eq!(rows, 15);
 }
+
+#[tokio::test]
+async fn backups_are_thinned_by_the_tiers_given_and_by_age_alone_without_them() {
+    let hour = Duration::from_secs(60 * 60);
+    let tiered = |tiers: Vec<vellev_storage::backups::Tier>| async move {
+        let cluster = Cluster::new();
+        let node = cluster.node_from(Settings {
+            backups: Some(backup_store()),
+            // Far longer than the run: only the tiers can drop one.
+            backups_kept: 100 * 24 * hour,
+            backup_tiers: tiers,
+            clock: cluster.clock.clone(),
+            ..cluster.settings()
+        });
+        let acme = tenant("acme");
+        written_and_backed_up(&node).await;
+        cluster.clock.advance(2 * hour);
+        noted(&node, 3, "owl").await;
+        node.back_up(&acme).await.unwrap();
+        cluster.clock.advance(2 * hour);
+        noted(&node, 4, "elk").await;
+        let third = node.back_up(&acme).await.unwrap();
+        (node.backups(&acme).await.unwrap(), third)
+    };
+    let (all, _) = tiered(Vec::new()).await;
+    assert_eq!(all.len(), 3, "with no tiers, age alone");
+    // A tier that keeps every backup for an hour and none after.
+    let (left, third) = tiered(vec![vellev_storage::backups::Tier {
+        until: hour,
+        every: Duration::ZERO,
+    }])
+    .await;
+    assert_eq!(left, [third], "the newest alone is left");
+}
