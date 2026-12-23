@@ -270,6 +270,15 @@ async fn a_file_that_is_not_what_was_shipped_is_refused_not_restored() {
         backup.put(&file.key, Bytes::from(bytes)).await.unwrap();
     }
     let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    // Read as the source gives them, whole or a part at a time, by the keys
+    // they had in the primary, however the file is damaged.
+    let prefix = format!("{}files/", timeline.prefix());
+    for file in &files {
+        let key = file.key.strip_prefix(&prefix).unwrap();
+        assert!(assembled.source.get(key).await.is_err(), "{key}");
+        let parts: Vec<_> = futures::StreamExt::collect(assembled.source.parts(key)).await;
+        assert!(parts.iter().any(|part| part.is_err()), "{key}");
+    }
     let lost = Cluster {
         blobs: a_backup(),
         ..Cluster::new().await
@@ -330,11 +339,8 @@ async fn a_spilled_frame_that_is_not_what_its_link_sums_is_refused() {
         bytes.push(0);
         backup.put(&frame.key, Bytes::from(bytes)).await.unwrap();
     }
-    assert!(
-        assemble(&backup, &timeline, Point::Position(LogPosition(6)))
-            .await
-            .is_err()
-    );
+    let refused = assemble(&backup, &timeline, Point::Position(LogPosition(6))).await;
+    assert!(refused.is_err(), "{refused:?}");
 }
 
 #[tokio::test]
