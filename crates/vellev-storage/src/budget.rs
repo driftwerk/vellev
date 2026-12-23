@@ -479,9 +479,10 @@ impl Budget {
     }
 }
 
-/// The bytes of files mapped here whose inodes are not among `named`.
-fn unnamed_held(named: &HashSet<(u64, u64)>) -> u64 {
-    crate::column::held_inodes()
+/// The bytes of files mapped here under `dir` whose inodes are not among
+/// `named`.
+fn unnamed_held(dir: &Path, named: &HashSet<(u64, u64)>) -> u64 {
+    crate::column::held_inodes_under(dir)
         .into_iter()
         .filter(|(inode, _)| !named.contains(inode))
         .map(|(_, bytes)| bytes)
@@ -510,7 +511,7 @@ fn make_room(
     reads: &HashMap<PathBuf, SystemTime>,
 ) -> Made {
     let walked = walk(dir, own);
-    let unnamed = unnamed_held(&walked.inodes);
+    let unnamed = unnamed_held(dir, &walked.inodes);
     let mut total = walked.bytes + unnamed;
     let headroom = max - max / 100 * HEADROOM_PERCENT;
     let ceiling = if need <= headroom { headroom } else { max };
@@ -554,9 +555,44 @@ fn make_room(
 }
 
 /// Take the entry `found` away, if nothing holds it: how many bytes it
-/// freed, or none if it is held, or is not what was walked any longer.
-fn evict(_found: &Found) -> Option<u64> {
-    None
+/// freed (none, if the file has another name still), or none at all if it
+/// is held, or is not what was walked any longer.
+///
+/// The entry is opened for writing, which a lock of NFS's kind needs, and
+/// locked exclusively, which a column mapped on it, in this process or
+/// another, holds off with its shared one. The path is then checked to name
+/// the file locked, and the entry renamed to a name that no read finds. A
+/// put may have renamed another file over the path since the check: the
+/// file moved is then looked at, and put back if it is not the one locked
+/// (by a link, which never replaces, and removed from the tombstone name).
+/// Only then is it unlinked.
+fn evict(found: &Found) -> Option<u64> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(&found.path)
+        .ok()?;
+    file.try_lock().ok()?;
+    let locked = file.metadata().ok()?;
+    let (inode, links) = identity(&locked);
+    let names = |path: &Path| std::fs::metadata(path).ok().map(|meta| identity(&meta).0);
+    if inode != found.inode || names(&found.path) != Some(inode) {
+        return None;
+    }
+    let tombstone = found
+        .path
+        .with_extension(format!("{EVICTING_MARK}{}", uuid::Uuid::new_v4().simple()));
+    std::fs::rename(&found.path, &tombstone).ok()?;
+    if names(&tombstone) != Some(inode) {
+        // A put's file, moved by mistake: back where it was, unless a newer
+        // one has come since, which is then the cache's copy as it stands.
+        let _ = std::fs::hard_link(&tombstone, &found.path);
+        let _ = std::fs::remove_file(&tombstone);
+        return None;
+    }
+    crate::column::forget_summed(&found.path);
+    std::fs::remove_file(&tombstone).ok()?;
+    Some(if links <= 1 { locked.len() } else { 0 })
 }
 
 /// Whether, on the file system of `dir`, files may be locked as the cache's
@@ -755,8 +791,8 @@ mod tests {
         cached.put("big", file_of(5_000)).await.unwrap();
         assert!(!there(dir.path(), "big"));
         assert!(cached.local("big").await.unwrap().is_none());
-        assert_eq!(cached.get("big").await.unwrap().len(), 5_000);
         assert_eq!(cached.cache_stats().unwrap().writes_skipped, 1);
+        assert_eq!(cached.get("big").await.unwrap().len(), 5_000);
         // Fetched, it is lent for as long as it is held and kept no longer.
         let lent = cached.fetch_local("big").await.unwrap().unwrap();
         assert!(lent.path.exists());
@@ -779,8 +815,8 @@ mod tests {
         let _column = Column::map("held.vectors", &path).unwrap();
         cached.put("new", file_of(size as usize)).await.unwrap();
         assert!(!there(dir.path(), "new"));
-        assert_eq!(cached.get("new").await.unwrap().len(), size as usize);
         assert_eq!(cached.cache_stats().unwrap().writes_skipped, 1);
+        assert_eq!(cached.get("new").await.unwrap().len(), size as usize);
     }
 
     /// Files part written and spills are owned by other things, and are not
@@ -871,9 +907,9 @@ mod tests {
         let size = frame(40).len() as u64;
         cached.put("k.vectors", frame(41)).await.unwrap();
         let walked = walk(dir.path(), None);
-        assert!(unnamed_held(&walked.inodes) >= size);
+        assert_eq!(unnamed_held(dir.path(), &walked.inodes), size);
         drop(column);
-        assert_eq!(unnamed_held(&walk(dir.path(), None).inodes), 0);
+        assert_eq!(unnamed_held(dir.path(), &walk(dir.path(), None).inodes), 0);
     }
 
     /// An entry gone between `local()` and the map is not a column: the

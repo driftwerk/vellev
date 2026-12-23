@@ -77,13 +77,16 @@ pub(crate) fn held_bytes() -> u64 {
 /// The cache's budget counts those whose names are no longer in its folder
 /// (a file replaced or evicted while mapped still takes its disk), where
 /// the folder's walk cannot see them (DW-986).
-static HELD_INODES: std::sync::LazyLock<std::sync::Mutex<HashMap<(u64, u64), (u64, usize)>>> =
-    std::sync::LazyLock::new(Default::default);
+static HELD_INODES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(u64, u64), (u64, usize, PathBuf)>>,
+> = std::sync::LazyLock::new(Default::default);
 
-pub(crate) fn held_inodes() -> Vec<((u64, u64), u64)> {
+/// Those of them mapped under `dir`, with the names they were mapped by.
+pub(crate) fn held_inodes_under(dir: &Path) -> Vec<((u64, u64), u64)> {
     let held = HELD_INODES.lock().unwrap_or_else(|e| e.into_inner());
     held.iter()
-        .map(|(inode, (bytes, _))| (*inode, *bytes))
+        .filter(|(_, (_, _, path))| path.starts_with(dir))
+        .map(|(inode, (bytes, _, _))| (*inode, *bytes))
         .collect()
 }
 
@@ -126,12 +129,14 @@ impl Hold {
         Err(refused("the file was replaced as it was opened"))
     }
 
-    fn of(file: File, bytes: u64, counter: &'static AtomicU64) -> Self {
+    fn of(file: File, path: &Path, bytes: u64, counter: &'static AtomicU64) -> Self {
         counter.fetch_add(bytes, Ordering::SeqCst);
         let inode = inode_of(&file);
         if let Some(inode) = inode {
             let mut held = HELD_INODES.lock().unwrap_or_else(|e| e.into_inner());
-            held.entry(inode).or_insert((bytes, 0)).1 += 1;
+            held.entry(inode)
+                .or_insert((bytes, 0, path.to_path_buf()))
+                .1 += 1;
         }
         Self {
             _file: file,
@@ -144,6 +149,10 @@ impl Hold {
 
 impl Drop for Hold {
     fn drop(&mut self) {
+        // The lock is the column's, and ends with it, not with the last copy
+        // of its descriptor: a process forked meanwhile holds one until it
+        // execs.
+        let _ = self._file.unlock();
         self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
         if let Some(inode) = self.inode {
             let mut held = HELD_INODES.lock().unwrap_or_else(|e| e.into_inner());
@@ -524,7 +533,7 @@ impl Column {
         // only by rename or unlink and never written in place, so the mapping
         // stays valid.
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(io)?;
-        let hold = Hold::of(file, map.len() as u64, counter);
+        let hold = Hold::of(file, path, map.len() as u64, counter);
         let (kind, body, _) = format::open_unsummed(key, &map)?;
         let (values, offsets) = Self::parts(key, kind, body)?;
         let start = values.as_ptr() as usize - map.as_ptr() as usize;
