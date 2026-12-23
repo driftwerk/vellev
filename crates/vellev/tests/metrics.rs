@@ -87,6 +87,42 @@ async fn a_search_by_text_is_timed_whole_and_in_every_stage() {
 }
 
 #[tokio::test]
+async fn the_seconds_histograms_have_the_old_edges_and_one_at_each_stage_target() {
+    let (served, key) = embedded().await;
+    let body = json!({ "text": "fox", "limit": 10 });
+    hybrid(&served, &key, body).await;
+    let text = served.app.metrics().encoded();
+    let edges = |family: &str| -> Vec<String> {
+        let own = format!("{family}_bucket{{le=\"");
+        let mut seen: Vec<String> = Vec::new();
+        for line in text.lines().filter(|l| l.contains(HYBRID)) {
+            if let Some(rest) = line.strip_prefix(&own) {
+                let le = rest.split('"').next().unwrap().to_string();
+                if !seen.contains(&le) && le != "+Inf" {
+                    seen.push(le);
+                }
+            }
+        }
+        seen
+    };
+    for family in ["vellev_request_seconds", "vellev_stage_seconds"] {
+        let seen = edges(family);
+        // 16 doubling edges, as they have always been written, and six more.
+        for old in ["0.0001", "0.0002", "0.0128", "0.0256", "3.2768"] {
+            assert!(seen.iter().any(|e| e == old), "{family}: {old} in {seen:?}");
+        }
+        for target in ["0.0005", "0.001", "0.002", "0.005", "0.01", "0.025"] {
+            assert!(
+                seen.iter().any(|e| e == target),
+                "{family}: {target} in {seen:?}"
+            );
+        }
+        assert_eq!(seen.len(), 22, "{family}: {seen:?}");
+    }
+    served.stop().await;
+}
+
+#[tokio::test]
 async fn a_search_reports_the_work_it_did_and_its_filters_selectivity() {
     let (served, key) = embedded().await;
     let filter = json!({ "eq": { "property": "n", "value": 1 } });
@@ -284,6 +320,14 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
         "{text}"
     );
     assert_eq!(value("vellev_merge_abandoned_bytes"), Some(0.0), "{text}");
+    for outcome in ["opened", "failed"] {
+        let waited = sample(
+            &text,
+            "vellev_reads_waited_for_writer_total",
+            &[("outcome", outcome)],
+        );
+        assert_eq!(waited, Some(0.0), "{outcome}: {text}");
+    }
     assert_eq!(value("vellev_tenants_freeing_bytes"), Some(0.0), "{text}");
     assert!(
         value("vellev_unflushed_rows").is_some_and(|rows| rows >= 1.0),
