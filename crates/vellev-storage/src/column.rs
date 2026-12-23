@@ -9,8 +9,10 @@
 //! a last one past the end, and finally the row count.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 
@@ -34,11 +36,101 @@ pub(crate) struct Column {
 #[derive(Debug)]
 enum Values {
     Memory(Vec<f32>),
-    Mapped(memmap2::Mmap, Range<usize>),
+    #[allow(
+        dead_code,
+        reason = "the hold is only to be held, until the column goes"
+    )]
+    Mapped(memmap2::Mmap, Range<usize>, Hold),
     /// In the frame they are written as, gathered there: see [`Gathering`].
     Framed(std::sync::Arc<Frame>, Range<usize>),
     /// In that frame on local disk, gathered there, read in place.
     Spilled(std::sync::Arc<Spill>, Range<usize>),
+}
+
+/// What a mapped column keeps of its file as long as it lives: the file,
+/// open and, where the file system has locks, under a shared lock, and
+/// its length counted among the bytes held. The file system frees the
+/// lock with the file as this is dropped, after the mapping is (it is
+/// declared after it).
+#[derive(Debug)]
+pub(crate) struct Hold {
+    _file: File,
+    bytes: u64,
+    counter: &'static AtomicU64,
+}
+
+/// How many bytes of files mapped as columns are held, by the columns
+/// alive in this process, whether or not their names are still in the
+/// cache's directory: a file replaced or evicted while mapped still takes
+/// its disk until the last column goes.
+static HELD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// How many bytes of files mapped as columns are held in this process.
+#[allow(
+    dead_code,
+    reason = "read by the cache's budget, in the next change of DW-986"
+)]
+pub(crate) fn held_bytes() -> u64 {
+    HELD_BYTES.load(Ordering::SeqCst)
+}
+
+impl Hold {
+    /// `path` opened and locked shared, as the file it names now: opened
+    /// again once if it was replaced between the open and the lock, so
+    /// that what is held is not a file that is no longer named. A file an
+    /// evictor holds is refused. Where the file system has no locks the
+    /// file is held unlocked, as spills are (the budget of the cache
+    /// refuses to start on such a file system, and flock on NFS is not
+    /// seen across processes: neither is supported).
+    fn opened(key: &str, path: &Path) -> Result<File> {
+        let refused = |why: &str| StorageError::corrupt(key, why);
+        for _ in 0..2 {
+            let file = File::open(path).map_err(|e| refused(&e.to_string()))?;
+            match file.try_lock_shared() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(refused("the file is being evicted"))
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    tracing::debug!(key, %error, "a file is mapped without a lock");
+                }
+            }
+            if named_as(&file, path) {
+                return Ok(file);
+            }
+        }
+        Err(refused("the file was replaced as it was opened"))
+    }
+
+    fn of(file: File, bytes: u64, counter: &'static AtomicU64) -> Self {
+        counter.fetch_add(bytes, Ordering::SeqCst);
+        Self {
+            _file: file,
+            bytes,
+            counter,
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// Whether `path` names, now, the file `file` is open on.
+#[cfg(unix)]
+fn named_as(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn named_as(_: &File, _: &Path) -> bool {
+    false
 }
 
 /// A vectors frame held in memory as whole words, so that its values,
@@ -283,12 +375,6 @@ impl Column {
         values + self.offsets.len() * 8
     }
 
-    /// About how many bytes the column's vectors and offsets take wherever
-    /// they lie: what a copy of it in memory would take.
-    pub fn bytes(&self) -> usize {
-        self.values_bytes() + self.offsets.len() * 8
-    }
-
     /// How many bytes its vectors take wherever they lie.
     pub fn values_bytes(&self) -> usize {
         self.values().len() * 4
@@ -313,7 +399,7 @@ impl Column {
     fn values(&self) -> &[f32] {
         match &self.values {
             Values::Memory(values) => values,
-            Values::Mapped(map, range) => bytemuck::cast_slice(&map[range.clone()]),
+            Values::Mapped(map, range, _) => bytemuck::cast_slice(&map[range.clone()]),
             Values::Framed(frame, range) => bytemuck::cast_slice(&frame.words[range.clone()]),
             Values::Spilled(spill, range) => bytemuck::cast_slice(&spill.bytes()[range.clone()]),
         }
@@ -374,16 +460,28 @@ impl Column {
     /// mapping on the old file untouched. That holds on Unix alone, so
     /// elsewhere a column is never mapped.
     pub fn map(key: &str, path: &Path) -> Result<Unsummed> {
+        Self::map_counted(key, path, &HELD_BYTES)
+    }
+
+    /// As [`Self::map`], counting what it holds in `counter`.
+    ///
+    /// The file is held for as long as the column is: opened, under a
+    /// shared lock (DW-986), which whoever would evict the entry asks to
+    /// take exclusively and finds taken, so that an entry in use is never
+    /// evicted, by this process or another on the same directory. A file
+    /// being evicted has the lock taken the other way, and is not mapped.
+    fn map_counted(key: &str, path: &Path, counter: &'static AtomicU64) -> Result<Unsummed> {
         if !cfg!(unix) {
             return Err(StorageError::corrupt(key, "read in place only on Unix"));
         }
         let io = |error: std::io::Error| StorageError::corrupt(key, error.to_string());
-        let file = std::fs::File::open(path).map_err(io)?;
+        let file = Hold::opened(key, path)?;
         // SAFETY: the file is a cache entry, or a fetch's file lent under a
         // name drawn at random once all of it is written; either is replaced
         // only by rename or unlink and never written in place, so the mapping
         // stays valid.
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(io)?;
+        let hold = Hold::of(file, map.len() as u64, counter);
         let (kind, body, _) = format::open_unsummed(key, &map)?;
         let (values, offsets) = Self::parts(key, kind, body)?;
         let start = values.as_ptr() as usize - map.as_ptr() as usize;
@@ -392,7 +490,7 @@ impl Column {
             return Err(StorageError::corrupt(key, "values are not aligned"));
         }
         Ok(Unsummed(Self {
-            values: Values::Mapped(map, range),
+            values: Values::Mapped(map, range, hold),
             offsets,
         }))
     }
@@ -644,7 +742,7 @@ impl Unsummed {
         summed: impl FnMut(usize),
         given_up: impl Fn() -> bool,
     ) -> Result<Column> {
-        let Values::Mapped(map, _) = &self.0.values else {
+        let Values::Mapped(map, _, _) = &self.0.values else {
             return Ok(self.0);
         };
         let (_, body, sum) = format::open_unsummed(key, map)?;
@@ -677,6 +775,116 @@ mod tests {
         assert!(given_up.is_err(), "summed though given up");
         assert_eq!(read, 0, "it read on");
     }
+    /// The file of a small column in `dir`, and its length.
+    fn column_file(dir: &Path) -> (PathBuf, u64) {
+        let column = Column::taken_from(&mut [row(Some(vec![1.0, 2.0])), row(Some(vec![3.0]))]);
+        let frame = column.encode();
+        let path = dir.join("k");
+        std::fs::write(&path, &frame).unwrap();
+        (path, frame.len() as u64)
+    }
+
+    /// An evictor opens the file and asks for the lock exclusively: while a
+    /// column is mapped on it, it is told the file is held, from another
+    /// open of it as from another process (DW-986); once the column is
+    /// dropped it takes it.
+    #[test]
+    fn a_mapped_column_holds_its_file_against_an_evictor_until_it_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = column_file(dir.path());
+        let evictor = || File::options().read(true).write(true).open(&path).unwrap();
+        let mapped = Column::map("k", &path).unwrap();
+        assert!(matches!(
+            evictor().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        // Summed, it is still held.
+        let column = mapped.summed_as("k", file_seen(&path), |_| {}).unwrap();
+        assert!(matches!(
+            evictor().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(column);
+        assert!(evictor().try_lock().is_ok());
+    }
+
+    /// A column's bytes are held, and counted so, for as long as it lives:
+    /// whether its file is still named or not, which the disk is not
+    /// freed of until the column goes.
+    #[test]
+    fn a_mapped_column_counts_the_bytes_it_holds_unlinked_or_not_until_it_is_dropped() {
+        static COUNTED: AtomicU64 = AtomicU64::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let (path, length) = column_file(dir.path());
+        assert_eq!(COUNTED.load(Ordering::SeqCst), 0);
+        let mapped = Column::map_counted("k", &path, &COUNTED).unwrap();
+        assert_eq!(COUNTED.load(Ordering::SeqCst), length);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(COUNTED.load(Ordering::SeqCst), length);
+        drop(mapped);
+        assert_eq!(COUNTED.load(Ordering::SeqCst), 0);
+        // And a column that was never mapped counts nothing, whether the
+        // file is gone or is held and found to be no column: its hold is
+        // let go with the error.
+        assert!(Column::map_counted("k", &path, &COUNTED).is_err());
+        assert_eq!(COUNTED.load(Ordering::SeqCst), 0);
+        std::fs::write(&path, b"not a column at all, but a file of some length").unwrap();
+        assert!(Column::map_counted("k", &path, &COUNTED).is_err());
+        assert_eq!(COUNTED.load(Ordering::SeqCst), 0);
+        assert!(File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .try_lock()
+            .is_ok());
+    }
+
+    /// A file an evictor holds is not mapped: it is on its way out, and a
+    /// copy read from the store takes its place.
+    #[test]
+    fn a_file_an_evictor_holds_is_not_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = column_file(dir.path());
+        let evictor = File::options().read(true).write(true).open(&path).unwrap();
+        evictor.try_lock().unwrap();
+        let refused = Column::map("k", &path).unwrap_err();
+        assert!(refused.to_string().contains("being evicted"), "{refused}");
+        drop(evictor);
+        assert!(Column::map("k", &path).is_ok());
+    }
+
+    /// A spill the cache takes as an entry is held, as it was, against an
+    /// evictor while the spill lives, and a column may map it meanwhile, as
+    /// the merge that gathered it loads it back: the spill's exclusive lock
+    /// is let down to a shared one as it is renamed (DW-986). Held as a
+    /// spill, it would refuse the column.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spill_taken_up_as_an_entry_may_be_mapped_while_it_is_held_against_an_evictor() {
+        let dir = tempfile::tempdir().unwrap();
+        let column = spilled_in(dir.path(), vec![Some(vec![1.0, 2.0]), Some(vec![3.0])]).await;
+        let Values::Spilled(spill, _) = &column.values else {
+            panic!("a spilled column");
+        };
+        let entry = dir.path().join("entry.vectors");
+        spill.renamed_to(&entry).unwrap();
+        let evictor = || File::options().read(true).write(true).open(&entry).unwrap();
+        assert!(matches!(
+            evictor().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let mapped = Column::map("k", &entry).expect("mapped though the spill is held");
+        drop(mapped);
+        assert!(matches!(
+            evictor().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    /// The `Seen` of the file at `path`, as summing remembers it.
+    fn file_seen(path: &Path) -> Seen {
+        seen(path).unwrap()
+    }
+
     use crate::format::CollectionId;
     use std::sync::Arc;
     use vellev_core::{Object, ObjectId};
