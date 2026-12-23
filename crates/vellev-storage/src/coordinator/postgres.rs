@@ -4,9 +4,10 @@ use tokio::time::Instant;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::postgres::{PgArguments, PgPool, PgPoolOptions};
+use sqlx::pool::MaybePoolConnection;
+use sqlx::postgres::{PgArguments, PgConnection, PgPool, PgPoolOptions};
 use sqlx::query::{Query, QueryAs};
-use sqlx::{Executor, FromRow, Postgres};
+use sqlx::{Connection, Executor, FromRow, Postgres, Row};
 use uuid::Uuid;
 use vellev_core::{NodeId, Partition, RequestId, TenantId};
 
@@ -85,7 +86,7 @@ impl PostgresCoordinator {
         max_connections: u32,
         acquire_within: Duration,
     ) -> Result<Self> {
-        let pool = PgPoolOptions::new()
+        let pool = Self::pool_options()
             .max_connections(max_connections)
             .acquire_timeout(acquire_within)
             .connect(url)
@@ -93,6 +94,15 @@ impl PostgresCoordinator {
         Self::with_pool(pool).await
     }
 
+    /// The options [`Self::connect`] makes its pool by: a connection let go
+    /// of while still inside a transaction is closed, never handed out
+    /// again. What it did next would be answered as done and not committed.
+    pub fn pool_options() -> PgPoolOptions {
+        PgPoolOptions::new()
+            .after_release(|connection, _| Box::pin(outside_a_transaction(connection)))
+    }
+
+    /// Over `pool`, which is best made by [`Self::pool_options`].
     pub async fn with_pool(pool: PgPool) -> Result<Self> {
         migrate(&pool).await?;
         Ok(Self { pool })
@@ -407,6 +417,23 @@ fn snapshot<'q>(
         .bind(i64::from(key.partition.0))
 }
 
+/// Whether Postgres has `connection` outside any transaction. It is asked,
+/// as what sqlx counts says nothing of a `BEGIN` it was dropped waiting on.
+/// A statement sent alone by the simple protocol starts its own transaction
+/// as it starts, so the two times differ only inside one begun before. The
+/// ping first takes in the reply to anything still on its way.
+async fn outside_a_transaction(connection: &mut PgConnection) -> sqlx::Result<bool> {
+    connection.ping().await?;
+    let row = connection
+        .fetch_one("SELECT now() = statement_timestamp()")
+        .await?;
+    let outside: bool = row.try_get(0)?;
+    if !outside {
+        tracing::warn!("a database connection was let go of inside a transaction; closing it");
+    }
+    Ok(outside)
+}
+
 /// A transaction on a connection of `pool`, begun on a task of its own, so
 /// that giving up the call does not give up the beginning part way. sqlx
 /// rolls back nothing for a `BEGIN` it was dropped waiting on: the
@@ -414,10 +441,15 @@ fn snapshot<'q>(
 /// does next is answered as done and is not committed. Begun whole, a
 /// transaction nobody waits for is dropped, and so rolled back.
 async fn begin(pool: &PgPool) -> sqlx::Result<sqlx::Transaction<'static, Postgres>> {
-    let pool = pool.clone();
-    tokio::spawn(async move { pool.begin().await })
-        .await
-        .unwrap_or_else(|error| Err(sqlx::Error::Io(std::io::Error::other(error))))
+    // Waiting for a connection is given up with the call: only the
+    // beginning itself must not be.
+    let connection = pool.acquire().await?;
+    tokio::spawn(sqlx::Transaction::begin(
+        MaybePoolConnection::PoolConnection(connection),
+        None,
+    ))
+    .await
+    .unwrap_or_else(|error| Err(sqlx::Error::Io(std::io::Error::other(error))))
 }
 
 async fn lock_tenant(

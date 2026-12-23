@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -6388,12 +6389,16 @@ async fn a_restore_asked_for_again_after_its_record_lapsed_is_recorded_again(h: 
 /// A forwarder to Postgres that, once `hold` is set, keeps back the next
 /// piece sent up that begins a transaction, and all after it, until `hold`
 /// is cleared: a database that stops answering as a transaction begins.
-async fn holding_begin(options: PgConnectOptions) -> (PgConnectOptions, watch::Sender<bool>) {
+async fn holding_begin(
+    options: PgConnectOptions,
+) -> (PgConnectOptions, watch::Sender<bool>, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let upstream = (options.get_host().to_string(), options.get_port());
     let hold = watch::Sender::new(false);
     let held = hold.clone();
+    let caught = Arc::new(AtomicBool::new(false));
+    let catches = caught.clone();
     tokio::spawn(async move {
         loop {
             let (near, _) = listener.accept().await.unwrap();
@@ -6401,6 +6406,7 @@ async fn holding_begin(options: PgConnectOptions) -> (PgConnectOptions, watch::S
             let (mut from_near, mut to_near) = near.into_split();
             let (mut from_far, mut to_far) = far.into_split();
             let mut held = held.subscribe();
+            let catches = catches.clone();
             tokio::spawn(async move { tokio::io::copy(&mut from_far, &mut to_near).await });
             tokio::spawn(async move {
                 let mut buffer = vec![0; 64 * 1024];
@@ -6410,6 +6416,9 @@ async fn holding_begin(options: PgConnectOptions) -> (PgConnectOptions, watch::S
                         return;
                     }
                     if buffer[..read].windows(6).any(|piece| piece == b"BEGIN\0") {
+                        if *held.borrow() {
+                            catches.store(true, Ordering::SeqCst);
+                        }
                         held.wait_for(|hold| !hold).await.unwrap();
                     }
                     if to_far.write_all(&buffer[..read]).await.is_err() {
@@ -6423,7 +6432,7 @@ async fn holding_begin(options: PgConnectOptions) -> (PgConnectOptions, watch::S
         .host("127.0.0.1")
         .port(port)
         .ssl_mode(PgSslMode::Disable);
-    (options, hold)
+    (options, hold, caught)
 }
 
 /// A call given up while its transaction was beginning must not leave its
@@ -6437,7 +6446,7 @@ async fn a_commit_answered_after_a_call_given_up_as_it_began_is_committed() {
     let key = registered(&pg).await;
     let holder = node("a");
     let (lease, _) = lease(&pg, &key, &holder).await;
-    let (options, hold) = holding_begin(pg.options()).await;
+    let (options, hold, caught) = holding_begin(pg.options()).await;
     // One connection, so that the commit is made on the one given up.
     let one = pool(options, 1).await;
     let through = PostgresCoordinator::with_pool(one.clone()).await.unwrap();
@@ -6449,12 +6458,56 @@ async fn a_commit_answered_after_a_call_given_up_as_it_began_is_committed() {
         matches!(given_up, Err(CoordinatorError::Backend(_))),
         "{given_up:?}"
     );
+    assert!(caught.load(Ordering::SeqCst), "given up before it began");
     hold.send_replace(false);
 
     let made = bounded.commit(&lease, commit(1, "one")).await.unwrap();
     // As another node reads it, on a connection of its own.
     let read = pg.coordinator().committed(&key).await.unwrap();
     assert_eq!(read, Some(made), "answered as committed, and not");
+}
+
+/// Whatever leaves a connection inside a transaction, the pool must not
+/// hand it out again. Here by a `BEGIN` sqlx does not count, as it does not
+/// count one it was dropped waiting on.
+#[tokio::test]
+async fn a_connection_let_go_inside_a_transaction_is_not_handed_out_again() {
+    let Some(pg) = Pg::connect_beside(1).await else {
+        return;
+    };
+    let one = PostgresCoordinator::pool_options()
+        .max_connections(1)
+        .acquire_timeout(HUNG)
+        .connect_with(pg.options())
+        .await
+        .unwrap();
+    let backend = "SELECT pg_backend_pid()";
+    let first: i32 = sqlx::query_scalar(backend).fetch_one(&one).await.unwrap();
+    // Let go of outside a transaction, it is kept.
+    let kept: i32 = sqlx::query_scalar(backend).fetch_one(&one).await.unwrap();
+    assert_eq!(kept, first);
+
+    // Inside one, and inside one a statement has failed.
+    for failed in [false, true] {
+        let mut connection = one.acquire().await.unwrap();
+        let before: i32 = sqlx::query_scalar(backend)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::raw_sql("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        if failed {
+            let refused = sqlx::raw_sql("SELECT 1 / 0")
+                .execute(&mut *connection)
+                .await;
+            assert!(refused.is_err());
+        }
+        drop(connection);
+        let after: i32 = sqlx::query_scalar(backend).fetch_one(&one).await.unwrap();
+        assert_ne!(after, before, "handed out again (failed: {failed})");
+    }
 }
 
 #[tokio::test]
