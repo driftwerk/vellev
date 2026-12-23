@@ -183,6 +183,15 @@ pub struct Sample {
 }
 
 impl Sample {
+    /// Whether the partition is as the search saw it: at the position it
+    /// was at, and with the layers it had. A merge leaves the position
+    /// where it was, and a flush adopted at the same position may too; a
+    /// write moves the position and leaves the layers. Either is a state a
+    /// scan of rows in steps cannot go on across.
+    fn unmoved(&self, position: LogPosition, generation: u64) -> bool {
+        self.position == position && self.generation == generation
+    }
+
     fn bytes(&self) -> usize {
         self.vector.len() * 4 + self.returned.len() * 20 + 256
     }
@@ -629,7 +638,7 @@ impl Inner {
             let step = sample.observer.observe(|state, generation| {
                 // Anything that is not what the search saw: its answer is
                 // no longer the answer to this scan.
-                if state.position() != sample.position || generation != sample.generation {
+                if !sample.unmoved(state.position(), generation) {
                     return Step::Moved;
                 }
                 let scan = match &mut scan {
@@ -907,6 +916,18 @@ mod tests {
             generation: 0,
             queued,
         }
+    }
+
+    /// A merge changes the layers and not the position; a write changes the
+    /// position and not the layers; and a scan across either is of no
+    /// state that was.
+    #[test]
+    fn a_sample_is_unmoved_only_while_both_the_position_and_the_layers_are_as_seen() {
+        let sample = sample(&tenant("acme"), Instant::now());
+        assert!(sample.unmoved(LogPosition(1), 0));
+        assert!(!sample.unmoved(LogPosition(1), 1), "a merge");
+        assert!(!sample.unmoved(LogPosition(2), 0), "a write");
+        assert!(!sample.unmoved(LogPosition(2), 1));
     }
 
     #[test]
