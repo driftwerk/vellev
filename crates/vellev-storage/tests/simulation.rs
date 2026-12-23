@@ -7688,6 +7688,10 @@ fn the_largest_header_a_shipping_history_can_make_fits_its_store() {
             })
             .collect(),
         body: link::Body::Spilled,
+        // The largest a header is, which declares a gap (DW-1031).
+        gap: Some(link::Gap {
+            after: LogPosition(u64::MAX),
+        }),
     };
     assert_eq!(
         link::shape(&header, Some(HEADERS_FIT), SPILL_ABOVE),

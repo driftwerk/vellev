@@ -332,6 +332,27 @@ pub struct Field {
     rows: Vec<u32>,
     lengths: Vec<u32>,
     postings: HashMap<String, Postings>,
+    /// Running totals over `postings`, so that [`TextIndex::tallies`] is
+    /// not a walk: the bytes of its tokens' text, how many times a row
+    /// holds one, and what those come to tokenized.
+    token_bytes: usize,
+    holders: usize,
+    tokenized_bytes: usize,
+}
+
+/// What one property's text comes to, as [`TextIndex::tallies`] counts it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Tally {
+    /// The rows that have the property.
+    pub rows: usize,
+    /// How many different tokens it holds, and the bytes of their text.
+    pub tokens: usize,
+    pub token_bytes: usize,
+    /// For every row, each token it holds: how many, and about how many
+    /// bytes those take tokenized, as [`TextIndex::tokenized_resident`]
+    /// counts them.
+    pub holders: usize,
+    pub tokenized_bytes: usize,
 }
 
 impl Field {
@@ -517,11 +538,14 @@ impl TextIndex {
             field.rows.push(row);
             field.lengths.push(length);
             for (token, frequency) in frequencies {
-                field
-                    .postings
-                    .entry(token)
-                    .or_default()
-                    .push(holder, frequency, length);
+                let bytes = token.len();
+                let postings = field.postings.entry(token).or_default();
+                if postings.holders.is_empty() {
+                    field.token_bytes += bytes;
+                }
+                field.holders += 1;
+                field.tokenized_bytes += std::mem::size_of::<(String, u32)>() + bytes;
+                postings.push(holder, frequency, length);
             }
         }
     }
@@ -529,6 +553,18 @@ impl TextIndex {
     /// Record `object` as row `row`, indexing its searchable properties.
     pub fn insert(&mut self, collection: &Collection, row: u32, object: &Object) {
         self.insert_tokenized(row, Self::tokenize(collection, object));
+    }
+
+    /// What each property's text comes to, in no order: from running
+    /// totals, without a walk.
+    pub fn tallies(&self) -> impl Iterator<Item = Tally> + '_ {
+        self.fields.values().map(|field| Tally {
+            rows: field.rows.len(),
+            tokens: field.postings.len(),
+            token_bytes: field.token_bytes,
+            holders: field.holders,
+            tokenized_bytes: field.tokenized_bytes,
+        })
     }
 
     pub fn field(&self, property: &str) -> Option<&Field> {
