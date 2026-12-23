@@ -681,6 +681,27 @@ async fn a_merge_holds_its_vectors_once() {
     held_to("a merge", merge_peak, 1).await;
 }
 
+/// M3-R3: the same bounds at the size a cap is for, 200,000 rows of 768
+/// dimensions and a short text, clustered: in memory and gathered on disk.
+///
+/// As the rules below: run optimised, in CI's Test job.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "measured optimised, in CI's Test job"]
+async fn a_merge_at_the_size_of_a_cap_reckons_what_it_holds() {
+    let _alone = ALONE.lock().await;
+    let shape = Shape::of(200_000, WIDE, Text::Short).clustered();
+    for gathered in [Gathered::InMemory, Gathered::OnDisk] {
+        let merge = merge_measured(shape, AT_ONCE, gathered).await;
+        eprintln!("a merge of {shape:?}, {gathered:?}: {merge:?}");
+        within_bounds(
+            &format!("{shape:?}, {gathered:?}"),
+            merge.peak,
+            merge.reckoned,
+            merge.planned,
+        );
+    }
+}
+
 /// How much a reckoning may be off what was held: within 30% once the rows
 /// are gathered, and within half as it is planned.
 fn within_bounds(shape: &str, peak: usize, reckoned: usize, planned: usize) {
