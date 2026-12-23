@@ -988,6 +988,15 @@ pub(crate) mod tests {
         let mut with_store = config(&[]);
         with_store.store = store;
         assert!(with_store.cache_is_alone(&cache, None).is_err());
+        // The image's layout (Dockerfile): the cache and the models are
+        // siblings, and a file store in the cache directory, as CI's
+        // container once had, is refused while one beside it is not.
+        let image_cache = std::path::Path::new("/var/lib/vellev/cache");
+        let mut in_image = config(&["--model-dir", "/var/lib/vellev/models"]);
+        in_image.store = "file:///var/lib/vellev/cache/store".into();
+        assert!(in_image.cache_is_alone(image_cache, None).is_err());
+        in_image.store = "file:///var/lib/vellev/store".into();
+        assert!(in_image.cache_is_alone(image_cache, None).is_ok());
         // The models are kept under HF_HOME when it is set.
         let hf = config(&[]).cache_is_alone(&cache, Some(&cache.join("hf")));
         assert!(hf.unwrap_err().to_string().contains("HF_HOME"));
