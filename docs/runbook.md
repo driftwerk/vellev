@@ -236,13 +236,19 @@ How often a node looks for tenants due a backup (DW-1085) is not a setting:
 it is a tenth of `VELLEV_BACKUP_EVERY_SECS`, no more than 10 minutes and no
 less than 30 seconds. A backup is made, once due, within that of being due:
 at 15 minutes (`VELLEV_BACKUP_EVERY_SECS=900`) a look is every 90 seconds, and
-backups are made 15 to 16.5 minutes apart; a look every 10 minutes made them
-20 apart. A day is as it was, a look every 10 minutes. A look that finds
+a backup is made 15 minutes after the last was finished, plus up to a look
+(90 seconds) and the time the backup takes; a look every 10 minutes made it
+20 minutes. A day is as it was, a look every 10 minutes. A look that finds
 nothing due reads each tenant's committed position and takes, and finds it
 does not hold, its backup claim, one statement under the tenant's lock, and
 once the age of the worst backups: at 90 seconds that is about 7 times as
 many as at 10 minutes, so with many tenants watch the coordinator's load
-when the interval is set that short. Looks of nodes are one pass at a time
+when the interval is set that short. A backup that fails (the backup store
+down, say) leaves the tenant due, so it is tried again at the next look: at 90
+seconds that is every 90 seconds for each tenant, with a warning in the log and
+a count in `vellev_backup_failures_total{stage="backup"}` each time, about 7
+times as often as at 10 minutes; an outage of the backup store is that for
+every tenant. Looks of nodes are one pass at a time
 each, and a tenant's backup claim keeps two nodes from backing it up at
 once, as before; a backup not made before the next is due is not made again
 beside it.
