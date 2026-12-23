@@ -991,6 +991,53 @@ mod tests {
         assert!(pairs.not_tracked >= 30, "what was let go is counted");
     }
 
+    fn searched<'a>(
+        tenant: &'a TenantId,
+        collection: &'a CollectionName,
+        default_oversample: bool,
+        shortlisted: bool,
+    ) -> Searched<'a> {
+        Searched {
+            tenant,
+            collection,
+            vector: &[1.0, 0.0],
+            filter: None,
+            limit: 10,
+            default_oversample,
+            shortlisted,
+            returned: rows(&[(1, 0.1)]),
+            observer: Observer::gone(vellev_storage::coordinator::Incarnation(1)),
+            position: LogPosition(1),
+            generation: 0,
+        }
+    }
+
+    /// A search that scored every row, and one the caller chose the
+    /// oversample of, are counted as what they are and queue nothing; and
+    /// neither says anything of the index, so neither enters a tenant's
+    /// recall, though an exact search is a recall of 1 in the distribution.
+    #[test]
+    fn a_search_that_needs_no_scan_is_counted_and_never_queued_nor_averaged() {
+        let sampler = Sampler::new(1.0, 1 << 30);
+        let (acme, notes) = (tenant("acme"), collection());
+        for _ in 0..30 {
+            sampler.take(searched(&acme, &notes, true, false));
+            sampler.take(searched(&acme, &notes, false, true));
+        }
+        assert_eq!(sampler.count(Outcome::Exact), 30);
+        assert_eq!(sampler.count(Outcome::Custom), 30);
+        assert_eq!(sampler.queued(), 0);
+        assert_eq!(
+            sampler.recall(&acme, &notes),
+            None,
+            "30 exact are not 30 compared"
+        );
+        let mut long = searched(&acme, &notes, true, true);
+        long.limit = 101;
+        sampler.take(long);
+        assert_eq!(sampler.count(Outcome::Custom), 31, "limit above 100");
+    }
+
     fn written(sampler: &Sampler) -> String {
         let mut text = String::new();
         let mut registry = prometheus_client::registry::Registry::default();
