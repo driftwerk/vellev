@@ -516,7 +516,7 @@ changes to collections, which add no rows, are always taken:
 - While anonymous memory is at or past ten points under the hard line (75%
   of `memory.max` by default) writes are refused, one being taken whenever
   nothing is held that a flush could free. At the hard line itself every
-  write is refused. Rows already flushed
+  write that adds rows is refused. Rows already flushed
   stay in memory while their tenants are in use, so a node written to faster
   than its tenants are let go reaches its capacity and stays there: give it
   more memory, or fewer tenants. 0 for the hard line turns this off too.

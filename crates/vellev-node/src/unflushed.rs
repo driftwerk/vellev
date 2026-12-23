@@ -13,7 +13,7 @@
 //! under a [`SHARE`] of the bound and the stuck hold under half of it
 //! between them. A tenant that is not stuck is refused only while something
 //! can be freed: with nothing but stuck rows held, its write is taken and
-//! flushed. At the hard line every write is refused. All that is held is
+//! flushed. At the hard line every write that adds rows is refused. All that is held is
 //! counted, stuck or not.
 //!
 //! A write is counted until it is committed by what it is reckoned to add, a
@@ -210,7 +210,7 @@ impl Unflushed {
         let total = look.free + look.stuck;
         let failing = work.failing();
         let refused = look.hard
-            || match failing {
+            || match failing || !work.held() {
                 true => {
                     let own = work.held_bytes() + work.coming.load(Ordering::SeqCst);
                     look.over

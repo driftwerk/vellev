@@ -515,7 +515,7 @@ async fn beside_failing_tenants_near_the_bound_a_healthy_one_is_still_flushed() 
         broken.push(tenant(&node, name).await);
     }
     store.fail(&["ta", "tb", "tc"]);
-    written(&healthy, 0..38).await;
+    written(&healthy, 0..39).await;
     for (at, tenant) in broken.iter().enumerate() {
         let from = 100 * (at as u128 + 1);
         written(tenant, from..from + 45).await;
@@ -553,6 +553,8 @@ async fn writes_waiting_on_a_slow_embedder_do_not_stop_the_others() {
     let Mutation::CreateCollection(mut collection) = notes() else {
         unreachable!()
     };
+    // What is embedded: with no property named, nothing would be.
+    collection.embedding.properties = vec!["title".into()];
     collection.embedding.provider = EmbeddingProvider::Http {
         url,
         api: HttpApi::Tei,
@@ -645,6 +647,8 @@ async fn embedding_tenant(node: &Node, name: &str, url: &str) -> Arc<Tenant> {
     let Mutation::CreateCollection(mut collection) = notes() else {
         unreachable!()
     };
+    // What is embedded: with no property named, nothing would be.
+    collection.embedding.properties = vec!["title".into()];
     collection.embedding.provider = EmbeddingProvider::Http {
         url: url.to_owned(),
         api: HttpApi::Tei,
