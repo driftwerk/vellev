@@ -404,7 +404,10 @@ pub fn decode(key: &str, bytes: &[u8]) -> Result<Link> {
 }
 
 /// As [`decode`], by a release that reads links up to version `reads`: how
-/// a node of the release before reads what this one wrote.
+/// the release before is told to read what this one wrote, as far as the
+/// version goes. For tests: it is this code with a lower limit, not the
+/// other release's.
+#[doc(hidden)]
 pub fn decode_as(reads: u16, key: &str, bytes: &[u8]) -> Result<Link> {
     let corrupt = |reason: String| StorageError::corrupt(key, reason);
     let Some(preamble) = bytes.get(..PREAMBLE) else {
@@ -948,8 +951,14 @@ mod tests {
         let link = encode(&plain, Some(&frame)).unwrap();
         assert_eq!(link[4..6], 1u16.to_le_bytes());
         // The header has no field for it: what is stored is what it was.
-        let encoded = rmp_serde::to_vec_named(&plain).unwrap();
-        assert!(!encoded.windows(3).any(|window| window == b"gap"));
+        let fields = |header: &Header| -> Vec<String> {
+            let encoded = rmp_serde::to_vec_named(header).unwrap();
+            let named: std::collections::BTreeMap<String, serde::de::IgnoredAny> =
+                rmp_serde::from_slice(&encoded).unwrap();
+            named.into_keys().collect()
+        };
+        assert!(!fields(&plain).contains(&"gap".to_string()));
+        assert!(fields(&gapped()).contains(&"gap".to_string()));
 
         let gapped = Header {
             sum: Sum::of(&frame),

@@ -68,10 +68,11 @@ pub use reading::{Freshness, Reader, Sighting};
 /// release before restores to 1 as at the first.
 ///
 /// 3: a node reads links of version 2, which declare commits that were
-/// lost (DW-1031), and writes them. Shipping is paused while a node that
-/// speaks less is registered, so that no link is written that a node
-/// registered cannot read. The restore that needs it is asked for no
-/// sooner than before: a node of 2 counts its restores as one of 3 does.
+/// lost (DW-1031). Shipping is paused while a node that speaks less is
+/// registered, so that a link of version 2 is written only while every
+/// node registered reads it. A restore is made while no node of a lower
+/// protocol has been heard from within a lease, as for 2: a deploy that
+/// adds 3 is finished before one is asked for.
 pub const PROTOCOL: u16 = 3;
 
 /// A key nothing is kept under, asked for to tell that object storage

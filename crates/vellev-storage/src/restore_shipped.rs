@@ -138,9 +138,23 @@ async fn resolved(
         Point::Latest => Ok(positions.iter().rev().take(LATEST_TRIES).copied().collect()),
         Point::Position(wanted) => match positions.binary_search(&wanted) {
             Ok(_) => Ok(vec![wanted]),
-            Err(_) => Err(StorageError::NotShipped {
-                reason: format!("no link of position {} was shipped", wanted.0),
-            }),
+            Err(above) => {
+                // A position that was committed and lost is told as that:
+                // the link that starts the run again says so.
+                let lost = match positions.get(above) {
+                    Some(next) => lost_before(store, timeline, *next).await?,
+                    None => None,
+                };
+                Err(StorageError::NotShipped {
+                    reason: match lost {
+                        Some((first, last)) if (first..=last).contains(&wanted) => format!(
+                            "position {} was committed and lost: positions {} to {} are in no link",
+                            wanted.0, first.0, last.0
+                        ),
+                        _ => format!("no link of position {} was shipped", wanted.0),
+                    },
+                })
+            }
         },
         Point::At(moment) => {
             // Commit times do not fall as positions rise, so the last
@@ -158,10 +172,40 @@ async fn resolved(
                 0 => Err(StorageError::NotShipped {
                     reason: "nothing was shipped as early as that".into(),
                 }),
-                low => Ok(vec![positions[low - 1]]),
+                low => {
+                    // Commits were lost between this one and the next, and
+                    // one of them may be at or before the moment: it is not
+                    // told which, so the nearest earlier is not the answer.
+                    let reached = positions[low - 1];
+                    if let Some(next) = positions.get(low) {
+                        let at = link_at(store, timeline, reached).await?.header.committed_at;
+                        if let Some((first, last)) = lost_before(store, timeline, *next).await? {
+                            if first.0 == reached.0 + 1 && at < moment {
+                                return Err(StorageError::NotShipped {
+                                    reason: format!(
+                                        "a commit at or before that moment may be among positions {} to {}, which were committed and lost",
+                                        first.0, last.0
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    Ok(vec![reached])
+                }
             }
         }
     }
+}
+
+/// The positions the link at `position` declares committed and lost before
+/// it, if it declares any.
+async fn lost_before(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    position: LogPosition,
+) -> Result<Option<(LogPosition, LogPosition)>> {
+    let header = link_at(store, timeline, position).await?.header;
+    Ok(header.gap.and_then(|gap| gap.lost(position)))
 }
 
 /// Resolve `point`, fetch what it needs and verify it.
@@ -178,7 +222,7 @@ pub async fn assemble(
     };
     let mut broken = None;
     for target in resolved(store, timeline, &positions, point).await? {
-        match assembled(store, timeline, target, newest_shipped).await {
+        match assembled(store, timeline, &positions, target, newest_shipped).await {
             Ok(assembled) => return Ok(assembled),
             // Only the newest, by `Latest`, is looked past.
             // Only a history that is broken is looked past, never a store
@@ -194,18 +238,45 @@ pub async fn assemble(
 
 /// Whether `error` says what was shipped is lost or damaged, as opposed to
 /// the store not answering.
+///
+/// A point that rests on positions that were lost is not usable but is not
+/// damage, and so is looked past too. A link of a version this release does
+/// not read is neither: it is not looked past, as an older point would be
+/// told as the newest (DW-1031).
 fn is_broken(error: &StorageError) -> bool {
     matches!(
         error,
         StorageError::Missing { .. }
             | StorageError::Corrupt { .. }
-            | StorageError::UnsupportedVersion { .. }
+            | StorageError::NotShipped { .. }
     )
+}
+
+/// `header`, the link a walk stopped at for having nothing before it,
+/// declares a gap that holds: `after` is the newest position shipped
+/// below it, or nothing is. A gap that said another would name positions
+/// that were shipped as lost, or leave lost ones unnamed.
+fn gap_holds(header: &Header, positions: &[LogPosition]) -> Result<()> {
+    let Some(gap) = header.gap else {
+        return Ok(());
+    };
+    let below = positions.partition_point(|position| *position < header.position);
+    match below.checked_sub(1).map(|newest| positions[newest]) {
+        Some(newest) if newest != gap.after => Err(StorageError::corrupt(
+            &header.key,
+            format!(
+                "it declares positions lost after {}, and {} was shipped below it",
+                gap.after.0, newest.0
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 async fn assembled(
     store: &Arc<dyn Blobs>,
     timeline: &Timeline,
+    positions: &[LogPosition],
     target: LogPosition,
     newest_shipped: LogPosition,
 ) -> Result<Assembled> {
@@ -264,6 +335,7 @@ async fn assembled(
         }
     }
 
+    gap_holds(&current, positions)?;
     let headers: BTreeMap<LogPosition, Header> = links
         .iter()
         .map(|(position, link)| (*position, link.header.clone()))
@@ -280,7 +352,8 @@ async fn assembled(
                 StorageError::NotShipped {
                     reason: format!(
                         "position {} cannot be restored from the history shipped: it rests on \
-                         what came before position {}, after {}, and {} was committed and lost",
+                         what came before position {}, the last shipped before it being {}, and {} \
+                         was committed and lost",
                         target.0,
                         position.0,
                         after.0,

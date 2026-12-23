@@ -215,3 +215,88 @@ fn a_release_that_reads_links_to_version_1_reads_those_of_version_1_and_refuses_
         );
     }
 }
+
+/// A link version 1's header, as the release that reads links to version 1
+/// has it: every field it had, and no `gap`.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct FirstHeader {
+    tenant: TenantId,
+    lineage: Lineage,
+    cluster: ClusterId,
+    incarnation: Incarnation,
+    partition: Partition,
+    position: LogPosition,
+    key: String,
+    head: Head,
+    generation: Generation,
+    committed_at: chrono::DateTime<Utc>,
+    sum: Sum,
+    size: u64,
+    before: Option<Before>,
+    files: Vec<Needed>,
+    body: Body,
+}
+
+/// How the release before reads a link, written out from its code, not from
+/// this release's: the version is read before the CRC, and a later one is
+/// refused; the rest is the header it knew.
+fn the_release_before_reads(bytes: &[u8]) -> Result<FirstHeader, String> {
+    if bytes.get(..4) != Some(b"VLNK") {
+        return Err("not a link".into());
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version == 0 || version > 1 {
+        return Err(format!("version {version}"));
+    }
+    let length = u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize;
+    let expected = u32::from_le_bytes(bytes[10..14].try_into().unwrap());
+    let header = &bytes[14..14 + length];
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&bytes[4..10]);
+    crc.update(header);
+    if crc.finalize() != expected {
+        return Err("crc".into());
+    }
+    rmp_serde::from_slice(header).map_err(|error| error.to_string())
+}
+
+#[test]
+fn the_release_before_reads_every_link_of_version_1_and_none_of_version_2() {
+    for (name, header) in [("inline.link", inline()), ("spilled.link", spilled())] {
+        let bytes = std::fs::read(fixtures(1).join(name)).unwrap();
+        let read = the_release_before_reads(&bytes).unwrap();
+        assert_eq!(
+            (read.position, read.key, read.sum, read.before, read.files),
+            (
+                header.position,
+                header.key,
+                header.sum,
+                header.before,
+                header.files
+            ),
+            "{name}"
+        );
+        let bytes = std::fs::read(fixtures(2).join(name)).unwrap();
+        assert_eq!(
+            the_release_before_reads(&bytes),
+            Err("version 2".to_string()),
+            "{name}"
+        );
+        // Were the version not there to say so, it would read a link that
+        // declares a gap as one that has none: so the version is what refuses it.
+        let mut stamped = bytes.clone();
+        stamped[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let length = u32::from_le_bytes(stamped[6..10].try_into().unwrap()) as usize;
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&stamped[4..10]);
+        crc.update(&stamped[14..14 + length]);
+        stamped[10..14].copy_from_slice(&crc.finalize().to_le_bytes());
+        assert!(the_release_before_reads(&stamped).is_ok(), "{name}");
+        let at =
+            Timeline::of(&inline()).link(LogPosition(if name == "inline.link" { 7 } else { 8 }));
+        assert!(
+            link::decode(&at, &stamped).is_err(),
+            "{name}: this release refuses it"
+        );
+    }
+}

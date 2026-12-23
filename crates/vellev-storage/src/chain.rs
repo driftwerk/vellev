@@ -630,6 +630,19 @@ mod tests {
                 "target {target}"
             );
         }
+        // A checkpoint that declares one, and replays what was before it.
+        let links = chain([
+            log(8, Some(7)),
+            log(9, Some(8)),
+            after_a_gap(checkpoint(10, None), 5),
+        ]);
+        assert_eq!(
+            needed(&links, LogPosition(10), Some(&manifest(10, &[8, 9]))),
+            Err(Broken::CrossesGap {
+                position: LogPosition(10),
+                after: LogPosition(5)
+            })
+        );
         // And with no checkpoint, the first commit is not reached across it.
         let links = chain([log(1, None), after_a_gap(log(4, None), 1), log(5, Some(4))]);
         assert_eq!(
