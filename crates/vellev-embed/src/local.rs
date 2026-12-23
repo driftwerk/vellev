@@ -224,27 +224,44 @@ pub struct Local {
     thread: std::thread::JoinHandle<()>,
 }
 
+/// The threads one run of a model spreads over: all but one of the cores
+/// the node has, so that the node's own work is not left without one, or
+/// `cap` when the node is told to take fewer, and never more than there
+/// are cores. At least one.
+pub(crate) fn onnx_threads(cores: usize, cap: Option<usize>) -> usize {
+    match cap {
+        Some(cap) => cap.clamp(1, cores.max(1)),
+        None => cores.saturating_sub(1).max(1),
+    }
+}
+
 impl Local {
     /// `model` is a Hugging Face name such as `BAAI/bge-base-en-v1.5`. It
     /// is kept loaded once used, whatever else is.
     pub fn new(model: &str, dimensions: u32, cache: &Path) -> Result<Self> {
         let room = Room::new(1, Duration::MAX, None);
-        Self::among(known(model, dimensions)?, cache, room)
+        Self::among(known(model, dimensions)?, cache, room, None)
     }
 
     /// `listed`, loaded when there is a place for it in `room`.
-    pub(crate) fn among(listed: &Listed, cache: &Path, room: Arc<Room>) -> Result<Self> {
+    pub(crate) fn among(
+        listed: &Listed,
+        cache: &Path,
+        room: Arc<Room>,
+        threads: Option<usize>,
+    ) -> Result<Self> {
         let known = listed.model.clone();
         let cache = cache.to_path_buf();
         let kept = kept_in(&cache, std::env::var("HF_HOME").ok());
-        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let threads = onnx_threads(cores, threads);
         let name = listed.model_code.clone();
         Self::spawn(
             &listed.model_code,
             Box::new(move || {
                 let options = InitOptions::new(known.clone())
                     .with_cache_dir(cache.clone())
-                    .with_intra_threads(threads.saturating_sub(1).max(1))
+                    .with_intra_threads(threads)
                     .with_show_download_progress(false);
                 // On the GPU when built for it, at full float32 precision
                 // (no TensorFloat-32), and failing rather than running on
@@ -648,6 +665,27 @@ impl Provider for Local {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_model_runs_on_all_but_one_core_unless_told_to_take_fewer() {
+        use super::onnx_threads;
+        // As it always was, with nothing said.
+        assert_eq!(onnx_threads(3, None), 2);
+        assert_eq!(onnx_threads(1, None), 1);
+        assert_eq!(onnx_threads(2, None), 1);
+        assert_eq!(onnx_threads(4, None), 3);
+        assert_eq!(onnx_threads(64, None), 63);
+        assert_eq!(onnx_threads(16, None), 15);
+        // Told to take fewer, it does.
+        assert_eq!(onnx_threads(3, Some(1)), 1);
+        assert_eq!(onnx_threads(16, Some(4)), 4);
+        // Told to take as many as the node has or more, it takes the
+        // cores, no more threads than there are cores to run them.
+        assert_eq!(onnx_threads(3, Some(3)), 3);
+        assert_eq!(onnx_threads(3, Some(64)), 3);
+        // A cap of nothing is one: a model with no thread cannot run.
+        assert_eq!(onnx_threads(3, Some(0)), 1);
+    }
+
     use std::sync::mpsc::{channel, Receiver, Sender};
 
     use super::*;
