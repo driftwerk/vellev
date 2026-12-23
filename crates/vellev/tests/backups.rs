@@ -615,6 +615,16 @@ async fn a_tenant_is_put_back_through_the_api_from_what_was_shipped() {
         "as it was at that position"
     );
 
+    served.delete(&object(1)).await;
+    let moment = points["latest"]["at"].clone();
+    let at = restored_when_shipped(&served, json!({ "shipped": { "at": moment } })).await;
+    assert_eq!(
+        at["from"]["position"],
+        json!(kept),
+        "the commit at that moment"
+    );
+    assert_eq!(titles(&served).await, ["note 1"]);
+
     let latest = restored_when_shipped(&served, json!({ "shipped": "latest" })).await;
     assert!(latest["newest_shipped"].as_u64().is_some(), "{latest}");
 
