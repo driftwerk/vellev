@@ -563,7 +563,37 @@ pub struct Tenants {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Collections {
-    pub collections: Vec<Collection>,
+    pub collections: Vec<Described>,
+}
+
+/// A collection as a node describes it: its schema, and an identity that
+/// changes whenever what it holds may have gone back (DW-672), as a restore
+/// of its tenant, or of the database that coordinates the cluster, puts it.
+/// The identity is opaque and for equality only: two readings of a
+/// collection that are not equal were of content that may differ in more
+/// than the writes between them, and a cache or a copy kept of the earlier
+/// is to be dropped. It is not a field of the collection, which is what
+/// is sent to make one; a collection read with it and sent back is made as
+/// it is, the identity ignored.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Described {
+    #[serde(flatten)]
+    pub collection: Collection,
+    /// Left out by a node of a release before identities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+}
+
+impl Described {
+    /// `collection`, with its `identity` if it has one.
+    pub fn new(collection: Collection, identity: Option<String>) -> Self {
+        Self {
+            collection,
+            identity,
+        }
+    }
 }
 
 /// An object as a client sends it to be stored whole.
@@ -1447,7 +1477,7 @@ impl Tenants {
 }
 
 impl Collections {
-    pub fn new(collections: Vec<Collection>) -> Self {
+    pub fn new(collections: Vec<Described>) -> Self {
         Self { collections }
     }
 }

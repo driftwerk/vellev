@@ -10,6 +10,7 @@ mod column;
 pub mod coordinator;
 mod draft;
 mod error;
+pub mod exact;
 pub mod failures;
 #[doc(hidden)]
 pub mod format;
@@ -34,6 +35,7 @@ mod work;
 pub use answers::KEPT_FOR as ANSWERS_KEPT_FOR;
 pub use blobs::{Disk, Local, Transfers};
 pub use error::{Capped, Lacking, Over, Refusal, Refused, Result, StorageError};
+pub use exact::ExactScan;
 pub use group::{GroupCommitter, GROUP_MOST};
 pub use hybrid::{
     default_oversample, Fused, Hybrid, DEFAULT_ALPHA, DEFAULT_CANDIDATES, HYBRID_DEFAULT_RESCORE,
@@ -46,8 +48,8 @@ pub use mutation::{
     Batch, Condition, Mutation, Outcome, Receipt, Unembedded, Vectorize, Weight, DELETED_AT_MOST,
 };
 pub use partition::{
-    BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergesEnded, Partition, RestoreFrom,
-    StoppedPlanned, Writer, GATHERED_AT_ONCE,
+    BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergesEnded, Observer, Partition,
+    RestoreFrom, StoppedPlanned, Writer, GATHERED_AT_ONCE,
 };
 pub use published::FreesHeld;
 pub use search::{Hit, Query, DEFAULT_OVERSAMPLE};

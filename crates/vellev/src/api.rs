@@ -11,10 +11,10 @@ use serde::Serialize;
 use serde_json::Value as Document;
 use vellev_api::{
     After, Backup, Backups, Batch, Bounded, Change, Changes, Code, Collections, Consistency,
-    Content, Counted, Counting, Failure, Found, Hybrid, IssuedKey, Keyword, Limits, Missing,
-    Nearest, Objects, OnlyIf, Outcome, Page, RestorePoint, RestorePoints, RestoreTo, RestoreWindow,
-    Restored, Results, Stored, TenantKey, TenantKeys, TenantPage, Tenants, Weighted, Written,
-    AFTER, CONSISTENCY, REQUEST,
+    Content, Counted, Counting, Described as CollectionDescribed, Failure, Found, Hybrid,
+    IssuedKey, Keyword, Limits, Missing, Nearest, Objects, OnlyIf, Outcome, Page, RestorePoint,
+    RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Stored, TenantKey, TenantKeys,
+    TenantPage, Tenants, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
 };
 use vellev_core::{
     Collection, CollectionName, Object, ObjectId, Property, RequestId, TenantId, Version,
@@ -29,6 +29,7 @@ use vellev_storage::{
 use crate::identity::Viewer;
 use crate::metrics::{self, Stage};
 use crate::problem::ApiError;
+use crate::sampler::Drawn;
 use crate::server::App;
 
 type Answer<T> = Result<Json<T>, ApiError>;
@@ -386,6 +387,23 @@ async fn read<T: Send + 'static>(
     reader: Reader,
     f: impl FnOnce(&State, &mut Work, usize) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
+    read_sighted(app, tenant, reader, move |state, work, split, _| {
+        f(state, work, split)
+    })
+    .await
+}
+
+/// As [`read`], the closure also given a sighting of the partition read,
+/// taken in the same look at the state: for a search that may be sampled
+/// for its recall.
+async fn read_sighted<T: Send + 'static>(
+    app: &App,
+    tenant: &TenantId,
+    reader: Reader,
+    f: impl FnOnce(&State, &mut Work, usize, vellev_node::Sighting<'_>) -> Result<T, ApiError>
+        + Send
+        + 'static,
+) -> Result<T, ApiError> {
     let turn = match app.reading(tenant).await {
         Ok(turn) => turn,
         Err(turned_away) => {
@@ -399,7 +417,7 @@ async fn read<T: Send + 'static>(
     let (read, work) = turn
         .run(move || {
             let mut work = Work::default();
-            let read = reader.read(|state| f(state, &mut work, split));
+            let read = reader.read_sighted(|state, sighting| f(state, &mut work, split, sighting));
             (read, work)
         })
         .await?;
@@ -755,8 +773,17 @@ pub async fn collections(
     Fresh(fresh): Fresh,
 ) -> Answer<Collections> {
     let tenant = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
-    let collections = tenant.read(|state| state.collections().cloned().collect());
+    let collections = tenant.read(|state| {
+        let with = |schema: &Collection| with_identity(state, schema.clone());
+        state.collections().map(with).collect()
+    });
     Ok(Json(Collections::new(collections)))
+}
+
+/// `schema` as `state` holds it, with its identity.
+fn with_identity(state: &State, schema: Collection) -> CollectionDescribed {
+    let identity = state.identity(&schema.name);
+    CollectionDescribed::new(schema, identity)
 }
 
 fn schema(state: &State, collection: &CollectionName) -> Result<Collection, ApiError> {
@@ -772,7 +799,7 @@ fn schema(state: &State, collection: &CollectionName) -> Result<Collection, ApiE
     get,
     path = "/v1/tenants/{tenant}/collections/{collection}",
     params(ReadHeaders, ("tenant" = TenantId, Path,), ("collection" = CollectionName, Path,)),
-    responses((status = OK, body = Collection), (status = "4XX", body = Failure),
+    responses((status = OK, body = CollectionDescribed), (status = "4XX", body = Failure),
         (status = "5XX", body = Failure)
     )
 )]
@@ -780,9 +807,11 @@ pub async fn collection(
     Shared(app): Shared<App>,
     Named((tenant, collection)): Named<(TenantId, CollectionName)>,
     Fresh(fresh): Fresh,
-) -> Answer<Collection> {
+) -> Answer<CollectionDescribed> {
     let tenant = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
-    Ok(Json(tenant.read(|state| schema(state, &collection))?))
+    let found =
+        tenant.read(|state| schema(state, &collection).map(|schema| with_identity(state, schema)));
+    Ok(Json(found?))
 }
 
 #[utoipa::path(
@@ -798,8 +827,10 @@ pub async fn create_collection(
     Shared(app): Shared<App>,
     Named((tenant, collection)): Named<(TenantId, CollectionName)>,
     Requested(request): Requested,
-    Strict(schema): Strict<Collection>,
+    Strict(sent): Strict<CollectionDescribed>,
 ) -> Answer<Written> {
+    // The identity a collection was read with is no part of what makes one.
+    let schema = sent.collection;
     if schema.name != collection {
         return Err(ApiError::invalid(format!(
             "the schema is named {}, and the path {collection}",
@@ -1050,22 +1081,56 @@ pub async fn nearest(
             })?,
         _ => return Err(ApiError::invalid("send either a vector or a text")),
     };
-    let results = read(&app, &tenant, reader, move |state, work, split| {
-        let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
-        let query = VectorQuery {
-            vector: &vector,
-            limit,
-            filter: filter.as_ref(),
-            oversample,
-            split,
-        };
-        let hits = state.search_counted(&collection, &query, work)?;
-        Ok(hits
-            .into_iter()
-            .map(|found| hit(found, asked.vectors))
-            .collect())
-    })
+    let sampling = app.sampler().cloned();
+    let (named, own_oversample) = (collection.clone(), asked.oversample.is_some());
+    let (results, drawn) = read_sighted(
+        &app,
+        &tenant,
+        reader,
+        move |state, work, split, sighting| {
+            let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
+            let query = VectorQuery {
+                vector: &vector,
+                limit,
+                filter: filter.as_ref(),
+                oversample,
+                split,
+            };
+            let hits = state.search_counted(&collection, &query, work)?;
+            // A few searches are drawn to be run again, exactly, off this
+            // thread: all a search pays is the draw, and for those drawn the
+            // ids it found, taken here. The sample is queued after the
+            // partition's lock is let go.
+            let returned = sampling
+                .as_ref()
+                .filter(|sampler| sampler.draws())
+                .map(|_| {
+                    hits.iter()
+                        .map(|found| (found.object.id, found.distance))
+                        .collect::<Vec<_>>()
+                });
+            let results: Vec<_> = hits
+                .into_iter()
+                .map(|found| hit(found, asked.vectors))
+                .collect();
+            let drawn = returned.map(|returned| Drawn {
+                vector,
+                filter,
+                limit,
+                default_oversample: !own_oversample,
+                shortlisted: work.shortlisted > 0,
+                returned,
+                observer: sighting.observer(),
+                position: state.position(),
+                generation: sighting.generation,
+            });
+            Ok((results, drawn))
+        },
+    )
     .await?;
+    if let (Some(sampler), Some(drawn)) = (app.sampler(), drawn) {
+        sampler.take(&tenant, &named, drawn);
+    }
     Ok(Json(Results::found(results)))
 }
 

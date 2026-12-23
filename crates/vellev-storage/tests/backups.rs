@@ -841,7 +841,7 @@ impl Held for Expiring {
     }
     fn still(&self) -> bool {
         self.0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok()
@@ -2311,4 +2311,53 @@ async fn a_late_delete_of_an_index_a_backup_lists_leaves_the_partition_restored_
             "DW-680 K3: an index file the head names is not used, {index} of {segment}: {read:?}"
         );
     }
+}
+
+/// DW-667: what a backup costs the backup store. A whole pass of one
+/// tenant's backup (copy, complete, make sure of it, prune) lists the
+/// prefix its files are kept under, which holds every file of every backup
+/// kept, three times: to see what is to be copied; to see that
+/// none was lost as they were; and, after the record is complete, once for
+/// both the check that none was lost since and the sweep of what no backup
+/// lists. It was four: the check and the sweep each listed.
+#[tokio::test]
+async fn a_backup_pass_lists_the_files_it_keeps_no_more_than_three_times() {
+    let cluster = Cluster::new().await;
+    let store = Asked::of_small_parts();
+    let backups = Backups::new(store.clone());
+    let writer = written(&cluster).await;
+    take(&backups, &cluster).await;
+    writer.flush().await.unwrap();
+    store.asked();
+
+    let owner = owner(&cluster).await;
+    let held = Claimed(true);
+    let copied = backups
+        .copy(
+            &cluster.blobs,
+            cluster.coordinator.as_ref(),
+            &owner,
+            std::slice::from_ref(&cluster.key),
+            &held,
+        )
+        .await
+        .unwrap()
+        .expect("a backup");
+    let backup = backups.complete(copied, &held).await.unwrap();
+    assert!(backups
+        .mended(&cluster.blobs, &backup, &held)
+        .await
+        .unwrap()
+        .is_empty());
+    backups
+        .prune(&owner, Duration::from_secs(3_600), &held)
+        .await
+        .unwrap();
+    let files = files(&owner);
+    let listed = store
+        .asked()
+        .into_iter()
+        .filter(|(asked, key)| *asked == "list" && *key == files)
+        .count();
+    assert!(listed == 3, "listed the files {listed} times in one pass");
 }

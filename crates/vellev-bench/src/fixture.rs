@@ -196,10 +196,14 @@ fn vectors_of(bytes: &[u8]) -> Result<Vec<Vec<f32>>> {
         bytes.len()
     );
     Ok(bytes
-        .chunks_exact(DIMENSIONS * 4)
+        .as_chunks::<{ DIMENSIONS * 4 }>()
+        .0
+        .iter()
         .map(|row| {
-            row.chunks_exact(4)
-                .map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|x| f32::from_le_bytes(*x))
                 .collect()
         })
         .collect())

@@ -393,7 +393,7 @@ impl Coordinator for Unreliable {
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed, CoordinatorError> {
         let take = |counter: &AtomicUsize| {
             counter
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
         };
         if self.unanswered.load(Ordering::SeqCst) {
@@ -593,6 +593,14 @@ impl Coordinator for Unreliable {
     }
     async fn oldest(&self) -> Result<Option<Versions>, CoordinatorError> {
         self.inner.oldest().await
+    }
+
+    async fn older_node(
+        &self,
+        protocol: u16,
+        seen_within: std::time::Duration,
+    ) -> vellev_storage::coordinator::Result<Option<vellev_storage::coordinator::OlderNode>> {
+        self.inner.older_node(protocol, seen_within).await
     }
     async fn format(&self) -> Result<u16, CoordinatorError> {
         self.inner.format().await

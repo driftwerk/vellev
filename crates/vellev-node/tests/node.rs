@@ -3129,13 +3129,13 @@ impl Unrenewing {
         self.renewals.fetch_add(1, Ordering::SeqCst);
         let failing = self
             .renewals_failing
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if failing.is_ok() {
             return Err(CoordinatorError::Backend("connection reset".into()));
         }
-        let answered =
-            self.renewals_answered
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        let answered = self
+            .renewals_answered
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if answered.is_err() {
             tokio::time::sleep(Duration::from_secs(60 * 60)).await;
         }
@@ -3239,7 +3239,7 @@ impl Coordinator for Unrenewing {
         }
         let lost = self
             .lose_answers
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         match lost {
             true => Err(CoordinatorError::Backend("connection reset".into())),
@@ -3367,6 +3367,14 @@ impl Coordinator for Unrenewing {
     }
     async fn oldest(&self) -> Result<Option<Versions>, CoordinatorError> {
         self.inner.oldest().await
+    }
+
+    async fn older_node(
+        &self,
+        protocol: u16,
+        seen_within: std::time::Duration,
+    ) -> vellev_storage::coordinator::Result<Option<vellev_storage::coordinator::OlderNode>> {
+        self.inner.older_node(protocol, seen_within).await
     }
     async fn format(&self) -> Result<u16, CoordinatorError> {
         self.inner.format().await
@@ -7557,7 +7565,12 @@ async fn a_look_over_stops_deleting_a_lineage_once_the_tenant_of_its_name_takes_
             after: None,
             log_position: LogPosition(1),
             manifest: Some(vellev_storage::coordinator::ManifestRef("restored".into())),
-            restore: None,
+            restore: Some(vellev_storage::coordinator::Restore {
+                request: RequestId::generate(),
+                asked: [0; 32],
+                from: LogPosition(0),
+                from_at: chrono::Utc::now(),
+            }),
             adopting: Some(lineage),
         };
         coordinator.commit(&lease, restored).await.unwrap();
@@ -8725,7 +8738,12 @@ async fn a_look_over_of_a_tenant_that_took_its_purged_lineage_up_again_lists_not
         after: None,
         log_position: LogPosition(1),
         manifest: Some(vellev_storage::coordinator::ManifestRef("restored".into())),
-        restore: None,
+        restore: Some(vellev_storage::coordinator::Restore {
+            request: RequestId::generate(),
+            asked: [0; 32],
+            from: LogPosition(0),
+            from_at: chrono::Utc::now(),
+        }),
         adopting: Some(old.lineage),
     };
     cluster.coordinator.commit(&lease, restored).await.unwrap();
@@ -11351,6 +11369,96 @@ async fn the_segments_a_node_holds_are_counted_with_their_rows() {
     assert_eq!(held.plain, acme.read(|state| state.segments().count()));
     assert_eq!(held.plain_rows, rows);
     assert_eq!(rows, 15);
+}
+
+fn older(node: &Node) -> Versions {
+    let ours = node.versions();
+    Versions {
+        protocol: ours.protocol - 1,
+        ..ours
+    }
+}
+
+/// DW-672: no restore is made while a node that does not count restores
+/// runs, since it would change what a collection holds under an identity
+/// that says it did not.
+#[tokio::test(start_paused = true)]
+async fn no_restore_is_made_while_a_node_of_an_older_release_runs() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    let point = Point::Position(restorable(&node, &acme).await.position);
+    let old = NodeId::generate("old");
+    cluster
+        .coordinator
+        .announce(&old, older(&node))
+        .await
+        .unwrap();
+
+    let refused = node.restore(&acme, point, RequestId::generate()).await;
+    match refused {
+        Err(NodeError::OlderNode { node: named, .. }) => assert_eq!(named, old),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        refused_nothing(&node, &acme).await,
+        "nothing was put back by a refused restore"
+    );
+
+    // Gone, it is made.
+    cluster.coordinator.depart(&old).await.unwrap();
+    node.restore(&acme, point, RequestId::generate())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_of_an_older_release_not_heard_from_lately_blocks_no_restore() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    let point = Point::Position(restorable(&node, &acme).await.position);
+    let crashed = NodeId::generate("crashed");
+    cluster
+        .coordinator
+        .announce(&crashed, older(&node))
+        .await
+        .unwrap();
+    // Its row stays a day; a restore does not wait for that.
+    cluster.clock.advance(LEASE * 4);
+    node.restore(&acme, point, RequestId::generate())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_rolled_back_to_an_older_release_blocks_restores_again() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    let point = Point::Position(restorable(&node, &acme).await.position);
+    let rolled = NodeId::generate("rolled");
+    cluster
+        .coordinator
+        .announce(&rolled, node.versions())
+        .await
+        .unwrap();
+    // Same name, the release before announcing.
+    cluster
+        .coordinator
+        .announce(&rolled, older(&node))
+        .await
+        .unwrap();
+    assert!(matches!(
+        node.restore(&acme, point, RequestId::generate()).await,
+        Err(NodeError::OlderNode { .. })
+    ));
+}
+
+/// Whether the tenant still holds what it did before any restore.
+async fn refused_nothing(node: &Node, tenant: &TenantId) -> bool {
+    let opened = node.tenant(tenant).await.unwrap();
+    opened.read(|state| state.epoch().restores) == 0
 }
 
 #[tokio::test]

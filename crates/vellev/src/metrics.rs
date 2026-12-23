@@ -34,7 +34,7 @@ use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use vellev_node::Node;
 use vellev_storage::failures::{CoordinatorFault, CoordinatorOp, Failures, StoreFault, StoreOp};
-use vellev_storage::timings::{Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
+use vellev_storage::timings::{CommitKind, Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
 use vellev_storage::Work;
 
 use crate::allocator::Allocator;
@@ -148,6 +148,8 @@ pub(crate) struct Sources {
     pub audit_limiter: Arc<crate::audit::Limiter>,
     /// The cache directory's size and disk, if the node has a cache.
     pub cache: Option<Arc<CacheWatch>>,
+    /// The sampler of recall, if the node samples any.
+    pub recall: Option<crate::sampler::Sampler>,
 }
 
 impl Default for Sources {
@@ -160,6 +162,7 @@ impl Default for Sources {
                 1,
             ))),
             cache: None,
+            recall: None,
         }
     }
 }
@@ -504,6 +507,13 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     )?;
     histograms(
         encoder,
+        "commit_seconds",
+        "Each try of a commit to the coordinator, from handing it over to its answer, or to the bound that gave it up, by kind: a write's log file, a flush, the curves of segments, a merge, a restore. A refused commit is as slow as the database was to refuse it",
+        "kind",
+        CommitKind::ALL.map(|kind| (kind.name(), timings.seconds(Timed::Commit(kind)))),
+    )?;
+    histograms(
+        encoder,
         "flush_to_let_go_seconds",
         "A let-go's flush: its wait for a slot (wait; split as queued and not_reached) and its hold (held)",
         "part",
@@ -705,6 +715,9 @@ impl Collector for Counted {
                 )?;
             }
         }
+        if let Some(recall) = &self.sources.recall {
+            recall.encode(&mut encoder)?;
+        }
         self.memory(&mut encoder)?;
         let Some(node) = self.node.get() else {
             return Ok(());
@@ -886,6 +899,20 @@ impl Collector for Counted {
             ("shutdown", merges.stopped.shutdown),
         ] {
             ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
+        }
+        let leases = node.leases();
+        let mut family = encoder.encode_descriptor(
+            "lease_changes",
+            "Leases on tenants this node took (acquired), lost (its renewal was refused or ran out, or its writer could write no more) and gave back (released), each lease once: a lease lost is not also counted as given back. A node that keeps losing tenants shows here as a rate",
+            None,
+            counter.metric_type(),
+        )?;
+        for (change, count) in [
+            ("acquired", leases.acquired),
+            ("lost", leases.lost),
+            ("released", leases.released),
+        ] {
+            ConstCounter::new(count).encode(family.encode_family(&[("change", change)])?)?;
         }
         let counter = ConstCounter::new(merges.hard_line_stops);
         counter.encode(encoder.encode_descriptor(

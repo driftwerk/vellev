@@ -267,6 +267,21 @@ impl App {
         self.measuring(memory)
     }
 
+    /// Sample a share of the vector searches for their recall: see
+    /// [`crate::sampler`].
+    pub fn sampling(self, sampler: crate::sampler::Sampler) -> Self {
+        let memory = Sources {
+            recall: Some(sampler),
+            ..self.memory.clone()
+        };
+        self.measuring(memory)
+    }
+
+    /// The sampler of recall, if the node samples any.
+    pub(crate) fn sampler(&self) -> Option<&crate::sampler::Sampler> {
+        self.memory.recall.as_ref()
+    }
+
     /// Read the process's and its cgroup's memory from `files`, in place
     /// of this process's own.
     pub fn reading_memory_from(self, files: MemoryFiles) -> Self {
@@ -878,6 +893,12 @@ async fn forwarded(
     let Some(address) = holder.address() else {
         return Ok(next.run(request).await);
     };
+    // A restore sent on is made by the holder, which may be a node of the
+    // release before that would not count it: no restore is asked of it
+    // while one runs (DW-672).
+    if matched.is_some_and(|route| route.as_str() == "/v1/tenants/{tenant}/restore") {
+        node.no_older_node_runs().await?;
+    }
     // Only a request that never reached the holder certainly had no effect.
     let unreachable = |error: &reqwest::Error| {
         tracing::warn!(%tenant, %holder, %error, "the node holding the tenant could not be reached");

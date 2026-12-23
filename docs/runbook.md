@@ -172,6 +172,48 @@ keep node clocks on NTP, and watch for clock steps on database failover.
   wrote: a restored tenant's files differ only in their names. It brings
   the old hazard back for as long as the older release runs.
 
+## Collection identities, restores and the coordinator's database
+
+Every collection is described (`GET /v1/tenants/{t}/collections` and the
+one collection) with an `identity`: opaque, to be compared for equality
+only. It changes whenever what the collection holds may have gone back
+(a restore of its tenant, or of the coordinator's database), and not with
+writes. A copy or a cache kept of a collection is good while its identity
+is the same. It is `{era}.{incarnation}.{restores}.{collection id}`: the
+coordinator's era, which `vellev coordinator renew-era` changes; the
+number the partition was registered as; how many restores it has had,
+counted by the coordinator in the very commit that makes each; and the
+collection's id, which a restore keeps.
+
+- **No restore while a node of the release before runs.** A node of that
+  release makes a restore without counting it, so a collection would go
+  back under an identity that says it did not. Nodes of this release
+  refuse a restore, answering unavailable (503) and naming the node and
+  when it was last heard from, while a node that announced the protocol
+  before this release's is heard from within a lease. A node that crashed
+  stops blocking restores a lease after it was last heard from, though its
+  row stays a day (the asking node's lease sets that window, and a node
+  announces every third of its own: keep `VELLEV_LEASE_SECS` the same on
+  every node); one rolled back to the release before announces the
+  older protocol again, and blocks them again. Such a node's own restore
+  cannot be stopped from here: **ask for no restore while a deploy runs**,
+  or a rollback, and until every node is on this release.
+- **Restoring the coordinator's database from a backup of itself** gives
+  back its counters as they were: its restore counts, its incarnations,
+  and the cluster id. Identities said before it would be said again for
+  content that differs. So, in this order:
+  1. stop every node, or keep them from serving;
+  2. restore the database;
+  3. run `vellev coordinator renew-era --database-url ...` once (the
+     era is not the cluster id, which is written into the backups and
+     where they lie, and is never changed);
+  4. start the nodes. A node that was running through the restore keeps
+     the era it had until it restarts, so restart every one.
+
+  Nothing detects a restore of the database that skips step 3: that is for
+  a marker the database does not own, kept in the primary store, and is not
+  done yet.
+
 ## A tenant already broken by a late delete
 
 A tenant restored before DW-680, whose restored head named a file a delete

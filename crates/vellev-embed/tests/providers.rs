@@ -49,7 +49,7 @@ impl Seen {
             .push(authorization.clone());
         let refuse = self
             .refusals
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok();
@@ -1740,10 +1740,32 @@ async fn a_region_a_caller_gives_up_on_unanswered_is_marked_as_not_reached() {
     assert_eq!(seen.most_in_flight.load(Ordering::SeqCst), 1);
 
     // Given up on sooner than a call may go unanswered, nothing is said
-    // of the region, and the next search goes out.
+    // of the region, and the next search goes out. On the test's clock
+    // again, moved once the search is asleep on it, so that no real time
+    // decides whether the search was given up on first (DW-687).
+    let clock = Manual::new();
     let seen = Arc::new(Seen::default());
-    let provider = bedrock(seen.clone()).await.unreached_after(ms(2_000));
+    let provider = bedrock(seen.clone())
+        .await
+        .timed_by(clock.clone())
+        .unreached_after(ms(2_000));
     let embedder = giving_up(provider);
-    assert!(embedder.query("slow two").await.is_err());
+    let began = clock.now();
+    let slow = {
+        let embedder = embedder.clone();
+        tokio::spawn(async move { embedder.query("slow two").await })
+    };
+    settled(&clock, 2, &slow).await;
+    until("the slow one sent", || {
+        seen.in_flight.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let asleep = clock.asleep();
+    clock.move_to(asleep[0]);
+    let slow = tokio::time::timeout(BACKSTOP, slow)
+        .await
+        .expect("given up on");
+    assert!(slow.unwrap().is_err());
+    assert_eq!(clock.now() - began, ms(300));
     assert_eq!(embedder.query("quick").await, Ok(Some(vec![5.0, 1.0])));
 }

@@ -489,8 +489,10 @@ impl Column {
         let (kind, body) = format::open(key, frame)?;
         let (values, offsets) = Self::parts(key, kind, body)?;
         let values = values
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four bytes")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
             .collect();
         Ok(Self {
             values: Values::Memory(values),
@@ -564,8 +566,10 @@ impl Column {
             .ok_or_else(|| corrupt("shorter than its offsets"))?;
         let (values, table) = rest.split_at(split);
         let offsets: Vec<u64> = table
-            .chunks_exact(8)
-            .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|bytes| u64::from_le_bytes(*bytes))
             .collect();
         let values = values
             .get(PADDING..)
