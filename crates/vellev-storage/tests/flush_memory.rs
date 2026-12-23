@@ -1406,3 +1406,97 @@ async fn a_flush_and_an_open_hold_a_chunk_of_tokens_at_once_and_an_open_saves_th
         );
     }
 }
+
+/// Rows in memory to flush: how many, of how many dimensions, what they
+/// hold, how many collections they go to, and whether one in four rewrites
+/// a row written before it, which dies in memory.
+type Unflushed = (usize, usize, Text, usize, bool);
+
+/// The rows at a tenant's backlog, four flushes' worth, as a node's default
+/// settings have it.
+const BACKLOG: usize = 200_000;
+
+/// The flushes the reckoning is held to: of the shapes the merges are (M3's
+/// R9), each held in memory whole, and one at the backlog.
+const FLUSHED: [Unflushed; 20] = [
+    (FEWER, WIDE, Text::Short, 1, false),
+    (MORE, WIDE, Text::Short, 1, false),
+    (FEWER, NARROW, Text::Short, 1, false),
+    (MORE, NARROW, Text::Short, 1, false),
+    (TEXTS, NARROW, Text::Unique, 1, false),
+    (TEXTS, WIDE, Text::Unique, 1, false),
+    (TEXTS, NARROW, Text::LongUnique, 1, false),
+    (TEXTS, NARROW, Text::Wide, 1, false),
+    (TEXTS, NARROW, Text::Few, 1, false),
+    (FEWER, NARROW, Text::Short, 1, true),
+    (CHUNKED, NARROW, Text::Passage, 1, false),
+    (CHUNKED, WIDE, Text::Passage, 1, false),
+    (CHUNKED, NARROW, Text::Even, 1, false),
+    (TEXTS, NARROW, Text::Bodied, 1, false),
+    (15_000, WIDE, Text::Short, 3, false),
+    (40_000, WIDE, Text::Short, 8, false),
+    (FEWER, NARROW, Text::Properties(WIDEST_SCHEMA), 1, false),
+    (FEWER, NARROW, Text::Properties(12), 1, false),
+    (FEWER, NARROW, Text::Tags(12), 1, false),
+    (BACKLOG, WIDE, Text::Short, 1, false),
+];
+
+/// What a flush of `of` holds at its peak beyond the rows in memory it
+/// writes, and what it was reckoned to hold.
+async fn flush_reckoned(of: Unflushed) -> (usize, usize) {
+    let (rows, dimensions, text, collections, rewriting) = of;
+    let dir = tempfile::tempdir().unwrap();
+    let opened = within(WRITTEN_WITHIN, "the writer opened", on_disk(dir.path()));
+    let (_cluster, writer) = opened.await;
+    let builds = vellev_storage::MergeBuilds::new(1);
+    let writer = writer.merging_among(builds.clone());
+    let mut random = Random(7);
+    let writes = Writes {
+        rows,
+        dimensions,
+        first: 0,
+        place: 0,
+        text,
+        rewriting: rewriting.then_some(100),
+        collections,
+    };
+    let written = async {
+        let create = (0..collections).map(|of| collection(of, dimensions));
+        writer.commit(create.collect()).await.unwrap();
+        committed(&writer, &mut random, writes).await;
+    };
+    within(WRITTEN_WITHIN, "the rows written", written).await;
+    count_settled().await;
+    COUNTING.reset_peak();
+    let before = COUNTING.now();
+    let flushed = within(MERGED_WITHIN, "the flush ended", writer.flush()).await;
+    flushed.unwrap();
+    (COUNTING.peak() - before, builds.last_flush_reckoned())
+}
+
+/// M9-R1. A flush's reckoning is within 30% of what it holds at its peak
+/// beyond the rows in memory it writes.
+///
+/// As the merges' rule: run optimised, in CI's Test job.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "measured optimised, in CI's Test job"]
+async fn a_flush_reckons_what_it_holds_at_its_peak_within_thirty_percent() {
+    let _alone = ALONE.lock().await;
+    let mut measured = Vec::new();
+    for of in FLUSHED {
+        let (peak, reckoned) = flush_reckoned(of).await;
+        let off = (reckoned as f64 - peak as f64) / peak as f64;
+        eprintln!(
+            "a flush of {of:?} held {peak} bytes at its peak, reckoned {reckoned} ({:+.0}%)",
+            off * 100.0
+        );
+        measured.push((of, peak, reckoned, off));
+    }
+    for (of, peak, reckoned, off) in measured {
+        assert!(
+            off.abs() <= 0.3,
+            "a flush of {of:?} reckoned {reckoned} bytes, held {peak} at its peak: {:+.0}%",
+            off * 100.0
+        );
+    }
+}

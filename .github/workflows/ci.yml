@@ -152,7 +152,8 @@ jobs:
       # encoded, against what a merge reckons it to (M8-R17): built for
       # debugging they take far too long, so the rules are left out above
       # and run here.
-      # And what a merge waiting to commit is charged, against what it holds.
+      # And what a merge waiting to commit is charged, against what it holds,
+      # and what a flush reckons it holds, up to one at the backlog (M9-R1).
       - name: Merge reckoning and tokenizing, optimised
         run: |
           rules=(
@@ -164,6 +165,7 @@ jobs:
             an_index_file_holds_as_it_is_encoded_what_a_merge_reckons_it_to
             a_merge_at_the_size_of_a_cap_reckons_what_it_holds
             a_merge_waiting_to_commit_holds_no_more_than_it_is_charged
+            a_flush_reckons_what_it_holds_at_its_peak_within_thirty_percent
           )
           cargo test --release --locked -p vellev-storage --test flush_memory -- \
             --ignored --nocapture --exact "${rules[@]}" | tee reckoning.log

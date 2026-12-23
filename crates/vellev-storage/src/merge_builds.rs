@@ -222,6 +222,10 @@ pub struct MergeBuilds {
     largest: AtomicUsize,
     /// The CPU builds spent on their own threads, in microseconds.
     top_level_cpu: AtomicU64,
+    /// See [`Self::flush_build_bytes`].
+    flushing: AtomicUsize,
+    /// See [`Self::last_flush_reckoned`].
+    last_flush_reckoned: AtomicUsize,
 }
 
 /// What one build under way is reckoned to hold, and the stop of its merge.
@@ -372,6 +376,8 @@ impl MergeBuilds {
             turns_free_at_slot: AtomicUsize::new(usize::MAX),
             largest: AtomicUsize::new(0),
             top_level_cpu: AtomicU64::new(0),
+            flushing: AtomicUsize::new(0),
+            last_flush_reckoned: AtomicUsize::new(0),
         })
     }
 
@@ -685,6 +691,21 @@ impl MergeBuilds {
     #[doc(hidden)]
     pub fn probed(&self) -> Option<Probed> {
         *lock(&self.probed)
+    }
+
+    /// What the flushes under way are reckoned to hold at their peaks, past
+    /// the rows in memory they write, together (node memory note, M9): each
+    /// from its start until its segment is adopted or it fails, and until
+    /// any work it left off the async threads has ended.
+    pub fn flush_build_bytes(&self) -> usize {
+        self.flushing.load(Ordering::SeqCst)
+    }
+
+    /// What the last flush to start was reckoned to hold. For tests that
+    /// hold the reckoning to what a flush is measured to hold.
+    #[doc(hidden)]
+    pub fn last_flush_reckoned(&self) -> usize {
+        self.last_flush_reckoned.load(Ordering::SeqCst)
     }
 
     /// The place among the node's plans of the one made now.
