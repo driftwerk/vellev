@@ -1,7 +1,8 @@
 //! A cluster of the build before upgraded to this one a node at a time,
 //! rolled back, and upgraded again, under load through a load balancer: no
-//! request fails, no acknowledged write is lost, and each build reads what
-//! the other wrote (DW-631).
+//! request fails once the client has made its usual tries, no acknowledged
+//! write is lost, and each build reads what the other wrote. How many tries
+//! were refused in each phase is printed (DW-631).
 //!
 //! `VELLEV_BASELINE_BIN` is the `vellev` of the build before.
 
@@ -193,9 +194,24 @@ async fn upgrading_and_rolling_back_fails_no_request_and_loses_no_write() {
     let mut workload = Workload::start(&balanced, 6, Options::default()).await;
     workload.progresses(20, WITHIN, "before the upgrade").await;
 
-    deployment.roll(Build::This, &workload).await;
-    deployment.roll(Build::Before, &workload).await;
-    deployment.roll(Build::This, &workload).await;
+    deployment.balancer.taken();
+    for (phase, to) in [
+        ("upgrade", Build::This),
+        ("rollback", Build::Before),
+        ("upgrade again", Build::This),
+    ] {
+        deployment.roll(to, &workload).await;
+        // "No request fails" is after the client's own retries: these are
+        // the tries that needed one.
+        let tries = deployment.balancer.taken();
+        eprintln!(
+            "{phase}: {} answers, {} refused and to be tried again, {} dropped unanswered: {:?}",
+            tries.answered,
+            tries.refused.values().sum::<u64>(),
+            tries.dropped,
+            tries.refused
+        );
+    }
 
     workload.stop().await;
     let failures = workload.failures();
