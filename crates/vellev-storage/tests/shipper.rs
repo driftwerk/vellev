@@ -2535,6 +2535,7 @@ async fn a_run_that_replays_logs_starts_at_the_first_it_replays() {
         prev: None,
         next_collection_id: 1,
         collections: vec![],
+        left_out: Vec::new(),
         segments: vec![],
         replay,
         replay_after: LogPosition(replay_after),

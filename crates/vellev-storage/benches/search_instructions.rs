@@ -90,26 +90,30 @@ fn text(n: usize) -> String {
     format!("w1 {}", words.join(" "))
 }
 
+/// Read from JSON rather than written as a literal, so that it builds on a
+/// base whose `Collection` has other fields: the gate builds this bench on
+/// the base too.
 fn collection() -> Collection {
-    Collection {
-        name: CollectionName::new("Entities").expect("valid name"),
-        properties: vec![
-            Property::new("content", DataType::Text).searchable(),
-            Property::new("line", DataType::Int),
-        ],
-        embedding: Embedding {
-            provider: EmbeddingProvider::None,
-            model: "supplied".into(),
-            dimensions: DIMENSIONS as u32,
-            query_prefix: None,
-            document_prefix: None,
-            properties: vec![],
-        },
-        distance: Distance::Cosine,
-        bm25: Bm25::default(),
-        access_rule: None,
-        backup: true,
-    }
+    let properties = vec![
+        Property::new("content", DataType::Text).searchable(),
+        Property::new("line", DataType::Int),
+    ];
+    let embedding = Embedding {
+        provider: EmbeddingProvider::None,
+        model: "supplied".into(),
+        dimensions: DIMENSIONS as u32,
+        query_prefix: None,
+        document_prefix: None,
+        properties: vec![],
+    };
+    serde_json::from_value(json!({
+        "name": "Entities",
+        "properties": properties,
+        "embedding": embedding,
+        "distance": Distance::Cosine,
+        "bm25": Bm25::default(),
+    }))
+    .expect("a collection")
 }
 
 fn upsert(name: &CollectionName, n: usize) -> Mutation {

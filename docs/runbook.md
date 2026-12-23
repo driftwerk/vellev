@@ -136,6 +136,8 @@ changed after; drop the collection and make it again to change it.
   is left out, and decodes it in memory. Each file is copied once. What is
   saved is what the backup store holds and is sent, and what a restore
   reads; a row left out still costs its collection and id.
+- **Continuous backup does not yet leave them out**: with
+  `VELLEV_BACKUP_SHIPPING=true`, what is shipped holds them whole.
 - The first backup after a tenant gets its first such collection copies the
   whole tenant again, and both sets are kept until the older backups age
   out.

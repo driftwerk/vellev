@@ -352,3 +352,80 @@ async fn the_kept_collections_index_still_serves_after_a_restore() {
         assert_eq!(state.rows(), ROWS as usize);
     });
 }
+
+/// A collection dropped leaves its rows in the segments until a merge, and
+/// its name nowhere in the next checkpoint: still no backup holds them.
+#[tokio::test]
+async fn a_collection_dropped_before_the_backup_is_still_left_out() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    writer.flush().await.unwrap();
+    writer
+        .commit(vec![Mutation::DropCollection(name("code"))])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    assert!(backup.left_out.is_empty(), "there is none to name");
+    assert_holds_nothing_left_out(&kept(&store).await);
+    restore(&backups, &backup, &cluster, &writer).await;
+    assert_restored(&cluster).await;
+}
+
+/// A restore into the tenant backed up, on a node that has its files on
+/// disk: the copies are not the files it holds, and are not taken for them.
+#[tokio::test]
+async fn a_backup_after_a_restore_holds_nothing_left_out() {
+    let mut cluster = Cluster::new().await;
+    let cache = tempfile::tempdir().unwrap();
+    cluster.blobs = Arc::new(CachedBlobs::new(cluster.blobs.clone(), cache.path()));
+    let writer = written(&cluster).await;
+    writer.flush().await.unwrap();
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let first = take(&backups, &cluster).await;
+    restore(&backups, &first, &cluster, &writer).await;
+
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    take(&backups, &cluster).await;
+    assert_holds_nothing_left_out(&kept(&store).await);
+}
+
+/// An index that cannot be read is passed over, as a load passes over it.
+#[tokio::test]
+async fn an_index_that_cannot_be_read_does_not_fail_the_backup() {
+    const ROWS: u32 = 4_100;
+    let cluster = Cluster::new().await;
+    let writer = writer(&cluster).await.merging_with(Merging {
+        clustered_above: 4_000,
+        ..Merging::default()
+    });
+    writer
+        .commit(vec![create("notes"), left_out("code"), code(1)])
+        .await
+        .unwrap();
+    for from in (0..ROWS).step_by(500) {
+        let batch = (from..ROWS.min(from + 500))
+            .map(|n| row("notes", n))
+            .collect();
+        writer.commit(batch).await.unwrap();
+    }
+    writer.flush().await.unwrap();
+    let index = cluster.blobs.list("").await.unwrap();
+    let index = index.into_iter().find(|f| f.key.contains("/index/"));
+    cluster
+        .blobs
+        .put(&index.unwrap().key, Bytes::from_static(b"not a frame"))
+        .await
+        .unwrap();
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    restore(&backups, &backup, &cluster, &writer).await;
+    cluster.open().await.partition().read(|state| {
+        assert_eq!(state.rows(), ROWS as usize);
+    });
+}
