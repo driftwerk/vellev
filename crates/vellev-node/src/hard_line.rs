@@ -210,6 +210,7 @@ impl Inner {
         if tenant.work.read(State::unflushed) > 0 {
             self.let_go_flushes_skipped.fetch_add(1, Ordering::Relaxed);
         }
+        tenant.work.spare_taken(|spares| &spares.line);
         tenant.work.hold.lose(Lost::LetGo);
         drop(building);
         self.hard_line.let_go.fetch_add(1, Ordering::Relaxed);
