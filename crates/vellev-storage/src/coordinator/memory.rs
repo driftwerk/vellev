@@ -830,7 +830,7 @@ impl Coordinator for MemoryCoordinator {
         Ok(nodes
             .iter()
             .filter(|(_, (versions, seen))| {
-                versions.protocol < protocol && since.map_or(true, |since| *seen >= since)
+                versions.protocol < protocol && since.is_none_or(|since| *seen >= since)
             })
             .max_by_key(|(_, (_, seen))| *seen)
             .map(|(node, (versions, seen))| OlderNode {
