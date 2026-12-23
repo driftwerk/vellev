@@ -61,6 +61,7 @@ pub struct ExactScan {
     /// The nearest rows so far, the farthest of them on top.
     found: BinaryHeap<Found>,
     examined: u64,
+    candidates: u64,
     done: bool,
 }
 
@@ -79,6 +80,12 @@ impl ExactScan {
     /// scored them.
     pub fn examined(&self) -> u64 {
         self.examined
+    }
+
+    /// How many rows of the collection the layers hold, live or not: all
+    /// the rows of it the scan may score, known before the first step.
+    pub fn candidates(&self) -> u64 {
+        self.candidates
     }
 
     /// Whether [`State::exact_step`] has said the scan is done.
@@ -101,6 +108,15 @@ impl State {
         let (id, schema) = self.catalog().known(collection)?;
         schema.embedding.check(vector)?;
         let predicate = filter.map(|filter| filter.compile(schema)).transpose()?;
+        let candidates = self
+            .layers()
+            .map(|layer| {
+                layer
+                    .indexes
+                    .get(&id)
+                    .map_or(0, |index| index.rows.rows().len())
+            })
+            .sum();
         Ok(ExactScan {
             collection: id,
             distance: schema.distance,
@@ -111,6 +127,7 @@ impl State {
             row: 0,
             found: BinaryHeap::new(),
             examined: 0,
+            candidates,
             done: limit == 0,
         })
     }
