@@ -1287,6 +1287,7 @@ impl Coordinator for SimCoordinator {
                         .map_or(Incarnation(0), |committed| committed.incarnation),
                     log_position: commit.log_position,
                     manifest: commit.manifest,
+                    epoch: Default::default(),
                 });
             }
             Err(_) => {}

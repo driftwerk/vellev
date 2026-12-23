@@ -108,6 +108,31 @@ pub struct Committed {
     pub incarnation: Incarnation,
     pub log_position: LogPosition,
     pub manifest: Option<ManifestRef>,
+    /// What tells this content from an earlier that may have gone backwards
+    /// to it, read in the one row with the head (DW-672).
+    pub epoch: Epoch,
+}
+
+/// Which database a cluster's coordinator is, as of its last renewal: a
+/// random id the database does not get back from a restore of itself once
+/// renewed, so that what a restored coordinator says is told from what it
+/// said before (DW-672).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Era(pub Uuid);
+
+impl fmt::Display for Era {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.simple())
+    }
+}
+
+/// What a partition's content is told from earlier content of the same
+/// name by: the era of the coordinator, and how many restores the
+/// partition has had in its incarnation (DW-672).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Epoch {
+    pub era: Era,
+    pub restores: u64,
 }
 
 /// Where a shipped timeline begins (DW-668): the position `B` its first

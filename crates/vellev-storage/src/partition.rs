@@ -2476,6 +2476,7 @@ impl Writer {
             incarnation: self.partition.incarnation,
             log_position: position,
             manifest: head.cloned(),
+            epoch: Default::default(),
         };
         let loading = Loading {
             held: Some(self.partition.held()),
@@ -2607,6 +2608,7 @@ impl Writer {
             incarnation: self.partition.incarnation,
             log_position: restore.from,
             manifest: head.cloned(),
+            epoch: Default::default(),
         };
         self.still(held)?;
         let chain = Partition::empty(key.clone(), source.clone(), self.partition.incarnation);

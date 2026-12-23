@@ -10,7 +10,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vellev_core::{NodeId, Partition, RequestId, TenantId};
 use vellev_storage::coordinator::{
-    Acquired, Adoption, Bounded, Cleaned, Commit, Committed, Coordinator, CoordinatorError,
+    Acquired, Adoption, Bounded, Cleaned, Commit, Committed, Coordinator, CoordinatorError, Era,
     Generation, Identity, Incarnation, Lease, Lineage, LogPosition, ManifestRef, ManualClock,
     MemoryCoordinator, PartitionKey, Point, PostgresCoordinator, Prior, PurgeClaim, Purges,
     Removed, Restore, RestorePoint, Restored, ShipBase, Shipping, Stale, TenantKey, Unshipped,
@@ -426,6 +426,7 @@ async fn commits_advance_the_position_and_followers_see_them(h: &dyn Harness) {
             incarnation: leased.incarnation,
             log_position: LogPosition(10),
             manifest: Some(ManifestRef("m10".into())),
+            epoch: Default::default(),
         }
     );
     c.commit(
@@ -446,7 +447,8 @@ async fn commits_advance_the_position_and_followers_see_them(h: &dyn Harness) {
             generation: lease.generation,
             incarnation: leased.incarnation,
             log_position: LogPosition(11),
-            manifest: None
+            manifest: None,
+            epoch: Default::default(),
         })
     );
 }
@@ -546,6 +548,7 @@ async fn a_stalled_writer_is_fenced_and_changes_nothing(h: &dyn Harness) {
             incarnation: registered_as,
             log_position: LogPosition(6),
             manifest: Some(ManifestRef("m6".into())),
+            epoch: Default::default(),
         })
     );
 }
@@ -3441,6 +3444,78 @@ async fn what_forget_history_keeps_for_shipping_lets_the_floor_rise_with_what_is
     assert_eq!(commits_of(h, &key, now, 0, 10).await.unwrap(), [4, 5]);
 }
 
+/// A commit that restores, by a request of its own, at `position`.
+fn restoring_commit(position: u64, manifest: &str) -> Commit {
+    Commit {
+        restore: Some(Restore {
+            request: RequestId::generate(),
+            asked: [3; 32],
+            from: LogPosition(0),
+            from_at: Utc.with_ymd_and_hms(2026, 10, 5, 8, 0, 0).unwrap(),
+        }),
+        ..commit(position, manifest)
+    }
+}
+
+/// DW-672: a partition counts the restores it has had, in the statement
+/// that commits each, once each; no other commit moves the count, nor a
+/// commit repeated.
+async fn a_restore_commit_counts_one_restore_and_no_other_commit_does(h: &dyn Harness) {
+    let key = registered(h).await;
+    let c = h.coordinator();
+    let (held, first) = lease(h, &key, &node("a")).await;
+    assert_eq!(first.epoch.restores, 0);
+    let written = c.commit(&held, commit(1, "head-1")).await.unwrap();
+    assert_eq!(written.epoch.restores, 0, "a write is no restore");
+    let restoring = restoring_commit(2, "head-2");
+    let restored = c.commit(&held, restoring.clone()).await.unwrap();
+    assert_eq!(restored.epoch.restores, 1, "RETURNING says it");
+    let read = c.committed(&key).await.unwrap().unwrap();
+    assert_eq!(read.epoch, restored.epoch, "and so does a read");
+    assert_eq!(
+        c.commit(&held, restoring).await.unwrap().epoch.restores,
+        1,
+        "a commit repeated counts nothing"
+    );
+    let after = c.commit(&held, commit(3, "head-3")).await.unwrap();
+    assert_eq!(after.epoch.restores, 1, "a write after it counts nothing");
+    let again = c
+        .commit(&held, restoring_commit(4, "head-4"))
+        .await
+        .unwrap();
+    assert_eq!(again.epoch.restores, 2, "a second restore is a second");
+    let (_, taken) = lease(h, &key, &node("b")).await;
+    assert_eq!(
+        taken.epoch.restores, 2,
+        "a lease taken reads it in the one row"
+    );
+}
+
+/// DW-672: a partition made again counts from nothing, and every partition
+/// of the coordinator has the one era.
+async fn a_partition_made_again_counts_restores_from_nothing_under_one_era(h: &dyn Harness) {
+    let key = registered(h).await;
+    let c = h.coordinator();
+    let (lease, first) = lease(h, &key, &node("a")).await;
+    assert_ne!(first.epoch.era, Era::default(), "an era is given");
+    c.commit(&lease, restoring_commit(1, "head-1"))
+        .await
+        .unwrap();
+    let other = beside(&key, 1);
+    c.register(&other).await.unwrap();
+    let theirs = c.committed(&other).await.unwrap().unwrap();
+    assert_eq!(theirs.epoch.restores, 0, "per partition");
+    assert_eq!(
+        theirs.epoch.era, first.epoch.era,
+        "one era for the coordinator"
+    );
+    c.remove(&key).await.unwrap();
+    c.register(&key).await.unwrap();
+    let remade = c.committed(&key).await.unwrap().unwrap();
+    assert_eq!(remade.epoch.restores, 0);
+    assert!(remade.incarnation > first.incarnation);
+}
+
 async fn ping_succeeds(h: &dyn Harness) {
     h.coordinator().ping().await.unwrap();
 }
@@ -3495,6 +3570,8 @@ conformance! {
     removing_a_partition_forgets_its_history,
     a_partition_made_again_keeps_its_history_while_the_old_is_forgotten,
     a_restore_asked_for_again_after_its_record_lapsed_is_recorded_again,
+    a_restore_commit_counts_one_restore_and_no_other_commit_does,
+    a_partition_made_again_counts_restores_from_nothing_under_one_era,
     a_restore_is_recorded_with_its_commit_for_a_day_and_for_its_incarnation,
     restores_a_day_old_are_forgotten_whether_or_not_their_partition_is_kept_up,
     a_tenant_keeps_its_own_restore_window_until_told_otherwise,

@@ -125,6 +125,7 @@ impl Row {
             incarnation: self.incarnation,
             log_position: self.log_position,
             manifest: self.manifest.clone(),
+            epoch: Default::default(),
         }
     }
 
