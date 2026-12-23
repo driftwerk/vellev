@@ -136,6 +136,23 @@ take, now stops the node starting**, as is an `sslmode` that is not one of
 Postgres's: a `/`, `?` or `#` in a user name or password must be
 percent-encoded. Check the URL a node is given before it takes this release.
 
+### The database driver
+
+The node reaches Postgres with sqlx 0.9.1 (0.8.6 before), which itself rolls
+back a transaction given up while it was beginning. Three things it reads
+differently:
+
+- `hostaddr` in `VELLEV_DATABASE_URL`, and `PGHOSTADDR`, give the address to
+  connect to and no longer replace the host name. With `sslmode=verify-full`
+  the certificate is now checked against the host name, not the address.
+  Where neither the URL nor `PGHOST` names a host, the name is the default
+  one, so set it.
+- A value given as `options[name]=value` has its spaces and backslashes
+  escaped by the driver. Remove any escaping done by hand, or it is doubled.
+- Backslash escapes in a `~/.pgpass` password are now undone, as other
+  Postgres clients do. A password written there unescaped that holds a `\`
+  is now read without it.
+
 ### What a node answers
 
 - **An identity token is refused before its `nbf`**, where it used to be

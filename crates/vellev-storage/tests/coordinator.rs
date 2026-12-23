@@ -6529,8 +6529,8 @@ async fn a_begin_given_up_while_unanswered_is_rolled_back() {
 }
 
 /// Whatever leaves a connection inside a transaction, the pool must not
-/// hand it out again. Here by a `BEGIN` sqlx does not count, as it does not
-/// count one it was dropped waiting on.
+/// hand it out again. Here by a `BEGIN` sent as SQL, which sqlx does not
+/// count.
 #[tokio::test]
 async fn a_connection_let_go_inside_a_transaction_is_not_handed_out_again() {
     let Some(pg) = Pg::connect_beside(1).await else {

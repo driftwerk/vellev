@@ -4,7 +4,6 @@ use tokio::time::Instant;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::pool::MaybePoolConnection;
 use sqlx::postgres::{PgArguments, PgConnection, PgPool, PgPoolOptions};
 use sqlx::query::{Query, QueryAs};
 use sqlx::{AssertSqlSafe, Executor, FromRow, Postgres, Row};
@@ -140,7 +139,7 @@ impl PostgresCoordinator {
         tenant: &TenantId,
         statement: Query<'_, Postgres, PgArguments>,
     ) -> Result<u64> {
-        let mut transaction = begin(&self.pool).await?;
+        let mut transaction = self.pool.begin().await?;
         lock_tenant(&mut transaction, tenant).await?;
         let done = statement.execute(&mut *transaction).await?;
         transaction.commit().await?;
@@ -159,7 +158,7 @@ impl PostgresCoordinator {
     /// on is forgotten, and the commit made as any other.
     async fn committed_adopting(&self, lease: &Lease, commit: &Commit) -> Result<Option<Snapshot>> {
         let tenant = &lease.key.tenant;
-        let mut transaction = begin(&self.pool).await?;
+        let mut transaction = self.pool.begin().await?;
         lock_tenant(&mut transaction, tenant).await?;
         let row: Option<Held> = sqlx::query_as(
             "SELECT generation, adopting, lineage, log_position, manifest FROM vellev.partitions
@@ -418,10 +417,13 @@ fn snapshot<'q>(
 }
 
 /// Whether Postgres has `connection` outside any transaction. It is asked,
-/// as what sqlx counts says nothing of a `BEGIN` it was dropped waiting on.
-/// A statement sent alone by the simple protocol starts its own transaction
-/// as it starts, so the two times differ only inside one begun before. sqlx
-/// takes in the reply to anything still on its way before it sends this.
+/// as sqlx knows only of the transactions it began itself, not of a `BEGIN`
+/// sent as SQL; it rolls back its own, a `BEGIN` it was dropped waiting on
+/// among them (0.9.1 on), so none of those is left for this to find. It
+/// costs a round trip on each release. A statement sent alone by the simple
+/// protocol starts its own transaction as it starts, so the two times differ
+/// only inside one begun before. sqlx takes in the reply to anything still
+/// on its way before it sends this.
 async fn outside_a_transaction(connection: &mut PgConnection) -> sqlx::Result<bool> {
     let row = connection
         .fetch_one("SELECT now() = statement_timestamp()")
@@ -431,24 +433,6 @@ async fn outside_a_transaction(connection: &mut PgConnection) -> sqlx::Result<bo
         tracing::warn!("a database connection was let go of inside a transaction; closing it");
     }
     Ok(outside)
-}
-
-/// A transaction on a connection of `pool`, begun on a task of its own, so
-/// that giving up the call does not give up the beginning part way. sqlx
-/// rolls back nothing for a `BEGIN` it was dropped waiting on: the
-/// connection goes back to the pool inside the transaction, where what it
-/// does next is answered as done and is not committed. Begun whole, a
-/// transaction nobody waits for is dropped, and so rolled back.
-async fn begin(pool: &PgPool) -> sqlx::Result<sqlx::Transaction<'static, Postgres>> {
-    // Waiting for a connection is given up with the call: only the
-    // beginning itself must not be.
-    let connection = pool.acquire().await?;
-    tokio::spawn(sqlx::Transaction::begin(
-        MaybePoolConnection::PoolConnection(connection),
-        None,
-    ))
-    .await
-    .unwrap_or_else(|error| Err(sqlx::Error::Io(std::io::Error::other(error))))
 }
 
 async fn lock_tenant(
@@ -473,7 +457,7 @@ fn invariant(message: String) -> CoordinatorError {
 }
 
 async fn migrate(pool: &PgPool) -> Result<()> {
-    let mut tx = begin(pool).await?;
+    let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(MIGRATION_LOCK)
         .execute(&mut *tx)
@@ -950,7 +934,7 @@ impl Coordinator for PostgresCoordinator {
     }
 
     async fn register(&self, key: &PartitionKey) -> Result<()> {
-        let mut transaction = begin(&self.pool).await?;
+        let mut transaction = self.pool.begin().await?;
         lock_tenant(&mut transaction, &key.tenant).await?;
         let purging: Option<f64> = sqlx::query_scalar(
             "SELECT EXTRACT(EPOCH FROM now() - requested_at)::float8
@@ -979,7 +963,7 @@ impl Coordinator for PostgresCoordinator {
     }
 
     async fn remove(&self, key: &PartitionKey) -> Result<bool> {
-        let mut transaction = begin(&self.pool).await?;
+        let mut transaction = self.pool.begin().await?;
         lock_tenant(&mut transaction, &key.tenant).await?;
         // Its tenant's purge, once this is the last of its partitions, is
         // noted by a trigger on the row's going.
@@ -1027,7 +1011,7 @@ impl Coordinator for PostgresCoordinator {
             adoption: adoption.clone(),
         };
         let adopting = serde_json::to_string(&adopting).map_err(|e| invariant(e.to_string()))?;
-        let mut transaction = begin(&self.pool).await?;
+        let mut transaction = self.pool.begin().await?;
         lock_tenant(&mut transaction, &key.tenant).await?;
         // The tenant's rows are held while they are looked at: a commit to
         // any of them either came first, and is seen, or waits, and then
@@ -1294,7 +1278,7 @@ impl Coordinator for PostgresCoordinator {
         cap: LogPosition,
     ) -> Result<Shipping> {
         for _ in 0..SHIP_TRIES {
-            let mut tx = begin(&self.pool).await?;
+            let mut tx = self.pool.begin().await?;
             // Lock in one statement and act in the next, whose snapshot is
             // taken once the lock is held: the lowest row is read after any
             // delete made under the lock.
@@ -1345,7 +1329,7 @@ impl Coordinator for PostgresCoordinator {
     ) -> Result<Shipping> {
         checked_ship_base(base)?;
         for _ in 0..SHIP_TRIES {
-            let mut tx = begin(&self.pool).await?;
+            let mut tx = self.pool.begin().await?;
             // The shipping lock first, in a statement of its own, as the
             // hold and forget_history take it: a base raised over a run
             // that has shipped lowers the floor forget_history keeps from,
@@ -1808,7 +1792,7 @@ impl Coordinator for PostgresCoordinator {
         // long: announces that hold it up longer leave the format as it is,
         // to be raised when the node asks again.
         let raised = async {
-            let mut transaction = begin(&self.pool).await?;
+            let mut transaction = self.pool.begin().await?;
             sqlx::query("SELECT set_config('lock_timeout', $1, true)")
                 .bind(RAISE_LOCK_TIMEOUT)
                 .execute(&mut *transaction)
@@ -1855,7 +1839,7 @@ impl Coordinator for PostgresCoordinator {
     ) -> Result<Option<TenantKey>> {
         // The tenant's rows are held while the key is kept, so a removal
         // either comes first, and no key is kept, or waits and takes it.
-        let mut transaction = begin(&self.pool).await?;
+        let mut transaction = self.pool.begin().await?;
         let registered: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM vellev.partitions WHERE tenant = $1 LIMIT 1 FOR SHARE",
         )
@@ -1979,7 +1963,7 @@ impl Coordinator for PostgresCoordinator {
     /// the lock. The watermark is raised without it, and only rises, so a
     /// read that misses one keeps more.
     async fn forget_history(&self, key: &PartitionKey, window: Duration) -> Result<u64> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query(SHIP_LOCK)
             .bind(key.tenant.as_str())
             .bind(i64::from(key.partition.0))
@@ -2175,7 +2159,7 @@ impl Coordinator for PostgresCoordinator {
     ) -> Result<Option<PurgeClaim>> {
         let id = Uuid::new_v4();
         // Under the tenant's lock, as every change to its purge is.
-        let mut transaction = begin(&self.pool).await?;
+        let mut transaction = self.pool.begin().await?;
         lock_tenant(&mut transaction, tenant).await?;
         let claimed: Option<RemovedRow> = sqlx::query_as(
             "UPDATE vellev.purges
@@ -2237,7 +2221,7 @@ impl Coordinator for PostgresCoordinator {
     }
 
     async fn purged(&self, tenant: &TenantId, claim: Uuid, forget_after: Duration) -> Result<()> {
-        let mut transaction = begin(&self.pool).await?;
+        let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "UPDATE vellev.purges
              SET purged_at = now(), looked_at = now(), claim = NULL, claimed_until = NULL
