@@ -3,10 +3,14 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use axum::http::{Method, StatusCode};
 use common::*;
 use serde_json::{json, Value};
 use vellev_api::wire::encode;
+use vellev_core::{CollectionName, ObjectId, TenantId};
+use vellev_storage::blobs::CachedBlobs;
 
 /// Vectors with awkward values, of two dimensions.
 fn vectors() -> Vec<[f32; 2]> {
@@ -236,5 +240,39 @@ async fn a_read_of_one_object_still_ignores_a_query_parameter_it_does_not_know()
     assert!(
         both.get("vector").is_none() && both["vector_base64"].is_string(),
         "{both}"
+    );
+}
+
+/// DW-1054: a vector that lies in a mapped file is copied with the thread's
+/// other work handed off, on a runtime that has threads to hand it to, and
+/// is answered as stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_object_whose_vector_is_read_from_disk_is_fetched_as_stored() {
+    let cache = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(CachedBlobs::new(memory(), cache.path()));
+    let served = Cluster::new().through(blobs).serve().await;
+    served.with_notes(supplied()).await;
+    for (n, vector) in vectors().iter().enumerate() {
+        let content = json!({ "properties": { "title": "fox" }, "vector": vector });
+        served
+            .ok(Method::PUT, &object(n as u64 + 1), Some(content))
+            .await;
+    }
+    let tenant = TenantId::new("acme").unwrap();
+    let tenant = served.node.tenant(&tenant).await.unwrap();
+    tenant.flush().await.unwrap();
+    let notes = CollectionName::new("notes").unwrap();
+    let third = ObjectId(uuid::Uuid::from_u128(3));
+    assert!(
+        tenant.read(|state| state.vector_may_read_disk(&notes, third)),
+        "the vector lies in a mapped file"
+    );
+
+    let asked = format!("{}?vector_format=base64", object(3));
+    let found = served.ok(Method::GET, &asked, None).await;
+    assert_eq!(
+        found["vector_base64"].as_str(),
+        Some(encode(&vectors()[2]).as_str()),
+        "{found}"
     );
 }
