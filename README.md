@@ -1536,6 +1536,14 @@ port never serves metrics. Unset, no metrics are served.
   (a fenced lease or a refused commit is an answer, and is not counted).
   `operation` is `acquire`, `renew`, `release`, `commit`, `read` or
   `other`, which is every other call; `kind` is `timeout` or `other`.
+- `vellev_embed_seconds{provider,path}`: a histogram of each call to an
+  embedding model, by who runs it (`local`, `http`, `bedrock`) and what it
+  is for (`search`: a query; `write`: documents to store, all of a write's
+  texts in one call). Timed where the model is called, so a query answered
+  from a vector kept, one that waits for another's, and blank text, which
+  ask the model nothing, are not counted; a call that fails is, as slow as
+  it was. A search's `embed` stage in `vellev_stage_seconds` is the whole
+  wait, kept or not.
 - `vellev_lease_changes_total{change}`: the leases on tenants this node
   took (`acquired`), lost (`lost`: its renewal was refused or ran out, or
   its writer could write no more) and gave back (`released`: a tenant let

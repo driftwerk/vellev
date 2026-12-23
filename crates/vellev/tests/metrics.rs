@@ -290,6 +290,45 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
     served.stop().await;
 }
 
+/// DW-642: how long calls to an embedding model take, by who runs the
+/// model and what it is for, a series for each from the start.
+#[tokio::test]
+async fn the_time_calls_to_an_embedding_model_take_is_reported_by_provider_and_path() {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    let count = |text: &str, provider: &str, path: &str| {
+        sample(
+            text,
+            "vellev_embed_seconds_count",
+            &[("provider", provider), ("path", path)],
+        )
+    };
+    for provider in ["local", "http", "bedrock"] {
+        for path in ["search", "write"] {
+            assert!(
+                count(&text, provider, path).is_some(),
+                "{provider} {path}: {text}"
+            );
+        }
+    }
+    // The node's own setup embedded three notes through the stand-in
+    // endpoint, and nothing searched.
+    assert!(
+        count(&text, "http", "write").is_some_and(|calls| calls >= 1.0),
+        "{text}"
+    );
+    assert_eq!(count(&text, "http", "search"), Some(0.0), "{text}");
+    assert_eq!(count(&text, "local", "write"), Some(0.0), "{text}");
+    served.stop().await;
+}
+
+/// The embed crate keeps its own bounds, as it does not know the storage
+/// crate; they are held to be the node's one set.
+#[test]
+fn the_embed_timings_have_the_buckets_of_the_nodes_other_timings() {
+    assert_eq!(vellev_embed::EMBED_BOUNDS, vellev_storage::timings::BOUNDS);
+}
+
 /// DW-642: the leases a node has taken, lost and given back, a series for
 /// each from the start, and counted as the node holds tenants.
 #[tokio::test]
