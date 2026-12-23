@@ -148,6 +148,8 @@ pub(crate) struct Sources {
     pub audit_limiter: Arc<crate::audit::Limiter>,
     /// The cache directory's size and disk, if the node has a cache.
     pub cache: Option<Arc<CacheWatch>>,
+    /// The sampler of recall, if the node samples any.
+    pub recall: Option<crate::sampler::Sampler>,
 }
 
 impl Default for Sources {
@@ -160,6 +162,7 @@ impl Default for Sources {
                 1,
             ))),
             cache: None,
+            recall: None,
         }
     }
 }
@@ -711,6 +714,9 @@ impl Collector for Counted {
                     family.encode_family(&[("operation", op.name()), ("kind", fault.name())])?,
                 )?;
             }
+        }
+        if let Some(recall) = &self.sources.recall {
+            recall.encode(&mut encoder)?;
         }
         self.memory(&mut encoder)?;
         let Some(node) = self.node.get() else {

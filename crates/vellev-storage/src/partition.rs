@@ -225,6 +225,47 @@ pub struct Partition {
     replayed: std::sync::Mutex<Replayed>,
 }
 
+/// A weak, read-only look at a partition: it does not keep the partition in
+/// memory, and looking is no use of it (a node's copy of a tenant is not
+/// kept warm by it, nor counted as read). For a task that samples
+/// partitions in the background.
+#[derive(Debug, Clone)]
+pub struct Observer {
+    partition: std::sync::Weak<Partition>,
+    incarnation: Incarnation,
+}
+
+impl Observer {
+    /// An observer of a partition that is not there, as one is once its
+    /// partition is let go. For tests of what holds observers.
+    #[doc(hidden)]
+    pub fn gone(incarnation: Incarnation) -> Self {
+        Self {
+            partition: std::sync::Weak::new(),
+            incarnation,
+        }
+    }
+
+    /// The incarnation of the partition as it was registered when this copy
+    /// was loaded.
+    pub fn incarnation(&self) -> Incarnation {
+        self.incarnation
+    }
+
+    /// Whether both look at the same copy of a partition.
+    pub fn is_of(&self, other: &Observer) -> bool {
+        std::sync::Weak::ptr_eq(&self.partition, &other.partition)
+    }
+
+    /// Run `f` against the partition's state and layer generation (see
+    /// [`Partition::read_layers`]), or `None` if the partition is gone.
+    pub fn observe<T>(&self, f: impl FnOnce(&State, u64) -> T) -> Option<T> {
+        // The strong handle lives only as long as the look.
+        let partition = self.partition.upgrade()?;
+        Some(partition.read_layers(f))
+    }
+}
+
 /// What loading a copy and replaying commits into it has done, since it
 /// was made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -398,6 +439,14 @@ impl Partition {
 
     pub fn incarnation(&self) -> Incarnation {
         self.incarnation
+    }
+
+    /// A weak, read-only look at this partition: see [`Observer`].
+    pub fn observer(self: &Arc<Self>) -> Observer {
+        Observer {
+            partition: Arc::downgrade(self),
+            incarnation: self.incarnation,
+        }
     }
 
     /// Whether this copy has everything up to `position` of `incarnation`.
