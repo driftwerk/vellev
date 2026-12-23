@@ -1257,7 +1257,9 @@ async fn a_spared_tenant_is_not_cleaned_up_once_its_merge_is_dropped() {
     store.holding_listings.store(true, Ordering::SeqCst);
     writer.stop_merges();
     builds.hold(None);
-    swept_away(&node).await;
+    until(30, "the merge never ended", || builds.under_way() == 0).await;
+    // Long enough for its round to come to a clean, with no sweep meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!store.listing.load(Ordering::SeqCst), "it was cleaned up");
     store.holding_listings.store(false, Ordering::SeqCst);
 }
