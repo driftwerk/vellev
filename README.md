@@ -1174,7 +1174,8 @@ request:
   the holder, once, and answers with the holder's answer if the holder
   searched in full; otherwise, as when nobody holds the tenant or the
   holder cannot be reached, with its own. A search sent on is counted
-  against the tenant's queries on both nodes.
+  against the tenant's queries on both nodes. A hybrid search that has its
+  answer by the words waits 5 seconds at most for the holder's.
 - A write is embedded for by the one node that holds its tenant, whichever
   node it reaches. If that node cannot use the model, every node answers
   every such write `model_unavailable` until it is put right, or is

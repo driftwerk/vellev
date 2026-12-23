@@ -823,6 +823,10 @@ const EMBEDDED: [&str; 2] = [
     "/v1/tenants/{tenant}/collections/{collection}/hybrid",
 ];
 
+/// How long the holder is given to better an answer by words alone, which
+/// is in hand: short of how long a caller waits.
+const BETTER_WITHIN: Duration = Duration::from_secs(5);
+
 /// Marks an answer by words alone that a node able to use the collection's
 /// model would have given in full.
 #[derive(Debug, Clone, Copy)]
@@ -972,7 +976,12 @@ async fn answered_or_sent_on(app: App, request: Request, next: Next) -> Result<R
             return Ok(here);
         }
     };
-    match send_on(&app, &tenant, &holder, parts, body, FORWARD_TIMEOUT).await {
+    let within = match here.status().is_success() {
+        true => BETTER_WITHIN,
+        false => FORWARD_TIMEOUT,
+    };
+    metrics::sent_on();
+    match send_on(&app, &tenant, &holder, parts, body, within).await {
         Ok(there) if there.in_full() => Ok(there.into_response()),
         _ => Ok(here),
     }

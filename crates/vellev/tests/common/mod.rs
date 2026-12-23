@@ -149,6 +149,18 @@ impl Cluster {
         served
     }
 
+    /// As [`Self::serve_advertising`], with collections allowed to name
+    /// these embedding endpoints.
+    pub async fn serve_advertising_embedding_through(
+        &self,
+        address: &str,
+        urls: &[String],
+    ) -> Served {
+        let served = self.unstarted(urls, Some(address)).await;
+        served.app.start(served.node.clone());
+        served
+    }
+
     /// A node that backs tenants up to `store` when it is asked to, and
     /// at no moment of its own choosing: so that a test has the backups
     /// it took and no other.

@@ -1257,6 +1257,12 @@ pub(crate) fn read_ended(work: &Work) {
     });
 }
 
+/// The answer is to be another node's: what follows a read here is the
+/// wait for it, not the serialising of this node's own.
+pub(crate) fn sent_on() {
+    with(|timing| *timing.read_ended.lock().expect("timing lock") = None);
+}
+
 fn status_class(response: &Response) -> &'static str {
     match response.status().as_u16() / 100 {
         1 => "1xx",

@@ -2774,6 +2774,81 @@ async fn a_node_set_up_wrong_for_a_model_says_so_and_one_set_up_right_answers() 
     );
 }
 
+/// Sent on to a holder that answers no better, or cannot be reached, a
+/// node's own answer stands (DW-669).
+#[tokio::test]
+async fn a_holder_that_does_no_better_leaves_a_nodes_own_answer() {
+    let url = embedding_server_down_for("sk-down-0123456789abcdef").await;
+    let embedding = json!({
+        "provider": "http",
+        "api": "openai",
+        "url": url,
+        "model": "stand-in",
+        "dimensions": 2,
+        "properties": ["title"],
+    });
+    let hybrid = format!("{NOTES}/hybrid");
+    let nearest = format!("{NOTES}/nearest");
+    let by_meaning = json!({ "text": "fox", "limit": 1 });
+    let cluster = Cluster::new();
+    let wrong = cluster
+        .serve_embedding_keyed(&url, "sk-wrong-0123456789abcdef")
+        .await;
+    // Its model is only down, so its answer by the words says so, which
+    // would not tell a caller that another node may do better.
+    let down = cluster
+        .serve_embedding_keyed(&url, "sk-down-0123456789abcdef")
+        .await;
+    down.with_notes(embedding.clone()).await;
+    let fox = json!({ "properties": { "title": "a red fox" }, "vector": [9.0, 3.0] });
+    down.ok(Method::PUT, &object(1), Some(fox)).await;
+    let by_words = wrong
+        .ok(Method::POST, &hybrid, Some(by_meaning.clone()))
+        .await;
+    assert_eq!(by_words["degraded_by"], "model_unavailable", "{by_words}");
+    assert_eq!(
+        wrong.post(&nearest, by_meaning.clone()).await,
+        model_unavailable("setup"),
+        "not the holder's failure"
+    );
+
+    // A holder that cannot be reached.
+    let cluster = Cluster::new();
+    let wrong = cluster
+        .serve_embedding_keyed(&url, "sk-wrong-0123456789abcdef")
+        .await;
+    let gone = cluster
+        .serve_advertising_embedding_through("http://127.0.0.1:1", std::slice::from_ref(&url))
+        .await;
+    gone.with_notes(embedding).await;
+    assert_eq!(
+        wrong.post(&nearest, by_meaning.clone()).await,
+        model_unavailable("setup")
+    );
+    let by_words = wrong.ok(Method::POST, &hybrid, Some(by_meaning)).await;
+    assert_eq!(by_words["degraded_by"], "model_unavailable");
+}
+
+/// An endpoint that refuses any key but the right one, and is down for a
+/// caller with `down`.
+async fn embedding_server_down_for(down: &'static str) -> String {
+    let embed = move |headers: axum::http::HeaderMap| async move {
+        let presented = headers
+            .get("authorization")
+            .and_then(|key| key.to_str().ok());
+        if presented == Some(format!("Bearer {down}").as_str()) {
+            return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({})));
+        }
+        let refusal = json!({ "error": { "message": "no such key", "code": "invalid_api_key" } });
+        (StatusCode::UNAUTHORIZED, axum::Json(refusal))
+    };
+    let router = axum::Router::new().route("/v1/embeddings", axum::routing::post(embed));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
 #[tokio::test]
 async fn a_write_the_holding_node_cannot_embed_is_refused_by_every_node_and_makes_nothing() {
     let url = keyed_embedding_server("sk-right-0123456789abcdef").await;
