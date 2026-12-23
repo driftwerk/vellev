@@ -645,6 +645,13 @@ impl MergeBuilds {
         self.abandoned.load(Ordering::SeqCst)
     }
 
+    /// Count `bytes` as a store keeping them of an abandoned merge would.
+    /// For tests: a store keeps them that long only after minutes.
+    #[doc(hidden)]
+    pub fn count_as_abandoned(&self, bytes: usize) {
+        self.abandoned.fetch_add(bytes, Ordering::SeqCst);
+    }
+
     /// How many rows the gather last to come to a chunk had copied by
     /// then. For tests that show how soon a gather gives up.
     #[doc(hidden)]

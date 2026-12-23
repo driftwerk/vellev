@@ -225,6 +225,10 @@ pub struct Settings {
     /// How long a tenant this node writes for is kept unused before it is
     /// let go, its memory given back and its lease left for any node.
     pub tenant_idle: Duration,
+    /// How long a tenant a sweep would let go is kept for a merge that has
+    /// planned, or for a busy building lock, at the most: past it the tenant
+    /// is taken, and its merge stopped or cut off.
+    pub spared_at_most: Duration,
     /// How long a tenant's maintenance goes, at most, without cleaning up
     /// and making the curves of its segments' rows, once a round is under
     /// way, though its merges wait for a turn or build for far longer: both
@@ -410,6 +414,7 @@ impl Settings {
             warm_most: 16,
             max_format: DEFAULT_MAX_FORMAT,
             tenant_idle: Duration::from_secs(15 * 60),
+            spared_at_most: SPARED_AT_MOST,
             clean_at_least_every: Duration::from_secs(10 * 60),
             queries_per_second: None,
             writes_per_second: None,
@@ -1997,6 +2002,9 @@ const RESTORE_WAITS: usize = 3;
 /// memory budget.
 const RESIDENT_AT_LEAST: Duration = Duration::from_secs(1);
 
+/// The default [`Settings::spared_at_most`].
+pub const SPARED_AT_MOST: Duration = Duration::from_secs(15 * 60);
+
 /// The default [`Settings::let_go_flush_within`].
 pub const LET_GO_FLUSH_WITHIN: Duration = Duration::from_secs(30);
 
@@ -2344,6 +2352,20 @@ impl Segments {
         self.probes += figures.probes;
         self.full_unclustered += figures.full_unclustered;
     }
+}
+
+/// How spells of tenants spared by sweeps have ended since the node
+/// started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LetGoSpares {
+    /// Let go once the merge they were kept for had ended.
+    pub merge_ended: u64,
+    /// Kept on: used again, or the node back within its budget.
+    pub used: u64,
+    /// Taken at [`Settings::spared_at_most`].
+    pub bound: u64,
+    /// Taken by the hard line on measured memory.
+    pub line: u64,
 }
 
 /// The merges this node builds, as memory goes.
@@ -2855,6 +2877,16 @@ impl Node {
             lost: counts.lost.load(Ordering::Relaxed),
             released: counts.released.load(Ordering::Relaxed),
         }
+    }
+
+    /// How tenants spared by sweeps have fared.
+    pub fn let_go_spares(&self) -> LetGoSpares {
+        LetGoSpares::default()
+    }
+
+    /// About how many bytes the tenants spared by sweeps hold.
+    pub fn tenants_spared_bytes(&self) -> usize {
+        0
     }
 
     /// The merges this node builds, as memory goes.
