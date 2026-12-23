@@ -800,8 +800,10 @@ dead connection passes to another node rather than waiting with it:
   unit (`64GiB`, `500MB`) or a share of the size of the disk the directory
   is on, and is `50%` unless set. There is no unlimited setting: a cache
   that grows without bound fills the disk, and a node whose disk is full
-  stops writing. Once the limit is reached, the files read least recently
-  are deleted to make room, except those a search is using, which are never
+  stops writing. Once the limit is reached, the files this process read
+  least recently are deleted to make room (reads by other processes on the
+  directory are seen only for the files they hold open, the rest by when
+  they were written), except those a search is using, which are never
   taken from under it, by this process or by another on the directory; a
   file that there is no room for, because it is larger than the limit or
   everything is in use, is not copied, and is read from the store each time
@@ -813,11 +815,14 @@ dead connection passes to another node rather than waiting with it:
   and a file lent because there was no room for it, are counted beside it.
   Set it below what the disk can spare: if the cache disk is shared with
   anything else, give a size and not a share, at most half of what is free
-  for the cache. A share is read again from the disk once an hour. The
-  limit needs file locks to tell which files are in use, so the node does
-  not start on a file system that has none, such as NFS, and says so:
-  put `VELLEV_CACHE_DIR` on a local disk. One host only: a directory
-  shared between hosts is not covered. Each file a search maps takes a file
+  for the cache. A share is read again from the disk at the first pass of the cache
+  after an hour. The limit needs file locks to tell which files are in
+  use, so the node does not start on a file system whose locks do not hold
+  (some FUSE mounts), and says so: put `VELLEV_CACHE_DIR` on a local disk.
+  NFS is not supported. One host only: a directory shared between hosts is
+  not covered. **The directory is the cache and nothing else**: the limit
+  deletes files in it, so the node does not start if `VELLEV_MODEL_DIR` or a
+  `file://` store lies inside it. Each file a search maps takes a file
   descriptor for as long as it does, so a node with many tenants wants a
   generous `ulimit -n`.
 - Vectors are the exception to carrying on without the copy, since they

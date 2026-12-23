@@ -676,6 +676,39 @@ impl Config {
         Ok((limits, store(&self.store, self.store_client())?))
     }
 
+    /// The cache directory holds the cache and nothing else: its size limit
+    /// deletes files in it, and what the node keeps elsewhere (the models, a
+    /// `file://` store, a backup store) must not be among them (DW-986).
+    fn cache_is_alone(&self, dir: &std::path::Path) -> Result<()> {
+        let inside = |kept: &std::path::Path| {
+            let (kept, dir) = (
+                kept.canonicalize().unwrap_or_else(|_| kept.to_path_buf()),
+                dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
+            );
+            kept.starts_with(&dir)
+        };
+        let stores = [Some(self.store.as_str()), self.backup_store.as_deref()];
+        let files = stores
+            .into_iter()
+            .flatten()
+            .filter_map(|url| url.strip_prefix("file://"))
+            .map(std::path::Path::new);
+        let named = [("VELLEV_MODEL_DIR", self.model_dir.as_path())]
+            .into_iter()
+            .chain(files.map(|path| ("a file:// store", path)));
+        for (what, path) in named {
+            if inside(path) {
+                bail!(
+                    "{what} ({}) is inside VELLEV_CACHE_DIR ({}), and the cache's size limit \
+                     deletes files there: put VELLEV_CACHE_DIR in a directory of its own",
+                    path.display(),
+                    dir.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The disk the cache directory is on: the one every store shares,
     /// reading and writing as many whole large files at once as is set.
     fn cache_disk(&self) -> Result<Disk> {
@@ -697,6 +730,7 @@ impl Config {
         let blobs: Arc<dyn Blobs> = Arc::new(store);
         let blobs = match &self.cache_dir {
             Some(dir) => {
+                self.cache_is_alone(dir)?;
                 let cached = CachedBlobs::open(blobs, dir).await.on(self.cache_disk()?);
                 let cached = cached
                     .limited_to(self.cache_max)
@@ -902,6 +936,27 @@ pub(crate) mod tests {
     struct Parsed {
         #[command(flatten)]
         config: Config,
+    }
+
+    /// The cache's size limit deletes in its directory: what the node keeps
+    /// there for other reasons stops it starting.
+    #[test]
+    fn a_cache_directory_that_holds_the_models_or_a_store_stops_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let inside = cache.join("models");
+        let alone = config(&["--model-dir", dir.path().join("models").to_str().unwrap()]);
+        assert!(alone.cache_is_alone(&cache).is_ok());
+        let nested = config(&["--model-dir", inside.to_str().unwrap()]);
+        let said = nested.cache_is_alone(&cache).unwrap_err().to_string();
+        assert!(
+            said.contains("VELLEV_MODEL_DIR") && said.contains("directory of its own"),
+            "{said}"
+        );
+        let store = format!("file://{}", cache.join("store").display());
+        let mut with_store = config(&[]);
+        with_store.store = store;
+        assert!(with_store.cache_is_alone(&cache).is_err());
     }
 
     /// The cache is bounded by default, to half of the disk it is on, and
