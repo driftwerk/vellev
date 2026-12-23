@@ -1019,7 +1019,9 @@ impl Partition {
     }
 
     /// `load`, counted, unless it is already part of a load that is.
-    async fn counted<T>(&self, load: impl std::future::Future<Output = T>) -> T {
+    /// Boxed by its caller: a load's future is large, and passed by value
+    /// it overflows a thread's stack in a debug build.
+    async fn counted<F: std::future::Future>(&self, load: std::pin::Pin<Box<F>>) -> F::Output {
         match self.loads.get() {
             Some(loads) if account::current().is_none() => loads.of(load).await,
             _ => load.await,
@@ -1078,7 +1080,7 @@ impl Partition {
         *seen = committed.generation;
         match tail.checkpoint {
             Some((key, manifest)) => {
-                self.counted(async {
+                self.counted(Box::pin(async {
                     let Loading { held, reloading } = loading;
                     let held = held.unwrap_or_else(|| self.held());
                     let mut state = self.restore(&key, manifest, held, reloading).await?;
@@ -1093,7 +1095,7 @@ impl Partition {
                     // going is not booked to it.
                     account::unbooked(|| off_the_async_threads(move || drop(replaced)));
                     Ok::<_, StorageError>(())
-                })
+                }))
                 .await?;
             }
             None => {
@@ -2909,7 +2911,7 @@ impl Writer {
         let frame = self.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
         let state = self
             .partition
-            .counted(target.restore(&key, manifest, held, None))
+            .counted(Box::pin(target.restore(&key, manifest, held, None)))
             .await?;
         let turn = self.turn().await?;
         // Were the partition anywhere else, what was made above would put
@@ -5761,7 +5763,7 @@ impl RestoreFrom<'_> {
         let frame = writer.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
         let state = writer
             .partition
-            .counted(target.restore(&key, manifest, held, None))
+            .counted(Box::pin(target.restore(&key, manifest, held, None)))
             .await?;
         let turn = writer.turn().await?;
         // Nothing moves the partition while the building lock is held and
