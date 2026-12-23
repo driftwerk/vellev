@@ -1445,6 +1445,12 @@ async fn the_cache_counters_read_zero_before_its_budget_is_known() {
         assert_eq!(sample(&text, name, &[]), Some(0.0), "{name}: {text}");
     }
     assert!(!text.contains("vellev_cache_budget_bytes"), "{text}");
+    // What the node passes is that: no cache has been made in this process,
+    // and it says all zeros, not nothing.
+    assert_eq!(
+        vellev::metrics::node_cache_stats(),
+        Some(vellev_storage::budget::CacheStats::default())
+    );
     // And a source that says there is no cache says nothing.
     let none = vellev::server::App::new(
         [KEY.to_string()].into(),

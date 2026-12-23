@@ -40,6 +40,14 @@ use vellev_storage::Work;
 use crate::allocator::Allocator;
 use crate::cache_watch::CacheWatch;
 
+/// What the node reports of its cache's size limit: that of the cache it has
+/// made, or, before it has (it waits for Postgres first), zeros, so that the
+/// counters read 0 from the first scrape and an alert on their absence does
+/// not fire. A node with no cache directory does not use this.
+pub fn node_cache_stats() -> Option<vellev_storage::budget::CacheStats> {
+    Some(vellev_storage::budget::current_stats().unwrap_or_default())
+}
+
 /// Where the cache's size limit says what it has done.
 #[derive(Clone)]
 pub struct CacheStatsSource(
@@ -770,7 +778,7 @@ impl Collector for Counted {
                 ),
                 (
                     "cache_writes_skipped",
-                    "Files not copied into the cache directory (read from the store each time instead), since the node started: for want of room under the size limit, or while another process on the directory is walking it; a figure that climbs says the limit is too small for what is read, or the directory is shared and busy",
+                    "Files not copied into the cache directory (read from the store each time instead), since the node started: for want of room under the size limit, or while the directory is being walked (the first walk after a start, or another process's); a figure that climbs for long says the limit is too small for what is read, or the directory is shared and busy",
                     stats.writes_skipped,
                 ),
             ] {

@@ -268,7 +268,8 @@ impl App {
     }
 
     /// Report what the cache's size limit has done, as `stats` says: none
-    /// where it says none (the cache has no limit, or is not open yet).
+    /// where it says none. The node passes [`crate::metrics::node_cache_stats`],
+    /// which says zeros until its cache is made.
     pub fn counting_cache(
         self,
         stats: impl Fn() -> Option<vellev_storage::budget::CacheStats> + Send + Sync + 'static,
