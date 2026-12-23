@@ -4555,6 +4555,20 @@ mod tests {
         }
     }
 
+    /// Long filtered values, a text each their own, die and short ones stay:
+    /// what is left is not reckoned as a share of the long ones' text.
+    #[test]
+    fn deaths_of_long_filtered_values_take_their_text() {
+        let row = |n: u128| {
+            let title = match n < 2_000 {
+                true => format!("v{n:05}").repeat(2_000),
+                false => format!("v{n:05}"),
+            };
+            only_a_title(n, Some(&title))
+        };
+        left_after(3_000, row, |n| n < 2_000);
+    }
+
     /// Row `n` of "a" holding `title`, if any, and nothing else.
     fn only_a_title(n: u128, title: Option<&str>) -> Op {
         let Op::Upsert {
