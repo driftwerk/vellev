@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use vellev_storage::backups::Held;
 use vellev_storage::coordinator::{ClusterId, Lineage, Restore, ShipBase};
+use vellev_storage::format;
 use vellev_storage::link::{self, Before, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point};
 use vellev_storage::shipper::{Batch, Shipper};
@@ -368,4 +369,124 @@ async fn a_link_that_names_another_commit_before_it_is_refused() {
     // The newest unbroken is then the one before.
     let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
     assert_eq!(latest.position, LogPosition(5));
+}
+
+/// A store that records every key it is asked for, and can refuse the
+/// reads of the keys containing `refusing`, as a store that is failing
+/// would.
+#[derive(Debug)]
+struct Spy {
+    inner: Arc<dyn Blobs>,
+    asked: Mutex<Vec<String>>,
+    refusing: Mutex<Option<String>>,
+}
+
+impl Spy {
+    fn of(inner: &Arc<dyn Blobs>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: inner.clone(),
+            asked: Mutex::default(),
+            refusing: Mutex::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl Blobs for Spy {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.asked.lock().unwrap().push(key.to_string());
+        let refused = self.refusing.lock().unwrap().clone();
+        if refused.is_some_and(|refused| key.contains(&refused)) {
+            return Err(StorageError::Blob {
+                key: key.to_string(),
+                source: "connection reset".into(),
+            });
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn a_failing_store_is_an_error_not_an_older_point() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let spy = Spy::of(&backup);
+    *spy.refusing.lock().unwrap() = Some("00000000000000000006.link".into());
+    let store: Arc<dyn Blobs> = spy;
+    let refused = assemble(&store, &timeline, Point::Latest).await;
+    assert!(
+        matches!(refused, Err(StorageError::Blob { .. })),
+        "the newest could not be read: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stray_file_among_the_links_is_not_a_position_shipped() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let prefix = format!("{}links/", timeline.prefix());
+    for name in ["99.link", "+7.link", "00000000000000000099.link.bak"] {
+        backup
+            .put(&format!("{prefix}{name}"), Bytes::from_static(b"stray"))
+            .await
+            .unwrap();
+    }
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(assembled.position, LogPosition(6));
+    assert_eq!(assembled.newest_shipped, LogPosition(6));
+}
+
+#[tokio::test]
+async fn a_checkpoint_that_says_it_replays_from_far_below_is_refused_before_it_is_walked() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    // The checkpoint at 3 is made to say it replays a log from position 1.
+    let key = timeline.link(LogPosition(3));
+    let mut link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+    // And to follow a commit that was not shipped, as a link in the middle of
+    // a timeline does.
+    link.header.before = Some(Before {
+        position: LogPosition(2),
+        sum: Sum::of(b"two"),
+    });
+    let frame = link.frame.clone().expect("inline");
+    let format::Head::Manifest(mut manifest) =
+        format::decode_head(&link.header.key, &frame).unwrap()
+    else {
+        panic!("a checkpoint")
+    };
+    manifest.replay = vec!["a-log".into()];
+    manifest.replay_after = LogPosition(0);
+    let forged = format::encode(Kind::Manifest, &manifest).unwrap();
+    link.header.sum = link::Sum::of(&forged);
+    link.header.size = forged.len() as u64;
+    backup
+        .put(&key, link::encode(&link.header, Some(&forged)).unwrap())
+        .await
+        .unwrap();
+
+    let spy = Spy::of(&backup);
+    let store: Arc<dyn Blobs> = spy.clone();
+    let refused = assemble(&store, &timeline, Point::Position(LogPosition(3))).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let asked = spy.asked.lock().unwrap().clone();
+    assert!(
+        asked
+            .iter()
+            .all(|key| !key.ends_with("00000000000000000002.link")
+                && !key.ends_with("00000000000000000001.link")),
+        "no link below the checkpoint is fetched on its say-so: {asked:?}"
+    );
 }
