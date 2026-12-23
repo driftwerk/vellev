@@ -1,5 +1,7 @@
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
@@ -2869,9 +2871,13 @@ async fn embedding_server_down_for(down: &'static str) -> String {
 async fn a_holder_that_cannot_embed_gives_the_tenant_up_to_a_node_that_can() {
     let url = keyed_embedding_server("sk-right-0123456789abcdef").await;
     let cluster = Cluster::new();
-    let wrong = cluster
-        .serve_embedding_keyed(&url, "sk-wrong-0123456789abcdef")
-        .await;
+    // A fault met stands no longer than a second on this one.
+    let brief = vellev_embed::Settings {
+        keys: [(url.clone(), "sk-wrong-0123456789abcdef".to_string())].into(),
+        fault_stands: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let wrong = cluster.serve_embedding_with(&url, brief).await;
     let right = cluster
         .serve_embedding_keyed(&url, "sk-right-0123456789abcdef")
         .await;
@@ -2900,6 +2906,24 @@ async fn a_holder_that_cannot_embed_gives_the_tenant_up_to_a_node_that_can() {
         model_unavailable("setup")
     );
     assert_eq!(self::generation(&cluster).await, generation, "not taken");
+    let inserted = json!({ "changes": [{ "op": "insert", "collection": "notes", "id": id(3), "properties": { "title": "a red fox" } }] });
+    assert_eq!(
+        wrong.post("/v1/tenants/acme/changes", inserted).await,
+        model_unavailable("setup")
+    );
+    assert_eq!(
+        self::generation(&cluster).await,
+        generation,
+        "nor inserting"
+    );
+    // Nor once the fault no longer stands, so soon after giving it up.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let other = json!({ "properties": { "title": "a brown fox" } });
+    assert_eq!(
+        wrong.put(&object(2), other).await,
+        model_unavailable("setup")
+    );
+    assert_eq!(self::generation(&cluster).await, generation, "nor later");
     // Nothing of the refusal is kept: the same request is made by a node
     // that can, and from then on the unable one sends writes on to it.
     let (status, body) = write(&right, &named, &fox).await;

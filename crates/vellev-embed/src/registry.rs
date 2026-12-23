@@ -528,6 +528,18 @@ impl Embedders {
         shared.fault(self.settings.fault_stands)
     }
 
+    /// Whether this node met a lasting fault in embedding as `embedding`
+    /// says and has not embedded so since, or never runs the model.
+    pub fn lacking(&self, embedding: &Embedding) -> bool {
+        let run = match self.run(embedding) {
+            Ok(Some(run)) => run,
+            Ok(None) => return false,
+            Err(error) => return error.lasting().is_some(),
+        };
+        let shared = self.models.lock().expect("models lock").asked_for(&run);
+        shared.is_some_and(|shared| shared.lacking())
+    }
+
     /// How many models collections have asked this node for that it could
     /// not run, and has not run since.
     pub fn unusable_models(&self) -> usize {
