@@ -1,0 +1,85 @@
+name: Embedders
+
+# Does vellev's local bge-base give the vectors a text-embeddings-inference
+# server gives? Memories are stored by one and searched by the other, and a
+# stored vector is compared with a query's directly. Runs the same public
+# text (the SQuAD recall fixture, CC BY-SA 4.0, see
+# scripts/recall-fixture/ATTRIBUTION.md) through both and fails when the
+# cosines or the nearest neighbours differ by more than the limits in
+# crates/vellev-embed/examples/compare_embedders.rs. No memory content.
+on:
+  pull_request:
+    paths:
+      - 'crates/vellev-embed/**'
+      - 'crates/vellev-core/src/schema.rs'
+      - '.github/workflows/embedders.yml'
+  workflow_dispatch:
+    inputs:
+      documents:
+        description: Documents to embed with each (every 100th of the fixture's 118,609)
+        type: number
+        default: 1186
+      queries:
+        description: Queries to embed with each (of 500)
+        type: number
+        default: 200
+
+concurrency:
+  group: embedders-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  FIXTURE: fixture-recall-squad2-bge-base-v1
+  # The server the benchmark's models are served by, pinned.
+  TEI_IMAGE: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+
+jobs:
+  compare:
+    name: Local bge-base against TEI
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch the fixture and check it
+        run: |
+          mkdir -p "$RUNNER_TEMP/fixture"
+          cd "$RUNNER_TEMP/fixture"
+          gh release download "$FIXTURE" --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.zst' --pattern ATTRIBUTION.md
+          sha256sum --check --strict "$GITHUB_WORKSPACE/scripts/recall-fixture/SHA256SUMS"
+          zstd --decompress --rm -- *.zst
+      - name: Start TEI with bge-base
+        run: |
+          mkdir -p "$RUNNER_TEMP/tei"
+          docker run -d --name tei -p 127.0.0.1:8099:80 \
+            -v "$RUNNER_TEMP/tei:/data" "$TEI_IMAGE" --model-id BAAI/bge-base-en-v1.5
+          for i in $(seq 120); do
+            curl -sf http://127.0.0.1:8099/health >/dev/null && exit 0
+            test "$(docker inspect -f '{{.State.Running}}' tei)" = true || break
+            sleep 3
+          done
+          docker logs tei
+          echo "TEI did not become ready" >&2
+          exit 1
+      - run: cargo build --release --locked -p vellev-embed --example compare_embedders
+      - name: Compare
+        run: |
+          set -o pipefail
+          target/release/examples/compare_embedders \
+            "$RUNNER_TEMP/fixture/memories.jsonl" \
+            "$RUNNER_TEMP/fixture/queries.vectors.jsonl" \
+            http://127.0.0.1:8099 "$RUNNER_TEMP/embedders.md" \
+            "${{ inputs.documents || 1186 }}" "${{ inputs.queries || 200 }}" 100 \
+            "$RUNNER_TEMP/models"
+      - if: always()
+        run: cat "$RUNNER_TEMP/embedders.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - if: always()
+        run: docker rm -f tei || true
