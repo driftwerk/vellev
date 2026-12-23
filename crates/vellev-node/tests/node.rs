@@ -11946,3 +11946,66 @@ async fn a_tenant_nobody_holds_is_not_opened_to_be_flushed_and_is_counted_as_wai
     );
     assert_eq!(node.opens().writers, 0, "never opened to be flushed");
 }
+
+#[tokio::test]
+async fn lag_is_not_told_while_shipping_is_paused_by_an_older_node() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = shipping_node(&cluster, backup.clone(), true);
+    written_acme(&node).await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    assert_eq!(node.shipping_report().lag, Some(Duration::ZERO));
+    let old = vellev_core::NodeId::generate("old");
+    cluster
+        .coordinator
+        .announce(
+            &old,
+            Versions {
+                format: 1,
+                protocol: 1,
+            },
+        )
+        .await
+        .unwrap();
+    node.ship_due().await.unwrap();
+    assert_eq!(
+        node.shipping_report().lag,
+        None,
+        "a paused node says nothing, not what it last said"
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_run_still_counts_in_the_lag() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = shipping_node(&cluster, backup.clone(), true);
+    let acme = written_acme(&node).await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    let base = shipping.base.unwrap().position;
+    acme.write(vec![note(2, "owl", None)]).await.unwrap();
+    cluster.clock.advance(Duration::from_secs(40));
+    cluster
+        .coordinator
+        .stall_shipping(
+            &acme_key(),
+            shipping.incarnation,
+            base,
+            shipping.shipped,
+            shipping.shipped,
+            "fork",
+        )
+        .await
+        .unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let report = node.shipping_report();
+    assert_eq!(report.stalled, 1, "{report:?}");
+    assert!(
+        report.lag.is_some_and(|lag| lag >= Duration::from_secs(40)),
+        "a stalled run's commits wait: {report:?}"
+    );
+}

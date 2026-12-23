@@ -38,6 +38,8 @@ const BATCH: usize = 100;
 /// How many batches one partition is shipped in a sweep, so that one tenant
 /// that writes faster than it ships does not keep the others waiting.
 const BATCHES: usize = 10;
+/// How long a flush to begin shipping may take before the sweep goes on.
+const FLUSH_WITHIN: Duration = Duration::from_secs(60);
 /// How many partitions a sweep reads at a time.
 const PAGE: usize = 256;
 
@@ -60,6 +62,10 @@ pub struct ShippingReport {
     /// How many runs this node has stopped shipping for reasons of its own
     /// node's (its store, how it is set up), as of the last sweep.
     pub stopped: u64,
+    /// How long the commit that has waited longest, of the runs stalled as of
+    /// the last beginning sweep, had waited then: they are not shipped, so
+    /// their commits only wait.
+    pub stalled_lag: Duration,
     /// How many batches failed, since the node started.
     pub failed: u64,
 }
@@ -188,9 +194,20 @@ impl Inner {
 
     async fn ship_due(&self) -> Result<()> {
         if !self.may_ship().await? {
+            // Paused: the lag it last had is not what it is now.
+            self.shipping.report.lock().expect("shipping report").lag = None;
             return Ok(());
         }
+        let result = self.ship_sweep().await;
+        if result.is_err() {
+            self.shipping.report.lock().expect("shipping report").lag = None;
+        }
+        result
+    }
+
+    async fn ship_sweep(&self) -> Result<()> {
         let (mut lag, mut behind, mut stopped) = (Duration::ZERO, 0u64, 0u64);
+        let mut unknown = false;
         let mut after: Option<PartitionKey> = None;
         loop {
             let page = self.coordinator.unshipped(after.as_ref(), PAGE).await?;
@@ -209,9 +226,18 @@ impl Inner {
                         tracing::warn!(partition = %run.key, %error, "could not ship");
                     }
                 }
-                if let Some(waited) = self.waited(&run.key, run.incarnation).await {
-                    behind += 1;
-                    lag = lag.max(waited);
+                match self.waited(&run.key, run.incarnation).await {
+                    Ok(Some(waited)) => {
+                        behind += 1;
+                        lag = lag.max(waited);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        // Not told as nothing waiting.
+                        unknown = true;
+                        self.shipping.report.lock().expect("shipping report").failed += 1;
+                        tracing::warn!(partition = %run.key, %error, "could not tell how long commits waited");
+                    }
                 }
             }
             match page.last() {
@@ -220,7 +246,7 @@ impl Inner {
             }
         }
         let mut report = self.shipping.report.lock().expect("shipping report");
-        report.lag = Some(lag);
+        report.lag = (!unknown).then_some(lag.max(report.stalled_lag));
         report.behind = behind;
         report.stopped = stopped;
         Ok(())
@@ -254,12 +280,18 @@ impl Inner {
 
     /// How long the first commit of `key` not yet shipped has waited, if
     /// any has.
-    async fn waited(&self, key: &PartitionKey, incarnation: Incarnation) -> Option<Duration> {
-        let shipping = self.coordinator.shipping(key).await.ok()?;
+    async fn waited(
+        &self,
+        key: &PartitionKey,
+        incarnation: Incarnation,
+    ) -> Result<Option<Duration>> {
+        let shipping = self.coordinator.shipping(key).await?;
         if shipping.incarnation != incarnation {
-            return None;
+            return Ok(None);
         }
-        let base = shipping.base?;
+        let Some(base) = shipping.base else {
+            return Ok(None);
+        };
         let after = shipping
             .shipped
             .unwrap_or(vellev_storage::coordinator::LogPosition(
@@ -268,21 +300,20 @@ impl Inner {
         let next = self
             .coordinator
             .commits_after(key, incarnation, after, 1)
-            .await
-            .ok()?;
-        let at = next.first()?.at;
-        Some(
-            (self.settings.clock.now() - at)
+            .await?;
+        Ok(next.first().map(|next| {
+            (self.settings.clock.now() - next.at)
                 .to_std()
-                .unwrap_or_default(),
-        )
+                .unwrap_or_default()
+        }))
     }
 
     async fn begin_shipping(&self) -> Result<()> {
         if !self.may_ship().await? {
             return Ok(());
         }
-        let (mut waiting, mut stalled) = (0u64, 0u64);
+        let (mut waiting, mut stalled, mut stalled_lag) = (0u64, 0u64, Duration::ZERO);
+        let mut seen = std::collections::HashSet::new();
         let mut after: Option<PartitionKey> = None;
         loop {
             let page = self.coordinator.partitions(after.as_ref(), PAGE).await?;
@@ -293,11 +324,16 @@ impl Inner {
                 if !self.settings.served.serves(&key.tenant) {
                     continue;
                 }
+                seen.insert(key.clone());
                 match self.begin_one(key).await {
                     Ok(Begun::Waiting) => waiting += 1,
-                    Ok(Begun::Stalled) => stalled += 1,
+                    Ok(Begun::Stalled(waited)) => {
+                        stalled += 1;
+                        stalled_lag = stalled_lag.max(waited);
+                    }
                     Ok(Begun::Fine) => {}
                     Err(error) => {
+                        self.shipping.report.lock().expect("shipping report").failed += 1;
                         tracing::warn!(partition = %key, %error, "could not begin shipping")
                     }
                 }
@@ -310,6 +346,14 @@ impl Inner {
         let mut report = self.shipping.report.lock().expect("shipping report");
         report.waiting_for_flush = waiting;
         report.stalled = stalled;
+        report.stalled_lag = stalled_lag;
+        drop(report);
+        // Shippers of partitions that are gone, or no longer served, go.
+        self.shipping
+            .shippers
+            .lock()
+            .expect("shippers")
+            .retain(|key, _| seen.contains(key));
         Ok(())
     }
 
@@ -323,7 +367,8 @@ impl Inner {
         }
         let shipping = self.coordinator.shipping(key).await?;
         if shipping.stalled.is_some() {
-            return Ok(Begun::Stalled);
+            let waited = self.waited(key, committed.incarnation).await?;
+            return Ok(Begun::Stalled(waited.unwrap_or_default()));
         }
         if shipping.base.is_some() {
             return Ok(Begun::Fine);
@@ -344,9 +389,19 @@ impl Inner {
                     .and_then(|opening| opening.get().cloned());
                 match open {
                     Some(tenant) => {
-                        tenant.flush().await?;
-                        shipper.begin(committed.incarnation).await?;
-                        Ok(Begun::Fine)
+                        // Bounded, so that one that hangs does not hold up
+                        // the shipping of every other tenant.
+                        match tokio::time::timeout(FLUSH_WITHIN, tenant.flush()).await {
+                            Ok(flushed) => flushed?,
+                            Err(_) => {
+                                tracing::warn!(partition = %key, "a flush to begin shipping is taking long; going on");
+                                return Ok(Begun::Waiting);
+                            }
+                        };
+                        match shipper.begin(committed.incarnation).await? {
+                            Begin::NeedsFlush => Ok(Begun::Waiting),
+                            _ => Ok(Begun::Fine),
+                        }
                     }
                     None => Ok(Begun::Waiting),
                 }
@@ -363,5 +418,5 @@ enum Shipped {
 enum Begun {
     Fine,
     Waiting,
-    Stalled,
+    Stalled(Duration),
 }
