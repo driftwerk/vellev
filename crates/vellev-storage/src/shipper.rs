@@ -65,7 +65,8 @@ use sha2::{Digest, Sha256};
 
 use crate::blobs::{Blobs, Created, Layout};
 use crate::coordinator::{
-    ClusterId, Coordinator, Incarnation, Lineage, LogPosition, PartitionKey, RestorePoint, ShipBase,
+    ClusterId, Coordinator, CoordinatorError, Incarnation, Lineage, LogPosition, PartitionKey,
+    RestorePoint, ShipBase,
 };
 use crate::format::{decode_head, Framed, Head as Stored, Kind, Manifest};
 use crate::link::{self, Before, Body, Head, Header, Needed, Sum, Timeline, Unlinkable};
@@ -292,6 +293,37 @@ pub enum Batch {
     },
 }
 
+/// What beginning shipping a partition came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Begin {
+    /// Nothing was done, and why.
+    Idle(Idle),
+    /// A base was already recorded: ship from it.
+    Already(ShipBase),
+    /// The base now recorded, held and chosen by this call.
+    Based(ShipBase),
+    /// No checkpoint can start a run: the rows are held, and the tenant
+    /// is to be flushed once, by whoever holds it, and shipping begun
+    /// again.
+    NeedsFlush,
+}
+
+/// How many times beginning is tried again when the coordinator says what
+/// it named is stale.
+const BEGIN_TRIES: usize = 3;
+
+/// How many commit rows are read at a time to find the checkpoints.
+const BEGIN_ROWS: usize = 1_000;
+
+/// The position a run based on `manifest` starts at: the first log it
+/// replays, or itself if it replays none.
+pub fn replay_start(manifest: &Manifest) -> LogPosition {
+    match manifest.replay.is_empty() {
+        true => manifest.position,
+        false => LogPosition(manifest.replay_after.0 + 1),
+    }
+}
+
 /// Ships one partition's history to the backup store.
 #[derive(Debug, Clone)]
 pub struct Shipper {
@@ -365,6 +397,157 @@ impl Shipper {
             incarnation,
             partition: self.key.partition,
         }
+    }
+
+    /// Begin shipping the partition's incarnation `incarnation`: hold its
+    /// rows, then choose and record the base a run ships from (bootstrap
+    /// note A, and L). Safe to call again and from several nodes: a base
+    /// already recorded is returned, whoever recorded it, and that is the
+    /// one to ship from.
+    ///
+    /// The hold is taken first, at the newest checkpoint found by walking
+    /// the committed head in the primary, or at none if there is none. A
+    /// base is then the replay start of the newest checkpoint at or above
+    /// the hold's floor whose manifest is there: one whose manifest is
+    /// missing is skipped for the one before (a clean deleted it); any
+    /// other failure to read one ends the attempt, with no base recorded.
+    /// With no checkpoint to base on, [`Begin::NeedsFlush`]: the holder
+    /// flushes once, and begins again.
+    pub async fn begin(&self, incarnation: Incarnation) -> Result<Begin> {
+        let mut refused = None;
+        for _ in 0..BEGIN_TRIES {
+            let shipping = self.coordinator.shipping(&self.key).await?;
+            if shipping.incarnation != incarnation {
+                return Ok(Begin::Idle(Idle::OtherIncarnation));
+            }
+            if let Some(base) = shipping.base {
+                return Ok(Begin::Already(base));
+            }
+            let (floor, cap) = match shipping.hold_from.zip(shipping.cap) {
+                Some(held) => held,
+                None => {
+                    let cap = self.newest_checkpoint(incarnation).await?;
+                    let cap = cap.unwrap_or(LogPosition(0));
+                    match self
+                        .coordinator
+                        .hold_for_shipping(&self.key, incarnation, cap)
+                        .await
+                    {
+                        Ok(held) => match held.hold_from.zip(held.cap) {
+                            Some(held) => held,
+                            None => continue,
+                        },
+                        Err(error @ CoordinatorError::StaleShipping { .. }) => {
+                            refused = Some(error);
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            };
+            let Some(base) = self.choose_base(incarnation, floor, cap).await? else {
+                return Ok(Begin::NeedsFlush);
+            };
+            match self
+                .coordinator
+                .record_base(&self.key, incarnation, &base)
+                .await
+            {
+                Ok(recorded) => return Ok(Begin::Based(recorded.base.unwrap_or(base))),
+                Err(error @ CoordinatorError::StaleShipping { .. }) => refused = Some(error),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(refused.map(StorageError::from).unwrap_or_else(|| {
+            StorageError::corrupt(&self.key.to_string(), "shipping was not begun")
+        }))
+    }
+
+    /// The position of the newest checkpoint at or below the committed
+    /// head, found by walking back from the head in the primary, a log at
+    /// a time; none if there is none.
+    async fn newest_checkpoint(&self, incarnation: Incarnation) -> Result<Option<LogPosition>> {
+        let Some(committed) = self.coordinator.committed(&self.key).await? else {
+            return Ok(None);
+        };
+        if committed.incarnation != incarnation {
+            return Ok(None);
+        }
+        let mut cursor = committed.manifest.map(|head| head.0);
+        let mut expected = committed.log_position;
+        while let Some(key) = cursor {
+            match decode_head(&key, &self.primary.get(&key).await?)? {
+                Stored::Manifest(manifest) => return Ok(Some(manifest.position)),
+                Stored::Log(log) => {
+                    if log.position != expected || expected.0 == 0 {
+                        return Err(StorageError::corrupt(&key, "not at the position committed"));
+                    }
+                    expected = LogPosition(expected.0 - 1);
+                    cursor = log.prev;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The base of the newest checkpoint at or above `cap` the run can
+    /// start from, if any.
+    async fn choose_base(
+        &self,
+        incarnation: Incarnation,
+        floor: LogPosition,
+        cap: LogPosition,
+    ) -> Result<Option<ShipBase>> {
+        // The checkpoints among the rows kept, oldest first as the rows
+        // come; the key's own directory says which are manifests, and each
+        // is decoded before it is used.
+        let mut checkpoints = Vec::new();
+        let mut after = LogPosition(floor.0.saturating_sub(1));
+        loop {
+            let rows = self
+                .coordinator
+                .commits_after(&self.key, incarnation, after, BEGIN_ROWS)
+                .await?;
+            let Some(last) = rows.last().map(|row| row.position) else {
+                break;
+            };
+            // None below the cap, which a base may not be below.
+            checkpoints.extend(
+                rows.into_iter()
+                    .filter(|row| row.position >= cap && row.head.0.contains("/manifest/")),
+            );
+            after = last;
+        }
+        for row in checkpoints.into_iter().rev() {
+            let bytes = match self.primary.get(&row.head.0).await {
+                Ok(bytes) => bytes,
+                Err(StorageError::Missing { .. }) => continue,
+                Err(error) => return Err(error),
+            };
+            let Stored::Manifest(manifest) = decode_head(&row.head.0, &bytes)? else {
+                return Err(StorageError::corrupt(
+                    &row.head.0,
+                    "a log where a checkpoint was",
+                ));
+            };
+            if manifest.position != row.position {
+                return Err(StorageError::corrupt(
+                    &row.head.0,
+                    "not at the position committed",
+                ));
+            }
+            let start = replay_start(&manifest);
+            if start < floor {
+                // Nothing older starts higher: the rows from here are gone.
+                return Ok(None);
+            }
+            return Ok(Some(ShipBase {
+                position: start,
+                checkpoint: row.head,
+                checkpoint_at: row.position,
+            }));
+        }
+        Ok(None)
     }
 
     /// Ship up to `limit` commits of the partition's incarnation
