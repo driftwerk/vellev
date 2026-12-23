@@ -273,6 +273,28 @@ async fn a_search_says_whether_a_layer_shortlisted_the_rows_it_scored() {
     });
 }
 
+/// The memtable ranks its rows by their codes once there are enough of
+/// them: that is a shortlist too, and what a search of a partition not yet
+/// flushed does.
+#[tokio::test]
+async fn a_memtable_that_ranks_by_its_codes_counts_as_shortlisting() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    let mut random = Random(3);
+    let mut batch = vec![create(NOTES)];
+    for object in 1..=4_500u128 {
+        let vector = random.vector(2);
+        batch.push(note(object, "fox", 0, Some([vector[0], vector[1]])));
+    }
+    writer.commit(batch).await.unwrap();
+    writer.partition().read(|state| {
+        let work = searched(state, &Query::nearest(&EAST, 10));
+        assert_eq!(work.exact_segments, 0, "nothing flushed: {work:?}");
+        assert!(work.coded_memtable > 0, "{work:?}");
+        assert_eq!(work.shortlisted, 1, "{work:?}");
+    });
+}
+
 #[tokio::test]
 async fn the_keyword_leg_counts_each_posting_it_reads_exactly() {
     let (_cluster, writer) = notes().await;

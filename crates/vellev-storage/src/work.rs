@@ -35,8 +35,9 @@ pub struct Work {
     pub split_parts: u64,
     /// How many layers a vector search let their index or their codes cut
     /// the rows to score down to a shortlist. Where it is 0, every allowed
-    /// live row of every layer was scored exactly, and the answer is the
-    /// exact one.
+    /// live row of every layer was scored exactly, and the vector search's
+    /// answer is the exact one (a hybrid search's is that of its vector leg,
+    /// fused with the keyword leg's).
     pub shortlisted: u64,
 }
 

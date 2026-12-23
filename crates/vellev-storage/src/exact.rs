@@ -81,6 +81,7 @@ impl ExactScan {
         self.examined
     }
 
+    /// Whether [`State::exact_step`] has said the scan is done.
     pub fn is_done(&self) -> bool {
         self.done
     }
@@ -121,7 +122,16 @@ impl State {
     /// the layer. True once every row has been looked at.
     ///
     /// `scan` must be stepped against the state it began on: the same
-    /// layers, in the same order.
+    /// layers, in the same order. Stepped against another it does not panic
+    /// but is wrong: a layer taken for another, rows read twice or not at
+    /// all. Whoever steps it reads the partition's position and layer
+    /// generation in the same look at the state as each step
+    /// ([`crate::Partition::read_layers`]) and drops the scan if either is
+    /// not what it was when the scan began. Any commit moves the position,
+    /// so a partition written continuously rarely lets a scan finish.
+    ///
+    /// The step that looks at the last row says false if its budget ended
+    /// with it; the next, which looks at nothing, says true.
     pub fn exact_step(&self, scan: &mut ExactScan, max_bytes: usize) -> bool {
         if scan.done {
             return true;

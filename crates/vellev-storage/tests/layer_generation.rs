@@ -81,10 +81,13 @@ async fn a_merge_changes_the_generation_though_not_the_position() {
 }
 
 /// What a reader holding the lock is shown is one state: a generation and
-/// a position that go together. A writer changing both cannot be seen
-/// half done.
+/// the layers that go with it. A generation counted outside the lock, or
+/// ahead of the change it counts, would be seen with the layers of the
+/// generation before it. Segments are the layers a flush changes: each
+/// generation is only ever seen with one list of them, however many times
+/// it is looked at, while writers flush.
 #[tokio::test]
-async fn the_generation_and_the_position_are_read_together() {
+async fn a_generation_is_only_ever_seen_with_the_layers_it_counts() {
     let cluster = Cluster::new().await;
     let writer = cluster.writer().await;
     writer
@@ -95,26 +98,63 @@ async fn the_generation_and_the_position_are_read_together() {
     let watcher = {
         let (partition, stop) = (writer.partition().clone(), stop.clone());
         std::thread::spawn(move || {
-            let mut last = (partition.read(State::position), 0u64);
-            let mut changes = 0;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let now = partition.read_layers(|state, generation| (state.position(), generation));
-                assert!(now.0 >= last.0 && now.1 >= last.1, "{last:?} then {now:?}");
-                if now != last {
-                    changes += 1;
-                }
-                last = now;
+            let mut seen: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+            let mut looks = 0u64;
+            // At least a hundred looks, and until the writer is done.
+            while looks < 100 || !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let (generation, segments) = partition.read_layers(|state, generation| {
+                    (
+                        generation,
+                        state
+                            .segments()
+                            .map(|meta| meta.key.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                });
+                let kept = seen.entry(generation).or_insert_with(|| segments.clone());
+                assert_eq!(*kept, segments, "generation {generation}");
+                looks += 1;
+                std::thread::yield_now();
             }
-            changes
+            seen
         })
     };
-    for n in 2..20u8 {
-        writer.commit(vec![upsert("notes", n, 1)]).await.unwrap();
-        if n % 4 == 0 {
-            writer.flush().await.unwrap();
+    for round in 0..6u8 {
+        for n in 0..5u8 {
+            writer
+                .commit(vec![upsert("notes", 2 + round * 5 + n, 1)])
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
+        writer.flush().await.unwrap();
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(watcher.join().unwrap() > 0);
+    let seen = watcher.join().unwrap();
+    assert!(seen.len() >= 2, "{} generations seen", seen.len());
+    let counts: Vec<usize> = seen.values().map(Vec::len).collect();
+    assert!(
+        counts.windows(2).all(|pair| pair[0] <= pair[1]),
+        "segments only accumulate here: {counts:?}"
+    );
+}
+
+/// A flush with nothing to flush, or any other change that leaves the
+/// layers as they were, may still count: a count that changes more than it
+/// must is safe for a scan, which only drops itself.
+#[tokio::test]
+async fn a_generation_never_goes_back() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![create("notes"), upsert("notes", 1, 1)])
+        .await
+        .unwrap();
+    let mut last = 0;
+    for _ in 0..3 {
+        writer.flush().await.unwrap();
+        let (_, now) = generation(&writer);
+        assert!(now >= last);
+        last = now;
+    }
 }
