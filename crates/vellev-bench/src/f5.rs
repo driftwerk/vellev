@@ -25,6 +25,9 @@ pub const GATE: f64 = 1.25;
 /// Objects a writer puts in one request.
 const WRITE_BATCH: usize = 8;
 
+/// The longest the writers are given to have their first batches embedded.
+const PRIME_WITHIN: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// How much over its idle p99 a loaded p99 is.
 pub fn ratio(idle_p99: f64, loaded_p99: f64) -> f64 {
     loaded_p99 / idle_p99
@@ -48,8 +51,10 @@ pub struct Row {
     pub bursts: usize,
     pub refused: u64,
     pub asked: u64,
-    /// Objects the writers put, over every repetition: none with writers is
-    /// a node that did not embed, and no result.
+    /// Objects the writers had embedded while the bursts were asked, which
+    /// may be none of a burst shorter than a batch: the node was embedding
+    /// all the same, a batch always in flight (the phase begins only once
+    /// every writer has had one embedded).
     pub written: u64,
     pub p50_ms: Repeated,
     pub p99_ms: Repeated,
@@ -88,15 +93,16 @@ async fn phase(
 ) -> Result<Row> {
     let Shape { size, count, reps } = shape;
     let stop = Arc::new(AtomicBool::new(false));
-    let written = Arc::new(AtomicU64::new(0));
+    // Batches written and embedded, over the whole phase.
+    let done = Arc::new(AtomicU64::new(0));
     let texts: Arc<Vec<String>> =
         Arc::new(queries.iter().map(|query| query.text.clone()).collect());
     let tasks: Vec<_> = (0..writers)
         .map(|_| {
-            let (engine, stop, written, texts, ids) = (
+            let (engine, stop, done, texts, ids) = (
                 engine.clone(),
                 stop.clone(),
-                written.clone(),
+                done.clone(),
                 texts.clone(),
                 ids.clone(),
             );
@@ -113,18 +119,33 @@ async fn phase(
                         })
                         .collect();
                     engine.write_memories(&batch).await?;
-                    // Only what was embedded while the bursts were asked
-                    // counts: a batch that came back after the last burst
-                    // loaded nothing that was measured.
-                    if !stop.load(Ordering::Relaxed) {
-                        written.fetch_add(batch.len() as u64, Ordering::Relaxed);
-                    }
+                    done.fetch_add(batch.len() as u64, Ordering::Relaxed);
                 }
                 eyre::Ok(())
             })
         })
         .collect();
-    let burst = hybrid_burst(engine.as_ref(), queries, size, count, reps).await;
+    // The bursts begin once every writer has had a batch embedded: from
+    // then each has the next in flight back to back, so the node embeds
+    // throughout, whatever the length of the bursts. A writer that failed
+    // before that ends the wait, and its error is the phase's.
+    let primed = Instant::now();
+    while done.load(Ordering::Relaxed) < (writers * WRITE_BATCH) as u64
+        && !tasks.iter().any(|task| task.is_finished())
+    {
+        ensure!(
+            primed.elapsed() < PRIME_WITHIN,
+            "{label}, bursts of {size}: no writer had a batch embedded within {PRIME_WITHIN:?}: the node is not embedding, and the numbers would be idle ones"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let before = done.load(Ordering::Relaxed);
+    let burst = if tasks.iter().any(|task| task.is_finished()) && writers > 0 {
+        Err(eyre::eyre!("a writer stopped before the bursts began"))
+    } else {
+        hybrid_burst(engine.as_ref(), queries, size, count, reps).await
+    };
+    let written = done.load(Ordering::Relaxed) - before;
     stop.store(true, Ordering::Relaxed);
     // Every writer is waited for, whatever happened to the others and to
     // the bursts, and the bursts' error comes first.
@@ -136,17 +157,12 @@ async fn phase(
             Err(error) => writer_errors.push(format!("a writer panicked: {error}")),
         }
     }
-    let (burst, refused, asked) = burst.wrap_err_with(|| format!("{label}, bursts of {size}"))?;
     ensure!(
         writer_errors.is_empty(),
         "{label}, bursts of {size}: {}",
         writer_errors.join("; ")
     );
-    let written = written.load(Ordering::Relaxed);
-    ensure!(
-        writers == 0 || written > 0,
-        "{label}, bursts of {size}: the writers embedded nothing while the bursts were asked, and the numbers would be idle ones"
-    );
+    let (burst, refused, asked) = burst.wrap_err_with(|| format!("{label}, bursts of {size}"))?;
     Ok(Row {
         label: label.into(),
         size,
