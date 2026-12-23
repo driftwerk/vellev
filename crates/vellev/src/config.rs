@@ -19,6 +19,7 @@ use crate::server::Limits;
 use object_store::aws::AmazonS3ConfigKey;
 use object_store::{BackoffConfig, ClientConfigKey, RetryConfig};
 use vellev_storage::blobs::{Blobs, CachedBlobs, ObjectBlobs};
+use vellev_storage::budget::CacheMax;
 use vellev_storage::coordinator::{Bounded, PostgresCoordinator};
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
 use vellev_storage::{Disk, Transfers};
@@ -51,6 +52,21 @@ pub struct Config {
     /// in place from it; a node without one holds every vector in memory.
     #[arg(long, env = "VELLEV_CACHE_DIR")]
     pub cache_dir: Option<PathBuf>,
+    /// The most the cache directory may take: bytes (`1073741824`), a size
+    /// with a unit (`64GiB`, `500MB`) or a share of the size of the disk the
+    /// directory is on (`50%`, the default). Once it is reached the files
+    /// read least recently are deleted, unless a search is using them, and a
+    /// file there is no room for is not copied: it is read from the store
+    /// each time. There is no "unlimited". Merges' spills, files lent for
+    /// want of room and files a search holds open after their names are
+    /// gone count inside the limit though they are never deleted, so a
+    /// large merge leaves the cache less room. Set it below what the disk
+    /// can spare.
+    /// The node does not start where the directory's file system has no
+    /// file locks (NFS, some FUSE mounts), as it could not tell which files
+    /// are in use. Applies only with `--cache-dir`.
+    #[arg(long, env = "VELLEV_CACHE_MAX", default_value = "50%", value_parser = parse_cache_max)]
+    pub cache_max: CacheMax,
     /// The public keys whose identity tokens are trusted, as KID=X separated
     /// by commas, X being the Ed25519 key in unpadded base64url as a JWK's
     /// `x` holds it. A read of a collection with an access rule made with a
@@ -662,6 +678,38 @@ impl Config {
         Ok((limits, store(&self.store, self.store_client())?))
     }
 
+    /// The cache directory holds the cache and nothing else: its size limit
+    /// deletes files in it, and what the node keeps elsewhere (the models, a
+    /// `file://` store, a backup store) must not be among them (DW-986).
+    fn cache_is_alone(
+        &self,
+        dir: &std::path::Path,
+        hf_home: Option<&std::path::Path>,
+    ) -> Result<()> {
+        let inside = |kept: &std::path::Path| resolved(kept).starts_with(resolved(dir));
+        let stores = [Some(self.store.as_str()), self.backup_store.as_deref()];
+        let files = stores
+            .into_iter()
+            .flatten()
+            .filter_map(|url| url.strip_prefix("file://"))
+            .map(std::path::Path::new);
+        let named = [("VELLEV_MODEL_DIR", self.model_dir.as_path())]
+            .into_iter()
+            .chain(hf_home.map(|path| ("HF_HOME", path)))
+            .chain(files.map(|path| ("a file:// store", path)));
+        for (what, path) in named {
+            if inside(path) {
+                bail!(
+                    "{what} ({}) is inside VELLEV_CACHE_DIR ({}), and the cache's size limit \
+                     deletes files there: put VELLEV_CACHE_DIR in a directory of its own",
+                    path.display(),
+                    dir.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The disk the cache directory is on: the one every store shares,
     /// reading and writing as many whole large files at once as is set.
     fn cache_disk(&self) -> Result<Disk> {
@@ -682,7 +730,17 @@ impl Config {
                 .wrap_err("connecting to Postgres")?;
         let blobs: Arc<dyn Blobs> = Arc::new(store);
         let blobs = match &self.cache_dir {
-            Some(dir) => Arc::new(CachedBlobs::open(blobs, dir).await.on(self.cache_disk()?)),
+            Some(dir) => {
+                self.cache_is_alone(
+                    dir,
+                    std::env::var_os("HF_HOME").map(PathBuf::from).as_deref(),
+                )?;
+                let cached = CachedBlobs::open(blobs, dir).await.on(self.cache_disk()?);
+                let cached = cached
+                    .limited_to(self.cache_max)
+                    .map_err(|error| eyre!("VELLEV_CACHE_MAX: {error}"))?;
+                Arc::new(cached)
+            }
             None => blobs,
         };
         let embedders = Embedders::new(self.embedding()?);
@@ -867,6 +925,38 @@ fn hard_line_percent(given: &str) -> Result<u8, String> {
     }
 }
 
+/// `path` made absolute and with every link in the part of it that exists
+/// followed, though the rest, not made yet on a first start, is not: so that
+/// what is to lie inside a directory is found to, by whichever name.
+fn resolved(path: &std::path::Path) -> PathBuf {
+    let absolute = match path.is_absolute() {
+        true => path.to_path_buf(),
+        false => std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path)),
+    };
+    let mut rest = Vec::new();
+    let mut here = absolute.as_path();
+    loop {
+        if let Ok(found) = here.canonicalize() {
+            return rest
+                .iter()
+                .rev()
+                .fold(found, |found, part| found.join(part));
+        }
+        match (here.parent(), here.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                here = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+/// `--cache-max` as clap reads it.
+fn parse_cache_max(text: &str) -> std::result::Result<CacheMax, String> {
+    CacheMax::parse(text)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use clap::Parser;
@@ -877,6 +967,79 @@ pub(crate) mod tests {
     struct Parsed {
         #[command(flatten)]
         config: Config,
+    }
+
+    /// The cache's size limit deletes in its directory: what the node keeps
+    /// there for other reasons stops it starting.
+    #[test]
+    fn a_cache_directory_that_holds_the_models_or_a_store_stops_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let inside = cache.join("models");
+        let alone = config(&["--model-dir", dir.path().join("models").to_str().unwrap()]);
+        assert!(alone.cache_is_alone(&cache, None).is_ok());
+        let nested = config(&["--model-dir", inside.to_str().unwrap()]);
+        let said = nested.cache_is_alone(&cache, None).unwrap_err().to_string();
+        assert!(
+            said.contains("VELLEV_MODEL_DIR") && said.contains("directory of its own"),
+            "{said}"
+        );
+        let store = format!("file://{}", cache.join("store").display());
+        let mut with_store = config(&[]);
+        with_store.store = store;
+        assert!(with_store.cache_is_alone(&cache, None).is_err());
+        // The image's layout (Dockerfile): the cache and the models are
+        // siblings, and a file store in the cache directory, as CI's
+        // container once had, is refused while one beside it is not.
+        let image_cache = std::path::Path::new("/var/lib/vellev/cache");
+        let mut in_image = config(&["--model-dir", "/var/lib/vellev/models"]);
+        in_image.store = "file:///var/lib/vellev/cache/store".into();
+        assert!(in_image.cache_is_alone(image_cache, None).is_err());
+        in_image.store = "file:///var/lib/vellev/store".into();
+        assert!(in_image.cache_is_alone(image_cache, None).is_ok());
+        // The models are kept under HF_HOME when it is set.
+        let hf = config(&[]).cache_is_alone(&cache, Some(&cache.join("hf")));
+        assert!(hf.unwrap_err().to_string().contains("HF_HOME"));
+        // And a cache directory not made yet is compared as it will be.
+        let relative = std::path::Path::new("not-made-yet-cache");
+        let under = std::env::current_dir()
+            .unwrap()
+            .join(relative)
+            .join("models");
+        let nested = config(&["--model-dir", under.to_str().unwrap()]);
+        assert!(nested.cache_is_alone(relative, None).is_err());
+    }
+
+    /// The cache is bounded by default, to half of the disk it is on, and
+    /// the setting takes bytes, a size or a share; it is never unbounded
+    /// (DW-986).
+    #[test]
+    fn the_cache_is_bounded_to_half_its_disk_unless_set_and_never_unbounded() {
+        use vellev_storage::budget::CacheMax;
+        assert_eq!(config(&[]).cache_max, CacheMax::Share(50.0));
+        assert_eq!(
+            config(&["--cache-max", "64GiB"]).cache_max,
+            CacheMax::Bytes(64 << 30)
+        );
+        assert_eq!(
+            config(&["--cache-max", "10%"]).cache_max,
+            CacheMax::Share(10.0)
+        );
+        for wrong in ["unlimited", "0", "0%", "150%", ""] {
+            let said = Parsed::try_parse_from([
+                "vellev",
+                "--database-url",
+                "postgres://db",
+                "--store",
+                "memory://",
+                "--cache-max",
+                wrong,
+            ])
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+            assert!(said.contains("not a size for the cache"), "{wrong}: {said}");
+        }
     }
 
     #[test]
@@ -1458,6 +1621,22 @@ pub(crate) mod tests {
         assert_eq!(line(&[]), Some(850_000));
         assert_eq!(line(&["--memory-hard-line-percent", "60"]), Some(600_000));
         assert_eq!(line(&["--memory-hard-line-percent", "0"]), None);
+    }
+
+    #[test]
+    fn the_settings_a_backup_every_fifteen_minutes_is_run_at_are_accepted() {
+        let settings = config(&[
+            "--backup-every-secs",
+            "900",
+            "--backup-claim-secs",
+            "660",
+            "--backup-tiers",
+            "86400:0,604800:3600,3024000:86400",
+        ])
+        .settings(NodeId::generate("node"), None)
+        .unwrap();
+        assert_eq!(settings.backup_tiers.len(), 3);
+        assert_eq!(settings.backup_claim, Duration::from_secs(660));
     }
 
     #[test]

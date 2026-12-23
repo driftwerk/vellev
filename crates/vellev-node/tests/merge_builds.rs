@@ -1786,9 +1786,13 @@ async fn a_flush_first_that_fails_counts_as_a_flush_that_failed() {
         node.flushing().failed == 1
     })
     .await;
-    until(30, "the merge never flushed its rows along", || {
-        held.read(State::unflushed) == 0
-    })
+    // The rows a flush takes are out of memory a moment before it is noted
+    // as gone through, which ends the backoff.
+    until(
+        30,
+        "no flush went through after the one that failed",
+        || held.read(State::unflushed) == 0 && held.flushes_failing() == 0,
+    )
     .await;
     assert_eq!(node.flushing().failed, 1);
     assert_eq!(held.flushes_failing(), 0, "the flush along is no flush");

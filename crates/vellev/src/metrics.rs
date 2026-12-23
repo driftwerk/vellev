@@ -714,7 +714,7 @@ impl Collector for Counted {
             for (name, help, value) in seen.held.into_iter().flat_map(|held| [
                 (
                     "cache_bytes",
-                    "Bytes of the finished files in the cache directory (not those part written, nor merges' spills; a file with two names once), as of the last walk of it (see cache_walk_age_seconds). The cache evicts nothing, so this only falls as files are deleted; the directory may be shared with other processes",
+                    "Bytes of the finished files in the cache directory (not those part written, nor merges' spills; a file with two names once), as of the last walk of it (see cache_walk_age_seconds). Files are evicted at the cache's size limit (VELLEV_CACHE_MAX), so once the cache is full this stays near it, and falls as files are evicted or deleted; the directory may be shared with other processes",
                     held.bytes,
                 ),
                 (
@@ -987,6 +987,21 @@ impl Collector for Counted {
         counter.encode(encoder.encode_descriptor(
             "hard_line_stops",
             "Merges stopped because the measured anonymous memory was at the hard line, each once: among merges_stopped as let_go too",
+            None,
+            counter.metric_type(),
+        )?)?;
+        let mut family = encoder.encode_descriptor(
+            "merges_skipped",
+            "Merges not started, by why: over_cap, a half-dead segment whose rewrite is reckoned over the cap on a merge's build, counted at most once for each opening of its tenant",
+            None,
+            ConstCounter::new(0u64).metric_type(),
+        )?;
+        ConstCounter::new(merges.over_cap)
+            .encode(family.encode_family(&[("reason", "over_cap")])?)?;
+        let counter = ConstCounter::new(merges.over_plan);
+        counter.encode(encoder.encode_descriptor(
+            "merge_reckoning_over_plan",
+            "Merges whose gathered reckoning came to more than 2.6 times what was planned, none dropped for it",
             None,
             counter.metric_type(),
         )?)?;
