@@ -24,11 +24,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const COSINE_OVER_DOT: f64 = 2.5;
-const ZERO_ROWS_OVER_COSINE: f64 = 1.9;
-const L2_OVER_DOT: f64 = 1.3;
+const COSINE_OVER_DOT: f64 = 2.15;
+const ZERO_ROWS_OVER_COSINE: f64 = 1.6;
+const L2_OVER_DOT: f64 = 1.27;
 const DOT_PER_ROW: f64 = 565.0;
-const COSINE_PER_ROW: f64 = 1_335.0;
+const COSINE_PER_ROW: f64 = 1_150.0;
 
 /// A directory for the profiles, removed however the test ends.
 struct Profiles(PathBuf);
