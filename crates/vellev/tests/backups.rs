@@ -626,3 +626,12 @@ async fn an_empty_chunked_body_asks_for_nothing_in_particular() {
         .unwrap();
     assert_eq!(answer.status(), StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn an_over_large_body_is_too_large_as_on_any_route() {
+    let served = Cluster::new().serve_backing_up_to(memory()).await;
+    served.with_notes(supplied()).await;
+    let large = json!({ "collections": { "x".repeat(64 << 20): true } });
+    let (status, body) = served.call(Method::POST, BACKUPS, Some(large)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+}

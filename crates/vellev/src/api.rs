@@ -97,7 +97,12 @@ impl<T: DeserializeOwned + Serialize + Default> FromRequest<App> for IfSent<T> {
         let read = axum::extract::Request::from_parts(parts.clone(), body);
         let bytes = axum::body::Bytes::from_request(read, app)
             .await
-            .map_err(|rejection| ApiError::invalid(rejection.body_text()))?;
+            .map_err(|rejection| match rejection.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => {
+                    ApiError::too_large(app.allowed().body_bytes, rejection.body_text())
+                }
+                _ => ApiError::invalid(rejection.body_text()),
+            })?;
         if bytes.is_empty() {
             return Ok(IfSent(T::default()));
         }
