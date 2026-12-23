@@ -19,7 +19,7 @@ use vellev_index::vector::{BinaryIndex, Coded, Skipped, Ties, VectorIndex};
 use crate::answers::Answers;
 use crate::catalog::Catalog;
 use crate::column::{frame_bytes, Column, Gathering};
-use crate::coordinator::LogPosition;
+use crate::coordinator::{Epoch, LogPosition};
 use crate::format::{
     Answer, CollectionId, LogSegment, Manifest, Op, Row, SegmentCurve, SegmentFile, SegmentIndex,
     SegmentMeta,
@@ -1487,6 +1487,10 @@ pub struct State {
     since: Vec<String>,
     answers: Answers,
     texts_applied: TextsApplied,
+    /// What tells this content from an earlier of the same name that it
+    /// may have gone backwards to: as the coordinator said with the head
+    /// this state is at, and moved with it, never apart from it (DW-672).
+    epoch: Epoch,
 }
 
 /// How the text of the upserts a state applied was split into tokens: by
@@ -2097,6 +2101,19 @@ pub struct Figures {
 }
 
 impl State {
+    /// The epoch of the content this state holds.
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    pub(crate) fn set_epoch(&mut self, epoch: Epoch) {
+        self.epoch = epoch;
+    }
+
+    pub(crate) fn with_epoch(mut self, epoch: Epoch) -> Self {
+        self.epoch = epoch;
+        self
+    }
     /// What the state comes to: a walk over its segments, not its rows.
     pub fn figures(&self) -> Figures {
         let mut figures = Figures {
