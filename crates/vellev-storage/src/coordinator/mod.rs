@@ -26,7 +26,7 @@ use vellev_core::{NodeId, Partition, RequestId, TenantId};
 
 pub use bounded::Bounded;
 pub use memory::{Clock, ManualClock, MemoryCoordinator, SystemClock};
-pub use postgres::PostgresCoordinator;
+pub use postgres::{reread_tls_files, PostgresCoordinator};
 
 /// Longer than any sensible lease, and short enough that expiry arithmetic
 /// cannot overflow in either implementation.

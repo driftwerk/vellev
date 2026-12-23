@@ -2,11 +2,12 @@
 //! nothing in it is logged, and so that with `--secrets-fd` it is the whole
 //! of how Postgres is reached.
 //!
-//! sqlx (0.8.6) logs the name and the value of a query parameter it doesn't
+//! sqlx (0.9.1) logs the name and the value of a query parameter it doesn't
 //! know, and quotes an `sslmode` it can't read in its error. It also starts
 //! from the `PG*` variables and `~/.pgpass`, and lets the URL override them.
 
 use std::borrow::Cow;
+use std::net::IpAddr;
 use std::str::FromStr;
 
 use eyre::{bail, eyre, Result};
@@ -86,6 +87,35 @@ fn read(name: &str) -> bool {
     READ.contains(&name) || (name.starts_with("options[") && name.ends_with(']'))
 }
 
+/// Refuses an address to connect to, `url`'s `hostaddr` or `PGHOSTADDR`
+/// (read by `var`), that sqlx (0.9) would not go by, where `url` names no
+/// host. Its default host, or a `PGHOST` that is a directory, is a local
+/// socket, which it takes before the address; and a `PGHOSTADDR` that is no
+/// IP address it drops. Either way the node could reach another database than
+/// the one meant.
+fn address_named(url: &str, var: impl Fn(&str) -> Option<String>) -> Result<()> {
+    let parsed = Url::parse(url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
+    let has = |wanted: &str| parsed.query_pairs().any(|(name, _)| name == wanted);
+    if parsed.host_str().is_some() || has("host") {
+        return Ok(());
+    }
+    let from_environment = var("PGHOSTADDR").filter(|address| !address.is_empty());
+    if from_environment
+        .as_ref()
+        .is_some_and(|address| address.parse::<IpAddr>().is_err())
+    {
+        bail!("PGHOSTADDR isn't an IP address; a host name goes in PGHOST or the URL");
+    }
+    let addressed = from_environment.is_some() || has("hostaddr");
+    if addressed && !var("PGHOST").is_some_and(|host| !host.starts_with('/')) {
+        bail!(
+            "hostaddr or PGHOSTADDR is set and no host is named: name the host too, \
+             or a local Postgres may be reached instead"
+        );
+    }
+    Ok(())
+}
+
 /// `url` as sqlx is to be given it: without the parameters it doesn't read,
 /// each warned of. Unchanged when it has none. What is refused is refused
 /// without repeating any of it.
@@ -114,8 +144,8 @@ fn usable(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// sqlx hands a URL's `[address]` to TLS with its brackets, which takes it
-/// for a bad name; given again as `host`, the address goes without.
+/// sqlx looks a URL's `[address]` up in `~/.pgpass` with its brackets, which
+/// libpq doesn't; given again as `host`, the address goes without.
 fn bare_address(url: Cow<'_, str>) -> Result<Cow<'_, str>> {
     let mut parsed = Url::parse(&url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
     let Some(address) = parsed
@@ -125,10 +155,7 @@ fn bare_address(url: Cow<'_, str>) -> Result<Cow<'_, str>> {
     else {
         return Ok(url);
     };
-    if parsed
-        .query_pairs()
-        .any(|(name, _)| name == "host" || name == "hostaddr")
-    {
+    if parsed.query_pairs().any(|(name, _)| name == "host") {
         return Ok(url);
     }
     parsed.query_pairs_mut().append_pair("host", &address);
@@ -168,6 +195,7 @@ fn only_what_is_read(url: &str) -> Result<Cow<'_, str>> {
              a '/', '?' or '#' in a user name or password must be percent-encoded"
         );
     }
+    address_named(url, |name| std::env::var(name).ok())?;
     let Some(query) = parsed.query() else {
         return Ok(Cow::Borrowed(url));
     };
@@ -294,6 +322,42 @@ mod tests {
     }
 
     #[test]
+    fn an_address_without_a_host_named_is_refused() {
+        let none = |_: &str| None;
+        let ip = |name: &str| (name == "PGHOSTADDR").then(|| "10.0.0.5".to_owned());
+        let named = |name: &str| (name == "PGHOSTADDR").then(|| "db.internal".to_owned());
+        let both = |name: &str| match name {
+            "PGHOSTADDR" => Some("10.0.0.5".to_owned()),
+            "PGHOST" => Some("db".to_owned()),
+            _ => None,
+        };
+        assert!(address_named("postgres:///db?hostaddr=10.0.0.5", none).is_err());
+        assert!(address_named("postgres:///db", ip).is_err());
+        // The URL names the host, which the driver goes by.
+        assert!(address_named("postgres://db/x", named).is_ok());
+        assert!(address_named("postgres:///db", named).is_err());
+        let empty = |name: &str| (name == "PGHOSTADDR").then(String::new);
+        assert!(address_named("postgres:///db", empty).is_ok());
+        // A socket directory in PGHOST is taken before the address.
+        let socket = |name: &str| match name {
+            "PGHOSTADDR" => Some("10.0.0.5".to_owned()),
+            "PGHOST" => Some("/var/run/postgresql".to_owned()),
+            _ => None,
+        };
+        assert!(address_named("postgres:///db", socket).is_err());
+        let directory = |name: &str| (name == "PGHOST").then(|| "/run/pg".to_owned());
+        assert!(address_named("postgres:///db?hostaddr=10.0.0.5", directory).is_err());
+        assert!(address_named("postgres://db/x", socket).is_ok());
+        // As the node asks it.
+        assert!(for_driver("postgres:///db?hostaddr=10.0.0.5").is_err());
+        assert!(address_named("postgres:///db", none).is_ok());
+        assert!(address_named("postgres://db/x?hostaddr=10.0.0.5", none).is_ok());
+        assert!(address_named("postgres:///db?host=db&hostaddr=10.0.0.5", none).is_ok());
+        assert!(address_named("postgres:///db", both).is_ok());
+        assert!(address_named("postgres://db/x", ip).is_ok());
+    }
+
+    #[test]
     fn a_url_the_driver_cannot_use_is_refused() {
         for url in [
             "postgres://u:pw-fixture@h/db?port=",
@@ -335,6 +399,11 @@ mod tests {
         }
         let url = "postgres://u:p@[::1]/db?host=h";
         assert_eq!(for_driver(url).unwrap(), url);
+        // An address beside it leaves the host the name `~/.pgpass` is
+        // matched by.
+        let given = for_driver("postgres://u:p@[::1]/db?hostaddr=::1").unwrap();
+        let options = PgConnectOptions::from_str(&given).unwrap();
+        assert_eq!(options.get_host(), "::1");
     }
 
     #[test]

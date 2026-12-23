@@ -8995,7 +8995,7 @@ impl ScratchDatabase {
             uuid::Uuid::new_v4().simple()
         );
         let making = sqlx::PgPool::connect(admin).await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&making)
             .await
             .unwrap();
@@ -9022,10 +9022,12 @@ impl Drop for ScratchDatabase {
                 .expect("a runtime to drop the database with");
             runtime.block_on(async {
                 let admin = sqlx::PgPool::connect(&admin).await?;
-                sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-                    .execute(&admin)
-                    .await
-                    .map(|_| ())
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                )))
+                .execute(&admin)
+                .await
+                .map(|_| ())
             })
         })
         .join();

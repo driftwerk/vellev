@@ -142,6 +142,41 @@ an IPv6 address in brackets now also connects over TLS; a `~/.pgpass` line for
 it is now matched by the address without the brackets (`\:\:1`, as libpq has
 it).
 
+### The database driver
+
+The node reaches Postgres with sqlx 0.9.1 (0.8.6 before), which itself rolls
+back a transaction given up while it was beginning. What it reads or checks
+differently:
+
+- `hostaddr` in `VELLEV_DATABASE_URL`, and `PGHOSTADDR`, give the address to
+  connect to and no longer replace the host name. With `sslmode=verify-full`
+  the certificate is now checked against the host name, not the address, and a
+  `~/.pgpass` entry is matched by the host name too. **`PGHOSTADDR` now
+  overrides the address of a host the URL names**, where the URL won before.
+  Neither is used where the host is a socket directory. **Where the URL names
+  no host, a node does not start** if either is given and `PGHOST` names no
+  host either (unset, or a directory), or if `PGHOSTADDR` is not an IP
+  address: the driver could reach a local Postgres, or the wrong host.
+- `sslmode=verify-ca` now connects. In earlier releases the node panicked on
+  it. **It does not prove which server the node reached**: it does not check
+  the server's name, and it accepts any certificate from a trusted public
+  authority as well as from `sslrootcert`. Use `verify-full`.
+- **Before upgrading, check the database password and user name: change one
+  that holds anything outside printable ASCII** (letters, digits, punctuation
+  and space). Under SCRAM authentication the driver now refuses emoji, control
+  and private-use characters, mixed right-to-left and left-to-right text and
+  some others, and the node does not start.
+- A value given as `options[name]=value` has its spaces and backslashes
+  escaped by the driver. Remove any escaping done by hand, or it is doubled.
+- Backslash escapes in a `~/.pgpass` password are now undone, as other
+  Postgres clients do. A password written there unescaped that holds a `\`
+  is now read without it.
+
+The driver keeps what it read of the TLS files (`sslrootcert`, `sslcert`,
+`sslkey`), so a node has it read them again every minute: a certificate or key
+renewed on disk is used by connections opened after that. Replace a file
+whole (write beside it and rename), so that none is read half-written.
+
 ### What a node answers
 
 - **An identity token is refused before its `nbf`**, where it used to be
