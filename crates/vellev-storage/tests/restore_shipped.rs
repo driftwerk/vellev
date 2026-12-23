@@ -708,6 +708,67 @@ async fn a_partition_whose_primary_files_are_lost_is_put_back_from_what_was_ship
     writer.flush().await.unwrap();
 }
 
+/// A run that starts again with every commit shipped declares nothing: the
+/// positions are in links, and a gap over none is no link at all.
+#[tokio::test]
+async fn a_run_started_again_with_nothing_lost_between_declares_no_gap() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let now = cluster.committed().await.incarnation;
+    let committed = cluster.committed().await.log_position;
+    assert_eq!(committed, LogPosition(6), "all of it shipped");
+    let lost = primary_lost(&cluster);
+    let (lease, at) = lost.lease().await;
+    let reopened = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
+        .await
+        .unwrap();
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = reopened
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    let restored = ready.commit().await.unwrap();
+    assert_eq!(restored, LogPosition(7), "on the one committed");
+    let shipper = Shipper::new(
+        lost.blobs.clone(),
+        backup.clone(),
+        lost.coordinator.clone(),
+        lost.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    assert!(matches!(
+        shipper.rebase(now).await.unwrap(),
+        Begin::Based(_)
+    ));
+    let batch = shipper.ship_batch(now, 100).await.unwrap();
+    assert!(
+        matches!(batch, Batch::Shipped { stalled: None, .. }),
+        "{batch:?}"
+    );
+    let key = timeline.link(LogPosition(7));
+    let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+    assert_eq!(link.header.gap, None);
+    assert_eq!(link.header.before, None);
+    // Written as version 1, as any link that declares nothing is.
+    assert_eq!(backup.get(&key).await.unwrap()[4..6], 1u16.to_le_bytes());
+    let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(latest.position, LogPosition(7));
+}
+
 #[tokio::test]
 async fn shipping_goes_on_from_the_restore_over_the_commits_that_were_lost() {
     let (cluster, writer) = written().await;
