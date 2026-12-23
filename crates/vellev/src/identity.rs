@@ -136,7 +136,8 @@ pub struct Identity {
 /// What kind of key a request came with, as the server found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Caller {
-    Admin,
+    /// An admin key, called by `AdminLabel` in the audit log.
+    Admin(crate::audit::AdminLabel),
     /// A tenant's key, reaching this tenant.
     Tenant(TenantId),
 }
@@ -204,7 +205,7 @@ impl FromRequestParts<App> for Viewer {
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, ApiError> {
         let tenant = match parts.extensions.get::<Caller>() {
-            Some(Caller::Admin) => return Ok(Viewer::Everything),
+            Some(Caller::Admin(_)) => return Ok(Viewer::Everything),
             Some(Caller::Tenant(tenant)) => tenant,
             None => {
                 return Err(ApiError::new(

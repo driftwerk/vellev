@@ -33,6 +33,7 @@ use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use vellev_node::Node;
+use vellev_storage::failures::{CoordinatorFault, CoordinatorOp, Failures, StoreFault, StoreOp};
 use vellev_storage::timings::{Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
 use vellev_storage::Work;
 
@@ -141,6 +142,10 @@ fn shares() -> Histogram {
 pub(crate) struct Sources {
     pub allocator: Option<&'static Allocator>,
     pub files: MemoryFiles,
+    /// Requests that are no one's act, counted as the audit layer meets them.
+    pub audit: Arc<crate::audit::Counts>,
+    /// How often such a request is written of.
+    pub audit_limiter: Arc<crate::audit::Limiter>,
     /// The cache directory's size and disk, if the node has a cache.
     pub cache: Option<Arc<CacheWatch>>,
 }
@@ -150,6 +155,10 @@ impl Default for Sources {
         Self {
             allocator: None,
             files: MemoryFiles::of_this_process(),
+            audit: Arc::default(),
+            audit_limiter: Arc::new(crate::audit::Limiter::new(std::time::Duration::from_secs(
+                1,
+            ))),
             cache: None,
         }
     }
@@ -516,20 +525,37 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
         ConstCounter::new(timings.merges_ended(end))
             .encode(family.encode_family(&[("outcome", end.name())])?)?;
     }
-    let let_go = node.let_go();
+    let stalls = vellev_storage::shipper::stalls_taken();
     let mut family = encoder.encode_descriptor(
-        "tenants_let_go",
-        "Tenants, written for or copied, that sweeps let go: idle for longer than a tenant is kept unused, or for the memory budget",
+        "shipping_stalls",
+        "Stalls the shippers of continuous backup have taken, by reason: a run that stalls ships nothing more until it is looked into. corrupt is a head, link or checkpoint file that is not a whole frame, which no link is made over",
         None,
         counter.metric_type(),
     )?;
-    for (reason, count) in [("idle", let_go.idle), ("budget", let_go.for_budget)] {
+    for (reason, count) in vellev_storage::shipper::STALL_REASONS
+        .into_iter()
+        .zip(stalls)
+    {
+        ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
+    }
+    let let_go = node.let_go();
+    let mut family = encoder.encode_descriptor(
+        "tenants_let_go",
+        "Tenants, written for or copied, that were let go: idle for longer than a tenant is kept unused, or for the memory budget, by a sweep; or at the hard line on measured memory",
+        None,
+        counter.metric_type(),
+    )?;
+    for (reason, count) in [
+        ("idle", let_go.idle),
+        ("budget", let_go.for_budget),
+        ("hard_line", let_go.for_hard_line),
+    ] {
         ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
     }
     let counter = ConstCounter::new(let_go.flushes_skipped);
     counter.encode(encoder.encode_descriptor(
         "let_go_flushes_skipped",
-        "Let-go flushes not made or not known to have landed: cut or not reached by the sweep's deadline, cut in the commit, or with the writer already closed. Their rows replay unless that commit landed",
+        "Let-go flushes not made or not known to have landed: cut or not reached by the sweep's deadline, cut in the commit, or with the writer already closed; and every flush not made as the hard line let a tenant go. Their rows replay unless that commit landed",
         None,
         counter.metric_type(),
     )?)?;
@@ -590,6 +616,21 @@ impl Collector for Counted {
             ConstGauge::new(i64::try_from(count).unwrap_or(i64::MAX))
                 .encode(family.encode_family(&[("pool", pool)])?)?;
         }
+        for (name, help, count) in [
+            (
+                "unauthenticated_requests",
+                "Requests to a route that needs a key, made with none (or not as a bearer token); a probe, and no audit event",
+                &self.sources.audit.unauthenticated,
+            ),
+            (
+                "unknown_key_requests",
+                "Requests made with a key that is no admin's and no tenant's; no audit event, and the key is never written down",
+                &self.sources.audit.unknown_key,
+            ),
+        ] {
+            let counter = ConstCounter::new(count.load(std::sync::atomic::Ordering::Relaxed));
+            counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
+        }
         if let Some(seen) = self.sources.cache.as_ref().and_then(|watch| watch.seen()) {
             for (name, help, value) in seen.held.into_iter().flat_map(|held| [
                 (
@@ -634,6 +675,34 @@ impl Collector for Counted {
                         gauge.metric_type(),
                     )?)?;
                 }
+            }
+        }
+        let failures = Failures::process();
+        let counter = ConstCounter::new(0u64);
+        let mut family = encoder.encode_descriptor(
+            "store_errors",
+            "Requests to the object store that failed, each attempt counted (a request tried again counts every try that failed), by what was asked and how: the store did not answer in time (timeout), the file was not there (missing, often a normal answer), or any other error. Alert on kind other and timeout; a missing file is often an expected answer",
+            None,
+            counter.metric_type(),
+        )?;
+        for op in StoreOp::ALL {
+            for fault in StoreFault::ALL {
+                ConstCounter::new(failures.store(op, fault)).encode(
+                    family.encode_family(&[("operation", op.name()), ("kind", fault.name())])?,
+                )?;
+            }
+        }
+        let mut family = encoder.encode_descriptor(
+            "coordinator_errors",
+            "Requests to the coordinator's database that failed in the database or the connection, by what was asked and how: no answer in time (timeout) or any other failure (including a backend error that did not come from the database itself). `other` as an operation is every call but the five named. A fenced lease or a refused commit is an answer, and is not counted",
+            None,
+            counter.metric_type(),
+        )?;
+        for op in CoordinatorOp::ALL {
+            for fault in CoordinatorFault::ALL {
+                ConstCounter::new(failures.coordinator(op, fault)).encode(
+                    family.encode_family(&[("operation", op.name()), ("kind", fault.name())])?,
+                )?;
             }
         }
         self.memory(&mut encoder)?;
@@ -806,7 +875,7 @@ impl Collector for Counted {
         )?)?;
         let mut family = encoder.encode_descriptor(
             "merges_stopped",
-            "Merges stopped, or cut off with their task past where a stop ends them, each counted once, by what first stopped it: a sweep letting its tenant go (one whose merge had not planned, which includes an attempt yet to find it had nothing to do), its lease lost or its writer unable to write, its tenant dropped, or the node shutting down. Those stopped for the memory budget are counted apart, in merges_stopped_for_budget",
+            "Merges stopped, or cut off with their task past where a stop ends them, each counted once, by what first stopped it: a sweep letting its tenant go (one whose merge had not planned, which includes an attempt yet to find it had nothing to do) or the hard line on measured memory (counted as let_go, though a tenant something holds is kept), its lease lost or its writer unable to write, its tenant dropped, or the node shutting down. Those stopped for the memory budget are counted apart, in merges_stopped_for_budget",
             None,
             counter.metric_type(),
         )?;
@@ -818,6 +887,13 @@ impl Collector for Counted {
         ] {
             ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
         }
+        let counter = ConstCounter::new(merges.hard_line_stops);
+        counter.encode(encoder.encode_descriptor(
+            "hard_line_stops",
+            "Merges stopped because the measured anonymous memory was at the hard line, each once: among merges_stopped as let_go too",
+            None,
+            counter.metric_type(),
+        )?)?;
         let spills = node.spills();
         let gauge = gauge_of(spills.bytes);
         gauge.encode(encoder.encode_descriptor(
