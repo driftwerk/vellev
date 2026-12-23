@@ -69,31 +69,34 @@ pub(crate) fn held_bytes() -> u64 {
 }
 
 impl Hold {
-    /// `path` opened and locked shared, as the file it names now: asked
+    /// `path` opened and locked shared, as the file it names now: opened
     /// again once if it was replaced between the open and the lock, so
     /// that what is held is not a file that is no longer named. A file an
-    /// evictor holds is refused, as is one a file system will not lock
-    /// for a reason but that it is held (it is held unlocked, and so
-    /// evicted from only by one that knows nothing of locks: none here).
-    fn opened(key: &str, path: &Path) -> Result<(File, bool)> {
+    /// evictor holds is refused. Where the file system has no locks the
+    /// file is held unlocked, as spills are (the budget of the cache
+    /// refuses to start on such a file system, and flock on NFS is not
+    /// seen across processes: neither is supported).
+    fn opened(key: &str, path: &Path) -> Result<File> {
         let refused = |why: &str| StorageError::corrupt(key, why);
         for _ in 0..2 {
             let file = File::open(path).map_err(|e| refused(&e.to_string()))?;
-            let locked = match file.try_lock_shared() {
-                Ok(()) => true,
+            match file.try_lock_shared() {
+                Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => {
                     return Err(refused("the file is being evicted"))
                 }
-                Err(std::fs::TryLockError::Error(_)) => false,
-            };
+                Err(std::fs::TryLockError::Error(error)) => {
+                    tracing::debug!(key, %error, "a file is mapped without a lock");
+                }
+            }
             if named_as(&file, path) {
-                return Ok((file, locked));
+                return Ok(file);
             }
         }
         Err(refused("the file was replaced as it was opened"))
     }
 
-    fn of(file: File, _locked: bool, bytes: u64, counter: &'static AtomicU64) -> Self {
+    fn of(file: File, bytes: u64, counter: &'static AtomicU64) -> Self {
         counter.fetch_add(bytes, Ordering::SeqCst);
         Self {
             _file: file,
@@ -110,12 +113,18 @@ impl Drop for Hold {
 }
 
 /// Whether `path` names, now, the file `file` is open on.
+#[cfg(unix)]
 fn named_as(file: &File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (file.metadata(), std::fs::metadata(path)) {
         (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
         _ => false,
     }
+}
+
+#[cfg(not(unix))]
+fn named_as(_: &File, _: &Path) -> bool {
+    false
 }
 
 /// A vectors frame held in memory as whole words, so that its values,
@@ -464,13 +473,13 @@ impl Column {
             return Err(StorageError::corrupt(key, "read in place only on Unix"));
         }
         let io = |error: std::io::Error| StorageError::corrupt(key, error.to_string());
-        let (file, locked) = Hold::opened(key, path)?;
+        let file = Hold::opened(key, path)?;
         // SAFETY: the file is a cache entry, or a fetch's file lent under a
         // name drawn at random once all of it is written; either is replaced
         // only by rename or unlink and never written in place, so the mapping
         // stays valid.
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(io)?;
-        let hold = Hold::of(file, locked, map.len() as u64, counter);
+        let hold = Hold::of(file, map.len() as u64, counter);
         let (kind, body, _) = format::open_unsummed(key, &map)?;
         let (values, offsets) = Self::parts(key, kind, body)?;
         let start = values.as_ptr() as usize - map.as_ptr() as usize;
@@ -810,9 +819,15 @@ mod tests {
         assert_eq!(COUNTED.load(Ordering::SeqCst), length);
         drop(mapped);
         assert_eq!(COUNTED.load(Ordering::SeqCst), 0);
-        // And a column that was never mapped counts nothing.
+        // And a column that was never mapped counts nothing, whether the
+        // file is gone or is held and found to be no column: its hold is
+        // let go with the error.
         assert!(Column::map_counted("k", &path, &COUNTED).is_err());
         assert_eq!(COUNTED.load(Ordering::SeqCst), 0);
+        std::fs::write(&path, b"not a column at all, but a file of some length").unwrap();
+        assert!(Column::map_counted("k", &path, &COUNTED).is_err());
+        assert_eq!(COUNTED.load(Ordering::SeqCst), 0);
+        assert!(File::options().write(true).open(&path).unwrap().try_lock().is_ok());
     }
 
     /// A file an evictor holds is not mapped: it is on its way out, and a
