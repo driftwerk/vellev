@@ -403,15 +403,18 @@ impl Node {
 }
 
 impl Inner {
-    /// Wait for the writer of `tenant` if it is opening on this node, so
-    /// that a read opens no copy beside it (node memory note, M6a): for as
+    /// Wait for the writer of `tenant` if it is opening on this node and no
+    /// copy of it is open, so that a read opens no copy beside it (node memory note, M6a): for as
     /// long as the open takes, which ends within its own bounds, with the
     /// node's lock not held. It never opens a writer, so takes no lease.
     async fn writer_opening(&self, tenant: &TenantId) {
         let waiting = {
             let open = self.opened();
+            // With a copy open already, waiting would save nothing.
+            let copy = open.followers.get(tenant).and_then(|copy| copy.get());
             open.tenants
                 .get(tenant)
+                .filter(|_| copy.is_none())
                 .and_then(|opening| opening.waiting())
         };
         let Some(mut outcome) = waiting else {

@@ -237,10 +237,9 @@ async fn a_read_whose_writer_s_open_fails_is_answered_from_a_copy() {
     assert!(!node.writes_for(&tenant("acme")));
 }
 
-/// M6-R4. So too where the opener's task ends with nothing said; and the
-/// next read waits for the next open, not on the one that ended.
+/// M6-R4. So too where the opener's task ends with nothing said.
 #[tokio::test]
-async fn a_read_whose_opener_ended_is_answered_and_the_next_open_is_waited_for() {
+async fn a_read_whose_opener_ended_is_answered() {
     let shared = Shared::new();
     shared.written(&["acme"]).await;
     let node = shared.node();
@@ -253,6 +252,18 @@ async fn a_read_whose_opener_ended_is_answered_and_the_next_open_is_waited_for()
     node.hold_openings(OpeningHeld::Dies);
     assert!(within("the open", writer).await.unwrap_err().is_panic());
     assert!(within("the read", read).await.unwrap(), "no copy");
+}
+
+/// M6-R3. The open after one whose opener ended is waited for, not the one
+/// that ended.
+#[tokio::test]
+async fn the_open_after_one_whose_opener_ended_is_waited_for() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    node.hold_openings(OpeningHeld::Dies);
+    let writer = opening(&node, "acme");
+    assert!(within("the open", writer).await.unwrap_err().is_panic());
 
     node.hold_openings(OpeningHeld::Waiting);
     let writer = opening(&node, "acme");
@@ -266,6 +277,7 @@ async fn a_read_whose_opener_ended_is_answered_and_the_next_open_is_waited_for()
     node.hold_openings(OpeningHeld::Not);
     assert!(within("the next open", writer).await.unwrap());
     assert!(!within("the next read", read).await.unwrap());
+    assert_eq!(node.opens().copies, 0);
 }
 
 /// M6-R3. A copy already open opens nothing to read from: a read is
