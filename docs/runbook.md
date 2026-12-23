@@ -537,6 +537,27 @@ keep node clocks on NTP, and watch for clock steps on database failover.
 - **Rollback** to a release before DW-680 reads everything this release
   wrote: a restored tenant's files differ only in their names. It brings
   the old hazard back for as long as the older release runs.
+- **Turn shipping off on a node before rolling it back to a release before
+  protocol 4 (DW-668).** A node that ships puts a marker for each checkpoint
+  beside its links (`docs/compatibility.md`, "Link markers"). A release
+  before does not know them: it reads the links, ignores the markers, and
+  goes on shipping into the same timeline **without markers**, which nothing
+  in it can stop. The log can then never be cleared safely there, and a
+  later clean-up (not built, off by default) refuses a timeline in which it
+  finds a checkpoint with no marker. A node with shipping off, the default,
+  writes no marker and nothing else of the format, and can be put back
+  freely.
+- **What a protocol bump costs, with shipping on or off.** While a node that
+  announces a protocol below this release's runs, every node of this
+  release **refuses restores** (503, naming the node): for as long as it
+  runs, and for up to a lease (30 seconds unless `VELLEV_LEASE_SECS` says
+  otherwise) after it was last heard from. This holds with shipping off on
+  every node. Where shipping is on, every node of this release **also stops
+  shipping** while any such node is registered, and a node stays registered
+  for **a day** after it was last heard from: shipping can stay paused up to
+  24 hours after the last older node stopped (the `paused` state of the
+  shipping status). Roll every node forward, or every one back, and ask for
+  no restore meanwhile.
 
 ## Collection identities, restores and the coordinator's database
 
