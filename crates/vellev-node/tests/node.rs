@@ -7565,7 +7565,12 @@ async fn a_look_over_stops_deleting_a_lineage_once_the_tenant_of_its_name_takes_
             after: None,
             log_position: LogPosition(1),
             manifest: Some(vellev_storage::coordinator::ManifestRef("restored".into())),
-            restore: None,
+            restore: Some(vellev_storage::coordinator::Restore {
+                request: RequestId::generate(),
+                asked: [0; 32],
+                from: LogPosition(0),
+                from_at: chrono::Utc::now(),
+            }),
             adopting: Some(lineage),
         };
         coordinator.commit(&lease, restored).await.unwrap();
@@ -8733,7 +8738,12 @@ async fn a_look_over_of_a_tenant_that_took_its_purged_lineage_up_again_lists_not
         after: None,
         log_position: LogPosition(1),
         manifest: Some(vellev_storage::coordinator::ManifestRef("restored".into())),
-        restore: None,
+        restore: Some(vellev_storage::coordinator::Restore {
+            request: RequestId::generate(),
+            asked: [0; 32],
+            from: LogPosition(0),
+            from_at: chrono::Utc::now(),
+        }),
         adopting: Some(old.lineage),
     };
     cluster.coordinator.commit(&lease, restored).await.unwrap();
