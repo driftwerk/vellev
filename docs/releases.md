@@ -115,6 +115,11 @@ remove both variables from its environment, and `--database-url` and
 A node of an earlier release does not know the flag and exits with status
 2, as for any option it does not take.
 
+On Linux the node is non-dumpable while it reads the pipe, so that no other
+process of its user can open the pipe through `/proc/<pid>/fd`, and is as it
+was once the pipe is closed. For those moments it can't be traced and leaves
+no core dump.
+
 With the flag, the node takes nothing about Postgres from the environment. One
 started with a `PG*` variable the driver reads (`PGHOST`, `PGHOSTADDR`,
 `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`, `PGDATABASE`, `PGSSLMODE`,
