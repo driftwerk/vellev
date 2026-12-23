@@ -4410,6 +4410,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "thiserror",
+ "tikv-jemallocator",
  "utoipa",
  "uuid",
  "vellev-core",
