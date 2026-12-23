@@ -4784,12 +4784,22 @@ mod tests {
     /// is one row's alone: they still go.
     #[test]
     fn deaths_of_values_that_dead_rows_share_take_them() {
+        // Nothing but its tag, so no value here is one dead row's alone.
         let row = |n: u128| {
             let tag = match n % 2 {
                 0 => format!("own{n}"),
                 _ => format!("pair{}{}", n / 4, "p".repeat(200)),
             };
-            with_title(n, "a", &[tag])
+            let Op::Upsert {
+                collection,
+                mut object,
+            } = only_a_title(n, None)
+            else {
+                unreachable!("a row is upserted");
+            };
+            let tags = Value::TextArray(vec![tag]);
+            object.properties.insert("tags".to_string(), tags);
+            Op::Upsert { collection, object }
         };
         let mut built = Built::new(&[]);
         built.commit(two_shapes(&[0]));
