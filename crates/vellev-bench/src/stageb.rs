@@ -38,11 +38,11 @@ const FIRST_ID: u64 = 1 << 40;
 /// their maximum, and the p99.5 `queue + turn` needs is too.
 pub const LEAST_SAMPLES: u64 = 200;
 
-/// The longest the writer is given to put its first batch in.
+/// The longest the writers are given to put their first batches in.
 const PRIME_WITHIN: Duration = Duration::from_secs(120);
 
-/// The writer's stop and abort, whatever way the phase ends: a failed
-/// scrape, a failed burst or a timeout must not leave it writing.
+/// The writers' stop and abort, whatever way the phase ends: a failed
+/// scrape, a failed burst or a timeout must not leave them writing.
 struct Writing {
     stop: Arc<AtomicBool>,
     aborts: Vec<tokio::task::AbortHandle>,
@@ -392,9 +392,16 @@ pub async fn run(
     .wrap_err("the warm-up bursts")?;
     let stop = Arc::new(AtomicBool::new(false));
     let written = Arc::new(AtomicU64::new(0));
+    // How many writers have had a first batch go in.
+    let primed = Arc::new(AtomicU64::new(0));
     let writers_spawned: Vec<_> = (0..writers as u64)
         .map(|which| {
-            let (tenant, stop, written) = (tenant.clone(), stop.clone(), written.clone());
+            let (tenant, stop, written, primed) = (
+                tenant.clone(),
+                stop.clone(),
+                written.clone(),
+                primed.clone(),
+            );
             let queries = queries.to_vec();
             tokio::spawn(async move {
                 let mut next = 0u64;
@@ -416,28 +423,31 @@ pub async fn run(
                     crate::engine::Engine::load(tenant.as_ref(), &rows).await?;
                     next += WRITE_BATCH as u64;
                     written.fetch_add(WRITE_BATCH as u64, Ordering::Relaxed);
+                    if next == WRITE_BATCH as u64 {
+                        primed.fetch_add(1, Ordering::Relaxed);
+                    }
                     tokio::time::sleep(WRITE_EVERY).await;
                 }
                 eyre::Ok(())
             })
         })
         .collect();
-    // Whatever way this ends from here on, the writer is stopped.
+    // Whatever way this ends from here on, the writers are stopped.
     let _writing = Writing {
         stop: stop.clone(),
         aborts: writers_spawned.iter().map(|w| w.abort_handle()).collect(),
     };
-    // The phase begins once every writer has put a batch in (the first
-    // batch of all of them is `writers` batches): from then writes go on
-    // under every burst, however short the bursts are.
-    let first = (writers * WRITE_BATCH) as u64;
+    // The phase begins once each writer has put a batch in of its own:
+    // from then writes go on under every burst, however short the bursts
+    // are. A writer that fails before that ends the wait, and its error
+    // comes out below beside the bursts'.
     let waiting = std::time::Instant::now();
-    while written.load(Ordering::Relaxed) < first
+    while primed.load(Ordering::Relaxed) < writers as u64
         && !writers_spawned.iter().any(|w| w.is_finished())
     {
         ensure!(
             waiting.elapsed() <= PRIME_WITHIN,
-            "the writers had put nothing in within {PRIME_WITHIN:?}"
+            "not every writer had a batch in within {PRIME_WITHIN:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -471,7 +481,7 @@ pub async fn run(
                 "the writers did not stop within {STOP_WITHIN:?} of being told to"
             )),
         };
-    // The bursts' error first, and the writer's beside it.
+    // The bursts' error first, and the writers' beside it.
     let asked = match (asked, wrote) {
         (Ok(asked), Ok(())) => asked,
         (Ok(_), Err(writer)) => return Err(writer),
