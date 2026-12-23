@@ -235,6 +235,12 @@ pub struct Config {
     /// taken by some of its nodes and not others.
     #[arg(long, env = "VELLEV_BACKUPS_SCHEDULED", default_value_t = true, action = clap::ArgAction::Set)]
     pub backups_scheduled: bool,
+    /// Ship each commit of the tenants this node serves to the backup store
+    /// as it is made (DW-668), where every node registered runs a release
+    /// that keeps what is not yet shipped from being forgotten or cleaned.
+    /// Needs `VELLEV_BACKUP_STORE`. Off unless set.
+    #[arg(long, env = "VELLEV_BACKUP_SHIPPING", default_value_t = false, action = clap::ArgAction::Set)]
+    pub backup_shipping: bool,
     /// How long a node's claim to back a tenant up or restore it lasts
     /// unless renewed, in seconds: a node that dies holding one blocks the
     /// tenant's backups and restores for no longer. A third of it must
@@ -830,6 +836,7 @@ impl Config {
                 .wrap_err("VELLEV_BACKUP_TIERS cannot be as it is set")?
                 .unwrap_or_default(),
             backups_scheduled: self.backups_scheduled,
+            shipping: self.backup_shipping,
             backup_claim: Duration::from_secs(self.backup_claim_secs),
             purge_after: Duration::from_secs(self.purge_after_secs),
             transfers: self.store_client().transfers(),
@@ -1621,6 +1628,17 @@ pub(crate) mod tests {
         assert_eq!(line(&[]), Some(850_000));
         assert_eq!(line(&["--memory-hard-line-percent", "60"]), Some(600_000));
         assert_eq!(line(&["--memory-hard-line-percent", "0"]), None);
+    }
+
+    #[test]
+    fn shipping_is_off_unless_set() {
+        let shipping = |args: &[&str]| {
+            let config = config(args);
+            let node = NodeId::generate("node");
+            config.settings(node, None).unwrap().shipping
+        };
+        assert!(!shipping(&[]));
+        assert!(shipping(&["--backup-shipping", "true"]));
     }
 
     #[test]
