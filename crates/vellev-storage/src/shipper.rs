@@ -486,6 +486,50 @@ impl Shipper {
         }))
     }
 
+    /// Start the run over from the newest checkpoint, if it is above the
+    /// run's base: for a partition put back from the shipped log after its
+    /// primary files were lost (DW-668). The commits between what the run
+    /// shipped and the restore's checkpoint were committed and are lost,
+    /// their files with the store, so they are not shipped: the run's base
+    /// is the checkpoint the restore made, and the positions between the
+    /// last link shipped and that base are a gap that was committed and
+    /// lost. A restore walks back from a base and no further, and a
+    /// position inside the gap is not a point to restore to.
+    ///
+    /// With no base yet this is [`Self::begin`]. Not for any checkpoint
+    /// but a restore's: the run is started over, and the commits not yet
+    /// shipped are skipped. Safe to call again: a base already at the
+    /// newest checkpoint is returned.
+    pub async fn rebase(&self, incarnation: Incarnation) -> Result<Begin> {
+        let shipping = self.coordinator.shipping(&self.key).await?;
+        if shipping.incarnation != incarnation {
+            return Ok(Begin::Idle(Idle::OtherIncarnation));
+        }
+        let Some(current) = shipping.base.clone() else {
+            return self.begin(incarnation).await;
+        };
+        let Some((floor, cap)) = shipping.hold_from.zip(shipping.cap) else {
+            return Ok(Begin::Already(current));
+        };
+        let Some(base) = self.choose_base(incarnation, floor, cap).await? else {
+            return Ok(Begin::Already(current));
+        };
+        if base.position <= current.position {
+            return Ok(Begin::Already(current));
+        }
+        match self
+            .coordinator
+            .record_base(&self.key, incarnation, &base)
+            .await
+        {
+            Ok(recorded) => Ok(Begin::Based(recorded.base.unwrap_or(base))),
+            Err(CoordinatorError::OtherIncarnation { .. }) => {
+                Ok(Begin::Idle(Idle::OtherIncarnation))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The position of the newest checkpoint at or below the committed
     /// head, found by walking back from the head in the primary, a log at
     /// a time; none if there is none.

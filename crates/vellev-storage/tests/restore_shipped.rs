@@ -9,7 +9,7 @@ use vellev_storage::coordinator::{ClusterId, Lineage, Restore, ShipBase};
 use vellev_storage::format;
 use vellev_storage::link::{self, Before, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point};
-use vellev_storage::shipper::{Batch, Shipper};
+use vellev_storage::shipper::{Batch, Begin, Shipper};
 use vellev_storage::Transfers;
 
 struct Always;
@@ -116,6 +116,19 @@ async fn shipped(cluster: &Cluster, backup: &Arc<dyn Blobs>) -> Timeline {
 /// The partition of a cluster of nothing, restored to what `assembled` says,
 /// and the notes it then holds.
 async fn restored(assembled: &vellev_storage::restore_shipped::Assembled) -> Vec<Option<i64>> {
+    restored_of(assembled, &[1, 2, 3, 4, 5]).await
+}
+
+async fn restored_into_nothing(
+    assembled: &vellev_storage::restore_shipped::Assembled,
+) -> Vec<Option<i64>> {
+    restored_of(assembled, &[1, 2, 3, 4, 5, 6, 7, 8]).await
+}
+
+async fn restored_of(
+    assembled: &vellev_storage::restore_shipped::Assembled,
+    objects: &[u8],
+) -> Vec<Option<i64>> {
     let lost = Cluster {
         blobs: a_backup(),
         ..Cluster::new().await
@@ -142,9 +155,7 @@ async fn restored(assembled: &vellev_storage::restore_shipped::Assembled) -> Vec
     let follower = Follower::open(lost.key.clone(), lost.blobs.clone(), &committed)
         .await
         .unwrap();
-    follower
-        .partition()
-        .read(|state| ns(state, &[1, 2, 3, 4, 5]))
+    follower.partition().read(|state| ns(state, objects))
 }
 
 #[tokio::test]
@@ -586,4 +597,105 @@ async fn a_partition_whose_primary_files_are_lost_is_put_back_from_what_was_ship
     // The writer is a writer like any other from then on.
     writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
     writer.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn shipping_goes_on_from_the_restore_over_the_commits_that_were_lost() {
+    let (cluster, writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let now = cluster.committed().await.incarnation;
+    let shipper = Shipper::new(
+        cluster.blobs.clone(),
+        backup.clone(),
+        cluster.coordinator.clone(),
+        cluster.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    // Two more commits that are never shipped, and then the store is lost.
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    writer.commit(vec![upsert("notes", 7, 7)]).await.unwrap();
+    let committed = cluster.committed().await.log_position;
+    assert_eq!(committed, LogPosition(8));
+    let lost = primary_lost(&cluster);
+    let (lease, at) = lost.lease().await;
+    let reopened = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
+        .await
+        .unwrap();
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(assembled.position, LogPosition(6), "all that was shipped");
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = reopened
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    let restored = ready.commit().await.unwrap();
+    assert_eq!(restored, LogPosition(9));
+
+    // The run, as it stood, has commits it can never ship: the files are
+    // gone. Based again at the restore's checkpoint, it ships on from there.
+    let shipper = Shipper::new(
+        lost.blobs.clone(),
+        backup.clone(),
+        lost.coordinator.clone(),
+        lost.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    let rebased = shipper.rebase(now).await.unwrap();
+    assert!(
+        matches!(&rebased, Begin::Based(base) if base.checkpoint_at == restored),
+        "{rebased:?}"
+    );
+    assert!(matches!(
+        shipper.rebase(now).await.unwrap(),
+        Begin::Already(_)
+    ));
+    reopened.commit(vec![upsert("notes", 8, 8)]).await.unwrap();
+    let batch = shipper.ship_batch(now, 100).await.unwrap();
+    assert!(
+        matches!(batch, Batch::Shipped { stalled: None, .. }),
+        "{batch:?}"
+    );
+
+    // What was shipped before the gap is as restorable as it was; the gap
+    // is not a point; the latest is past it.
+    let before = assemble(&backup, &timeline, Point::Position(LogPosition(5)))
+        .await
+        .unwrap();
+    assert_eq!(before.position, LogPosition(5));
+    for gap in [7, 8] {
+        let refused = assemble(&backup, &timeline, Point::Position(LogPosition(gap))).await;
+        assert!(
+            matches!(refused, Err(StorageError::NotShipped { .. })),
+            "{gap}: {refused:?}"
+        );
+    }
+    let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(latest.position, LogPosition(10));
+    assert_eq!(
+        restored_into_nothing(&latest).await,
+        [
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            None,
+            None,
+            Some(8)
+        ]
+    );
 }
