@@ -1659,6 +1659,34 @@ fn coded(rows: &[Row], collection: CollectionId, metric: Distance) -> Option<Vec
     Some(Vectors::Binary(codes))
 }
 
+/// What a partition's live rows are kept in while segments are attached:
+/// the ordered map itself, or a hashed one that is ordered once, when all
+/// are in.
+trait LiveRows {
+    /// Make `location` the live row of `key`; the one it replaces.
+    fn put(&mut self, key: RowKey, location: Location) -> Option<Location>;
+    /// Remove the live row of `key`.
+    fn take(&mut self, key: &RowKey) -> Option<Location>;
+}
+
+impl LiveRows for BTreeMap<RowKey, Location> {
+    fn put(&mut self, key: RowKey, location: Location) -> Option<Location> {
+        self.insert(key, location)
+    }
+    fn take(&mut self, key: &RowKey) -> Option<Location> {
+        self.remove(key)
+    }
+}
+
+impl LiveRows for HashMap<RowKey, Location> {
+    fn put(&mut self, key: RowKey, location: Location) -> Option<Location> {
+        self.insert(key, location)
+    }
+    fn take(&mut self, key: &RowKey) -> Option<Location> {
+        self.remove(key)
+    }
+}
+
 /// A partition in memory as of one position: flushed segments, the rows
 /// written since the last checkpoint, and which row is the live one for each
 /// key. Liveness is derived on load and never stored; it is a function of the
@@ -2755,7 +2783,16 @@ impl State {
     }
 
     fn forget(&mut self, key: RowKey) -> bool {
-        match self.live.remove(&key) {
+        let mut live = std::mem::take(&mut self.live);
+        let was = self.forget_in(&mut live, key);
+        self.live = live;
+        was
+    }
+
+    /// [`Self::forget`] where the live rows are `live`, which may be a
+    /// map being built for `self` and not yet in it.
+    fn forget_in(&mut self, live: &mut impl LiveRows, key: RowKey) -> bool {
+        match live.take(&key) {
             Some(location) => {
                 self.mark_dead(location);
                 true
@@ -2787,15 +2824,42 @@ impl State {
             .segments
             .into_iter()
             .zip(segments)
-            .try_fold(state, |mut state, (meta, loaded)| {
-                state.attach(meta, loaded)?;
-                Ok(state)
+            .try_fold(
+                (state, HashMap::new()),
+                |(mut state, mut live), (meta, loaded)| {
+                    state.attach_in(&mut live, meta, loaded)?;
+                    Ok((state, live))
+                },
+            )
+            .map(|(mut state, live)| {
+                // Hashed while the segments were read, so that no row
+                // is placed in the ordered map one at a time; sorted
+                // and built in one go. The rows of the segments are as
+                // they were written: only this map is ordered here.
+                let mut live: Vec<_> = live.into_iter().collect();
+                live.sort_unstable_by_key(|(key, _)| *key);
+                state.live = live.into_iter().collect();
+                state
             })
     }
 
     /// Add a segment as the newest. The file is checked before anything is
     /// changed, so on error the state is as it was.
+    #[cfg(test)]
     fn attach(&mut self, meta: SegmentMeta, loaded: Loaded) -> Result<()> {
+        let mut live = std::mem::take(&mut self.live);
+        let attached = self.attach_in(&mut live, meta, loaded);
+        self.live = live;
+        attached
+    }
+
+    /// [`Self::attach`] where the live rows are `live`.
+    fn attach_in(
+        &mut self,
+        live_rows: &mut impl LiveRows,
+        meta: SegmentMeta,
+        loaded: Loaded,
+    ) -> Result<()> {
         let indexes = loaded.indexed(&meta.key, &self.catalog)?;
         let parts = loaded.parts_of(&indexes);
         let Loaded { file, vectors, .. } = loaded;
@@ -2816,7 +2880,7 @@ impl State {
         }
         let index = self.segments.len();
         for key in &file.tombstones {
-            self.forget(*key);
+            self.forget_in(live_rows, *key);
         }
         let dead: Vec<bool> = file
             .rows
@@ -2826,7 +2890,7 @@ impl State {
                 let live = self.catalog.contains(*collection);
                 if live {
                     let location = Location::Segment(index, row);
-                    if let Some(shadowed) = self.live.insert((*collection, object.id), location) {
+                    if let Some(shadowed) = live_rows.put((*collection, object.id), location) {
                         self.mark_dead(shadowed);
                     }
                     self.corpora.entry(*collection).or_default().count(
