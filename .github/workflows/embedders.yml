@@ -63,6 +63,7 @@ jobs:
             -v "$RUNNER_TEMP/tei:/data" "$TEI_IMAGE" --model-id BAAI/bge-base-en-v1.5
           for i in $(seq 120); do
             curl -sf http://127.0.0.1:8099/health >/dev/null && exit 0
+            test "$(docker inspect -f '{{.State.Running}}' tei)" = true || break
             sleep 3
           done
           docker logs tei

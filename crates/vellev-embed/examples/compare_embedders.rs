@@ -135,6 +135,12 @@ async fn main() {
         .map(|q| format!("{QUERY_PREFIX}{q}"))
         .collect();
 
+    assert!(
+        documents.len() > TOP && !questions.is_empty(),
+        "read {} documents and {} queries: too few to compare",
+        documents.len(),
+        questions.len()
+    );
     let local = Local::new(MODEL, DIMENSIONS, &cache).expect("the local model");
     let tei = Http::new(&url, HttpApi::Tei, MODEL, None).expect("the TEI endpoint");
 
@@ -175,7 +181,12 @@ async fn main() {
     let (query_min, query_p1, query_median) = spread(&query_cosines);
     let least = doc_min.min(query_min);
     let mixed = tei_query_local_docs.min(local_query_tei_docs);
-    let held = least >= LIMITS.least_cosine && mixed >= LIMITS.mean_overlap;
+    // A NaN (a zero vector from one side) is not a cosine that holds.
+    let finite = doc_cosines
+        .iter()
+        .chain(&query_cosines)
+        .all(|c| c.is_finite());
+    let held = finite && least >= LIMITS.least_cosine && mixed >= LIMITS.mean_overlap;
 
     let mut report = String::new();
     writeln!(report, "## Local bge-base against TEI\n").unwrap();
