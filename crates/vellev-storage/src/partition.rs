@@ -3331,11 +3331,7 @@ impl Writer {
         let Some((built, _share)) = built else {
             return Err(stopped());
         };
-        let prepared = Self::prepared(names.meta(shape), built, self.writes())?;
-        #[cfg(test)]
-        if prepared.index.is_some() {
-            lock(&self.encoded_on).push(std::thread::current().id());
-        }
+        let prepared = self.prepared(names.meta(shape), built, None).await?;
         staged.flushing = snapshot.share.clone();
         let uploaded = self
             .upload_stopping(&prepared, staged, stopping, None)
@@ -3483,8 +3479,32 @@ impl Writer {
     }
 
     /// A built segment as `meta` names it, with its index file's frame if
-    /// it has one, and its indexes' curves.
-    fn prepared(mut meta: SegmentMeta, built: Built, format: u16) -> Result<Prepared> {
+    /// it has one, and its indexes' curves: encoded off the async threads,
+    /// an index of 300k rows taking 0.2 to 0.6 s. Given up while it waits
+    /// its turn there, what was built, a merge's as `build` says, is freed
+    /// off them too.
+    async fn prepared(
+        &self,
+        meta: SegmentMeta,
+        built: Built,
+        build: Option<Arc<MergeBuild>>,
+    ) -> Result<Prepared> {
+        let built = FreedOff::new(built).of(build);
+        let format = self.writes();
+        #[cfg(test)]
+        let encoded_on = self.encoded_on.clone();
+        blocking(move || {
+            let prepared = Self::encoded(meta, built.into_inner(), format);
+            #[cfg(test)]
+            if matches!(&prepared, Ok(prepared) if prepared.index.is_some()) {
+                lock(&encoded_on).push(std::thread::current().id());
+            }
+            prepared
+        })
+        .await?
+    }
+
+    fn encoded(mut meta: SegmentMeta, built: Built, format: u16) -> Result<Prepared> {
         // A clustered index built here scans as the curve of the rows it
         // was tuned on says, and the segment keeps that curve.
         if meta.index.is_some() {
@@ -4140,9 +4160,9 @@ impl Writer {
         // `clean` leaves the merge's while it is under way.
         let mut staged = self.staging();
         let encoding = Instant::now();
-        let merged = Self::prepared(names.meta(shape), built, self.writes());
-        #[cfg(test)]
-        lock(&self.encoded_on).push(std::thread::current().id());
+        let merged = self
+            .prepared(names.meta(shape), built, Some(build.clone()))
+            .await;
         self.phase_ended(MergePhase::Encode, merged.is_ok(), encoding);
         let merged = merged?;
         #[cfg(test)]
