@@ -490,6 +490,13 @@ A release whose requests may hold something the previous one does not
 understand raises the protocol and sends such a request on only once
 every node registered speaks it.
 
+Protocol 2 (DW-672): a restore is counted by the coordinator, in the
+commit that makes it, so that a collection's identity changes with it. A
+node of protocol 1 makes restores without counting them; nodes of 2 refuse
+a restore while one has been heard from within a lease. Migration
+`0013_restore_epoch.sql` only adds two columns, each with a default, so
+that a node of the release before goes on working beside it.
+
 A restore is made once only by a node that records it under the request
 that named it (`x-vellev-request`). A node of a release before that ignores
 the header, so while such a node holds a tenant, a restore tried again

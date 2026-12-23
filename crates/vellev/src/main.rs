@@ -63,6 +63,24 @@ enum Command {
     Import(Import),
     /// Back a tenant up, and put it back as it was; needs an admin key.
     Backup(Box<Backup>),
+    /// Look after the database that coordinates a cluster.
+    #[command(subcommand)]
+    Coordinator(CoordinatorAction),
+}
+
+#[derive(Subcommand)]
+enum CoordinatorAction {
+    /// Give the coordinator a new era, so that no collection is described
+    /// with an identity it was described with before. Run it once, after
+    /// the coordinator's database is restored from a backup of itself,
+    /// which gives back its counters as they were, and before any node
+    /// serves from it; then start every node. Nodes running while it is
+    /// run describe collections by the era they had until they restart.
+    RenewEra {
+        /// The database's URL.
+        #[arg(long, env = "VELLEV_DATABASE_URL", hide_env_values = true)]
+        database_url: String,
+    },
 }
 
 #[derive(clap::Args)]
@@ -411,6 +429,18 @@ async fn main() -> Result<ExitCode> {
                 ),
             }
             tracing::info!("vellev stopped");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Coordinator(CoordinatorAction::RenewEra { database_url }) => {
+            let coordinator = vellev_storage::coordinator::PostgresCoordinator::connect(
+                &database_url,
+                1,
+                Duration::from_secs(30),
+            )
+            .await
+            .wrap_err("connecting to Postgres")?;
+            let era = coordinator.renew_era().await?;
+            println!("the coordinator's era is now {era}");
             Ok(ExitCode::SUCCESS)
         }
         Command::Openapi => {

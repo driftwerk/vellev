@@ -6356,3 +6356,50 @@ async fn the_written_format_rises_only_when_every_node_reads_it_and_never_falls(
     assert_eq!(c.raise_format(1).await.unwrap(), 2, "it never falls");
     assert_eq!(c.format().await.unwrap(), 2);
 }
+
+/// DW-672: renewing the era changes what every partition says it is, and
+/// nothing else: it is what a coordinator restored from a backup of its
+/// database is given, so that no identity it said before is said again.
+#[tokio::test]
+async fn renewing_the_era_changes_every_epoch_and_nothing_else() {
+    let memory = Memory::new();
+    let key = registered(&memory).await;
+    let (held, _) = lease(&memory, &key, &node("a")).await;
+    memory
+        .coordinator
+        .commit(&held, restoring_commit(1, "m1"))
+        .await
+        .unwrap();
+    let before = memory.coordinator.committed(&key).await.unwrap().unwrap();
+    let renewed = memory.coordinator.renew_era();
+    let after = memory.coordinator.committed(&key).await.unwrap().unwrap();
+    assert_ne!(before.epoch.era, renewed);
+    assert_eq!(after.epoch.era, renewed);
+    assert_eq!(after.epoch.restores, before.epoch.restores);
+    assert_eq!(after.log_position, before.log_position);
+    assert_eq!(after.incarnation, before.incarnation);
+}
+
+#[tokio::test]
+async fn renewing_the_era_of_postgres_changes_every_epoch_and_nothing_else() {
+    let Some(pg) = Pg::connect().await else {
+        return;
+    };
+    let key = registered(&pg).await;
+    let (held, _) = lease(&pg, &key, &node("a")).await;
+    pg.coordinator
+        .commit(&held, restoring_commit(1, "m1"))
+        .await
+        .unwrap();
+    let other = beside(&key, 1);
+    pg.coordinator.register(&other).await.unwrap();
+    let before = pg.coordinator.committed(&key).await.unwrap().unwrap();
+    let renewed = pg.coordinator.renew_era().await.unwrap();
+    let after = pg.coordinator.committed(&key).await.unwrap().unwrap();
+    assert_ne!(before.epoch.era, renewed);
+    assert_eq!(after.epoch.era, renewed);
+    assert_eq!(after.epoch.restores, before.epoch.restores);
+    assert_eq!(after.log_position, before.log_position);
+    let theirs = pg.coordinator.committed(&other).await.unwrap().unwrap();
+    assert_eq!(theirs.epoch.era, renewed, "every partition, one era");
+}
