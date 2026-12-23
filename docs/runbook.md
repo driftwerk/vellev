@@ -130,8 +130,10 @@ changed after; drop the collection and make it again to change it.
   `{"collections": {"code": true, "scratch": false}}` holds `code` and
   leaves `scratch` out. Leaving something out this way also needs format 3.
   Such a backup is not counted by the schedule, which takes its own when
-  due. With `VELLEV_BACKUP_TIERS` set it can still be the one a stretch
-  keeps, in place of a whole one taken later in that stretch.
+  due. Nor does it stand in for a whole one as backups are pruned: the
+  newest whole one holding data is kept, however old, and tiers thin the two
+  kinds apart. While a rolling upgrade runs, send such a request only to
+  upgraded nodes: an older one reads no body and backs up everything.
 - Backup listings and the answers of restores from a backup say what was
   left out, as `left_out`. A restore asked again after its backup was pruned
   is answered without it.

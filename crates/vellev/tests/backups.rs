@@ -611,3 +611,18 @@ async fn a_collection_left_out_is_named_by_listings_and_restores() {
     let (status, _) = served.call(Method::GET, code, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn an_empty_chunked_body_asks_for_nothing_in_particular() {
+    let served = Cluster::new().serve_backing_up_to(memory()).await;
+    served.with_notes(supplied()).await;
+    let empty = reqwest::Body::wrap_stream(futures::stream::empty::<std::io::Result<Vec<u8>>>());
+    let answer = reqwest::Client::new()
+        .post(format!("{}{BACKUPS}", served.url))
+        .bearer_auth(KEY)
+        .body(empty)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::CREATED);
+}

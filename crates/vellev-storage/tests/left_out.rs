@@ -7,7 +7,7 @@ mod common;
 use std::sync::atomic::AtomicU16;
 
 use common::*;
-use vellev_storage::backups::{Backup, Backups, Held, Owner};
+use vellev_storage::backups::{Backup, Backups, Held, Owner, Retention, Tier};
 use vellev_storage::coordinator::{Clock, Restore};
 use vellev_storage::{Batch, Embedded, Merging};
 
@@ -542,4 +542,47 @@ async fn an_answer_to_a_write_of_what_is_left_out_is_not_kept() {
             assert!(!holds(&bytes, &value.to_be_bytes()), "{key} holds {value}");
         }
     }
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A backup asked to leave out what the settings hold is not one the tenant
+/// can be got back from whole: it stands in for none.
+#[tokio::test]
+async fn a_partial_backup_does_not_have_the_last_whole_one_pruned() {
+    let cluster = Cluster::new().await;
+    let _writer = written(&cluster).await;
+    let backups = Backups::new(memory()).timed_by(cluster.clock.clone());
+    let whole = take(&backups, &cluster).await;
+    cluster.clock.advance(40 * DAY);
+    choosing(&backups, &cluster, &[("notes", false)])
+        .await
+        .unwrap();
+    let owner = owner(&cluster).await;
+    backups.prune(&owner, 35 * DAY, &Holding).await.unwrap();
+    let listed = backups.list(&owner).await.unwrap();
+    assert!(listed.iter().any(|b| b.id == whole.id), "{listed:?}");
+}
+
+#[tokio::test]
+async fn a_partial_backup_takes_no_whole_ones_place_in_a_tier() {
+    let cluster = Cluster::new().await;
+    let _writer = written(&cluster).await;
+    let backups = Backups::new(memory()).timed_by(cluster.clock.clone());
+    choosing(&backups, &cluster, &[("notes", false)])
+        .await
+        .unwrap();
+    let mut taken = Vec::new();
+    for _ in 0..2 {
+        cluster.clock.advance(Duration::from_secs(60));
+        taken.push(take(&backups, &cluster).await);
+    }
+    let tiers = Retention::Tiers(vec![Tier {
+        until: 10 * DAY,
+        every: DAY,
+    }]);
+    let owner = owner(&cluster).await;
+    backups.prune(&owner, tiers, &Holding).await.unwrap();
+    let listed = backups.list(&owner).await.unwrap();
+    assert!(listed.iter().any(|b| b.id == taken[0].id), "{listed:?}");
 }

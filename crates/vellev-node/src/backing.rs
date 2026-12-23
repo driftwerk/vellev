@@ -2043,6 +2043,7 @@ mod tests {
                 left_out: Vec::new(),
             }],
             left_out: Vec::new(),
+            partial: false,
             keys: Vec::new(),
             restore_window: None,
         };

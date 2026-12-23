@@ -1093,6 +1093,7 @@ fn a_backup_says_where_its_default_partition_was() {
             taken(PartitionNumber::DEFAULT, 3),
         ],
         left_out: Vec::new(),
+        partial: false,
         keys: Vec::new(),
         restore_window: None,
     };

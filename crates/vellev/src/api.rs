@@ -91,12 +91,19 @@ impl<T: DeserializeOwned + Serialize + Default> FromRequest<App> for IfSent<T> {
     type Rejection = ApiError;
 
     async fn from_request(request: axum::extract::Request, app: &App) -> Result<Self, ApiError> {
-        use axum::body::HttpBody;
-        if request.body().size_hint().exact() == Some(0) {
+        // Read whole: a chunked body says nothing of its length, and may be
+        // empty. The route took any body before it took one of these.
+        let (parts, body) = request.into_parts();
+        let read = axum::extract::Request::from_parts(parts.clone(), body);
+        let bytes = axum::body::Bytes::from_request(read, app)
+            .await
+            .map_err(|rejection| ApiError::invalid(rejection.body_text()))?;
+        if bytes.is_empty() {
             return Ok(IfSent(T::default()));
         }
-        // `null` is nothing sent too: the route took any body before.
-        let Strict(read) = Strict::<Option<T>>::from_request(request, app).await?;
+        // `null` is nothing sent too.
+        let sent = axum::extract::Request::from_parts(parts, bytes.into());
+        let Strict(read) = Strict::<Option<T>>::from_request(sent, app).await?;
         Ok(IfSent(read.unwrap_or_default()))
     }
 }

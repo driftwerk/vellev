@@ -176,6 +176,11 @@ pub struct Backup {
     /// The collections it left out: a restore from it does not have them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<CollectionName>,
+    /// Whether it leaves out something the collections' settings hold, as
+    /// whoever asked for it chose. Such a one stands in for no other as
+    /// backups are pruned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     /// The tenant's keys, by the hashes of their secrets.
     #[serde(default)]
     pub keys: Vec<TenantKey>,
@@ -664,14 +669,26 @@ impl Backups {
         };
         let mut by_time: Vec<&(String, Backup)> = complete().collect();
         by_time.sort_by_key(|(_, backup)| backup.taken_at);
-        let times: Vec<_> = by_time.iter().map(|(_, backup)| backup.taken_at).collect();
-        let kept_whatever = [newest(|_| true), newest(Backup::holds_data)];
+        // Partial ones are thinned among themselves, so that none takes the
+        // place of a whole one in a tier, and the newest whole one holding
+        // anything is kept whatever its age.
+        let (partial, whole): (Vec<_>, Vec<_>) = by_time
+            .iter()
+            .copied()
+            .partition(|(_, backup)| backup.partial);
+        let dropped = [whole, partial].into_iter().flat_map(|group| {
+            let times: Vec<_> = group.iter().map(|(_, backup)| backup.taken_at).collect();
+            let drops = keep.drops(now, &times);
+            group.into_iter().zip(drops).filter(|(_, dropped)| *dropped)
+        });
+        let kept_whatever = [
+            newest(|_| true),
+            newest(Backup::holds_data),
+            newest(|backup| backup.holds_data() && !backup.partial),
+        ];
         let aged = Aged {
             now,
-            dropped: by_time
-                .iter()
-                .zip(keep.drops(now, &times))
-                .filter(|(_, dropped)| *dropped)
+            dropped: dropped
                 .map(|((key, _), _)| key.clone())
                 .filter(|key| !kept_whatever.iter().flatten().any(|kept| kept == key))
                 .collect(),
@@ -1031,6 +1048,7 @@ async fn taken(
     let mut taken = Vec::with_capacity(partitions.len());
     let mut left_out = Vec::new();
     let mut names = HashSet::new();
+    let mut partial = false;
     for key in partitions {
         let committed = coordinator
             .committed(key)
@@ -1039,6 +1057,7 @@ async fn taken(
         let contents =
             Partition::contents(key.clone(), primary.clone(), &committed, choices).await?;
         names.extend(contents.names);
+        partial |= contents.partial;
         let files = match contents.left_out.is_empty() {
             true => contents.files,
             false => {
@@ -1077,6 +1096,7 @@ async fn taken(
         taken_at: taken_at(now),
         partitions: taken,
         left_out,
+        partial,
         keys: coordinator.keys(&owner.tenant).await?,
         restore_window: coordinator.restore_window(&owner.tenant).await?,
     }))

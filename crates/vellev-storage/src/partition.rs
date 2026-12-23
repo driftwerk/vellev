@@ -421,6 +421,8 @@ pub(crate) struct Contents {
     pub names: Vec<CollectionName>,
     /// Whether what is left out is what the collections' settings say.
     pub as_set: bool,
+    /// Whether something the settings hold is left out, as a request asked.
+    pub partial: bool,
     /// The collections left out of backups that anything in those files may
     /// be of, dropped ones among them.
     pub left_out: Vec<CollectionId>,
@@ -662,6 +664,9 @@ impl Partition {
         let as_set = schemas
             .iter()
             .all(|(id, schema)| held(id, schema) == schema.backup);
+        let partial = schemas
+            .iter()
+            .any(|(id, schema)| schema.backup && !held(id, schema));
         for (id, schema) in &schemas {
             match held(id, schema) {
                 true => out.remove(id),
@@ -683,6 +688,7 @@ impl Partition {
             files,
             names,
             as_set,
+            partial,
             left_out,
             left_out_names,
         })
