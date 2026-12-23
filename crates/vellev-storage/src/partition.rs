@@ -1416,6 +1416,9 @@ impl Follower {
     }
 }
 
+/// How many merges passed over in a row are said.
+const SAID_PASSED_OVER: u64 = 8;
+
 /// The one node allowed to change a partition, for as long as its lease's
 /// generation is current. Nothing it writes is visible, here or anywhere,
 /// until the coordinator has accepted the commit.
@@ -1532,6 +1535,8 @@ pub struct Writer {
     merge_planned_order: AtomicU64,
     /// The stale segments found over the cap, by key, each counted once.
     over_cap: std::sync::Mutex<HashSet<String>>,
+    /// How many merges in a row have been passed over for want of room.
+    passed_over: AtomicU64,
     /// Whether the writer is being let go, so that no merge or rows pass is
     /// to begin on it: set and read only under `merge_stop`'s lock, and
     /// never cleared.
@@ -1986,6 +1991,7 @@ impl Writer {
             merge_planned_mark: AtomicBool::new(false),
             merge_planned_order: AtomicU64::new(0),
             over_cap: std::sync::Mutex::default(),
+            passed_over: AtomicU64::new(0),
             merges_closed: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             merges_spared: AtomicBool::new(false),
@@ -3931,23 +3937,24 @@ impl Writer {
             let spilled = spills.as_ref().map(Spills::held_going_up);
             // And what its turn takes of the allowance, if there is one.
             let limited = self.merge_builds.limited();
-            let measured = self.merge_builds.measures_room();
-            let (reckoned, over_cap) = self.partition.read(|state| {
-                let (merge, over_cap) = state.merge_within(&self.merging, spilled);
-                let reckoned = merge.map(|merge| match limited || measured {
+            let merging = self.merging_in_room();
+            let ((reckoned, over_cap), passed_over) = self.partition.read(|state| {
+                let (merge, over_cap) = state.merge_within(&merging, spilled);
+                // Whether the merge due was passed over for want of room,
+                // for another or for none.
+                let passed_over = merging.room != usize::MAX
+                    && state.merge_within(&self.merging, spilled).0 != merge;
+                let reckoned = merge.map(|merge| match limited {
                     true => {
-                        let above = self.merging.clustered_above;
+                        let above = merging.clustered_above;
                         state.merge_reckoning(&merge, above, spilled).peak()
                     }
                     false => 0,
                 });
-                (reckoned, over_cap)
+                ((reckoned, over_cap), passed_over)
             });
             self.note_over_cap(over_cap);
-            if reckoned.is_some_and(|reckoned| !self.merge_builds.fits(reckoned)) {
-                tracing::debug!(partition = %self.lease.key, "no room in memory to merge yet");
-                return Ok(None);
-            }
+            self.note_passed_over(passed_over);
             Ok::<_, StorageError>(reckoned.map(|reckoned| match limited {
                 true => reckoned.saturating_mul(PLANNED_FACTOR),
                 false => 0,
@@ -4457,6 +4464,33 @@ impl Writer {
 
     /// Count and tell of each stale segment of `keys`, left over the cap,
     /// the first time it is found so.
+    /// [`Self::merging`], held to the room in memory there is now.
+    fn merging_in_room(&self) -> Merging {
+        Merging {
+            room: self.merge_builds.room(),
+            ..self.merging
+        }
+    }
+
+    /// Count a merge passed over for want of room, and say so once it has
+    /// been passed over [`SAID_PASSED_OVER`] times in a row, and as often
+    /// again: it is not to be stuck unseen.
+    fn note_passed_over(&self, passed_over: bool) {
+        if !passed_over {
+            self.passed_over.store(0, Ordering::SeqCst);
+            return;
+        }
+        self.merge_builds.passed_over_for_room();
+        let times = self.passed_over.fetch_add(1, Ordering::SeqCst) + 1;
+        if times % SAID_PASSED_OVER == 0 {
+            tracing::warn!(
+                partition = %self.lease.key,
+                times,
+                "a merge due keeps being passed over: there is no room in memory for it"
+            );
+        }
+    }
+
     fn note_over_cap(&self, keys: Vec<String>) {
         let mut seen = lock(&self.over_cap);
         for key in keys {
@@ -4478,8 +4512,9 @@ impl Writer {
     fn merge_planned(&self) -> Option<MergePlanned> {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);
+        let merging = self.merging_in_room();
         self.partition.read(|state| {
-            let merge = state.merge_within(&self.merging, spilled).0?;
+            let merge = state.merge_within(&merging, spilled).0?;
             let above = self.merging.clustered_above;
             Some(MergePlanned {
                 run: state.merge_run(&merge),

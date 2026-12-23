@@ -572,8 +572,10 @@ it).
   tenants (an eighth of `memory.max` unless set), and while its anonymous
   memory is within ten points of the hard line. Tenants holding the most are
   flushed early, so there can be more, smaller segments. No merge is begun
-  that does not fit under the hard line. New:
-  `vellev_writes_held_for_memory_total`.
+  that does not fit under the hard line, a smaller one being made if one
+  does. `VELLEV_UNFLUSHED_MB=0` turns off the bound, not the memory line. New:
+  `vellev_writes_held_for_memory_total` and
+  `vellev_merges_skipped_total{reason="no_room_in_memory"}`.
 - **Merges are stopped at a hard line on measured memory.** A node whose
   cgroup has a `memory.max` watches its anonymous memory, and at
   `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),

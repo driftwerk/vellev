@@ -837,6 +837,9 @@ struct TenantWork {
     /// Set while the node holds too much unflushed and wants this tenant
     /// flushed, short of its rows or not.
     pressed: AtomicBool,
+    /// What the writes to this tenant let through and not yet committed are
+    /// reckoned at.
+    coming: AtomicUsize,
     /// See [`Settings::clean_at_least_every`].
     clean_at_least_every: Duration,
     /// When it was last cleaned up all through, or opened.
@@ -1427,26 +1430,29 @@ impl Tenant {
             // Refused for its backlog before it is counted against the
             // tenant's limits: a write turned away costs it nothing.
             self.not_backlogged()?;
+        }
+        // Kept with the batch until its rows are applied, and counted as
+        // held by then.
+        let coming = match answered {
+            true => None,
+            false => self.unflushed.admit(&self.work, &batch, || {
+                self.read(|state| state.bytes_to_be_held(&batch.mutations))
+            })?,
+        };
+        if !answered {
             self.limits
                 .admit(&self.work.id, Asked::Write, batch.mutations.len())?;
             self.can_embed(&batch.mutations)?;
         }
-        // Held until the rows are applied, and counted as held by then.
-        let coming = match answered {
-            true => None,
-            false => self.unflushed.admit(&self.work, &batch)?,
-        };
         let made = match answered {
             true => Embedded::new(),
             false => self.embedded(&batch.mutations).await,
         };
         let receipt = self
             .commits
-            .submit_batch(batch, made)
+            .submit_holding(batch, made, coming.map(|coming| Box::new(coming) as _))
             .await
             .map_err(|error| self.work.failed(error))?;
-        drop(coming);
-        self.unflushed.relieve();
         // A delete by filter was let through as one write: every object
         // it deleted is one more, owed from now on.
         if !answered {
@@ -1709,6 +1715,17 @@ impl TenantWork {
         }
     }
 
+    /// Ask for an early flush of this tenant.
+    fn press(&self) {
+        self.pressed.store(true, Ordering::SeqCst);
+        let _ = self.flushes.try_send(());
+    }
+
+    /// Whether the last flush tried failed.
+    fn failing(&self) -> bool {
+        self.backoff.lock().expect("backoff lock").0 > 0
+    }
+
     /// About the bytes its unflushed rows take.
     fn held_bytes(&self) -> usize {
         self.writer.partition().figures().unflushed_bytes
@@ -1733,7 +1750,7 @@ impl TenantWork {
     /// to be: not with too few rows for its flush task to flush.
     fn flush_wait(&self) -> Option<Duration> {
         let at = self.flush_retried_at()?;
-        (self.read(State::unflushed) >= self.flush_rows)
+        (self.read(State::unflushed) >= self.flush_at())
             .then(|| at.saturating_duration_since(Instant::now()))
     }
 
@@ -4550,6 +4567,7 @@ impl Inner {
             flush_rows: *flush_rows,
             flush_backoff: *flush_backoff,
             pressed: AtomicBool::new(false),
+            coming: AtomicUsize::new(0),
             clean_at_least_every: self.settings.clean_at_least_every,
             cleaned_at: Mutex::new(Instant::now()),
             backoff: Mutex::new((0, None)),
@@ -4562,10 +4580,12 @@ impl Inner {
             hold,
             deadline,
         });
-        self.unflushed.opened(&work);
         if !lost {
             self.flushing(&work, wanted, flushed.clone());
             self.maintaining(&work, flushed);
+            self.unflushed.opened(&work);
+            // Rows replayed by the open ask for no flush of their own.
+            self.unflushed.relieve();
         }
         Ok(Arc::new(Tenant {
             work,
@@ -4614,6 +4634,7 @@ impl Inner {
             given_up: self.given_up.clone(),
         };
         let work = Arc::downgrade(work);
+        let unflushed = self.unflushed.clone();
         let flushing = tokio::spawn(async move {
             let _ends = ends;
             // A flush a write asked for, not yet looked at.
@@ -4645,20 +4666,33 @@ impl Inner {
                 // One that failed is tried again on its own, if no write
                 // asks, but never sooner than its backoff lets it.
                 let due = std::mem::take(&mut asked) || work.flush_retried_at().is_some();
+                // Asked for before this flush, which therefore answers it:
+                // one asked for while it is under way stays asked for.
+                let early = work.pressed.load(Ordering::SeqCst);
                 if due
                     && work.read(State::unflushed) >= work.flush_at()
                     && work.flush_may_be_tried()
                 {
                     match work.flush_when_due().await {
-                        Ok(Some(_)) => flushed.notify_one(),
-                        Ok(None) => {}
+                        Ok(went) => {
+                            if early {
+                                work.pressed.store(false, Ordering::SeqCst);
+                            }
+                            if went.is_some() {
+                                flushed.notify_one();
+                                // The next tenant due an early flush.
+                                unflushed.relieve();
+                            }
+                        }
+                        // Still asked for: tried again as the backoff allows.
                         Err(error) => {
                             tracing::error!(tenant = %work.id, %error, "flush failed; rows wait in memory");
                         }
                     }
                 }
-                // Asked again by the next write, if still wanted.
-                work.pressed.store(false, Ordering::SeqCst);
+                if work.read(State::unflushed) == 0 {
+                    work.pressed.store(false, Ordering::SeqCst);
+                }
             }
         });
         hold.stops(flushing.abort_handle());

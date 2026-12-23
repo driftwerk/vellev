@@ -495,7 +495,10 @@ It then waits ten seconds, thirty while a stopped merge is still ending,
 before stopping another, unless memory has climbed by 2% of the limit
 meanwhile (`vellev_hard_line_stops_total`). 0 turns the line off, and a
 cgroup with no `memory.max` has none. Flushes and opens are not stopped.
-No merge is begun whose build is reckoned not to fit under that line.
+No merge is begun whose build is reckoned not to fit under that line: a
+smaller one is made if one fits, and one passed over is counted
+(`vellev_merges_skipped_total{reason="no_room_in_memory"}`), with a warning
+when the same tenant's keeps being.
 
 Writes are held to memory too, and refused with 429 and a `retry-after`
 while there is no room (`vellev_writes_held_for_memory_total`). Deletes and
@@ -503,10 +506,13 @@ changes to collections, which add no rows, are always taken:
 
 - `VELLEV_UNFLUSHED_MB` bounds the rows not yet flushed, across all
   tenants; unset, it is an eighth of the cgroup's `memory.max`, and 0 is no
-  bound. Past half of it the tenants holding the most are flushed early,
-  however few their rows.
+  bound (the memory line below still holds). Past half of it the tenants
+  holding the most are flushed early, two at a time, however few their rows.
+  A tenant whose flushes are failing is refused once it holds a quarter of
+  the bound, so that it does not stop the others.
 - While anonymous memory is at or past ten points under the hard line (75%
-  of `memory.max` by default) every write is refused. Rows already flushed
+  of `memory.max` by default) writes are refused, one being taken whenever
+  nothing is held unflushed. Rows already flushed
   stay in memory while their tenants are in use, so a node written to faster
   than its tenants are let go reaches its capacity and stays there: give it
   more memory, or fewer tenants. 0 for the hard line turns this off too.

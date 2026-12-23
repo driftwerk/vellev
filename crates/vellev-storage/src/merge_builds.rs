@@ -510,23 +510,27 @@ impl MergeBuilds {
         self.room.get().is_some()
     }
 
-    /// Whether a build reckoned at `bytes` has room now.
-    pub(crate) fn fits(&self, bytes: usize) -> bool {
+    /// The most a build begun now may be reckoned to hold: what is left
+    /// under the line beside the builds under way, [`usize::MAX`] where
+    /// nothing is measured.
+    pub(crate) fn room(&self) -> usize {
         let Some(room) = self.room.get().and_then(|room| room.bytes()) else {
-            return true;
+            return usize::MAX;
         };
         let under_way: usize = lock(&self.under_way)
             .iter()
             .map(|build| build.bytes.load(Ordering::SeqCst))
             .sum();
-        let fits = bytes.saturating_add(under_way) <= room;
-        if !fits {
-            self.waited_for_room.fetch_add(1, Ordering::SeqCst);
-        }
-        fits
+        room.saturating_sub(under_way)
     }
 
-    /// How many merges have not been begun for want of room in memory.
+    /// Count a merge passed over for want of room.
+    pub(crate) fn passed_over_for_room(&self) {
+        self.waited_for_room.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many merges have been passed over for want of room in memory,
+    /// each time one was: a smaller one may have been made instead.
     pub fn waited_for_room(&self) -> u64 {
         self.waited_for_room.load(Ordering::SeqCst)
     }

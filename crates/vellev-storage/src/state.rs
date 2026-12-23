@@ -29,6 +29,7 @@ use crate::gate::Charge;
 use crate::merge_builds::FlushShare;
 use crate::merge_builds::MergeBuilds;
 use crate::merge_builds::OnPool;
+use crate::mutation::Mutation;
 use crate::published::FreesHeld;
 use crate::spill::{SpillAsked, SPILLED_AT_ONCE};
 use crate::stopping::{MergeStage, Stopping};
@@ -68,6 +69,10 @@ pub struct Merging {
     /// The most a merge's build is reckoned to hold at its peak, in bytes,
     /// as it is planned: [`usize::MAX`] for no cap.
     pub build_at_most: usize,
+    /// The most a run planned now may be reckoned to hold, for want of room
+    /// in memory (DW-1052): [`usize::MAX`] for no such want. Unlike the cap
+    /// it says nothing of which segments are full or over it.
+    pub room: usize,
 }
 
 impl Default for Merging {
@@ -79,6 +84,7 @@ impl Default for Merging {
             clustered_above: CLUSTERED_ABOVE,
             flush_rows: 50_000,
             build_at_most: usize::MAX,
+            room: usize::MAX,
         }
     }
 }
@@ -127,11 +133,14 @@ fn planned_run(
         if dead == 0 || (dead as f64) < rows as f64 * merging.stale {
             continue;
         }
-        if reckoned(at..at + 1) <= cap {
+        let alone = reckoned(at..at + 1);
+        if alone <= cap.min(merging.room) {
             planned.run = Some(at..at + 1);
             return planned;
         }
-        planned.over_cap.push(at);
+        if alone > cap {
+            planned.over_cap.push(at);
+        }
     }
     // A segment is small while it holds under half a merge's worth of rows,
     // and is reckoned under half the cap: one that is not is full, and left
@@ -151,7 +160,7 @@ fn planned_run(
         while end < segments.len()
             && small[end]
             && rows + segments[end].1 <= merging.rows
-            && reckoned(start..end + 1) <= cap
+            && reckoned(start..end + 1) <= cap.min(merging.room)
         {
             rows += segments[end].1;
             end += 1;
@@ -1552,9 +1561,10 @@ fn indexes_bytes(indexes: &Indexes) -> usize {
 /// About how many bytes a row takes in memory, with its place among the
 /// live rows and what the filter and keyword indexes hold of it: about as
 /// much again as its text, and a little for each value.
+const ROW_BYTES: usize = 160 + 64;
+
 fn row_bytes(Row { object, .. }: &Row) -> usize {
     touch();
-    const ROW: usize = 160 + 64;
     let properties: usize = object
         .properties
         .iter()
@@ -1568,7 +1578,31 @@ fn row_bytes(Row { object, .. }: &Row) -> usize {
                 }
         })
         .sum();
-    ROW + properties + object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
+    ROW_BYTES + properties + object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
+}
+
+/// As [`row_bytes`] counts a row, of one as a caller gives it, with a code
+/// for its vector of `dimensions`.
+fn given_bytes(
+    properties: &serde_json::Map<String, serde_json::Value>,
+    dimensions: usize,
+) -> usize {
+    let properties: usize = properties
+        .iter()
+        .map(|(name, value)| name.len() + 80 + given_value_bytes(value))
+        .sum();
+    ROW_BYTES + properties + dimensions * 4 + dimensions / 4
+}
+
+fn given_value_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(text) => text.len() * 2,
+        serde_json::Value::Array(values) => values
+            .iter()
+            .map(|value| given_value_bytes(value) + 24)
+            .sum(),
+        _ => 0,
+    }
 }
 
 /// What the memtable's rows come to, added to as each is applied, dead or
@@ -2675,6 +2709,99 @@ impl State {
         self.catalog.get(name).map(|(_, schema)| schema)
     }
 
+    /// About the most bytes `mutations` will add to what is held until the
+    /// next flush (DW-1052), erring high: a row changed in part is written
+    /// again whole, and one with no vector of its own in a collection that
+    /// embeds is given one.
+    pub fn bytes_to_be_held(&self, mutations: &[Mutation]) -> usize {
+        // Collections the batch declares, and rows it writes, which a later
+        // change of the same batch changes again.
+        let mut declared: HashMap<&CollectionName, usize> = HashMap::new();
+        let mut written: HashMap<(&CollectionName, ObjectId), usize> = HashMap::new();
+        let mut total = 0;
+        for mutation in mutations {
+            let dimensions = |name: &CollectionName| {
+                declared.get(name).copied().unwrap_or_else(|| {
+                    self.collection(name)
+                        .map_or(0, |schema| schema.embedding.dimensions as usize)
+                })
+            };
+            let (row, bytes) = match mutation {
+                Mutation::CreateCollection(schema) => {
+                    declared.insert(&schema.name, schema.embedding.dimensions as usize);
+                    continue;
+                }
+                Mutation::Upsert {
+                    collection,
+                    id,
+                    properties,
+                    vector,
+                    ..
+                }
+                | Mutation::Insert {
+                    collection,
+                    id,
+                    properties,
+                    vector,
+                } => {
+                    let dimensions = vector
+                        .as_ref()
+                        .map_or_else(|| dimensions(collection), Vec::len);
+                    ((collection, *id), given_bytes(properties, dimensions))
+                }
+                Mutation::Patch { collection, id, .. }
+                | Mutation::Increment { collection, id, .. }
+                | Mutation::Append { collection, id, .. } => {
+                    // The row as it is, and what the change puts in it.
+                    let row = (collection, *id);
+                    let was = written.get(&row).copied().unwrap_or_else(|| {
+                        let dimensions = dimensions(collection);
+                        let stored: usize = self.get(collection, *id).map_or(0, |live| {
+                            live.object
+                                .properties
+                                .iter()
+                                .map(|(name, value)| {
+                                    name.len()
+                                        + 80
+                                        + match value {
+                                            Value::Text(text) => text.len() * 2,
+                                            Value::TextArray(texts) => {
+                                                texts.iter().map(|text| text.len() * 2 + 24).sum()
+                                            }
+                                            _ => 0,
+                                        }
+                                })
+                                .sum()
+                        });
+                        ROW_BYTES + stored + dimensions * 4 + dimensions / 4
+                    });
+                    let added = match mutation {
+                        Mutation::Patch { properties, .. } => {
+                            given_bytes(properties, 0) - ROW_BYTES
+                        }
+                        Mutation::Append {
+                            property, values, ..
+                        } => {
+                            property.len()
+                                + 80
+                                + values
+                                    .iter()
+                                    .map(|value| value.len() * 2 + 24)
+                                    .sum::<usize>()
+                        }
+                        Mutation::Increment { property, .. } => property.len() + 80,
+                        _ => 0,
+                    };
+                    (row, was + added)
+                }
+                _ => continue,
+            };
+            written.insert(row, bytes);
+            total += bytes;
+        }
+        total
+    }
+
     pub fn get(&self, collection: &CollectionName, id: ObjectId) -> Option<Live<'_>> {
         self.row(self.catalog.get(collection)?.0, id)
     }
@@ -3277,7 +3404,7 @@ impl State {
             .collect();
         let planned = planned_run(&sizes, merging, &|run| {
             // Nothing is reckoned with no cap to hold it to.
-            if merging.build_at_most == usize::MAX {
+            if merging.build_at_most == usize::MAX && merging.room == usize::MAX {
                 return 0;
             }
             let merge = Merge {
@@ -4922,6 +5049,25 @@ mod tests {
     /// As [`planned_run`], with no cap: the run.
     fn uncapped(sizes: &[(usize, usize)], merging: &Merging) -> Option<std::ops::Range<usize>> {
         planned_run(sizes, merging, &|_| 0).run
+    }
+
+    /// A rewrite there is no room for is passed over for the next merge
+    /// that fits, and is not said to be over the cap.
+    #[test]
+    fn a_merge_with_no_room_gives_way_to_one_that_fits() {
+        let segments = [(1000, 400), (100, 100), (100, 100), (100, 100), (100, 100)];
+        let rows = |run: std::ops::Range<usize>| segments[run].iter().map(|s| s.0).sum();
+        let merging = |room| Merging {
+            flush_rows: 100,
+            room,
+            ..Merging::default()
+        };
+        let plan = planned_run(&segments, &merging(usize::MAX), &rows);
+        assert_eq!(plan.run, Some(0..1));
+        let plan = planned_run(&segments, &merging(500), &rows);
+        assert_eq!(plan.run, Some(1..5));
+        assert!(plan.over_cap.is_empty(), "{:?}", plan.over_cap);
+        assert_eq!(planned_run(&segments, &merging(0), &rows).run, None);
     }
 
     /// A tenant of the benchmark: its segments' live rows, oldest first, and
