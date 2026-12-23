@@ -3154,8 +3154,8 @@ async fn markers_of(backup: &Arc<dyn Blobs>, timeline: &Timeline) -> Vec<String>
 }
 
 #[tokio::test]
-async fn a_checkpoints_marker_is_put_before_its_link_a_log_has_none_and_the_timeline_is_declared_once()
-{
+async fn a_checkpoints_marker_is_put_before_its_link_a_log_has_none_and_the_timeline_is_declared_once(
+) {
     let (cluster, writer) = written().await;
     let base = begun(&cluster).await;
     let recording = Recording::over(a_backup());
@@ -3195,10 +3195,7 @@ async fn a_checkpoints_marker_is_put_before_its_link_a_log_has_none_and_the_time
 
     // A later checkpoint adds one marker, and the declaration is not put
     // again.
-    writer
-        .commit(vec![upsert("notes", 9, 9)])
-        .await
-        .unwrap();
+    writer.commit(vec![upsert("notes", 9, 9)]).await.unwrap();
     writer.flush().await.unwrap();
     ship(&shipper, &cluster, 100).await;
     let made = links(&backup, &timeline).await;
@@ -3216,8 +3213,8 @@ async fn a_checkpoints_marker_is_put_before_its_link_a_log_has_none_and_the_time
 }
 
 #[tokio::test]
-async fn a_failure_between_a_checkpoints_marker_and_its_link_leaves_a_marker_that_the_retry_makes_true()
-{
+async fn a_failure_between_a_checkpoints_marker_and_its_link_leaves_a_marker_that_the_retry_makes_true(
+) {
     let (cluster, _writer) = written().await;
     let base = begun(&cluster).await;
     let recording = Recording::over(a_backup());
@@ -3256,7 +3253,8 @@ async fn a_failure_between_a_checkpoints_marker_and_its_link_leaves_a_marker_tha
 }
 
 #[tokio::test]
-async fn a_timeline_that_already_holds_a_link_is_never_declared_though_its_checkpoints_get_markers() {
+async fn a_timeline_that_already_holds_a_link_is_never_declared_though_its_checkpoints_get_markers()
+{
     let (cluster, _writer) = written().await;
     begun(&cluster).await;
     let backup = a_backup();
