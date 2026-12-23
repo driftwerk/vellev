@@ -14,6 +14,7 @@ use vellev_core::{NodeId, TenantId};
 use vellev_embed::Embedders;
 use vellev_node::{Node, RequestBounds, Served, Settings};
 
+use crate::database_url;
 use crate::memory::MemoryFiles;
 use crate::server::Limits;
 use object_store::aws::AmazonS3ConfigKey;
@@ -738,10 +739,10 @@ impl Config {
     /// other nodes at `advertise_url` or else at this host on `port`.
     pub async fn node(&self, store: ObjectBlobs, port: u16) -> Result<Node> {
         let within = Duration::from_secs(self.database_timeout_secs);
-        let coordinator =
-            PostgresCoordinator::connect(&self.database_url, self.database_connections, within)
-                .await
-                .wrap_err("connecting to Postgres")?;
+        let url = database_url::for_driver(&self.database_url)?;
+        let coordinator = PostgresCoordinator::connect(&url, self.database_connections, within)
+            .await
+            .wrap_err("connecting to Postgres")?;
         let blobs: Arc<dyn Blobs> = Arc::new(store);
         let blobs = match &self.cache_dir {
             Some(dir) => {

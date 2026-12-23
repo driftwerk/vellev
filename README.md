@@ -433,6 +433,11 @@ keys, only commas and whitespace) are refused, and the node gives up after
 10 seconds (about 15 at most). Each start, a retry included, needs a pipe of
 its own.
 
+With the flag, the URL is also the whole of how Postgres is reached: the node
+does not start while a `PG*` variable the driver reads (`PGHOST`,
+`PGPASSWORD`, `PGSSLMODE` and the rest) is set, and a URL without a password
+takes none from `~/.pgpass`.
+
 Only these two secrets take the pipe; others, such as `--embedding-keys`
 (`VELLEV_EMBEDDING_KEYS`) and the object store's AWS credentials, do not. On
 Linux, another process of the same user can open the pipe through `/proc`,
