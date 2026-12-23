@@ -1,0 +1,179 @@
+//! What a response carries of a vector when asked: the array as ever, or
+//! one string of base64 holding the bits as stored (F8, response side).
+
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::*;
+use serde_json::{json, Value};
+use vellev_api::wire::encode;
+
+/// Vectors with awkward values, of two dimensions.
+fn vectors() -> Vec<[f32; 2]> {
+    vec![
+        [0.0, -0.0],
+        [1.0, 0.0],
+        [f32::MIN_POSITIVE, f32::from_bits(1)],
+        [1e15, -1e15],
+        [0.1, 0.2],
+        [-3.5, 2.25],
+    ]
+}
+
+async fn stocked() -> Served {
+    let served = Served::new().await;
+    served.with_notes(supplied()).await;
+    for (n, vector) in vectors().iter().enumerate() {
+        let content =
+            json!({ "properties": { "title": format!("fox {n}"), "n": n }, "vector": vector });
+        served
+            .ok(Method::PUT, &object(n as u64 + 1), Some(content))
+            .await;
+    }
+    served
+}
+
+/// The objects an answer holds, whichever route.
+fn objects(answer: &Value) -> Vec<&Value> {
+    let list = answer
+        .get("results")
+        .or_else(|| answer.get("objects"))
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{answer}"));
+    list.iter()
+        .map(|found| found.get("object").unwrap_or(found))
+        .collect()
+}
+
+/// What each route is asked, to answer every object with its vector.
+fn routes(extra: Value) -> Vec<(&'static str, Value)> {
+    let mut asked = vec![
+        (
+            "nearest",
+            json!({ "vector": [1.0, 0.0], "limit": 10, "vectors": true }),
+        ),
+        (
+            "keyword",
+            json!({ "text": "fox", "limit": 10, "vectors": true }),
+        ),
+        (
+            "hybrid",
+            json!({ "text": "fox", "vector": [1.0, 0.0], "limit": 10, "vectors": true }),
+        ),
+        ("list", json!({ "limit": 10, "vectors": true })),
+    ];
+    for (_, body) in &mut asked {
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+    }
+    asked
+}
+
+fn path(route: &str) -> String {
+    format!("{NOTES}/{route}")
+}
+
+#[tokio::test]
+async fn every_route_that_returns_objects_can_answer_a_vector_as_base64_exactly_as_stored() {
+    let served = stocked().await;
+    let by_title: std::collections::HashMap<String, [f32; 2]> = vectors()
+        .into_iter()
+        .enumerate()
+        .map(|(n, v)| (format!("fox {n}"), v))
+        .collect();
+    for (route, body) in routes(json!({ "vector_format": "base64" })) {
+        let answer = served.ok(Method::POST, &path(route), Some(body)).await;
+        let found = objects(&answer);
+        assert_eq!(found.len(), vectors().len(), "{route}: {answer}");
+        for object in found {
+            assert!(
+                object.get("vector").is_none(),
+                "{route}: instead of: {object}"
+            );
+            let sent = by_title[object["properties"]["title"].as_str().unwrap()];
+            assert_eq!(
+                object["vector_base64"].as_str(),
+                Some(encode(&sent).as_str()),
+                "{route}: the bits stored, as stored: {object}"
+            );
+        }
+    }
+}
+
+/// R4: a request that does not ask is answered as it always was.
+#[tokio::test]
+async fn an_answer_that_is_not_asked_to_be_base64_is_the_array_and_has_no_new_field() {
+    let served = stocked().await;
+    for json_or_none in [json!({}), json!({ "vector_format": "json" })] {
+        for (route, body) in routes(json_or_none) {
+            let answer = served.ok(Method::POST, &path(route), Some(body)).await;
+            for object in objects(&answer) {
+                assert!(object["vector"].is_array(), "{route}: {object}");
+                assert!(object.get("vector_base64").is_none(), "{route}: {object}");
+            }
+        }
+    }
+}
+
+/// R6: a format with no vectors asked for is accepted and carries none.
+#[tokio::test]
+async fn a_format_without_vectors_is_accepted_and_carries_no_vector() {
+    let served = stocked().await;
+    for (route, mut body) in routes(json!({ "vector_format": "base64" })) {
+        body["vectors"] = json!(false);
+        let answer = served.ok(Method::POST, &path(route), Some(body)).await;
+        for object in objects(&answer) {
+            assert!(object.get("vector").is_none() && object.get("vector_base64").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_format_is_refused_as_invalid_on_every_route() {
+    let served = stocked().await;
+    for (route, body) in routes(json!({ "vector_format": "hex" })) {
+        let (status, answer) = served.post(&path(route), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {answer}");
+    }
+    let (status, answer) = served
+        .get(&format!("{}?vector_format=hex", object(1)))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+}
+
+#[tokio::test]
+async fn one_object_can_be_read_with_its_vector_as_base64_by_a_query_parameter() {
+    let served = stocked().await;
+    let plain = served.ok(Method::GET, &object(3), None).await;
+    assert!(plain["vector"].is_array() && plain.get("vector_base64").is_none());
+    let packed = served
+        .ok(
+            Method::GET,
+            &format!("{}?vector_format=base64", object(3)),
+            None,
+        )
+        .await;
+    assert!(packed.get("vector").is_none(), "{packed}");
+    assert_eq!(
+        packed["vector_base64"].as_str(),
+        Some(encode(&vectors()[2]).as_str())
+    );
+    let json = served
+        .ok(
+            Method::GET,
+            &format!("{}?vector_format=json", object(3)),
+            None,
+        )
+        .await;
+    assert_eq!(json, plain);
+}
+
+/// R7's other half: a client reads the node's `/v1/limits` before it asks
+/// for base64, as a node of 0.2 refuses the unknown field.
+#[tokio::test]
+async fn the_node_says_it_can_answer_base64() {
+    let served = Served::new().await;
+    let limits = served.ok(Method::GET, "/v1/limits", None).await;
+    assert_eq!(limits["vector_base64"], json!(true), "{limits}");
+}

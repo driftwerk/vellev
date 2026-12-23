@@ -339,6 +339,9 @@ pub struct Limits {
     pub restore_window_secs: u64,
     pub deleted: u64,
     pub reads_at_once: u64,
+    /// Whether the node answers `vector_format: "base64"`; a node that
+    /// says nothing does not, and refuses the field.
+    pub vector_base64: bool,
 }
 
 impl Limits {
@@ -656,6 +659,31 @@ pub struct Changes {
     pub only_if_version: Option<Version>,
 }
 
+/// How a result carries its vector.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum VectorFormat {
+    /// As `vector`, an array of numbers.
+    #[default]
+    Json,
+    /// As `vector_base64`, one string of base64 holding the vector's
+    /// little-endian `f32`s, bits as stored.
+    Base64,
+}
+
+/// What one object is read with.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema, utoipa::IntoParams))]
+#[cfg_attr(feature = "openapi", into_params(parameter_in = Query))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ObjectQuery {
+    /// How the object's vector is carried: `json` (the default) or `base64`.
+    pub vector_format: Option<VectorFormat>,
+}
+
 /// An object as it is stored.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -666,6 +694,11 @@ pub struct Stored {
     pub properties: Map<String, Json>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector: Option<Vec<f32>>,
+    /// The vector as one string of base64, instead of `vector`, where the
+    /// request asked for `vector_format: "base64"`. Read both through
+    /// [`Stored::vector`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_base64: Option<String>,
     /// The version of the object's content, vector included whether or
     /// not it is sent along: what to give as `only_if_version` to write
     /// it only if it is still so. Absent from a node of 0.1.
@@ -880,6 +913,12 @@ pub struct Nearest {
     /// Whether each result carries its vector.
     #[serde(default)]
     pub vectors: bool,
+    /// How each result carries its vector, if `vectors` asks for one:
+    /// `json` (the default) as `vector`, an array of numbers, or `base64`
+    /// as `vector_base64`, one string holding the bits as stored. A node
+    /// of 0.2 refuses this field: see [`Limits::vector_base64`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_format: Option<VectorFormat>,
 }
 
 /// The objects whose searchable text best matches the words of `text`.
@@ -898,6 +937,12 @@ pub struct Keyword {
     pub filter: Option<Filter>,
     #[serde(default)]
     pub vectors: bool,
+    /// How each result carries its vector, if `vectors` asks for one:
+    /// `json` (the default) as `vector`, an array of numbers, or `base64`
+    /// as `vector_base64`, one string holding the bits as stored. A node
+    /// of 0.2 refuses this field: see [`Limits::vector_base64`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_format: Option<VectorFormat>,
 }
 
 /// The objects that best match `text` by meaning and by wording together.
@@ -945,6 +990,12 @@ pub struct Hybrid {
     pub oversample: Option<u32>,
     #[serde(default)]
     pub vectors: bool,
+    /// How each result carries its vector, if `vectors` asks for one:
+    /// `json` (the default) as `vector`, an array of numbers, or `base64`
+    /// as `vector_base64`, one string holding the bits as stored. A node
+    /// of 0.2 refuses this field: see [`Limits::vector_base64`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_format: Option<VectorFormat>,
 }
 
 /// One result of a search, with the scores of the searches that found it.
@@ -1022,6 +1073,12 @@ pub struct Page {
     pub limit: u32,
     #[serde(default)]
     pub vectors: bool,
+    /// How each result carries its vector, if `vectors` asks for one:
+    /// `json` (the default) as `vector`, an array of numbers, or `base64`
+    /// as `vector_base64`, one string holding the bits as stored. A node
+    /// of 0.2 refuses this field: see [`Limits::vector_base64`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_format: Option<VectorFormat>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1174,6 +1231,7 @@ impl Nearest {
             filter: None,
             oversample: None,
             vectors: false,
+            vector_format: None,
         }
     }
 
@@ -1195,6 +1253,13 @@ impl Nearest {
         self.vectors = vectors;
         self
     }
+
+    /// How each result carries its vector: see [`Self::vector_format`](VectorFormat).
+    #[must_use]
+    pub fn vector_format(mut self, format: VectorFormat) -> Self {
+        self.vector_format = Some(format);
+        self
+    }
 }
 
 impl Keyword {
@@ -1206,6 +1271,7 @@ impl Keyword {
             limit,
             filter: None,
             vectors: false,
+            vector_format: None,
         }
     }
 
@@ -1226,6 +1292,13 @@ impl Keyword {
         self.vectors = vectors;
         self
     }
+
+    /// How each result carries its vector: see [`Self::vector_format`](VectorFormat).
+    #[must_use]
+    pub fn vector_format(mut self, format: VectorFormat) -> Self {
+        self.vector_format = Some(format);
+        self
+    }
 }
 
 impl Hybrid {
@@ -1242,6 +1315,7 @@ impl Hybrid {
             filter: None,
             oversample: None,
             vectors: false,
+            vector_format: None,
         }
     }
 
@@ -1292,6 +1366,13 @@ impl Hybrid {
         self.vectors = vectors;
         self
     }
+
+    /// How each result carries its vector: see [`Self::vector_format`](VectorFormat).
+    #[must_use]
+    pub fn vector_format(mut self, format: VectorFormat) -> Self {
+        self.vector_format = Some(format);
+        self
+    }
 }
 
 impl Page {
@@ -1302,6 +1383,7 @@ impl Page {
             after: None,
             limit,
             vectors: false,
+            vector_format: None,
         }
     }
 
@@ -1321,6 +1403,13 @@ impl Page {
     #[must_use]
     pub fn vectors(mut self, vectors: bool) -> Self {
         self.vectors = vectors;
+        self
+    }
+
+    /// How each result carries its vector: see [`Self::vector_format`](VectorFormat).
+    #[must_use]
+    pub fn vector_format(mut self, format: VectorFormat) -> Self {
+        self.vector_format = Some(format);
         self
     }
 }
@@ -1493,8 +1582,32 @@ impl Stored {
             id,
             properties,
             vector,
+            vector_base64: None,
             version: Some(version),
         }
+    }
+
+    /// This object, its vector carried as `vector_base64` and not as an
+    /// array.
+    #[must_use]
+    pub fn with_vector_base64(mut self, vector: String) -> Self {
+        self.vector = None;
+        self.vector_base64 = Some(vector);
+        self
+    }
+
+    /// The vector, from whichever form the answer carries it in: the array
+    /// if there is one, else the base64 decoded; none if the object has
+    /// none. A string that is no vector is an error, not a guess. The
+    /// dimension is not checked here.
+    pub fn vector(&self) -> Result<Option<std::borrow::Cow<'_, [f32]>>, wire::VectorError> {
+        if let Some(vector) = &self.vector {
+            return Ok(Some(std::borrow::Cow::Borrowed(vector)));
+        }
+        self.vector_base64
+            .as_deref()
+            .map(|text| wire::decode(text).map(std::borrow::Cow::Owned))
+            .transpose()
     }
 }
 
@@ -1618,6 +1731,7 @@ mod tests {
                 id: ObjectId(Default::default()),
                 properties: Map::new(),
                 vector: None,
+                vector_base64: None,
                 version: None,
             },
             score: None,
@@ -2036,6 +2150,7 @@ mod tests {
             restore_window_secs: 5,
             deleted: 6,
             reads_at_once: 7,
+            vector_base64: true,
         };
         let told = json!({
             "results": 1,
@@ -2045,6 +2160,7 @@ mod tests {
             "restore_window_secs": 5,
             "deleted": 6,
             "reads_at_once": 7,
+            "vector_base64": true,
         });
         assert_eq!(serde_json::to_value(limits).unwrap(), told);
         for (name, max) in [
@@ -2148,5 +2264,83 @@ mod tests {
         for (number, code) in numbered.into_iter().enumerate() {
             assert_eq!(code as usize, number, "{code:?}");
         }
+    }
+
+    #[test]
+    fn a_vector_format_is_asked_for_by_a_builder_and_left_out_when_not() {
+        let nearest = Nearest::to_vector(vec![1.0, 0.0], 5).vectors(true);
+        assert!(serde_json::to_value(&nearest)
+            .unwrap()
+            .get("vector_format")
+            .is_none());
+        let asked = nearest.vector_format(VectorFormat::Base64);
+        assert_eq!(
+            serde_json::to_value(&asked).unwrap()["vector_format"],
+            json!("base64")
+        );
+        let back: Nearest = serde_json::from_value(serde_json::to_value(&asked).unwrap()).unwrap();
+        assert_eq!(back, asked);
+        for (body, format) in [
+            (json!({ "text": "fox", "limit": 5 }), None),
+            (
+                json!({ "text": "fox", "limit": 5, "vector_format": "json" }),
+                Some(VectorFormat::Json),
+            ),
+        ] {
+            let keyword: Hybrid = serde_json::from_value(body).unwrap();
+            assert_eq!(keyword.vector_format, format);
+        }
+        assert!(
+            serde_json::from_value::<Page>(json!({ "limit": 5, "vector_format": "hex" })).is_err()
+        );
+        let page = Page::new(5)
+            .vectors(true)
+            .vector_format(VectorFormat::Base64);
+        assert_eq!(page.vector_format, Some(VectorFormat::Base64));
+        let keyword = Keyword::new("fox", 5).vector_format(VectorFormat::Base64);
+        assert_eq!(keyword.vector_format, Some(VectorFormat::Base64));
+    }
+
+    #[test]
+    fn a_stored_vector_reads_the_same_from_either_form() {
+        let id = ObjectId(Default::default());
+        let version = Version::of(&Default::default(), None);
+        let vector = vec![0.5, -0.0, f32::from_bits(1), 1e15];
+        let plain = Stored::new(id, Map::new(), Some(vector.clone()), version);
+        assert_eq!(plain.vector().unwrap().unwrap().as_ref(), &vector[..]);
+        let packed =
+            Stored::new(id, Map::new(), None, version).with_vector_base64(wire::encode(&vector));
+        let read = packed.vector().unwrap().unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&read), bits(&vector), "every bit kept");
+        // Neither form: none. Both: the array wins.
+        assert!(Stored::new(id, Map::new(), None, version)
+            .vector()
+            .unwrap()
+            .is_none());
+        let mut both = Stored::new(id, Map::new(), Some(vec![9.0]), version);
+        both.vector_base64 = Some(wire::encode(&vector));
+        assert_eq!(both.vector().unwrap().unwrap().as_ref(), &[9.0]);
+        // A malformed one is an error, not a guess.
+        let bad = Stored::new(id, Map::new(), None, version).with_vector_base64("%%%".into());
+        assert!(bad.vector().is_err());
+        let odd = Stored::new(id, Map::new(), None, version).with_vector_base64("AAAAAAA=".into());
+        assert!(odd.vector().is_err(), "five bytes are not whole numbers");
+        // On the wire it is a field of its own, and absent when none.
+        let json = serde_json::to_value(&packed).unwrap();
+        assert!(json.get("vector").is_none() && json["vector_base64"].is_string());
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("vector_base64")
+            .is_none());
+    }
+
+    #[test]
+    fn a_node_of_the_old_release_says_nothing_of_base64_and_the_client_reads_it_as_none() {
+        let old: Limits = serde_json::from_value(json!({ "results": 100 })).unwrap();
+        assert!(!old.vector_base64);
+        let new: Limits =
+            serde_json::from_value(json!({ "results": 100, "vector_base64": true })).unwrap();
+        assert!(new.vector_base64);
     }
 }
