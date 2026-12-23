@@ -2304,3 +2304,31 @@ async fn a_build_holds_twice_its_own_plan_not_the_one_it_queued_with() {
     until(30, "the second never ended", || builds.under_way() == 0).await;
     assert_eq!(holds, 2 * builds.last_planned());
 }
+
+/// What a merge replaced stays against the allowance until it is freed: it
+/// is held still, beside whatever is built.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_merge_replaced_is_held_against_the_allowance_until_freed() {
+    let node = node(|settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    builds.allow(usize::MAX - 1);
+    node.create_tenant(&tenant("freeing")).await.unwrap();
+    let held = node.tenant(&tenant("freeing")).await.unwrap();
+    let frees = held.partition().hold_frees();
+    held.write(vec![notes()]).await.unwrap();
+    for flush in 0..4 {
+        let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+        held.write(batch).await.unwrap();
+        until(30, "no flush", || held.read(State::unflushed) == 0).await;
+    }
+    until(30, "the merge's free never began", || frees.reached() > 0).await;
+    until(30, "the merge never ended", || builds.under_way() == 0).await;
+    let (taken, freeing) = (builds.bytes_taken(), node.freeing());
+    frees.let_go();
+    assert!(freeing > 0, "nothing was being freed");
+    assert!(taken >= freeing, "{taken} taken, {freeing} being freed");
+    until(30, "the free kept its bytes", || builds.bytes_taken() == 0).await;
+}
