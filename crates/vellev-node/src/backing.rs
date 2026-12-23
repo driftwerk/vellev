@@ -378,7 +378,8 @@ impl Node {
             let recorded = asking.recorded(coordinator, tenant).await?;
             return recorded.ok_or_else(|| NodeError::UnknownBackup(tenant.clone(), id));
         };
-        self.restored(backups, backup, Asked::ItsOwn, asking).await
+        // Boxed: built in place it takes most of a 2 MiB stack in a debug build.
+        Box::pin(self.restored(backups, backup, Asked::ItsOwn, asking)).await
     }
 
     /// Put `tenant` back as it stood at `point` of what was shipped to the
