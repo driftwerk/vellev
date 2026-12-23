@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 
-use vellev_storage::account::{current, note, unbooked, Account};
+use vellev_storage::account::{current, note, unbooked, Account, Loads, FLOOR};
 
 struct Noting;
 
@@ -114,4 +114,44 @@ async fn a_future_is_booked_wherever_it_is_polled_and_dropped() {
     drop(held);
     drop(send);
     about(&account, 0);
+}
+
+/// What [`Loads`] says beyond the floors of `loads` accounts.
+#[track_caller]
+fn loading(loads: &Loads, accounts: u64, of: usize) {
+    let said = loads.loading().expect("this allocator books") - accounts * FLOOR;
+    assert!(
+        said.abs_diff(of as u64) < 8_192,
+        "{said} loading, {of} expected"
+    );
+}
+
+#[tokio::test]
+async fn a_load_is_counted_while_it_runs_and_while_work_of_it_does() {
+    let loads = Loads::default();
+    let (go, gone) = tokio::sync::oneshot::channel::<()>();
+    let mut load = std::pin::pin!(loads.of(async {
+        let held = vec![0u8; BIG];
+        gone.await.unwrap();
+        held
+    }));
+    assert!(futures::poll!(load.as_mut()).is_pending());
+    loading(&loads, 1, BIG);
+    go.send(()).unwrap();
+    let held = load.await;
+    // Its load over, it is what it made that holds its memory.
+    loading(&loads, 0, 0);
+    drop(held);
+
+    let mut work = None;
+    let mut load = Box::pin(loads.of(async {
+        work = current();
+        std::future::pending::<()>().await;
+    }));
+    assert!(futures::poll!(load.as_mut()).is_pending());
+    drop(load);
+    // Given up, yet counted until the work that holds its account ends.
+    loading(&loads, 1, 0);
+    drop(work);
+    loading(&loads, 0, 0);
 }

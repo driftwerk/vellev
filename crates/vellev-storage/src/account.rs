@@ -292,3 +292,23 @@ impl<F> Drop for Accounted<F> {
         unsafe { ManuallyDrop::drop(&mut self.future) }
     }
 }
+
+/// What each account starts at, for what is made where it is not booked.
+pub const FLOOR: u64 = 64 * 1024;
+
+/// The accounts of the loads under way (node memory note, M6b).
+#[derive(Debug, Default)]
+pub struct Loads {}
+
+impl Loads {
+    /// `load`, booked to an account of its own among these.
+    pub fn of<F: Future>(&self, load: F) -> Accounted<F> {
+        Account::new().of(load)
+    }
+
+    /// What the loads under way hold, each at [`FLOOR`] and what is booked
+    /// to it. None where the process's allocator books nothing.
+    pub fn loading(&self) -> Option<u64> {
+        None
+    }
+}

@@ -1430,6 +1430,9 @@ impl Follower {
     pub async fn catch_up(&self, committed: &Committed) -> Result<LogPosition> {
         self.0.advance(committed).await
     }
+
+    /// Count in `loads` what this copy holds as it loads again.
+    pub fn loading_into(&self, _loads: Arc<account::Loads>) {}
 }
 
 /// The one node allowed to change a partition, for as long as its lease's
