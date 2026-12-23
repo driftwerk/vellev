@@ -34,7 +34,7 @@ use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use vellev_node::Node;
 use vellev_storage::failures::{CoordinatorFault, CoordinatorOp, Failures, StoreFault, StoreOp};
-use vellev_storage::timings::{Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
+use vellev_storage::timings::{CommitKind, Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
 use vellev_storage::Work;
 
 use crate::allocator::Allocator;
@@ -501,6 +501,13 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
         "Spells sweeps over budget kept a tenant written for, first keeping sweep to last, so to one sweep's resolution, by reason: held (a request, a restore, a merge that has planned or a rows pass) or building (its building lock busy)",
         "reason",
         KeptFor::ALL.map(|why| (why.name(), timings.seconds(Timed::Kept(why)))),
+    )?;
+    histograms(
+        encoder,
+        "commit_seconds",
+        "Each try of a commit to the coordinator, from handing it over to its answer, or to the bound that gave it up, by kind: a write's log file, a flush, the curves of segments, a merge, a restore. A refused commit is as slow as the database was to refuse it",
+        "kind",
+        CommitKind::ALL.map(|kind| (kind.name(), timings.seconds(Timed::Commit(kind)))),
     )?;
     histograms(
         encoder,
