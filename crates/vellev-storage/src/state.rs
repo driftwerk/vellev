@@ -2303,6 +2303,8 @@ pub struct Figures {
     pub unmerged_rows: u64,
     /// As [`State::probes`].
     pub probes: Probes,
+    /// As [`State::full_unclustered`], under the writer's [`Merging`].
+    pub full_unclustered: usize,
 }
 
 impl State {
@@ -2319,6 +2321,15 @@ impl State {
             figures.count(meta);
         }
         figures
+    }
+}
+
+impl State {
+    /// How many segments `merging` leaves as full, to be merged with no
+    /// other, that still have vectors with no clustered index.
+    pub fn full_unclustered(&self, merging: &Merging) -> usize {
+        let _ = merging;
+        0
     }
 }
 
@@ -5487,6 +5498,35 @@ mod tests {
         ] {
             assert_eq!(merge_builds_for(allowance), builds, "{allowance}");
         }
+    }
+
+    /// A segment too large to be merged again, by its rows or by the cap,
+    /// whose vectors are scanned, is counted.
+    #[test]
+    fn full_segments_with_no_clustered_index_are_counted() {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        let rows = SHORTLIST_ABOVE as u128 + 1;
+        for segment in 0..2 {
+            let from = segment * rows;
+            built.commit((from..from + rows).map(|n| titled(0, n, 1)).collect());
+            built.flush();
+        }
+        // And a small one.
+        built.commit((2 * rows..2 * rows + 10).map(|n| titled(0, n, 1)).collect());
+        built.flush();
+        let full = |merging: Merging| built.state.full_unclustered(&merging);
+        let by_rows = Merging {
+            rows: 2 * rows as usize,
+            ..Merging::default()
+        };
+        assert_eq!(full(by_rows), 2);
+        assert_eq!(full(Merging::default()), 0);
+        let by_cap = Merging {
+            build_at_most: 1_000_000,
+            ..Merging::default()
+        };
+        assert_eq!(full(by_cap), 2);
     }
 
     /// A run of tombstones alone is what they take, when anything older is
