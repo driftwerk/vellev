@@ -43,6 +43,7 @@ mod keys;
 mod limits;
 mod purging;
 mod reading;
+mod unflushed;
 mod warm;
 
 use keys::Keys;
@@ -161,6 +162,9 @@ fn merge_builds(settings: &Settings) -> Arc<MergeBuilds> {
     if let Some(allowance) = settings.merge_build_bytes {
         builds.allow(allowance);
     }
+    if let Some(line) = &settings.hard_line {
+        builds.fitting_in(Arc::new(hard_line::UnderTheLine(line.clone())));
+    }
     builds
 }
 
@@ -195,6 +199,11 @@ pub struct Settings {
     /// `flush_rows` is refused by [`Settings::check`], as no flush would
     /// ever be asked for and every write would be refused.
     pub backlog_rows: Option<usize>,
+    /// The bytes of unflushed rows the node holds across its tenants: past
+    /// half of them the tenants holding the most are flushed early, and at
+    /// all of them writes are refused, [`NodeError::Full`]. `None` for no
+    /// bound.
+    pub unflushed_bytes: Option<usize>,
     /// How long after a failed flush the tenant's next is tried, at the
     /// least: twice as long after each that fails in a row, up to 64 times
     /// this, and from this again once one goes through.
@@ -424,6 +433,7 @@ impl Settings {
             merge_build_bytes: None,
             merge_builds: None,
             backlog_rows: None,
+            unflushed_bytes: None,
             flush_backoff: Duration::from_secs(1),
             restore_window: Duration::from_secs(14 * 24 * 60 * 60),
             grace: Duration::from_secs(60 * 60),
@@ -648,6 +658,11 @@ pub enum NodeError {
          until a flush goes through; try again in {wait:?}"
     )]
     Backlogged { tenant: TenantId, wait: Duration },
+    #[error(
+        "tenant {tenant}: the node holds as many bytes of unflushed rows as it may; \
+         try again in {wait:?}"
+    )]
+    Full { tenant: TenantId, wait: Duration },
     #[error("this node's hold on tenant {0} was lost; ask again")]
     Lost(TenantId),
     #[error("this node has not caught up with tenant {0} as far as asked")]
@@ -798,6 +813,8 @@ pub struct Tenant {
     embedders: Arc<Embedders>,
     /// See [`Settings::backlog_rows`].
     backlog_rows: usize,
+    /// See [`Settings::unflushed_bytes`].
+    unflushed: Arc<unflushed::Unflushed>,
     /// When the tenant was last asked for.
     used: Mutex<Instant>,
     limits: Arc<Limits>,
@@ -817,6 +834,9 @@ struct TenantWork {
     flush_rows: usize,
     /// See [`Settings::flush_backoff`].
     flush_backoff: Duration,
+    /// Set while the node holds too much unflushed and wants this tenant
+    /// flushed, short of its rows or not.
+    pressed: AtomicBool,
     /// See [`Settings::clean_at_least_every`].
     clean_at_least_every: Duration,
     /// When it was last cleaned up all through, or opened.
@@ -1397,6 +1417,11 @@ impl Tenant {
                 .admit(&self.work.id, Asked::Write, batch.mutations.len())?;
             self.can_embed(&batch.mutations)?;
         }
+        // Held until the rows are applied, and counted as held by then.
+        let coming = match answered {
+            true => None,
+            false => self.unflushed.admit(&self.work, &batch)?,
+        };
         let made = match answered {
             true => Embedded::new(),
             false => self.embedded(&batch.mutations).await,
@@ -1406,6 +1431,8 @@ impl Tenant {
             .submit_batch(batch, made)
             .await
             .map_err(|error| self.work.failed(error))?;
+        drop(coming);
+        self.unflushed.relieve();
         // A delete by filter was let through as one write: every object
         // it deleted is one more, owed from now on.
         if !answered {
@@ -1660,6 +1687,19 @@ impl TenantWork {
 
     /// Whether the tenant's flush task would flush it now: it holds a
     /// flush's worth of rows, and no failed flush puts the next off.
+    /// The rows a flush is now worth making for: any at all while pressed.
+    fn flush_at(&self) -> usize {
+        match self.pressed.load(Ordering::SeqCst) {
+            true => 1,
+            false => self.flush_rows,
+        }
+    }
+
+    /// About the bytes its unflushed rows take.
+    fn held_bytes(&self) -> usize {
+        self.writer.partition().figures().unflushed_bytes
+    }
+
     fn flush_due(&self) -> bool {
         self.read(State::unflushed) >= self.flush_rows && self.flush_may_be_tried()
     }
@@ -1724,7 +1764,7 @@ impl TenantWork {
     /// there by then, and nothing was tried.
     async fn flush_when_due(&self) -> Result<Option<LogPosition>> {
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
-        let flushed = self.writer.flush_if_holding(self.flush_rows).await;
+        let flushed = self.writer.flush_if_holding(self.flush_at()).await;
         if matches!(flushed, Ok(None)) {
             under_way.ended(false);
             return Ok(None);
@@ -2459,6 +2499,8 @@ struct Inner {
     writes_format: Arc<AtomicU16>,
     /// Flushes failed and writes refused for them, on every tenant.
     flushing: Arc<FlushCounts>,
+    /// The bytes of unflushed rows held across the tenants.
+    unflushed: Arc<unflushed::Unflushed>,
     /// The warm list, and the warming that reads it.
     warm: warm::Warm,
     /// The merge builds of every tenant this node writes for, taken in
@@ -2790,6 +2832,9 @@ pub struct Flushing {
     pub failed: u64,
     /// Writes refused as their tenant held its backlog, since it started.
     pub backlogged: u64,
+    /// Writes refused as the node held as many bytes unflushed as it may,
+    /// since it started.
+    pub full: u64,
     /// Rows written to the tenants this node writes and not flushed yet.
     pub unflushed_rows: usize,
     /// About how many bytes those rows take in memory.
@@ -2838,6 +2883,10 @@ impl Node {
             cluster_format: AtomicU16::new(0),
             writes_format: Arc::new(AtomicU16::new(0)),
             flushing: Arc::default(),
+            unflushed: unflushed::Unflushed::new(
+                settings.unflushed_bytes,
+                settings.hard_line.clone(),
+            ),
             warm: warm::Warm::default(),
             merge_builds: merge_builds(&settings),
             census: Mutex::default(),
@@ -3246,6 +3295,7 @@ impl Node {
         Flushing {
             failed: self.0.flushing.failed.load(Ordering::Relaxed),
             backlogged: self.0.flushing.backlogged.load(Ordering::Relaxed),
+            full: self.0.unflushed.refused.load(Ordering::Relaxed),
             unflushed_rows: rows,
             unflushed_bytes: bytes,
         }
@@ -4231,6 +4281,7 @@ impl Inner {
             flushes,
             flush_rows: *flush_rows,
             flush_backoff: *flush_backoff,
+            pressed: AtomicBool::new(false),
             clean_at_least_every: self.settings.clean_at_least_every,
             cleaned_at: Mutex::new(Instant::now()),
             backoff: Mutex::new((0, None)),
@@ -4243,6 +4294,7 @@ impl Inner {
             hold,
             deadline,
         });
+        self.unflushed.opened(&work);
         self.flushing(&work, wanted, flushed.clone());
         self.maintaining(&work, flushed);
         Ok(Arc::new(Tenant {
@@ -4250,6 +4302,7 @@ impl Inner {
             commits,
             embedders: self.embedders.clone(),
             backlog_rows: self.settings.backlog(),
+            unflushed: self.unflushed.clone(),
             used: Mutex::new(Instant::now()),
             limits: self.limits.clone(),
             running: Mutex::default(),
@@ -4323,7 +4376,7 @@ impl Inner {
                 // asks, but never sooner than its backoff lets it.
                 let due = std::mem::take(&mut asked) || work.flush_retried_at().is_some();
                 if due
-                    && work.read(State::unflushed) >= work.flush_rows
+                    && work.read(State::unflushed) >= work.flush_at()
                     && work.flush_may_be_tried()
                 {
                     match work.flush_when_due().await {
@@ -4334,6 +4387,8 @@ impl Inner {
                         }
                     }
                 }
+                // Asked again by the next write, if still wanted.
+                work.pressed.store(false, Ordering::SeqCst);
             }
         });
         hold.stops(flushing.abort_handle());

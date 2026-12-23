@@ -328,6 +328,13 @@ pub struct Config {
     /// do not count, being the operating system's to page out.
     #[arg(long, env = "VELLEV_MEMORY_MB")]
     pub memory_mb: Option<usize>,
+    /// About how many megabytes of unflushed rows the node holds across its
+    /// tenants: past half of it the tenants holding the most are flushed
+    /// early, and at all of it writes are refused (429) until a flush frees
+    /// room. Unset, an eighth of the cgroup's `memory.max`, or no bound
+    /// where the cgroup has no limit. 0 for no bound.
+    #[arg(long, env = "VELLEV_UNFLUSHED_MB")]
+    pub unflushed_mb: Option<usize>,
     /// The share, from 0 to 1, of vector searches that are run again,
     /// exactly, in the background, and the nearest ten each found compared:
     /// the recall of real queries, reported per tenant and collection (see
@@ -874,6 +881,11 @@ impl Config {
                 .memory_mb
                 .map(|megabytes| megabytes.saturating_mul(1024 * 1024)),
             served: self.served()?,
+            unflushed_bytes: match self.unflushed_mb {
+                Some(0) => None,
+                Some(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
+                None => memory.unflushed_bytes(),
+            },
             hard_line: memory.hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };

@@ -1286,6 +1286,11 @@ impl Collector for Counted {
                 "Writes refused as their tenant held as many rows unflushed as it may",
                 flushing.backlogged,
             ),
+            (
+                "writes_held_for_memory",
+                "Writes refused as the node held as many bytes unflushed as it may",
+                flushing.full,
+            ),
         ] {
             let counter = ConstCounter::new(count);
             counter.encode(encoder.encode_descriptor(

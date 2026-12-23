@@ -495,6 +495,23 @@ It then waits ten seconds, thirty while a stopped merge is still ending,
 before stopping another, unless memory has climbed by 2% of the limit
 meanwhile (`vellev_hard_line_stops_total`). 0 turns the line off, and a
 cgroup with no `memory.max` has none. Flushes and opens are not stopped.
+No merge is begun whose build is reckoned not to fit under that line.
+
+Writes are held to memory too, and refused with 429 and a `retry-after`
+while there is no room (`vellev_writes_held_for_memory_total`):
+
+- `VELLEV_UNFLUSHED_MB` bounds the rows not yet flushed, across all
+  tenants; unset, it is an eighth of the cgroup's `memory.max`, and 0 is no
+  bound. Past half of it the tenants holding the most are flushed early,
+  however few their rows.
+- While anonymous memory is at or past ten points under the hard line (75%
+  of `memory.max` by default) every write is refused. Rows already flushed
+  stay in memory while their tenants are in use, so a node written to faster
+  than its tenants are let go reaches its capacity and stays there: give it
+  more memory, or fewer tenants. 0 for the hard line turns this off too.
+
+The client crate asks again after a 429, up to its `attempts` (4); a bulk
+load is to keep waiting and asking past that.
 
 The node runs on jemalloc rather than the system's malloc. A flush or merge
 copies a run's vectors and frees the copies among what it keeps; glibc's

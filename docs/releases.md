@@ -561,6 +561,13 @@ percent-encoded. Check the URL a node is given before it takes this release.
   budget; what a store keeps of an abandoned one does.
   `vellev_merges_stopped_for_budget_total` stays at 0.
   `vellev_let_go_spares_total` and `vellev_tenants_spared_bytes` are new.
+- **A node refuses writes it has no memory for**, with 429 and a
+  `retry-after`: past `VELLEV_UNFLUSHED_MB` of unflushed rows across its
+  tenants (an eighth of `memory.max` unless set), and while its anonymous
+  memory is within ten points of the hard line. Tenants holding the most are
+  flushed early, so there can be more, smaller segments. No merge is begun
+  that does not fit under the hard line. New:
+  `vellev_writes_held_for_memory_total`.
 - **Merges are stopped at a hard line on measured memory.** A node whose
   cgroup has a `memory.max` watches its anonymous memory, and at
   `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),

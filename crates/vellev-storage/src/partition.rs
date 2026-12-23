@@ -3828,20 +3828,27 @@ impl Writer {
             let spilled = spills.as_ref().map(Spills::held_going_up);
             // And what its turn takes of the allowance, if there is one.
             let limited = self.merge_builds.limited();
-            let (bytes, over_cap) = self.partition.read(|state| {
+            let measured = self.merge_builds.measures_room();
+            let (reckoned, over_cap) = self.partition.read(|state| {
                 let (merge, over_cap) = state.merge_within(&self.merging, spilled);
-                let bytes = merge.map(|merge| match limited {
+                let reckoned = merge.map(|merge| match limited || measured {
                     true => {
                         let above = self.merging.clustered_above;
-                        let reckoning = state.merge_reckoning(&merge, above, spilled);
-                        reckoning.peak().saturating_mul(PLANNED_FACTOR)
+                        state.merge_reckoning(&merge, above, spilled).peak()
                     }
                     false => 0,
                 });
-                (bytes, over_cap)
+                (reckoned, over_cap)
             });
             self.note_over_cap(over_cap);
-            Ok::<_, StorageError>(bytes)
+            if reckoned.is_some_and(|reckoned| !self.merge_builds.fits(reckoned)) {
+                tracing::debug!(partition = %self.lease.key, "no room in memory to merge yet");
+                return Ok(None);
+            }
+            Ok::<_, StorageError>(reckoned.map(|reckoned| match limited {
+                true => reckoned.saturating_mul(PLANNED_FACTOR),
+                false => 0,
+            }))
         };
         // Ended before it asks for its turn, however it ends: the place
         // kept for this writer's merges, and a turn kept there, are given
