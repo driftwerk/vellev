@@ -122,6 +122,14 @@ pub trait Blobs: fmt::Debug + Send + Sync {
             reason: "this store does not list from a key in one request".into(),
         })
     }
+    /// Whether what [`Self::list_from`] gives is the first files after
+    /// `after` in key order, so that the first of a page is the least. True
+    /// by default, as of S3 and a store in memory; false of a store on
+    /// local disk, whose page is any `limit` of the files after `after`:
+    /// only asking for all of them, with no limit, finds the least.
+    fn lists_from_in_key_order(&self) -> bool {
+        true
+    }
     /// Remove a file; one that is not there is no error.
     async fn delete(&self, key: &str) -> Result<()>;
     /// How long after a put or delete has failed, or been given up, a
@@ -1694,6 +1702,11 @@ impl Blobs for ObjectBlobs {
 
     fn creates_at_most(&self) -> Option<usize> {
         Some(self.transfers.part_bytes)
+    }
+
+    fn lists_from_in_key_order(&self) -> bool {
+        // A local directory is walked, in the order it comes.
+        self.root.is_none()
     }
 
     fn lands_within(&self) -> Duration {

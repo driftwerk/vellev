@@ -622,6 +622,15 @@ pub struct Backups {
     pub backups: Vec<Backup>,
 }
 
+/// Positions committed and lost: from `first` to `last`, both included.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LostPositions {
+    pub first: u64,
+    pub last: u64,
+}
+
 /// A restore done: the state gone back to, and the commit that put it
 /// back.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -640,6 +649,12 @@ pub struct Restored {
     /// restore, nor when a request made again is answered as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_shipped: Option<u64>,
+    /// For a restore from what was shipped where the tenant's files were
+    /// lost: the positions committed after the newest shipped, which the
+    /// restore does not have, and which nothing holds. Not said when none
+    /// were lost, nor when a request made again is answered as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<LostPositions>,
     /// Of a restore from a backup, the collections the backup left out,
     /// which the tenant no longer has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1604,7 +1619,16 @@ impl Restored {
             incarnation,
             position,
             newest_shipped: None,
+            lost: None,
             left_out: Vec::new(),
+        }
+    }
+
+    /// Say which positions were committed and lost, `first` to `last`.
+    pub fn lost_positions(self, lost: Option<(u64, u64)>) -> Self {
+        Self {
+            lost: lost.map(|(first, last)| LostPositions { first, last }),
+            ..self
         }
     }
 
@@ -2503,5 +2527,25 @@ mod tests {
             serde_json::from_value::<BackupStatus>(said).unwrap(),
             status
         );
+    }
+
+    #[test]
+    fn a_restore_says_which_positions_were_lost_only_when_some_were() {
+        let from = RestorePoint::new(5, "2026-10-05T09:00:00Z".parse().unwrap());
+        let plain = Restored::new(from, 3, 9);
+        // As before: nothing is added to what a restore says.
+        let said = serde_json::to_value(&plain).unwrap();
+        assert!(said.get("lost").is_none(), "{said}");
+        let lost = plain.lost_positions(Some((7, 8)));
+        let said = serde_json::to_value(&lost).unwrap();
+        assert_eq!(said["lost"], json!({ "first": 7, "last": 8 }));
+        let read: Restored = serde_json::from_value(said).unwrap();
+        assert_eq!(read, lost);
+        // A reply from a node that does not say it reads as none.
+        let old: Restored = serde_json::from_value(
+            json!({ "from": { "position": 5, "at": "2026-10-05T09:00:00Z" }, "position": 9 }),
+        )
+        .unwrap();
+        assert_eq!(old.lost, None);
     }
 }

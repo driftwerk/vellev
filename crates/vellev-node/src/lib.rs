@@ -1,7 +1,7 @@
 //! One node's part in the database: the tenants it writes for, each opened
 //! when first asked for and written to through one shared queue.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -1264,6 +1264,20 @@ impl Tenant {
         self.work.writer.hold_merges_at_plan()
     }
 
+    /// Hold the tenant's merges as they are asked for, before they have
+    /// looked for any stop, until let go. For tests.
+    #[doc(hidden)]
+    pub fn hold_merges_as_asked(&self) -> Arc<vellev_storage::MergeGate> {
+        self.work.writer.hold_merges_as_asked()
+    }
+
+    /// Lose the hold on the tenant with its lease left as it is, as a
+    /// shutdown whose release hangs does. For tests.
+    #[doc(hidden)]
+    pub fn lose_hold(&self) {
+        self.work.hold.lose(Lost::Shutdown);
+    }
+
     /// Stop the tenant's merges, as a sweep does. For tests.
     #[doc(hidden)]
     pub fn stop_merges(&self) {
@@ -1830,7 +1844,7 @@ impl TenantWork {
             self.not_lost()?;
             let merged = self
                 .writer
-                .merge_giving_way(&|| false, flush_first)
+                .merge_giving_way(&|| self.hold.is_lost(), &|| false, flush_first)
                 .await
                 .map_err(|error| self.failed(error))?;
             if merged.is_none() {
@@ -2137,7 +2151,58 @@ impl Releases {
     }
 }
 
-type Opening = Arc<OnceCell<Arc<Tenant>>>;
+type Opening = Arc<WriterOpening>;
+
+/// How a writer's opening stands, as a read waiting for it is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Opening,
+    Opened,
+    Failed,
+}
+
+/// A writer being opened or open, and what a read waits on while it opens
+/// (node memory note, M6a).
+#[derive(Debug, Default)]
+pub(crate) struct WriterOpening {
+    cell: OnceCell<Arc<Tenant>>,
+    /// Told by the task that announced the opening as it ends, and closed
+    /// should that task end with nothing said, which reads as failed.
+    outcome: Mutex<Option<watch::Receiver<Outcome>>>,
+}
+
+impl std::ops::Deref for WriterOpening {
+    type Target = OnceCell<Arc<Tenant>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cell
+    }
+}
+
+impl WriterOpening {
+    /// Say the tenant is opening, unless it is open or said to be already:
+    /// what to tell the outcome on. Under the node's lock, as the entry is
+    /// made or found, so that no read finds an opening unannounced.
+    fn announce(&self) -> Option<watch::Sender<Outcome>> {
+        if self.cell.get().is_some() || self.waiting().is_some() {
+            return None;
+        }
+        let (tell, outcome) = watch::channel(Outcome::Opening);
+        *self.outcome.lock().expect("outcome lock") = Some(outcome);
+        Some(tell)
+    }
+
+    /// What to wait on, if the tenant is opening now.
+    pub(crate) fn waiting(&self) -> Option<watch::Receiver<Outcome>> {
+        if self.cell.get().is_some() {
+            return None;
+        }
+        let outcome = self.outcome.lock().expect("outcome lock");
+        let outcome = outcome.as_ref()?;
+        let open_still = *outcome.borrow() == Outcome::Opening && outcome.has_changed().is_ok();
+        open_still.then(|| outcome.clone())
+    }
+}
 
 /// Warn once, with their count, of the leases `by` releases did not send
 /// in time.
@@ -2418,11 +2483,27 @@ struct Kept {
     for_budget: bool,
 }
 
+/// What a test has writers' openings do before they begin: see
+/// [`Node::hold_openings`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OpeningHeld {
+    #[default]
+    Not,
+    Waiting,
+    Dies,
+}
+
 #[derive(Debug, Default)]
 struct Open {
     tenants: HashMap<TenantId, Opening>,
     followers: reading::Followers,
     stopped: bool,
+    /// The tenants a restore from another store has opened where their
+    /// files in the primary store are lost, one at a time: such a tenant
+    /// is never among `tenants`, and a read or write of it is told a
+    /// restore is running (`Node::tenant`) until the restore lets go.
+    lost: HashSet<TenantId>,
 }
 
 #[derive(Debug)]
@@ -2441,6 +2522,10 @@ struct Inner {
     /// How many writers and copies for reads this node has opened.
     writers_opened: AtomicU64,
     copies_opened: AtomicU64,
+    /// Reads that waited for a writer's opening, by whether it opened.
+    reads_waited: [AtomicU64; 2],
+    /// See [`Node::hold_openings`].
+    openings_held: watch::Sender<OpeningHeld>,
     limits: Arc<Limits>,
     /// The tenants purged lately whose cached files this node has dropped.
     dropped: Mutex<std::collections::HashSet<TenantId>>,
@@ -2796,6 +2881,44 @@ pub struct Flushing {
     pub unflushed_bytes: usize,
 }
 
+/// A tenant opened as lost, to be let go of whatever ends the restore of it
+/// (see [`Node::guarding`]).
+struct LostGuard {
+    node: Node,
+    opened: Option<Arc<Tenant>>,
+}
+
+impl LostGuard {
+    /// The restore ended: let go of the tenant now. The guard stays armed
+    /// until that is done, so that a caller stopped meanwhile still has it
+    /// done, by the drop.
+    async fn done(mut self) {
+        if let Some(opened) = self.opened.clone() {
+            self.node.lost_done(&opened).await;
+        }
+        self.opened = None;
+    }
+}
+
+impl Drop for LostGuard {
+    fn drop(&mut self) {
+        let Some(opened) = self.opened.take() else {
+            return;
+        };
+        let node = self.node.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move { node.lost_done(&opened).await });
+            }
+            // No runtime to give the lease back on: it runs out, as any
+            // lease of a node that stopped does.
+            Err(_) => {
+                node.0.opened().lost.remove(&opened.work.id);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Node(Arc<Inner>);
 
@@ -2834,6 +2957,8 @@ impl Node {
             keys: Keys::default(),
             writers_opened: AtomicU64::new(0),
             copies_opened: AtomicU64::new(0),
+            reads_waited: Default::default(),
+            openings_held: watch::Sender::default(),
             dropped: Mutex::default(),
             cluster_format: AtomicU16::new(0),
             writes_format: Arc::new(AtomicU16::new(0)),
@@ -3288,6 +3413,16 @@ impl Node {
         segments
     }
 
+    /// How many reads waited for a writer's opening since the node
+    /// started: those whose opening opened, and those whose failed.
+    pub fn reads_waited_for_writer(&self) -> (u64, u64) {
+        let [opened, failed] = &self.0.reads_waited;
+        (
+            opened.load(Ordering::Relaxed),
+            failed.load(Ordering::Relaxed),
+        )
+    }
+
     /// How many tenants this node has opened since it started: as their
     /// writer, and as copies to read from.
     pub fn opens(&self) -> Opens {
@@ -3376,19 +3511,110 @@ impl Node {
     where
         F: Future<Output = Result<Restored>> + Send + 'static,
     {
+        self.restoring_as(tenant, asking, false, work)
+            .await
+            .map(|(restored, _)| restored)
+    }
+
+    /// As [`Self::restoring`], for a restore from another store (a backup
+    /// or what was shipped), which a tenant whose files in the primary
+    /// store are lost may be put back by: where opening the tenant fails
+    /// for a file missing or corrupt, it is opened as lost, which allows
+    /// nothing but that restore (DW-668). Also says whether it was.
+    async fn restoring_from_elsewhere<F>(
+        &self,
+        tenant: &TenantId,
+        asking: Asking,
+        work: impl Fn(Node, Arc<Tenant>) -> F,
+    ) -> Result<(Restored, bool)>
+    where
+        F: Future<Output = Result<Restored>> + Send + 'static,
+    {
+        self.restoring_as(tenant, asking, true, work).await
+    }
+
+    async fn restoring_as<F>(
+        &self,
+        tenant: &TenantId,
+        asking: Asking,
+        from_elsewhere: bool,
+        work: impl Fn(Node, Arc<Tenant>) -> F,
+    ) -> Result<(Restored, bool)>
+    where
+        F: Future<Output = Result<Restored>> + Send + 'static,
+    {
         for _ in 0..=RESTORE_WAITS {
-            let opened = self.tenant(tenant).await?;
+            let (opened, lost) = match self.tenant(tenant).await {
+                Ok(opened) => (opened, false),
+                Err(NodeError::Storage(error))
+                    if from_elsewhere
+                        && matches!(
+                            error.root(),
+                            StorageError::Missing { .. } | StorageError::Corrupt { .. }
+                        ) =>
+                {
+                    tracing::warn!(%tenant, %error, "the tenant's files are lost: opening it to be put back from another store");
+                    (Box::pin(self.lost_tenant(tenant)).await?, true)
+                }
+                Err(error) => return Err(error),
+            };
             let made = work(self.clone(), opened.clone());
             let node = self.clone();
             let made = async move {
                 node.no_older_node_runs().await?;
                 made.await
             };
-            if let Some(restored) = opened.restoring(&self.0.coordinator, asking, made).await? {
-                return Ok(restored);
+            let guard = lost.then(|| self.guarding(&opened));
+            let done = opened.restoring(&self.0.coordinator, asking, made).await;
+            if let Some(guard) = guard {
+                Box::pin(guard.done()).await;
+            }
+            if let Some(restored) = done? {
+                return Ok((restored, lost));
             }
         }
         Err(NodeError::Restoring(tenant.clone()))
+    }
+
+    /// `tenant` opened as lost, one restore at a time, and kept nowhere:
+    /// see [`Inner::opening`].
+    async fn lost_tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
+        {
+            let mut open = self.0.opened();
+            if open.stopped {
+                return Err(NodeError::Stopped);
+            }
+            if !open.lost.insert(tenant.clone()) {
+                return Err(NodeError::Restoring(tenant.clone()));
+            }
+        }
+        let opened = self.0.opening(tenant, true).await;
+        if opened.is_err() {
+            self.0.opened().lost.remove(tenant);
+        }
+        opened
+    }
+
+    /// Let go of `opened`, a tenant opened as lost, when the guard is
+    /// dropped without [`LostGuard::done`]: the caller stopped waiting, by
+    /// a client that went or a timeout, and nothing else would give the
+    /// lease back or clear the tenant from the set of those being put
+    /// back.
+    fn guarding(&self, opened: &Arc<Tenant>) -> LostGuard {
+        LostGuard {
+            node: self.clone(),
+            opened: Some(opened.clone()),
+        }
+    }
+
+    /// Let go of a tenant opened as lost, its restore made or failed: its
+    /// lease is given back, so that the next to open it loads what the
+    /// restore put in the primary store, as any node does.
+    async fn lost_done(&self, opened: &Arc<Tenant>) {
+        opened.work.hold.lose(Lost::LetGo);
+        let lease = opened.work.writer.lease().clone();
+        self.0.release(&lease, true).await;
+        self.0.opened().lost.remove(&opened.work.id);
     }
 
     /// The earliest and the latest state `tenant` may be restored to, with
@@ -3443,10 +3669,15 @@ impl Node {
     /// lease is asked for.
     pub async fn tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
         self.0.served(tenant)?;
-        let opening = {
+        let (opening, tell) = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
+            }
+            // Being put back from another store: opening it now would take
+            // the lease from the restore that holds it.
+            if open.lost.contains(tenant) {
+                return Err(NodeError::Restoring(tenant.clone()));
             }
             let lost = open
                 .tenants
@@ -3458,13 +3689,25 @@ impl Node {
                 lost.work.hold.lose(Lost::Lease);
                 open.tenants.remove(tenant);
             }
-            open.tenants.entry(tenant.clone()).or_default().clone()
+            let opening = open.tenants.entry(tenant.clone()).or_default().clone();
+            let tell = opening.announce();
+            (opening, tell)
         };
         let (inner, id, shared) = (self.0.clone(), tenant.clone(), opening.clone());
+        let mut held_by_test = self.0.openings_held.subscribe();
         let opened = tokio::spawn(async move {
-            let opened = shared.get_or_try_init(|| inner.opening(&id)).await;
+            let held = held_by_test.wait_for(|held| *held != OpeningHeld::Waiting);
+            let dies = held.await.is_ok_and(|held| *held == OpeningHeld::Dies);
+            assert!(!dies, "an opening's task ends, as a test asks");
+            let opened = shared.get_or_try_init(|| inner.opening(&id, false)).await;
             if opened.is_ok() {
                 inner.opened().followers.remove(&id);
+            }
+            if let Some(tell) = tell {
+                tell.send_replace(match opened {
+                    Ok(_) => Outcome::Opened,
+                    Err(_) => Outcome::Failed,
+                });
             }
             opened.cloned()
         })
@@ -3488,6 +3731,13 @@ impl Node {
             }
         }
         opened
+    }
+
+    /// Test hook: from now on, have each writer's opening wait before it
+    /// begins, its entry made, until told otherwise; or end its task there.
+    #[doc(hidden)]
+    pub fn hold_openings(&self, holding: OpeningHeld) {
+        self.0.openings_held.send_replace(holding);
     }
 
     /// The other node that holds `tenant` now, if one does. Takes and
@@ -4146,7 +4396,12 @@ impl Inner {
         }
     }
 
-    async fn opening(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
+    /// Open `tenant`, taking its lease and loading what is committed; or,
+    /// with `lost`, taking the lease and loading nothing, for a partition
+    /// whose files are lost and which only a restore from another store
+    /// may be made of: it runs no flush or merge and is never kept among
+    /// the tenants the node serves.
+    async fn opening(&self, tenant: &TenantId, lost: bool) -> Result<Arc<Tenant>> {
         let Settings {
             node,
             lease,
@@ -4179,13 +4434,26 @@ impl Inner {
         });
         let deadline = Arc::new(Mutex::new(lease.deadline()));
         self.renewing(lease.clone(), hold.clone(), &deadline);
-        let opened = Writer::open(
-            self.blobs.clone(),
-            self.coordinator.clone(),
-            lease.clone(),
-            &committed,
-        )
-        .await;
+        let opened = match lost {
+            false => {
+                Writer::open(
+                    self.blobs.clone(),
+                    self.coordinator.clone(),
+                    lease.clone(),
+                    &committed,
+                )
+                .await
+            }
+            true => {
+                Writer::open_lost(
+                    self.blobs.clone(),
+                    self.coordinator.clone(),
+                    lease.clone(),
+                    &committed,
+                )
+                .await
+            }
+        };
         let still_held =
             !hold.is_lost() && Instant::now() < *deadline.lock().expect("deadline lock");
         let writer = match opened {
@@ -4243,8 +4511,10 @@ impl Inner {
             hold,
             deadline,
         });
-        self.flushing(&work, wanted, flushed.clone());
-        self.maintaining(&work, flushed);
+        if !lost {
+            self.flushing(&work, wanted, flushed.clone());
+            self.maintaining(&work, flushed);
+        }
         Ok(Arc::new(Tenant {
             work,
             commits,

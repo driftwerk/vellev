@@ -1592,7 +1592,8 @@ port never serves metrics. Unset, no metrics are served.
   query's text; `turn` waits for one of the node's read turns; `queue`
   waits, with a turn, for a thread; `read` is the search, page or count
   itself; `serialise` runs from the read's end to the response being
-  made.
+  made. Both this and `vellev_request_seconds` have buckets from 0.1 ms,
+  doubling, to 3.3 s, and an edge at 0.5, 1, 2, 5, 10 and 25 ms.
 - `vellev_search_work{route,kind}`: what each read did, so that a costly
   search can be told from a starved one: rows scored exactly in the
   memtable (`exact_memtable`) and in segments (`exact_segments`), rows a

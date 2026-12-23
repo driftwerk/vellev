@@ -7,8 +7,10 @@
 //! from the `PG*` variables and `~/.pgpass`, and lets the URL override them.
 
 use std::borrow::Cow;
+use std::str::FromStr;
 
 use eyre::{bail, eyre, Result};
+use sqlx::postgres::PgConnectOptions;
 use url::Url;
 use zeroize::Zeroize;
 
@@ -78,15 +80,69 @@ const VARIABLES: [&str; 13] = [
     "PGOPTIONS",
 ];
 
-/// Whether sqlx reads the query parameter `name`.
+/// Whether sqlx reads the query parameter `name`: one without its `]` it
+/// passes over, and may be a password cut short by a '?'.
 fn read(name: &str) -> bool {
-    READ.contains(&name) || name.starts_with("options[")
+    READ.contains(&name) || (name.starts_with("options[") && name.ends_with(']'))
 }
 
 /// `url` as sqlx is to be given it: without the parameters it doesn't read,
 /// each warned of. Unchanged when it has none. What is refused is refused
 /// without repeating any of it.
 pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
+    let url = bare_address(only_what_is_read(url)?)?;
+    usable(&url)?;
+    Ok(url)
+}
+
+/// Refuses what sqlx would fail on only once connecting, and be retried
+/// with for ever. Its error is dropped, so that nothing of the URL is in ours.
+fn usable(url: &str) -> Result<()> {
+    let options = PgConnectOptions::from_str(url).map_err(|_| {
+        eyre!(
+            "VELLEV_DATABASE_URL has a port, hostaddr or statement-cache-capacity \
+             that can't be read, or percent-encoding that isn't UTF-8"
+        )
+    })?;
+    // libpq takes a list of hosts; sqlx looks the whole of it up as one name.
+    if many_hosts(&options) {
+        bail!("VELLEV_DATABASE_URL (or PGHOST) names more than one host; the node takes one");
+    }
+    if options.get_port() == 0 {
+        bail!("VELLEV_DATABASE_URL's port is 0");
+    }
+    Ok(())
+}
+
+/// sqlx hands a URL's `[address]` to TLS with its brackets, which takes it
+/// for a bad name; given again as `host`, the address goes without.
+fn bare_address(url: Cow<'_, str>) -> Result<Cow<'_, str>> {
+    let mut parsed = Url::parse(&url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
+    let Some(address) = parsed
+        .host_str()
+        .and_then(|host| host.strip_prefix('[')?.strip_suffix(']'))
+        .map(str::to_owned)
+    else {
+        return Ok(url);
+    };
+    if parsed
+        .query_pairs()
+        .any(|(name, _)| name == "host" || name == "hostaddr")
+    {
+        return Ok(url);
+    }
+    parsed.query_pairs_mut().append_pair("host", &address);
+    Ok(Cow::Owned(parsed.into()))
+}
+
+/// Whether the host is a list. One starting with '/', as `PGHOST` may give
+/// it, is a socket's directory.
+fn many_hosts(options: &PgConnectOptions) -> bool {
+    let host = options.get_host();
+    options.get_socket().is_none() && !host.starts_with('/') && host.contains(',')
+}
+
+fn only_what_is_read(url: &str) -> Result<Cow<'_, str>> {
     let mut parsed = Url::parse(url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
     // A `/`, `?` or `#` left unencoded in a password ends the URL's
     // authority early, and the rest of the password is then read as a name
@@ -101,7 +157,9 @@ pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
     // the '@' with it, reads as a parameter nothing takes.
     let cut_short = parsed.query().is_some_and(|query| {
         url::form_urlencoded::parse(query.as_bytes()).any(|(name, value)| {
-            (name.contains('@') || value.contains('@')) && !read(&name) && !NAMED.contains(&&*name)
+            // No setting's name holds an '@', while the ']' of an IPv6 host
+            // can close an `options[`.
+            name.contains('@') || (value.contains('@') && !read(&name) && !NAMED.contains(&&*name))
         })
     });
     if cut_short {
@@ -224,11 +282,67 @@ mod tests {
             "postgres://u:1#pw-fixture@h/db",
             "postgres://h:5432/pw-fixture?rest@db/x",
             "postgres://u:?pw-fixture@db/x",
+            "postgres://u:?options[pw-fixture@db/x",
+            "postgres://u:1?options[pw-fixture@db/x",
+            "postgres://u:1?options[pw-fixture@[::1]",
+            "postgres://u:?options[pw-fixture@[::1],[::2]",
             "postgres://u@h/db?ssl%6dode=pw-fixture",
         ] {
             let refused = format!("{:#}", for_driver(url).unwrap_err());
             assert!(!refused.contains("pw-fixture"), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_url_the_driver_cannot_use_is_refused() {
+        for url in [
+            "postgres://u:pw-fixture@h/db?port=",
+            "postgres://u:pw-fixture@h/db?port=pw-fixture",
+            "postgres://u:pw-fixture@h/db?hostaddr=pw-fixture",
+            "postgres://u:pw-fixture@h/db?statement-cache-capacity=pw-fixture",
+            "postgres://u:pw-fixture%ff@h/db",
+            "postgres://pw-fixture%ff@h/db",
+            "postgres://u@h/pw-fixture%ff",
+            "postgres://u:pw-fixture@h1,h2/db",
+            "postgres://u:pw-fixture@h/db?host=h1,h2",
+            "postgres://u:pw-fixture@h:0/db",
+            "postgres://u:pw-fixture@h/db?port=0",
+        ] {
+            let refused = format!("{:#}", for_driver(url).expect_err(url));
+            assert!(!refused.contains("pw-fixture"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_socket_in_a_directory_with_a_comma_is_taken() {
+        for url in [
+            "postgres://u@%2Fvar%2Frun%2Fa,b/db",
+            "postgres:///db?host=/var/run/a,b",
+        ] {
+            assert_eq!(for_driver(url).unwrap(), url);
+        }
+    }
+
+    #[test]
+    fn a_bracketed_address_reaches_the_driver_without_its_brackets() {
+        for url in [
+            "postgres://u:p@[::1]:5432/db?sslmode=require",
+            "postgres://u:p@[fd00::1]/db",
+        ] {
+            let given = for_driver(url).unwrap();
+            let host = PgConnectOptions::from_str(&given).unwrap();
+            assert!(!host.get_host().starts_with('['), "{given}");
+        }
+        let url = "postgres://u:p@[::1]/db?host=h";
+        assert_eq!(for_driver(url).unwrap(), url);
+    }
+
+    #[test]
+    fn a_comma_in_a_socket_directory_is_not_a_list_of_hosts() {
+        // As PGHOST gives it: a host, which sqlx takes for a socket.
+        let options = PgConnectOptions::new_without_pgpass();
+        assert!(!many_hosts(&options.clone().host("/var/run/a,b")));
+        assert!(many_hosts(&options.host("h1,h2")));
     }
 
     fn made_alone(url: &str) -> String {
