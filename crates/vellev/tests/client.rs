@@ -1156,7 +1156,7 @@ mod releasing {
             &self,
             worst: usize,
             overdue_over: Duration,
-        ) -> Result<vellev_storage::coordinator::BackupAges, CoordinatorError> {
+        ) -> Result<vellev_storage::coordinator::BackupAges> {
             self.inner.backup_ages(worst, overdue_over).await
         }
 
