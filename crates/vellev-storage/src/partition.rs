@@ -66,7 +66,7 @@ const SEGMENTS_COPIED_AT_ONCE: usize = 4;
 /// beside the live state, which it keeps until it commits.
 const RESTORED_DECODED_AT_ONCE: usize = 2;
 
-/// How many segments an open fetches beyond those the slots can decode.
+/// How many segments an open fetches besides what the node has spare.
 const FETCHED_AHEAD: usize = 2;
 /// How many times in all a restore from another store tries a step on
 /// local disk that did not answer in time, as it loads the state.
@@ -1163,63 +1163,63 @@ impl Partition {
         );
         // Each segment is decoded and indexed holding one of the process's
         // slots, taken once its files are fetched, so that a slow store
-        // holds none. The open has the segment and index files of at most
-        // two segments more than there are slots, fetched or decoding, so
-        // that alone it fetches two beyond those it decodes (M6a).
+        // holds none. A segment's segment and index files are fetched on
+        // one of the open's own two leaves or one of the node's spare, one
+        // for each slot, held until it is decoded (M6a).
         let decodes = Decodes::shared();
         let open = decodes.open();
-        let ahead = tokio::sync::Semaphore::new(decodes.slots() + FETCHED_AHEAD);
-        let segment = |meta: &SegmentMeta| {
-            let (decodes, ahead) = (decodes.clone(), &ahead);
-            let held = held.get(&meta.key).cloned();
-            let catalog = catalog.clone();
-            let meta = meta.clone();
-            async move {
-                if let Some(loaded) = held {
-                    return Ok::<_, StorageError>(loaded);
-                }
-                // Every segment's vectors are loaded at once, outside the
-                // bound on fetching ahead: a node maps them from its disk
-                // cache, and where a load fails on a slow disk, the checks
-                // under way run on and are remembered.
-                let vectors = async {
-                    match &meta.vectors {
-                        Some(key) => self.column_reloaded(key, reloading).await.map(Some),
-                        None => Ok(None),
+        let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
+        let segment =
+            |meta: &SegmentMeta| {
+                let (decodes, own) = (decodes.clone(), &own);
+                let held = held.get(&meta.key).cloned();
+                let catalog = catalog.clone();
+                let meta = meta.clone();
+                async move {
+                    if let Some(loaded) = held {
+                        return Ok::<_, StorageError>(loaded);
                     }
-                };
-                let files = async {
-                    let fetching = ahead
-                        .acquire()
-                        .await
-                        .map_err(|error| StorageError::Background(error.to_string()))?;
-                    let bytes = self.fetch(&meta.key).await?;
-                    let stored = match &meta.index {
-                        Some(index) => self.stored(index, &meta.key).await,
-                        None => Stored::default(),
+                    // Every segment's vectors are loaded at once, outside the
+                    // bound on fetching ahead: a node maps them from its disk
+                    // cache, and where a load fails on a slow disk, the checks
+                    // under way run on and are remembered.
+                    let vectors = async {
+                        match &meta.vectors {
+                            Some(key) => self.column_reloaded(key, reloading).await.map(Some),
+                            None => Ok(None),
+                        }
                     };
-                    Ok::<_, StorageError>((fetching, bytes, stored))
-                };
-                let (vectors, (fetching, bytes, stored)) = futures::try_join!(vectors, files)?;
-                let key = meta.key.clone();
-                let slot = decodes
-                    .slot(open)
-                    .await
-                    .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
-                let loaded = blocking(move || {
-                    // Held until the work ends, whoever stops waiting for it.
-                    let _slot = slot;
-                    decodes.held_here();
-                    let mut file: SegmentFile = decode(&key, Kind::Segment, &bytes)?;
-                    let vectors = vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
-                    Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
-                })
-                .await?;
-                // Counted against the open until it is decoded.
-                drop(fetching);
-                loaded
-            }
-        };
+                    let files = async {
+                        let fetching = decodes.fetching(own).await.ok_or_else(|| {
+                            StorageError::Background("no leave to fetch".to_string())
+                        })?;
+                        let bytes = self.fetch(&meta.key).await?;
+                        let stored = match &meta.index {
+                            Some(index) => self.stored(index, &meta.key).await,
+                            None => Stored::default(),
+                        };
+                        Ok::<_, StorageError>((fetching, bytes, stored))
+                    };
+                    let (vectors, (fetching, bytes, stored)) = futures::try_join!(vectors, files)?;
+                    let key = meta.key.clone();
+                    let slot = decodes.slot(open).await.ok_or_else(|| {
+                        StorageError::Background("no slot to decode in".to_string())
+                    })?;
+                    let working = decodes.clone();
+                    let loaded = blocking(move || {
+                        // Held until the work ends, whoever stops waiting for it.
+                        let _slot = slot;
+                        working.held_here();
+                        let mut file: SegmentFile = decode(&key, Kind::Segment, &bytes)?;
+                        let vectors = vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
+                        Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
+                    })
+                    .await?;
+                    // Counted against the open until it is decoded.
+                    drop(fetching);
+                    loaded
+                }
+            };
         let segments = match reloading {
             None => try_join_all(manifest.segments.iter().map(segment)).await?,
             Some(_) => {

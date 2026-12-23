@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore, SemaphorePermit};
 
 /// The longest a decode waits where a test holds it.
 const HELD_AT_MOST: Duration = Duration::from_secs(60);
@@ -21,6 +21,9 @@ pub struct Decodes {
     state: Mutex<Slots>,
     let_go: Condvar,
     opens: AtomicU64,
+    /// What opens may fetch beyond their own, shared between them: one
+    /// segment's files for each slot.
+    spare: Semaphore,
 }
 
 #[derive(Debug, Default)]
@@ -77,12 +80,25 @@ impl Decodes {
                 }),
                 let_go: Condvar::new(),
                 opens: AtomicU64::new(0),
+                spare: Semaphore::new(cores),
             })
         })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Slots> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Leave to fetch a segment's files, held until the segment is decoded:
+    /// one of the open's `own`, or one of those spare. So a lone open
+    /// fetches its own beyond one for each slot, and all opens together no
+    /// more than their own and one for each slot.
+    pub(crate) async fn fetching<'a>(&'a self, own: &'a Semaphore) -> Option<SemaphorePermit<'a>> {
+        tokio::select! {
+            biased;
+            permit = own.acquire() => permit.ok(),
+            permit = self.spare.acquire() => permit.ok(),
+        }
     }
 
     /// A number for an open, by which its slots are counted.
@@ -155,7 +171,14 @@ impl Decodes {
     /// Have `slots` slots from now on, and count the peak afresh. For tests.
     pub fn set_slots(self: &Arc<Self>, slots: usize) {
         let mut state = self.lock();
-        state.slots = slots.max(1);
+        let slots = slots.max(1);
+        match slots.checked_sub(state.slots) {
+            Some(more) => self.spare.add_permits(more),
+            None => {
+                self.spare.forget_permits(state.slots - slots);
+            }
+        }
+        state.slots = slots;
         state.peak = state.running;
         self.grant(&mut state);
     }
@@ -183,7 +206,7 @@ impl Decodes {
         held.into_iter().map(|(_, held)| *held).collect()
     }
 
-    /// How many slots there are.
+    /// How many slots there are. For tests.
     pub fn slots(&self) -> usize {
         self.lock().slots
     }
