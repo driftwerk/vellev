@@ -550,7 +550,7 @@ call -X POST "$notes/hybrid" -d '{"text":"fox","vector":[1,0],"limit":5}'
 ```
 
 A tenant's segments are merged in the background once enough small ones
-have piled up or one is half deleted rows. Files nothing needs any more are
+of like size have piled up, or one is half deleted rows. Files nothing needs any more are
 deleted once no restore within the tenant's window can need them, and
 `VELLEV_GRACE_SECS` (an hour) later. A node does not start with a grace
 below fifteen minutes, or below three times what one request to the store
@@ -608,7 +608,16 @@ node is told not to look for backups to take of its own accord
 (`VELLEV_BACKUPS_SCHEDULED=false`, for a cluster whose backups some nodes
 take and others do not; such a node still backs up when asked and purges
 removed tenants), and backups
-are kept 35 days (`VELLEV_BACKUPS_KEPT_SECS`), the newest always. One node
+are kept 35 days (`VELLEV_BACKUPS_KEPT_SECS`), the newest always. Set
+`VELLEV_BACKUP_TIERS` to thin them instead as they age, as `until:every` in
+seconds, comma-separated: `86400:0,604800:3600,3024000:86400` keeps every
+backup for a day, then the oldest of each hour to a week, then the oldest of
+each day to 35 days, and none after. Off unless set, so an upgrade deletes
+nothing today's 35 days keeps; a tenant's newest backup, and its newest
+holding data, are kept whatever the tiers say. The claim hold
+(`VELLEV_BACKUP_CLAIM_SECS`) must be shorter than `VELLEV_BACKUP_EVERY_SECS`:
+a node refuses to start otherwise, so a backup every 900 seconds needs the
+hold at 660 in the same deploy. One node
 at a time backs a tenant up or restores it, by a claim it renews while it
 works; `VELLEV_BACKUP_CLAIM_SECS` (fifteen minutes, at least three times
 what one request to the store may take with its tries and half a minute
