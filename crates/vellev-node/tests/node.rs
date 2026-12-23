@@ -11470,6 +11470,46 @@ async fn a_tenant_is_unsettled_until_its_flushes_and_merges_are_done() {
     node.shutdown().await;
 }
 
+/// Bench signals: a flush is under way until the node has noted it for its
+/// merges, not only until its rows are out of memory: held in between, the
+/// tenant is not settled, and nor is it if whoever asked for the flush stops
+/// waiting there (DW-1016).
+#[tokio::test]
+async fn a_tenant_stays_unsettled_between_a_flushs_checkpoint_and_its_merges() {
+    let cluster = Cluster::new();
+    let node = cluster.node_with(10);
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    let gate = acme.writer().hold_checkpoints_once_adopted();
+
+    // The flush the node makes itself.
+    written_in_batches(&acme, 0, 10, 10).await;
+    gate.reached.notified().await;
+    assert_eq!(acme.read(State::unflushed), 0, "its rows are out of memory");
+    assert_eq!(node.unsettled(), 1, "its merges are still to be looked at");
+    gate.release.notify_one();
+    assert!(settled_within(&node, Duration::from_secs(10)).await);
+
+    // One asked for, and given up on there.
+    written_in_batches(&acme, 10, 15, 5).await;
+    tokio::select! {
+        biased;
+        flushed = acme.flush() => panic!("held at its checkpoint, not {flushed:?}"),
+        () = gate.reached.notified() => {}
+    }
+    // Dropped there, with nothing run since.
+    assert_eq!(acme.read(State::unflushed), 0);
+    assert_eq!(node.unsettled(), 1, "made, and no round since");
+    assert!(
+        settled_within(&node, Duration::from_secs(10)).await,
+        "no round was asked for"
+    );
+    node.shutdown().await;
+}
+
 /// Bench signals: a flush under way is not settled, however long it takes.
 #[tokio::test]
 async fn a_tenant_whose_flush_never_answers_stays_unsettled() {

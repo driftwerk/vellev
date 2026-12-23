@@ -882,7 +882,10 @@ impl TenantWork {
 /// or under way.
 #[derive(Debug, Default)]
 struct Settling {
-    /// Flushes that went through.
+    /// Flushes under way: see [`FlushUnderWay`]. A flush takes its rows out of
+    /// memory before it is counted in [`Self::flushed`].
+    flushing: AtomicUsize,
+    /// Flushes that went through, or were given up on before they said.
     flushed: AtomicU64,
     /// [`Self::flushed`] as it stood at the start of the last round that
     /// went through. A round merges until a merge finds nothing to do, so
@@ -890,6 +893,47 @@ struct Settling {
     maintained: AtomicU64,
     /// Passes over its segments' rows made.
     rows_passes: AtomicU64,
+}
+
+/// A flush under way, from before it starts until it is counted. One
+/// dropped with nothing said of how it went, as by a caller that stops
+/// waiting, is counted as through and has a round asked for: its checkpoint
+/// may have been adopted, and a round that finds nothing to merge costs
+/// little.
+struct FlushUnderWay<'a> {
+    settling: &'a Settling,
+    round_due: &'a tokio::sync::Notify,
+    said: bool,
+}
+
+impl<'a> FlushUnderWay<'a> {
+    fn new(settling: &'a Settling, round_due: &'a tokio::sync::Notify) -> Self {
+        settling.flushing.fetch_add(1, Ordering::SeqCst);
+        Self {
+            settling,
+            round_due,
+            said: false,
+        }
+    }
+
+    /// The flush ended, having gone through or not.
+    fn ended(mut self, went_through: bool) {
+        self.said = true;
+        if went_through {
+            self.settling.flushed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for FlushUnderWay<'_> {
+    fn drop(&mut self) {
+        if !self.said {
+            self.settling.flushed.fetch_add(1, Ordering::SeqCst);
+            self.round_due.notify_one();
+        }
+        // After the count, so that whoever sees none under way sees it.
+        self.settling.flushing.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A node's hold on a tenant, as everything that works on the tenant sees
@@ -1373,13 +1417,15 @@ impl Tenant {
     }
 
     /// Whether no flush or merge is due or under way: fewer rows unflushed
-    /// than a flush, which they stay until the flush of them is done, and
-    /// every flush followed by a maintenance round that went through. Rows
+    /// than a flush, no flush under way, and every flush followed by a maintenance round that went through. Rows
     /// fewer than a flush stay in memory, searched exactly, and leave the
     /// tenant settled.
     fn settled(&self) -> bool {
         let settling = &self.work.settling;
+        // In this order: rows a flush has taken are gone from the figures
+        // while it is still under way, and it is counted before it is not.
         self.figures().unflushed < self.work.flush_rows
+            && settling.flushing.load(Ordering::SeqCst) == 0
             && settling.maintained.load(Ordering::SeqCst) >= settling.flushed.load(Ordering::SeqCst)
     }
 
@@ -1659,11 +1705,10 @@ impl TenantWork {
     /// As [`Tenant::flush`].
     async fn flush(&self) -> Result<LogPosition> {
         self.not_lost()?;
+        let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let flushed = self.writer.flush().await;
         self.flush_tried(flushed.is_ok());
-        if flushed.is_ok() {
-            self.settling.flushed.fetch_add(1, Ordering::SeqCst);
-        }
+        under_way.ended(flushed.is_ok());
         flushed.map_err(|error| self.failed(error))
     }
 
@@ -1671,14 +1716,14 @@ impl TenantWork {
     /// it has the building lock: `None` if a flush's worth of rows is not
     /// there by then, and nothing was tried.
     async fn flush_when_due(&self) -> Result<Option<LogPosition>> {
+        let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let flushed = self.writer.flush_if_holding(self.flush_rows).await;
         if matches!(flushed, Ok(None)) {
+            under_way.ended(false);
             return Ok(None);
         }
         self.flush_tried(flushed.is_ok());
-        if flushed.is_ok() {
-            self.settling.flushed.fetch_add(1, Ordering::SeqCst);
-        }
+        under_way.ended(flushed.is_ok());
         flushed.map_err(|error| self.failed(error))
     }
 
@@ -1720,12 +1765,17 @@ impl TenantWork {
             return Ok(ended);
         }
         let stop = StopOnDrop(Stop::new());
+        let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let Some(flushed) = before(deadline, building.flush(&stop.0)).await else {
-            return Ok(self.cut_short(building));
+            // Counted there, if it went through, and before it is no
+            // longer under way.
+            let cut = self.cut_short(building);
+            under_way.ended(false);
+            return Ok(cut);
         };
         self.flush_tried(flushed.is_ok());
+        under_way.ended(flushed.is_ok());
         let held = flushed.map_err(|error| self.failed(error))?;
-        self.settling.flushed.fetch_add(1, Ordering::SeqCst);
         if let Some(held) = held {
             timings.record(Timed::LetGoFlushHeld, partition, held);
         }
