@@ -524,22 +524,18 @@ async fn curves_committed_for_a_segment_are_kept_and_a_replaced_one_gets_none() 
         .commit(vec![row("notes", ROWS, vectors[0].clone())])
         .await
         .unwrap();
+    use vellev_storage::timings::{CommitKind, Timed};
+    let commits = |kind| writer.timings().seconds(Timed::Commit(kind)).count;
+    let flushes = commits(CommitKind::Flush);
     let committed = writer
         .commit_curves(vec![(segment.key.clone(), asked.clone())])
         .await
         .unwrap();
     assert!(committed.is_some(), "a curve for a segment that is there");
-    // Timed as a commit of its own kind, and only that one (DW-642).
-    {
-        use vellev_storage::timings::{CommitKind, Timed};
-        let commits = |kind| writer.timings().seconds(Timed::Commit(kind)).count;
-        assert_eq!(commits(CommitKind::Curves), 1);
-        assert_eq!(
-            commits(CommitKind::Flush),
-            0,
-            "the flush along is the curves'"
-        );
-    }
+    // Timed as a commit of its own kind, and only that one: the flush along
+    // is the curves' (DW-642).
+    assert_eq!(commits(CommitKind::Curves), 1);
+    assert_eq!(commits(CommitKind::Flush), flushes);
     // What the partition publishes of itself is what it now holds (delta
     // review of #165): the curve from questions, and the segment flushed.
     let partition = writer.partition();
