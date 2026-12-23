@@ -690,7 +690,7 @@ fn make_room(
     let unnamed = unnamed_held(dir, &walked.inodes);
     let mut total = walked.bytes + unnamed;
     let headroom = max - max / 100 * HEADROOM_PERCENT;
-    let ceiling = if need <= headroom { headroom } else { max };
+    let mut ceiling = if need <= headroom { headroom } else { max };
     let mut made = Made {
         total,
         unnamed,
@@ -738,10 +738,17 @@ fn make_room(
         if held.contains(&found.inode) {
             continue;
         }
-        if let Some(freed) = evict(&found) {
-            total = total.saturating_sub(freed);
-            made.evicted += 1;
-            made.evicted_bytes += freed;
+        match evict(&found) {
+            Some(freed) => {
+                total = total.saturating_sub(freed);
+                made.evicted += 1;
+                made.evicted_bytes += freed;
+            }
+            // Held by another process, most likely: what it holds is not
+            // known here, so the headroom may be out of reach, and the
+            // pass takes what the write needs and no more, not every
+            // entry there is in the hope of it.
+            None => ceiling = max,
         }
     }
     made.total = total;
@@ -1501,6 +1508,37 @@ mod tests {
             "{:?}",
             began.elapsed()
         );
+    }
+
+    /// Entries another process holds are refused by the lock, and the pass
+    /// then takes no more than the write needs, not as far as the headroom
+    /// it would leave were they not there: a cache another process maps
+    /// most of is not emptied of the rest.
+    #[test]
+    fn a_pass_that_is_refused_by_locks_takes_only_what_the_write_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 1_000usize;
+        let long_ago = SystemTime::now() - Duration::from_secs(1_000);
+        let mut others = Vec::new();
+        for i in 0..10 {
+            let path = dir.path().join(format!("f{i}"));
+            std::fs::write(&path, vec![0u8; size]).unwrap();
+            let file = File::options().read(true).write(true).open(&path).unwrap();
+            file.set_modified(long_ago + Duration::from_secs(i))
+                .unwrap();
+            if i < 8 {
+                file.try_lock_shared().unwrap();
+                others.push(file);
+            }
+        }
+        let made = make_room(dir.path(), 10_000, 500, None, &HashMap::new());
+        assert!(made.fits);
+        assert_eq!(made.evicted, 1, "{} taken", made.evicted);
+        assert!(
+            dir.path().join("f9").exists(),
+            "the newest was taken for headroom"
+        );
+        drop(others);
     }
 
     #[test]

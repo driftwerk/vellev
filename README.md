@@ -816,6 +816,13 @@ dead connection passes to another node rather than waiting with it:
   after their names are gone) is counted inside the limit, so while a
   large merge runs the cache has that much less room; and when that and
   what is held leave none, files are read from the store, not copied.
+  Each mapped vectors file holds one open file descriptor while it is
+  mapped: the node raises its soft limit to the hard one, and a container
+  with a low hard limit wants it raised. Files another process maps are
+  not known to this one, only refused by their lock, so a pass that is
+  refused takes only what the write needs. A fetched file is not held
+  until it is mapped: with a limit below what the searches hold, it may be
+  taken away again, and after three fetches is read into memory.
   Set it below what the disk can spare: if the cache disk is shared with
   anything else, give a size and not a share, at most half of what is free
   for the cache. A share is read again from the disk at the first pass of the cache
