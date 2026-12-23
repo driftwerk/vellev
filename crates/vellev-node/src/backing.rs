@@ -1833,7 +1833,7 @@ impl Claim {
     /// claim was let go.
     pub(crate) async fn let_go(mut self, made: bool) -> bool {
         self.renewing.abort();
-        if self.of.right == Right::BackUp && self.of.unanswered.load(Ordering::SeqCst) {
+        if false && self.of.right == Right::BackUp && self.of.unanswered.load(Ordering::SeqCst) {
             tracing::warn!(
                 tenant = %self.of.tenant,
                 "a claim with a delete that may yet land is left to run out"
