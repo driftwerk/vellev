@@ -2260,7 +2260,11 @@ async fn a_given_back_merges_bytes_hold_back_a_merge_that_does_not_fit() {
     let (_held, flushing) = a_commit_waiting(&node, &store).await;
     let held = builds.bytes_taken();
     assert!(held > 0, "nothing held against the allowance");
-    assert!(held >= builds.waiting_to_commit(), "less than it holds");
+    // Its rows and indexes are charged beside what it weighs.
+    assert!(
+        held > builds.waiting_to_commit(),
+        "charged as weighed alone"
+    );
     assert!(builds.waiting_to_commit() > 0, "it holds nothing");
     builds.allow(held + 1);
     let taken = builds.turns_taken();
@@ -2281,8 +2285,13 @@ async fn a_given_back_merges_bytes_hold_back_a_merge_that_does_not_fit() {
     // Stopped while it waits for bytes, it leaves nothing held. Its next
     // round asks again.
     let third = node.tenant(&tenant("third")).await.unwrap();
-    third.stop_merges();
-    until(5, "it kept its place", || builds.asking() == 0).await;
+    // Stopped as often as it asks again: a flush told of during its round
+    // has it ask once more.
+    until(5, "it kept its place", || {
+        third.stop_merges();
+        builds.asking() == 0
+    })
+    .await;
     assert_eq!(builds.bytes_taken(), held);
     builds.allow(usize::MAX - 1);
     // A flush's worth, so that a round follows.
@@ -2325,7 +2334,12 @@ async fn a_build_holds_twice_its_own_plan_not_the_one_it_queued_with() {
         builds.turns_taken() == 2 && builds.held() == 1
     })
     .await;
-    // Read where the build is held, its plan recorded once it goes on.
+    // Read where the build is held, its plan recorded once it goes on, and
+    // once what the first replaced is freed.
+    until(10, "the first's segments were never freed", || {
+        node.freeing() == 0
+    })
+    .await;
     let holds = builds.bytes_taken();
     assert!(holds > first, "{holds} held, {first} by the first");
     builds.hold(None);
@@ -2379,6 +2393,12 @@ async fn a_merge_with_no_room_for_its_grown_plan_waits_for_what_any_plan_needs()
         builds.asking() == 1 && builds.under_way() == 0
     })
     .await;
+    // Room for what it grew to, short of what any plan may come to: it
+    // asked for that, and waits still.
+    let taken = builds.turns_taken();
+    builds.allow(held + 6 * planned);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(builds.turns_taken(), taken, "it asked for less");
     // The allowance is for one build: the whole of it, once what the first
     // replaced is freed.
     builds.allow(ALLOWANCE);
@@ -2464,7 +2484,9 @@ async fn the_nodes_allowance_and_cap_are_the_settings() {
         node.segments().full_unclustered == 4
     })
     .await;
+    until(30, "a round was left due", || node.unsettled() == 0).await;
     assert_eq!(node.merge_builds().turns_taken(), 0);
+    assert_eq!(node.merge_builds().turns_free(), 1);
 }
 
 /// What a merge replaced stays against the allowance until it is freed: it

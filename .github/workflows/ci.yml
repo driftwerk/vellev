@@ -152,6 +152,7 @@ jobs:
       # encoded, against what a merge reckons it to (M8-R17): built for
       # debugging they take far too long, so the rules are left out above
       # and run here.
+      # And what a merge waiting to commit is charged, against what it holds.
       - name: Merge reckoning and tokenizing, optimised
         run: |
           rules=(

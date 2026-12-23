@@ -700,8 +700,9 @@ async fn a_merge_holds_its_vectors_once() {
     held_to("a merge", merge_peak, 1).await;
 }
 
-/// A merge that gave its turn back holds what it is charged against the
-/// node's allowance, which must not read short of what it holds.
+/// What a merge waiting to commit is charged against the node's allowance,
+/// should it give its turn back, reads no more than a quarter short of what
+/// it holds.
 ///
 /// As the rules below: run optimised, in CI's Test job.
 #[tokio::test(flavor = "current_thread")]
@@ -730,6 +731,7 @@ async fn a_merge_waiting_to_commit_holds_no_more_than_it_is_charged() {
         let (merged, (held, charged)) = within(MERGED_WITHIN, "the merge ended", both).await;
         merged.unwrap().expect("the segments merge");
         eprintln!("a merge of {shape:?} waiting to commit held {held} bytes, charged {charged}");
+        assert!(held > 1 << 20, "{held} bytes held reads as none");
         measured.push((shape, held, charged));
     }
     for (shape, held, charged) in measured {
