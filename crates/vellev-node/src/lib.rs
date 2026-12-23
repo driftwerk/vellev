@@ -3069,6 +3069,12 @@ impl Node {
         self.0.resident()
     }
 
+    /// What the loads under way hold (node memory note, M6b). None where the
+    /// process's allocator books nothing.
+    pub fn loading(&self) -> Option<u64> {
+        None
+    }
+
     /// How long ago the last sweep took its census, or since the node was
     /// made if none has: a sweep that has stopped, and with it the memory
     /// budget, shows as this grows.
