@@ -35,7 +35,7 @@ on:
         type: boolean
         default: false
       stage_b:
-        description: Section 6's stage B only, on a synthetic 14,000 x 768 fixture (the target's conditions; no published fixture, no Weaviate)
+        description: Section 6's stage B, on a synthetic 14,000 x 768 fixture after vellev's ordinary run (the target's conditions; no published fixture, no Weaviate, the 1M benchmark skipped)
         type: boolean
         default: false
 

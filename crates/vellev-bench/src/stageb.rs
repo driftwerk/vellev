@@ -26,8 +26,8 @@ use crate::run::{burst, Burst};
 pub const BURST: usize = 16;
 
 /// Objects the writer puts in one request, and how long it waits between
-/// requests: a steady few hundred a second, so that flushes and merges go
-/// on under the searches, not a flood.
+/// requests: at most 160 a second, so that flushes and merges go on under
+/// the searches, not a flood.
 const WRITE_BATCH: usize = 8;
 const WRITE_EVERY: Duration = Duration::from_millis(50);
 
@@ -36,6 +36,23 @@ const FIRST_ID: u64 = 1 << 40;
 
 /// The longest the writer is given to put its first batch in.
 const PRIME_WITHIN: Duration = Duration::from_secs(120);
+
+/// The writer's stop and abort, whatever way the phase ends: a failed
+/// scrape, a failed burst or a timeout must not leave it writing.
+struct Writing {
+    stop: Arc<AtomicBool>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.abort.abort();
+    }
+}
+
+/// How long the writer is given to finish its request once told to stop.
+const STOP_WITHIN: Duration = Duration::from_secs(30);
 
 /// A histogram as `(upper edge in seconds, cumulative count)`, the edges
 /// rising and the last `+Inf`.
@@ -205,20 +222,28 @@ fn row(stage: &str, target: f64, bucket: Option<(f64, f64)>, verdict: Option<Ver
 /// stage. A stage nothing was counted for has no verdict: it is not held.
 ///
 /// `queue + turn` is the plan's one target for two stages. It holds when
-/// the two buckets' upper edges sum to at most the target (by the union
-/// bound, the sum is then at most that at p98 or better), is over when
-/// either alone is over it (the sum is at least each), and is otherwise
-/// unresolved.
+/// the two stages' p99.5 bucket edges sum to at most the target (by the
+/// union bound the sum's p99 is then under it), is over when either
+/// stage's p99 bucket is wholly over it (the sum is at least each), and is
+/// otherwise unresolved. The two stages are counted over every status:
+/// a refused request has a turn and no queue.
 pub fn table(phase: &BTreeMap<String, Buckets>) -> Vec<StageRow> {
     let bucket = |stage: &str| phase.get(stage).and_then(|b| quantile_bucket(b, 0.99));
     TARGETS
         .iter()
         .map(|&(stage, target)| {
             if stage == "queue + turn" {
+                // Held: each stage's p99.5 is at most its bucket's upper
+                // edge, so by the union bound more than 1% of the sum
+                // exceeding the two edges together is not possible. Over:
+                // the sum is at least each of its parts, so a stage whose
+                // p99 bucket is wholly over the target puts the sum's p99
+                // over it. The sum of two p99 edges alone would be a p98.
                 let (queue, turn) = (bucket("queue"), bucket("turn"));
-                return match (queue, turn) {
-                    (Some(queue), Some(turn)) => {
-                        let (from, to) = (ms(queue.0.max(turn.0)), ms(queue.1 + turn.1));
+                let at = |stage: &str| phase.get(stage).and_then(|b| quantile_bucket(b, 0.995));
+                return match (queue, turn, at("queue"), at("turn")) {
+                    (Some(queue), Some(turn), Some(queue_at), Some(turn_at)) => {
+                        let (from, to) = (ms(queue.0.max(turn.0)), ms(queue_at.1 + turn_at.1));
                         let verdict = if to <= target {
                             Verdict::Held
                         } else if ms(queue.0) >= target || ms(turn.0) >= target {
@@ -326,15 +351,19 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
             eyre::Ok(())
         })
     };
+    // Whatever way this ends from here on, the writer is stopped.
+    let _writing = Writing {
+        stop: stop.clone(),
+        abort: writer.abort_handle(),
+    };
     // The phase begins once the writer has put its first batch in: from
     // then writes go on under every burst, however short the bursts are.
     let waiting = std::time::Instant::now();
     while written.load(Ordering::Relaxed) == 0 && !writer.is_finished() {
-        if waiting.elapsed() > PRIME_WITHIN {
-            stop.store(true, Ordering::Relaxed);
-            let _ = writer.await;
-            eyre::bail!("the writer had put nothing in within {PRIME_WITHIN:?}");
-        }
+        ensure!(
+            waiting.elapsed() <= PRIME_WITHIN,
+            "the writer had put nothing in within {PRIME_WITHIN:?}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let before = histograms(&admin.metrics().await?, "nearest");
@@ -352,12 +381,27 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
     .await;
     let after = admin.metrics().await;
     let lasted = began.elapsed();
+    // What the writer had put in by the time the phase ended, not what it
+    // finishes putting in after.
+    let written_by_end = written.load(Ordering::Relaxed);
     stop.store(true, Ordering::Relaxed);
-    let wrote = writer.await;
-    let asked = asked.wrap_err("the bursts")?;
-    wrote
-        .wrap_err("the writer panicked")?
-        .wrap_err("the writer")?;
+    let wrote = match tokio::time::timeout(STOP_WITHIN, writer).await {
+        Ok(joined) => joined
+            .wrap_err("the writer panicked")
+            .and_then(|done| done.wrap_err("the writer")),
+        Err(_) => Err(eyre::eyre!(
+            "the writer did not stop within {STOP_WITHIN:?} of being told to"
+        )),
+    };
+    // The bursts' error first, and the writer's beside it.
+    let asked = match (asked, wrote) {
+        (Ok(asked), Ok(())) => asked,
+        (Ok(_), Err(writer)) => return Err(writer),
+        (Err(bursts), Ok(())) => return Err(bursts.wrap_err("the bursts")),
+        (Err(bursts), Err(writer)) => {
+            return Err(bursts.wrap_err(format!("the bursts (and the writer: {writer:#})")))
+        }
+    };
     let after = histograms(&after?, "nearest");
     let phase: BTreeMap<String, Buckets> = after
         .iter()
@@ -366,7 +410,7 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
             (stage.clone(), since(buckets, &was))
         })
         .collect();
-    let written = written.load(Ordering::Relaxed) - written_before;
+    let written = written_by_end - written_before;
     // At a tenth of the writer's own pace or better: a phase in which writes
     // all but stopped is not one with writes going on.
     let least = (lasted.as_secs_f64() / (WRITE_EVERY.as_secs_f64() * 10.0)).floor() as u64
@@ -513,6 +557,41 @@ mod tests {
         let none = table(&BTreeMap::new());
         assert!(none.iter().all(|row| row.verdict.is_none()));
         assert_eq!(none.len(), TARGETS.len());
+    }
+
+    #[test]
+    fn queue_plus_turn_is_not_held_by_two_p99s_that_each_hide_a_hundredth() {
+        // 1,000 requests: 10 spend 100 ms in the queue, another 10 spend 100
+        // ms waiting for a turn, the rest 0.1 ms. Each stage's p99 is in
+        // the first bucket, whose edges sum to 0.2 ms; 2% of the sum is
+        // 100 ms. The sum's p99 is over 5 ms and must not be called held.
+        let stage = |slow: f64| -> Buckets {
+            vec![
+                (0.0001, 1000.0 - slow),
+                (0.2, 1000.0),
+                (f64::INFINITY, 1000.0),
+            ]
+        };
+        let phase = BTreeMap::from([
+            ("queue".to_string(), stage(10.0)),
+            ("turn".to_string(), stage(10.0)),
+        ]);
+        let row = table(&phase)
+            .into_iter()
+            .find(|row| row.stage == "queue + turn")
+            .unwrap();
+        assert_ne!(row.verdict, Some(Verdict::Held), "{row:?}");
+        // Each at 0.5% slow: the edges at p99.5 are the first bucket's, and
+        // the sum is under 5 ms at p99 by the union bound.
+        let phase = BTreeMap::from([
+            ("queue".to_string(), stage(4.0)),
+            ("turn".to_string(), stage(4.0)),
+        ]);
+        let row = table(&phase)
+            .into_iter()
+            .find(|row| row.stage == "queue + turn")
+            .unwrap();
+        assert_eq!(row.verdict, Some(Verdict::Held), "{row:?}");
     }
 
     #[test]
