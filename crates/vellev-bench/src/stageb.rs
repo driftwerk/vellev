@@ -34,6 +34,10 @@ const WRITE_EVERY: Duration = Duration::from_millis(50);
 /// The writer's objects count up from here, clear of the fixture's ids.
 const FIRST_ID: u64 = 1 << 40;
 
+/// Fewer samples than this and a stage is not judged: the p99 of twenty is
+/// their maximum, and the p99.5 `queue + turn` needs is too.
+pub const LEAST_SAMPLES: u64 = 200;
+
 /// The longest the writer is given to put its first batch in.
 const PRIME_WITHIN: Duration = Duration::from_secs(120);
 
@@ -51,8 +55,9 @@ impl Drop for Writing {
     }
 }
 
-/// How long the writer is given to finish its request once told to stop.
-const STOP_WITHIN: Duration = Duration::from_secs(30);
+/// How long the writer is given to finish once told to stop: a write the
+/// node turns away is tried again after up to 30 s, so longer than that.
+const STOP_WITHIN: Duration = Duration::from_secs(90);
 
 /// A histogram as `(upper edge in seconds, cumulative count)`, the edges
 /// rising and the last `+Inf`.
@@ -117,6 +122,16 @@ pub fn histograms(text: &str, route_end: &str) -> BTreeMap<String, Buckets> {
     }
     for buckets in found.values_mut() {
         buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Two series with one edge (another method, another route that ends
+        // the same) are one histogram: their counts are summed.
+        let mut merged: Buckets = Vec::with_capacity(buckets.len());
+        for &(edge, count) in buckets.iter() {
+            match merged.last_mut() {
+                Some((last, total)) if *last == edge => *total += count,
+                _ => merged.push((edge, count)),
+            }
+        }
+        *buckets = merged;
     }
     found
 }
@@ -185,6 +200,9 @@ pub fn verdict(lower: f64, upper: f64, target: f64) -> Verdict {
 pub struct StageRow {
     pub stage: String,
     pub target_ms: f64,
+    /// What the histogram counted in the phase (for `queue + turn`, the
+    /// fewer of the two).
+    pub count: u64,
     /// The p99's bucket, in ms; none if nothing was counted, and the upper
     /// edge none if the p99 is in the last, unbounded bucket.
     pub p99_from_ms: Option<f64>,
@@ -208,10 +226,17 @@ fn ms(seconds: f64) -> f64 {
     seconds * 1e3
 }
 
-fn row(stage: &str, target: f64, bucket: Option<(f64, f64)>, verdict: Option<Verdict>) -> StageRow {
+fn row(
+    stage: &str,
+    target: f64,
+    count: u64,
+    bucket: Option<(f64, f64)>,
+    verdict: Option<Verdict>,
+) -> StageRow {
     StageRow {
         stage: stage.into(),
         target_ms: target,
+        count,
         p99_from_ms: bucket.map(|(from, _)| ms(from)),
         p99_to_ms: bucket.map(|(_, to)| ms(to)).filter(|to| to.is_finite()),
         verdict,
@@ -227,8 +252,10 @@ fn row(stage: &str, target: f64, bucket: Option<(f64, f64)>, verdict: Option<Ver
 /// stage's p99 bucket is wholly over it (the sum is at least each), and is
 /// otherwise unresolved. The two stages are counted over every status:
 /// a refused request has a turn and no queue.
-pub fn table(phase: &BTreeMap<String, Buckets>) -> Vec<StageRow> {
+pub fn table(phase: &BTreeMap<String, Buckets>, refused: u64) -> Vec<StageRow> {
+    let counted = |stage: &str| phase.get(stage).map_or(0, |b| total(b) as u64);
     let bucket = |stage: &str| phase.get(stage).and_then(|b| quantile_bucket(b, 0.99));
+    let at = |stage: &str| phase.get(stage).and_then(|b| quantile_bucket(b, 0.995));
     TARGETS
         .iter()
         .map(|&(stage, target)| {
@@ -239,14 +266,20 @@ pub fn table(phase: &BTreeMap<String, Buckets>) -> Vec<StageRow> {
                 // the sum is at least each of its parts, so a stage whose
                 // p99 bucket is wholly over the target puts the sum's p99
                 // over it. The sum of two p99 edges alone would be a p98.
-                let (queue, turn) = (bucket("queue"), bucket("turn"));
-                let at = |stage: &str| phase.get(stage).and_then(|b| quantile_bucket(b, 0.995));
-                return match (queue, turn, at("queue"), at("turn")) {
-                    (Some(queue), Some(turn), Some(queue_at), Some(turn_at)) => {
+                //
+                // That holds for one population. A turn is timed for a
+                // request that is then refused and a queue only for one
+                // that is read, so with any refusal a turn over the target
+                // says nothing of the sum: it is not called over.
+                let count = counted("queue").min(counted("turn"));
+                return match (bucket("queue"), bucket("turn"), at("queue"), at("turn")) {
+                    (Some(queue), Some(turn), Some(queue_at), Some(turn_at))
+                        if count >= LEAST_SAMPLES =>
+                    {
                         let (from, to) = (ms(queue.0.max(turn.0)), ms(queue_at.1 + turn_at.1));
                         let verdict = if to <= target {
                             Verdict::Held
-                        } else if ms(queue.0) >= target || ms(turn.0) >= target {
+                        } else if refused == 0 && (ms(queue.0) >= target || ms(turn.0) >= target) {
                             Verdict::Over
                         } else {
                             Verdict::Unresolved
@@ -254,17 +287,22 @@ pub fn table(phase: &BTreeMap<String, Buckets>) -> Vec<StageRow> {
                         StageRow {
                             stage: stage.into(),
                             target_ms: target,
+                            count,
                             p99_from_ms: Some(from),
                             p99_to_ms: Some(to).filter(|to| to.is_finite()),
                             verdict: Some(verdict),
                         }
                     }
-                    _ => row(stage, target, None, None),
+                    _ => row(stage, target, count, None, None),
                 };
+            }
+            let count = counted(stage);
+            if count < LEAST_SAMPLES {
+                return row(stage, target, count, None, None);
             }
             let found = bucket(stage);
             let judged = found.map(|(from, to)| verdict(ms(from), ms(to), target));
-            row(stage, target, found, judged)
+            row(stage, target, count, found, judged)
         })
         .collect()
 }
@@ -277,10 +315,11 @@ pub fn markdown(report: &Report) -> String {
         report.requests,
         report.written,
     ));
-    out.push_str("| stage | target ms | p99 falls in (ms) | |\n|---|---|---|---|\n");
+    out.push_str("| stage | target ms | p99 falls in (ms) | | n |\n|---|---|---|---|---|\n");
     for row in &report.rows {
         let bucket = match (row.p99_from_ms, row.p99_to_ms) {
-            (None, _) => "nothing counted".to_string(),
+            (None, _) if row.count == 0 => "nothing counted".to_string(),
+            (None, _) => format!("too few ({} of {LEAST_SAMPLES})", row.count),
             (Some(from), Some(to)) => format!("{from:.2} to {to:.2}"),
             (Some(from), None) => format!("over {from:.2}"),
         };
@@ -291,10 +330,14 @@ pub fn markdown(report: &Report) -> String {
             None => "not held",
         };
         out.push_str(&format!(
-            "| {} | {} | {bucket} | {word} |\n",
-            row.stage, row.target_ms
+            "| {} | {} | {bucket} | {word} | {} |\n",
+            row.stage, row.target_ms, row.count
         ));
     }
+    out.push_str(&format!(
+        "\n`queue + turn` shows from the higher of the two p99 buckets' lower edges to the sum of their p99.5 upper edges, which is what its verdict is made of. {} requests were refused (a refused request has a turn and no queue, so with any, a long turn does not make it over).\n",
+        report.refused
+    ));
     out.push_str(&format!(
         "\nThe burst's p99 at the client, harness included: {:.2} ms (median of the repetitions).\n",
         report.client_p99_ms.median
@@ -426,7 +469,7 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
         asked.asked - asked.refused
     );
     Ok(Report {
-        rows: table(&phase),
+        rows: table(&phase, asked.refused),
         requests,
         written,
         client_p99_ms: asked.p99_ms,
@@ -525,9 +568,9 @@ mod tests {
         let phase = |queue: Buckets, turn: Buckets| {
             BTreeMap::from([("queue".to_string(), queue), ("turn".to_string(), turn)])
         };
-        let all_at = |edge: f64| -> Buckets { vec![(edge, 100.0), (f64::INFINITY, 100.0)] };
+        let all_at = |edge: f64| -> Buckets { vec![(edge, 1000.0), (f64::INFINITY, 1000.0)] };
         let queue_turn = |phase: &BTreeMap<String, Buckets>| {
-            table(phase)
+            table(phase, 0)
                 .into_iter()
                 .find(|row| row.stage == "queue + turn")
                 .unwrap()
@@ -546,15 +589,15 @@ mod tests {
         let slow: Buckets = vec![
             (0.0032, 0.0),
             (0.0064, 0.0),
-            (0.0128, 100.0),
-            (f64::INFINITY, 100.0),
+            (0.0128, 1000.0),
+            (f64::INFINITY, 1000.0),
         ];
         assert_eq!(
             queue_turn(&phase(slow, all_at(0.0001))).verdict,
             Some(Verdict::Over)
         );
         // A stage nothing was counted for is not held, and says so.
-        let none = table(&BTreeMap::new());
+        let none = table(&BTreeMap::new(), 0);
         assert!(none.iter().all(|row| row.verdict.is_none()));
         assert_eq!(none.len(), TARGETS.len());
     }
@@ -576,7 +619,7 @@ mod tests {
             ("queue".to_string(), stage(10.0)),
             ("turn".to_string(), stage(10.0)),
         ]);
-        let row = table(&phase)
+        let row = table(&phase, 0)
             .into_iter()
             .find(|row| row.stage == "queue + turn")
             .unwrap();
@@ -587,11 +630,57 @@ mod tests {
             ("queue".to_string(), stage(4.0)),
             ("turn".to_string(), stage(4.0)),
         ]);
-        let row = table(&phase)
+        let row = table(&phase, 0)
             .into_iter()
             .find(|row| row.stage == "queue + turn")
             .unwrap();
         assert_eq!(row.verdict, Some(Verdict::Held), "{row:?}");
+    }
+
+    #[test]
+    fn a_verdict_needs_enough_samples_and_a_refusal_loosens_turns_over() {
+        let all_at = |edge: f64, n: f64| -> Buckets { vec![(edge, n), (f64::INFINITY, n)] };
+        let row = |phase: &BTreeMap<String, Buckets>, refused: u64, stage: &str| {
+            table(phase, refused)
+                .into_iter()
+                .find(|row| row.stage == stage)
+                .unwrap()
+        };
+        // 20 samples: the p99 is the maximum of twenty. No verdict is given.
+        let few = BTreeMap::from([("read".to_string(), all_at(0.0001, 20.0))]);
+        let r = row(&few, 0, "read");
+        assert_eq!((r.verdict, r.count), (None, 20));
+        // Enough of them: judged.
+        let many = BTreeMap::from([("read".to_string(), all_at(0.0001, 400.0))]);
+        assert_eq!(row(&many, 0, "read").verdict, Some(Verdict::Held));
+        // A turn is timed for a request that was then refused, a queue only
+        // for one that was read: with refusals, a turn wholly over the
+        // target does not make `queue + turn` over, only unresolved.
+        let slow_turn: Buckets = vec![
+            (0.0032, 0.0),
+            (0.0064, 0.0),
+            (0.0128, 400.0),
+            (f64::INFINITY, 400.0),
+        ];
+        let phase = BTreeMap::from([
+            ("queue".to_string(), all_at(0.0001, 400.0)),
+            ("turn".to_string(), slow_turn),
+        ]);
+        assert_eq!(row(&phase, 0, "queue + turn").verdict, Some(Verdict::Over));
+        assert_eq!(
+            row(&phase, 3, "queue + turn").verdict,
+            Some(Verdict::Unresolved)
+        );
+        // Two series with one edge (another method on the route) are summed.
+        let doubled = histograms(
+            &format!(
+                "{}{}",
+                text("read", &[("0.001", 5), ("+Inf", 5)]),
+                text("read", &[("0.001", 7), ("+Inf", 7)])
+            ),
+            "nearest",
+        );
+        assert_eq!(doubled["read"], vec![(0.001, 12.0), (f64::INFINITY, 12.0)]);
     }
 
     #[test]
@@ -601,16 +690,19 @@ mod tests {
                 row(
                     "read",
                     10.0,
+                    900,
                     Some((0.0064, 0.0128)),
                     Some(Verdict::Unresolved),
                 ),
-                row("auth", 1.0, None, None),
+                row("auth", 1.0, 0, None, None),
                 row(
                     "request",
                     25.0,
+                    900,
                     Some((0.0256, f64::INFINITY)),
                     Some(Verdict::Over),
                 ),
+                row("reader", 0.5, 12, None, None),
             ],
             requests: 1000,
             written: 640,
@@ -619,15 +711,19 @@ mod tests {
         };
         let table = markdown(&report);
         assert!(
-            table.contains("| read | 10 | 6.40 to 12.80 | unresolved |"),
+            table.contains("| read | 10 | 6.40 to 12.80 | unresolved | 900 |"),
             "{table}"
         );
         assert!(
-            table.contains("| auth | 1 | nothing counted | not held |"),
+            table.contains("| auth | 1 | nothing counted | not held | 0 |"),
             "{table}"
         );
         assert!(
-            table.contains("| request | 25 | over 25.60 | **over** |"),
+            table.contains("| request | 25 | over 25.60 | **over** | 900 |"),
+            "{table}"
+        );
+        assert!(
+            table.contains("| reader | 0.5 | too few (12 of 200) | not held | 12 |"),
             "{table}"
         );
     }
