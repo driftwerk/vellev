@@ -231,7 +231,8 @@ pub struct MergeBuilds {
 /// A flush's reckoning, counted in its node's
 /// [`MergeBuilds::flush_build_bytes`] for as long as it is kept: by the
 /// flush's snapshot until its segment is adopted or it fails, and by its
-/// build off the async threads until that ends, awaited or not.
+/// build off the async threads and each of its uploads until that ends,
+/// awaited or not.
 #[derive(Debug)]
 pub(crate) struct FlushShare {
     builds: Arc<MergeBuilds>,

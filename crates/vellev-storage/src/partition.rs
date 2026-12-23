@@ -3288,10 +3288,13 @@ impl Writer {
         };
         let prepared = Self::prepared(names.meta(shape), built, self.writes())?;
         staged.flushing = snapshot.share.clone();
-        if !self
+        let uploaded = self
             .upload_stopping(&prepared, staged, stopping, None)
-            .await?
-        {
+            .await;
+        // Each upload under way holds its own: once they are waited for,
+        // the snapshot's is the flush's.
+        staged.flushing = None;
+        if !uploaded? {
             return Err(stopped());
         }
         Ok(Some(prepared))

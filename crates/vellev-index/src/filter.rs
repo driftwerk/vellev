@@ -501,16 +501,17 @@ pub struct RowValues {
     pub held: u32,
 }
 
-/// About how many bytes one value and the rows holding it take.
+/// What a value takes besides its text and its rows: its place in its map,
+/// a node's share of it, and what a bitmap's vector of containers takes at
+/// its least, four of them: as a value held by one row is measured to take,
+/// 245 bytes past its text.
 const VALUE_BYTES: usize = std::mem::size_of::<(Key, RoaringBitmap)>() + 176;
 
 /// What a bitmap with no row, or its first, takes besides its rows.
 const EMPTY_BITMAP: usize = 16;
 
+/// About how many bytes one value and the rows holding it take.
 fn value_bytes(key: &Key, rows: &RoaringBitmap) -> usize {
-    // Its place in its map, a node's share of it, and what a bitmap's
-    // vector of containers takes at its least, four of them: as a value
-    // held by one row is measured to take, 245 bytes past its text.
     let text = match key {
         Key::Text(text) => text.capacity(),
         _ => 0,

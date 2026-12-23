@@ -3320,20 +3320,23 @@ impl State {
         let memtable = &self.memtable;
         let taken = snapshot.at.len();
         let sizes = &memtable.sizes;
-        // Each collection's rows among those the snapshot was taken over,
-        // live and all: a walk of a byte and an id a row.
+        // Each collection's rows the snapshot took, of those it was taken
+        // over: as it took them, whatever has died since. A walk of an id
+        // a row.
         let mut counted: HashMap<CollectionId, (usize, usize)> = HashMap::new();
-        let held = snapshot.held;
-        for (row, dead) in memtable.rows[..held].iter().zip(&memtable.dead[..held]) {
-            let of = counted.entry(row.collection).or_default();
-            of.0 += usize::from(!*dead);
-            of.1 += 1;
+        for row in &memtable.rows[..snapshot.held] {
+            counted.entry(row.collection).or_default().1 += 1;
+        }
+        let mut in_block = vec![0usize; snapshot.held.div_ceil(ROWS_IN_BLOCK)];
+        for &row in &snapshot.at {
+            counted.entry(memtable.rows[row].collection).or_default().0 += 1;
+            in_block[row / ROWS_IN_BLOCK] += 1;
         }
         // The share of a collection's rows that a flush takes. Those applied
         // since the snapshot are in the running totals too, and in no count
         // here: a total is at most that much over.
         let share = |collection: &CollectionId| match counted.get(collection) {
-            Some((live, all)) => *live as f64 / (*all).max(1) as f64,
+            Some((taken, all)) => *taken as f64 / (*all).max(1) as f64,
             None => 0.0,
         };
         let tombstones = snapshot.tombstones.len();
@@ -3392,12 +3395,11 @@ impl State {
             .map(|field| field.dictionary() + field.postings)
             .sum();
         reckoning.indexed = besides + text;
-        // Each block's tokens go by the share of its rows still live.
-        let blocks = memtable.dead[..snapshot.held].chunks(ROWS_IN_BLOCK);
-        let chunks = chunked(blocks.zip(&sizes.tokens.0).map(|(dead, tokens)| {
-            let live = dead.iter().filter(|dead| !**dead).count();
-            let tokens = *tokens as f64 * live as f64 / dead.len() as f64;
-            (live as f64, tokens)
+        // Each block's tokens go by the share of its rows taken.
+        let blocks = in_block.iter().zip(&sizes.tokens.0).enumerate();
+        let chunks = chunked(blocks.map(|(block, (&live, &tokens))| {
+            let rows = (snapshot.held - block * ROWS_IN_BLOCK).min(ROWS_IN_BLOCK);
+            (live as f64, tokens as f64 * live as f64 / rows as f64)
         }));
         reckoning.indexing = indexing_crest(&chunks, &fields, besides);
         reckoning.peak()
