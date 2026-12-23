@@ -119,6 +119,17 @@ struct Args {
     /// of the A/B, the same bursts with no writes.
     #[arg(long, default_value_t = 1)]
     stage_b_writers: usize,
+    /// Queries asked at once in stage B, one phase for each size in the
+    /// order given (a size may come twice, to show drift): 16 is section
+    /// 6's condition, and the default. Each size asks as many requests as
+    /// 50 bursts of 16 per repetition do.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_values_t = [16usize],
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=256)
+    )]
+    stage_b_burst: Vec<usize>,
 }
 
 fn shell(command: &str) -> String {
@@ -377,19 +388,26 @@ async fn vellev(
         let stage_b = match args.stage_b {
             true => {
                 sampler.phase("stage_b");
-                let report =
-                    vellev_bench::stageb::run(
-                    &engine,
-                    queries,
-                    args.bursts,
-                    plan.reps,
-                    args.stage_b_writers,
-                )
-                .await?;
-                let table = vellev_bench::stageb::markdown(&report);
+                let mut reports = Vec::new();
+                let mut table = String::new();
+                for (place, size) in args.stage_b_burst.iter().enumerate() {
+                    let report = vellev_bench::stageb::run(
+                        &engine,
+                        queries,
+                        args.bursts,
+                        plan.reps,
+                        args.stage_b_writers,
+                        *size,
+                        place + 1,
+                    )
+                    .await?;
+                    table.push_str(&vellev_bench::stageb::markdown(&report));
+                    table.push('\n');
+                    reports.push(report);
+                }
                 std::fs::write(args.out.join("stageb.md"), &table)?;
                 println!("{table}");
-                serde_json::to_value(&report)?
+                serde_json::to_value(&reports)?
             }
             false => Value::Null,
         };

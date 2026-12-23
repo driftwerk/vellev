@@ -42,6 +42,10 @@ on:
         description: Writers going while stage B's bursts are asked (1 by default; 0 is the same bursts with no writes, the other half of the A/B)
         type: number
         default: 1
+      stage_b_burst:
+        description: Queries asked at once in stage B, a phase for each size in the order given (16 is section 6's condition; "16,4,1,8,2,1" times one read alone against many at once, size 1 again last to show drift)
+        type: string
+        default: '16'
       local_threads:
         description: Diagnosis, for F5's A/B, never a published run - the threads the node's local model runs on at most (VELLEV_LOCAL_THREADS); the node's default when blank
         type: number
@@ -120,7 +124,7 @@ jobs:
           grep -qE 'Within the gate|Over the gate' "$f5"
       # Stage B end to end on the same fixture, small: a tenant key is
       # issued and used (auth is timed), a writer goes while the bursts are
-      # asked, and every stage has a row with something counted. Its
+      # asked, two sizes of burst are run in turn, and every stage has a row with something counted. Its
       # numbers say nothing.
       - name: Stage B on synthetic data
         run: |
@@ -129,10 +133,13 @@ jobs:
             --fixture "$RUNNER_TEMP/fixture" --truth "$RUNNER_TEMP/fixture/truth/truth.jsonl" \
             --rows 5000 --out "$RUNNER_TEMP/results-stageb" --data "$RUNNER_TEMP/engines-stageb" \
             --vellev-image vellev:bench --weaviate-image "$WEAVIATE_IMAGE" --postgres-image "$POSTGRES_IMAGE" \
-            --reps 1 --only vellev --stage-b --bursts 40 2>&1 | tail -40
+            --reps 1 --only vellev --stage-b --stage-b-burst 16,1 --bursts 40 2>&1 | tail -60
           t="$RUNNER_TEMP/results-stageb/stageb.md"
           cat "$t" >> "$GITHUB_STEP_SUMMARY"
-          test "$(grep -cE '^\| (read|queue \+ turn|auth|reader|serialise|request) \|' "$t")" -eq 6
+          # Two phases (16, then 1), six stages each.
+          test "$(grep -cE '^\| (read|queue \+ turn|auth|reader|serialise|request) \|' "$t")" -eq 12
+          grep -q 'Bursts of 16 (phase 1)' "$t"
+          grep -q 'Bursts of 1 (phase 2)' "$t"
           ! grep -q 'nothing counted' "$t"
       - if: always()
         uses: actions/upload-artifact@v4
@@ -178,13 +185,14 @@ jobs:
           # Blank means the default of one; 0 is the no-write half of the A/B
           # and must stay 0, which `|| 1` in an expression would turn into 1.
           STAGE_B_WRITERS: ${{ inputs.stage_b_writers }}
+          STAGE_B_BURST: ${{ inputs.stage_b_burst }}
         run: |
           set -o pipefail
           taskset -c 3 target/release/vellev-bench \
             --fixture "$RUNNER_TEMP/fixture" --truth "$RUNNER_TEMP/fixture/truth/truth.jsonl" \
             --rows 14000 --out "$RUNNER_TEMP/results" --data "$RUNNER_TEMP/engines" \
             --vellev-image vellev:bench --weaviate-image "$WEAVIATE_IMAGE" --postgres-image "$POSTGRES_IMAGE" \
-            --reps 3 --only vellev --stage-b --stage-b-writers "${STAGE_B_WRITERS:-1}" --bursts 50 2>&1 | tee "$RUNNER_TEMP/run.log"
+            --reps 3 --only vellev --stage-b --stage-b-writers "${STAGE_B_WRITERS:-1}" --stage-b-burst "${STAGE_B_BURST:-16}" --bursts 50 2>&1 | tee "$RUNNER_TEMP/run.log"
       - if: always()
         run: cat "$RUNNER_TEMP/results/stageb.md" >> "$GITHUB_STEP_SUMMARY" || true
       - if: always()
