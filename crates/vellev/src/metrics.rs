@@ -743,18 +743,17 @@ impl Collector for Counted {
             .as_ref()
             .and_then(|stats| stats.read())
         {
-            for (name, help, value) in [
-                (
-                    "cache_budget_bytes",
-                    "The cache's size limit (VELLEV_CACHE_MAX) as resolved: the files in the cache directory, those a merge writes beside them and those lent for want of room count inside it",
-                    stats.budget_bytes,
-                ),
-                (
-                    "cache_held_unnamed_bytes",
-                    "Bytes of files this process has mapped whose names are gone from the cache directory (replaced or taken away): counted inside the limit until the mapping ends",
-                    stats.held_unnamed_bytes,
-                ),
-            ] {
+            // Not known until the node has made its cache, and then never 0.
+            let budget = (stats.budget_bytes > 0).then_some((
+                "cache_budget_bytes",
+                "The cache's size limit (VELLEV_CACHE_MAX) as resolved: the files in the cache directory, those a merge writes beside them and those lent for want of room count inside it",
+                stats.budget_bytes,
+            ));
+            for (name, help, value) in budget.into_iter().chain([(
+                "cache_held_unnamed_bytes",
+                "Bytes of files this process has mapped whose names are gone from the cache directory (replaced or taken away), which count inside the limit, as of the last pass over the directory (passes run when a write does not fit, so this stays where it was between them)",
+                stats.held_unnamed_bytes,
+            )]) {
                 let gauge = gauge_of(value);
                 gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
             }
@@ -771,7 +770,7 @@ impl Collector for Counted {
                 ),
                 (
                     "cache_writes_skipped",
-                    "Files not copied into the cache directory for want of room under its size limit (read from the store each time instead), since the node started; a figure that climbs says the limit is too small for what is read",
+                    "Files not copied into the cache directory (read from the store each time instead), since the node started: for want of room under the size limit, or while another process on the directory is walking it; a figure that climbs says the limit is too small for what is read, or the directory is shared and busy",
                     stats.writes_skipped,
                 ),
             ] {

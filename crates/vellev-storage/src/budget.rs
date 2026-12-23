@@ -170,13 +170,16 @@ impl CacheMax {
 }
 
 /// What the budget has done, for the node's metrics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
+    /// None of the figures is known before the budget is made: 0 here is
+    /// "not known", as a budget is never under 1 MiB.
     pub budget_bytes: u64,
     pub evictions: u64,
     pub evicted_bytes: u64,
     pub writes_skipped: u64,
-    /// The files mapped by this process whose names are not in the folder.
+    /// The files mapped by this process whose names are not in the folder,
+    /// as of the last pass.
     pub held_unnamed_bytes: u64,
 }
 

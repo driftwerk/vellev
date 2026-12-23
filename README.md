@@ -1631,9 +1631,13 @@ port never serves metrics. Unset, no metrics are served.
   resolved, `vellev_cache_evictions_total` and
   `vellev_cache_evicted_bytes_total` count the files taken away and their
   bytes, `vellev_cache_writes_skipped_total` the files not copied for want
-  of room (a figure that climbs says the limit is too small for what is
-  read), and `vellev_cache_held_unnamed_bytes` the bytes of files this
-  process maps whose names are gone, which count inside the limit.
+  of room, or while another process walks the directory (a figure that
+  climbs says the limit is too small for what is read, or the directory
+  busy), and `vellev_cache_held_unnamed_bytes` the bytes of files this
+  process maps whose names are gone, which count inside the limit, as of
+  the last pass. The counters read 0 from the first scrape, before the node
+  has reached Postgres and made its cache; the budget is reported once it
+  is made.
   `vellev_cache_disk_free_bytes` and `vellev_cache_disk_bytes` are the room
   and size of the file system it writes to, spills and all: alert on the
   room, as a full disk stops the cache writing.

@@ -366,9 +366,11 @@ async fn main() -> Result<ExitCode> {
                 .trusting(trusted)
                 .running_on(&GLOBAL);
             let app = match &config.cache_dir {
-                Some(dir) => app
-                    .watching_cache(dir)
-                    .counting_cache(vellev_storage::budget::current_stats),
+                Some(dir) => app.watching_cache(dir).counting_cache(|| {
+                    // Before the node has made its cache (it waits for
+                    // Postgres first) the counters read 0.
+                    Some(vellev_storage::budget::current_stats().unwrap_or_default())
+                }),
                 None => app,
             };
             let app = match config.sampler() {
