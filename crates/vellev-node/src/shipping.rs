@@ -26,8 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+use vellev_core::TenantId;
 use vellev_storage::blobs::Blobs;
-use vellev_storage::coordinator::{Incarnation, PartitionKey};
+use vellev_storage::coordinator::{Incarnation, LogPosition, PartitionKey};
 use vellev_storage::shipper::{Batch, Begin, Idle, Shipper};
 
 use crate::backing::Within;
@@ -70,6 +71,51 @@ pub struct ShippingReport {
     pub failed: u64,
 }
 
+/// What shipping a tenant's partition is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShippingState {
+    /// This node does not ship: shipping is not on, or it has no backup
+    /// store.
+    Off,
+    /// Shipping is on but paused while a node of a release that does not
+    /// read what is shipped is registered; what was shipped stays.
+    Paused,
+    /// Committed, and the run of shipping is yet to begin: it begins at a
+    /// checkpoint, and waits for the tenant to be flushed if it has none.
+    Bootstrapping,
+    /// Shipped, or nothing waits, or what waits has waited for fewer than
+    /// three sweeps.
+    Ok,
+    /// A commit has waited three sweeps or more to be shipped.
+    Behind,
+    /// The run stopped, and shows why, until an operator looks: it never
+    /// skips a commit.
+    Stalled,
+}
+
+/// What shipping a tenant's partition is doing, from the coordinator, so
+/// that it is the same wherever it is asked and whether or not a node
+/// holds the tenant (DW-668).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShippingStatus {
+    pub state: ShippingState,
+    /// The position committed; none before the first commit.
+    pub committed: Option<LogPosition>,
+    /// The position the run has shipped up to, none if it has shipped none.
+    pub shipped: Option<LogPosition>,
+    /// When the shipped commit was made, by the database's clock.
+    pub shipped_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// How long the first commit not yet shipped has waited, by this
+    /// node's clock against the database's time of the commit; zero if
+    /// none waits; none while no run has begun.
+    pub lag: Option<Duration>,
+    /// Why the run stopped, if it has.
+    pub stalled: Option<String>,
+    /// The position the run begins at: nothing before it is in this run,
+    /// though an earlier run of the incarnation may be restorable.
+    pub begins: Option<LogPosition>,
+}
+
 /// What a node keeps for shipping.
 #[derive(Debug, Default)]
 pub(crate) struct Shipping {
@@ -87,6 +133,19 @@ impl Node {
             .lock()
             .expect("shipping report")
             .clone()
+    }
+
+    /// What shipping `tenant` is doing: see [`ShippingStatus`]. Read from
+    /// the coordinator, and opens nothing. `Behind` is a commit that has
+    /// waited three of this node's sweeps ([`Settings::ship_every`]).
+    ///
+    /// [`Settings::ship_every`]: crate::Settings::ship_every
+    pub async fn shipping_status(&self, tenant: &TenantId) -> Result<ShippingStatus> {
+        self.0.served(tenant)?;
+        if self.0.coordinator.identity(tenant).await?.is_none() {
+            return Err(crate::NodeError::UnknownTenant(tenant.clone()));
+        }
+        self.0.shipping_status(&crate::key(tenant)).await
     }
 
     /// One sweep of the runs with commits to ship. Does nothing unless
@@ -306,6 +365,74 @@ impl Inner {
                 .to_std()
                 .unwrap_or_default()
         }))
+    }
+
+    async fn shipping_status(&self, key: &PartitionKey) -> Result<ShippingStatus> {
+        // A partition made and never written to is at position 0.
+        let committed = self
+            .coordinator
+            .committed(key)
+            .await?
+            .filter(|committed| committed.log_position.0 > 0);
+        let mut status = ShippingStatus {
+            state: ShippingState::Ok,
+            committed: committed.as_ref().map(|committed| committed.log_position),
+            shipped: None,
+            shipped_at: None,
+            lag: None,
+            stalled: None,
+            begins: None,
+        };
+        if !self.settings.shipping || self.settings.backups.is_none() {
+            status.state = ShippingState::Off;
+            return Ok(status);
+        }
+        let Some(committed) = committed.filter(|committed| committed.manifest.is_some()) else {
+            // Nothing committed, or nothing yet to begin from: nothing waits.
+            status.state = match status.committed {
+                Some(_) => ShippingState::Bootstrapping,
+                None => ShippingState::Ok,
+            };
+            return Ok(status);
+        };
+        let shipping = self.coordinator.shipping(key).await?;
+        // A run of another incarnation is not this one's.
+        let run = shipping.incarnation == committed.incarnation;
+        status.stalled = shipping.stalled.clone().filter(|_| run);
+        let Some(base) = shipping.base.filter(|_| run) else {
+            status.state = ShippingState::Bootstrapping;
+            return Ok(status);
+        };
+        status.begins = Some(base.position);
+        status.shipped = shipping.shipped;
+        if let Some(shipped) = shipping.shipped {
+            let rows = self
+                .coordinator
+                .commits_after(
+                    key,
+                    committed.incarnation,
+                    LogPosition(shipped.0.saturating_sub(1)),
+                    1,
+                )
+                .await?;
+            status.shipped_at = rows
+                .into_iter()
+                .find(|row| row.position == shipped)
+                .map(|row| row.at);
+        }
+        let lag = self.waited(key, committed.incarnation).await?;
+        status.lag = Some(lag.unwrap_or_default());
+        status.state = match (&status.stalled, self.may_ship().await?) {
+            (Some(_), _) => ShippingState::Stalled,
+            (None, false) => ShippingState::Paused,
+            (None, true)
+                if status.lag > Some(self.settings.ship_every * 3 - Duration::from_nanos(1)) =>
+            {
+                ShippingState::Behind
+            }
+            (None, true) => ShippingState::Ok,
+        };
+        Ok(status)
     }
 
     async fn begin_shipping(&self) -> Result<()> {

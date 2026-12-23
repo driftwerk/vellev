@@ -12240,3 +12240,165 @@ async fn what_was_shipped_of_a_removed_tenant_is_purged_with_the_rest() {
     node.purge_due().await.unwrap();
     assert_eq!(listed(&backup, "_backups/acme/").await, [] as [String; 0]);
 }
+
+/// A node that ships, every ten seconds: a commit not shipped for three
+/// sweeps is behind.
+fn shipping_every_ten_seconds(cluster: &Cluster, backup: &Arc<dyn Blobs>, shipping: bool) -> Node {
+    cluster.node_from(Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        shipping,
+        ship_every: Duration::from_secs(10),
+        clock: cluster.clock.clone(),
+        ..cluster.settings()
+    })
+}
+
+#[tokio::test]
+async fn what_shipping_a_tenant_is_doing_is_told_as_it_goes() {
+    use vellev_node::ShippingState::{Behind, Bootstrapping, Ok as Fine};
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let node = shipping_every_ten_seconds(&cluster, &backup, true);
+    let acme = tenant("acme");
+    let unknown = node.shipping_status(&acme).await;
+    assert!(
+        matches!(unknown, Err(NodeError::UnknownTenant(_))),
+        "{unknown:?}"
+    );
+
+    // Nothing committed: nothing to ship.
+    node.create_tenant(&acme).await.unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Fine);
+    assert_eq!(
+        (status.committed, status.shipped, status.lag),
+        (None, None, None)
+    );
+
+    // Committed, and shipping not begun.
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Bootstrapping);
+    assert!(status.committed.is_some());
+    assert_eq!(
+        (status.shipped, status.begins, status.lag),
+        (None, None, None)
+    );
+
+    // Begun and shipped: nothing waits.
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Fine);
+    assert_eq!(status.shipped, status.committed);
+    assert_eq!(status.lag, Some(Duration::ZERO));
+    assert!(status.begins.is_some());
+    let shipped_at = status.shipped_at.expect("when the shipped commit was made");
+
+    // A commit waits: how long it has, and the shipped one is as it was.
+    cluster.clock.advance(Duration::from_secs(1));
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+    cluster.clock.advance(Duration::from_secs(5));
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Fine, "within a few sweeps");
+    assert!(status.committed > status.shipped);
+    assert_eq!(status.lag, Some(Duration::from_secs(5)));
+    assert_eq!(status.shipped_at, Some(shipped_at));
+
+    // Three sweeps and more: behind.
+    cluster.clock.advance(Duration::from_secs(25));
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Behind);
+    assert_eq!(status.lag, Some(Duration::from_secs(30)));
+
+    // Caught up.
+    node.ship_due().await.unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Fine);
+    assert_eq!(status.shipped, status.committed);
+    assert_eq!(status.lag, Some(Duration::ZERO));
+    assert!(status.shipped_at > Some(shipped_at));
+}
+
+#[tokio::test]
+async fn a_stalled_run_is_told_with_its_reason_and_how_long_its_commits_have_waited() {
+    use vellev_node::ShippingState::Stalled;
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let node = shipping_every_ten_seconds(&cluster, &backup, true);
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+    cluster.clock.advance(Duration::from_secs(7));
+    let before = node.shipping_status(&acme).await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    let base = shipping.base.expect("begun");
+    cluster
+        .coordinator
+        .stall_shipping(
+            &acme_key(),
+            shipping.incarnation,
+            base.position,
+            shipping.shipped,
+            shipping.shipped,
+            "fork: the link at position 3 is of another commit",
+        )
+        .await
+        .unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Stalled);
+    assert_eq!(
+        status.stalled.as_deref(),
+        Some("fork: the link at position 3 is of another commit")
+    );
+    assert_eq!(status.shipped, before.shipped);
+    assert_eq!(status.lag, Some(Duration::from_secs(7)));
+}
+
+#[tokio::test]
+async fn shipping_is_told_as_off_where_the_node_does_not_ship_and_as_paused_while_an_older_node_runs(
+) {
+    use vellev_node::ShippingState::{Off, Paused};
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let acme = tenant("acme");
+    let shipping = shipping_every_ten_seconds(&cluster, &backup, true);
+    shipping.create_tenant(&acme).await.unwrap();
+    let opened = shipping.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    shipping.begin_shipping().await.unwrap();
+    shipping.ship_due().await.unwrap();
+
+    // An older node registered: no shipping, as no link is written it cannot read.
+    let old = NodeId::generate("old");
+    cluster
+        .coordinator
+        .announce(&old, older(&shipping))
+        .await
+        .unwrap();
+    let status = shipping.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Paused);
+    assert!(status.shipped.is_some(), "what was shipped is still told");
+    cluster.coordinator.depart(&old).await.unwrap();
+
+    // A node that does not ship says so, with what is committed.
+    let not = shipping_every_ten_seconds(&cluster, &backup, false);
+    let status = not.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Off);
+    assert!(status.committed.is_some());
+}

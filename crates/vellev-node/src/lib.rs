@@ -36,7 +36,7 @@ mod shipping;
 pub use backing::{
     BackupReport, BackupStage, ShippedPoint, ShippedRestored, LANDED_AFTER, WORST_BACKUPS,
 };
-pub use shipping::ShippingReport;
+pub use shipping::{ShippingReport, ShippingState, ShippingStatus};
 mod claim_clock;
 mod hard_line;
 mod keys;
