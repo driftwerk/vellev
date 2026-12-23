@@ -297,14 +297,31 @@ impl<F> Drop for Accounted<F> {
 pub const FLOOR: u64 = 64 * 1024;
 
 /// The accounts of the loads under way (node memory note, M6b).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Loads {
+    /// Told of each account as it is made, for a test to read it once its
+    /// load has ended.
+    watch: Mutex<Option<Watch>>,
     /// Held weakly: an account lasts as long as its load, and as whatever
     /// work of it goes on after.
     accounts: Mutex<Vec<Weak<Account>>>,
 }
 
+type Watch = Box<dyn Fn(Arc<Account>) + Send>;
+
+impl std::fmt::Debug for Loads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Loads").finish_non_exhaustive()
+    }
+}
+
 impl Loads {
+    /// Have `told` handed each account made from now on. For tests.
+    #[doc(hidden)]
+    pub fn watch(&self, told: impl Fn(Arc<Account>) + Send + 'static) {
+        *self.watch.lock().expect("watch lock") = Some(Box::new(told));
+    }
+
     /// `load`, booked to an account of its own among these.
     pub fn of<F: Future>(&self, load: F) -> Accounted<F> {
         let account = Account::new();
@@ -312,6 +329,9 @@ impl Loads {
             let mut accounts = self.accounts.lock().expect("accounts lock");
             accounts.retain(|account| account.strong_count() > 0);
             accounts.push(Arc::downgrade(&account));
+            if let Some(told) = self.watch.lock().expect("watch lock").as_ref() {
+                told(account.clone());
+            }
         });
         account.of(load)
     }
