@@ -517,6 +517,78 @@ pub struct BackupRequest {
     pub collections: std::collections::BTreeMap<String, bool>,
 }
 
+/// What shipping a tenant's history to the backup store is doing.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupState {
+    /// The node asked does not ship: shipping is not on, or there is no
+    /// backup store.
+    Off,
+    /// Shipping is on and paused while a node of a release that does not
+    /// read what is shipped is registered. What was shipped stays.
+    Paused,
+    /// Committed, and the run of shipping has yet to begin. It begins at a
+    /// checkpoint, and waits for the tenant to be flushed if it has none.
+    Bootstrapping,
+    /// Shipped, or nothing waits, or what waits has waited less than three
+    /// sweeps of the shipper.
+    Ok,
+    /// A commit has waited three sweeps of the shipper or more to be
+    /// shipped.
+    Behind,
+    /// The run stopped, and `stalled` says why. It never skips a commit:
+    /// it stays stopped until an operator looks.
+    Stalled,
+}
+
+/// What shipping a tenant's history to the backup store is doing, as the
+/// coordinator has it, so that it is the same from any node and whether or
+/// not one holds the tenant. It reports what is shipped, which is not the
+/// same as what a restore can reach: see `restore-points`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BackupStatus {
+    pub state: BackupState,
+    /// The position of the tenant's last commit. Not said before the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed: Option<u64>,
+    /// The position its run of shipping has shipped up to. Not said while
+    /// none is shipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shipped: Option<u64>,
+    /// When the shipped commit was made, by the database's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shipped_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// How long the first commit not yet shipped has waited, in seconds:
+    /// zero if none waits. Not said while no run has begun.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag_seconds: Option<f64>,
+    /// Why the run stopped, when it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<String>,
+    /// The position the run begins at: nothing before it is in this run,
+    /// though an earlier run of the same incarnation may be restorable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub begins: Option<u64>,
+}
+
+impl BackupStatus {
+    /// A status in `state`, with nothing else said.
+    pub fn new(state: BackupState) -> Self {
+        Self {
+            state,
+            committed: None,
+            shipped: None,
+            shipped_at: None,
+            lag_seconds: None,
+            stalled: None,
+            begins: None,
+        }
+    }
+}
+
 /// A copy of a tenant kept in the backup store.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2395,5 +2467,41 @@ mod tests {
         let new: Limits =
             serde_json::from_value(json!({ "results": 100, "vector_base64": true })).unwrap();
         assert!(new.vector_base64);
+    }
+
+    #[test]
+    fn a_status_says_only_what_there_is_to_say_and_names_its_states() {
+        let bare = serde_json::to_value(BackupStatus::new(BackupState::Off)).unwrap();
+        assert_eq!(bare, json!({ "state": "off" }));
+        for (state, named) in [
+            (BackupState::Off, "off"),
+            (BackupState::Paused, "paused"),
+            (BackupState::Bootstrapping, "bootstrapping"),
+            (BackupState::Ok, "ok"),
+            (BackupState::Behind, "behind"),
+            (BackupState::Stalled, "stalled"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(named));
+        }
+        let mut status = BackupStatus::new(BackupState::Stalled);
+        status.committed = Some(9);
+        status.shipped = Some(7);
+        status.shipped_at = Some("2026-10-05T09:00:00Z".parse().unwrap());
+        status.lag_seconds = Some(12.5);
+        status.stalled = Some("a head is missing".into());
+        status.begins = Some(3);
+        let said = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            said,
+            json!({
+                "state": "stalled", "committed": 9, "shipped": 7,
+                "shipped_at": "2026-10-05T09:00:00Z", "lag_seconds": 12.5,
+                "stalled": "a head is missing", "begins": 3
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<BackupStatus>(said).unwrap(),
+            status
+        );
     }
 }

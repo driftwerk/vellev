@@ -646,6 +646,79 @@ async fn nothing_is_put_back_from_what_was_shipped_where_nothing_is_shipped_to()
     assert_eq!(titles(&served).await, ["note 1"]);
 }
 
+const STATUS: &str = "/v1/tenants/acme/backups/status";
+
+#[tokio::test]
+async fn the_status_of_shipping_says_where_it_has_got_to_and_changes_nothing() {
+    let served = Cluster::new().serve_started_shipping_to(memory()).await;
+    served.with_notes(supplied()).await;
+    // Shipping begins at a checkpoint: wait until it has, then write.
+    restored_when_shipped(&served, json!({ "shipped": "latest" })).await;
+    served.ok(Method::PUT, &object(1), Some(titled(1))).await;
+    let mut said = Value::Null;
+    for _ in 0..400 {
+        said = served.ok(Method::GET, STATUS, None).await;
+        if said["state"] == "ok" && said["shipped"].is_u64() && said["shipped"] == said["committed"]
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(said["state"], "ok", "{said}");
+    assert_eq!(said["shipped"], said["committed"], "{said}");
+    assert_eq!(said["lag_seconds"], json!(0.0), "{said}");
+    assert!(said["shipped_at"].is_string(), "{said}");
+    assert!(
+        said["begins"].as_u64() <= said["shipped"].as_u64(),
+        "{said}"
+    );
+    assert_eq!(said.get("stalled"), None, "{said}");
+
+    // Asked again, and as often, it is the same and takes nothing from the
+    // backups there are.
+    let listed = served.ok(Method::GET, BACKUPS, None).await;
+    let before = served
+        .ok(Method::GET, "/v1/tenants/acme/restore-points", None)
+        .await;
+    for _ in 0..3 {
+        let again = served.ok(Method::GET, STATUS, None).await;
+        assert_eq!(again["shipped"], said["shipped"]);
+    }
+    assert_eq!(served.ok(Method::GET, BACKUPS, None).await, listed);
+    assert_eq!(
+        served
+            .ok(Method::GET, "/v1/tenants/acme/restore-points", None)
+            .await,
+        before
+    );
+
+    // Whoever runs the cluster asks it: a tenant's own key does not, and a
+    // tenant that is not there is not found.
+    let issued = served.ok(Method::POST, "/v1/tenants/acme/keys", None).await;
+    let (status, _) = served
+        .call_as(issued["key"].as_str(), Method::GET, STATUS, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = served.get("/v1/tenants/gamma/backups/status").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn the_status_of_shipping_says_off_where_nothing_is_shipped_to() {
+    let served = Cluster::new().serve().await;
+    served.with_notes(supplied()).await;
+    served.ok(Method::PUT, &object(1), Some(titled(1))).await;
+    let said = served.ok(Method::GET, STATUS, None).await;
+    assert_eq!(said["state"], "off", "{said}");
+    assert!(
+        said["committed"].is_u64(),
+        "what is committed is still said: {said}"
+    );
+    assert_eq!(said.get("shipped"), None, "{said}");
+    assert_eq!(said.get("lag_seconds"), None, "{said}");
+}
+
 #[tokio::test]
 async fn a_collection_left_out_is_named_by_listings_and_restores() {
     let served = Cluster::new().serve_backing_up_in_format(memory(), 3).await;
