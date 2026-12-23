@@ -98,6 +98,17 @@ struct Args {
     /// Measure only the first N queries (a smoke run); all by default.
     #[arg(long)]
     queries: Option<usize>,
+    /// F5's recheck (burst plan r2, addendum 2026-10-23): bursts of hybrid
+    /// searches idle and while writers have the node embed, after the
+    /// ordinary run, vellev only. Written to f5.md and results.json.
+    #[arg(long)]
+    f5: bool,
+    /// Burst sizes of the recheck.
+    #[arg(long, value_delimiter = ',', default_value = "16,32")]
+    f5_sizes: Vec<usize>,
+    /// Writers of the recheck's phases; the first, 0, is the idle one.
+    #[arg(long, value_delimiter = ',', default_value = "0,1,2")]
+    f5_writers: Vec<usize>,
 }
 
 fn shell(command: &str) -> String {
@@ -310,7 +321,27 @@ async fn vellev(
         sampler.phase("hybrid");
         let reference = run::vellev_reference(&engine, queries, truth).await?;
         let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only).await?;
+        let f5 = match args.f5 {
+            true => {
+                sampler.phase("f5");
+                let report = vellev_bench::f5::run(
+                    &engine,
+                    queries,
+                    &args.f5_sizes,
+                    &args.f5_writers,
+                    args.bursts,
+                    plan.reps,
+                )
+                .await?;
+                let table = vellev_bench::f5::markdown(&report);
+                std::fs::write(args.out.join("f5.md"), &table)?;
+                println!("{table}");
+                serde_json::to_value(&report)?
+            }
+            false => Value::Null,
+        };
         let mut settings = engine.settings().await?;
+        settings["f5"] = f5;
         // The segments once the writes settled, beside those after
         // measuring: the gate holds them to be the same.
         settings["segments_settled"] = settled;
@@ -805,6 +836,14 @@ async fn main() -> Result<()> {
         memory_mb: args.memory_mb,
     };
     let environment = environment();
+    ensure!(
+        !args.f5 || (!args.gate_only && args.only.as_deref().is_none_or(|only| only == "vellev")),
+        "--f5 is a recheck of vellev's, in an ordinary run: not with --gate-only, and not with --only weaviate"
+    );
+    ensure!(
+        args.f5_writers.first() == Some(&0),
+        "--f5-writers starts with 0, the idle phase the others are held to"
+    );
     if args.gate_only {
         return gate_only(
             &args,

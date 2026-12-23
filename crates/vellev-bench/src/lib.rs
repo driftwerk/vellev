@@ -4,6 +4,7 @@
 
 pub mod docker;
 pub mod engine;
+pub mod f5;
 pub mod fixture;
 pub mod measure;
 pub mod report;
