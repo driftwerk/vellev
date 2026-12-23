@@ -29,6 +29,7 @@ use vellev_storage::{
 use crate::identity::Viewer;
 use crate::metrics::{self, Stage};
 use crate::problem::ApiError;
+use crate::sampler::Searched;
 use crate::server::App;
 
 type Answer<T> = Result<Json<T>, ApiError>;
@@ -386,6 +387,23 @@ async fn read<T: Send + 'static>(
     reader: Reader,
     f: impl FnOnce(&State, &mut Work, usize) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
+    read_sighted(app, tenant, reader, move |state, work, split, _| {
+        f(state, work, split)
+    })
+    .await
+}
+
+/// As [`read`], the closure also given a sighting of the partition read,
+/// taken in the same look at the state: for a search that may be sampled
+/// for its recall.
+async fn read_sighted<T: Send + 'static>(
+    app: &App,
+    tenant: &TenantId,
+    reader: Reader,
+    f: impl FnOnce(&State, &mut Work, usize, vellev_node::Sighting<'_>) -> Result<T, ApiError>
+        + Send
+        + 'static,
+) -> Result<T, ApiError> {
     let turn = match app.reading(tenant).await {
         Ok(turn) => turn,
         Err(turned_away) => {
@@ -399,7 +417,7 @@ async fn read<T: Send + 'static>(
     let (read, work) = turn
         .run(move || {
             let mut work = Work::default();
-            let read = reader.read(|state| f(state, &mut work, split));
+            let read = reader.read_sighted(|state, sighting| f(state, &mut work, split, sighting));
             (read, work)
         })
         .await?;
@@ -1050,21 +1068,49 @@ pub async fn nearest(
             })?,
         _ => return Err(ApiError::invalid("send either a vector or a text")),
     };
-    let results = read(&app, &tenant, reader, move |state, work, split| {
-        let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
-        let query = VectorQuery {
-            vector: &vector,
-            limit,
-            filter: filter.as_ref(),
-            oversample,
-            split,
-        };
-        let hits = state.search_counted(&collection, &query, work)?;
-        Ok(hits
-            .into_iter()
-            .map(|found| hit(found, asked.vectors))
-            .collect())
-    })
+    let sampler = app.sampler().cloned();
+    let (named, own_oversample) = (tenant.clone(), asked.oversample.is_some());
+    let results = read_sighted(
+        &app,
+        &tenant,
+        reader,
+        move |state, work, split, sighting| {
+            let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
+            let query = VectorQuery {
+                vector: &vector,
+                limit,
+                filter: filter.as_ref(),
+                oversample,
+                split,
+            };
+            let hits = state.search_counted(&collection, &query, work)?;
+            // A few searches are drawn to be run again, exactly, off this
+            // thread: all a search pays is the draw, and for those drawn a copy
+            // of its query and the ids it found.
+            if let Some(sampler) = sampler.filter(|sampler| sampler.draws()) {
+                sampler.take(Searched {
+                    tenant: &named,
+                    collection: &collection,
+                    vector: &vector,
+                    filter: filter.as_ref(),
+                    limit,
+                    default_oversample: !own_oversample,
+                    shortlisted: work.shortlisted > 0,
+                    returned: hits
+                        .iter()
+                        .map(|found| (found.object.id, found.distance))
+                        .collect(),
+                    observer: sighting.observer(),
+                    position: state.position(),
+                    generation: sighting.generation,
+                });
+            }
+            Ok(hits
+                .into_iter()
+                .map(|found| hit(found, asked.vectors))
+                .collect())
+        },
+    )
     .await?;
     Ok(Json(Results::found(results)))
 }

@@ -143,6 +143,8 @@ pub(crate) struct Sources {
     pub files: MemoryFiles,
     /// The cache directory's size and disk, if the node has a cache.
     pub cache: Option<Arc<CacheWatch>>,
+    /// The sampler of recall, if the node samples any.
+    pub recall: Option<crate::sampler::Sampler>,
 }
 
 impl Default for Sources {
@@ -151,6 +153,7 @@ impl Default for Sources {
             allocator: None,
             files: MemoryFiles::of_this_process(),
             cache: None,
+            recall: None,
         }
     }
 }
@@ -635,6 +638,9 @@ impl Collector for Counted {
                     )?)?;
                 }
             }
+        }
+        if let Some(recall) = &self.sources.recall {
+            recall.encode(&mut encoder)?;
         }
         self.memory(&mut encoder)?;
         let Some(node) = self.node.get() else {

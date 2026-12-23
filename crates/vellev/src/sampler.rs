@@ -379,6 +379,9 @@ struct Inner {
     pairs: Mutex<Pairs>,
     counts: [AtomicU64; Outcome::ALL.len()],
     ratios: Histogram,
+    /// How many [`Hold`]s are held: while any is, the scan thread takes
+    /// nothing from the queue.
+    held: AtomicU64,
     worker_up: AtomicBool,
     panics: AtomicU64,
     /// When the worker last finished a sample.
@@ -391,6 +394,18 @@ pub struct Sampler(Arc<Inner>);
 
 /// Written as the node's metrics are: see [`Sampler::encode`].
 const SAMPLES_HELP: &str = "Searches drawn for recall sampling, by what came of them: compared (scanned exactly and compared), exact (the search had scored every row, so recall is 1), moved (the partition changed while scanned: a write, flush or merge), stale, gone, too_large, custom (not at the default oversample), dropped (the queue was full), error, empty";
+
+/// See [`Sampler::hold`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Hold(Arc<Inner>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.held.fetch_sub(1, Ordering::SeqCst);
+        self.0.waiting.notify_all();
+    }
+}
 
 /// How a step of a scan went.
 enum Step {
@@ -420,6 +435,7 @@ impl Sampler {
             pairs: Mutex::default(),
             counts: Default::default(),
             ratios: Histogram::new([0.5, 0.8, 0.9, 0.95, 0.97, 0.98, 0.99, 1.0]),
+            held: AtomicU64::new(0),
             worker_up: AtomicBool::new(false),
             panics: AtomicU64::new(0),
             last_sample: Mutex::new(None),
@@ -534,6 +550,14 @@ impl Sampler {
             .mean(Instant::now())
     }
 
+    /// Stop the scan thread taking samples until the [`Hold`] is dropped:
+    /// for a test that moves the partition between a search and its scan.
+    #[doc(hidden)]
+    pub fn hold(&self) -> Hold {
+        self.0.held.fetch_add(1, Ordering::SeqCst);
+        Hold(self.0.clone())
+    }
+
     /// How many samples are waiting.
     pub fn queued(&self) -> usize {
         self.0.queue.lock().expect("queue lock").queued
@@ -553,14 +577,21 @@ fn work(inner: Weak<Inner>) {
         let Some(this) = inner.upgrade() else { break };
         let sample = {
             let mut queue = this.queue.lock().expect("queue lock");
-            match queue.pop() {
-                Some(sample) => Some(sample),
-                None => {
-                    let (mut queue, _) = this
-                        .waiting
-                        .wait_timeout(queue, Duration::from_secs(1))
-                        .expect("queue lock");
-                    queue.pop()
+            loop {
+                // Held is looked at after every wake: a sample queued as a
+                // hold is taken must wait for it.
+                if this.held.load(Ordering::SeqCst) == 0 {
+                    if let Some(sample) = queue.pop() {
+                        break Some(sample);
+                    }
+                }
+                let (woken, timeout) = this
+                    .waiting
+                    .wait_timeout(queue, Duration::from_secs(1))
+                    .expect("queue lock");
+                queue = woken;
+                if timeout.timed_out() {
+                    break None;
                 }
             }
         };
