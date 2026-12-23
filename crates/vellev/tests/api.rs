@@ -2723,16 +2723,41 @@ async fn a_node_set_up_wrong_for_a_model_says_so_and_one_set_up_right_answers() 
         )
         .await;
     assert_eq!(ids(&found), [id(1)]);
+    // One that cannot embed it sends it on to the node that holds the
+    // tenant, which can.
+    let nearest_path = format!("{NOTES}/nearest");
+    let hybrid_path = format!("{NOTES}/hybrid");
+    let by_meaning = json!({ "text": "fox", "limit": 1 });
+    let found = wrong
+        .ok(Method::POST, &nearest_path, Some(nearest.clone()))
+        .await;
+    assert_eq!(ids(&found), [id(1)]);
+    let fused = wrong
+        .ok(Method::POST, &hybrid_path, Some(by_meaning.clone()))
+        .await;
+    assert_eq!(ids(&fused), [id(1)]);
+    assert!(fused.get("degraded").is_none(), "{fused}");
+    // Sent on once already, it goes no further.
+    let sent_on = [("x-vellev-forwarded", "1")];
+    let (status, body) = wrong
+        .call_headed(
+            Some(KEY),
+            Method::POST,
+            &nearest_path,
+            Some(nearest.clone()),
+            &sent_on,
+        )
+        .await;
+    assert_eq!((status, body), model_unavailable("setup"));
+
+    // With no holder to ask, it answers for itself.
+    right.node.shutdown().await;
     assert_eq!(
-        wrong.post(&format!("{NOTES}/nearest"), nearest).await,
+        wrong.post(&nearest_path, nearest).await,
         model_unavailable("setup")
     );
     let by_words = wrong
-        .ok(
-            Method::POST,
-            &format!("{NOTES}/hybrid"),
-            Some(json!({ "text": "fox", "limit": 1 })),
-        )
+        .ok(Method::POST, &hybrid_path, Some(by_meaning))
         .await;
     assert_eq!(ids(&by_words), [id(1)]);
     assert_eq!(by_words["degraded"], true);
