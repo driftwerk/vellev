@@ -264,9 +264,9 @@ async fn a_file_that_is_not_what_was_shipped_is_refused_not_restored() {
         .unwrap();
     assert!(!files.is_empty());
     for file in &files {
+        // Longer, which the format's own checks may not see.
         let mut bytes = backup.get(&file.key).await.unwrap().to_vec();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xff;
+        bytes.push(0);
         backup.put(&file.key, Bytes::from(bytes)).await.unwrap();
     }
     let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
@@ -327,8 +327,7 @@ async fn a_spilled_frame_that_is_not_what_its_link_sums_is_refused() {
     assert!(!frames.is_empty(), "frames are spilled at this size");
     for frame in &frames {
         let mut bytes = backup.get(&frame.key).await.unwrap().to_vec();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xff;
+        bytes.push(0);
         backup.put(&frame.key, Bytes::from(bytes)).await.unwrap();
     }
     assert!(
