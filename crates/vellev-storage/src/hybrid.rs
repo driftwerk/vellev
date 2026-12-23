@@ -30,6 +30,10 @@ pub fn default_oversample(limit: usize) -> usize {
     DEFAULT_OVERSAMPLE.min((HYBRID_DEFAULT_RESCORE / limit.max(1)).max(1))
 }
 
+/// What a hybrid search's vector leg offered for fusing: object ids and
+/// distances, nearest first.
+pub type VectorLeg = Vec<(ObjectId, f32)>;
+
 #[derive(Debug, Clone)]
 pub struct Hybrid<'a> {
     pub text: &'a str,
@@ -131,7 +135,7 @@ impl State {
         collection: &CollectionName,
         query: &Hybrid<'_>,
         work: &mut Work,
-    ) -> Result<(Vec<Fused<'_>>, Vec<(ObjectId, f32)>)> {
+    ) -> Result<(Vec<Fused<'_>>, VectorLeg)> {
         if !(0.0..=1.0).contains(&query.alpha) {
             return Err(StorageError::InvalidQuery(format!(
                 "alpha must be from 0 to 1, not {}",
@@ -180,7 +184,7 @@ impl State {
             Vec::new()
         };
 
-        let leg: Vec<(ObjectId, f32)> = nearest
+        let leg: VectorLeg = nearest
             .iter()
             .map(|hit| (hit.object.id, hit.distance))
             .collect();
