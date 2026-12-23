@@ -139,7 +139,7 @@ pub fn scoring_way() -> &'static str {
 pub(crate) mod f32s {
     use super::LANES;
 
-    /// A way of making the three sums.
+    /// A way of making the three sums, and the look for a zero.
     #[derive(Clone, Copy)]
     pub(crate) struct Way {
         /// What the rules call it.
@@ -2014,6 +2014,12 @@ mod tests {
                 proptest::prop_assert!(way.is_zero(&a), "{}", way.name);
             }
             a[at % len] = value;
+            for way in f32s::ways_here() {
+                proptest::prop_assert!(!way.is_zero(&a), "{}", way.name);
+                proptest::prop_assert!(way.is_zero(&[]), "{}", way.name);
+            }
+            // Twice over, which a look that let values cancel would miss.
+            a[(at + 1) % len] = value;
             for way in f32s::ways_here() {
                 proptest::prop_assert!(!way.is_zero(&a), "{}", way.name);
             }
