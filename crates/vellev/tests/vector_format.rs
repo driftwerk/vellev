@@ -177,3 +177,35 @@ async fn the_node_says_it_can_answer_base64() {
     let limits = served.ok(Method::GET, "/v1/limits", None).await;
     assert_eq!(limits["vector_base64"], json!(true), "{limits}");
 }
+
+/// R5, response side: the document says what the node does.
+#[tokio::test]
+async fn the_openapi_document_describes_the_format_the_field_and_the_limit() {
+    let described: Value = serde_json::to_value(vellev::server::openapi()).unwrap();
+    let schemas = &described["components"]["schemas"];
+    assert!(schemas["Stored"]["properties"]["vector_base64"].is_object());
+    assert!(schemas["Limits"]["properties"]["vector_base64"].is_object());
+    for body in ["Nearest", "Keyword", "Hybrid", "Page"] {
+        let field = &schemas[body]["properties"]["vector_format"];
+        assert!(field.is_object(), "{body}: {}", schemas[body]);
+        assert!(
+            field.to_string().contains("VectorFormat"),
+            "{body}'s field names its type: {field}"
+        );
+    }
+    let formats = schemas["VectorFormat"].to_string();
+    assert!(
+        formats.contains("json") && formats.contains("base64"),
+        "{formats}"
+    );
+    let get =
+        &described["paths"]["/v1/tenants/{tenant}/collections/{collection}/objects/{id}"]["get"];
+    let asked = get["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|parameter| parameter["name"] == "vector_format")
+        .unwrap_or_else(|| panic!("{get}"));
+    assert_eq!(asked["in"], "query");
+    assert_eq!(asked["required"], false);
+}

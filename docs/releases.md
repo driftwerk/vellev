@@ -787,6 +787,21 @@ string as a bad vector, so send it only to nodes of this release;
 `wire::vector`, and the field types of the request types are as they were.
 The import format (`vellev import`) still takes arrays only.
 
+The answer can be base64 too. `nearest`, `keyword`, `hybrid` and the object
+list take `vector_format` (`"json"`, the default, or `"base64"`) and
+`GET .../objects/{id}` takes it as a query parameter; with `vectors: true`
+each object then carries `vector_base64`, one string of the bits as stored,
+**instead of** `vector`. An answer that does not ask is as it was, byte for
+byte. A node of the release before refuses the unknown field, so a client
+reads `GET /v1/limits` first: this release adds `vector_base64: true` to
+it, which a node that says nothing of it does not have. In `vellev-api`:
+`VectorFormat`, `ObjectQuery`, the `vector_format` field and setter of
+`Nearest`, `Keyword`, `Hybrid` and `Page`, `Stored::vector_base64` and
+`Stored::with_vector_base64`, `Limits::vector_base64`, and
+`Stored::vector()`, which gives the vector from whichever form came (the
+array if both). All of these types are `#[non_exhaustive]`, so the
+additions are not breaking.
+
 ### vellev-api
 
 Breaking:
