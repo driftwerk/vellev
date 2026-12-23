@@ -11360,3 +11360,93 @@ async fn the_segments_a_node_holds_are_counted_with_their_rows() {
     assert_eq!(held.plain_rows, rows);
     assert_eq!(rows, 15);
 }
+
+fn older(node: &Node) -> Versions {
+    let ours = node.versions();
+    Versions {
+        protocol: ours.protocol - 1,
+        ..ours
+    }
+}
+
+/// DW-672: no restore is made while a node that does not count restores
+/// runs, since it would change what a collection holds under an identity
+/// that says it did not.
+#[tokio::test(start_paused = true)]
+async fn no_restore_is_made_while_a_node_of_an_older_release_runs() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    let point = Point::Position(restorable(&node, &acme).await.position);
+    let old = NodeId::generate("old");
+    cluster
+        .coordinator
+        .announce(&old, older(&node))
+        .await
+        .unwrap();
+
+    let refused = node.restore(&acme, point, RequestId::generate()).await;
+    match refused {
+        Err(NodeError::OlderNode { node: named, .. }) => assert_eq!(named, old),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        refused_nothing(&node, &acme).await,
+        "nothing was put back by a refused restore"
+    );
+
+    // Gone, it is made.
+    cluster.coordinator.depart(&old).await.unwrap();
+    node.restore(&acme, point, RequestId::generate())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_of_an_older_release_not_heard_from_lately_blocks_no_restore() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    let point = Point::Position(restorable(&node, &acme).await.position);
+    let crashed = NodeId::generate("crashed");
+    cluster
+        .coordinator
+        .announce(&crashed, older(&node))
+        .await
+        .unwrap();
+    // Its row stays a day; a restore does not wait for that.
+    cluster.clock.advance(LEASE * 4);
+    node.restore(&acme, point, RequestId::generate())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_rolled_back_to_an_older_release_blocks_restores_again() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    let point = Point::Position(restorable(&node, &acme).await.position);
+    let rolled = NodeId::generate("rolled");
+    cluster
+        .coordinator
+        .announce(&rolled, node.versions())
+        .await
+        .unwrap();
+    // Same name, the release before announcing.
+    cluster
+        .coordinator
+        .announce(&rolled, older(&node))
+        .await
+        .unwrap();
+    assert!(matches!(
+        node.restore(&acme, point, RequestId::generate()).await,
+        Err(NodeError::OlderNode { .. })
+    ));
+}
+
+/// Whether the tenant still holds what it did before any restore.
+async fn refused_nothing(node: &Node, tenant: &TenantId) -> bool {
+    let opened = node.tenant(tenant).await.unwrap();
+    opened.read(|state| state.epoch().restores) == 0
+}
