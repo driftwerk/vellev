@@ -1536,6 +1536,12 @@ port never serves metrics. Unset, no metrics are served.
   (a fenced lease or a refused commit is an answer, and is not counted).
   `operation` is `acquire`, `renew`, `release`, `commit`, `read` or
   `other`, which is every other call; `kind` is `timeout` or `other`.
+- `vellev_lease_changes_total{change}`: the leases on tenants this node
+  took (`acquired`), lost (`lost`: its renewal was refused or ran out, or
+  its writer could write no more) and gave back (`released`: a tenant let
+  go, dropped or shut down), each lease once; a lease counted lost is not
+  counted again as given back. A node that keeps losing tenants shows as a
+  rate of `lost`.
 - `vellev_commit_seconds{kind}`: a histogram of each try of a commit to the
   coordinator, from handing it over to its answer (or to the bound that
   gave it up), by `kind`: `write` (a write's log file), `flush`, `curves`,
