@@ -1548,6 +1548,26 @@ port never serves metrics. Unset, no metrics are served.
   `merge` or `restore`. A retried commit counts each try, and a refused one
   counts too: a database slow to say no is slow. It is the database's and
   the network's time, not the whole write's.
+- Backups (DW-667). A node reads, after each pass of its backup loop, how
+  long every tenant of the cluster that holds data has gone without a
+  backup, from its last or from its first commit kept if it has had none,
+  so these are the cluster's whichever node is scraped, and are not there
+  until the first pass has run:
+  - `vellev_backup_tenants`: tenants that hold data.
+  - `vellev_backups_overdue`: of those, how many have gone over twice
+    `VELLEV_BACKUP_EVERY_SECS`: counted of every tenant, not only the ones
+    named below.
+  - `vellev_backup_oldest_age_seconds`: the longest any has gone.
+  - `vellev_backup_age_seconds{tenant}`: the 20 that have gone longest, and
+    only those: a tenant has a series while it is among them.
+  - `vellev_backup_pass_seconds`: how long the node's last pass took (one
+    that takes over half of `VELLEV_BACKUP_EVERY_SECS` is warned of in its
+    log), and `vellev_backup_longest_seconds`: its longest backup, absent
+    if the pass made none.
+  - `vellev_backup_failures_total{stage}`: backups that failed, by
+    `claim`, `backup` (the files, the record and the look after it),
+    `prune` and `ages` (the read above); a tenant removed meanwhile or with
+    nothing to back up is not one.
 - `vellev_cache_bytes`, `vellev_cache_entries`: the finished files in the
   cache directory (`VELLEV_CACHE_DIR`), not those part written nor a
   merge's spills, a file with two names once, found by walking it every
