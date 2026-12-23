@@ -100,11 +100,15 @@ impl IdentityKeys {
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.set_required_spec_claims(&["exp", "aud"]);
         validation.set_audience(&[AUDIENCE]);
-        // Off unless asked for. It is given the same leeway as expiry.
-        validation.validate_nbf = true;
         let claims = jsonwebtoken::decode::<Claims>(token, key, &validation)
             .map_err(|error| invalid(&error.to_string()))?
             .claims;
+        // Checked here: `jsonwebtoken` passes over an `nbf` it cannot read
+        // as a `u64`. The leeway is the one it gives expiry.
+        let latest = jsonwebtoken::get_current_timestamp() + validation.leeway;
+        if claims.not_before.is_some_and(|from| from > latest as f64) {
+            return Err(invalid("not yet good"));
+        }
         if claims.tenant != tenant.as_str() {
             return Err(invalid("for another tenant"));
         }
@@ -127,10 +131,8 @@ struct Claims {
     identity_id: String,
     #[serde(default)]
     teams: Vec<String>,
-    /// Read only so that one which is not a number is refused: the check
-    /// of the time passes over what it cannot read.
     #[serde(default, rename = "nbf")]
-    _not_before: Option<f64>,
+    not_before: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

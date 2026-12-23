@@ -388,6 +388,7 @@ async fn a_token_is_not_taken_before_its_not_before_time() {
         ("within the leeway", json!(now + 30), StatusCode::OK),
         ("in the past", json!(now - 120), StatusCode::OK),
         ("not a time", json!("tomorrow"), StatusCode::UNAUTHORIZED),
+        ("past any clock", json!(1e20), StatusCode::UNAUTHORIZED),
     ] {
         let (status, body) = count(&served, &key, "memories", &from(nbf)).await;
         assert_eq!(status, expected, "{why}: {body}");
