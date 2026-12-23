@@ -4386,6 +4386,100 @@ mod tests {
         assert_eq!(uncapped(&sizes, &sized(10_000)), Some(2..4));
     }
 
+    /// [`planned_run`] under a cap of `build_at_most`, a merge reckoned to
+    /// hold a byte a live row of its run.
+    fn capped(segments: &[(usize, usize)], build_at_most: usize) -> Planned {
+        let merging = Merging {
+            build_at_most,
+            ..sized(10)
+        };
+        planned_run(segments, &merging, &|run| {
+            segments[run].iter().map(|&(_, live)| live).sum()
+        })
+    }
+
+    /// M2-R1: a run grows only while its merge is reckoned within the cap,
+    /// and one that can grow no further, or comes to half the cap, is merged
+    /// though shorter than `fanout`.
+    #[test]
+    fn a_run_grows_no_further_than_the_cap() {
+        assert_eq!(capped(&whole(&[30; 5]), 100).run, Some(0..3));
+        assert_eq!(capped(&whole(&[30; 2]), 100).run, Some(0..2));
+        assert_eq!(capped(&whole(&[20; 2]), 100).run, None);
+    }
+
+    /// A segment reckoned at half the cap or more is full: merged with no
+    /// other.
+    #[test]
+    fn a_full_segment_is_merged_with_no_other() {
+        assert_eq!(capped(&whole(&[50, 10, 10, 10, 10]), 100).run, Some(1..5));
+        assert_eq!(capped(&whole(&[50, 50]), 100).run, None);
+    }
+
+    /// M2-R5 and R5b: a stale segment whose rewrite is reckoned over the cap
+    /// is not rewritten, and said to be left; another that fits is taken,
+    /// and failing that a run, as if the one left were full.
+    #[test]
+    fn a_stale_segment_over_the_cap_blocks_nothing() {
+        let over = (400, 90);
+        let fits = (60, 20);
+        let small = (10, 10);
+        let alone = capped(&[over], 80);
+        assert_eq!((alone.run, alone.over_cap), (None, vec![0]));
+        let among = capped(&[over, small, small, small, small, fits], 80);
+        assert_eq!((among.run, among.over_cap), (Some(5..6), vec![0]));
+        let beside = capped(&[over, small, small, small, small], 80);
+        assert_eq!((beside.run, beside.over_cap), (Some(1..5), vec![0]));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+        /// M2-R1: whatever the segments and the cap, what is planned is
+        /// reckoned within it.
+        #[test]
+        fn every_plan_is_reckoned_within_the_cap(
+            sizes in proptest::collection::vec((1usize..1_000, 0.0..1.0f64), 0..24),
+            cap in 1usize..3_000,
+        ) {
+            let segments: Vec<(usize, usize)> = sizes
+                .iter()
+                .map(|&(rows, live)| (rows, (rows as f64 * live) as usize))
+                .collect();
+            if let Some(run) = capped(&segments, cap).run {
+                let held: usize = segments[run.clone()].iter().map(|&(_, live)| live).sum();
+                proptest::prop_assert!(held <= cap, "{run:?} holds {held} of {cap}");
+            }
+        }
+    }
+
+    /// M2-R1, of a state's own segments: under a cap short of the whole
+    /// run's reckoning, what is planned is reckoned within it.
+    #[test]
+    fn a_states_plan_is_reckoned_within_its_cap() {
+        let mut built = Built::new(&["a"]);
+        for flush in 0..6u128 {
+            built.commit(
+                (0..100)
+                    .map(|n| upsert(0, flush * 100 + n, n as i64))
+                    .collect(),
+            );
+            built.flush();
+        }
+        let whole = Merge {
+            run: 0..6,
+            keys: Vec::new(),
+        };
+        let all = built.state.merge_reckoning(&whole, CLUSTERED_ABOVE, None);
+        let merging = Merging {
+            flush_rows: 100,
+            build_at_most: all.peak() / 2,
+            ..Merging::default()
+        };
+        let plan = built.state.merge_plan(&merging).expect("a run fits");
+        let planned = built.state.merge_reckoning(&plan, CLUSTERED_ABOVE, None);
+        assert!(planned.peak() <= all.peak() / 2, "{planned:?}, of {all:?}");
+    }
+
     /// As [`planned_run`], with no cap: the run.
     fn uncapped(sizes: &[(usize, usize)], merging: &Merging) -> Option<std::ops::Range<usize>> {
         planned_run(sizes, merging, &|_| 0).run
