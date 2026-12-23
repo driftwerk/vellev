@@ -214,6 +214,43 @@ the infra repo, which owns the alerts, and the numbers they stand on:
   than the interval (`VELLEV_BACKUP_CLAIM_SECS=660` is to ship in the same
   deploy as `VELLEV_BACKUP_EVERY_SECS=900`).
 
+## Alerting on continuous backup (DW-668)
+
+With `VELLEV_BACKUP_SHIPPING=true` (off unless set; needs
+`VELLEV_BACKUP_STORE`), each node ships every commit of the tenants it
+serves to the backup store as it is made. It does so only while every node
+registered speaks protocol 2 or later, and logs that it is not while one
+does not. Shipping never delays or fails a write: a backup store that does
+not answer shows as lag and as `vellev_shipping_failures_total`, and the
+writes go on.
+
+- **Lag.** `max(vellev_shipping_lag_seconds)` is how long the commit that
+  has waited longest to be shipped, of the partitions a node ships, had
+  waited when its last sweep (every `ship_every`, 2 seconds) looked, 0 if
+  none waited. It is the time a loss of the primary store would take from
+  the recovery point. It is the node's clock against the database's time of
+  the commit, so a node whose clock is wrong reads wrongly. Alert on it
+  over the recovery point the cluster is to have, for a few minutes.
+- **Behind.** `vellev_shipping_partitions_behind` is how many partitions had
+  commits waiting. A few are normal under writes.
+- **Waiting for a flush.** `vellev_shipping_partitions_waiting_for_flush` are
+  partitions with no checkpoint to ship from, whose tenant no node holds
+  now: they begin when a node holds the tenant and flushes it. They are
+  not shipped, so a tenant left so is not covered; alert if it stays above
+  0 for an hour.
+- **Stalled.** `vellev_shipping_partitions_stalled` and
+  `increase(vellev_shipping_stalls_total[1h]) > 0` page: a stalled run
+  ships nothing more until it is looked into, and the reason is the label.
+- **Stopped.** `vellev_shipping_partitions_stopped` are runs this node
+  cannot ship for a reason of its own (its store or its settings): the log
+  says which.
+- **Gone quiet.** `absent(vellev_shipping_lag_seconds)` for 10 minutes on a
+  cluster that ships: no node is running the loop, or it is off, or no
+  node can read the coordinator.
+
+The recovery point, from what is measured, is stated in the restore
+section once restore from the shipped log is in.
+
 ## What a backup pass costs (DW-667)
 
 Measured on made-up data with `crates/vellev-storage/tests/backup_scale.rs`
