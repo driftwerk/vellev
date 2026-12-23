@@ -12368,6 +12368,54 @@ async fn a_stalled_run_is_told_with_its_reason_and_how_long_its_commits_have_wai
 }
 
 #[tokio::test]
+async fn a_tenant_made_anew_is_not_told_as_shipped_or_stalled_by_what_its_name_was_before() {
+    use vellev_node::ShippingState::{Bootstrapping, Stalled};
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let node = shipping_every_ten_seconds(&cluster, &backup, true);
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    let base = shipping.base.expect("begun");
+    cluster
+        .coordinator
+        .stall_shipping(
+            &acme_key(),
+            shipping.incarnation,
+            base.position,
+            shipping.shipped,
+            shipping.shipped,
+            "fork: of the one before",
+        )
+        .await
+        .unwrap();
+    assert_eq!(node.shipping_status(&acme).await.unwrap().state, Stalled);
+
+    node.drop_tenant(&acme).await.unwrap();
+    node.purge_due().await.unwrap();
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(9, "hen", None)])
+        .await
+        .unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Bootstrapping, "{status:?}");
+    assert_eq!(
+        (status.shipped, status.stalled, status.begins),
+        (None, None, None),
+        "{status:?}"
+    );
+}
+
+#[tokio::test]
 async fn shipping_is_told_as_off_where_the_node_does_not_ship_and_as_paused_while_an_older_node_runs(
 ) {
     use vellev_node::ShippingState::{Off, Paused};
