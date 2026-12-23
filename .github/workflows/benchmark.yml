@@ -28,12 +28,15 @@ on:
         default: false
       only:
         description: One engine alone, for a timing or a diagnosis (vellev or weaviate); both by default
-        type: string
-        default: ''
+        type: number
       f5:
         description: F5's recheck after the run (vellev alone, hybrid bursts idle and while the node embeds; the gate is in crates/vellev-bench/src/f5.rs)
         type: boolean
         default: false
+      local_threads:
+        description: Diagnosis, for F5's A/B, never a published run - the threads the node's local model runs on at most (VELLEV_LOCAL_THREADS); blank for the node's default
+        type: string
+        default: ''
 
   pull_request:
     paths:
@@ -130,6 +133,7 @@ jobs:
       GATE_ONLY: ${{ inputs.gate_only && '--gate-only --limits 10' || '' }}
       ONLY: ${{ inputs.only && format('--only {0}', inputs.only) || (inputs.f5 && '--only vellev' || '') }}
       F5: ${{ inputs.f5 && '--f5' || '' }}
+      THREADS: ${{ inputs.local_threads && format('--vellev-env VELLEV_LOCAL_THREADS={0}', inputs.local_threads) || '' }}
       TUNED: ${{ (inputs.tuned || github.event.schedule == '30 4 1 * *') && '--tuned' || '' }}
     outputs:
       gate: ${{ steps.gate.outputs.gate }}
@@ -210,7 +214,7 @@ jobs:
             --tenants "$RUNNER_TEMP/recall" \
             --out "$RUNNER_TEMP/results" --data "$RUNNER_TEMP/engines" \
             --vellev-image vellev:bench --weaviate-image "$WEAVIATE_IMAGE" --postgres-image "$POSTGRES_IMAGE" \
-            $TUNED $GATE_ONLY $ONLY $F5 2>&1 | tee "$RUNNER_TEMP/run.log"
+            $TUNED $GATE_ONLY $ONLY $F5 $THREADS 2>&1 | tee "$RUNNER_TEMP/run.log"
       - if: always()
         run: |
           cat "$RUNNER_TEMP/results/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
