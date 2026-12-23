@@ -12334,3 +12334,213 @@ async fn a_tenant_whose_primary_files_are_lost_is_put_back_from_what_was_shipped
         .unwrap();
     assert_eq!(again.restored, made.restored);
 }
+
+#[tokio::test]
+async fn a_tenant_whose_primary_files_are_lost_is_put_back_from_a_backup() {
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let settings = || Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        ..cluster.settings()
+    };
+    let node = cluster.node_from(settings());
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    let taken = node.back_up(&acme).await.unwrap();
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+    for listed in cluster.store.list("").await.unwrap() {
+        cluster.store.delete(&listed.key).await.unwrap();
+    }
+
+    let node = cluster.node_from(settings());
+    assert!(node.tenant(&acme).await.is_err());
+    node.restore_backup(&acme, taken.id, RequestId::generate())
+        .await
+        .unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    let present = opened.read(|state| [1, 2].map(|n| state.get(&notes(), id(n)).is_some()));
+    assert_eq!(present, [true, false], "as the backup took it");
+    opened.write(vec![note(3, "owl", None)]).await.unwrap();
+}
+
+/// A primary store that can be killed: from then on every request fails,
+/// as a bucket that is gone, or the machine under it, does.
+#[derive(Debug)]
+struct Killable {
+    inner: Arc<dyn Blobs>,
+    dead: AtomicBool,
+}
+
+impl Killable {
+    fn check(&self, key: &str) -> vellev_storage::Result<()> {
+        match self.dead.load(Ordering::SeqCst) {
+            true => Err(StorageError::Blob {
+                key: key.into(),
+                source: "the store is gone".into(),
+            }),
+            false => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl Blobs for Killable {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.check(key)?;
+        self.inner.put(key, bytes).await
+    }
+    async fn put_new(
+        &self,
+        key: &str,
+        bytes: Bytes,
+    ) -> vellev_storage::Result<vellev_storage::blobs::Created> {
+        self.check(key)?;
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.check(key)?;
+        self.inner.put_parts(key, parts).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.check(key)?;
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.check(prefix)?;
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.check(prefix)?;
+        self.inner.list_from(prefix, after, limit).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.check(key)?;
+        self.inner.delete(key).await
+    }
+}
+
+/// The kill test of DW-668: the primary store is killed while a tenant is
+/// written to, and the tenant is put back from the backup store into a
+/// store that has nothing, by a node that has nothing of the old one. What
+/// is lost is counted: the writes acknowledged since the last sweep that
+/// shipped, which is what the lag says and no more.
+#[tokio::test]
+async fn killing_the_primary_store_mid_write_loses_only_what_was_not_shipped() {
+    const SWEEP_EVERY: u64 = 5;
+    const WRITES: u64 = 23;
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let primary = Arc::new(Killable {
+        inner: cluster.store.clone(),
+        dead: AtomicBool::new(false),
+    });
+    let settings = || Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        shipping: true,
+        ..cluster.settings()
+    };
+    let embedders = || Arc::new(Embedders::new(EmbedSettings::default()));
+    let node = Node::new(
+        cluster.coordinator.clone(),
+        primary.clone(),
+        embedders(),
+        settings(),
+    );
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    // Shipping begins at a checkpoint, and then runs as it does under load.
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let mut shipped_at = 1;
+    let mut acknowledged = vec![1];
+    for n in 2..=WRITES {
+        cluster.clock.advance(Duration::from_secs(1));
+        opened.write(vec![note(n, "hen", None)]).await.unwrap();
+        acknowledged.push(n);
+        if n % SWEEP_EVERY == 0 {
+            node.ship_due().await.unwrap();
+            shipped_at = n;
+        }
+    }
+    assert_eq!(shipped_at, 20, "the last sweep that shipped");
+
+    // The store dies, and a write is in flight: it is not acknowledged.
+    primary.dead.store(true, Ordering::SeqCst);
+    let unlucky = opened.write(vec![note(WRITES + 1, "owl", None)]).await;
+    assert!(unlucky.is_err(), "not acknowledged: {unlucky:?}");
+    drop(opened);
+    node.shutdown().await;
+
+    // A node with a store of nothing, which has none of the old one's.
+    let fresh: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let node = Node::new(cluster.coordinator.clone(), fresh, embedders(), settings());
+    assert!(node.tenant(&acme).await.is_err(), "nothing is there");
+    let made = node
+        .restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+        .await
+        .unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    let kept: Vec<u64> = acknowledged
+        .iter()
+        .copied()
+        .filter(|n| opened.read(|state| state.get(&notes(), id(*n)).is_some()))
+        .collect();
+    let lost: Vec<u64> = acknowledged
+        .iter()
+        .copied()
+        .filter(|n| !kept.contains(n))
+        .collect();
+    eprintln!(
+        "kill test: {} writes acknowledged, {} kept, {} lost ({:?}); shipped through {:?}, \
+         the lost span {} s at one write a second",
+        acknowledged.len(),
+        kept.len(),
+        lost.len(),
+        lost,
+        made.newest_shipped,
+        lost.len()
+    );
+    assert_eq!(kept, (1..=shipped_at).collect::<Vec<_>>());
+    assert_eq!(
+        lost,
+        (shipped_at + 1..=WRITES).collect::<Vec<_>>(),
+        "exactly what was acknowledged since the last shipped commit"
+    );
+    assert!(
+        opened.read(|state| state.get(&notes(), id(WRITES + 1)).is_none()),
+        "what was never acknowledged is not there"
+    );
+    // The tenant is whole again: it takes writes, and they are shipped.
+    opened
+        .write(vec![note(WRITES + 2, "elk", None)])
+        .await
+        .unwrap();
+    node.ship_due().await.unwrap();
+    assert_eq!(node.shipping_report().stalled, 0);
+}
