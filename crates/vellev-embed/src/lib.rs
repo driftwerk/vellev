@@ -1,6 +1,7 @@
 //! Turning text into vectors, with the model chosen per collection.
 
 mod bedrock;
+#[cfg(any(test, feature = "test-clock"))]
 pub mod clock;
 #[cfg(not(any(test, feature = "test-clock")))]
 mod clock;
@@ -9,7 +10,6 @@ mod http;
 #[cfg(feature = "local")]
 mod local;
 mod registry;
-#[cfg(any(test, feature = "test-clock"))]
 mod timings;
 
 pub use bedrock::{Bedrock, UNREACHED_FOR};

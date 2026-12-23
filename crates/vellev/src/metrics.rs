@@ -923,6 +923,27 @@ impl Collector for Counted {
             None,
             gauge.metric_type(),
         )?)?;
+        let timings = node.embed_timings();
+        let mut family = encoder.encode_descriptor(
+            "embed_seconds",
+            "Each call to an embedding model, by who runs it (local, http, bedrock) and what it is for (search: a query; write: documents to store), timed where the model is called: a text answered from a vector kept, from one another call is having made, or blank asks the model nothing and is not counted. A call that fails is counted, as slow as it was",
+            None,
+            MetricType::Histogram,
+        )?;
+        for provider in vellev_embed::ProviderKind::ALL {
+            for path in vellev_embed::EmbedPath::ALL {
+                let seconds = timings.seconds(provider, path);
+                let seconds = Seconds {
+                    count: seconds.count,
+                    sum: seconds.sum,
+                    buckets: seconds.buckets,
+                };
+                ConstSeconds(seconds).encode(
+                    family
+                        .encode_family(&[("provider", provider.name()), ("path", path.name())])?,
+                )?;
+            }
+        }
         let gauge = gauge_of(node.local_models_loaded());
         gauge.encode(encoder.encode_descriptor(
             "local_models_loaded",
