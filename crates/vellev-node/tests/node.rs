@@ -8545,8 +8545,9 @@ impl Blobs for Listing {
 async fn thousands_of_purged_tenants_are_looked_over_once_each_between_nodes_and_many_together() {
     const PURGED: usize = 5_000;
     const LATENCY: Duration = Duration::from_millis(50);
-    /// A listing of a tenant's files, and two of what is kept of it.
-    const LISTINGS: usize = 3;
+    /// A listing of a tenant's files, and three of what is kept of it: its
+    /// records, its files, and what was shipped (DW-668).
+    const LISTINGS: usize = 4;
     let cluster = Cluster::new();
     let coordinator = &cluster.coordinator;
     let purged: Vec<PartitionKey> = (0..PURGED)
@@ -12175,4 +12176,27 @@ async fn a_stalled_run_still_counts_in_the_lag() {
         report.lag.is_some_and(|lag| lag >= Duration::from_secs(40)),
         "a stalled run's commits wait: {report:?}"
     );
+}
+
+#[tokio::test]
+async fn what_was_shipped_of_a_removed_tenant_is_purged_with_the_rest() {
+    let (cluster, node, backup) = shipping_cluster();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    node.tenant(&acme)
+        .await
+        .unwrap()
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    shipped_through(&cluster, &node, &backup, &acme).await;
+    assert!(
+        !listed(&backup, "_backups/acme/ship/").await.is_empty(),
+        "something was shipped"
+    );
+
+    assert!(node.drop_tenant(&acme).await.unwrap());
+    cluster.clock.advance(hold());
+    node.purge_due().await.unwrap();
+    assert_eq!(listed(&backup, "_backups/acme/").await, [] as [String; 0]);
 }

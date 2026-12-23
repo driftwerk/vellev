@@ -295,6 +295,18 @@ impl Home {
             self.cluster
         )
     }
+
+    /// What this cluster shipped of the tenant as it was committed
+    /// (DW-668): the links, spilled frames and checkpoint files of every
+    /// incarnation and partition, under the layout of [`crate::link`].
+    fn shipped(&self) -> String {
+        format!(
+            "{}ship/{}/{}/",
+            named(&self.tenant),
+            self.lineage,
+            self.cluster
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -784,9 +796,10 @@ impl Backups {
     /// records, usable or not, and files.
     async fn kept_of(&self, owner: &Owner) -> Result<Vec<String>> {
         let home = owner.home();
-        let (records, files) = (home.records(), home.files());
-        let (records, files) = futures::try_join!(self.keys(&records), self.keys(&files))?;
-        Ok(records.into_iter().chain(files).collect())
+        let (records, files, shipped) = (home.records(), home.files(), home.shipped());
+        let (records, files, shipped) =
+            futures::try_join!(self.keys(&records), self.keys(&files), self.keys(&shipped))?;
+        Ok(records.into_iter().chain(files).chain(shipped).collect())
     }
 
     async fn keys(&self, prefix: &str) -> Result<HashSet<String>> {
