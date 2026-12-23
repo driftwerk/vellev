@@ -34,6 +34,14 @@ on:
         description: F5's recheck after the run (vellev alone, hybrid bursts idle and while the node embeds; the gate is in crates/vellev-bench/src/f5.rs)
         type: boolean
         default: false
+      stage_b:
+        description: Section 6's stage B, on a synthetic 14,000 x 768 fixture after vellev's ordinary run (the target's conditions; no published fixture, no Weaviate, the 1M benchmark skipped)
+        type: boolean
+        default: false
+      stage_b_writers:
+        description: Writers going while stage B's bursts are asked (1 by default; 0 is the same bursts with no writes, the other half of the A/B)
+        type: number
+        default: 1
       local_threads:
         description: Diagnosis, for F5's A/B, never a published run - the threads the node's local model runs on at most (VELLEV_LOCAL_THREADS); the node's default when blank
         type: number
@@ -110,6 +118,22 @@ jobs:
           cat "$f5" >> "$GITHUB_STEP_SUMMARY"
           test "$(grep -c '^| 4 | ' "$f5")" -eq 4
           grep -qE 'Within the gate|Over the gate' "$f5"
+      # Stage B end to end on the same fixture, small: a tenant key is
+      # issued and used (auth is timed), a writer goes while the bursts are
+      # asked, and every stage has a row with something counted. Its
+      # numbers say nothing.
+      - name: Stage B on synthetic data
+        run: |
+          set -o pipefail
+          taskset -c 3 target/release/vellev-bench \
+            --fixture "$RUNNER_TEMP/fixture" --truth "$RUNNER_TEMP/fixture/truth/truth.jsonl" \
+            --rows 5000 --out "$RUNNER_TEMP/results-stageb" --data "$RUNNER_TEMP/engines-stageb" \
+            --vellev-image vellev:bench --weaviate-image "$WEAVIATE_IMAGE" --postgres-image "$POSTGRES_IMAGE" \
+            --reps 1 --only vellev --stage-b --bursts 40 2>&1 | tail -40
+          t="$RUNNER_TEMP/results-stageb/stageb.md"
+          cat "$t" >> "$GITHUB_STEP_SUMMARY"
+          test "$(grep -cE '^\| (read|queue \+ turn|auth|reader|serialise|request) \|' "$t")" -eq 6
+          ! grep -q 'nothing counted' "$t"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -117,6 +141,59 @@ jobs:
           path: |
             ${{ runner.temp }}/results
             ${{ runner.temp }}/results-f5
+            ${{ runner.temp }}/results-stageb
+          retention-days: 90
+          if-no-files-found: ignore
+
+  # Section 6's stage B at the target's conditions (bursts of 16, a broad
+  # filter, 14,000 x 768, a tenant key, writes going on, three pinned cores),
+  # on demand. The fixture is synthetic: a search's cost does not depend on
+  # what the vectors mean, and the published fixture has no 14,000 slice.
+  stage-b:
+    name: Stage B
+    if: github.event_name == 'workflow_dispatch' && inputs.stage_b
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: vellev:bench
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy==2.3.3
+      - name: Synthetic fixture
+        run: python scripts/bench-fixture/synthetic.py "$RUNNER_TEMP/fixture" --rows 14000 --queries 200
+      - run: cargo build --release --locked -p vellev-bench
+      - name: Run
+        env:
+          # Blank means the default of one; 0 is the no-write half of the A/B
+          # and must stay 0, which `|| 1` in an expression would turn into 1.
+          STAGE_B_WRITERS: ${{ inputs.stage_b_writers }}
+        run: |
+          set -o pipefail
+          taskset -c 3 target/release/vellev-bench \
+            --fixture "$RUNNER_TEMP/fixture" --truth "$RUNNER_TEMP/fixture/truth/truth.jsonl" \
+            --rows 14000 --out "$RUNNER_TEMP/results" --data "$RUNNER_TEMP/engines" \
+            --vellev-image vellev:bench --weaviate-image "$WEAVIATE_IMAGE" --postgres-image "$POSTGRES_IMAGE" \
+            --reps 3 --only vellev --stage-b --stage-b-writers "${STAGE_B_WRITERS:-1}" --bursts 50 2>&1 | tee "$RUNNER_TEMP/run.log"
+      - if: always()
+        run: cat "$RUNNER_TEMP/results/stageb.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-b-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/results
+            ${{ runner.temp }}/run.log
           retention-days: 90
           if-no-files-found: ignore
 
@@ -124,7 +201,7 @@ jobs:
   # on demand.
   benchmark:
     name: Benchmark
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !inputs.stage_b
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
@@ -239,7 +316,7 @@ jobs:
     name: History
     needs: benchmark
     # A gate-only run has a gate and no comparison: nothing for the history.
-    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.gate_only && needs.benchmark.outputs.gate != 'not-reached'
+    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.stage_b && !inputs.gate_only && needs.benchmark.outputs.gate != 'not-reached'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -278,7 +355,7 @@ jobs:
   issues:
     name: Issues
     needs: [benchmark, history]
-    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (needs.benchmark.outputs.gate == 'failed' || needs.history.outputs.soft == 'true')
+    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.stage_b && (needs.benchmark.outputs.gate == 'failed' || needs.history.outputs.soft == 'true')
     runs-on: ubuntu-latest
     permissions:
       issues: write

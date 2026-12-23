@@ -2111,7 +2111,7 @@ fn of_a_newer_format(frame: &[u8]) -> Bytes {
 /// `link` made to say it is of a link version past any this release reads.
 fn of_a_newer_link(link: &[u8]) -> Bytes {
     let mut newer = link.to_vec();
-    let version = u16::from_le_bytes([newer[4], newer[5]]) + 1;
+    let version = link::LINK_VERSION + 1;
     newer[4..6].copy_from_slice(&version.to_le_bytes());
     Bytes::from(newer)
 }
