@@ -1183,13 +1183,16 @@ request:
 - A write is embedded for by the one node that holds its tenant, whichever
   node it reaches. A holder that finds it cannot use the model answers
   `model_unavailable` and gives the tenant up, unless a restore is running
-  on it; other writes of that tenant under way there at that moment are
+  on it, and no more than once a minute for each tenant: taken again within
+  that, by a write that needed no vector, it keeps the tenant and refuses; other writes of that tenant under way there at that moment are
   told to try again, or that their outcome is unknown. A node that knows
   it cannot make a vector a write needs does not take a tenant nobody
   holds for it, but answers `model_unavailable` and leaves it for a node
   that can; once one has taken it, the others send its writes on to it.
   So such writes go through once one reaches an able node; with none able,
-  each is refused and the tenant is left where it is. Writes that need no
+  each is refused, and the lease moves no more than about once a minute for
+  each node. A fault met in using a model stands for 20 seconds, after
+  which a node tries it again, which is how it finds it was put right. Writes that need no
   vector made, those that bring their own and deletes among them, are made
   as ever. `vellev_embedding_models_unusable` on a node's `/metrics` counts
   the models it has been asked for and cannot run.

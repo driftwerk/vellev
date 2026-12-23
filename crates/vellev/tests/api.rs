@@ -2947,6 +2947,23 @@ async fn with_no_node_able_the_lease_stops_moving_and_what_needs_no_model_is_don
     let supplied = json!({ "properties": { "title": "a red fox" }, "vector": [9.0, 3.0] });
     first.ok(Method::PUT, &object(1), Some(supplied)).await;
     second.ok(Method::DELETE, &object(1), None).await;
+
+    // Writes that need the model among those that do not: the tenant stays
+    // where it is, and is not given up and taken again at each.
+    let held = holder(&cluster).await.expect("held");
+    let generation = self::generation(&cluster).await;
+    for _ in 0..3 {
+        for node in [&first, &second] {
+            assert_eq!(
+                node.put(&object(1), fox.clone()).await,
+                model_unavailable("setup")
+            );
+            let supplied = json!({ "properties": { "title": "a red fox" }, "vector": [9.0, 3.0] });
+            node.ok(Method::PUT, &object(2), Some(supplied)).await;
+        }
+    }
+    assert_eq!(holder(&cluster).await, Some(held));
+    assert_eq!(self::generation(&cluster).await, generation, "not moved");
 }
 
 /// The first object written to `node`, as `named` says.
