@@ -329,6 +329,40 @@ fn the_embed_timings_have_the_buckets_of_the_nodes_other_timings() {
     assert_eq!(vellev_embed::EMBED_BOUNDS, vellev_storage::timings::BOUNDS);
 }
 
+/// DW-642: how long each kind of commit took the coordinator, as a
+/// histogram by kind, with a series for each from the start.
+#[tokio::test]
+async fn the_time_each_kind_of_commit_takes_is_reported_by_kind() {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    let count =
+        |text: &str, kind: &str| sample(text, "vellev_commit_seconds_count", &[("kind", kind)]);
+    for kind in ["write", "flush", "curves", "merge", "restore"] {
+        assert!(count(&text, kind).is_some(), "{kind}: {text}");
+    }
+    assert!(
+        count(&text, "write").is_some_and(|writes| writes >= 1.0),
+        "the node's own setup wrote: {text}"
+    );
+    assert_eq!(count(&text, "flush"), Some(0.0), "{text}");
+    let acme = vellev_core::TenantId::new("acme").unwrap();
+    served
+        .node
+        .tenant(&acme)
+        .await
+        .unwrap()
+        .flush()
+        .await
+        .unwrap();
+    let text = served.app.metrics().encoded();
+    assert_eq!(count(&text, "flush"), Some(1.0), "{text}");
+    assert!(
+        sample(&text, "vellev_commit_seconds_sum", &[("kind", "flush")]).is_some_and(|s| s >= 0.0),
+        "{text}"
+    );
+    served.stop().await;
+}
+
 /// A merge's spills are reported whether or not a node has any to report:
 /// what they hold, those skipped for want of room, and those a disk failed.
 #[tokio::test]

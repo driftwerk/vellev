@@ -273,7 +273,33 @@ fn runs_of(key: &[char], view: &Decoded) -> Vec<std::ops::Range<usize>> {
     // How far back from each character the longest run ending there
     // goes.
     let mut back = vec![0usize; view.chars.len()];
+    // A character that is none of the key's, in whatever case of an ASCII
+    // letter, ends every run and is set against none of it: what an
+    // endpoint says is mostly such characters (DW-690).
+    let mut ascii = [false; 128];
+    let mut others = std::collections::HashSet::new();
+    for k in key {
+        match k.is_ascii() {
+            true => ascii[usize::from(k.to_ascii_lowercase() as u8)] = true,
+            false => {
+                others.insert(*k);
+            }
+        }
+    }
+    let of_the_key = |c: char| match c.is_ascii() {
+        true => ascii[usize::from(c.to_ascii_lowercase() as u8)],
+        false => others.contains(&c),
+    };
+    // Whether `before` holds a run.
+    let mut running = false;
     for (at, c) in view.chars.iter().enumerate() {
+        if !of_the_key(*c) {
+            if running {
+                before.fill(0);
+                running = false;
+            }
+            continue;
+        }
         for (of, k) in key.iter().enumerate() {
             here[of + 1] = match alike_counted(*c, *k) {
                 true => before[of] + 1,
@@ -282,6 +308,7 @@ fn runs_of(key: &[char], view: &Decoded) -> Vec<std::ops::Range<usize>> {
         }
         back[at] = here.iter().copied().max().unwrap_or_default();
         std::mem::swap(&mut before, &mut here);
+        running = true;
     }
     // Every character within a long enough run ending later is covered.
     let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
@@ -1263,19 +1290,56 @@ mod tests {
             let passed = http.opening(&said, true);
             let compared = crate::COMPARED_HERE.with(std::cell::Cell::get);
             // All of what is said is looked through in these cases, each
-            // character of it, as it reads (`%41` is one) and as it was said,
-            // against each of the key once: exactly.
+            // character of it that is one of the key's (DW-690: no other is
+            // set against it), as it reads (`%41` is one) and as it was
+            // said, against each of the key once: exactly.
             assert!(said.len() <= LOOKED_THROUGH);
-            let views = decoded(&said).chars.len() + said.chars().count();
+            let of_the_key = |c: &char| key.chars().any(|k| alike(*c, k));
+            let views = decoded(&said)
+                .chars
+                .into_iter()
+                .chain(said.chars())
+                .filter(of_the_key)
+                .count();
             let wanted = views * key.chars().count();
             assert_eq!(
                 compared,
                 wanted,
-                "{compared} pairs for {views} characters in the two views against {} of the key",
+                "{compared} pairs for {views} characters of the key in the two views against {} of the key",
                 key.chars().count()
             );
             assert!(!passed.contains(&key[..PIECE]), "{passed}");
         }
+    }
+
+    /// DW-690. Characters of what was said that are in no place in the
+    /// key are set against none of it: the search costs what is made of
+    /// the characters a key is made of, which is little of what an
+    /// endpoint says. (It was the time of every refusal rule: the text's
+    /// length times the key's, every character, in a debug build.)
+    #[test]
+    fn what_is_said_with_none_of_the_keys_characters_is_set_against_none_of_it() {
+        let key = "sk-proj-AbCd1234EfGh5678IjKl9012MnOp";
+        let http = Http::new("http://e.test", HttpApi::Openai, "m", Some(key.into()))
+            .expect("an endpoint");
+        // No character of this, a space, `!` or a `ü`, is in the key.
+        let said = "ü! ".repeat(LOOKED_THROUGH / 4);
+        crate::COMPARED_HERE.with(|compared| compared.set(0));
+        let passed = http.opening(&said, true);
+        let compared = crate::COMPARED_HERE.with(std::cell::Cell::get);
+        assert_eq!(
+            compared, 0,
+            "{compared} pairs for what has no key character"
+        );
+        assert!(passed.starts_with("ü! "), "{passed}");
+        // Each character that is the key's, in whatever case of an ASCII
+        // letter, is set against all of it, once in each view.
+        let said = "ü! SK-ABC ".repeat(10);
+        crate::COMPARED_HERE.with(|compared| compared.set(0));
+        http.opening(&said, true);
+        let compared = crate::COMPARED_HERE.with(std::cell::Cell::get);
+        // `S`, `K`, `-`, `A`, `B`, `C` are in the key, six of ten characters.
+        assert_eq!(compared, 2 * 10 * 6 * key.chars().count());
     }
 
     /// A key with what reads as an escape in it, as `%41`, is found as it

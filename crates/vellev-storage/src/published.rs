@@ -2,7 +2,7 @@
 //! is published with the change: read without the state's lock, by a node
 //! for its metrics and its memory budget, it is never behind a change made.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
@@ -51,6 +51,12 @@ impl FreesHeld {
 #[derive(Debug, Default)]
 pub(crate) struct Published {
     state: RwLock<State>,
+    /// Counts every change of the state's layers (a flush, a merge, curves,
+    /// a restore, a state loaded in its place). Only [`Self::changing`]
+    /// adds to it, with the state's lock held for writing, and it is only
+    /// read with the lock held ([`Self::read_layers`]), so that what a
+    /// reader sees of it belongs to the state it sees.
+    layers: AtomicU64,
     figures: Mutex<Figures>,
     /// What a checkpoint took out of the state still holds, until it is
     /// freed: see [`Self::freeing`].
@@ -64,6 +70,15 @@ impl Published {
     /// is never held across an await.
     pub(crate) fn read<T>(&self, f: impl FnOnce(&State) -> T) -> T {
         f(&self.state.read().expect("partition lock"))
+    }
+
+    /// As [`Self::read`], also giving the layer generation of the state `f`
+    /// sees: it differs between two looks if the layers changed between
+    /// them, which the position does not always say (a merge leaves it).
+    pub(crate) fn read_layers<T>(&self, f: impl FnOnce(&State, u64) -> T) -> T {
+        let state = self.state.read().expect("partition lock");
+        // Written only under the write lock, which this read excludes.
+        f(&state, self.layers.load(Ordering::Relaxed))
     }
 
     /// What the state came to as it was last changed, read without its
@@ -95,6 +110,7 @@ impl Published {
     pub(crate) fn changing<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state.write().expect("partition lock");
         let changed = f(&mut state);
+        self.layers.fetch_add(1, Ordering::Relaxed);
         *self.figures.lock().expect("figures lock") = state.figures();
         changed
     }
