@@ -317,6 +317,7 @@ impl App {
             node.warming();
             node.sweeping();
             node.backing_up();
+            node.shipping_up();
             node.purging();
         }
     }
