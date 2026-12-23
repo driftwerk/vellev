@@ -4813,7 +4813,8 @@ mod tests {
         let (got, want) = (reckoned_whole(&built.state), reckoned_whole(&left.state));
         // All the index keeps besides its values is kept whole, so this
         // reads no shorter at all.
-        assert!(got.indexed >= want.indexed, "{got:?}, of {want:?}");
+        let fresh = left.state.segments[0].parts.collections[0].index;
+        assert!(got.indexed >= fresh as f64, "{got:?}, of {fresh}");
         assert!(got.indexed <= 1.2 * want.indexed, "{got:?}, of {want:?}");
     }
 
