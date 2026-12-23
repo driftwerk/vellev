@@ -46,6 +46,14 @@ const READS_KEPT: usize = 100_000;
 /// How often a budget that is a share of the disk reads the disk's size.
 const SHARE_READ_EVERY: Duration = Duration::from_secs(60 * 60);
 
+/// The least a cache may be set to: below it, the setting is a slip (a bare
+/// number is bytes, and `VELLEV_CACHE_MAX=64` is not 64 GiB).
+const MIN_BYTES: u64 = 1 << 20;
+
+/// How long the walk of the folder is taken to be right: other processes on
+/// it write meanwhile, and what they wrote is learnt from the next walk.
+const WALK_GOOD_FOR: Duration = Duration::from_secs(5 * 60);
+
 /// The extension of the name an entry is given while it is taken away.
 pub(crate) const EVICTING_MARK: &str = "evicting-";
 
@@ -54,7 +62,7 @@ pub(crate) const EVICTING_MARK: &str = "evicting-";
 pub(crate) const EVICT_LOCK: &str = ".evict.lock";
 
 /// The file a node keeps beside the entries that is no entry.
-const KEPT_NAMES: &[&str] = &["warm-tenants.json"];
+const KEPT_NAMES: &[&str] = &["warm-tenants."];
 
 /// The most the cache may take: bytes, or a share of the disk it is on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,9 +116,12 @@ impl CacheMax {
             _ => return Err(wrong("the unit is not one it knows")),
         };
         let bytes = number * unit;
-        match bytes >= 1.0 && bytes < u64::MAX as f64 {
-            true => Ok(Self::Bytes(bytes as u64)),
-            false => Err(wrong("it is no size in bytes")),
+        match bytes {
+            bytes if !(bytes < u64::MAX as f64) => Err(wrong("it is no size in bytes")),
+            bytes if bytes < MIN_BYTES as f64 => Err(wrong(
+                "a cache of less than 1 MiB is no cache, and is taken for a slip: a bare number is bytes",
+            )),
+            bytes => Ok(Self::Bytes(bytes as u64)),
         }
     }
 
@@ -159,6 +170,13 @@ pub(crate) struct Budget {
     estimate: AtomicU64,
     /// What writes and fetches that have not ended may yet add.
     reserved: AtomicU64,
+    /// Every byte installed, ever: what a walk did not see is what was
+    /// installed while it ran.
+    landed_total: AtomicU64,
+    /// When the folder was last walked: not yet, until a first pass.
+    walked_at: Mutex<Option<Instant>>,
+    /// Looking at the room and keeping it are one step.
+    admitting: Mutex<()>,
     /// One pass at a time in this process.
     passing: tokio::sync::Mutex<()>,
     /// When a pass that freed nothing was last made.
@@ -183,7 +201,7 @@ pub(crate) struct Reserved<'a> {
 impl Reserved<'_> {
     /// The write was made: it is among what the folder holds from now.
     pub(crate) fn installed(self) {
-        self.budget.estimate.fetch_add(self.bytes, Ordering::SeqCst);
+        self.budget.landed(self.bytes);
     }
 }
 
@@ -209,6 +227,7 @@ struct Walked {
 #[derive(Debug)]
 struct Found {
     path: PathBuf,
+    len: u64,
     modified: SystemTime,
     inode: (u64, u64),
 }
@@ -252,10 +271,13 @@ fn walk(dir: &Path, skip: Option<&Path>) -> Walked {
             let kept = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| KEPT_NAMES.contains(&name) && here == dir);
+                .is_some_and(|name| {
+                    KEPT_NAMES.iter().any(|kept| name.starts_with(kept)) && here == dir
+                });
             if is_cache_entry(&path) && !kept {
                 walked.entries.push(Found {
                     path,
+                    len: meta.len(),
                     modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                     inode,
                 });
@@ -274,6 +296,9 @@ impl Budget {
             share_read: Mutex::new(Instant::now()),
             estimate: AtomicU64::new(0),
             reserved: AtomicU64::new(0),
+            landed_total: AtomicU64::new(0),
+            walked_at: Mutex::new(None),
+            admitting: Mutex::new(()),
             passing: tokio::sync::Mutex::new(()),
             nothing_to_evict: Mutex::new(None),
             reads: Mutex::default(),
@@ -309,16 +334,20 @@ impl Budget {
 
     /// What the walk found is what the folder holds, but for the installs
     /// made since it began, which it may not have seen.
-    fn walked(&self, total: u64, _landed_before: u64) {
-        self.estimate.store(total, Ordering::SeqCst);
+    fn walked(&self, total: u64, landed_before: u64) {
+        let since = self.landed_total().saturating_sub(landed_before);
+        self.estimate
+            .store(total.saturating_add(since), Ordering::SeqCst);
+        *self.walked_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 
     fn landed_total(&self) -> u64 {
-        0
+        self.landed_total.load(Ordering::SeqCst)
     }
 
     /// The bytes of the files of the folder taken since the last walk.
     pub(crate) fn landed(&self, bytes: u64) {
+        self.landed_total.fetch_add(bytes, Ordering::SeqCst);
         self.estimate.fetch_add(bytes, Ordering::SeqCst);
     }
 
@@ -330,9 +359,23 @@ impl Budget {
         }
     }
 
+    /// Whether `need` more bytes fit, by a walk that is not old: none has
+    /// been made when the node starts, whatever the folder holds, and the
+    /// others on the folder write meanwhile.
     fn fits(&self, need: u64) -> bool {
+        let walked = self
+            .walked_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < WALK_GOOD_FOR);
         let taken = self.estimate.load(Ordering::SeqCst) + self.reserved.load(Ordering::SeqCst);
-        taken.saturating_add(need) <= self.max()
+        walked && taken.saturating_add(need) <= self.max()
+    }
+
+    /// Room for `need`, if there is, kept for the writer in the same step.
+    fn reserve_if_fits(&self, need: u64) -> Option<Reserved<'_>> {
+        let _admitting = self.admitting.lock().unwrap_or_else(|e| e.into_inner());
+        self.fits(need).then(|| self.reserve(need))
     }
 
     fn skipped(&self) -> Option<Reserved<'_>> {
@@ -353,37 +396,53 @@ impl Budget {
         if need > self.max() {
             return self.skipped();
         }
-        if self.fits(need) {
-            return Some(self.reserve(need));
+        if let Some(reserved) = self.reserve_if_fits(need) {
+            return Some(reserved);
         }
-        let backed_off = self
-            .nothing_to_evict
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|at| at.elapsed() < NOTHING_TO_EVICT_FOR);
-        if backed_off {
+        if self.backed_off() {
             return self.skipped();
         }
         let _passing = self.passing.lock().await;
         // Another pass may have made the room while this waited.
-        if self.fits(need) {
-            return Some(self.reserve(need));
+        if let Some(reserved) = self.reserve_if_fits(need) {
+            return Some(reserved);
+        }
+        if self.backed_off() {
+            return self.skipped();
         }
         match self.pass(disk, need, own).await {
-            true => Some(self.reserve(need)),
+            true => match self.reserve_if_fits(need) {
+                Some(reserved) => Some(reserved),
+                // Others took what was made: this one has none.
+                None => self.skipped(),
+            },
             false => self.skipped(),
         }
+    }
+
+    fn back_off(&self) {
+        *self
+            .nothing_to_evict
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    fn backed_off(&self) -> bool {
+        self.nothing_to_evict
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < NOTHING_TO_EVICT_FOR)
     }
 
     /// After a write or a fetch that landed: if the folder is over its
     /// budget (what was held then could not be taken away, or another
     /// process wrote meanwhile), bring it back under.
     pub(crate) async fn settle(&self, disk: &Disk) {
-        if self.fits(0) {
+        if self.fits(0) || self.backed_off() {
             return;
         }
         let _passing = self.passing.lock().await;
-        if !self.fits(0) {
+        if !self.fits(0) && !self.backed_off() {
             self.pass(disk, 0, None).await;
         }
     }
@@ -395,6 +454,9 @@ impl Budget {
     async fn pass(&self, disk: &Disk, need: u64, own: Option<PathBuf>) -> bool {
         self.read_share();
         let Some(_locked) = self.other_processes_pass_ended(disk).await else {
+            // Another process has gone on passing for as long as this waits:
+            // writes do not queue behind it each for as long.
+            self.back_off();
             return false;
         };
         let landed_before = self.landed_total();
@@ -410,6 +472,10 @@ impl Budget {
             Ok(made) => made,
             Err(error) => {
                 tracing::warn!(%error, "the cache's folder was not walked to make room in it");
+                // The thread may yet end its walk: what is estimated stays
+                // as it was, and writes skip their copy until it is tried
+                // again.
+                self.back_off();
                 return false;
             }
         };
@@ -418,21 +484,23 @@ impl Budget {
         self.evictions.fetch_add(made.evicted, Ordering::SeqCst);
         self.evicted_bytes
             .fetch_add(made.evicted_bytes, Ordering::SeqCst);
-        let mut backoff = self
-            .nothing_to_evict
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match made.evicted == 0 && !made.fits {
-            true => {
-                *backoff = Some(Instant::now());
+        match made.fits {
+            false => {
+                self.back_off();
                 tracing::warn!(
                     budget = max,
                     held = made.total,
-                    "the cache is at its size limit with nothing that may be taken away: \
+                    evicted = made.evicted,
+                    "the cache is at its size limit with too little that may be taken away: \
                      files are not copied into it for a while"
                 );
             }
-            false => *backoff = None,
+            true => {
+                *self
+                    .nothing_to_evict
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None
+            }
         }
         made.fits
     }
@@ -534,6 +602,13 @@ fn make_room(
         _ => total.saturating_add(need) > max,
     };
     if !over {
+        return made;
+    }
+    // What cannot be taken away, and what is held that is not an entry: if
+    // that and the write do not fit, taking every entry away would still
+    // leave no room, and would only empty the cache.
+    let evictable: u64 = walked.entries.iter().map(|found| found.len).sum();
+    if total.saturating_sub(evictable).saturating_add(need) > max {
         return made;
     }
     let mut entries = walked.entries;
@@ -1156,6 +1231,30 @@ mod tests {
         assert!(
             error.contains("VELLEV_CACHE_DIR") && error.contains("locked"),
             "{error}"
+        );
+    }
+}
+
+/// Each file a search maps is held open under its lock for as long as the
+/// search holds it, so a node with many tenants needs many descriptors: the
+/// soft limit is raised to the hard one, which is what a process may do.
+/// The limit is logged either way; what is below the need is told by the
+/// error of a file that cannot be opened.
+pub(crate) fn raise_open_files_limit() {
+    #[cfg(unix)]
+    {
+        use nix::sys::resource::{getrlimit, setrlimit, Resource};
+        let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE) else {
+            return;
+        };
+        let wanted = hard.min(1 << 20);
+        let now = match soft < wanted && setrlimit(Resource::RLIMIT_NOFILE, wanted, hard).is_ok() {
+            true => wanted,
+            false => soft,
+        };
+        tracing::info!(
+            open_files = now,
+            "the cache holds a file open for each vectors file a search maps"
         );
     }
 }

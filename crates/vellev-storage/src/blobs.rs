@@ -2122,8 +2122,26 @@ impl CachedBlobs {
         if cfg!(not(unix)) {
             return Err("the cache's size limit is kept on Unix only".to_string());
         }
+        // A first start has no directory yet, and a share is of the disk it
+        // will be on.
+        std::fs::create_dir_all(&self.dir).map_err(|error| {
+            format!(
+                "the cache directory {} cannot be made: {error}",
+                self.dir.display()
+            )
+        })?;
         let bytes = max.resolve(&self.dir)?;
         crate::budget::locks_work_in(&self.dir)?;
+        crate::budget::raise_open_files_limit();
+        if let Some((_, size)) = disk_room(&self.dir) {
+            if bytes > size {
+                tracing::warn!(
+                    limit = bytes,
+                    disk = size,
+                    "the cache's size limit is more than its disk holds, and protects nothing"
+                );
+            }
+        }
         self.budget = Some(Arc::new(Budget::new(self.dir.clone(), max, bytes)));
         Ok(self)
     }
