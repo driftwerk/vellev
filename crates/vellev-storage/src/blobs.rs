@@ -1982,12 +1982,13 @@ impl Marks {
 
     /// The key marked, to be done before the store is asked.
     fn track(self: &Arc<Self>, key: &str) -> Tracked {
-        let mark = {
+        // The marks are the process's: see [`crate::account`].
+        let mark = crate::account::unbooked(|| {
             let mut entries = self.entries();
             let (mark, holders) = entries.entry(key.to_string()).or_default();
             *holders += 1;
             mark.clone()
-        };
+        });
         let seen = mark.state.load(Ordering::SeqCst) & COUNTED;
         Tracked {
             marks: self.clone(),
@@ -2053,13 +2054,15 @@ impl Tracked {
 
 impl Drop for Tracked {
     fn drop(&mut self) {
-        let mut entries = self.marks.entries();
-        if let Some((_, holders)) = entries.get_mut(&self.key) {
-            *holders -= 1;
-            if *holders == 0 {
-                entries.remove(&self.key);
+        crate::account::unbooked(|| {
+            let mut entries = self.marks.entries();
+            if let Some((_, holders)) = entries.get_mut(&self.key) {
+                *holders -= 1;
+                if *holders == 0 {
+                    entries.remove(&self.key);
+                }
             }
-        }
+        });
     }
 }
 
