@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vellev_core::{
-    Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
-    ObjectId, Property, TenantId,
+    Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, HttpApi,
+    NodeId, ObjectId, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{AnonBytes, HardLine, Node, NodeError, Settings, Tenant};
@@ -478,4 +478,137 @@ async fn a_write_is_reckoned_at_what_it_will_be_held_at() {
         let reckoned = acme.read(|state| state.bytes_to_be_held(std::slice::from_ref(&mutation)));
         assert!(reckoned > 256 * 4, "{reckoned} for {mutation:?}");
     }
+}
+
+/// A tenant that cannot be flushed, holding all that is held, does not stop
+/// the others at the line for writes.
+#[tokio::test]
+async fn at_the_line_a_failing_tenant_holding_all_that_is_held_stops_only_itself() {
+    let store = Store::new();
+    let measure: Arc<Measure> = Arc::default();
+    let node = node_on(store.clone(), |settings| {
+        settings.hard_line = Some(line(&measure));
+        settings.flush_backoff = Duration::from_millis(50);
+    });
+    let (broken, other) = (tenant(&node, "broken").await, tenant(&node, "other").await);
+    store.fail(&["broken"]);
+    measure.0.store(1_500_000, Ordering::SeqCst);
+    written(&broken, 0..10).await;
+    until("no flush ever failed", || node.flushing().failed > 0).await;
+    assert!(!offered(&broken, 10..20).await);
+    assert!(offered(&other, 0..10).await, "refused for another's rows");
+}
+
+/// Where tenants that cannot be flushed hold most of the bound, one that can
+/// is still flushed, and takes writes.
+#[tokio::test]
+async fn beside_failing_tenants_near_the_bound_a_healthy_one_is_still_flushed() {
+    let store = Store::new();
+    let node = node_on(store.clone(), |settings| {
+        settings.unflushed_bytes = Some(200 * 1024);
+        settings.flush_backoff = Duration::from_millis(50);
+    });
+    let healthy = tenant(&node, "healthy").await;
+    let mut broken = Vec::new();
+    for name in ["ta", "tb", "tc"] {
+        broken.push(tenant(&node, name).await);
+    }
+    store.fail(&["ta", "tb", "tc"]);
+    written(&healthy, 0..38).await;
+    for (at, tenant) in broken.iter().enumerate() {
+        let from = 100 * (at as u128 + 1);
+        written(tenant, from..from + 45).await;
+    }
+    until("two flushes never failed", || node.flushing().failed >= 2).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !offered(&healthy, 1000..1010).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the healthy tenant was refused for ever");
+}
+
+/// Writes waiting on a slow embedder hold no other tenant back, and are
+/// themselves bounded.
+#[tokio::test]
+async fn writes_waiting_on_a_slow_embedder_do_not_stop_the_others() {
+    // An endpoint that takes connections and answers none.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    tokio::spawn(async move {
+        let mut kept = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            kept.push(socket);
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let node = node_with(|settings| settings.unflushed_bytes = Some(200 * 1024));
+    let id = TenantId::new("slow").unwrap();
+    node.create_tenant(&id).await.unwrap();
+    let slow = node.tenant(&id).await.unwrap();
+    let Mutation::CreateCollection(mut collection) = notes() else {
+        unreachable!()
+    };
+    collection.embedding.provider = EmbeddingProvider::Http {
+        url,
+        api: HttpApi::Tei,
+    };
+    slow.write(vec![Mutation::CreateCollection(collection)])
+        .await
+        .unwrap();
+    let unembedded = |rows: std::ops::Range<u128>| {
+        rows.map(|n| match note(n) {
+            Mutation::Upsert {
+                collection,
+                id,
+                properties,
+                ..
+            } => Mutation::Upsert {
+                collection,
+                id,
+                properties,
+                vector: None,
+                only_if_version: None,
+            },
+            _ => unreachable!(),
+        })
+        .collect::<Vec<_>>()
+    };
+    let waiting = tokio::spawn({
+        let (slow, rows) = (slow.clone(), unembedded(0..160));
+        async move { slow.write(rows).await }
+    });
+    until("the embedder was never asked", || {
+        asked.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let other = tenant(&node, "other").await;
+    assert!(offered(&other, 0..10).await, "refused for another's wait");
+    let more = tokio::time::timeout(Duration::from_secs(5), slow.write(unembedded(200..210))).await;
+    assert!(
+        matches!(more, Ok(Err(NodeError::Full { .. }))),
+        "waiting writes are not bounded: {more:?}"
+    );
+    waiting.abort();
+}
+
+/// Writes one at a time are taken at the line for writes, and none at the
+/// hard line, with nothing held or not.
+#[tokio::test]
+async fn at_the_hard_line_nothing_is_taken() {
+    let measure: Arc<Measure> = Arc::default();
+    measure.0.store(1_999_999, Ordering::SeqCst);
+    let node = node_with(|settings| settings.hard_line = Some(line(&measure)));
+    let acme = tenant(&node, "acme").await;
+    written(&acme, 0..10).await;
+    until("the write taken was never flushed", || {
+        acme.read(State::unflushed) == 0
+    })
+    .await;
+    measure.0.store(2_000_000, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!offered(&acme, 10..20).await, "taken at the hard line");
 }
