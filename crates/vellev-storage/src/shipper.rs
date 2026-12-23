@@ -372,6 +372,50 @@ pub struct Shipper {
     inline_most: usize,
 }
 
+/// The position of the least link of `timeline` after `after`, if any, as
+/// `backup` lists from there: a file that is not a link's key is passed over.
+/// A store that lists in key order is read a page at a time from the last
+/// key; one that does not, in one request for all after `after`, whose least
+/// is taken. The shipper's lookup of what is past a position, as a function
+/// so that whoever else must find the links of a timeline (a prune, DW-668)
+/// finds them by the same rule.
+pub(crate) async fn link_after(
+    backup: &dyn Blobs,
+    timeline: &Timeline,
+    links: &str,
+    after: LogPosition,
+) -> Result<Option<LogPosition>> {
+    const PAGE: usize = 16;
+    let ordered = backup.lists_from_in_key_order();
+    let limit = if ordered { PAGE } else { usize::MAX };
+    let mut cursor = timeline.link(after);
+    loop {
+        let listed = backup.list_from(links, &cursor, limit).await?;
+        let least = listed
+            .iter()
+            .filter_map(|file| {
+                let position = file
+                    .key
+                    .strip_prefix(links)
+                    .and_then(|name| name.strip_suffix(".link"))
+                    .filter(|digits| {
+                        digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .and_then(|digits| digits.parse().ok())
+                    .map(LogPosition)?;
+                (timeline.link(position) == file.key).then_some(position)
+            })
+            .min();
+        if least.is_some() {
+            return Ok(least);
+        }
+        match listed.last() {
+            Some(last) if ordered && listed.len() == PAGE => cursor = last.key.clone(),
+            _ => return Ok(None),
+        }
+    }
+}
+
 impl Shipper {
     /// The shipper of the partition `key`, of the tenant of `lineage`, in
     /// the cluster `cluster`, from `primary` to `backup`.
@@ -1015,35 +1059,7 @@ impl Shipper {
         links: &str,
         after: LogPosition,
     ) -> Result<Option<LogPosition>> {
-        const PAGE: usize = 16;
-        let ordered = self.backup.lists_from_in_key_order();
-        let limit = if ordered { PAGE } else { usize::MAX };
-        let mut cursor = timeline.link(after);
-        loop {
-            let listed = self.backup.list_from(links, &cursor, limit).await?;
-            let least = listed
-                .iter()
-                .filter_map(|file| {
-                    let position = file
-                        .key
-                        .strip_prefix(links)
-                        .and_then(|name| name.strip_suffix(".link"))
-                        .filter(|digits| {
-                            digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit())
-                        })
-                        .and_then(|digits| digits.parse().ok())
-                        .map(LogPosition)?;
-                    (timeline.link(position) == file.key).then_some(position)
-                })
-                .min();
-            if least.is_some() {
-                return Ok(least);
-            }
-            match listed.last() {
-                Some(last) if ordered && listed.len() == PAGE => cursor = last.key.clone(),
-                _ => return Ok(None),
-            }
-        }
+        link_after(&*self.backup, timeline, links, after).await
     }
 
     /// Ship the commit of `row`, made on `last`, or at the run's base if
