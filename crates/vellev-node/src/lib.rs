@@ -951,6 +951,8 @@ pub(crate) enum Target {
         backup: uuid::Uuid,
         with_keys: bool,
     },
+    /// A point of what was shipped to the backup store.
+    Shipped(backing::ShippedPoint),
 }
 
 impl Asking {
@@ -969,6 +971,16 @@ impl Asking {
             Target::Backup(id) => {
                 digest.update(b"backup");
                 digest.update(id.as_bytes());
+            }
+            Target::Shipped(backing::ShippedPoint::Latest) => digest.update(b"shipped-latest"),
+            Target::Shipped(backing::ShippedPoint::Position(position)) => {
+                digest.update(b"shipped-position");
+                digest.update(position.0.to_be_bytes());
+            }
+            Target::Shipped(backing::ShippedPoint::At(at)) => {
+                digest.update(b"shipped-at");
+                digest.update(at.timestamp().to_be_bytes());
+                digest.update(at.timestamp_subsec_nanos().to_be_bytes());
             }
             Target::Adopt { backup, with_keys } => {
                 digest.update(b"adopt");

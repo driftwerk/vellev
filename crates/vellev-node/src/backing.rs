@@ -112,6 +112,8 @@ use vellev_storage::coordinator::{
     Adoption, BackupAges, Coordinator, CoordinatorError, Generation, Identity, LogPosition,
     ManifestRef, PartitionKey, Restored, MAX_BACKUP_HOLD,
 };
+use vellev_storage::link::Timeline;
+use vellev_storage::restore_shipped::assemble;
 pub use vellev_storage::restore_shipped::Point as ShippedPoint;
 use vellev_storage::{StorageError, Transfers};
 
@@ -362,13 +364,104 @@ impl Node {
 
     /// Put `tenant` back as it stood at `point` of what was shipped to the
     /// backup store, as a new commit, for `request`.
+    ///
+    /// The point is found among what the cluster shipped of the tenant's
+    /// current incarnation, and the restore made as one from a backup is,
+    /// under the backup claim: its files are read by the keys they had,
+    /// each against the sum shipped, and copied in under keys of the
+    /// restore's own. Asked for the latest, it goes to the newest position
+    /// whose history is unbroken, and says what was shipped beyond it.
+    /// The request made again is answered as it was, as for
+    /// [`Self::restore`].
     pub async fn restore_shipped(
         &self,
-        _tenant: &TenantId,
-        _point: ShippedPoint,
-        _request: RequestId,
+        tenant: &TenantId,
+        point: ShippedPoint,
+        request: RequestId,
     ) -> Result<ShippedRestored> {
-        Err(NodeError::NoBackups)
+        let store = self.0.backup_store()?;
+        let asking = Asking::of(request, Target::Shipped(point));
+        let known = self.0.known(tenant).await?;
+        let (_, owner) = known.ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
+        let coordinator = self.0.coordinator.as_ref();
+        if let Some(recorded) = asking.recorded(coordinator, tenant).await? {
+            return Ok(ShippedRestored {
+                restored: recorded,
+                newest_shipped: None,
+            });
+        }
+        let newest = Arc::new(std::sync::Mutex::new(None));
+        let restored = self
+            .restoring(tenant, asking, |node, opened| {
+                let (store, owner, newest) = (store.clone(), owner.clone(), newest.clone());
+                async move {
+                    let tenant = opened.id();
+                    let claim = node.0.claim(tenant, None).await?;
+                    let claim = claim.ok_or_else(|| NodeError::BackingUp(tenant.clone()))?;
+                    let restored = node
+                        .restored_shipped(&store, &owner, &opened, point, asking, &claim, &newest)
+                        .await;
+                    claim.let_go(false).await;
+                    restored
+                }
+            })
+            .await?;
+        let newest_shipped = *newest.lock().expect("newest lock");
+        Ok(ShippedRestored {
+            restored,
+            newest_shipped,
+        })
+    }
+
+    /// The restore of [`Self::restore_shipped`] into `opened`, under `claim`.
+    #[allow(clippy::too_many_arguments)]
+    async fn restored_shipped(
+        &self,
+        store: &Arc<dyn Blobs>,
+        owner: &Owner,
+        opened: &Tenant,
+        point: ShippedPoint,
+        asking: Asking,
+        claim: &Claim,
+        newest: &std::sync::Mutex<Option<LogPosition>>,
+    ) -> Result<Restored> {
+        let tenant = &owner.tenant;
+        let incarnation = opened.work.writer.partition().incarnation();
+        let timeline = Timeline {
+            tenant: tenant.clone(),
+            lineage: owner.lineage,
+            cluster: owner.cluster,
+            incarnation,
+            partition: vellev_core::Partition::DEFAULT,
+        };
+        let told = |error: StorageError| match claimed(error) {
+            NodeError::Storage(error) => opened.work.told(error),
+            lost => lost,
+        };
+        let assembled = claim
+            .during(async { assemble(store, &timeline, point).await.map_err(told) })
+            .await?;
+        *newest.lock().expect("newest lock") = Some(assembled.newest_shipped);
+        let restore = asking.to(assembled.position, assembled.committed_at);
+        let preparing = opened.work.writer.restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore.clone(),
+            None,
+            claim,
+        );
+        let prepared = claim
+            .during(async { preparing.await.map_err(told) })
+            .await?;
+        claim.still()?;
+        let position = prepared.commit().await.map_err(told)?;
+        let restored = Restored {
+            restore,
+            incarnation,
+            position,
+        };
+        tracing::info!(%tenant, ?restored, reached = ?assembled.position, "restored from what was shipped");
+        Ok(restored)
     }
 
     /// Take up again a tenant this cluster has lost, as backup `id` kept
@@ -641,6 +734,12 @@ impl Inner {
     /// The backup store, each request to it given up after as long as a
     /// request to object storage may take: the bound a claim's margin is
     /// checked against is the one the node keeps to.
+    pub(crate) fn backup_store(&self) -> Result<Arc<dyn Blobs>> {
+        let within = self.settings.request_bounds.store;
+        let inner = self.settings.backups.clone().ok_or(NodeError::NoBackups)?;
+        Ok(Arc::new(Within::new(inner, within)))
+    }
+
     pub(crate) fn backups(&self) -> Result<Backups> {
         self.backups_through(|store| store)
     }
