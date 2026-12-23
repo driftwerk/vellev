@@ -70,6 +70,10 @@ pub struct Settings {
     /// How long a local model goes unused before it is let go, to be
     /// loaded again when next asked for. No less than a second.
     pub local_model_idle: Duration,
+    /// The threads a local model runs on at most, if fewer than all but
+    /// one of the node's cores: embedding then leaves more of the cores to
+    /// searches. Unset, a model takes all the cores but one.
+    pub local_threads: Option<usize>,
     /// The node's own local model. A collection names the model it embeds
     /// with, and this is always one it may name.
     /// One of the places a node has for loaded models is kept for it,
@@ -98,6 +102,7 @@ impl Default for Settings {
             documents_within: DOCUMENTS_WITHIN,
             local_models: LOCAL_MODELS,
             local_model_idle: LOCAL_MODEL_IDLE,
+            local_threads: None,
             local_model: Some(DEFAULT_LOCAL_MODEL.to_string()),
             local_models_allowed: Vec::new(),
             bedrock_regions: Vec::new(),
@@ -223,6 +228,7 @@ impl std::fmt::Debug for Settings {
             .field("documents_within", &self.documents_within)
             .field("local_models", &self.local_models)
             .field("local_model_idle", &self.local_model_idle)
+            .field("local_threads", &self.local_threads)
             .field("local_model", &self.local_model)
             .field("local_models_allowed", &self.local_models_allowed)
             .field("bedrock_regions", &self.bedrock_regions)
@@ -738,6 +744,7 @@ impl Embedders {
             model,
             cache,
             self.room.clone(),
+            self.settings.local_threads,
         )?))
     }
 
