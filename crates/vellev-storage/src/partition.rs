@@ -4221,11 +4221,12 @@ impl Writer {
             &self.merge_place,
             bytes,
         );
-        // A restore seen as it waits ends the wait and gives up its place,
-        // so that nothing behind it waits for bytes it will not use.
+        // Under an allowance, a restore seen as it waits ends the wait and
+        // gives up its place, so that nothing behind it waits for bytes it
+        // will not use.
         let turn = tokio::select! {
             biased;
-            () = self.restore_seen() => {
+            () = self.restore_seen(), if self.merge_builds.limited() => {
                 lock(&self.merge_place).take();
                 None
             }
