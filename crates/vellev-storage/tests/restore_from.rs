@@ -1993,6 +1993,7 @@ async fn a_link_lists_every_checkpoint_file_a_flush_a_merge_and_a_restore_name()
                 before: None,
                 files,
                 body: Body::Spilled,
+                gap: None,
             };
             let at = Timeline::of(&header).link(header.position);
             let read = link::decode(&at, &link::encode(&header, None).unwrap());
