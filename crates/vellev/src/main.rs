@@ -360,7 +360,7 @@ async fn main() -> Result<ExitCode> {
                 // and is refused and left open.
                 let inherited = unsafe { vellev::inherited::Inherited::from_descriptor(fd) }?;
                 inherited.apply(&mut config)?;
-                config.database_url = database_url::alone(&config.database_url, |name| {
+                database_url::alone(&mut config.database_url, |name| {
                     std::env::var_os(name).is_some()
                 })?;
             }

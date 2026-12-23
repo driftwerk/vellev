@@ -10,6 +10,7 @@ use std::borrow::Cow;
 
 use eyre::{bail, eyre, Result};
 use url::Url;
+use zeroize::Zeroize;
 
 /// The query parameters sqlx reads: those of its `parse_from_url`, and
 /// `options[name]`.
@@ -147,25 +148,36 @@ pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
     Ok(Cow::Owned(parsed.into()))
 }
 
-/// `url`, handed over on a pipe, made the whole of how Postgres is reached:
+/// Makes `url`, handed over on a pipe, all that the driver goes by:
 /// refused while a `PG*` variable the driver reads is set (`set` says which
 /// are), and, having no password, given an empty one, so that none is looked
-/// for in `~/.pgpass`.
-pub fn alone(url: &str, set: impl Fn(&str) -> bool) -> Result<String> {
+/// for in `~/.pgpass`. A `url` replaced is wiped, as is the parsed copy.
+pub fn alone(url: &mut String, set: impl Fn(&str) -> bool) -> Result<()> {
     if let Some(name) = VARIABLES.iter().find(|name| set(name)) {
         bail!(
             "{name} is set; with --secrets-fd the database is reached by \
              VELLEV_DATABASE_URL alone, so unset it"
         );
     }
-    let mut parsed = Url::parse(url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
+    let parsed = Url::parse(url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
     let has_password =
         parsed.password().is_some() || parsed.query_pairs().any(|(name, _)| name == "password");
+    let query = parsed.query().is_some();
+    String::from(parsed).zeroize();
     if has_password {
-        return Ok(url.to_owned());
+        return Ok(());
     }
-    parsed.query_pairs_mut().append_pair("password", "");
-    Ok(parsed.into())
+    // Written here into room made for it, as the parser's buffer, growing,
+    // would free a copy unwiped. What the parser trims off the end goes
+    // first, and a fragment stays last.
+    let given = url.trim_end_matches(|c: char| c <= ' ');
+    let (before, fragment) = given.split_at(given.find('#').unwrap_or(given.len()));
+    let parameter = if query { "&password=" } else { "?password=" };
+    let mut with = String::with_capacity(given.len() + parameter.len());
+    with.extend([before, parameter, fragment]);
+    url.zeroize();
+    *url = with;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -213,18 +225,23 @@ mod tests {
         }
     }
 
+    fn made_alone(url: &str) -> String {
+        let mut url = url.to_owned();
+        alone(&mut url, |_| false).unwrap();
+        url
+    }
+
     #[test]
     fn a_url_alone_keeps_its_password_and_is_given_an_empty_one_without() {
-        let none = |_: &str| false;
         for url in ["postgres://u:p@h/db", "postgres://u@h/db?password=p"] {
-            assert_eq!(alone(url, none).unwrap(), url);
+            assert_eq!(made_alone(url), url);
         }
         assert_eq!(
-            alone("postgres://u@h/db", none).unwrap(),
+            made_alone("postgres://u@h/db"),
             "postgres://u@h/db?password="
         );
         assert_eq!(
-            alone("postgres://u@h/db?sslmode=disable", none).unwrap(),
+            made_alone("postgres://u@h/db?sslmode=disable"),
             "postgres://u@h/db?sslmode=disable&password="
         );
     }
@@ -232,7 +249,8 @@ mod tests {
     #[test]
     fn a_url_is_not_alone_beside_a_variable_sqlx_reads() {
         for name in VARIABLES {
-            let refused = alone("postgres://u:p@h/db", |set| set == name).unwrap_err();
+            let mut url = String::from("postgres://u:p@h/db");
+            let refused = alone(&mut url, |set| set == name).unwrap_err();
             assert!(refused.to_string().starts_with(&format!("{name} is set")));
         }
     }

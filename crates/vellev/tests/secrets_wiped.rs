@@ -9,6 +9,7 @@ use std::os::fd::{AsRawFd, IntoRawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use vellev::inherited::Inherited;
+use zeroize::Zeroize;
 
 /// In every made-up secret below.
 const MARK: &[u8] = b"wiped-fixture";
@@ -88,4 +89,24 @@ fn nothing_is_freed_still_holding_a_secret() {
     ] {
         assert_eq!(freed_reading(payload, taken), 0, "{payload}");
     }
+    for url in [
+        "postgres://u:wiped-fixture@h/db",
+        "postgres://wiped-fixture@h/db",
+    ] {
+        assert_eq!(freed_making_the_url_stand_alone(url), 0, "{url}");
+    }
+}
+
+/// Nor is the URL handed over freed unwiped where it is made to stand alone,
+/// with a password or without one. Run by the test above, as this binary
+/// watches one thing at a time.
+fn freed_making_the_url_stand_alone(url: &str) -> usize {
+    let mut url = url.to_owned();
+    FREED_WITH_A_SECRET.store(0, Ordering::SeqCst);
+    WATCHING.store(true, Ordering::SeqCst);
+    vellev::database_url::alone(&mut url, |_| false).unwrap();
+    url.zeroize();
+    drop(url);
+    WATCHING.store(false, Ordering::SeqCst);
+    FREED_WITH_A_SECRET.load(Ordering::SeqCst)
 }
