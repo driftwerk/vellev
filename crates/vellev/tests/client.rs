@@ -177,6 +177,11 @@ async fn the_whole_api_is_reached_through_the_client() {
     );
     assert_eq!(notes.schema().await.unwrap(), Some(schema()));
     assert_eq!(acme.collections().await.unwrap(), [schema()]);
+    // Its identity is there to read, and the same listed.
+    let identity = acme.collection_identity(&schema().name).await.unwrap();
+    let identity = identity.expect("a node of this release says one");
+    let listed = acme.collections_described().await.unwrap();
+    assert_eq!(listed[0].identity.as_deref(), Some(identity.as_str()));
     let reviewed: Property =
         serde_json::from_value(json!({ "name": "reviewed", "data_type": "bool" })).unwrap();
     notes.add_property(&reviewed).await.unwrap();
@@ -1019,6 +1024,17 @@ mod releasing {
 
         async fn oldest(&self) -> Result<Option<Versions>> {
             self.inner.oldest().await
+        }
+
+        async fn older_node(
+            &self,
+
+            protocol: u16,
+
+            seen_within: std::time::Duration,
+        ) -> vellev_storage::coordinator::Result<Option<vellev_storage::coordinator::OlderNode>>
+        {
+            self.inner.older_node(protocol, seen_within).await
         }
 
         async fn format(&self) -> Result<u16> {

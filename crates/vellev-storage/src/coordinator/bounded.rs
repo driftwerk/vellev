@@ -11,8 +11,8 @@ use crate::failures::{CoordinatorFault, CoordinatorOp, Failures};
 use super::{
     Acquired, Adoption, Cleaned, ClusterId, Commit, Committed, Coordinator, CoordinatorError,
     Forgotten, Generation, Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef,
-    PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, ShipBase,
-    Shipping, TenantKey, Unshipped, Versions,
+    OlderNode, PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result,
+    ShipBase, Shipping, TenantKey, Unshipped, Versions,
 };
 
 /// A coordinator whose every call is given up once it has gone unanswered
@@ -251,6 +251,14 @@ impl Coordinator for Bounded {
     async fn depart(&self, node: &NodeId) -> Result<()> {
         self.bounded(CoordinatorOp::Other, self.inner.depart(node))
             .await
+    }
+
+    async fn older_node(&self, protocol: u16, seen_within: Duration) -> Result<Option<OlderNode>> {
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.older_node(protocol, seen_within),
+        )
+        .await
     }
 
     async fn oldest(&self) -> Result<Option<Versions>> {

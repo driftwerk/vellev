@@ -55,7 +55,14 @@ pub use reading::{Freshness, Reader, Sighting};
 /// sends on to another may hold. A release that lets requests hold
 /// something new raises it, and a node only sends that on once every node
 /// announces the new one.
-pub const PROTOCOL: u16 = 1;
+///
+/// 2: a restore is counted by the coordinator, so that what a collection
+/// holds is told from what it held before one (DW-672). A node of a
+/// release that speaks 1 does not count the restores it makes, so none is
+/// made while one runs (see `NodeError::OlderNode`); the protocol is what
+/// a node announces anew each time it does, which a rollback to the
+/// release before restores to 1 as at the first.
+pub const PROTOCOL: u16 = 2;
 
 /// A key nothing is kept under, asked for to tell that object storage
 /// answers: that it is missing is the answer.
@@ -527,6 +534,14 @@ pub enum NodeError {
     UnknownTenant(TenantId),
     #[error("tenant {tenant} is written by {holder}")]
     Elsewhere { tenant: TenantId, holder: NodeId },
+    #[error(
+        "no restore is made while node {node}, of a release that does not count restores, \
+         runs: it was last heard from at {seen_at}; stop it or upgrade it, and ask again"
+    )]
+    OlderNode {
+        node: NodeId,
+        seen_at: chrono::DateTime<chrono::Utc>,
+    },
     #[error("the node is stopping")]
     Stopped,
     #[error("the node is looking up too many keys at once")]
@@ -2560,6 +2575,32 @@ impl Node {
         }
     }
 
+    /// Refuse while a node that announced an older protocol than this
+    /// one's has been heard from within a few announces, as a restore
+    /// must: it would not count a restore it made, and a collection would
+    /// go back under an identity that says it did not. A node not heard
+    /// from for that long has stopped, though its row stays a day: it
+    /// blocks nothing. A restore asked of a node that does not hold the
+    /// tenant is asked here too, before it is sent on: the holder may be
+    /// the node of the release before, which would make it uncounted.
+    pub async fn no_older_node_runs(&self) -> Result<()> {
+        let heard_within = self.0.settings.lease.max(Duration::from_secs(10));
+        match self
+            .0
+            .coordinator
+            .older_node(PROTOCOL, heard_within)
+            .await?
+        {
+            None => Ok(()),
+            Some(older) => Err(NodeError::OlderNode {
+                node: older.node,
+                seen_at: older.seen_at,
+            }),
+        }
+    }
+}
+
+impl Node {
     /// What this node reads.
     pub fn versions(&self) -> Versions {
         Versions {
@@ -2983,6 +3024,11 @@ impl Node {
         for _ in 0..=RESTORE_WAITS {
             let opened = self.tenant(tenant).await?;
             let made = work(self.clone(), opened.clone());
+            let node = self.clone();
+            let made = async move {
+                node.no_older_node_runs().await?;
+                made.await
+            };
             if let Some(restored) = opened.restoring(&self.0.coordinator, asking, made).await? {
                 return Ok(restored);
             }

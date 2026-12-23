@@ -741,3 +741,38 @@ async fn dead_rows_are_what_the_live_map_leaves_after_a_restore_and_a_reload() {
     let follower = cluster.open().await;
     assert!(follower.partition().read(State::dead_rows_agree));
 }
+
+/// DW-672: the content of a partition carries the count of restores it has
+/// had, as the coordinator counted them with the head, the same for the
+/// writer that made one, a follower that was open, and one opened after.
+#[tokio::test]
+async fn every_copy_of_a_partition_carries_the_restores_it_has_had() {
+    let cluster = Cluster::new().await;
+    let writer = writer(&cluster).await;
+    let (head, position) = history(&cluster, &writer).await;
+    let follower = cluster.open().await;
+    let epoch = |partition: &vellev_storage::Partition| partition.read(State::epoch);
+    assert_eq!(epoch(writer.partition()).restores, 0);
+    assert_eq!(epoch(follower.partition()).restores, 0);
+
+    writer.restore(Some(&head), position).await.unwrap();
+    assert_eq!(epoch(writer.partition()).restores, 1, "the writer");
+    assert_eq!(epoch(writer.partition()), cluster.committed().await.epoch);
+    follower.catch_up(&cluster.committed().await).await.unwrap();
+    assert_eq!(epoch(follower.partition()).restores, 1, "a follower open");
+    assert_eq!(
+        epoch(cluster.open().await.partition()).restores,
+        1,
+        "one opened"
+    );
+
+    // Writes after it count nothing; a second restore is a second.
+    writer.commit(vec![upsert("notes", 5, 5)]).await.unwrap();
+    follower.catch_up(&cluster.committed().await).await.unwrap();
+    assert_eq!(epoch(follower.partition()).restores, 1);
+    let (head, position) = now(&cluster).await;
+    writer.restore(Some(&head), position).await.unwrap();
+    assert_eq!(epoch(writer.partition()).restores, 2);
+    follower.catch_up(&cluster.committed().await).await.unwrap();
+    assert_eq!(epoch(follower.partition()), cluster.committed().await.epoch);
+}
