@@ -285,6 +285,23 @@ impl Timeline {
         format!("{}links/{:020}.link", self.prefix(), position.0)
     }
 
+    /// Where the declaration is that every checkpoint link of the timeline
+    /// has a marker (DW-668 retention, [`Self::marker`]): put once, before
+    /// the timeline's first link, and only by a shipper that finds the
+    /// timeline holding no link at all. It says what it declares and a
+    /// position no link is below: see [`markers_declared`].
+    pub fn markers(&self) -> String {
+        format!("{}markers", self.prefix())
+    }
+
+    /// Where the marker of the checkpoint link at `position` is: put before
+    /// the link is, so that every checkpoint link a shipper that writes
+    /// markers has made has one. A directory of its own, so that listing it
+    /// lists the checkpoints and no log. Readers of the links never list it.
+    pub fn marker(&self, position: LogPosition) -> String {
+        format!("{}manifests/{:020}", self.prefix(), position.0)
+    }
+
     /// Where the checkpoint file under `key` in the primary is copied to.
     pub fn file(&self, key: &str) -> String {
         format!("{}files/{key}", self.prefix())
@@ -294,6 +311,28 @@ impl Timeline {
     pub fn frame(&self, key: &str) -> String {
         format!("{}frames/{key}", self.prefix())
     }
+}
+
+/// What a timeline's `markers` object holds, which says the marker format
+/// it declares and a position **no link is below**: where the timeline's
+/// first link was about to be put, which a stall before it, then a re-base
+/// to another checkpoint, can leave lower than the link that is first (it is
+/// put once). Whoever reads it takes `first` as a lower bound, never as the
+/// first link. Text, never empty, so that no store is asked for a file of no
+/// bytes.
+///
+/// The declaration only excludes a timeline begun by code that wrote no
+/// markers: a shipper that does not write them can still put links after
+/// it, so that every checkpoint link has a marker is for whoever clears the
+/// log to verify, not to take from this.
+pub fn markers_declared(first: LogPosition) -> Bytes {
+    Bytes::from(format!("vellev-markers 1\nfirst {:020}\n", first.0))
+}
+
+/// What a checkpoint link's marker holds: the position, as its key has it.
+/// Never empty, for the same reason.
+pub fn marker_body(position: LogPosition) -> Bytes {
+    Bytes::from(format!("{:020}", position.0))
 }
 
 /// The most a link with its frame inline may be in a store that creates

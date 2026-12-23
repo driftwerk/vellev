@@ -29,7 +29,11 @@
 //!    (and, for a log, made on the row before), its header made from the
 //!    row (its time, by the database's clock) and the key (its
 //!    generation); a checkpoint's files first, each copied to the backup
-//!    store and summed on the way, and only then its link (I3);
+//!    store and summed on the way, and only then its link (I3); a
+//!    checkpoint's marker (`manifests/{position}`) goes just before its
+//!    link, and a timeline that holds no link yet is declared (`markers`),
+//!    so that the log can later be cleared knowing every checkpoint
+//!    (DW-668 retention, design §13 to §16);
 //! 5. creates each link once (`put_new`): a link already there of the same
 //!    commit, every field but `body` equal, is shipped; at the run's own
 //!    base, one that differs only in `before`, its own `None`, is too
@@ -367,9 +371,26 @@ pub struct Shipper {
     /// looked for again, so the backup store's pruning must stay below the
     /// files of the newest checkpoint shipped.
     copied: Arc<Mutex<std::collections::HashMap<String, Needed>>>,
+    /// The position the run was last known to have shipped to by this
+    /// shipper, by what it noted: the cache above is trusted only while the
+    /// run is where this shipper left it. Past that, another shipper has
+    /// shipped (a handover, A then B then A), and what it copied or what was
+    /// cleared since is not known, so the cache is dropped and each file is
+    /// copied once more (DW-668 retention).
+    copied_through: Arc<Mutex<Option<LogPosition>>>,
     /// The most a link with its frame inline may be: see
     /// [`Self::inlining_at_most`].
     inline_most: usize,
+}
+
+/// What the ask for the newest link below a position found.
+#[derive(Debug)]
+struct Looked {
+    /// The position of the newest link below.
+    newest: Option<LogPosition>,
+    /// Whether the timeline holds no link at all: false where that is not
+    /// known.
+    no_link_at_all: bool,
 }
 
 impl Shipper {
@@ -392,6 +413,7 @@ impl Shipper {
             cluster,
             checked: Arc::new(Mutex::new(None)),
             copied: Arc::new(Mutex::new(Default::default())),
+            copied_through: Arc::new(Mutex::new(None)),
             inline_most: link::INLINE_MOST,
         }
     }
@@ -739,6 +761,7 @@ impl Shipper {
                 Err(stall) => return self.stall(incarnation, &base, seen, None, stall).await,
             },
         };
+        self.forget_stale_copies(shipping.shipped);
         // After what the run had shipped as this batch read it, in one step
         // with the run: refused if it has shipped since, or been re-based,
         // as rows after `seen` may be forgotten since (a stale shipper,
@@ -776,6 +799,53 @@ impl Shipper {
             through,
             stalled: None,
         })
+    }
+
+    /// Drop the copied files if the run has shipped to a position this
+    /// shipper did not note: another shipper shipped since, and the backup
+    /// store may have been cleared of files this one remembers copying.
+    fn forget_stale_copies(&self, shipped: Option<LogPosition>) {
+        let mut through = self.copied_through.lock().expect("never poisoned");
+        if *through != shipped {
+            self.copied
+                .lock()
+                .expect("the copied files are never held across a panic")
+                .clear();
+            *through = shipped;
+        }
+    }
+
+    /// Declare that the timeline's checkpoint links have markers: put once
+    /// (`put_new`), by a shipper that has found the timeline holding no link
+    /// at all, so that a timeline that has links from code that wrote no
+    /// markers is never declared. The ask that found none and this put are
+    /// two requests, and a shipper that writes no markers can put the first
+    /// link between them: the declaration only excludes a timeline begun so,
+    /// and says so (`link::markers_declared`). Put ahead of the timeline's
+    /// first link, at `first`.
+    ///
+    /// A store that cannot create only once is the same stall as for the
+    /// link, as this put comes first and would otherwise fail every batch
+    /// as an error, uncounted. `AlreadyThere` is taken as declared without a
+    /// read: a false one (the put_new docs) leaves the timeline undeclared,
+    /// which is never cleared, the safe way.
+    async fn declare_markers(
+        &self,
+        timeline: &Timeline,
+        first: LogPosition,
+    ) -> Result<std::result::Result<(), Stall>> {
+        match self
+            .backup
+            .put_new(&timeline.markers(), link::markers_declared(first))
+            .await
+        {
+            Ok(Created::Written | Created::AlreadyThere) => Ok(Ok(())),
+            Err(StorageError::NotCreated { reason, .. }) => Ok(Err(Stall::NotCreated {
+                position: first,
+                why: reason,
+            })),
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether the backup store holds anything of `timeline` past the
@@ -852,6 +922,7 @@ impl Shipper {
             self.coordinator
                 .note_shipped(&self.key, incarnation, base.position, position)
                 .await?;
+            *self.copied_through.lock().expect("never poisoned") = Some(position);
             // The cap follows (PR 6), so that what is shipped is cleaned.
             self.coordinator
                 .raise_ship_cap(&self.key, incarnation, base.position, position)
@@ -918,21 +989,26 @@ impl Shipper {
     /// A listing that fails is the batch's error, to be shipped on from by
     /// the next, and a store that cannot list is a stall: neither is read
     /// as there being nothing below.
+    ///
+    /// And whether the timeline holds no link at all, as the ask that finds
+    /// what is below says (see `Self::looked_below`).
     async fn gap_below(
         &self,
         timeline: &Timeline,
         position: LogPosition,
-    ) -> Result<std::result::Result<Option<Gap>, Stall>> {
-        let newest = match self.newest_link_below(timeline, position).await {
-            Ok(newest) => newest,
+    ) -> Result<std::result::Result<(Option<Gap>, bool), Stall>> {
+        let looked = match self.looked_below(timeline, position).await {
+            Ok(looked) => looked,
             Err(StorageError::NotListed { reason, .. }) => {
                 return Ok(Err(Stall::NotListed { why: reason }))
             }
             Err(error) => return Err(error),
         };
-        Ok(Ok(newest
+        let gap = looked
+            .newest
             .map(|after| Gap { after })
-            .filter(|gap| gap.lost(position).is_some())))
+            .filter(|gap| gap.lost(position).is_some());
+        Ok(Ok((gap, looked.no_link_at_all)))
     }
 
     /// The position of the newest link of `timeline` below `position`, if
@@ -951,6 +1027,14 @@ impl Shipper {
         timeline: &Timeline,
         position: LogPosition,
     ) -> Result<Option<LogPosition>> {
+        Ok(self.looked_below(timeline, position).await?.newest)
+    }
+
+    /// [`Self::newest_link_below`], and whether the timeline holds no link
+    /// at all, which the first ask of it (the first link after position 0)
+    /// says at no further cost. Not known, so not said, for a position at
+    /// or below 1, where nothing is asked.
+    async fn looked_below(&self, timeline: &Timeline, position: LogPosition) -> Result<Looked> {
         let links = format!("{}links/", timeline.prefix());
         // The first link after `at`, if it is below `position`.
         let first_below = |at: u64| {
@@ -961,10 +1045,18 @@ impl Shipper {
             }
         };
         if position.0 <= 1 {
-            return Ok(None);
+            return Ok(Looked {
+                newest: None,
+                no_link_at_all: false,
+            });
         }
-        let Some(mut found) = first_below(0).await? else {
-            return Ok(None);
+        // The first link there is, wherever it is.
+        let first_of_all = self.link_after(timeline, &links, LogPosition(0)).await?;
+        let Some(mut found) = first_of_all.filter(|first| *first < position) else {
+            return Ok(Looked {
+                newest: None,
+                no_link_at_all: first_of_all.is_none(),
+            });
         };
         // `at` is the greatest known to have a link above it and below
         // `position`, `found` the first of them; `not_below` the least
@@ -994,7 +1086,10 @@ impl Shipper {
         // The first link after `at` is the newest below, if nothing lies
         // between `not_below` and `position`, which is what `at + 1` is.
         match found.0 == not_below {
-            true => Ok(Some(found)),
+            true => Ok(Looked {
+                newest: Some(found),
+                no_link_at_all: false,
+            }),
             false => Err(StorageError::Blob {
                 key: links,
                 source: "the links changed while the newest below a position was looked for; \
@@ -1087,7 +1182,16 @@ impl Shipper {
         // commits that were lost (DW-1031).
         let gap = match last {
             None => match self.gap_below(timeline, position).await? {
-                Ok(gap) => gap,
+                Ok((gap, no_link_at_all)) => {
+                    // A timeline with no link at all is declared to have
+                    // markers, before its first link (DW-668 retention).
+                    if no_link_at_all {
+                        if let Err(stall) = self.declare_markers(timeline, position).await? {
+                            return Ok(Err(stall));
+                        }
+                    }
+                    gap
+                }
                 // Not carried on as if there were none: nothing is shipped
                 // until the store says what is below.
                 Err(stall) => return Ok(Err(stall)),
@@ -1381,6 +1485,18 @@ impl Shipper {
         let position = header.position;
         let at = timeline.link(position);
         let encoded = link::encode(&header, frame)?;
+        // A checkpoint link's marker first, then the link: so that every
+        // checkpoint link this shipper has made has one, a crash between
+        // the two leaving a marker with no link, which the retry (the same
+        // commit) makes true. Put again whatever is there, as the link is
+        // created once: the same bytes, and a link already there is not
+        // taken to have its marker. It is here, not earlier, so that a
+        // stall before this call leaves none behind (DW-668 retention).
+        if header.head == Head::Manifest {
+            self.backup
+                .put(&timeline.marker(position), link::marker_body(position))
+                .await?;
+        }
         for _ in 0..CREATE_TRIES {
             match self.backup.put_new(&at, encoded.clone()).await {
                 Ok(Created::Written) => return Ok(Ok(())),

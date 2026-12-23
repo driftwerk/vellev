@@ -974,13 +974,15 @@ impl Blobs for FalselyThere {
 
 #[tokio::test]
 async fn a_link_said_to_be_there_and_not_there_when_read_is_created_again_a_few_times() {
-    // Twice said there, and then made.
+    // Twice said there for the link, and then made. The timeline's
+    // declaration is a create too and is the first to be asked, so it takes
+    // one of the false answers: three, for the link's two.
     let (cluster, _writer) = written().await;
     let base = begun(&cluster).await;
     let inner = a_backup();
     let falsely: Arc<dyn Blobs> = Arc::new(FalselyThere {
         inner: inner.clone(),
-        creates: AtomicUsize::new(2),
+        creates: AtomicUsize::new(3),
     });
     let shipper = shipper_of(&cluster, &falsely);
     let committed = cluster.committed().await;
@@ -3047,4 +3049,329 @@ async fn the_hold_is_taken_at_the_newest_checkpoint_before_a_base_is_chosen() {
         "held where the head's walk found it"
     );
     assert!(shipping.hold_from.is_some());
+}
+
+// Markers for the clearing of old log (DW-668 retention, design §13 to §15):
+// a marker per checkpoint link, put before the link, and a declaration for a
+// timeline that holds no link at all.
+
+/// A backup store that notes the keys put, in order, and can refuse to
+/// create the next link, as a store does that fails after what came before.
+#[derive(Debug)]
+struct Recording {
+    inner: Arc<dyn Blobs>,
+    puts: std::sync::Mutex<Vec<String>>,
+    refuse_a_link: std::sync::atomic::AtomicBool,
+}
+
+impl Recording {
+    fn over(inner: Arc<dyn Blobs>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            puts: std::sync::Mutex::new(Vec::new()),
+            refuse_a_link: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn puts(&self) -> Vec<String> {
+        self.puts.lock().unwrap().clone()
+    }
+
+    fn at(&self, key: &str) -> usize {
+        self.puts()
+            .iter()
+            .position(|put| put == key)
+            .unwrap_or_else(|| panic!("{key} was never put"))
+    }
+}
+
+#[async_trait]
+impl Blobs for Recording {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.puts.lock().unwrap().push(key.to_string());
+        self.inner.put(key, bytes).await
+    }
+    async fn put_new(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<Created> {
+        if key.ends_with(".link")
+            && self
+                .refuse_a_link
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StorageError::Blob {
+                key: key.into(),
+                source: "the store failed after the marker".into(),
+            });
+        }
+        self.puts.lock().unwrap().push(key.to_string());
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.inner.put_parts(key, parts).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list_from(prefix, after, limit).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// The positions of the checkpoint links among `made`.
+fn checkpoints_of(made: &BTreeMap<LogPosition, Link>) -> Vec<LogPosition> {
+    made.values()
+        .filter(|link| link.header.head == link::Head::Manifest)
+        .map(|link| link.header.position)
+        .collect()
+}
+
+/// The markers in `backup` of `timeline`, by position.
+async fn markers_of(backup: &Arc<dyn Blobs>, timeline: &Timeline) -> Vec<String> {
+    let mut listed: Vec<String> = backup
+        .list(&format!("{}manifests/", timeline.prefix()))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|file| file.key)
+        .collect();
+    listed.sort();
+    listed
+}
+
+#[tokio::test]
+async fn a_checkpoints_marker_is_put_before_its_link_a_log_has_none_and_the_timeline_is_declared_once(
+) {
+    let (cluster, writer) = written().await;
+    let base = begun(&cluster).await;
+    let recording = Recording::over(a_backup());
+    let backup: Arc<dyn Blobs> = recording.clone();
+    let shipper = shipper_of(&cluster, &backup);
+    ship(&shipper, &cluster, 100).await;
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper.timeline(now);
+    let made = links(&backup, &timeline).await;
+    let checkpoints = checkpoints_of(&made);
+    assert!(
+        !checkpoints.is_empty() && checkpoints.len() < made.len(),
+        "the run has logs and a checkpoint"
+    );
+
+    // One marker for each checkpoint link and none for a log, each holding
+    // its position, each put before its link.
+    let wanted: Vec<String> = checkpoints
+        .iter()
+        .map(|position| timeline.marker(*position))
+        .collect();
+    assert_eq!(markers_of(&backup, &timeline).await, wanted);
+    for position in &checkpoints {
+        let marker = backup.get(&timeline.marker(*position)).await.unwrap();
+        assert_eq!(marker, link::marker_body(*position));
+        assert!(!marker.is_empty());
+        assert!(
+            recording.at(&timeline.marker(*position)) < recording.at(&timeline.link(*position)),
+            "the marker of {position:?} was put after its link"
+        );
+    }
+
+    // The timeline is declared before its first link, from where it begins.
+    let declared = backup.get(&timeline.markers()).await.unwrap();
+    assert_eq!(declared, link::markers_declared(base.position));
+    assert!(recording.at(&timeline.markers()) < recording.at(&timeline.link(base.position)));
+
+    // A later checkpoint adds one marker, and the declaration is not put
+    // again.
+    writer.commit(vec![upsert("notes", 9, 9)]).await.unwrap();
+    writer.flush().await.unwrap();
+    ship(&shipper, &cluster, 100).await;
+    let made = links(&backup, &timeline).await;
+    assert_eq!(checkpoints_of(&made).len(), checkpoints.len() + 1);
+    assert_eq!(
+        markers_of(&backup, &timeline).await.len(),
+        checkpoints.len() + 1
+    );
+    let declarations = recording
+        .puts()
+        .iter()
+        .filter(|put| **put == timeline.markers())
+        .count();
+    assert_eq!(declarations, 1);
+}
+
+#[tokio::test]
+async fn a_failure_between_a_checkpoints_marker_and_its_link_leaves_a_marker_that_the_retry_makes_true(
+) {
+    let (cluster, _writer) = written().await;
+    let base = begun(&cluster).await;
+    let recording = Recording::over(a_backup());
+    let backup: Arc<dyn Blobs> = recording.clone();
+    let shipper = shipper_of(&cluster, &backup);
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper.timeline(now);
+
+    // The run's first link is its checkpoint: the store fails creating it,
+    // after its marker was put.
+    recording
+        .refuse_a_link
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    shipper.ship_batch(now, 100).await.unwrap_err();
+    assert!(backup.get(&timeline.marker(base.position)).await.is_ok());
+    assert!(matches!(
+        backup.get(&timeline.link(base.position)).await,
+        Err(StorageError::Missing { .. })
+    ));
+    assert!(links(&backup, &timeline).await.is_empty());
+
+    // The retry ships the same commit: the marker is true, and there is
+    // one, and the timeline is declared as it was the first time.
+    ship(&shipper, &cluster, 100).await;
+    let made = links(&backup, &timeline).await;
+    assert!(made.contains_key(&base.position));
+    let wanted: Vec<String> = checkpoints_of(&made)
+        .iter()
+        .map(|position| timeline.marker(*position))
+        .collect();
+    assert_eq!(markers_of(&backup, &timeline).await, wanted);
+    assert_eq!(
+        backup.get(&timeline.markers()).await.unwrap(),
+        link::markers_declared(base.position)
+    );
+}
+
+#[tokio::test]
+async fn a_timeline_that_already_holds_a_link_is_never_declared_though_its_checkpoints_get_markers()
+{
+    let (cluster, _writer) = written().await;
+    let base = begun(&cluster).await;
+    let backup = a_backup();
+    // A link already there, as a timeline begun by code that wrote no
+    // markers has (the run's base, so nothing is below it and no gap is
+    // declared): the timeline is not empty, whatever came after.
+    let earlier = link_at(&cluster, base.position).await;
+    put_link(&backup, &earlier.header, earlier.frame.as_deref()).await;
+    let shipper = shipper_of(&cluster, &backup);
+    ship(&shipper, &cluster, 100).await;
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper.timeline(now);
+    assert!(
+        matches!(
+            backup.get(&timeline.markers()).await,
+            Err(StorageError::Missing { .. })
+        ),
+        "a timeline with a link before its markers was declared"
+    );
+    let made = links(&backup, &timeline).await;
+    // The checkpoint this run shipped has its marker: only the link put
+    // before is without one, and nothing says it is not.
+    let markers = markers_of(&backup, &timeline).await;
+    assert!(!checkpoints_of(&made).is_empty());
+    for position in checkpoints_of(&made) {
+        assert!(markers.contains(&timeline.marker(position)), "{position:?}");
+    }
+}
+
+/// A shipper whose copied files were from before another shipper shipped
+/// copies them again: it is not taken that a file it copied is still there.
+#[tokio::test]
+async fn a_shipper_the_run_has_moved_on_from_without_it_copies_the_files_again() {
+    let (cluster, writer) = written().await;
+    let base = begun(&cluster).await;
+    let backup = a_backup();
+    let first = shipper_of(&cluster, &backup);
+    ship(&first, &cluster, 100).await;
+    let now = cluster.committed().await.incarnation;
+    let timeline = first.timeline(now);
+    let files: Vec<String> = links(&backup, &timeline).await[&base.position]
+        .header
+        .files
+        .iter()
+        .map(|needed| needed.key.clone())
+        .collect();
+    assert!(!files.is_empty());
+
+    // Another shipper ships on, as after a handover and back.
+    writer.commit(vec![upsert("notes", 5, 5)]).await.unwrap();
+    let second = shipper_of(&cluster, &backup);
+    ship(&second, &cluster, 100).await;
+
+    // What was copied is cleared from the backup store, and a checkpoint
+    // lists the files again.
+    for key in &files {
+        backup.delete(&timeline.file(key)).await.unwrap();
+    }
+    writer.flush().await.unwrap();
+    ship(&first, &cluster, 100).await;
+    let made = links(&backup, &timeline).await;
+    let newest = made
+        .values()
+        .rfind(|link| link.header.head == link::Head::Manifest)
+        .unwrap();
+    assert!(newest.header.position > base.position);
+    for key in &files {
+        assert!(
+            newest.header.files.iter().any(|needed| needed.key == *key),
+            "the new checkpoint lists {key}"
+        );
+        assert!(
+            backup.get(&timeline.file(key)).await.is_ok(),
+            "{key} was not copied again"
+        );
+    }
+}
+
+/// And one the run has not moved on from without it does not copy them again
+/// (the cache is what it is for, DW-692).
+#[tokio::test]
+async fn a_shipper_the_run_has_not_moved_on_from_keeps_what_it_copied() {
+    let (cluster, writer) = written().await;
+    let base = begun(&cluster).await;
+    let backup = a_backup();
+    let shipper = shipper_of(&cluster, &backup);
+    ship(&shipper, &cluster, 100).await;
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper.timeline(now);
+    let files: Vec<String> = links(&backup, &timeline).await[&base.position]
+        .header
+        .files
+        .iter()
+        .map(|needed| needed.key.clone())
+        .collect();
+    for key in &files {
+        backup.delete(&timeline.file(key)).await.unwrap();
+    }
+    writer.commit(vec![upsert("notes", 5, 5)]).await.unwrap();
+    writer.flush().await.unwrap();
+    ship(&shipper, &cluster, 100).await;
+    let made = links(&backup, &timeline).await;
+    let newest = made
+        .values()
+        .rfind(|link| link.header.head == link::Head::Manifest)
+        .unwrap();
+    for key in &files {
+        // Not vacuous: the new checkpoint lists the file it did not copy.
+        assert!(newest.header.files.iter().any(|needed| needed.key == *key));
+        assert!(
+            matches!(
+                backup.get(&timeline.file(key)).await,
+                Err(StorageError::Missing { .. })
+            ),
+            "{key} was copied again by a shipper that had copied it"
+        );
+    }
 }

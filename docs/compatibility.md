@@ -411,6 +411,45 @@ Its tests carry fixtures of every link version under
 writes back byte for byte. The fixtures of a released version are never
 written again.
 
+### Link markers (DW-668 retention, protocol 4)
+
+Beside `links/`, a timeline holds, for clearing out old log later (not built
+yet, and off when it is): `manifests/{position}`, a marker put for each
+**checkpoint** link just before the link is, and `markers`, put once by a
+shipper that finds the timeline holding no link at all, saying the format
+(`vellev-markers 1`) and a position no link is below (a lower bound for the
+first link, not the first link: a stall before it, then a re-base, can leave
+it lower). Both are small
+text, never empty. They are siblings of `links/`, which readers list, so a
+reader of any release ignores them, and tenant removal clears them with the
+timeline. They are written **only by the shipper**: a node with shipping off
+(the default) writes none and nothing else of the format, and can be put
+back to the release before at any time.
+
+This is not a link version, because a marker is not in a link, and not a
+file format. It is a protocol (4) because a shipper that does not write
+markers must not ship into a timeline that has them:
+- **Rollout.** A node of protocol 4 pauses shipping while a node that
+  speaks less is registered, so markers are written only while every node
+  registered writes them. A node stays registered for a day after it is
+  gone, so the pause can outlast the roll by that long.
+- **A release before does not refuse a timeline with markers.** It reads
+  the links and ignores the markers, and ships into it, **leaving its
+  checkpoints unmarked**. This fails open, and nothing in the release before
+  can be taught otherwise. So a timeline is **never assumed complete** from
+  its markers: whoever clears old log verifies every checkpoint from the
+  links (design `dw-668-retention-design.md` §14, §15) and does nothing if
+  one has no marker. **Turn shipping off on a node before rolling it back**;
+  it also happens in a normal roll from 3 to 4 with shipping on, where the
+  nodes of 3 go on shipping while those of 4 pause.
+- **Restores.** A restore is made while no node of a lower protocol has
+  been heard from within a lease, for every protocol: rolling back any one
+  node, shipping or not, refuses disaster restores for a lease, and pauses
+  shipping fleet-wide while it is registered.
+- Nothing already stored is changed. A timeline begun before has no
+  `markers` and is never cleared.
+
+
 ## The API
 
 Clients and nodes of different releases talk to each other.
