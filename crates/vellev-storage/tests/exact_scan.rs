@@ -372,3 +372,45 @@ async fn a_step_looks_at_the_rows_its_bytes_cover_whatever_the_size_of_the_layer
         "{longest:?}"
     );
 }
+
+/// How many rows a scan will have to look at is known before the first
+/// step, per collection: the rows of the collection in every layer, dead
+/// or shadowed ones among them (an upper bound of what it scores), and none
+/// of another collection's, which share the partition.
+#[tokio::test]
+async fn a_scan_says_how_many_rows_of_its_collection_it_will_look_at_before_it_begins() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    let mut batch = vec![create(NOTES), create("other")];
+    for object in 1..=30u8 {
+        batch.push(upsert(NOTES, object, 1));
+    }
+    for object in 31..=50u8 {
+        batch.push(upsert("other", object, 1));
+    }
+    writer.commit(batch).await.unwrap();
+    writer.flush().await.unwrap();
+    writer
+        .commit(vec![upsert(NOTES, 1, 2), delete(NOTES, 2)])
+        .await
+        .unwrap();
+    writer.partition().read(|state| {
+        let scan = state
+            .exact_scan(&name(NOTES), &[1.0, 0.5], 10, None)
+            .unwrap();
+        // Thirty in the segment, a rewrite of one and a delete's row in the
+        // memtable: the rows there are, live or not.
+        assert!(
+            (30..=33).contains(&scan.candidates()),
+            "{} candidates",
+            scan.candidates()
+        );
+        let other = state
+            .exact_scan(&name("other"), &[1.0, 0.5], 10, None)
+            .unwrap();
+        assert_eq!(other.candidates(), 20);
+        let mut scan = scan;
+        while !state.exact_step(&mut scan, usize::MAX) {}
+        assert!(scan.examined() >= scan.candidates());
+    });
+}
