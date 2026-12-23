@@ -417,7 +417,9 @@ Beside `links/`, a timeline holds, for clearing out old log later (not built
 yet, and off when it is): `manifests/{position}`, a marker put for each
 **checkpoint** link just before the link is, and `markers`, put once by a
 shipper that finds the timeline holding no link at all, saying the format
-(`vellev-markers 1`) and the position of the first link. Both are small
+(`vellev-markers 1`) and a position no link is below (a lower bound for the
+first link, not the first link: a stall before it, then a re-base, can leave
+it lower). Both are small
 text, never empty. They are siblings of `links/`, which readers list, so a
 reader of any release ignores them, and tenant removal clears them with the
 timeline. They are written **only by the shipper**: a node with shipping off

@@ -823,13 +823,28 @@ impl Shipper {
     /// link between them: the declaration only excludes a timeline begun so,
     /// and says so (`link::markers_declared`). Put ahead of the timeline's
     /// first link, at `first`.
-    async fn declare_markers(&self, timeline: &Timeline, first: LogPosition) -> Result<()> {
+    ///
+    /// A store that cannot create only once is the same stall as for the
+    /// link, as this put comes first and would otherwise fail every batch
+    /// as an error, uncounted. `AlreadyThere` is taken as declared without a
+    /// read: a false one (the put_new docs) leaves the timeline undeclared,
+    /// which is never cleared, the safe way.
+    async fn declare_markers(
+        &self,
+        timeline: &Timeline,
+        first: LogPosition,
+    ) -> Result<std::result::Result<(), Stall>> {
         match self
             .backup
             .put_new(&timeline.markers(), link::markers_declared(first))
-            .await?
+            .await
         {
-            Created::Written | Created::AlreadyThere => Ok(()),
+            Ok(Created::Written | Created::AlreadyThere) => Ok(Ok(())),
+            Err(StorageError::NotCreated { reason, .. }) => Ok(Err(Stall::NotCreated {
+                position: first,
+                why: reason,
+            })),
+            Err(error) => Err(error),
         }
     }
 
@@ -1171,7 +1186,9 @@ impl Shipper {
                     // A timeline with no link at all is declared to have
                     // markers, before its first link (DW-668 retention).
                     if no_link_at_all {
-                        self.declare_markers(timeline, position).await?;
+                        if let Err(stall) = self.declare_markers(timeline, position).await? {
+                            return Ok(Err(stall));
+                        }
                     }
                     gap
                 }

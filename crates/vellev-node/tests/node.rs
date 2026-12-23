@@ -12037,8 +12037,11 @@ async fn shipping_is_off_unless_set() {
 
 /// Markers (DW-668 retention) are the shipper's alone: a node with shipping
 /// off, the default, writes none and nothing else of their format, so it can
-/// be put back to the release before as it was. Over a tenant written to,
-/// flushed (a checkpoint) and swept, as a node that shipped would be.
+/// be put back to the release before as it was. Over a tenant written to and
+/// swept twice, as a node that shipped would be: nothing is flushed or put
+/// anywhere (as `shipping_is_off_unless_set` also says); what makes this a
+/// test of the markers is that the same sequence with shipping on
+/// (`a_node_that_ships_puts_markers_only_beside_its_links`) puts them.
 #[tokio::test]
 async fn a_node_with_shipping_off_writes_no_marker_and_nothing_in_their_format() {
     let cluster = Cluster::new();

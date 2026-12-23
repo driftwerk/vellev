@@ -258,8 +258,8 @@ beside it.
 With `VELLEV_BACKUP_SHIPPING=true` (off unless set; needs
 `VELLEV_BACKUP_STORE`), each node ships every commit of the tenants it
 serves to the backup store as it is made. It does so only while every node
-registered speaks protocol 2 or later, and logs that it is not while one
-does not. Shipping never delays or fails a write: a backup store that does
+registered speaks this release's protocol (4), and logs that it is not while
+one does not. Shipping never delays or fails a write: a backup store that does
 not answer shows as lag and as `vellev_shipping_failures_total`, and the
 writes go on.
 

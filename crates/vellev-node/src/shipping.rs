@@ -3,8 +3,9 @@
 //! seconds, and says how far behind it is.
 //!
 //! Off unless [`crate::Settings::shipping`] is set, and then only where
-//! every node registered speaks protocol 2 or later, whose releases keep
-//! what is yet to be shipped from being forgotten or cleaned. Shipping never
+//! every node registered speaks this release's protocol ([`crate::PROTOCOL`]),
+//! as the releases from protocol 2 keep what is yet to be shipped from being
+//! forgotten or cleaned, 3 reads links of version 2, and 4 puts markers. Shipping never
 //! delays or fails a write: it reads what has been committed, from the rows
 //! of the commits and the primary store, and a failure of the backup store
 //! is the sweep's, logged and counted, not the writer's. Nothing here

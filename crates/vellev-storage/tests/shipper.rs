@@ -974,13 +974,15 @@ impl Blobs for FalselyThere {
 
 #[tokio::test]
 async fn a_link_said_to_be_there_and_not_there_when_read_is_created_again_a_few_times() {
-    // Twice said there, and then made.
+    // Twice said there for the link, and then made. The timeline's
+    // declaration is a create too and is the first to be asked, so it takes
+    // one of the false answers: three, for the link's two.
     let (cluster, _writer) = written().await;
     let base = begun(&cluster).await;
     let inner = a_backup();
     let falsely: Arc<dyn Blobs> = Arc::new(FalselyThere {
         inner: inner.clone(),
-        creates: AtomicUsize::new(2),
+        creates: AtomicUsize::new(3),
     });
     let shipper = shipper_of(&cluster, &falsely);
     let committed = cluster.committed().await;
@@ -3256,11 +3258,12 @@ async fn a_failure_between_a_checkpoints_marker_and_its_link_leaves_a_marker_tha
 async fn a_timeline_that_already_holds_a_link_is_never_declared_though_its_checkpoints_get_markers()
 {
     let (cluster, _writer) = written().await;
-    begun(&cluster).await;
+    let base = begun(&cluster).await;
     let backup = a_backup();
-    // A link below the run's base, as a timeline begun by code that wrote
-    // no markers has.
-    let earlier = link_at(&cluster, LogPosition(1)).await;
+    // A link already there, as a timeline begun by code that wrote no
+    // markers has (the run's base, so nothing is below it and no gap is
+    // declared): the timeline is not empty, whatever came after.
+    let earlier = link_at(&cluster, base.position).await;
     put_link(&backup, &earlier.header, earlier.frame.as_deref()).await;
     let shipper = shipper_of(&cluster, &backup);
     ship(&shipper, &cluster, 100).await;
@@ -3355,7 +3358,14 @@ async fn a_shipper_the_run_has_not_moved_on_from_keeps_what_it_copied() {
     writer.commit(vec![upsert("notes", 5, 5)]).await.unwrap();
     writer.flush().await.unwrap();
     ship(&shipper, &cluster, 100).await;
+    let made = links(&backup, &timeline).await;
+    let newest = made
+        .values()
+        .rfind(|link| link.header.head == link::Head::Manifest)
+        .unwrap();
     for key in &files {
+        // Not vacuous: the new checkpoint lists the file it did not copy.
+        assert!(newest.header.files.iter().any(|needed| needed.key == *key));
         assert!(
             matches!(
                 backup.get(&timeline.file(key)).await,

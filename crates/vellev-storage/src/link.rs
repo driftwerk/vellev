@@ -288,8 +288,8 @@ impl Timeline {
     /// Where the declaration is that every checkpoint link of the timeline
     /// has a marker (DW-668 retention, [`Self::marker`]): put once, before
     /// the timeline's first link, and only by a shipper that finds the
-    /// timeline holding no link at all. It says what it declares and from
-    /// which position: see [`markers_declared`].
+    /// timeline holding no link at all. It says what it declares and a
+    /// position no link is below: see [`markers_declared`].
     pub fn markers(&self) -> String {
         format!("{}markers", self.prefix())
     }
@@ -314,8 +314,12 @@ impl Timeline {
 }
 
 /// What a timeline's `markers` object holds, which says the marker format
-/// it declares and the position of the timeline's first link. Text, never
-/// empty, so that no store is asked for a file of no bytes.
+/// it declares and a position **no link is below**: where the timeline's
+/// first link was about to be put, which a stall before it, then a re-base
+/// to another checkpoint, can leave lower than the link that is first (it is
+/// put once). Whoever reads it takes `first` as a lower bound, never as the
+/// first link. Text, never empty, so that no store is asked for a file of no
+/// bytes.
 ///
 /// The declaration only excludes a timeline begun by code that wrote no
 /// markers: a shipper that does not write them can still put links after
