@@ -910,7 +910,10 @@ write the two out.
 
 A collection made with `"backup": false` is left out of backups, and a
 restore from one does not have it (see the runbook, "Collections left out
-of backups"). It is new in file format 3, which the cluster writes only
+of backups"). A backup asked for by hand may choose otherwise for itself,
+and listings and restore answers name what was left out (`left_out`; in
+`vellev-api`, `BackupRequest` and `Client::back_up_choosing`). It is new in
+file format 3, which the cluster writes only
 once a node is set to `VELLEV_MAX_FORMAT=3`; until then such a collection
 is refused.
 

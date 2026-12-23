@@ -3,7 +3,7 @@
 //!
 //! A partition's files hold every collection's rows together, so none can be
 //! passed over whole. A backup keeps each as a copy without what is left
-//! out, under the key the file had with [`MARK`] after it:
+//! out, under the key the file had, marked:
 //!
 //! - a segment keeps each row left out as its collection and id alone, so
 //!   that every other row keeps its place, which its indexes go by;
@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 use vellev_core::Object;
 
 use crate::blobs::Blobs;
@@ -32,17 +33,35 @@ use crate::format::{
 };
 use crate::{Result, StorageError};
 
-/// What the key of a copy ends in. No file of a partition's does.
+/// What marks the key of a copy. No key of a partition's file holds it.
 const MARK: &str = ".lean";
 
-/// The key a backup keeps the copy of the file under `key` as.
-pub(crate) fn marked(key: &str) -> String {
-    format!("{key}{MARK}")
+/// The key a backup keeps the copy of the file under `key` as, leaving
+/// `out` out. A copy that leaves out what the collections' own settings say
+/// is marked alike by every backup, so that it is kept once; one that
+/// leaves out something else, as a request asked, says what, so that
+/// neither is taken for the other.
+pub(crate) fn marked(key: &str, out: &[CollectionId], as_set: bool) -> String {
+    if as_set {
+        return format!("{key}{MARK}");
+    }
+    let mut digest = Sha256::new();
+    out.iter().for_each(|id| digest.update(id.0.to_le_bytes()));
+    let digest: String = digest
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{key}{MARK}-{digest}")
 }
 
 /// The key the file had that a backup keeps as `kept`.
 pub(crate) fn original(kept: &str) -> &str {
-    kept.strip_suffix(MARK).unwrap_or(kept)
+    match kept.rsplit_once(MARK) {
+        Some((key, rest)) if rest.is_empty() || rest.starts_with('-') => key,
+        _ => kept,
+    }
 }
 
 /// What makes the copies of one partition's files.

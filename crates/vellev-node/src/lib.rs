@@ -23,7 +23,7 @@ use vellev_storage::coordinator::{
     ManifestRef, PartitionKey, Point, Restore, RestorePoint, Restored, SystemClock, TenantKey,
     Versions, MAX_RESTORE_WINDOW,
 };
-use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
+use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION, LEFT_OUT_FORMAT};
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
 use vellev_storage::{
     merge_builds_for, Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds,
@@ -651,6 +651,11 @@ pub enum NodeError {
     NoRestorePoint(TenantId),
     #[error("no backup store is configured")]
     NoBackups,
+    #[error(
+        "a backup leaves a collection out only once the cluster writes format 3, \
+         and it writes format {0}"
+    )]
+    CannotLeaveOut(u16),
     #[error("tenant {0} is being backed up or restored from a backup already")]
     BackingUp(TenantId),
     #[error("tenant {0} is being restored already, as another request asked")]
@@ -3666,6 +3671,15 @@ impl Inner {
                 "the cluster writes a file format newer than this release reads; \
                  this node is not ready, and is to be replaced by a newer release"
             );
+        }
+    }
+
+    /// Refuse unless the cluster writes a format that can say a backup left
+    /// something out, which every node then reads.
+    fn can_leave_out(&self) -> Result<()> {
+        match self.cluster_format.load(Ordering::SeqCst) {
+            format if format < LEFT_OUT_FORMAT => Err(NodeError::CannotLeaveOut(format)),
+            _ => Ok(()),
         }
     }
 

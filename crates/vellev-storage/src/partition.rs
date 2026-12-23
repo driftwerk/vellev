@@ -16,9 +16,9 @@ use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use tokio::time::Instant;
-use vellev_core::{CollectionName, Embedding, ModelFault, ObjectError};
+use vellev_core::{Collection, CollectionName, Embedding, ModelFault, ObjectError};
 
-use crate::backups::Held;
+use crate::backups::{Choices, Held};
 use crate::blobs::{
     is_plain, Author, Blobs, Disk, Layout, Linked, Listed, Local, Spills, Transfers,
 };
@@ -417,6 +417,12 @@ fn next_window(from: u64, window: u64, position: LogPosition) -> (u64, u64) {
 pub(crate) struct Contents {
     /// The files the partition is loaded from, as [`Partition::files`].
     pub files: Vec<String>,
+    /// The names of the collections the partition has.
+    pub names: Vec<CollectionName>,
+    /// Whether what is left out is what the collections' settings say.
+    pub as_set: bool,
+    /// Whether something the settings hold is left out, as a request asked.
+    pub partial: bool,
     /// The collections left out of backups that anything in those files may
     /// be of, dropped ones among them.
     pub left_out: Vec<CollectionId>,
@@ -610,6 +616,7 @@ impl Partition {
         key: PartitionKey,
         blobs: Arc<dyn Blobs>,
         committed: &Committed,
+        choices: &Choices,
     ) -> Result<Contents> {
         let partition = Self::empty(key, blobs, committed.incarnation);
         let Tail { checkpoint, logs } = partition
@@ -655,7 +662,7 @@ impl Partition {
             out.extend(manifest.left_out.iter().copied());
             // Read only if something is left out, which the checkpoint says
             // of what they make too: nothing more is read otherwise.
-            if !out.is_empty() {
+            if !out.is_empty() || !choices.is_empty() {
                 for key in &manifest.replay {
                     let log = decode(key, Kind::Log, &partition.fetch(key).await?)?;
                     schemas.extend(see(&log));
@@ -666,22 +673,42 @@ impl Partition {
             schemas.extend(see(&log));
             files.push(key);
         }
-        out.extend(
-            schemas
-                .iter()
-                .filter(|(_, schema)| !schema.backup)
-                .map(|(id, _)| *id),
-        );
+        // A choice is of the collection there is by its name; one dropped
+        // goes by its own setting.
+        let held = |id: &CollectionId, schema: &Collection| {
+            let chosen = choices.get(&schema.name).copied();
+            chosen
+                .filter(|_| !dropped.contains(id))
+                .unwrap_or(schema.backup)
+        };
+        let as_set = schemas
+            .iter()
+            .all(|(id, schema)| held(id, schema) == schema.backup);
+        let partial = schemas
+            .iter()
+            .any(|(id, schema)| schema.backup && !held(id, schema));
+        for (id, schema) in &schemas {
+            match held(id, schema) {
+                true => out.remove(id),
+                false => out.insert(*id),
+            };
+        }
         let left_out = out.into_iter().collect();
         schemas.retain(|id, _| !dropped.contains(id));
-        let mut left_out_names: Vec<_> = schemas
-            .into_values()
-            .filter(|schema| !schema.backup)
-            .map(|schema| schema.name)
-            .collect();
+        let mut left_out_names = Vec::new();
+        let mut names = Vec::with_capacity(schemas.len());
+        for (id, schema) in &schemas {
+            if !held(id, schema) {
+                left_out_names.push(schema.name.clone());
+            }
+            names.push(schema.name.clone());
+        }
         left_out_names.sort();
         Ok(Contents {
             files,
+            names,
+            as_set,
+            partial,
             left_out,
             left_out_names,
         })
