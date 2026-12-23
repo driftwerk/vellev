@@ -388,6 +388,9 @@ async fn what_merges_spill_is_reported() {
     let (served, _) = embedded().await;
     let text = served.app.metrics().encoded();
     assert_eq!(sample(&text, "vellev_merge_spill_bytes", &[]), Some(0.0));
+    assert_eq!(sample(&text, "vellev_merge_cap_short", &[]), Some(0.0));
+    let full = sample(&text, "vellev_segments_full_unclustered", &[]);
+    assert_eq!(full, Some(0.0));
     let skipped = sample(&text, "vellev_merge_spills_skipped_total", &[]);
     assert_eq!(skipped, Some(0.0));
     let failed = sample(&text, "vellev_merge_spill_failures_total", &[]);

@@ -979,6 +979,16 @@ impl Collector for Counted {
                 "Rows in those segments, as the segments were written: the rows awaiting a merge",
                 held.unmerged_rows,
             ),
+            (
+                "segments_full_unclustered",
+                "Segments too large to be merged with others, by their rows or by the cap on a merge's build, whose vectors have no clustered index: searched by a scan",
+                held.full_unclustered as u64,
+            ),
+            (
+                "merge_cap_short",
+                "1 while a merge build's share of VELLEV_MERGE_BUILD_BYTES holds too few rows for a merge to reach twice what gets a clustered index, 0 otherwise",
+                u64::from(node.merge_cap_short()),
+            ),
         ] {
             let gauge = gauge_of(value);
             gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;

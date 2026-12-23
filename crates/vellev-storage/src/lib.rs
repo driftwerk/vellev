@@ -15,6 +15,7 @@ pub mod failures;
 #[doc(hidden)]
 pub mod format;
 mod freed;
+mod gate;
 mod group;
 mod hybrid;
 mod keyword;
@@ -59,6 +60,7 @@ pub use search::{Hit, Query, DEFAULT_OVERSAMPLE};
 /// its length: for the rule that measures it. Not for use.
 #[doc(hidden)]
 pub use state::ENCODED_AT_PEAK;
+pub use state::{merge_builds_for, CLUSTERED_ABOVE, MERGE_ROW_BYTES, PLANNED_FACTOR};
 pub use state::{
     Figures, Live, MemtableCoding, Merging, Probes, State, TextsApplied, CODE_FROM,
     TOKENIZED_AT_ONCE,
