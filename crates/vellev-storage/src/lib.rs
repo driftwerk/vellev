@@ -1,5 +1,6 @@
 //! Log segments, segments and manifests on object storage, and the commit coordinator.
 
+pub mod account;
 mod answers;
 pub mod backups;
 pub mod blobs;
