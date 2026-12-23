@@ -223,10 +223,27 @@ the infra repo, which owns the alerts, and the numbers they stand on:
 - **Slow.** `vellev_backup_pass_seconds` over half of
   `VELLEV_BACKUP_EVERY_SECS` means tenants are no longer backed up as often
   as that: the pass is behind, and backups it makes late are made later
-  still. `vellev_backup_longest_seconds` says whether it is one tenant. A
+  still. It is the longest pass of the last ten minutes, as a node looks
+  more often than that where tenants are backed up often (below), and the
+  passes after a slow one find nothing due and take next to no time. `vellev_backup_longest_seconds` says whether it is one tenant. A
   backup claim is held for `VELLEV_BACKUP_CLAIM_SECS`, which must be less
   than the interval (`VELLEV_BACKUP_CLAIM_SECS=660` is to ship in the same
   deploy as `VELLEV_BACKUP_EVERY_SECS=900`).
+
+How often a node looks for tenants due a backup (DW-1085) is not a setting:
+it is a tenth of `VELLEV_BACKUP_EVERY_SECS`, no more than 10 minutes and no
+less than 30 seconds. A backup is made, once due, within that of being due:
+at 15 minutes (`VELLEV_BACKUP_EVERY_SECS=900`) a look is every 90 seconds, and
+backups are made 15 to 16.5 minutes apart; a look every 10 minutes made them
+20 apart. A day is as it was, a look every 10 minutes. A look that finds
+nothing due reads each tenant's committed position and takes, and finds it
+does not hold, its backup claim, one statement under the tenant's lock, and
+once the age of the worst backups: at 90 seconds that is about 7 times as
+many as at 10 minutes, so with many tenants watch the coordinator's load
+when the interval is set that short. Looks of nodes are one pass at a time
+each, and a tenant's backup claim keeps two nodes from backing it up at
+once, as before; a backup not made before the next is due is not made again
+beside it.
 
 ## Alerting on continuous backup (DW-668)
 
