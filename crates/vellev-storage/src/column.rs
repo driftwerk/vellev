@@ -96,6 +96,16 @@ fn inode_of(_: &File) -> Option<(u64, u64)> {
     None
 }
 
+/// Why a file is refused a mapping that is gone or going: an evictor holds
+/// it, or it was taken away or replaced as it was opened. Not a damaged
+/// file: it is read again from the store (see [`taken_away`]).
+const TAKEN_AWAY: &str = "the file was evicted or replaced as it was opened";
+
+/// Whether `error` is a file taken away from under the open that wanted it.
+pub(crate) fn taken_away(error: &StorageError) -> bool {
+    matches!(error, StorageError::Corrupt { reason, .. } if reason == TAKEN_AWAY)
+}
+
 impl Hold {
     /// `path` opened and locked shared, as the file it names now: opened
     /// again once if it was replaced between the open and the lock, so
@@ -107,12 +117,16 @@ impl Hold {
     fn opened(key: &str, path: &Path) -> Result<File> {
         let refused = |why: &str| StorageError::corrupt(key, why);
         for _ in 0..2 {
-            let file = File::open(path).map_err(|e| refused(&e.to_string()))?;
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(refused(TAKEN_AWAY))
+                }
+                Err(error) => return Err(refused(&error.to_string())),
+            };
             match file.try_lock_shared() {
                 Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(refused("the file is being evicted"))
-                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(refused(TAKEN_AWAY)),
                 Err(std::fs::TryLockError::Error(error)) => {
                     tracing::debug!(key, %error, "a file is mapped without a lock");
                 }
@@ -121,7 +135,7 @@ impl Hold {
                 return Ok(file);
             }
         }
-        Err(refused("the file was replaced as it was opened"))
+        Err(refused(TAKEN_AWAY))
     }
 
     fn of(file: File, path: &Path, bytes: u64, counter: &'static AtomicU64) -> Self {
@@ -897,7 +911,7 @@ mod tests {
         let evictor = File::options().read(true).write(true).open(&path).unwrap();
         evictor.try_lock().unwrap();
         let refused = Column::map("k", &path).unwrap_err();
-        assert!(refused.to_string().contains("being evicted"), "{refused}");
+        assert!(taken_away(&refused), "{refused}");
         drop(evictor);
         assert!(Column::map("k", &path).is_ok());
     }

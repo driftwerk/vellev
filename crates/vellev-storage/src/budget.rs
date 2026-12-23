@@ -1087,27 +1087,23 @@ mod tests {
         assert!(cached.cache_stats().unwrap().evictions > 0);
     }
 
-    /// A write that finds no room takes away the copy it would have
-    /// replaced: the store holds other bytes now.
+    /// A write that is not copied takes away the copy it would have
+    /// replaced: the store holds other bytes now. Here the new bytes are
+    /// more than the whole budget, so that nothing is evicted to make room
+    /// and no eviction can be what removes the old copy.
     #[tokio::test]
-    async fn a_write_with_no_room_leaves_no_copy_of_the_bytes_it_replaced() {
+    async fn a_write_that_is_not_copied_leaves_no_copy_of_the_bytes_it_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let size = frame(40).len() as u64;
-        let cached = cached_in(dir.path(), size * 2 + size / 2);
+        let cached = cached_in(dir.path(), 5_000);
         cached.put("new", file_of(100)).await.unwrap();
         assert!(there(dir.path(), "new"));
-        cached.put("held.vectors", frame(40)).await.unwrap();
-        let path = cached.local("held.vectors").await.unwrap().unwrap().path;
-        let _column = Column::map("held.vectors", &path).unwrap();
-        cached.put("other.vectors", frame(40)).await.unwrap();
-        let _other = Column::map("other.vectors", &dir.path().join("other.vectors")).unwrap();
-        // Everything that could go has: no room for these bytes.
-        cached.put("new", file_of(size as usize)).await.unwrap();
+        cached.put("new", file_of(9_000)).await.unwrap();
         assert!(
             !there(dir.path(), "new"),
             "a copy of bytes the store no longer holds"
         );
-        assert_eq!(cached.get("new").await.unwrap().len(), size as usize);
+        assert_eq!(cached.cache_stats().unwrap().evictions, 0);
+        assert_eq!(cached.get("new").await.unwrap().len(), 9_000);
     }
 
     /// A node's first start has no cache directory yet: a share of its disk
