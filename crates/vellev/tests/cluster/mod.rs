@@ -46,7 +46,7 @@ impl Shared {
         let server = required("VELLEV_TEST_DATABASE_URL");
         let name = format!("cluster_{}", Uuid::new_v4().simple());
         let mut admin = PgConnection::connect(&server).await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&mut admin)
             .await
             .unwrap();
@@ -84,7 +84,10 @@ impl Shared {
     pub async fn drop_database(&self) {
         let mut admin = PgConnection::connect(&self.server).await.unwrap();
         let dropped = format!("DROP DATABASE {} WITH (FORCE)", self.name);
-        sqlx::query(&dropped).execute(&mut admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(dropped))
+            .execute(&mut admin)
+            .await
+            .unwrap();
     }
 
     /// Where Postgres and the store listen, as `host:port`.

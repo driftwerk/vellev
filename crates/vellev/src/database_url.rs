@@ -2,7 +2,7 @@
 //! nothing in it is logged, and so that with `--secrets-fd` it is the whole
 //! of how Postgres is reached.
 //!
-//! sqlx (0.8.6) logs the name and the value of a query parameter it doesn't
+//! sqlx (0.9.1) logs the name and the value of a query parameter it doesn't
 //! know, and quotes an `sslmode` it can't read in its error. It also starts
 //! from the `PG*` variables and `~/.pgpass`, and lets the URL override them.
 

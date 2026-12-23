@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use sqlx::pool::MaybePoolConnection;
 use sqlx::postgres::{PgArguments, PgConnection, PgPool, PgPoolOptions};
 use sqlx::query::{Query, QueryAs};
-use sqlx::{Executor, FromRow, Postgres, Row};
+use sqlx::{AssertSqlSafe, Executor, FromRow, Postgres, Row};
 use uuid::Uuid;
 use vellev_core::{NodeId, Partition, RequestId, TenantId};
 
@@ -492,7 +492,7 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             .fetch_all(&mut *tx)
             .await?;
     for (version, sql) in pending(MIGRATIONS, &applied).map_err(invariant)? {
-        tx.execute(sqlx::raw_sql(sql)).await?;
+        tx.execute(sqlx::raw_sql(*sql)).await?;
         sqlx::query("INSERT INTO vellev.schema_version (version, sql) VALUES ($1, $2)")
             .bind(version)
             .bind(sql)
@@ -1930,7 +1930,7 @@ impl Coordinator for PostgresCoordinator {
             Point::At(at) => (Some(at), None),
             Point::Position(position) => (None, Some(bigint(position.0)?)),
         };
-        let found: Option<Noted> = sqlx::query_as(&format!(
+        let found: Option<Noted> = sqlx::query_as(AssertSqlSafe(format!(
             "{REACHABLE}
              SELECT position, head, committed_at FROM reachable
              WHERE ($4::timestamptz IS NULL
@@ -1938,7 +1938,7 @@ impl Coordinator for PostgresCoordinator {
                         AND committed_at <= $4))
                AND ($5::bigint IS NULL OR position = $5)
              ORDER BY position DESC LIMIT 1"
-        ))
+        )))
         .bind(key.tenant.as_str())
         .bind(i64::from(key.partition.0))
         .bind(window.as_secs_f64())
@@ -1954,12 +1954,12 @@ impl Coordinator for PostgresCoordinator {
         key: &PartitionKey,
         window: Duration,
     ) -> Result<Option<(RestorePoint, RestorePoint)>> {
-        let found: Vec<Noted> = sqlx::query_as(&format!(
+        let found: Vec<Noted> = sqlx::query_as(AssertSqlSafe(format!(
             "{REACHABLE}
              (SELECT position, head, committed_at FROM reachable ORDER BY position LIMIT 1)
              UNION ALL
              (SELECT position, head, committed_at FROM reachable ORDER BY position DESC LIMIT 1)"
-        ))
+        )))
         .bind(key.tenant.as_str())
         .bind(i64::from(key.partition.0))
         .bind(window.as_secs_f64())
@@ -1985,7 +1985,7 @@ impl Coordinator for PostgresCoordinator {
             .bind(i64::from(key.partition.0))
             .execute(&mut *tx)
             .await?;
-        let done = sqlx::query(&format!(
+        let done = sqlx::query(AssertSqlSafe(format!(
             "{REACHABLE}, floor AS (
                  SELECT p.incarnation,
                         COALESCE(s.shipped + 1, p.ship_base, p.ship_hold_from) AS position
@@ -2001,7 +2001,7 @@ impl Coordinator for PostgresCoordinator {
                                WHERE b.incarnation = c.incarnation AND c.position >= b.position)
                AND NOT EXISTS (SELECT 1 FROM floor f
                                WHERE f.incarnation = c.incarnation AND c.position >= f.position)"
-        ))
+        )))
         .bind(key.tenant.as_str())
         .bind(i64::from(key.partition.0))
         .bind(window.as_secs_f64())
@@ -2119,15 +2119,15 @@ impl Coordinator for PostgresCoordinator {
             ages AS (
                 SELECT tenant, GREATEST(EXTRACT(EPOCH FROM now() - since), 0)::float8 AS age
                 FROM tenants)";
-        let (tenants, overdue): (i64, i64) = sqlx::query_as(&format!(
+        let (tenants, overdue): (i64, i64) = sqlx::query_as(AssertSqlSafe(format!(
             "{AGES} SELECT count(*), count(*) FILTER (WHERE age > $1) FROM ages"
-        ))
+        )))
         .bind(overdue_over.as_secs_f64())
         .fetch_one(&self.pool)
         .await?;
-        let worst: Vec<(String, f64)> = sqlx::query_as(&format!(
+        let worst: Vec<(String, f64)> = sqlx::query_as(AssertSqlSafe(format!(
             "{AGES} SELECT tenant, age FROM ages ORDER BY age DESC, tenant LIMIT $1"
-        ))
+        )))
         .bind(i64::try_from(worst).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;

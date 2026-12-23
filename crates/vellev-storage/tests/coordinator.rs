@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use futures::future::join_all;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
@@ -4185,7 +4186,7 @@ async fn sweep_scratch_databases(admin: &sqlx::PgPool) {
         for name in scratch_databases_left_behind(admin).await {
             // Not forced: one in use after all is left to whoever uses it.
             let drop = format!("DROP DATABASE IF EXISTS {name}");
-            if let Err(error) = sqlx::query(&drop).execute(admin).await {
+            if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(drop)).execute(admin).await {
                 eprintln!("could not drop the scratch database {name}: {error}");
             }
         }
@@ -4226,7 +4227,7 @@ impl ScratchDatabase {
         let name = format!("{SCRATCH_NAMED}{made}_{}", uuid::Uuid::new_v4().simple());
         let creating = pool(admin.clone(), 1).await;
         sweep_scratch_databases(&creating).await;
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&creating)
             .await
             .unwrap();
@@ -4251,10 +4252,12 @@ impl Drop for ScratchDatabase {
                 .expect("a runtime to drop the database with");
             runtime.block_on(async {
                 let admin = sqlx::PgPool::connect_with(admin).await?;
-                sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-                    .execute(&admin)
-                    .await
-                    .map(|_| ())
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                )))
+                .execute(&admin)
+                .await
+                .map(|_| ())
             })
         })
         .join();
@@ -5224,7 +5227,7 @@ fn a_shipping_write_changed_under_it_too_often_may_be_asked_again() {
 async fn row_held(
     pool: &sqlx::PgPool,
     key: &PartitionKey,
-    sql: &str,
+    sql: impl sqlx::SqlSafeStr,
 ) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut held = pool.begin().await.unwrap();
     sqlx::query(sql)
@@ -5292,10 +5295,10 @@ async fn committing(
     let mut open = row_held(
         pool,
         key,
-        &format!(
+        sqlx::AssertSqlSafe(format!(
             "UPDATE vellev.partitions SET log_position = {position}, manifest = '{head}'
              WHERE tenant = $1 AND partition = $2"
-        ),
+        )),
     )
     .await;
     sqlx::query(
@@ -5654,11 +5657,13 @@ async fn postgres_shipping_rolls_forward_over_the_release_before() {
             "UPDATE vellev.partitions SET ship_cap = NULL",
         ),
     ] {
-        let refused = sqlx::query(&format!("{sql} WHERE tenant = $1 AND partition = $2"))
-            .bind(before.tenant.as_str())
-            .bind(i64::from(before.partition.0))
-            .execute(&pg.pool)
-            .await;
+        let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{sql} WHERE tenant = $1 AND partition = $2"
+        )))
+        .bind(before.tenant.as_str())
+        .bind(i64::from(before.partition.0))
+        .execute(&pg.pool)
+        .await;
         assert!(refused.is_err(), "{wrong} is refused: {refused:?}");
     }
     let below =
@@ -5946,7 +5951,10 @@ async fn postgres_a_scratch_database_left_behind_is_dropped_and_one_in_use_is_no
     let (left, used) = (named("left"), named("used"));
     for name in [&left, &used] {
         let make = format!("CREATE DATABASE {name}");
-        sqlx::query(&make).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(make))
+            .execute(&admin)
+            .await
+            .unwrap();
     }
     let using = pool(options.clone().database(&used), 1).await;
     sqlx::query("SELECT 1").execute(&using).await.unwrap();
@@ -5958,7 +5966,10 @@ async fn postgres_a_scratch_database_left_behind_is_dropped_and_one_in_use_is_no
     using.close().await;
     for name in [&left, &used] {
         let drop = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
-        sqlx::query(&drop).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(drop))
+            .execute(&admin)
+            .await
+            .unwrap();
     }
 }
 
@@ -6505,13 +6516,14 @@ async fn a_begin_given_up_while_unanswered_is_rolled_back() {
     assert!(caught.load(Ordering::SeqCst), "given up before it began");
     hold.send_replace(false);
 
-    // A statement sent alone starts its own transaction as it starts, so
-    // the two times differ only inside one begun before.
-    let (after, alone): (i32, bool) =
-        sqlx::query_as("SELECT pg_backend_pid(), now() = statement_timestamp()")
-            .fetch_one(&one)
-            .await
-            .unwrap();
+    // A statement sent alone by the simple protocol starts its own
+    // transaction as it starts, so the two times differ only inside one begun
+    // before.
+    let row = sqlx::raw_sql("SELECT pg_backend_pid(), now() = statement_timestamp()")
+        .fetch_one(&one)
+        .await
+        .unwrap();
+    let (after, alone): (i32, bool) = (row.get(0), row.get(1));
     assert_eq!(after, before, "another connection, which shows nothing");
     assert!(alone, "handed out inside the transaction given up");
 }
