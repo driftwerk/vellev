@@ -937,13 +937,13 @@ pub const PLANNED_FACTOR: usize = 2;
 
 /// About what a merge is reckoned to hold for each row of 768 dimensions and
 /// a short text, gathered on disk: what a cap is told in rows by.
-pub const MERGE_ROW_BYTES: usize = 1;
+pub const MERGE_ROW_BYTES: usize = 2_100;
 
 /// How many merge builds an `allowance` of bytes is shared among, where none
 /// is set.
 pub fn merge_builds_for(allowance: usize) -> usize {
-    let _ = allowance;
-    2
+    let one = 2 * CLUSTERED_ABOVE * MERGE_ROW_BYTES * PLANNED_FACTOR;
+    (allowance / one).max(1)
 }
 
 /// What a merge holds at its peak, reckoned by stage (node memory note,

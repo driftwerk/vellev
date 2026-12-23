@@ -140,6 +140,13 @@ pub struct Settings {
     /// A tenant with this many rows written since its last checkpoint is
     /// flushed.
     pub flush_rows: usize,
+    /// The bytes every merge build of the node may hold between them,
+    /// `None` for no limit: each is planned to come to no more than its
+    /// share, halved, as the reckoning's bounds have it.
+    pub merge_build_bytes: Option<usize>,
+    /// How many merge builds at once. `None` is derived from
+    /// `merge_build_bytes`, or [`MERGE_BUILDS`] without one.
+    pub merge_builds: Option<usize>,
     /// The most rows a tenant holds in memory unflushed: once it holds
     /// them, a write is refused, [`NodeError::Backlogged`], until a flush
     /// goes through. They pile up while flushes fail, as one does whose
@@ -364,6 +371,8 @@ impl Settings {
             group: 64,
             queue: 1_024,
             flush_rows: 50_000,
+            merge_build_bytes: None,
+            merge_builds: None,
             backlog_rows: None,
             flush_backoff: Duration::from_secs(1),
             restore_window: Duration::from_secs(14 * 24 * 60 * 60),
@@ -408,6 +417,16 @@ impl Settings {
     /// whoever makes a node from settings of their own calls it, or runs
     /// without the floor under the grace and the check of the backup
     /// claim.
+    /// How many merge builds at once.
+    pub fn builds_at_once(&self) -> usize {
+        MERGE_BUILDS
+    }
+
+    /// The most a merge's plan may come to, in reckoned bytes.
+    pub fn build_at_most(&self) -> usize {
+        usize::MAX
+    }
+
     pub fn check(&self) -> Result<()> {
         self.request_bounds
             .grace_problem(self.grace)
@@ -3915,5 +3934,42 @@ mod segment_tests {
                 probes: Probes::default(),
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_settings {
+    use super::*;
+
+    fn set(bytes: Option<usize>, builds: Option<usize>) -> Settings {
+        Settings {
+            merge_build_bytes: bytes,
+            merge_builds: builds,
+            ..Settings::new(NodeId::generate("n"))
+        }
+    }
+
+    #[test]
+    fn no_allowance_is_no_cap_and_two_builds() {
+        let settings = set(None, None);
+        assert_eq!(settings.builds_at_once(), MERGE_BUILDS);
+        assert_eq!(settings.build_at_most(), usize::MAX);
+    }
+
+    /// The cap is the allowance over the builds, halved.
+    #[test]
+    fn a_cap_is_a_builds_share_of_the_allowance_halved() {
+        let settings = set(Some(12_000_000_000), Some(3));
+        assert_eq!(settings.builds_at_once(), 3);
+        assert_eq!(settings.build_at_most(), 2_000_000_000);
+        let derived = set(Some(1_000_000_000), None);
+        assert_eq!(derived.builds_at_once(), 1);
+        assert_eq!(derived.build_at_most(), 500_000_000);
+    }
+
+    #[test]
+    fn no_builds_at_once_is_refused() {
+        let wrong = set(Some(1_000_000_000), Some(0)).check();
+        assert!(matches!(wrong, Err(NodeError::Settings(_))), "{wrong:?}");
     }
 }
