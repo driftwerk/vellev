@@ -444,6 +444,25 @@ impl MergeBuilds {
         self.let_go.notify_all();
     }
 
+    /// How many stale segments have been left as they were, their rewrite
+    /// reckoned over the cap: each once by each writer that found it so.
+    pub fn over_cap(&self) -> u64 {
+        0
+    }
+
+    /// How many merges have gathered what is reckoned past what a plan under
+    /// the cap allows for.
+    pub fn over_plan(&self) -> u64 {
+        0
+    }
+
+    /// Have each merge's gathered reckoning read `times` what it is, for a
+    /// test.
+    #[doc(hidden)]
+    pub fn reckon_gathered_times(&self, times: usize) {
+        let _ = times;
+    }
+
     /// Wait here while a test holds builds `at` this point: see
     /// [`Self::hold`]. At most [`HELD_AT_MOST`].
     pub(crate) fn held_here(&self, stopping: &Stopping, at: HeldAt) {

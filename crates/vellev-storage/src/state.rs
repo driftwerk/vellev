@@ -102,46 +102,53 @@ struct Planned {
 
 /// The run of segments to merge next, of segments oldest first as
 /// `(rows, live rows)`, `reckoned` saying what a merge of a run of them is
-/// reckoned to hold.
+/// reckoned to hold, which no run planned takes past
+/// [`Merging::build_at_most`].
 fn planned_run(
     segments: &[(usize, usize)],
     merging: &Merging,
     reckoned: &dyn Fn(std::ops::Range<usize>) -> usize,
 ) -> Planned {
-    let _ = reckoned;
-    Planned {
-        run: due_run(segments, merging),
-        over_cap: Vec::new(),
-    }
-}
-
-fn due_run(segments: &[(usize, usize)], merging: &Merging) -> Option<std::ops::Range<usize>> {
+    let cap = merging.build_at_most;
     let fanout = merging.fanout.max(2);
-    let stale = segments.iter().position(|&(rows, live)| {
+    let mut planned = Planned::default();
+    for (at, &(rows, live)) in segments.iter().enumerate() {
         let dead = rows - live;
-        dead > 0 && dead as f64 >= rows as f64 * merging.stale
-    });
-    if let Some(at) = stale {
-        return Some(at..at + 1);
+        if dead == 0 || (dead as f64) < rows as f64 * merging.stale {
+            continue;
+        }
+        if reckoned(at..at + 1) <= cap {
+            planned.run = Some(at..at + 1);
+            return planned;
+        }
+        planned.over_cap.push(at);
     }
-    // A segment is small while it holds under half a merge's worth of
-    // rows. A run of small ones is merged once it is `fanout` long, or
-    // once it is as large as it can grow, the next being too many to
-    // add: flushes take in what is written while they build, so they
-    // do not come out a neat fraction of a merge.
-    let small = |live: usize| live < merging.rows / 2;
-    let mut start = 0;
-    while start < segments.len() {
+    // A segment is small while it holds under half a merge's worth of rows,
+    // and is reckoned under half the cap: one that is not is full, and left
+    // to be rewritten as it goes stale.
+    let small: Vec<bool> = segments
+        .iter()
+        .enumerate()
+        .map(|(at, &(_, live))| live < merging.rows / 2 && reckoned(at..at + 1) < cap.div_ceil(2))
+        .collect();
+    // A run of small ones is merged once it is `fanout` long, or once it is
+    // as large as it can grow, the next being too many to add: flushes take
+    // in what is written while they build, so they do not come out a neat
+    // fraction of a merge.
+    for start in 0..segments.len() {
         let mut end = start;
         let mut rows = 0;
         while end < segments.len()
-            && small(segments[end].1)
+            && small[end]
             && rows + segments[end].1 <= merging.rows
+            && reckoned(start..end + 1) <= cap
         {
             rows += segments[end].1;
             end += 1;
         }
-        let full = end < segments.len() && small(segments[end].1) || rows >= merging.rows / 2;
+        let full = end < segments.len() && small[end]
+            || rows >= merging.rows / 2
+            || end > start && reckoned(start..end) >= cap.div_ceil(2);
         // The longest of it whose largest segment holds no more than the
         // rest: a merge at least doubles the segment each row is in, past a
         // flush's rows, so no row is written many times over.
@@ -150,11 +157,11 @@ fn due_run(segments: &[(usize, usize)], merging: &Merging) -> Option<std::ops::R
             held -= 1;
         }
         if held - start >= fanout || held - start >= 2 && held == end && full {
-            return Some(start..held);
+            planned.run = Some(start..held);
+            break;
         }
-        start += 1;
     }
-    None
+    planned
 }
 
 /// A run of adjacent segments to be replaced by one holding their live rows.
@@ -2990,8 +2997,14 @@ impl State {
         self.answers.stamp(now)
     }
 
-    /// The merge most worth doing, if any: see [`planned_run`].
-    pub(crate) fn merge_plan(&self, merging: &Merging) -> Option<Merge> {
+    /// The merge most worth doing, if any: see [`planned_run`]; and the
+    /// keys of the segments whose stale rewrite it leaves as over the cap.
+    /// `spilled` as [`Self::merge_reckoning`] takes it.
+    pub(crate) fn merge_within(
+        &self,
+        merging: &Merging,
+        spilled: Option<usize>,
+    ) -> (Option<Merge>, Vec<String>) {
         let sizes = self.segments.iter();
         let sizes: Vec<(usize, usize)> = sizes
             .map(|segment| {
@@ -3001,13 +3014,30 @@ impl State {
                 )
             })
             .collect();
-        planned_run(&sizes, merging, &|_| 0).run.map(|run| Merge {
-            keys: self.segments[run.clone()]
-                .iter()
-                .map(|segment| segment.meta.key.clone())
-                .collect(),
+        let planned = planned_run(&sizes, merging, &|run| {
+            // Nothing is reckoned with no cap to hold it to.
+            if merging.build_at_most == usize::MAX {
+                return 0;
+            }
+            let merge = Merge {
+                run,
+                keys: Vec::new(),
+            };
+            self.merge_reckoning(&merge, merging.clustered_above, spilled)
+                .peak()
+        });
+        let key = |at: usize| self.segments[at].meta.key.clone();
+        let merge = planned.run.map(|run| Merge {
+            keys: run.clone().map(key).collect(),
             run,
-        })
+        });
+        (merge, planned.over_cap.into_iter().map(key).collect())
+    }
+
+    /// As [`Self::merge_within`], the merge alone, its vectors on the heap.
+    #[cfg(test)]
+    pub(crate) fn merge_plan(&self, merging: &Merging) -> Option<Merge> {
+        self.merge_within(merging, None).0
     }
 
     /// What gathering `merge`'s run takes of its segments, in moments, as

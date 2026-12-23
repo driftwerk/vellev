@@ -5563,6 +5563,57 @@ mod tests {
         assert_eq!(due, 1, "the rows the checkpoint took not timed as due");
     }
 
+    /// A writer merging as `merging` says, holding six flushes of forty rows,
+    /// a segment each.
+    async fn six_flushes(merging: Merging) -> Writer {
+        let writer = writer().await.merging_with(merging);
+        writer.commit(vec![create()]).await.unwrap();
+        for flush in 0..6u8 {
+            let rows = (0..40).map(|n| upsert(flush * 40 + n));
+            writer.commit(rows.collect()).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+        writer
+    }
+
+    /// M2-R5: a stale segment whose rewrite is over the cap is left, counted
+    /// once however often it is found so.
+    #[tokio::test]
+    async fn a_stale_segment_over_the_cap_is_left_and_counted_once() {
+        let writer = six_flushes(Merging {
+            fanout: 100,
+            build_at_most: 1,
+            ..MERGING
+        })
+        .await;
+        let gone = |n: u8| Mutation::Delete {
+            collection: notes(),
+            id: ObjectId(uuid::Uuid::from_u128(u128::from(n))),
+            only_if_version: None,
+        };
+        writer.commit((0..30).map(gone).collect()).await.unwrap();
+        for _ in 0..3 {
+            assert!(writer.merge().await.unwrap().is_none(), "rewritten");
+        }
+        assert_eq!(writer.merge_builds.over_cap(), 1);
+    }
+
+    /// M2-R4: a merge whose gathered reckoning comes far over its plan is
+    /// built all the same, and counted.
+    #[tokio::test]
+    async fn a_merge_that_gathers_far_over_its_plan_is_built_and_counted() {
+        let writer = six_flushes(MERGING).await;
+        assert!(writer.merge().await.unwrap().is_some(), "no merge was due");
+        assert_eq!(writer.merge_builds.over_plan(), 0);
+        let writer = six_flushes(MERGING).await;
+        writer.merge_builds.reckon_gathered_times(10);
+        assert!(
+            writer.merge().await.unwrap().is_some(),
+            "dropped, not built"
+        );
+        assert_eq!(writer.merge_builds.over_plan(), 1);
+    }
+
     async fn writer() -> Writer {
         let blobs = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
         writer_on(blobs).await.0
