@@ -544,8 +544,10 @@ pub struct RowIndex {
 }
 
 impl RowIndex {
-    /// About what [`Self::resident`] says, without its walk: from a total
-    /// added to as each row goes in, its bitmaps at two bytes a row.
+    /// About what the index comes to, without a walk: from a total added to
+    /// as each row goes in, its bitmaps at two bytes a row. Under what
+    /// [`Self::resident`] says, which counts the room each allocation has;
+    /// the flush reckoning is fitted to this.
     pub fn running_bytes(&self) -> usize {
         self.running
     }

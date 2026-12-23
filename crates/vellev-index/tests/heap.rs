@@ -130,6 +130,18 @@ fn a_tree_is_counted_however_it_was_built() {
 }
 
 #[test]
+fn a_bitmap_of_runs_is_counted() {
+    let (actual, made) = held(|| {
+        let mut bitmap = RoaringBitmap::new();
+        (0..200).for_each(|at| _ = bitmap.insert_range(at * 65_536..at * 65_536 + 3_000));
+        bitmap.optimize();
+        bitmap
+    });
+    assert_eq!(made.statistics().n_run_containers, 200);
+    holds(bitmap_bytes(&made), actual, 1.1, "runs");
+}
+
+#[test]
 fn a_bitmap_is_counted_in_each_kind_of_container() {
     let rows: [(&str, Vec<u32>); 6] = [
         ("one", vec![7]),
@@ -253,6 +265,10 @@ fn a_filter_index_holds_what_it_says() {
     // Its trees are counted at their sparsest, and these keys came in no
     // order but the counts'.
     holds(index.resident(), actual, 1.3, "as inserted");
+    // By what summarising added alone: the summaries are too small a part
+    // of the whole to be seen in it.
+    let before = index.resident();
     let (summaries, ()) = held(|| index.summarise());
-    holds(index.resident(), actual + summaries, 1.3, "summarised");
+    assert!(summaries > 0, "nothing to range over was summarised");
+    holds(index.resident() - before, summaries, 1.3, "summaries");
 }

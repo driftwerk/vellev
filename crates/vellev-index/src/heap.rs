@@ -101,14 +101,11 @@ pub fn bitmap_bytes(bitmap: &RoaringBitmap) -> usize {
     // An array's bytes are said as four for each value it has room for,
     // though its values take two.
     let arrays = of.n_bytes_array_containers as usize / 4;
-    // A run's are said by the runs it has, four bytes each, not its room.
-    let runs = match of.n_run_containers {
-        0 => 0,
-        count => {
-            let mean = (of.n_bytes_run_containers as usize / 4).div_ceil(count as usize);
-            count as usize * grown(mean)
-        }
-    };
+    // A run's are said by the runs it has, four bytes each and two more
+    // for their count, not by its room: taken for no more than they need,
+    // as `optimize` leaves them.
+    let counts = 2 * of.n_run_containers as usize;
+    let runs = (of.n_bytes_run_containers as usize - counts) / 4;
     containers
         + each(of.n_array_containers, arrays, 2)
         + each(of.n_run_containers, runs, 4)
