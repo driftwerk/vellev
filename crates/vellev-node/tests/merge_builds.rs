@@ -1,21 +1,20 @@
-//! A node's merges (merge note, step 3, §7 and §7.7). Over its memory
-//! budget it stops the merge of a tenant it would let go and cannot yet,
-//! and lets the tenant go at a later round, once the build has ended; never
-//! while a request holds the tenant. It builds at most `MERGE_BUILDS`
-//! merges at once, a stopped one that runs on still among them until it
-//! ends, and what that one was reckoned to hold counts as draining until
-//! then.
+//! A node's merges (merge note, step 3, §7 and §7.7; node memory note,
+//! §2.7). Over its memory budget it keeps a tenant whose merge has planned,
+//! for so long at the most, and stops no merge for the budget. It builds at
+//! most `MERGE_BUILDS` merges at once, a stopped one that runs on still
+//! among them until it ends, and what that one was reckoned to hold counts
+//! as draining until then.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
     ObjectId, Property, RequestId, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{MergesStopped, Node, NodeError, Settings};
+use vellev_node::{LetGoSpares, MergesStopped, Node, NodeError, Settings};
 use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs, SpillFigures, SpillsTold};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, Point};
 use vellev_storage::timings::{Holder, MergeEnd, Timed};
@@ -118,6 +117,17 @@ async fn four_flushes(node: &Node, name: &str) {
     }
 }
 
+/// Sweep until `node` holds no tenant.
+async fn swept_away(node: &Node) {
+    within(10, "never let go once its merge ended", async {
+        while node.resident() > 0 {
+            node.sweep_now().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
 /// The tenants a sweep during a free finds: "freeing", held, with what its
 /// merge replaced waiting to be freed; "merging", with a merge of its own
 /// under way, held where it builds; and "idle", which nothing holds.
@@ -216,116 +226,98 @@ async fn a_sweep_during_a_free_stops_nothing_and_lets_nothing_go() {
     drop(freeing);
 }
 
-/// Rule 4b: over its memory budget, a node stops the merge of a tenant it
-/// would let go but cannot yet, as its maintenance holds it; the build
-/// ends at once, not when it would have, and the node lets the tenant go
-/// at a later round. What it counts, held and draining, falls.
+/// M7-R1: over its budget, a node keeps a tenant whose merge has planned,
+/// sweep after sweep, and stops nothing; past its bound it takes the tenant
+/// and stops the merge, counted once as the let-go's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn over_its_budget_a_node_stops_a_tenant_s_merge_and_lets_it_go_once_the_build_ends() {
+async fn over_its_budget_a_node_keeps_a_tenant_for_its_merge_no_longer_than_its_bound() {
+    let bound = Duration::from_secs(3);
     let node = node(|settings| {
         settings.flush_rows = NOTES as usize;
         settings.memory = Some(1);
-        // Swept every second; let go for being idle only after the budget
-        // has let it go.
-        settings.tenant_idle = Duration::from_secs(4);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+        settings.spared_at_most = bound;
     });
     let builds = node.merge_builds().clone();
-    // A build that runs on until its merge is stopped.
     builds.hold(Some(Holding::UntilStopped));
     four_flushes(&node, "merging").await;
     until(30, "the tenant's merge never came to build", || {
         builds.held() == 1
     })
     .await;
-    // Unused for longer than any tenant is kept regardless.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    assert!(node.resident() > 0);
-    node.sweeping();
-    // The first sweep, a second from now, finds the node over its budget.
-    until(
-        3,
-        "the merge's build ran on for over 2 s after the sweep that would let its tenant go",
-        || builds.under_way() == 0,
-    )
+    tokio::time::sleep(RESIDENT_PAST).await;
+    for _ in 0..3 {
+        node.sweep_now().await;
+    }
+    let chosen = Instant::now();
+    assert_eq!(builds.held(), 1, "its merge was stopped");
+    assert_eq!(builds.draining(), 0, "its merge was stopped");
+    assert!(node.resident() > 0, "the tenant was let go mid-merge");
+    assert_eq!(node.tenants_spared_bytes(), node.resident(), "M7-R20");
+    tokio::time::sleep_until((chosen + bound + Duration::from_millis(200)).into()).await;
+    node.sweep_now().await;
+    until(2, "the merge ran on past the bound", || {
+        builds.under_way() == 0
+    })
     .await;
+    until(5, "the tenant was never let go", || node.resident() == 0).await;
+    assert_eq!(node.tenants_spared_bytes(), 0, "M7-R20");
+    assert_eq!(node.merges().stopped.let_go, 1);
+    assert_eq!(node.merges().stopped_for_budget, 0);
     assert_eq!(
-        builds.draining(),
-        0,
-        "a stopped merge that has ended is counted as draining"
+        node.let_go_spares(),
+        LetGoSpares {
+            bound: 1,
+            ..LetGoSpares::default()
+        }
     );
-    assert!(
-        node.merges().stopped_for_budget >= 1,
-        "the merge stopped for the budget was not counted"
-    );
-    until(10, "the tenant was never let go", || node.resident() == 0).await;
 }
 
-/// A sweep takes a request's hold on a tenant as it does its maintenance's:
-/// over its budget it stops a merge the request makes, but never takes the
-/// tenant out from under the request, however many rounds go by. Once the
-/// request ends, the tenant is let go.
+/// M7-R2: a merge a request makes is never stopped for the budget, and a
+/// tenant a request holds is neither let go nor spared, so that its next
+/// merge goes ahead. Once the request ends, the tenant is let go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_tenant_a_request_holds_is_not_let_go_while_its_merge_is_stopped() {
+async fn a_merge_a_request_makes_is_never_stopped_for_the_budget() {
     let node = node(|settings| {
         // Flushed only as the request asks.
         settings.flush_rows = 1_000;
         settings.memory = Some(1);
-        settings.tenant_idle = Duration::from_secs(4);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
     });
     let builds = node.merge_builds().clone();
-    builds.hold(Some(Holding::UntilStopped));
-    node.create_tenant(&tenant("asked")).await.unwrap();
-    let held = node.tenant(&tenant("asked")).await.unwrap();
-    held.write(vec![notes()]).await.unwrap();
-    for flush in 0..4 {
+    builds.hold(Some(Holding::UntilLetGo));
+    let (held, request) = merged_by_a_request(&node, "asked").await;
+    tokio::time::sleep(RESIDENT_PAST).await;
+    for _ in 0..3 {
+        node.sweep_now().await;
+    }
+    assert_eq!(builds.draining(), 0, "the request's merge was stopped");
+    assert!(node.resident() > 0, "let go while a request held it");
+    builds.hold(None);
+    within(30, "the request never ended", request)
+        .await
+        .unwrap();
+    assert_eq!(held.read(|state| state.segments().count()), 1);
+    node.sweep_now().await;
+    for flush in 4..8 {
         let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
         held.write(batch).await.unwrap();
         held.flush().await.unwrap();
     }
-    // A request that merges the tenant, and goes on holding it after.
-    let (merged, compacted) = tokio::sync::oneshot::channel();
-    let go_on = Arc::new(tokio::sync::Notify::new());
-    let request = tokio::spawn({
-        let go_on = go_on.clone();
-        async move {
-            let compacted = held.compact(Duration::from_secs(60 * 60)).await;
-            merged.send(compacted.map(|_| ())).unwrap();
-            go_on.notified().await;
-            held.write(vec![note(1_000)]).await.map(|_| ())
-        }
-    });
-    until(30, "the request's merge never came to build", || {
-        builds.held() == 1
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    node.sweeping();
-    let compacted = within(5, "the request's merge was never stopped", compacted).await;
-    compacted.unwrap().expect("a stopped merge is no failure");
-    // Round after round, a sweep a second.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(
-        node.resident() > 0,
-        "a tenant was let go while a request held it"
-    );
-    // Re-review of #165, L2: one merge was stopped, though every round
-    // since found the tenant held and asked again.
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
     assert_eq!(
-        node.merges().stopped_for_budget,
+        held.read(|state| state.segments().count()),
         1,
-        "stops counted that stopped no merge"
+        "a tenant a request holds was told to merge no more"
     );
-    assert!(node.tenants_kept_by_sweeps() >= 3, "kept round after round");
-    go_on.notify_one();
-    let written = within(10, "the request never ended", request)
-        .await
-        .unwrap();
-    written.expect("the request lost its tenant part way");
-    until(
-        10,
-        "the tenant was never let go once the request ended",
-        || node.resident() == 0,
-    )
+    assert_eq!(node.merges().stopped_for_budget, 0);
+    assert_eq!(node.merges().stopped, MergesStopped::default());
+    drop(held);
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    until(10, "never let go once the request ended", || {
+        node.resident() == 0
+    })
     .await;
 }
 
@@ -403,11 +395,11 @@ async fn a_node_builds_at_most_merge_builds_at_once_a_stopped_one_among_them_unt
     );
 }
 
-/// What a stopped merge still drains counts against the budget: a node
-/// within it by what its tenants hold lets another go while a tenant it
-/// gave up has a build that runs on.
+/// What a stopped merge drains is not counted against the budget, as a
+/// stopped build holds its turn still and its bytes are the allowance's;
+/// what a store keeps of an abandoned one is (decision of 31 Oct, 12).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_a_stopped_merge_drains_counts_against_the_budget() {
+async fn what_a_stopped_merge_drains_does_not_count_against_the_budget() {
     let few = || -> Vec<Mutation> {
         std::iter::once(notes())
             .chain((0..NOTES / 2).map(|n| note(10_000 + n)))
@@ -426,13 +418,11 @@ async fn what_a_stopped_merge_drains_counts_against_the_budget() {
     let one = sizing.resident();
     assert!(one > 0);
 
-    // Just within the budget with that tenant alone. Swept every five
-    // seconds; let go for being idle only after twenty, well after the
-    // rule is done.
+    // Just within the budget with that tenant alone.
     let node = node(|settings| {
         settings.flush_rows = NOTES as usize;
         settings.memory = Some(one);
-        settings.tenant_idle = Duration::from_secs(20);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
     });
     let builds = node.merge_builds().clone();
     builds.hold(Some(Holding::UntilLetGo));
@@ -445,30 +435,26 @@ async fn what_a_stopped_merge_drains_counts_against_the_budget() {
         .unwrap();
     four_flushes(&node, "dropped").await;
     until(30, "the merge never came to build", || builds.held() == 1).await;
-    // Given up: no longer held, its build runs on, draining.
     node.drop_tenant(&tenant("dropped")).await.unwrap();
     until(5, "the stopped merge was never counted as draining", || {
         builds.draining() > 0
     })
     .await;
     assert_eq!(node.resident(), one, "the tenant kept holds what it held");
-    // Used now, however long the rule took to come here: let go for being
-    // idle only well after the rule is done.
-    node.tenant(&tenant("kept")).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    node.sweeping();
-    until(
-        8,
-        "a tenant was not let go for what a stopped merge drains",
-        || node.resident() == 0,
-    )
-    .await;
-    builds.hold(None);
-    until(30, "the stopped build was never let go", || {
-        builds.under_way() == 0
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    assert_eq!(
+        node.resident(),
+        one,
+        "a tenant was let go for what a stopped merge drains"
+    );
+    builds.count_as_abandoned(1);
+    node.sweep_now().await;
+    until(5, "an abandoned merge's bytes were not counted", || {
+        node.resident() == 0
     })
     .await;
-    assert_eq!(builds.draining(), 0);
+    builds.hold(None);
 }
 
 /// A tenant's flushes never wait behind other tenants' merges: with every
@@ -523,11 +509,11 @@ async fn a_tenant_s_flushes_never_wait_behind_other_tenants_merges() {
     .await;
 }
 
-/// Over its budget, a node lets go of what it can take out before it stops
-/// any merge: a tenant mid-merge that cannot be taken out, the least
-/// recently used, keeps its merge when letting another go is enough.
+/// M7-R6: over its budget, a node lets go of what it can take out, and keeps
+/// the tenant mid-merge, the least recently used, whether or not that is
+/// enough: its merge goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn over_its_budget_a_node_stops_no_merge_when_letting_others_go_is_enough() {
+async fn over_its_budget_a_node_stops_no_merge_whether_or_not_letting_others_go_is_enough() {
     let few = || -> Vec<Mutation> {
         std::iter::once(notes())
             .chain((0..NOTES / 2).map(|n| note(10_000 + n)))
@@ -544,44 +530,39 @@ async fn over_its_budget_a_node_stops_no_merge_when_letting_others_go_is_enough(
     let both = sizing.resident();
     sizing.merge_builds().hold(None);
 
-    // Over the budget with both, within it with either.
-    let node = node(|settings| {
-        settings.flush_rows = NOTES as usize;
-        settings.memory = Some(both - 1);
-        // Swept every two seconds; let go for being idle only well after
-        // the rule is done.
-        settings.tenant_idle = Duration::from_secs(8);
-    });
-    let builds = node.merge_builds().clone();
-    builds.hold(Some(Holding::UntilStopped));
-    four_flushes(&node, "merging").await;
-    until(30, "the merge never came to build", || builds.held() == 1).await;
-    node.create_tenant(&tenant("idle")).await.unwrap();
-    node.tenant(&tenant("idle"))
-        .await
-        .unwrap()
-        .write(few())
-        .await
-        .unwrap();
-    assert_eq!(node.resident(), both);
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    node.sweeping();
-    until(4, "the tenant that could go was never let go", || {
-        node.resident() < both
-    })
-    .await;
-    // A round more: the merge goes on.
-    for _ in 0..250 {
-        assert_eq!(
-            builds.held(),
-            1,
-            "a merge was stopped though letting another tenant go was enough"
-        );
-        assert_eq!(builds.draining(), 0);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    // Over by less than the idle one holds, and by more than both do.
+    for budget in [both - 1, 1] {
+        let node = node(|settings| {
+            settings.flush_rows = NOTES as usize;
+            settings.memory = Some(budget);
+            settings.tenant_idle = Duration::from_secs(60 * 60);
+        });
+        let builds = node.merge_builds().clone();
+        builds.hold(Some(Holding::UntilStopped));
+        four_flushes(&node, "merging").await;
+        until(30, "the merge never came to build", || builds.held() == 1).await;
+        node.create_tenant(&tenant("idle")).await.unwrap();
+        node.tenant(&tenant("idle"))
+            .await
+            .unwrap()
+            .write(few())
+            .await
+            .unwrap();
+        assert_eq!(node.resident(), both);
+        tokio::time::sleep(RESIDENT_PAST).await;
+        for _ in 0..3 {
+            node.sweep_now().await;
+        }
+        until(4, "the tenant that could go was never let go", || {
+            node.resident() < both
+        })
+        .await;
+        assert!(node.resident() > 0, "the merging tenant was let go");
+        assert_eq!(builds.held(), 1, "its merge was stopped");
+        assert_eq!(builds.draining(), 0, "its merge was stopped");
+        builds.hold(None);
+        until(60, "the merge was never made", || builds.under_way() == 0).await;
     }
-    builds.hold(None);
-    until(60, "the merge was never made", || builds.under_way() == 0).await;
 }
 
 /// Losing its hold on a tenant stops a merge that a request makes, which
@@ -978,39 +959,40 @@ async fn a_round_whose_merge_fails_or_is_skipped_still_cleans_up() {
     }
 }
 
-/// M7-R4, for the sweep's own stop: every sweep that finds the tenant held
-/// asks again, with the build held throughout, and the merge is counted
-/// once, there and nowhere else, whatever goes on to stop it again.
+/// M7-R13: a tenant is kept for its merge from its plan, at whatever stage
+/// its build is, is never stopped, and goes at a sweep after the merge has
+/// committed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_merge_stopped_for_the_budget_is_counted_once_and_nowhere_else() {
-    let node = node(|settings| {
-        // Flushed only as the request asks.
-        settings.flush_rows = 1_000;
-        settings.memory = Some(1);
-        settings.tenant_idle = Duration::from_secs(60 * 60);
-    });
-    let builds = node.merge_builds().clone();
-    builds.hold(Some(Holding::UntilLetGo));
-    let (held, request) = merged_by_a_request(&node, "asked").await;
-    // Unused for longer than any tenant is kept regardless.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    for _ in 0..3 {
-        node.sweep_now().await;
+async fn a_merge_keeps_its_tenant_from_its_plan_at_every_stage_of_its_build() {
+    for stage in [
+        Holding::UntilLetGo,
+        Holding::GatheringUntilLetGo,
+        Holding::BuiltUntilLetGo,
+    ] {
+        let node = node(|settings| {
+            settings.flush_rows = NOTES as usize;
+            settings.memory = Some(1);
+            settings.tenant_idle = Duration::from_secs(60 * 60);
+        });
+        let builds = node.merge_builds().clone();
+        builds.hold(Some(stage));
+        four_flushes(&node, "merging").await;
+        until(30, "the merge never came to build", || builds.held() == 1).await;
+        tokio::time::sleep(RESIDENT_PAST).await;
+        for _ in 0..3 {
+            node.sweep_now().await;
+        }
+        assert_eq!(builds.draining(), 0, "stopped at {stage:?}");
+        assert!(node.resident() > 0, "let go at {stage:?}");
+        builds.hold(None);
+        until(30, "the merge never ended", || builds.under_way() == 0).await;
+        swept_away(&node).await;
+        assert_eq!(node.merges().stopped, MergesStopped::default(), "{stage:?}");
+        assert_eq!(node.let_go_spares().merge_ended, 1, "{stage:?}");
+        let held = node.tenant(&tenant("merging")).await.unwrap();
+        let segments = held.read(|state| state.segments().count());
+        assert_eq!(segments, 1, "never committed: {stage:?}");
     }
-    assert!(builds.draining() > 0, "the merge was not stopped");
-    assert_eq!(builds.held(), 1, "the build held is held still");
-    assert_eq!(
-        node.merges().stopped_for_budget,
-        1,
-        "one merge, three sweeps"
-    );
-    node.drop_tenant(&tenant("asked")).await.unwrap();
-    assert_eq!(node.merges().stopped, MergesStopped::default());
-    builds.hold(None);
-    within(30, "the request never ended", request)
-        .await
-        .unwrap();
-    drop(held);
 }
 
 /// Tenant `name`, its maintenance merging it, that merge held past loading
@@ -1133,72 +1115,499 @@ async fn a_merge_past_loading_on_a_request_is_not_counted_when_the_hold_is_lost(
     assert_eq!(node.merges().stopped, MergesStopped::default());
 }
 
-/// The sweep's stop aborts nothing either. One too late for a merge stops
-/// nothing, and counts nothing, and the merge commits.
+/// M7-R14: a merge past loading back what it built is never stopped by a
+/// sweep, and commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stop_for_the_budget_too_late_counts_nothing_and_the_merge_commits() {
-    let node = node(|settings| {
-        // Flushed only as the request asks.
-        settings.flush_rows = 1_000;
-        settings.memory = Some(1);
-        settings.tenant_idle = Duration::from_secs(60 * 60);
-    });
-    node.create_tenant(&tenant("asked")).await.unwrap();
-    let held = node.tenant(&tenant("asked")).await.unwrap();
-    let gate = held.hold_merges_before_commit();
-    held.write(vec![notes()]).await.unwrap();
-    for flush in 0..4 {
-        let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
-        held.write(batch).await.unwrap();
-        held.flush().await.unwrap();
-    }
-    let request = tokio::spawn({
-        let held = held.clone();
-        async move { held.compact(Duration::from_secs(60 * 60)).await }
-    });
-    within(
-        30,
-        "the merge never came past loading",
-        gate.reached.notified(),
-    )
-    .await;
-    // Unused for longer than any tenant is kept regardless.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    node.sweep_now().await;
-    assert_eq!(node.merges().stopped_for_budget, 0, "a stop too late");
-    gate.release.notify_one();
-    let answered = within(30, "the request never ended", request).await;
-    answered.unwrap().expect("the merge commits");
-    assert_eq!(held.read(|state| state.segments().count()), 1, "merged");
-    assert_eq!(node.merges().stopped_for_budget, 0);
-}
-
-/// A merge the sweep's stop came too late for, cut off with its task after,
-/// is one merge, counted once, as what cut it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_merge_too_late_for_the_budget_and_then_cut_off_is_counted_once() {
+async fn a_sweep_leaves_a_merge_past_loading_to_commit() {
     let node = node(|settings| {
         settings.flush_rows = NOTES as usize;
         settings.memory = Some(1);
         settings.tenant_idle = Duration::from_secs(60 * 60);
     });
+    let gate = past_loading(&node, "merging").await;
+    tokio::time::sleep(RESIDENT_PAST).await;
+    for _ in 0..3 {
+        node.sweep_now().await;
+    }
+    assert!(node.resident() > 0, "let go past loading");
+    gate.release.notify_one();
+    swept_away(&node).await;
+    assert_eq!(node.merges().stopped, MergesStopped::default());
+    let held = node.tenant(&tenant("merging")).await.unwrap();
+    assert_eq!(held.read(|state| state.segments().count()), 1, "merged");
+}
+
+/// M7-R16: at the bound a merge past loading is cut off with its task, and
+/// counted once, as the let-go's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_past_loading_at_the_bound_is_cut_off_and_counted_once() {
+    let node = node(|settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+        settings.spared_at_most = Duration::from_secs(1);
+    });
     let _gate = past_loading(&node, "merging").await;
-    // Unused for longer than any tenant is kept regardless.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    tokio::time::sleep(RESIDENT_PAST).await;
     node.sweep_now().await;
-    assert_eq!(node.merges().stopped_for_budget, 0, "a stop too late");
-    node.drop_tenant(&tenant("merging")).await.unwrap();
-    let merges = node.merges();
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    until(5, "the tenant was never let go", || node.resident() == 0).await;
     assert_eq!(
-        (merges.stopped_for_budget, merges.stopped),
+        (node.merges().stopped_for_budget, node.merges().stopped),
         (
             0,
             MergesStopped {
-                drop: 1,
+                let_go: 1,
                 ..MergesStopped::default()
             }
         )
     );
+}
+
+/// At the bound the merge is stopped as the tenant is taken, not once its
+/// flush before letting go is done: it does not run on beside that flush.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_the_bound_a_merge_is_stopped_before_the_flush_ahead_of_letting_go() {
+    let store = failing_flushes();
+    let node = node_on(store.clone(), |settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+        settings.spared_at_most = Duration::from_secs(1);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilStopped));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    // A row left for the let-go to flush, that flush held.
+    node.tenant(&tenant("merging"))
+        .await
+        .unwrap()
+        .write(vec![note(9_999)])
+        .await
+        .unwrap();
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    tokio::time::sleep(RESIDENT_PAST).await;
+    store.holding.store(true, Ordering::SeqCst);
+    let sweep = tokio::spawn({
+        let node = node.clone();
+        async move { node.sweep_now().await }
+    });
+    until(10, "the flush before letting go never began", || {
+        store.held.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    until(5, "the merge ran on beside the flush", || {
+        builds.under_way() == 0
+    })
+    .await;
+    store.holding.store(false, Ordering::SeqCst);
+    within(30, "the sweep never ended", sweep).await.unwrap();
+    assert_eq!(node.merges().stopped.let_go, 1);
+}
+
+/// No clean is begun beside the merge a tenant is spared for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spared_tenant_is_not_cleaned_up_beside_its_merge() {
+    let store = failing_flushes();
+    let node = node_on(store.clone(), |settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+        settings.clean_at_least_every = Duration::from_secs(1);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    // One begun before the sweep ends first.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    store.listing.store(false, Ordering::SeqCst);
+    store.holding_listings.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(!store.listing.load(Ordering::SeqCst), "it was cleaned up");
+    store.holding_listings.store(false, Ordering::SeqCst);
+    builds.hold(None);
+}
+
+/// A spared tenant's round ends with its merge, however the merge ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spared_tenant_is_not_cleaned_up_once_its_merge_is_dropped() {
+    let store = failing_flushes();
+    let node = node_on(store.clone(), |settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    let writer = node
+        .tenant(&tenant("merging"))
+        .await
+        .unwrap()
+        .writer()
+        .clone();
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    store.holding_listings.store(true, Ordering::SeqCst);
+    writer.stop_merges();
+    builds.hold(None);
+    until(30, "the merge never ended", || builds.under_way() == 0).await;
+    // Long enough for its round to come to a clean, with no sweep meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!store.listing.load(Ordering::SeqCst), "it was cleaned up");
+    store.holding_listings.store(false, Ordering::SeqCst);
+}
+
+/// At the bound a tenant whose building lock is busy is taken all the same,
+/// its flush not made and counted as skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_the_bound_a_busy_tenant_is_taken_unflushed() {
+    let node = node(|settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+        settings.spared_at_most = Duration::from_secs(1);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilStopped));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    let writer = {
+        let held = node.tenant(&tenant("merging")).await.unwrap();
+        held.write(vec![note(9_999)]).await.unwrap();
+        held.writer().clone()
+    };
+    let building = writer.building_when_free().await;
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    assert!(node.tenants_spared_bytes() > 0, "not spared");
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    assert_eq!(node.resident(), 0, "kept past its bound");
+    assert_eq!(node.let_go().flushes_skipped, 1);
+    assert_eq!(node.let_go_spares().bound, 1);
+    drop(building);
+}
+
+/// M7-R17: a spared tenant's merge is its last: a second one due as the
+/// first ends never takes a turn, and the tenant goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spared_tenant_begins_no_further_merge() {
+    let node = node(|settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    // Four flushes more: a second merge is due.
+    {
+        let held = node.tenant(&tenant("merging")).await.unwrap();
+        for flush in 4..8 {
+            let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+            held.write(batch).await.unwrap();
+            until(30, "never flushed", || held.read(State::unflushed) == 0).await;
+        }
+    }
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    let turns = builds.turns_taken();
+    builds.hold(None);
+    until(30, "the merge never ended", || builds.under_way() == 0).await;
+    swept_away(&node).await;
+    assert_eq!(builds.turns_taken(), turns, "a second merge began");
+}
+
+/// M7-R18: a use of a spared tenant ends the spare, and the node's own merge
+/// of it goes ahead, without waiting for a flush or a round's interval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_use_of_a_spared_tenant_has_its_merges_go_on() {
+    let node = node(|settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    {
+        let held = node.tenant(&tenant("merging")).await.unwrap();
+        for flush in 4..8 {
+            let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+            held.write(batch).await.unwrap();
+            until(30, "never flushed", || held.read(State::unflushed) == 0).await;
+        }
+    }
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    let turns = builds.turns_taken();
+    builds.hold(None);
+    // The round its merge is in ends, refused the next.
+    until(30, "the merge never ended", || builds.under_way() == 0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(builds.turns_taken(), turns, "a second merge began");
+    assert_eq!(node.unsettled(), 1, "a round refused counted as made");
+    let held = node.tenant(&tenant("merging")).await.unwrap();
+    until(10, "its merges never went on once it was used", || {
+        held.read(|state| state.segments().count()) == 1
+    })
+    .await;
+    assert_eq!(node.let_go_spares().used, 1);
+}
+
+/// M7-R18: a node back within its budget spares no tenant in use any longer,
+/// and its merges go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_back_within_its_budget_ends_its_spares() {
+    let over = 1 << 31;
+    let node = node(|settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1 << 30);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    // Four flushes more: a second merge is due.
+    let writer = {
+        let held = node.tenant(&tenant("merging")).await.unwrap();
+        for flush in 4..8 {
+            let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+            held.write(batch).await.unwrap();
+            until(30, "never flushed", || held.read(State::unflushed) == 0).await;
+        }
+        held.writer().clone()
+    };
+    tokio::time::sleep(RESIDENT_PAST).await;
+    builds.count_as_abandoned(over);
+    node.sweep_now().await;
+    assert!(
+        node.tenants_spared_bytes() > 0,
+        "not spared over the budget"
+    );
+    // Taken back: the count wraps.
+    builds.count_as_abandoned(over.wrapping_neg());
+    node.sweep_now().await;
+    assert_eq!(node.tenants_spared_bytes(), 0, "spared within the budget");
+    assert_eq!(node.let_go_spares().used, 1);
+    builds.hold(None);
+    let segments = || writer.partition().read(|state| state.segments().count());
+    until(30, "its merges did not go on", || segments() == 1).await;
+}
+
+/// The round a spared tenant's merge ends makes no clean or rows pass, which
+/// would keep the tenant past its merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spared_tenant_is_not_cleaned_up_as_its_merge_ends() {
+    let store = failing_flushes();
+    let node = node_on(store.clone(), |settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    // Four flushes more: a second merge is due, to be refused.
+    {
+        let held = node.tenant(&tenant("merging")).await.unwrap();
+        for flush in 4..8 {
+            let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+            held.write(batch).await.unwrap();
+            until(30, "never flushed", || held.read(State::unflushed) == 0).await;
+        }
+    }
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    // A clean lists the store, and would wait there.
+    store.holding_listings.store(true, Ordering::SeqCst);
+    builds.hold(None);
+    swept_away(&node).await;
+    assert!(!store.listing.load(Ordering::SeqCst), "it was cleaned up");
+    store.holding_listings.store(false, Ordering::SeqCst);
+}
+
+/// A store under a cache that holds its writes of merged files while
+/// `holding`.
+#[cfg(unix)]
+#[derive(Debug)]
+struct MergedHeld {
+    inner: Arc<dyn Blobs>,
+    holding: AtomicBool,
+    held: AtomicUsize,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl Blobs for MergedHeld {
+    async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
+        if key.contains("-merged") && self.holding.load(Ordering::SeqCst) {
+            self.held.fetch_add(1, Ordering::SeqCst);
+            while self.holding.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<bytes::Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// Where M7-R19's merge is as its tenant is chosen.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Spilled {
+    /// Gathering, and left to commit.
+    Commits,
+    /// Gathering, and cut at the bound.
+    CutGathering,
+    /// Its upload held by the store, and cut at the bound.
+    CutUploading,
+}
+
+/// M7-R19: a spared merge gathering in the store's cache commits, and one cut
+/// at the bound, gathering or uploading, leaves no spill behind, no merged
+/// file in the store when it had put none, and every row.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spared_merge_gathered_on_disk_commits_or_leaves_nothing() {
+    for case in [
+        Spilled::Commits,
+        Spilled::CutGathering,
+        Spilled::CutUploading,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MergedHeld {
+            inner: Arc::new(ObjectBlobs::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            ))),
+            holding: AtomicBool::new(case == Spilled::CutUploading),
+            held: AtomicUsize::new(0),
+        });
+        let disk = Disk::new(Duration::from_secs(10), 20 * 1024 * 1024, 64);
+        let cached = CachedBlobs::new(store.clone(), dir.path()).on(disk);
+        let cut = case != Spilled::Commits;
+        let node = node_on(Arc::new(cached), |settings| {
+            settings.flush_rows = NOTES as usize;
+            settings.memory = Some(1);
+            settings.tenant_idle = Duration::from_secs(60 * 60);
+            if cut {
+                settings.spared_at_most = Duration::from_secs(1);
+            }
+        });
+        let builds = node.merge_builds().clone();
+        if case != Spilled::CutUploading {
+            builds.hold(Some(Holding::GatheringUntilLetGo));
+        }
+        four_flushes(&node, "merging").await;
+        until(30, "the merge never came to be held", || {
+            builds.held() == 1 || store.held.load(Ordering::SeqCst) > 0
+        })
+        .await;
+        if case != Spilled::CutUploading {
+            assert_eq!(spills(dir.path()), 1, "gathered on the heap");
+        }
+        tokio::time::sleep(RESIDENT_PAST).await;
+        node.sweep_now().await;
+        if cut {
+            tokio::time::sleep(RESIDENT_PAST).await;
+            node.sweep_now().await;
+        }
+        builds.hold(None);
+        builds.let_one_go();
+        store.holding.store(false, Ordering::SeqCst);
+        swept_away(&node).await;
+        until(30, "a spill stays", || {
+            spills(dir.path()) == 0 && builds.under_way() == 0 && node.spills().bytes == 0
+        })
+        .await;
+        assert_eq!(builds.draining(), 0, "{case:?}");
+        let spares = node.let_go_spares();
+        assert_eq!(
+            (
+                node.merges().stopped.let_go,
+                spares.bound,
+                spares.merge_ended
+            ),
+            if cut { (1, 1, 0) } else { (0, 0, 1) },
+            "{case:?}"
+        );
+        if case == Spilled::CutGathering {
+            let files = store.inner.list("merging/").await.unwrap();
+            assert!(!files.is_empty(), "listed nothing");
+            let merged = files.iter().filter(|file| file.key.contains("-merged"));
+            assert_eq!(merged.count(), 0, "a merged file left");
+        }
+        let held = node.tenant(&tenant("merging")).await.unwrap();
+        let (segments, rows) = held.read(|state| {
+            let rows = (state.segments())
+                .map(|segment| (segment.rows - segment.tombstones) as usize)
+                .sum::<usize>();
+            (state.segments().count(), rows)
+        });
+        assert_eq!(segments, if cut { 4 } else { 1 }, "{case:?}");
+        assert_eq!(rows, 4 * NOTES as usize, "rows lost: {case:?}");
+    }
+}
+
+/// A merge queued behind its tenant's flush or clean, not yet planned, is
+/// not spared: a sweep that finds the building lock busy has it make no
+/// plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_yet_to_plan_behind_a_busy_tenant_does_not_plan() {
+    let node = node(|settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+        settings.merge_builds = Some(1);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "holding").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    four_flushes(&node, "queued").await;
+    until(30, "the second merge never asked for its turn", || {
+        builds.asking() == 1
+    })
+    .await;
+    let writer = node
+        .tenant(&tenant("queued"))
+        .await
+        .unwrap()
+        .writer()
+        .clone();
+    let building = writer.building_when_free().await;
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    builds.hold(None);
+    // It takes its turn as the other ends, and is refused as it would plan.
+    until(10, "it planned, though spared", || {
+        writer.merges_refused() == 1
+    })
+    .await;
+    until(30, "the merge never ended", || builds.under_way() == 0).await;
+    let segments = writer.partition().read(|state| state.segments().count());
+    assert_eq!(segments, 4, "it merged");
+    drop(building);
 }
 
 /// Write `held` steadily, half a flush every tenth of a second, until

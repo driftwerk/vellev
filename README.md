@@ -433,6 +433,11 @@ keys, only commas and whitespace) are refused, and the node gives up after
 10 seconds (about 15 at most). Each start, a retry included, needs a pipe of
 its own.
 
+With the flag, the node takes nothing about Postgres from the environment: it
+does not start while a `PG*` variable the driver reads (`PGHOST`,
+`PGPASSWORD`, `PGSSLMODE` and the rest) is set, and a URL without a password
+takes none from `~/.pgpass`.
+
 Only these two secrets take the pipe; others, such as `--embedding-keys`
 (`VELLEV_EMBEDDING_KEYS`) and the object store's AWS credentials, do not. On
 Linux, another process of the same user can open the pipe through `/proc`,
@@ -464,7 +469,9 @@ answered 403.
 A node lets go of a tenant nobody has used for `VELLEV_TENANT_IDLE_SECS`
 (15 minutes), flushing it first, so any node can take it. `VELLEV_MEMORY_MB`
 bounds what the tenants a node holds may take in memory together; past it
-the least recently used are let go. It counts what the tenants hold at rest,
+the least recently used are let go. A tenant whose merge has planned is
+kept until the merge ends, and at most 15 minutes, so the node can hold more
+than that meanwhile. It counts what the tenants hold at rest,
 not what a flush or merge copies while it runs, and with one tenant there is
 nothing to let go.
 

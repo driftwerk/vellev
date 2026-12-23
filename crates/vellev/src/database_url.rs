@@ -1,0 +1,239 @@
+//! What the node makes of its database URL before sqlx reads it, so that
+//! nothing in it is logged, and so that with `--secrets-fd` it is the whole
+//! of how Postgres is reached.
+//!
+//! sqlx (0.8.6) logs the name and the value of a query parameter it doesn't
+//! know, and quotes an `sslmode` it can't read in its error. It also starts
+//! from the `PG*` variables and `~/.pgpass`, and lets the URL override them.
+
+use std::borrow::Cow;
+
+use eyre::{bail, eyre, Result};
+use url::Url;
+
+/// The query parameters sqlx reads: those of its `parse_from_url`, and
+/// `options[name]`.
+const READ: [&str; 18] = [
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "application_name",
+    "options",
+];
+
+/// Parameters other Postgres clients take and sqlx doesn't: safe to name
+/// when ignored. Any other name may be a piece of a secret.
+const NAMED: [&str; 12] = [
+    "channel_binding",
+    "connect_timeout",
+    "gssencmode",
+    "keepalives",
+    "sslcrl",
+    "sslnegotiation",
+    "sslpassword",
+    "sslsni",
+    "target_session_attrs",
+    "tcp_user_timeout",
+    "schema",
+    "pgbouncer",
+];
+
+const SSL_MODES: [&str; 6] = [
+    "disable",
+    "allow",
+    "prefer",
+    "require",
+    "verify-ca",
+    "verify-full",
+];
+
+/// The variables sqlx reads its connection from.
+const VARIABLES: [&str; 13] = [
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGDATABASE",
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    "PGAPPNAME",
+    "PGOPTIONS",
+];
+
+/// `url` as sqlx is to be given it: without the parameters it doesn't read,
+/// each warned of. Unchanged when it has none. What is refused is refused
+/// without repeating any of it.
+pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
+    let mut parsed = Url::parse(url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
+    // A `/`, `?` or `#` left unencoded in a password ends the URL's
+    // authority early, and the rest of the password is then read as a name
+    // that Postgres or a log would repeat.
+    if parsed.fragment().is_some() || parsed.path().contains('@') {
+        bail!(
+            "VELLEV_DATABASE_URL has a '#', or an '@' after the host: \
+             a '/', '?' or '#' in a user name or password must be percent-encoded"
+        );
+    }
+    // The same, where the password was cut short by a '?': what follows it,
+    // the '@' with it, reads as a parameter nothing takes.
+    let cut_short = parsed.query().is_some_and(|query| {
+        query.split('&').any(|part| {
+            let name = part.split('=').next().unwrap_or_default();
+            part.contains('@') && !READ.contains(&name) && !NAMED.contains(&name)
+        })
+    });
+    if cut_short {
+        bail!(
+            "VELLEV_DATABASE_URL has an '@' in a parameter the node doesn't read: \
+             a '/', '?' or '#' in a user name or password must be percent-encoded"
+        );
+    }
+    let Some(query) = parsed.query() else {
+        return Ok(Cow::Borrowed(url));
+    };
+    let mut kept = Vec::new();
+    let mut ignored = false;
+    for part in query.split('&').filter(|part| !part.is_empty()) {
+        let Some((name, value)) = url::form_urlencoded::parse(part.as_bytes()).next() else {
+            continue;
+        };
+        if matches!(&*name, "sslmode" | "ssl-mode")
+            && !SSL_MODES
+                .iter()
+                .any(|mode| value.eq_ignore_ascii_case(mode))
+        {
+            bail!(
+                "VELLEV_DATABASE_URL's sslmode is none of {}",
+                SSL_MODES.join(", ")
+            );
+        }
+        if READ.contains(&&*name) || name.starts_with("options[") {
+            kept.push(part);
+            continue;
+        }
+        ignored = true;
+        match NAMED.iter().find(|known| **known == name) {
+            Some(parameter) => tracing::warn!(
+                parameter,
+                "ignoring a database URL parameter the node doesn't read"
+            ),
+            None => tracing::warn!(
+                "ignoring a database URL parameter the node doesn't read (not repeated)"
+            ),
+        }
+    }
+    if !ignored {
+        return Ok(Cow::Borrowed(url));
+    }
+    let kept = kept.join("&");
+    parsed.set_query((!kept.is_empty()).then_some(&kept));
+    Ok(Cow::Owned(parsed.into()))
+}
+
+/// `url`, handed over on a pipe, made the whole of how Postgres is reached:
+/// refused while a `PG*` variable the driver reads is set (`set` says which
+/// are), and, having no password, given an empty one, so that none is looked
+/// for in `~/.pgpass`.
+pub fn alone(url: &str, set: impl Fn(&str) -> bool) -> Result<String> {
+    if let Some(name) = VARIABLES.iter().find(|name| set(name)) {
+        bail!(
+            "{name} is set; with --secrets-fd the database is reached by \
+             VELLEV_DATABASE_URL alone, so unset it"
+        );
+    }
+    let mut parsed = Url::parse(url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
+    let has_password =
+        parsed.password().is_some() || parsed.query_pairs().any(|(name, _)| name == "password");
+    if has_password {
+        return Ok(url.to_owned());
+    }
+    parsed.query_pairs_mut().append_pair("password", "");
+    Ok(parsed.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_url_of_parameters_sqlx_reads_is_left_as_it_is() {
+        for url in [
+            "postgres://u:p%40ss@h:5432/db",
+            "postgres://u@h/db?password=a@b",
+            "postgres://u@h/db?sslmode=Require&options[search_path]=a&options=-c%20x%3D1",
+            "postgres:///db?host=/var/run/postgresql&user=u",
+        ] {
+            assert_eq!(for_driver(url).unwrap(), url);
+        }
+    }
+
+    #[test]
+    fn only_what_sqlx_reads_is_kept() {
+        let url = "postgres://u:p@h/db?channel_binding=require&sslmode=require&x-fixture=1";
+        assert_eq!(
+            for_driver(url).unwrap(),
+            "postgres://u:p@h/db?sslmode=require"
+        );
+        assert_eq!(
+            for_driver("postgres://h/db?connect_timeout=3").unwrap(),
+            "postgres://h/db"
+        );
+    }
+
+    #[test]
+    fn what_is_refused_is_not_repeated() {
+        for url in [
+            "no url pw-fixture",
+            "postgres://u:pw-fixture@h:x/db",
+            "postgres://u:1/pw-fixture@h/db",
+            "postgres://u:1#pw-fixture@h/db",
+            "postgres://h:5432/pw-fixture?rest@db/x",
+            "postgres://u:?pw-fixture@db/x",
+            "postgres://u@h/db?ssl%6dode=pw-fixture",
+        ] {
+            let refused = format!("{:#}", for_driver(url).unwrap_err());
+            assert!(!refused.contains("pw-fixture"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_url_alone_keeps_its_password_and_is_given_an_empty_one_without() {
+        let none = |_: &str| false;
+        for url in ["postgres://u:p@h/db", "postgres://u@h/db?password=p"] {
+            assert_eq!(alone(url, none).unwrap(), url);
+        }
+        assert_eq!(
+            alone("postgres://u@h/db", none).unwrap(),
+            "postgres://u@h/db?password="
+        );
+        assert_eq!(
+            alone("postgres://u@h/db?sslmode=disable", none).unwrap(),
+            "postgres://u@h/db?sslmode=disable&password="
+        );
+    }
+
+    #[test]
+    fn a_url_is_not_alone_beside_a_variable_sqlx_reads() {
+        for name in VARIABLES {
+            let refused = alone("postgres://u:p@h/db", |set| set == name).unwrap_err();
+            assert!(refused.to_string().starts_with(&format!("{name} is set")));
+        }
+    }
+}

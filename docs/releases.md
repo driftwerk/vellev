@@ -120,6 +120,22 @@ process of its user can open the pipe through `/proc/<pid>/fd`, and is as it
 was once the pipe is closed. For those moments it can't be traced and leaves
 no core dump.
 
+With the flag, the node takes nothing about Postgres from the environment. One
+started with a `PG*` variable the driver reads (`PGHOST`, `PGHOSTADDR`,
+`PGPORT`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`, `PGDATABASE`, `PGSSLMODE`,
+`PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`) does not
+start, and a URL without a password takes none from `~/.pgpass`.
+
+### The database URL in logs
+
+A query parameter of `VELLEV_DATABASE_URL` that the node does not read is
+ignored as before, but its value is no longer logged, and its name only when
+it is one other Postgres clients take. **A URL with a `#`, or with an `@`
+after the host or in a parameter the node does not read, now stops the node
+starting**, as is an `sslmode` that is not one of
+Postgres's: a `/`, `?` or `#` in a user name or password must be
+percent-encoded. Check the URL a node is given before it takes this release.
+
 ### What a node answers
 
 - **A tenant's vector indexes now count in what it is reckoned to take
@@ -529,6 +545,15 @@ no core dump.
   once a restore is under way, allowance or none; should the restore fail,
   its segments are merged again.
   `vellev_merge_cap_short` and `vellev_segments_full_unclustered` are new.
+- **A merge keeps its tenant.** A node over its memory budget no longer
+  stops a merge to let its tenant go: a tenant whose merge has planned is
+  kept, begins no further merge, and is let go once the merge ends, or
+  after 15 minutes. A use of the tenant ends that. Its memory then counts
+  above the budget for as long as the merge runs, so keep the hard line
+  below. What a stopped merge still holds no longer counts against the
+  budget; what a store keeps of an abandoned one does.
+  `vellev_merges_stopped_for_budget_total` stays at 0.
+  `vellev_let_go_spares_total` and `vellev_tenants_spared_bytes` are new.
 - **Merges are stopped at a hard line on measured memory.** A node whose
   cgroup has a `memory.max` watches its anonymous memory, and at
   `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),
@@ -536,12 +561,7 @@ no core dump.
   it. Counted in `vellev_hard_line_stops_total`, among
   `vellev_merges_stopped_total{reason="let_go"}`, and the tenants in
   `vellev_tenants_let_go_total{reason="hard_line"}`.
-- **`vellev_merges_stopped_for_budget_total` counts each merge once, and
-  none a stop came too late for**, where it counted one for every sweep
-  that found a merge stopped still under way, and for stops that let the
-  merge commit. It reads lower than before for the same load, so compare
-  neither its rate nor a bench's `stopped_for_budget` across the change.
-  `vellev_merges_stopped_total{reason}` is new: merges stopped or cut off
+- **`vellev_merges_stopped_total{reason}` is new: merges stopped or cut off
   as a hold on a tenant is lost, each once, by why.
 - **A large segment is no longer merged with a few small ones.** Segments
   are merged together only where the largest of them holds no more live rows than the
@@ -593,7 +613,9 @@ no core dump.
     `vellev_sweep_tenants_kept_total`.
   - *Flushes.* A tenant taken out has its building lock from then on,
     with the flush before letting go made under it, so nothing comes in
-    between and whatever queued for the lock ends with the hold. A sweep's
+    between and whatever queued for the lock ends with the hold. (One kept
+    as long as it is kept at the most is taken though the lock is busy,
+    and is not flushed.) A sweep's
     tenants go together, two flushing at a time, with 30 s for all those
     flushes. A flush cut once its checkpoint was adopted went through, and
     is not skipped. `vellev_let_go_flushes_skipped_total` is new and counts

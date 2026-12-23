@@ -6,6 +6,7 @@ mod api;
 pub mod audit;
 pub mod cache_watch;
 pub mod config;
+pub mod database_url;
 pub mod identity;
 pub mod import;
 pub mod inherited;

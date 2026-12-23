@@ -20,6 +20,7 @@ publish = false
 
 [workspace.dependencies]
 libc = "0.2"
+url = "2.5"
 base64 = "0.22"
 prometheus-client = "0.24"
 vellev-api = { path = "crates/vellev-api", version = "0.2.0" }
