@@ -9,6 +9,7 @@ use tokio::time::Instant;
 use crate::clock::Clock;
 use vellev_core::{Embedding, ModelFault};
 
+use crate::timings::{EmbedPath, EmbedTimings, ProviderKind};
 use crate::{EmbedError, Provider, Purpose, Result};
 
 /// How long a fault that will not pass until the setup is put right is
@@ -133,6 +134,8 @@ pub struct Embedder {
     /// documents is given up on.
     query_within: Duration,
     documents_within: Duration,
+    /// Where the calls this makes to the model are timed.
+    timings: Arc<EmbedTimings>,
 }
 
 /// What is known of whether the model can be used. It is looked at and
@@ -205,7 +208,15 @@ impl Embedder {
             fault_stands: FAULT_STANDS,
             query_within: QUERY_WITHIN,
             documents_within: DOCUMENTS_WITHIN,
+            timings: Arc::default(),
         }
+    }
+
+    /// This embedder, timing its calls to the model into `timings`, which
+    /// a node's embedders share.
+    #[must_use]
+    pub fn timed_by(self, timings: Arc<EmbedTimings>) -> Self {
+        Self { timings, ..self }
     }
 
     /// What calls are timed by: the clock the model's activity is read
@@ -496,21 +507,28 @@ impl Embedder {
     ) -> Result<Vec<Option<Vec<f32>>>> {
         let asked = wanted.len();
         let provider = &self.shared.provider;
+        let handed = Instant::now();
         let call = provider.embed(wanted, purpose);
         // Whatever the model is and however it is reached, it is not
         // waited on for ever. Giving up is not hearing that it cannot be
         // used: it may answer the next call.
-        let vectors = match (purpose, provider.activity()) {
+        let called = match (purpose, provider.activity()) {
             // A call for documents waits its turn at a model that says
             // what it is doing, for as long as the model is at work.
             (Purpose::Document, Some(activity)) => {
-                self.unless_stopped(call, activity, within.given).await?
+                self.unless_stopped(call, activity, within.given).await
             }
-            _ => self
-                .by(within.by, call)
-                .await
-                .ok_or_else(|| self.late(within))??,
+            _ => match self.by(within.by, call).await {
+                Some(made) => made,
+                None => Err(self.late(within)),
+            },
         };
+        // However it came out: a model that fails slowly is slow.
+        if let Some(provider) = ProviderKind::of(&self.embedding.provider) {
+            self.timings
+                .record(provider, EmbedPath::of(purpose), handed.elapsed());
+        }
+        let vectors = called?;
         let malformed = |reason: String| EmbedError::malformed(&self.embedding.model, reason);
         if vectors.len() != asked {
             return Err(malformed(format!(
