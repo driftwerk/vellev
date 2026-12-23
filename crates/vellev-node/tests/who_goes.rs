@@ -353,3 +353,24 @@ async fn a_merge_at_its_plan_not_yet_marked_is_stopped_at_the_take_and_its_tenan
     .await;
     assert_eq!(node.merge_builds().largest_reckoned(), 0);
 }
+
+/// M2, in the node: the size ratio counts a segment under the node's own
+/// `flush_rows` as that many, so that a flush far larger than the three after
+/// it is not merged with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nodes_merges_count_a_small_segment_as_its_own_flush() {
+    let node = node_on(HeldPuts::new());
+    node.create_tenant(&tenant("t")).await.unwrap();
+    let held = node.tenant(&tenant("t")).await.unwrap();
+    let flushed = || held.read(State::unflushed) == 0;
+    held.write(vec![notes()]).await.unwrap();
+    let mut from = 0;
+    for rows in [10 * NOTES, NOTES, NOTES, NOTES] {
+        let batch: Vec<Mutation> = (from..from + rows).map(note).collect();
+        from += rows;
+        held.write(batch).await.unwrap();
+        until(30, "the node never flushed the tenant", flushed).await;
+    }
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    assert_eq!(held.read(|state| state.segments().count()), 4);
+}
