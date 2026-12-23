@@ -1063,11 +1063,6 @@ impl Tenant {
         self.work.read(f)
     }
 
-    /// The tenant's partition, which its writer holds.
-    pub(crate) fn partition(&self) -> &Arc<vellev_storage::Partition> {
-        self.work.writer.partition()
-    }
-
     /// The vectors `mutations` will need made, for as many as can be made
     /// now. Callers embed side by side here; whatever is not made here,
     /// for any reason, is made or refused by the commit, one commit at a
