@@ -572,3 +572,42 @@ async fn the_restore_drill_brings_a_tenant_back_whole_into_a_cluster_that_has_no
     let (_, counted) = fresh.post(&format!("{NOTES}/count"), json!({})).await;
     assert_eq!(counted["count"], 31);
 }
+
+#[tokio::test]
+async fn a_collection_left_out_is_named_by_listings_and_restores() {
+    let served = Cluster::new().serve_backing_up_in_format(memory(), 3).await;
+    served.with_notes(supplied()).await;
+    let code = "/v1/tenants/acme/collections/code";
+    let mut schema = served.ok(Method::GET, NOTES, None).await;
+    let schema = schema.as_object_mut().unwrap();
+    schema.remove("version");
+    schema.insert("name".into(), json!("code"));
+    schema.insert("backup".into(), json!(false));
+    served
+        .ok(Method::PUT, code, Some(Value::Object(schema.clone())))
+        .await;
+    served.ok(Method::PUT, &object(1), Some(titled(1))).await;
+
+    let backup = served.ok(Method::POST, BACKUPS, None).await;
+    assert_eq!(backup["left_out"], json!(["code"]));
+    let listed = served.ok(Method::GET, BACKUPS, None).await;
+    assert_eq!(listed["backups"][0]["left_out"], json!(["code"]));
+
+    let whole = json!({ "collections": { "code": true } });
+    let whole = served.ok(Method::POST, BACKUPS, Some(whole)).await;
+    assert_eq!(whole.get("left_out"), None);
+    let misspelt = json!({ "collection": { "code": true } });
+    let (status, _) = served.call(Method::POST, BACKUPS, Some(misspelt)).await;
+    assert!(status.is_client_error(), "{status}");
+
+    let restored = served
+        .ok(
+            Method::POST,
+            RESTORE,
+            Some(json!({ "backup": backup["id"] })),
+        )
+        .await;
+    assert_eq!(restored["left_out"], json!(["code"]));
+    let (status, _) = served.call(Method::GET, code, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

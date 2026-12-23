@@ -28,7 +28,7 @@ use crate::blobs::Blobs;
 use crate::column::Column;
 use crate::format::{
     decode, encode_as, stamp, CollectionId, Kind, LogSegment, Manifest, Op, SegmentFile,
-    SegmentIndex, SegmentMeta, FORMAT_VERSION,
+    SegmentIndex, SegmentMeta, FORMAT_VERSION, LEFT_OUT_FORMAT,
 };
 use crate::{Result, StorageError};
 
@@ -111,7 +111,7 @@ impl Lean {
                     return blocking(move || encode_as(Kind::Segment, version, &file)).await;
                 }
                 if meta.index.as_deref() == Some(key) {
-                    return self.index(key).await;
+                    return self.index(meta, key).await;
                 }
                 if meta.vectors.as_deref() == Some(key) {
                     return self.vectors(meta, key).await;
@@ -171,13 +171,23 @@ impl Lean {
         .await
     }
 
-    async fn index(&self, key: &str) -> Result<Bytes> {
+    /// One that cannot be read is passed over, as a load passes over it, and
+    /// an empty one kept: its bytes may be of what is left out.
+    async fn index(&self, meta: &SegmentMeta, key: &str) -> Result<Bytes> {
         let bytes = self.primary.get(key).await?;
         let (key, out) = (key.to_string(), self.out.clone());
+        let segment = meta.key.clone();
         blocking(move || {
-            let mut index: SegmentIndex = decode(&key, Kind::Index, &bytes)?;
+            let (mut index, version) = match decode::<SegmentIndex>(&key, Kind::Index, &bytes) {
+                Ok(index) => (index, stamped(&bytes)),
+                Err(error) => {
+                    tracing::warn!(key, %error, "a segment's index file is not backed up");
+                    let vectors = Vec::new();
+                    (SegmentIndex { segment, vectors }, LEFT_OUT_FORMAT)
+                }
+            };
             index.vectors.retain(|(id, _)| !out.contains(id));
-            encode_as(Kind::Index, stamped(&bytes), &index)
+            encode_as(Kind::Index, version, &index)
         })
         .await
     }

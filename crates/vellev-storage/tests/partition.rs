@@ -865,6 +865,7 @@ fn manifest_of(segments: Vec<SegmentMeta>) -> Manifest {
         prev: None,
         next_collection_id: 1,
         collections: vec![(CollectionId(0), schema("notes"))],
+        left_out: Vec::new(),
         segments,
         replay: Vec::new(),
         replay_after: LogPosition(0),

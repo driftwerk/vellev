@@ -449,6 +449,7 @@ async fn files_a_recent_head_still_reaches_stay_until_that_head_is_old() {
         prev: None,
         next_collection_id: 1,
         collections: Vec::new(),
+        left_out: Vec::new(),
         segments: Vec::new(),
         replay: Vec::new(),
         replay_after: LogPosition(0),

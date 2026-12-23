@@ -3,7 +3,7 @@
 //! purpose: each costs an atomic or an uncontended lock, and the node's
 //! tests, in another crate, need them.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -622,13 +622,29 @@ impl Partition {
             }
             made
         };
+        // The ids left out, as the checkpoint and the logs after it say.
+        let mut out = BTreeSet::new();
+        for (_, log) in &logs {
+            for op in &log.ops {
+                if let Op::CreateCollection { id, schema } = op {
+                    if !schema.backup {
+                        out.insert(*id);
+                    }
+                }
+            }
+        }
         if let Some((key, manifest)) = &checkpoint {
             files.push(key.clone());
             files.extend(listed_by(manifest).map(str::to_string));
             schemas.extend(manifest.collections.iter().cloned());
-            for key in &manifest.replay {
-                let log = decode(key, Kind::Log, &partition.fetch(key).await?)?;
-                schemas.extend(see(&log));
+            out.extend(manifest.left_out.iter().copied());
+            // Read only if something is left out, which the checkpoint says
+            // of what they make too: nothing more is read otherwise.
+            if !out.is_empty() || !choices.is_empty() {
+                for key in &manifest.replay {
+                    let log = decode(key, Kind::Log, &partition.fetch(key).await?)?;
+                    schemas.extend(see(&log));
+                }
             }
         }
         for (key, log) in logs {
@@ -646,11 +662,13 @@ impl Partition {
         let as_set = schemas
             .iter()
             .all(|(id, schema)| held(id, schema) == schema.backup);
-        let left_out = schemas
-            .iter()
-            .filter(|(id, schema)| !held(id, schema))
-            .map(|(id, _)| *id)
-            .collect();
+        for (id, schema) in &schemas {
+            match held(id, schema) {
+                true => out.remove(id),
+                false => out.insert(*id),
+            };
+        }
+        let left_out = out.into_iter().collect();
         schemas.retain(|id, _| !dropped.contains(id));
         let mut left_out_names = Vec::new();
         let mut names = Vec::with_capacity(schemas.len());
@@ -1110,7 +1128,8 @@ impl Partition {
         // arrives, rather than all of them in turn once every one has.
         let catalog = Arc::new(
             Catalog::restore(manifest.next_collection_id, manifest.collections.clone())
-                .map_err(|reason| StorageError::corrupt(key, reason))?,
+                .map_err(|reason| StorageError::corrupt(key, reason))?
+                .leaving_out(&manifest.left_out),
         );
         let segment = |meta: &SegmentMeta| {
             let held = held.get(&meta.key).cloned();
@@ -3012,8 +3031,13 @@ impl Writer {
         sent.push((Kind::Segment, names.segment.clone(), came));
         self.copy_stamped(&meta.key, stamp)?;
         let linked = meta.vectors.clone().zip(Some(names.vectors));
+        // Nor is the live state's file the source's where the source reads
+        // something else under its key.
+        let written = std::iter::once(&meta.key)
+            .chain(meta.vectors.as_ref())
+            .all(|key| source.as_written(key));
         let reused = match donor {
-            Some(donor) if donor.vectors == meta.vectors => {
+            Some(donor) if written && donor.vectors == meta.vectors => {
                 let reused = self.reused(donor, &sent, linked, held).await?;
                 reused.map(|loaded| (names.segment.clone(), loaded))
             }
@@ -6788,6 +6812,7 @@ mod tests {
             prev: Some(file("manifest", "before")),
             next_collection_id: 3,
             collections: Vec::new(),
+            left_out: Vec::new(),
             segments: vec![segment(first, true, true), segment("second", false, true)],
             replay: vec![file("log", "six"), file("log", "seven")],
             replay_after: LogPosition(5),

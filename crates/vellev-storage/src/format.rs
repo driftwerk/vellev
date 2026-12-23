@@ -233,6 +233,11 @@ pub struct Manifest {
     pub prev: Option<String>,
     pub next_collection_id: u64,
     pub collections: Vec<(CollectionId, Collection)>,
+    /// Every collection ever made that backups leave out, dropped ones too:
+    /// their rows lie in segments until a merge, and a backup must know to
+    /// leave them out of its copies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<CollectionId>,
     pub segments: Vec<SegmentMeta>,
     /// The logs to apply after the segments, oldest first.
     #[serde(default)]
@@ -250,7 +255,10 @@ pub struct Manifest {
 impl Manifest {
     /// The oldest format that can hold what this checkpoint says.
     pub fn least_format(&self) -> u16 {
-        format_holding(self.collections.iter().map(|(_, schema)| schema))
+        match self.left_out.is_empty() {
+            true => format_holding(self.collections.iter().map(|(_, schema)| schema)),
+            false => LEFT_OUT_FORMAT,
+        }
     }
 }
 
@@ -281,6 +289,7 @@ impl Manifest {
             prev,
             next_collection_id,
             collections,
+            left_out,
             segments,
             replay,
             replay_after,
@@ -333,6 +342,7 @@ impl Manifest {
             prev: prev.map(&mut renamed).transpose()?,
             next_collection_id,
             collections,
+            left_out,
             segments: renamed_segments,
             replay: replay
                 .into_iter()
@@ -1273,6 +1283,7 @@ mod tests {
             next_collection_id: 3,
             collections: Vec::new(),
             replay_after: LogPosition(if replay.is_empty() { 0 } else { 14 }),
+            left_out: Vec::new(),
             segments,
             replay,
             answered: vec![(LogPosition(15), log().answered[0].clone())],
@@ -1770,6 +1781,7 @@ mod tests {
                 prev: None,
                 next_collection_id: 2,
                 collections: vec![(CollectionId(1), schema)],
+                left_out: Vec::new(),
                 segments: vec![],
                 replay: vec!["a/0/log/x.log".into()],
                 replay_after: LogPosition(2),

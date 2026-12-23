@@ -862,6 +862,11 @@ impl Source {
 
 #[async_trait::async_trait]
 impl Blobs for Source {
+    fn as_written(&self, key: &str) -> bool {
+        let kept = self.kept.get(key);
+        kept.is_none_or(|kept| lean::original(kept) == kept)
+    }
+
     async fn put(&self, key: &str, _bytes: Bytes) -> Result<()> {
         Err(self.only_read(key))
     }

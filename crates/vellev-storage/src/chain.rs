@@ -393,6 +393,7 @@ mod tests {
             prev: None,
             next_collection_id: 0,
             collections: Vec::new(),
+            left_out: Vec::new(),
             segments: vec![segment(position, true, true)],
             replay: replay.iter().map(|at| key(Head::Log, *at)).collect(),
             replay_after: LogPosition(replay.first().map_or(0, |first| first - 1)),
@@ -784,6 +785,7 @@ mod tests {
     fn a_checkpoints_link_must_list_the_files_its_manifest_names_and_no_others() {
         let links = chain(replaying());
         let named = |segments| Manifest {
+            left_out: Vec::new(),
             segments,
             ..manifest(5, &[3, 4])
         };

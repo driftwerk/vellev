@@ -646,7 +646,7 @@ has now, so that a key revoked since stays revoked:
 
 ```sh
 call -X POST "http://127.0.0.1:8080/v1/tenants/acme/backups"              # back up now
-call "http://127.0.0.1:8080/v1/tenants/acme/backups"                      # list them
+call "http://127.0.0.1:8080/v1/tenants/acme/backups"                      # list them, with what each left out
 call -X POST "http://127.0.0.1:8080/v1/tenants/acme/restore" -d '{"backup":"<id>"}'
 ```
 
