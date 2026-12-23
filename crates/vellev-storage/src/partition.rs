@@ -2081,8 +2081,13 @@ impl Writer {
                     })
                     .await??;
                 let (encoded, bytes) = (turn.taken.elapsed(), frame.len());
-                self.publish(CommitKind::Write, &turn, &key, frame, position, None, None)
-                    .await?;
+                let filed = Filed {
+                    kind: CommitKind::Write,
+                    key: &key,
+                    frame,
+                    position,
+                };
+                self.publish(&turn, filed, None, None).await?;
                 let published = turn.taken.elapsed();
                 // Applied to its end even if whoever waits here stops
                 // waiting, which closes the writer: the commit is made.
@@ -2308,23 +2313,21 @@ impl Writer {
         // The memtable it keeps, made while readers may still read: with
         // the turn held, nothing is committed before it is adopted.
         let kept = self.partition.read(|state| state.kept(&snapshot));
-        self.checkpoint(
-            CommitKind::Flush,
-            turn,
-            &key,
+        let filed = Filed {
+            kind: CommitKind::Flush,
+            key: &key,
             frame,
             position,
-            Some(taking),
-            |state| {
-                let discarded = state.flushed(&key, position, snapshot, segment, Some(kept));
-                // Committed, as `adopt` runs only once it is: told before the
-                // checkpoint frees what it took out, where a cut may yet fall.
-                if let Some(adopted) = adopted {
-                    adopted.store(true, Ordering::SeqCst);
-                }
-                discarded
-            },
-        )
+        };
+        self.checkpoint(filed, turn, Some(taking), |state| {
+            let discarded = state.flushed(&key, position, snapshot, segment, Some(kept));
+            // Committed, as `adopt` runs only once it is: told before the
+            // checkpoint frees what it took out, where a cut may yet fall.
+            if let Some(adopted) = adopted {
+                adopted.store(true, Ordering::SeqCst);
+            }
+            discarded
+        })
         .await?;
         Ok(position)
     }
@@ -2341,18 +2344,15 @@ impl Writer {
     /// the spell at the backlog it ends.
     async fn checkpoint(
         &self,
-        kind: CommitKind,
+        filed: Filed<'_>,
         turn: Turn<'_>,
-        key: &str,
-        frame: Bytes,
-        position: LogPosition,
         taking: Option<Taking<'_>>,
         adopt: impl FnOnce(&mut State) -> Discarded,
     ) -> Result<()> {
+        let position = filed.position;
         let discarded = self
             .attempt(async {
-                self.publish(kind, &turn, key, frame, position, None, None)
-                    .await?;
+                self.publish(&turn, filed, None, None).await?;
                 let adopting = Instant::now();
                 let mut adopted = self.partition.adopting(adopt);
                 adopted.count_in(self.timings.freeing_counted());
@@ -2551,16 +2551,13 @@ impl Writer {
         staged.keep();
         let replaced = self
             .attempt(async {
-                self.publish(
-                    CommitKind::Restore,
-                    &turn,
-                    &key,
+                let filed = Filed {
+                    kind: CommitKind::Restore,
+                    key: &key,
                     frame,
-                    restored,
-                    restore,
-                    adopting,
-                )
-                .await?;
+                    position: restored,
+                };
+                self.publish(&turn, filed, restore, adopting).await?;
                 let replaced = self.partition.changing(|now| std::mem::replace(now, state));
                 self.epoch.fetch_add(1, Ordering::SeqCst);
                 self.lag.put_back(self.partition.read(State::unflushed));
@@ -3384,18 +3381,16 @@ impl Writer {
         let frame = self.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
         staged.keep();
         let kept = self.partition.read(|state| state.kept(&snapshot));
-        self.checkpoint(
-            CommitKind::Curves,
-            turn,
-            &key,
+        let filed = Filed {
+            kind: CommitKind::Curves,
+            key: &key,
             frame,
             position,
-            Some(taking),
-            |state| {
-                state.tuned(&curves);
-                state.flushed(&key, position, snapshot, segment, Some(kept))
-            },
-        )
+        };
+        self.checkpoint(filed, turn, Some(taking), |state| {
+            state.tuned(&curves);
+            state.flushed(&key, position, snapshot, segment, Some(kept))
+        })
         .await?;
         Ok(Some(position))
     }
@@ -3795,20 +3790,18 @@ impl Writer {
         // Kept from here, and let go by the merge: see `Staged::keep`.
         staged.keep();
         let kept = self.partition.read(|state| state.kept(&snapshot));
-        self.checkpoint(
-            CommitKind::Merge,
-            turn,
-            &key,
+        let filed = Filed {
+            kind: CommitKind::Merge,
+            key: &key,
             frame,
             position,
-            Some(taking),
-            |state| {
-                let replaced = state.compacted(&merge, merged.into_inner());
-                let segment = segment.into_inner();
-                let flushed = state.flushed(&key, position, snapshot, segment, Some(kept));
-                flushed.and(replaced)
-            },
-        )
+        };
+        self.checkpoint(filed, turn, Some(taking), |state| {
+            let replaced = state.compacted(&merge, merged.into_inner());
+            let segment = segment.into_inner();
+            let flushed = state.flushed(&key, position, snapshot, segment, Some(kept));
+            flushed.and(replaced)
+        })
         .await?;
         self.epoch.fetch_add(1, Ordering::SeqCst);
         Ok(Ended::Committed(position))
@@ -4685,14 +4678,17 @@ impl Writer {
     /// one given up is as unknown as one whose answer was lost.
     async fn publish(
         &self,
-        kind: CommitKind,
         turn: &Turn<'_>,
-        key: &str,
-        frame: Bytes,
-        position: LogPosition,
+        filed: Filed<'_>,
         restore: Option<Restore>,
         adopting: Option<Lineage>,
     ) -> Result<()> {
+        let Filed {
+            kind,
+            key,
+            frame,
+            position,
+        } = filed;
         turn.allow(self.publish_within(frame.len()));
         self.partition.blobs.put(key, frame).await?;
         // The state this was built on, which nothing has changed since: the
@@ -4731,6 +4727,14 @@ impl Writer {
             }
         }
     }
+}
+
+/// A head file as it is committed: its kind, and where, and what it holds.
+struct Filed<'a> {
+    kind: CommitKind,
+    key: &'a str,
+    frame: Bytes,
+    position: LogPosition,
 }
 
 /// What a clean is to delete, and the checkpoint it deletes below with
@@ -5156,11 +5160,13 @@ impl RestoreFrom<'_> {
             .attempt(async {
                 writer
                     .publish(
-                        CommitKind::Restore,
                         &turn,
-                        &key,
-                        frame,
-                        restored,
+                        Filed {
+                            kind: CommitKind::Restore,
+                            key: &key,
+                            frame,
+                            position: restored,
+                        },
                         Some(restore),
                         adopting,
                     )
