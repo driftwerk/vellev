@@ -13,7 +13,7 @@ use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogP
 use vellev_storage::format::FORMAT_VERSION;
 use vellev_storage::{Follower, Mutation, Observer, Partition, State, StorageError};
 
-use crate::{key, Asked, Inner, Node, NodeError, Result, Tenant};
+use crate::{key, Asked, Inner, Node, NodeError, Outcome, Result, Tenant};
 
 /// How fresh a read must be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +248,7 @@ impl Node {
         self.0.admit(tenant, Asked::Query, 1)?;
         // Whether the coordinator was asked, here or below.
         let mut asked = false;
+        self.0.writer_opening(tenant).await;
         if let Some(writer) = self.0.held(tenant) {
             writer.touch();
             let partition = writer.work.writer.partition();
@@ -402,6 +403,25 @@ impl Node {
 }
 
 impl Inner {
+    /// Wait for the writer of `tenant` if it is opening on this node, so
+    /// that a read opens no copy beside it (node memory note, M6a): for as
+    /// long as the open takes, which ends within its own bounds, with the
+    /// node's lock not held. It never opens a writer, so takes no lease.
+    async fn writer_opening(&self, tenant: &TenantId) {
+        let waiting = {
+            let open = self.opened();
+            open.tenants
+                .get(tenant)
+                .and_then(|opening| opening.waiting())
+        };
+        let Some(mut outcome) = waiting else {
+            return;
+        };
+        let ended = outcome.wait_for(|outcome| *outcome != Outcome::Opening);
+        let opened = ended.await.is_ok_and(|ended| *ended == Outcome::Opened);
+        self.reads_waited[usize::from(!opened)].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The writer, if this node holds the tenant now.
     pub(crate) fn held(&self, tenant: &TenantId) -> Option<Arc<Tenant>> {
         let open = self.opened();

@@ -283,6 +283,14 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
         "{text}"
     );
     assert_eq!(value("vellev_merge_abandoned_bytes"), Some(0.0), "{text}");
+    for outcome in ["opened", "failed"] {
+        let waited = sample(
+            &text,
+            "vellev_reads_waited_for_writer_total",
+            &[("outcome", outcome)],
+        );
+        assert_eq!(waited, Some(0.0), "{outcome}: {text}");
+    }
     assert_eq!(value("vellev_tenants_freeing_bytes"), Some(0.0), "{text}");
     assert!(
         value("vellev_unflushed_rows").is_some_and(|rows| rows >= 1.0),

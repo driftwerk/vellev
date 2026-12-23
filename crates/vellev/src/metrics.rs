@@ -1055,6 +1055,16 @@ impl Collector for Counted {
         for (kind, count) in [("writer", opens.writers), ("copy", opens.copies)] {
             ConstCounter::new(count).encode(family.encode_family(&[("kind", kind)])?)?;
         }
+        let (opened, failed) = node.reads_waited_for_writer();
+        let mut family = encoder.encode_descriptor(
+            "reads_waited_for_writer",
+            "Reads that waited for a writer's opening rather than open a copy beside it, by whether the opening opened or failed",
+            None,
+            counter.metric_type(),
+        )?;
+        for (outcome, count) in [("opened", opened), ("failed", failed)] {
+            ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
+        }
         let merges = node.merges();
         let counter = ConstCounter::new(node.sweeps());
         counter.encode(encoder.encode_descriptor(

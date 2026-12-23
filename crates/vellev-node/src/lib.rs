@@ -2130,7 +2130,58 @@ impl Releases {
     }
 }
 
-type Opening = Arc<OnceCell<Arc<Tenant>>>;
+type Opening = Arc<WriterOpening>;
+
+/// How a writer's opening stands, as a read waiting for it is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Opening,
+    Opened,
+    Failed,
+}
+
+/// A writer being opened or open, and what a read waits on while it opens
+/// (node memory note, M6a).
+#[derive(Debug, Default)]
+pub(crate) struct WriterOpening {
+    cell: OnceCell<Arc<Tenant>>,
+    /// Told by the task that announced the opening as it ends, and closed
+    /// should that task end with nothing said, which reads as failed.
+    outcome: Mutex<Option<watch::Receiver<Outcome>>>,
+}
+
+impl std::ops::Deref for WriterOpening {
+    type Target = OnceCell<Arc<Tenant>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cell
+    }
+}
+
+impl WriterOpening {
+    /// Say the tenant is opening, unless it is open or said to be already:
+    /// what to tell the outcome on. Under the node's lock, as the entry is
+    /// made or found, so that no read finds an opening unannounced.
+    fn announce(&self) -> Option<watch::Sender<Outcome>> {
+        if self.cell.get().is_some() || self.waiting().is_some() {
+            return None;
+        }
+        let (tell, outcome) = watch::channel(Outcome::Opening);
+        *self.outcome.lock().expect("outcome lock") = Some(outcome);
+        Some(tell)
+    }
+
+    /// What to wait on, if the tenant is opening now.
+    pub(crate) fn waiting(&self) -> Option<watch::Receiver<Outcome>> {
+        if self.cell.get().is_some() {
+            return None;
+        }
+        let outcome = self.outcome.lock().expect("outcome lock");
+        let outcome = outcome.as_ref()?;
+        let open_still = *outcome.borrow() == Outcome::Opening && outcome.has_changed().is_ok();
+        open_still.then(|| outcome.clone())
+    }
+}
 
 /// Warn once, with their count, of the leases `by` releases did not send
 /// in time.
@@ -2445,6 +2496,8 @@ struct Inner {
     /// How many writers and copies for reads this node has opened.
     writers_opened: AtomicU64,
     copies_opened: AtomicU64,
+    /// Reads that waited for a writer's opening, by whether it opened.
+    reads_waited: [AtomicU64; 2],
     /// See [`Node::hold_openings`].
     openings_held: watch::Sender<OpeningHeld>,
     limits: Arc<Limits>,
@@ -2840,6 +2893,7 @@ impl Node {
             keys: Keys::default(),
             writers_opened: AtomicU64::new(0),
             copies_opened: AtomicU64::new(0),
+            reads_waited: Default::default(),
             openings_held: watch::Sender::default(),
             dropped: Mutex::default(),
             cluster_format: AtomicU16::new(0),
@@ -3295,6 +3349,16 @@ impl Node {
         segments
     }
 
+    /// How many reads waited for a writer's opening since the node
+    /// started: those whose opening opened, and those whose failed.
+    pub fn reads_waited_for_writer(&self) -> (u64, u64) {
+        let [opened, failed] = &self.0.reads_waited;
+        (
+            opened.load(Ordering::Relaxed),
+            failed.load(Ordering::Relaxed),
+        )
+    }
+
     /// How many tenants this node has opened since it started: as their
     /// writer, and as copies to read from.
     pub fn opens(&self) -> Opens {
@@ -3450,7 +3514,7 @@ impl Node {
     /// lease is asked for.
     pub async fn tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
         self.0.served(tenant)?;
-        let opening = {
+        let (opening, tell) = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -3465,7 +3529,9 @@ impl Node {
                 lost.work.hold.lose(Lost::Lease);
                 open.tenants.remove(tenant);
             }
-            open.tenants.entry(tenant.clone()).or_default().clone()
+            let opening = open.tenants.entry(tenant.clone()).or_default().clone();
+            let tell = opening.announce();
+            (opening, tell)
         };
         let (inner, id, shared) = (self.0.clone(), tenant.clone(), opening.clone());
         let mut held_by_test = self.0.openings_held.subscribe();
@@ -3476,6 +3542,12 @@ impl Node {
             let opened = shared.get_or_try_init(|| inner.opening(&id)).await;
             if opened.is_ok() {
                 inner.opened().followers.remove(&id);
+            }
+            if let Some(tell) = tell {
+                tell.send_replace(match opened {
+                    Ok(_) => Outcome::Opened,
+                    Err(_) => Outcome::Failed,
+                });
             }
             opened.cloned()
         })
