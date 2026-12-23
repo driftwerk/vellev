@@ -765,17 +765,6 @@ impl Partition {
         }
     }
 
-    /// The vectors under `key` read in place from the store's copy `local`,
-    /// on the disk the copy lies on, once the whole file is seen to sum to
-    /// what it says: in its turn among the large files read there, for as
-    /// long as that takes while it gets on, unless this process has summed
-    /// the file before as it lies now. None if the copy is not a whole
-    /// vectors file, and a failure if its disk gets nowhere with it.
-    /// A merge's own `stopping`, if given, is asked before each piece of
-    /// the file is summed: a stopped merge gives the disk's thread and turn
-    /// back at once. Nothing else stops the summing: a load whose wait is
-    /// given up at its bound, or dropped beside another that failed, sums
-    /// on to the end, and the file is remembered as summed for the next.
     /// The copy of `key` fetched to local disk and read in place. A cache
     /// with a size limit may take the copy away between its fetch and its
     /// map, when nothing yet holds it (DW-986): it is then fetched again,
@@ -798,6 +787,17 @@ impl Partition {
         Ok(Some(Mapped::Gone))
     }
 
+    /// The vectors under `key` read in place from the store's copy `local`,
+    /// on the disk the copy lies on, once the whole file is seen to sum to
+    /// what it says: in its turn among the large files read there, for as
+    /// long as that takes while it gets on, unless this process has summed
+    /// the file before as it lies now. None if the copy is not a whole
+    /// vectors file, and a failure if its disk gets nowhere with it.
+    /// A merge's own `stopping`, if given, is asked before each piece of
+    /// the file is summed: a stopped merge gives the disk's thread and turn
+    /// back at once. Nothing else stops the summing: a load whose wait is
+    /// given up at its bound, or dropped beside another that failed, sums
+    /// on to the end, and the file is remembered as summed for the next.
     async fn mapped(&self, key: &str, local: Local, stopping: Option<&Stopping>) -> Result<Mapped> {
         let asked = stopping.cloned();
         let stopping = stopping.cloned();

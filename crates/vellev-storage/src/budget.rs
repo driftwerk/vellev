@@ -16,8 +16,10 @@
 //!
 //! The bound: the named entries of the folder, finished and part written, are
 //! at or under the budget once the writes and fetches under way have ended.
-//! Held files whose names are gone, and files lent because there was no room
-//! for them, are counted beside, not inside it.
+//! Files that cannot be evicted (a merge's spills, files part written, files
+//! lent because there was no room for them, and held files whose names are
+//! gone) are counted inside it, so that the disk is not filled by them; while
+//! they are there the cache has that much less room.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -35,6 +37,10 @@ const HEADROOM_PERCENT: u64 = 10;
 /// How long after a pass that could free nothing writes skip their copy at
 /// once, with no walk, rather than walk the folder each.
 const NOTHING_TO_EVICT_FOR: Duration = Duration::from_secs(30);
+
+/// How long writes skip their copy after the folder's lock was not had in
+/// time: another process is walking, and has not long to go.
+const LOCK_BUSY_FOR: Duration = Duration::from_secs(5);
 
 /// How long a writer waits for another process's pass on the folder to end.
 const EVICTOR_WAIT: Duration = Duration::from_secs(5);
@@ -142,7 +148,13 @@ impl CacheMax {
                             dir.display()
                         )
                     })?;
-                Ok(((size as f64 * share / 100.0) as u64).max(1))
+                let bytes = (size as f64 * share / 100.0) as u64;
+                match bytes >= MIN_BYTES {
+                    true => Ok(bytes),
+                    false => Err(format!(
+                        "{share}% of the cache's disk ({size} bytes) is less than 1 MiB, which is no cache: give a size in bytes, or a larger share"
+                    )),
+                }
             }
         }
     }
@@ -180,9 +192,9 @@ pub(crate) struct Budget {
     /// How long a walk is taken to be right.
     good_for: Duration,
     /// One pass at a time in this process.
-    passing: tokio::sync::Mutex<()>,
+    passing: Arc<tokio::sync::Mutex<()>>,
     /// When a pass that freed nothing was last made.
-    nothing_to_evict: Mutex<Option<(Instant, u64)>>,
+    nothing_to_evict: Mutex<Option<(Instant, u64, Duration)>>,
     /// When each entry was last read here, as a time of the file system's
     /// kind, to be set against the time it was written.
     reads: Mutex<HashMap<PathBuf, SystemTime>>,
@@ -302,7 +314,7 @@ impl Budget {
             walked_at: Mutex::new(None),
             admitting: Mutex::new(()),
             good_for: WALK_GOOD_FOR,
-            passing: tokio::sync::Mutex::new(()),
+            passing: Arc::default(),
             nothing_to_evict: Mutex::new(None),
             reads: Mutex::default(),
             unnamed: AtomicU64::new(0),
@@ -406,7 +418,7 @@ impl Budget {
         if self.backed_off(need) {
             return self.skipped();
         }
-        let _passing = self.passing.lock().await;
+        let passing = self.passing.clone().lock_owned().await;
         // Another pass may have made the room while this waited.
         if let Some(reserved) = self.reserve_if_fits(need) {
             return Some(reserved);
@@ -414,7 +426,7 @@ impl Budget {
         if self.backed_off(need) {
             return self.skipped();
         }
-        match self.pass(need, own).await {
+        match self.pass(need, own, passing).await {
             true => match self.reserve_if_fits(need) {
                 Some(reserved) => Some(reserved),
                 // Others took what was made: this one has none.
@@ -427,15 +439,20 @@ impl Budget {
     /// Writes of `need` bytes or more skip their copy for a while: those of
     /// fewer may yet be made room for.
     fn back_off(&self, need: u64) {
+        self.back_off_for(need, NOTHING_TO_EVICT_FOR);
+    }
+
+    /// As [`Self::back_off`], for as long as `for_how_long`.
+    fn back_off_for(&self, need: u64, for_how_long: Duration) {
         let mut backoff = self
             .nothing_to_evict
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let need = match *backoff {
-            Some((at, before)) if at.elapsed() < NOTHING_TO_EVICT_FOR => need.min(before),
+        let from = match *backoff {
+            Some((at, before, lasts)) if at.elapsed() < lasts => need.min(before),
             _ => need,
         };
-        *backoff = Some((Instant::now(), need));
+        *backoff = Some((Instant::now(), from, for_how_long));
     }
 
     fn backed_off(&self, need: u64) -> bool {
@@ -443,7 +460,7 @@ impl Budget {
             .nothing_to_evict
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        backoff.is_some_and(|(at, from)| at.elapsed() < NOTHING_TO_EVICT_FOR && need >= from)
+        backoff.is_some_and(|(at, from, lasts)| at.elapsed() < lasts && need >= from)
     }
 
     /// After a write or a fetch that landed: if the folder is over its
@@ -453,9 +470,9 @@ impl Budget {
         if self.fits(0) || self.backed_off(0) {
             return;
         }
-        let _passing = self.passing.lock().await;
+        let passing = self.passing.clone().lock_owned().await;
         if !self.fits(0) && !self.backed_off(0) {
-            self.pass(0, None).await;
+            self.pass(0, None, passing).await;
         }
     }
 
@@ -463,14 +480,25 @@ impl Budget {
     /// it over its budget, take away entries, those read least recently
     /// first, until it is under by [`HEADROOM_PERCENT`] or, if that is more
     /// than the budget leaves `need`, just fits. True if `need` fits.
-    async fn pass(self: &Arc<Self>, need: u64, own: Option<PathBuf>) -> bool {
+    async fn pass(
+        self: &Arc<Self>,
+        need: u64,
+        own: Option<PathBuf>,
+        passing: tokio::sync::OwnedMutexGuard<()>,
+    ) -> bool {
         // On a task of its own, so that it ends, and says what it found,
         // whoever stops waiting for it: a walk of a large cache may take
         // longer than anyone will wait, and one given up is not walked
         // again from the start while it is still going (it holds the
         // folder's lock until it ends).
         let this = self.clone();
-        let task = tokio::spawn(async move { this.pass_to_its_end(need, own).await });
+        // The turn among the passes of this process goes with the task, not
+        // with whoever asked, so that a caller that gives up does not let
+        // another begin a pass over the one still going.
+        let task = tokio::spawn(async move {
+            let _passing = passing;
+            this.pass_to_its_end(need, own).await
+        });
         task.await.unwrap_or(false)
     }
 
@@ -479,7 +507,7 @@ impl Budget {
         let Some(_locked) = self.other_processes_pass_ended().await else {
             // Another process has gone on passing for as long as this waits:
             // writes do not queue behind it each for as long.
-            self.back_off(0);
+            self.back_off_for(0, LOCK_BUSY_FOR);
             return false;
         };
         let landed_before = self.landed_total();
@@ -1353,6 +1381,27 @@ mod tests {
             named_bytes(dir.path())
         );
         assert!(budget.stats().evictions > 0);
+    }
+
+    /// A pass that lost the folder's lock to another process, which is
+    /// walking, backs off for as long as it waited and not as long as for
+    /// a folder with nothing to take away.
+    #[test]
+    fn a_back_off_lasts_as_long_as_it_was_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(dir.path().to_path_buf(), CacheMax::Bytes(100), 100);
+        budget.back_off_for(0, Duration::from_millis(50));
+        assert!(budget.backed_off(1));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!budget.backed_off(1));
+    }
+
+    #[test]
+    fn a_share_of_a_disk_that_comes_to_no_cache_is_refused_as_a_size_is() {
+        let error = CacheMax::Share(0.000_000_01)
+            .resolve(Path::new("/tmp"))
+            .unwrap_err();
+        assert!(error.contains("1 MiB"), "{error}");
     }
 
     #[test]

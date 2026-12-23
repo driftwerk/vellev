@@ -810,9 +810,12 @@ dead connection passes to another node rather than waiting with it:
   it is asked for (and the write that put it there is on the store all the
   same). Nothing is lost by it: the cache is a copy, and what is deleted is
   fetched again when it is next wanted. The limit holds for the files in
-  the directory once the writes and fetches under way have ended; the
-  files a search still holds after their names are gone, a merge's spills,
-  and a file lent because there was no room for it, are counted beside it.
+  the directory once the writes and fetches under way have ended. What
+  cannot be taken away (a merge's spills, files part written, a file lent
+  because there was no room for it, and the files a search still holds
+  after their names are gone) is counted inside the limit, so while a
+  large merge runs the cache has that much less room; and when that and
+  what is held leave none, files are read from the store, not copied.
   Set it below what the disk can spare: if the cache disk is shared with
   anything else, give a size and not a share, at most half of what is free
   for the cache. A share is read again from the disk at the first pass of the cache

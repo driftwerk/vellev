@@ -57,9 +57,11 @@ pub struct Config {
     /// directory is on (`50%`, the default). Once it is reached the files
     /// read least recently are deleted, unless a search is using them, and a
     /// file there is no room for is not copied: it is read from the store
-    /// each time. There is no "unlimited". Set it below what the disk can
-    /// spare, as the directory shares the disk with the merges' spills and
-    /// the files a search holds open, which count beside it, not inside.
+    /// each time. There is no "unlimited". Merges' spills, files lent for
+    /// want of room and files a search holds open after their names are
+    /// gone count inside the limit though they are never deleted, so a
+    /// large merge leaves the cache less room. Set it below what the disk
+    /// can spare.
     /// The node does not start where the directory's file system has no
     /// file locks (NFS, some FUSE mounts), as it could not tell which files
     /// are in use. Applies only with `--cache-dir`.
@@ -679,14 +681,12 @@ impl Config {
     /// The cache directory holds the cache and nothing else: its size limit
     /// deletes files in it, and what the node keeps elsewhere (the models, a
     /// `file://` store, a backup store) must not be among them (DW-986).
-    fn cache_is_alone(&self, dir: &std::path::Path) -> Result<()> {
-        let inside = |kept: &std::path::Path| {
-            let (kept, dir) = (
-                kept.canonicalize().unwrap_or_else(|_| kept.to_path_buf()),
-                dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
-            );
-            kept.starts_with(&dir)
-        };
+    fn cache_is_alone(
+        &self,
+        dir: &std::path::Path,
+        hf_home: Option<&std::path::Path>,
+    ) -> Result<()> {
+        let inside = |kept: &std::path::Path| resolved(kept).starts_with(resolved(dir));
         let stores = [Some(self.store.as_str()), self.backup_store.as_deref()];
         let files = stores
             .into_iter()
@@ -695,6 +695,7 @@ impl Config {
             .map(std::path::Path::new);
         let named = [("VELLEV_MODEL_DIR", self.model_dir.as_path())]
             .into_iter()
+            .chain(hf_home.map(|path| ("HF_HOME", path)))
             .chain(files.map(|path| ("a file:// store", path)));
         for (what, path) in named {
             if inside(path) {
@@ -730,7 +731,10 @@ impl Config {
         let blobs: Arc<dyn Blobs> = Arc::new(store);
         let blobs = match &self.cache_dir {
             Some(dir) => {
-                self.cache_is_alone(dir)?;
+                self.cache_is_alone(
+                    dir,
+                    std::env::var_os("HF_HOME").map(PathBuf::from).as_deref(),
+                )?;
                 let cached = CachedBlobs::open(blobs, dir).await.on(self.cache_disk()?);
                 let cached = cached
                     .limited_to(self.cache_max)
@@ -921,6 +925,33 @@ fn hard_line_percent(given: &str) -> Result<u8, String> {
     }
 }
 
+/// `path` made absolute and with every link in the part of it that exists
+/// followed, though the rest, not made yet on a first start, is not: so that
+/// what is to lie inside a directory is found to, by whichever name.
+fn resolved(path: &std::path::Path) -> PathBuf {
+    let absolute = match path.is_absolute() {
+        true => path.to_path_buf(),
+        false => std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path)),
+    };
+    let mut rest = Vec::new();
+    let mut here = absolute.as_path();
+    loop {
+        if let Ok(found) = here.canonicalize() {
+            return rest
+                .iter()
+                .rev()
+                .fold(found, |found, part| found.join(part));
+        }
+        match (here.parent(), here.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                here = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
 /// `--cache-max` as clap reads it.
 fn parse_cache_max(text: &str) -> std::result::Result<CacheMax, String> {
     CacheMax::parse(text)
@@ -946,9 +977,9 @@ pub(crate) mod tests {
         let cache = dir.path().join("cache");
         let inside = cache.join("models");
         let alone = config(&["--model-dir", dir.path().join("models").to_str().unwrap()]);
-        assert!(alone.cache_is_alone(&cache).is_ok());
+        assert!(alone.cache_is_alone(&cache, None).is_ok());
         let nested = config(&["--model-dir", inside.to_str().unwrap()]);
-        let said = nested.cache_is_alone(&cache).unwrap_err().to_string();
+        let said = nested.cache_is_alone(&cache, None).unwrap_err().to_string();
         assert!(
             said.contains("VELLEV_MODEL_DIR") && said.contains("directory of its own"),
             "{said}"
@@ -956,7 +987,18 @@ pub(crate) mod tests {
         let store = format!("file://{}", cache.join("store").display());
         let mut with_store = config(&[]);
         with_store.store = store;
-        assert!(with_store.cache_is_alone(&cache).is_err());
+        assert!(with_store.cache_is_alone(&cache, None).is_err());
+        // The models are kept under HF_HOME when it is set.
+        let hf = config(&[]).cache_is_alone(&cache, Some(&cache.join("hf")));
+        assert!(hf.unwrap_err().to_string().contains("HF_HOME"));
+        // And a cache directory not made yet is compared as it will be.
+        let relative = std::path::Path::new("not-made-yet-cache");
+        let under = std::env::current_dir()
+            .unwrap()
+            .join(relative)
+            .join("models");
+        let nested = config(&["--model-dir", under.to_str().unwrap()]);
+        assert!(nested.cache_is_alone(relative, None).is_err());
     }
 
     /// The cache is bounded by default, to half of the disk it is on, and
