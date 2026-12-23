@@ -22,7 +22,7 @@ use vellev_core::{
 };
 use vellev_node::{Freshness, Reader, ShippedPoint};
 use vellev_storage::coordinator::{Incarnation, LogPosition, Point, MAX_RESTORE_WINDOW};
-use vellev_storage::{Batch as Writes, Hybrid as HybridQuery, Keywords, Work};
+use vellev_storage::{off_the_runtime, Batch as Writes, Hybrid as HybridQuery, Keywords, Work};
 use vellev_storage::{
     Condition, Fused, Hit, Mutation, Query as VectorQuery, Receipt, Scored, State, DEFAULT_ALPHA,
 };
@@ -1007,10 +1007,19 @@ pub async fn object(
     tenant
         .read(|state| {
             let schema = schema(state, &collection)?;
+            // A vector in a mapped file is read in from the disk as it is
+            // copied, which this thread's other work does not wait for.
+            let from_disk = state.vector_may_read_disk(&collection, id);
             let found = state
                 .get(&collection, id)
                 .filter(|found| viewer.sees(&schema, found.object))
-                .map(|found| stored(found.object, found.vector, carry, found.version()));
+                .map(|found| {
+                    let copied = || stored(found.object, found.vector, carry, found.version());
+                    match from_disk {
+                        true => off_the_runtime(copied),
+                        false => copied(),
+                    }
+                });
             found.ok_or_else(|| {
                 ApiError::not_found(
                     Missing::Object,

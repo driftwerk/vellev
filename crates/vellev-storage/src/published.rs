@@ -3,14 +3,30 @@
 //! for its metrics and its memory budget, it is never behind a change made.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::Duration;
+
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::state::{Discarded, Figures, Merging, State};
 
 /// The longest a free waits where a test holds it, were the test never to
 /// let it go.
 const HELD_AT_MOST: Duration = Duration::from_secs(60);
+
+/// Run `f`, which may hold its thread for long (a lock to be waited for, a
+/// page of a file to be read in), with the thread's other async work handed
+/// to another first, so that no timer or task of the runtime waits on it.
+///
+/// On a runtime of one thread there is nothing to hand it to, and off any
+/// runtime nothing to hand over: `f` is run as it is. What else the calling
+/// task polls (a `join!`, a `select!`) does wait.
+pub fn off_the_runtime<T>(f: impl FnOnce() -> T) -> T {
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
 
 /// Where a test holds what a merge's commit took out of a partition, as its
 /// free is about to begin. Not for use.
@@ -68,17 +84,41 @@ pub(crate) struct Published {
 }
 
 impl Published {
+    /// The state's lock for reading. One held or waited for by a writer is
+    /// waited for [`off_the_runtime`]: a search holds it for as long as it
+    /// runs, and a commit waiting for it holds back the readers after it.
+    fn locked(&self) -> RwLockReadGuard<'_, State> {
+        match self.state.try_read() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => {
+                off_the_runtime(|| self.state.read().expect("partition lock"))
+            }
+            Err(TryLockError::Poisoned(_)) => panic!("partition lock"),
+        }
+    }
+
+    /// As [`Self::locked`], for writing.
+    fn locked_to_change(&self) -> RwLockWriteGuard<'_, State> {
+        match self.state.try_write() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => {
+                off_the_runtime(|| self.state.write().expect("partition lock"))
+            }
+            Err(TryLockError::Poisoned(_)) => panic!("partition lock"),
+        }
+    }
+
     /// Run `f` against the state as it is. The lock is a blocking one and
     /// is never held across an await.
     pub(crate) fn read<T>(&self, f: impl FnOnce(&State) -> T) -> T {
-        f(&self.state.read().expect("partition lock"))
+        f(&self.locked())
     }
 
     /// As [`Self::read`], also giving the layer generation of the state `f`
     /// sees: it differs between two looks if the layers changed between
     /// them, which the position does not always say (a merge leaves it).
     pub(crate) fn read_layers<T>(&self, f: impl FnOnce(&State, u64) -> T) -> T {
-        let state = self.state.read().expect("partition lock");
+        let state = self.locked();
         // Written only under the write lock, which this read excludes.
         f(&state, self.layers.load(Ordering::Relaxed))
     }
@@ -110,7 +150,7 @@ impl Published {
     /// follows the changes in their order: for any change of its segments
     /// (a flush, a merge, curves, a restore, a state loaded in its place).
     pub(crate) fn changing<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        let mut state = self.state.write().expect("partition lock");
+        let mut state = self.locked_to_change();
         let changed = f(&mut state);
         self.layers.fetch_add(1, Ordering::Relaxed);
         self.publish(&state);
@@ -128,7 +168,7 @@ impl Published {
 
     /// Count full segments as `merging` has them from now on.
     pub(crate) fn merging_as(&self, merging: Merging) {
-        let state = self.state.write().expect("partition lock");
+        let state = self.locked_to_change();
         *self.merging.lock().expect("merging lock") = Some(merging);
         self.publish(&state);
     }
@@ -154,7 +194,7 @@ impl Published {
     /// segments, which deaths can lower: it is as of the last change of
     /// segments, as weighing each at every commit would be too dear.
     pub(crate) fn applying<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        let mut state = self.state.write().expect("partition lock");
+        let mut state = self.locked_to_change();
         let changed = f(&mut state);
         let mut figures = self.figures.lock().expect("figures lock");
         *figures = Figures {
@@ -178,7 +218,6 @@ impl Published {
     /// state nothing else is writing to.
     #[cfg(test)]
     pub(crate) fn being_changed(&self) -> bool {
-        use std::sync::TryLockError;
         matches!(self.state.try_read(), Err(TryLockError::WouldBlock))
     }
 

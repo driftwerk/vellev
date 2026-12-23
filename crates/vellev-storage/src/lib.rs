@@ -55,7 +55,7 @@ pub use partition::{
     BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergesEnded, Observer, Partition,
     RestoreFrom, StoppedPlanned, Writer, GATHERED_AT_ONCE,
 };
-pub use published::FreesHeld;
+pub use published::{off_the_runtime, FreesHeld};
 pub use search::{Hit, Query, DEFAULT_OVERSAMPLE};
 /// What a merge reckons a frame or index file holds as it is encoded, times
 /// its length: for the rule that measures it. Not for use.

@@ -3,6 +3,9 @@
 //! the blocking pool, and holds no lock (node memory note, M4). A test
 //! binary of its own, its marks being in milliseconds.
 //!
+//! And DW-1054: nor does a commit that waits for a search to let go of the
+//! tenant's state, or a read queued behind that commit.
+//!
 //! Each rule is a plain test on a runtime of its own, watched from outside
 //! it: what the rules guard against is that runtime stalled, when neither
 //! its timers nor a timeout in it would ever fire.
@@ -18,9 +21,9 @@ use vellev_core::{
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{Node, Settings, Tenant};
-use vellev_storage::blobs::{Blobs, ObjectBlobs};
+use vellev_storage::blobs::{Blobs, CachedBlobs, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
-use vellev_storage::{Holding, Mutation, State};
+use vellev_storage::{Holding, Mutation, Query, State};
 
 /// Notes written between flushes: as many as a flush is made at.
 const NOTES: u128 = 10;
@@ -273,10 +276,10 @@ fn nothing_waits_on_a_gather_on(workers: usize) {
 
 /// The rule on `workers`, on a thread of its own, within two minutes: what
 /// bounds all it waits for, the runtime's own timers among what it may stop.
-fn within_two_minutes_on(workers: usize) {
+fn within_two_minutes_on(workers: usize, held_to: fn(usize)) {
     let (ended, end) = std::sync::mpsc::channel();
     let rule = std::thread::spawn(move || {
-        nothing_waits_on_a_gather_on(workers);
+        held_to(workers);
         ended.send(()).unwrap();
     });
     if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
@@ -290,12 +293,143 @@ fn within_two_minutes_on(workers: usize) {
 /// M4-G5: on two workers, with a commit and reads of the tenant queued.
 #[test]
 fn a_gather_held_on_two_workers_holds_up_no_timer_and_no_lease() {
-    within_two_minutes_on(2);
+    within_two_minutes_on(2, nothing_waits_on_a_gather_on);
 }
 
 /// M4-G5: on one worker, which a copy on an async thread would take, with
 /// no lock held and nothing else waiting.
 #[test]
 fn a_gather_held_on_one_worker_holds_up_no_timer_and_no_lease() {
-    within_two_minutes_on(1);
+    within_two_minutes_on(1, nothing_waits_on_a_gather_on);
+}
+
+/// How long the search of the rules below goes on for: the whole of a watch.
+const SEARCHED: Duration = Duration::from_millis(2_500);
+
+/// With a search of a tenant under way over vectors in a mapped file, a
+/// flush of that tenant come to adopt its checkpoint, and a read of it on an
+/// async thread queued behind that, a timer on another task and another
+/// tenant's renewals go on: on a runtime of `workers` threads, which the
+/// commit and the read, were they to wait where they are, would take.
+fn nothing_waits_on_a_search_on(workers: usize) {
+    let _alone = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let node = runtime.block_on(async {
+        let store = Arc::new(ObjectBlobs::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let blobs: Arc<dyn Blobs> = Arc::new(CachedBlobs::new(store, cache.path()));
+        let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::default());
+        let settings = Settings {
+            warm: None,
+            flush_rows: NOTES as usize,
+            lease: LEASE,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let embedders = Arc::new(Embedders::new(EmbedSettings::default()));
+        Arc::new(Node::new(coordinator, blobs, embedders, settings))
+    });
+    let builds = node.merge_builds().clone();
+    let (searched, other) = runtime.block_on(async {
+        node.create_tenant(&tenant("searched")).await.unwrap();
+        node.create_tenant(&tenant("other")).await.unwrap();
+        let searched = node.tenant(&tenant("searched")).await.unwrap();
+        let other = node.tenant(&tenant("other")).await.unwrap();
+        searched.write(vec![notes()]).await.unwrap();
+        (searched, other)
+    });
+    // One segment to search, and then a flush held short of its commit.
+    let batch = |from: u128| (from..from + NOTES).map(note).collect::<Vec<_>>();
+    runtime.block_on(searched.write(batch(0))).unwrap();
+    until(
+        Duration::from_secs(30),
+        "the node flushed the tenant",
+        || searched.read(State::unflushed) == 0,
+    );
+    builds.hold(Some(Holding::FlushUntilStopped));
+    runtime.block_on(searched.write(batch(NOTES))).unwrap();
+    until(Duration::from_secs(30), "a flush came to be held", || {
+        builds.held() == 1
+    });
+
+    let fired = Arc::new(Mutex::new(Vec::new()));
+    let firing = runtime.spawn({
+        let fired = fired.clone();
+        async move {
+            loop {
+                tokio::time::sleep(TIMER).await;
+                fired.lock().unwrap().push(Instant::now());
+            }
+        }
+    });
+    let (began, begin) = std::sync::mpsc::channel();
+    let search = std::thread::spawn({
+        let searched = searched.clone();
+        move || {
+            searched.read(|state| {
+                let collection = CollectionName::new("notes").unwrap();
+                assert!(
+                    state.vector_may_read_disk(&collection, ObjectId(uuid::Uuid::from_u128(0))),
+                    "the search is over a mapped file"
+                );
+                began.send(()).unwrap();
+                let from = Instant::now();
+                while from.elapsed() < SEARCHED {
+                    let query = Query::nearest(&[1.0, 0.0], 5);
+                    assert_eq!(state.search(&collection, &query).unwrap().len(), 5);
+                }
+                state.unflushed()
+            })
+        }
+    });
+    begin.recv().unwrap();
+    builds.hold(None);
+    // As a fetch of one object does, on an async thread, once the commit
+    // has come to wait.
+    let reading = runtime.spawn({
+        let searched = searched.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            searched.read(State::unflushed)
+        }
+    });
+
+    let watch = watched(&other, &fired);
+    let unflushed_as_searched = search.join().unwrap();
+    firing.abort();
+    assert!(
+        watch.timer <= FIRES_WITHIN && watch.renewal <= RENEWED_EVERY + FIRES_WITHIN,
+        "on {workers} workers, a {TIMER:?} timer or another tenant's lease was late \
+         while a commit waited for a search: {watch:#?}"
+    );
+    assert_eq!(
+        unflushed_as_searched, NOTES as usize,
+        "the commit waited for the search"
+    );
+    let unflushed_as_read = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), reading)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(unflushed_as_read, 0, "the read waited behind the commit");
+    drop((searched, other, node));
+    runtime.shutdown_timeout(Duration::from_secs(30));
+}
+
+#[test]
+fn a_commit_waiting_for_a_search_on_two_workers_holds_up_no_timer_and_no_lease() {
+    within_two_minutes_on(2, nothing_waits_on_a_search_on);
+}
+
+#[test]
+fn a_commit_waiting_for_a_search_on_one_worker_holds_up_no_timer_and_no_lease() {
+    within_two_minutes_on(1, nothing_waits_on_a_search_on);
 }
