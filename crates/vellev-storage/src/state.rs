@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -2843,7 +2843,8 @@ impl State {
         segments: Vec<Loaded>,
     ) -> Result<Self> {
         let catalog = Catalog::restore(manifest.next_collection_id, manifest.collections)
-            .map_err(|reason| StorageError::corrupt(key, reason))?;
+            .map_err(|reason| StorageError::corrupt(key, reason))?
+            .leaving_out(&manifest.left_out);
         let state = State {
             position: manifest.position,
             head: Some(key.to_string()),
@@ -3671,6 +3672,8 @@ impl State {
         Ok(Manifest {
             replay: self.since[snapshot.logs..].to_vec(),
             replay_after: snapshot.position,
+            // As of now, so that it says what the logs it replays make.
+            left_out: self.catalog.left_out().collect(),
             ..self.manifest(position, &snapshot.catalog, flushed)
         })
     }
@@ -3711,6 +3714,13 @@ impl State {
             prev: self.checkpoint.clone(),
             next_collection_id: self.catalog.next_id().max(target.catalog.next_id()),
             answered: self.answers.kept(),
+            // The segments are the target's, and their rows with them; the
+            // ids this state knows are never given out again.
+            left_out: (self.catalog.left_out())
+                .chain(target.catalog.left_out())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             ..target.manifest(position, &target.catalog, flushed)
         }
     }
@@ -3731,6 +3741,7 @@ impl State {
                 .collections()
                 .map(|(id, schema)| (id, schema.clone()))
                 .collect(),
+            left_out: catalog.left_out().collect(),
             segments: self
                 .segments
                 .iter()
@@ -4051,6 +4062,7 @@ mod tests {
             distance: Distance::Cosine,
             bm25: Bm25::default(),
             access_rule: None,
+            backup: true,
         }
     }
 

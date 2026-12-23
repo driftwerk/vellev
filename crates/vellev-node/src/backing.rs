@@ -2120,7 +2120,9 @@ mod tests {
                 position: LogPosition(1),
                 head: None,
                 files,
+                left_out: Vec::new(),
             }],
+            left_out: Vec::new(),
             keys: Vec::new(),
             restore_window: None,
         };

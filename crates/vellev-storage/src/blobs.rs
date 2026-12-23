@@ -49,6 +49,13 @@ use crate::{Result, StorageError};
 /// other work waits for, and bounds none of them itself.
 #[async_trait]
 pub trait Blobs: fmt::Debug + Send + Sync {
+    /// Whether the file read under `key` is the one that was written under
+    /// it. A source that reads something else under a key, as a backup that
+    /// left something out does, says not, so that what a node holds under
+    /// that key is not taken for it.
+    fn as_written(&self, _key: &str) -> bool {
+        true
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> Result<()>;
     /// Put a file under `key` only if nothing is there, in one request,
     /// and say which: [`Created::Written`] if this put it there,

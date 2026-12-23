@@ -690,6 +690,7 @@ mod tests {
             distance: Default::default(),
             bm25: Bm25::default(),
             access_rule: None,
+            backup: true,
         };
         let mut index = TextIndex::default();
         for (row, text) in texts.iter().enumerate() {
@@ -799,6 +800,7 @@ mod tests {
             distance: Distance::Cosine,
             bm25: Bm25::default(),
             access_rule: None,
+            backup: true,
         };
         let words = [
             "Fox", "hen", "den", "the", "owl", "ÉCOLE", "naïve", "go-out", "a", "東京",
@@ -889,6 +891,7 @@ mod tests {
             distance: Distance::Cosine,
             bm25: Bm25::default(),
             access_rule: None,
+            backup: true,
         };
         let object = Object {
             id: ObjectId(uuid::Uuid::from_u128(1)),

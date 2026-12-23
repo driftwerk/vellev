@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use vellev_core::{Collection, CollectionName, Property};
 
@@ -11,6 +11,8 @@ pub(crate) struct Catalog {
     next_id: u64,
     names: BTreeMap<CollectionName, CollectionId>,
     schemas: BTreeMap<CollectionId, Collection>,
+    /// Those ever made that backups leave out, dropped ones too.
+    left_out: BTreeSet<CollectionId>,
 }
 
 impl Catalog {
@@ -34,6 +36,18 @@ impl Catalog {
                 Ok(catalog)
             },
         )
+    }
+
+    /// This, knowing that the collections `ids` were made to be left out of
+    /// backups, as a checkpoint says of those dropped since.
+    pub fn leaving_out(mut self, ids: &[CollectionId]) -> Self {
+        self.left_out.extend(ids);
+        self
+    }
+
+    /// The collections ever made that backups leave out.
+    pub fn left_out(&self) -> impl Iterator<Item = CollectionId> + '_ {
+        self.left_out.iter().copied()
     }
 
     pub fn next_id(&self) -> u64 {
@@ -71,6 +85,9 @@ impl Catalog {
         }
         let after = id.0.checked_add(1).ok_or("collection ids are exhausted")?;
         self.next_id = self.next_id.max(after);
+        if !schema.backup {
+            self.left_out.insert(id);
+        }
         self.names.insert(schema.name.clone(), id);
         self.schemas.insert(id, schema);
         Ok(())

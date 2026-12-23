@@ -117,6 +117,31 @@ What follows for operators:
   safe. A client that keeps retrying a restore that keeps failing leaves a
   tenant's worth of such copies each time.
 
+## Collections left out of backups
+
+A collection made with `"backup": false` is not held by backups: use it for
+data that can be rebuilt, such as vectors of code, where the cost of
+keeping it is not worth paying. It needs file format 3 (see
+`docs/compatibility.md`), is set when the collection is made, and cannot be
+changed after; drop the collection and make it again to change it.
+
+- **After a restore from a backup the collection is not there**, its schema
+  included. Make it and load it again from whatever it was built from.
+- A restore to a point of the restore window (not from a backup) is made
+  from the tenant's own store, which holds everything, and keeps it.
+- A segment or log holds every collection's rows together, so a backup of a
+  tenant with such a collection keeps copies of its files without it, under
+  the files' names with `.lean` after them. Making a copy reads the whole
+  file from the tenant's store, its vectors file too unless every row in it
+  is left out, and decodes it in memory. Each file is copied once. What is
+  saved is what the backup store holds and is sent, and what a restore
+  reads; a row left out still costs its collection and id.
+- **Continuous backup does not yet leave them out**: with
+  `VELLEV_BACKUP_SHIPPING=true`, what is shipped holds them whole.
+- The first backup after a tenant gets its first such collection copies the
+  whole tenant again, and both sets are kept until the older backups age
+  out.
+
 ## A restore drill
 
 A backup nobody has restored from is a hope. Run this against a copy of

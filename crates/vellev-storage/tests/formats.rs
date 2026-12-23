@@ -80,6 +80,7 @@ fn notes() -> Collection {
             team: Some("team".into()),
             team_prefix: "team:".into(),
         }),
+        backup: true,
         ..base
     }
 }
@@ -103,6 +104,7 @@ fn pages() -> Collection {
         distance: Distance::Cosine,
         bm25: Bm25::default(),
         access_rule: None,
+        backup: true,
     }
 }
 
@@ -116,6 +118,14 @@ fn page(n: u32) -> Mutation {
             .clone(),
         vector: Some(vector(n)),
         only_if_version: None,
+    }
+}
+
+/// From format 3: a collection left out of backups.
+fn code() -> Collection {
+    Collection {
+        backup: false,
+        ..schema("code")
     }
 }
 
@@ -164,6 +174,14 @@ async fn write_fixtures() {
             Mutation::CreateCollection(Box::new(pages())),
             page(1),
             page(2),
+        ])
+        .await
+        .unwrap();
+    // What format 3 added.
+    writer
+        .commit(vec![
+            Mutation::CreateCollection(Box::new(code())),
+            upsert("code", 1, 1),
         ])
         .await
         .unwrap();
@@ -324,6 +342,10 @@ async fn the_fixtures_of_every_format_read_as_they_were_written() {
                     assert!(!found.object.properties.contains_key("body"));
                     assert_eq!(found.vector, Some(&vector(n)[..]));
                 }
+            }
+            if format >= 3 {
+                assert_eq!(state.collection(&name("code")), Some(&self::code()));
+                assert_eq!(n_of(state, "code", 1), Some(1));
             }
         });
     }

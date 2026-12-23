@@ -10,7 +10,7 @@ use vellev_core::{
 use vellev_index::filter::Predicate;
 
 use crate::catalog::Catalog;
-use crate::format::{CollectionId, Op, UNSTORED_FORMAT};
+use crate::format::{CollectionId, Op, LEFT_OUT_FORMAT, UNSTORED_FORMAT};
 use crate::mutation::{Condition, Mutation, Outcome, DELETED_AT_MOST};
 use crate::state::{Live, State};
 use crate::{Capped, Over, Result, StorageError};
@@ -404,6 +404,14 @@ impl Batch<'_> {
                         "{} has a property it does not store, which only format 2 \
                          can hold, and the cluster writes format {format}: it rises to 2 once \
                          every node reads format 2 and one is let raise it (VELLEV_MAX_FORMAT=2)",
+                        schema.name
+                    )));
+                }
+                if !schema.backup && format < LEFT_OUT_FORMAT {
+                    return Err(invalid(format!(
+                        "{} is left out of backups, which only format 3 can hold, and \
+                         the cluster writes format {format}: it rises to 3 once every node \
+                         reads format 3 and one is let raise it (VELLEV_MAX_FORMAT=3)",
                         schema.name
                     )));
                 }

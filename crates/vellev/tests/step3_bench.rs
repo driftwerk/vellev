@@ -470,6 +470,7 @@ fn schema() -> Collection {
         distance: Distance::Cosine,
         bm25: Bm25::default(),
         access_rule: None,
+        backup: true,
     }
 }
 
@@ -2205,6 +2206,7 @@ async fn written_with_a_held_flush<T>(
         distance: Distance::Cosine,
         bm25: Bm25::default(),
         access_rule: None,
+        backup: true,
     };
     held.write(vec![Mutation::CreateCollection(Box::new(schema))])
         .await

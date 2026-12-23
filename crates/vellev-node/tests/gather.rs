@@ -54,6 +54,7 @@ fn notes() -> Mutation {
         distance: Distance::Cosine,
         bm25: Bm25::default(),
         access_rule: None,
+        backup: true,
     }))
 }
 

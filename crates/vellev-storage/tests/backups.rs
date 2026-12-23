@@ -124,6 +124,7 @@ async fn pruning_keeps_the_newest_backup_holding_data_whatever_is_newer() {
         partitions: vec![vellev_storage::backups::Taken {
             head: None,
             files: Vec::new(),
+            left_out: Vec::new(),
             ..holding.partitions[0].clone()
         }],
         ..holding.clone()
@@ -645,7 +646,7 @@ async fn pruning_deletes_nothing_while_a_record_cannot_be_used() {
             Bytes::from(serde_json::to_vec(&record).unwrap())
         }),
         ("of a newer version", |mut record| {
-            record["version"] = json!(2);
+            record["version"] = json!(RECORD_VERSION + 1);
             record["partitions"][0]["files"] = json!([]);
             record["partitions"][0]["objects"] = json!(["alpha/0/segment/elsewhere"]);
             Bytes::from(serde_json::to_vec(&record).unwrap())
@@ -797,7 +798,7 @@ async fn a_record_written_before_records_had_a_version_reads_as_the_first() {
         .unwrap();
     let listed = backups.list(&owner).await.unwrap();
     assert_eq!(listed[0].id, first.id);
-    assert_eq!(listed[0].version, RECORD_VERSION);
+    assert_eq!(listed[0].version, 1);
     assert!(listed[0].keys.is_empty());
     assert_eq!(
         backups
@@ -1078,6 +1079,7 @@ fn a_backup_says_where_its_default_partition_was() {
         position: LogPosition(position),
         head: None,
         files: Vec::new(),
+        left_out: Vec::new(),
     };
     let backup = Backup {
         version: RECORD_VERSION,
@@ -1090,6 +1092,7 @@ fn a_backup_says_where_its_default_partition_was() {
             taken(PartitionNumber(1), 7),
             taken(PartitionNumber::DEFAULT, 3),
         ],
+        left_out: Vec::new(),
         keys: Vec::new(),
         restore_window: None,
     };
@@ -2116,6 +2119,7 @@ async fn of_two_partitions(backups: &Backups, cluster: &Cluster, also: &[String]
     let second = vellev_storage::backups::Taken {
         partition: PartitionNumber(1),
         files: also.to_vec(),
+        left_out: Vec::new(),
         ..backup.partitions[0].clone()
     };
     backup.partitions.push(second);

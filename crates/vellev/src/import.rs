@@ -1077,6 +1077,7 @@ fn bookkeeping(name: CollectionName, properties: &[(&str, DataType)]) -> Collect
         distance: Distance::Cosine,
         bm25: Bm25::default(),
         access_rule: None,
+        backup: true,
     }
 }
 
@@ -3312,6 +3313,7 @@ fn collection(
         distance,
         bm25,
         access_rule: None,
+        backup: true,
     };
     if let Err(error) = collection.validate() {
         problems.push(error.to_string());
@@ -3960,6 +3962,7 @@ mod tests {
             distance: Distance::Cosine,
             bm25: Bm25::default(),
             access_rule: None,
+            backup: true,
         }
     }
 

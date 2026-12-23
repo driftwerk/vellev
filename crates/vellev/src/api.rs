@@ -98,6 +98,9 @@ fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<S
                         not_understood(value, kept).map(|rest| deeper(Step::Field(name), rest))
                     }
                     None if value.is_null() => None,
+                    // A collection's `backup` is not written back when it
+                    // is true, its default: sent so, it is understood.
+                    None if name == "backup" && *value == Document::Bool(true) => None,
                     None => Some(vec![Step::Field(name)]),
                 })
         }
@@ -1368,4 +1371,18 @@ pub async fn count(
         Ok(Json(Counted::new(count as u64)))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_collection_saying_it_is_backed_up_is_understood() {
+        let kept = serde_json::json!({ "name": "code" });
+        let sent = serde_json::json!({ "name": "code", "backup": true });
+        assert!(not_understood(&sent, &kept).is_none());
+        let misspelt = serde_json::json!({ "name": "code", "bakcup": true });
+        assert!(not_understood(&misspelt, &kept).is_some());
+    }
 }

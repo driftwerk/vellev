@@ -3,7 +3,7 @@
 //! purpose: each costs an atomic or an uncontended lock, and the node's
 //! tests, in another crate, need them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use tokio::time::Instant;
-use vellev_core::{Embedding, ModelFault, ObjectError};
+use vellev_core::{CollectionName, Embedding, ModelFault, ObjectError};
 
 use crate::backups::Held;
 use crate::blobs::{
@@ -31,9 +31,9 @@ use crate::coordinator::{
 };
 use crate::draft::{Draft, Wanted};
 use crate::format::{
-    decode, decode_head, encode, encode_as, rekeyed_index, Answer, Answered, Came, Coming, Framed,
-    Head, Kind, LogSegment, Manifest, Op, SegmentCurve, SegmentFile, SegmentIndex, SegmentMeta,
-    DEFAULT_MAX_FORMAT, FORMAT_VERSION, SUMMED_AT_ONCE,
+    decode, decode_head, encode, encode_as, rekeyed_index, Answer, Answered, Came, CollectionId,
+    Coming, Framed, Head, Kind, LogSegment, Manifest, Op, SegmentCurve, SegmentFile, SegmentIndex,
+    SegmentMeta, DEFAULT_MAX_FORMAT, FORMAT_VERSION, SUMMED_AT_ONCE,
 };
 use crate::freed::{off_the_async_threads, FreedOff};
 use crate::merge_builds::{
@@ -413,6 +413,17 @@ fn next_window(from: u64, window: u64, position: LogPosition) -> (u64, u64) {
     (below, window.saturating_mul(2))
 }
 
+/// What a backup of a partition is of.
+pub(crate) struct Contents {
+    /// The files the partition is loaded from, as [`Partition::files`].
+    pub files: Vec<String>,
+    /// The collections left out of backups that anything in those files may
+    /// be of, dropped ones among them.
+    pub left_out: Vec<CollectionId>,
+    /// The names of those of them the partition has.
+    pub left_out_names: Vec<CollectionName>,
+}
+
 /// The committed commits between a state and a newer head, oldest first, and
 /// the checkpoint they start from when the chain reaches one before it
 /// reaches the state.
@@ -577,6 +588,88 @@ impl Partition {
     /// What replaying commits into this copy has done.
     pub fn replayed(&self) -> Replayed {
         *self.replayed.lock().expect("replayed lock")
+    }
+
+    /// What a backup of the partition as `committed` is of.
+    pub(crate) async fn contents(
+        key: PartitionKey,
+        blobs: Arc<dyn Blobs>,
+        committed: &Committed,
+    ) -> Result<Contents> {
+        let partition = Self::empty(key, blobs, committed.incarnation);
+        let Tail { checkpoint, logs } = partition
+            .tail(committed, LogPosition::default(), None)
+            .await?
+            .ok_or_else(|| {
+                StorageError::corrupt(
+                    &Layout(&partition.key).prefix(),
+                    "its history reaches neither a checkpoint nor the start",
+                )
+            })?;
+        let mut files = Vec::new();
+        let mut schemas = BTreeMap::new();
+        let mut dropped = Vec::new();
+        let mut see = |log: &LogSegment| {
+            let mut made = Vec::new();
+            for op in &log.ops {
+                match op {
+                    Op::CreateCollection { id, schema } => {
+                        made.push((*id, (**schema).clone()));
+                    }
+                    Op::DropCollection { collection } => dropped.push(*collection),
+                    _ => {}
+                }
+            }
+            made
+        };
+        // The ids left out, as the checkpoint and the logs after it say.
+        let mut out = BTreeSet::new();
+        for (_, log) in &logs {
+            for op in &log.ops {
+                if let Op::CreateCollection { id, schema } = op {
+                    if !schema.backup {
+                        out.insert(*id);
+                    }
+                }
+            }
+        }
+        if let Some((key, manifest)) = &checkpoint {
+            files.push(key.clone());
+            files.extend(listed_by(manifest).map(str::to_string));
+            schemas.extend(manifest.collections.iter().cloned());
+            out.extend(manifest.left_out.iter().copied());
+            // Read only if something is left out, which the checkpoint says
+            // of what they make too: nothing more is read otherwise.
+            if !out.is_empty() {
+                for key in &manifest.replay {
+                    let log = decode(key, Kind::Log, &partition.fetch(key).await?)?;
+                    schemas.extend(see(&log));
+                }
+            }
+        }
+        for (key, log) in logs {
+            schemas.extend(see(&log));
+            files.push(key);
+        }
+        out.extend(
+            schemas
+                .iter()
+                .filter(|(_, schema)| !schema.backup)
+                .map(|(id, _)| *id),
+        );
+        let left_out = out.into_iter().collect();
+        schemas.retain(|id, _| !dropped.contains(id));
+        let mut left_out_names: Vec<_> = schemas
+            .into_values()
+            .filter(|schema| !schema.backup)
+            .map(|schema| schema.name)
+            .collect();
+        left_out_names.sort();
+        Ok(Contents {
+            files,
+            left_out,
+            left_out_names,
+        })
     }
 
     /// The files the partition as `committed` is loaded from: the logs back
@@ -1019,7 +1112,8 @@ impl Partition {
         // arrives, rather than all of them in turn once every one has.
         let catalog = Arc::new(
             Catalog::restore(manifest.next_collection_id, manifest.collections.clone())
-                .map_err(|reason| StorageError::corrupt(key, reason))?,
+                .map_err(|reason| StorageError::corrupt(key, reason))?
+                .leaving_out(&manifest.left_out),
         );
         let segment = |meta: &SegmentMeta| {
             let held = held.get(&meta.key).cloned();
@@ -2929,8 +3023,13 @@ impl Writer {
         sent.push((Kind::Segment, names.segment.clone(), came));
         self.copy_stamped(&meta.key, stamp)?;
         let linked = meta.vectors.clone().zip(Some(names.vectors));
+        // Nor is the live state's file the source's where the source reads
+        // something else under its key.
+        let written = std::iter::once(&meta.key)
+            .chain(meta.vectors.as_ref())
+            .all(|key| source.as_written(key));
         let reused = match donor {
-            Some(donor) if donor.vectors == meta.vectors => {
+            Some(donor) if written && donor.vectors == meta.vectors => {
                 let reused = self.reused(donor, &sent, linked, held).await?;
                 reused.map(|loaded| (names.segment.clone(), loaded))
             }
@@ -5677,6 +5776,7 @@ mod tests {
             distance: Distance::Cosine,
             bm25: Bm25::default(),
             access_rule: None,
+            backup: true,
         }))
     }
 
@@ -6804,6 +6904,7 @@ mod tests {
             prev: Some(file("manifest", "before")),
             next_collection_id: 3,
             collections: Vec::new(),
+            left_out: Vec::new(),
             segments: vec![segment(first, true, true), segment("second", false, true)],
             replay: vec![file("log", "six"), file("log", "seven")],
             replay_after: LogPosition(5),

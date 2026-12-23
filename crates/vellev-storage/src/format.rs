@@ -35,7 +35,11 @@ const HEADER: usize = 4 + 1 + 2 + 8 + 4;
 /// false), which a node of format 1 would read as stored and so write the
 /// text of. Nothing else differs: a file of format 2 that holds no such
 /// property is, but for its stamp, as format 1 writes it.
-pub const FORMAT_VERSION: u16 = 2;
+///
+/// Format 3 adds a collection left out of backups ([`Collection::backup`]
+/// false), which a node of an older format would drop as it wrote the
+/// schema again, and so back the collection up.
+pub const FORMAT_VERSION: u16 = 3;
 
 /// The newest format a node writes unless an operator allows a newer one:
 /// the format before the newest when a release adds one, so that the
@@ -45,12 +49,19 @@ pub const DEFAULT_MAX_FORMAT: u16 = 1;
 /// The first format that can hold a property embedded but not stored.
 pub const UNSTORED_FORMAT: u16 = 2;
 
+/// The first format that can hold a collection left out of backups.
+pub const LEFT_OUT_FORMAT: u16 = 3;
+
 /// The oldest format that can hold every collection of `collections`.
-fn format_holding<'a>(mut collections: impl Iterator<Item = &'a Collection>) -> u16 {
-    match collections.any(Collection::has_unstored) {
-        true => UNSTORED_FORMAT,
-        false => 1,
-    }
+fn format_holding<'a>(collections: impl Iterator<Item = &'a Collection>) -> u16 {
+    collections
+        .map(|schema| match (schema.backup, schema.has_unstored()) {
+            (false, _) => LEFT_OUT_FORMAT,
+            (true, true) => UNSTORED_FORMAT,
+            (true, false) => 1,
+        })
+        .max()
+        .unwrap_or(1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +233,11 @@ pub struct Manifest {
     pub prev: Option<String>,
     pub next_collection_id: u64,
     pub collections: Vec<(CollectionId, Collection)>,
+    /// Every collection ever made that backups leave out, dropped ones too:
+    /// their rows lie in segments until a merge, and a backup must know to
+    /// leave them out of its copies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<CollectionId>,
     pub segments: Vec<SegmentMeta>,
     /// The logs to apply after the segments, oldest first.
     #[serde(default)]
@@ -239,7 +255,10 @@ pub struct Manifest {
 impl Manifest {
     /// The oldest format that can hold what this checkpoint says.
     pub fn least_format(&self) -> u16 {
-        format_holding(self.collections.iter().map(|(_, schema)| schema))
+        match self.left_out.is_empty() {
+            true => format_holding(self.collections.iter().map(|(_, schema)| schema)),
+            false => LEFT_OUT_FORMAT,
+        }
     }
 }
 
@@ -270,6 +289,7 @@ impl Manifest {
             prev,
             next_collection_id,
             collections,
+            left_out,
             segments,
             replay,
             replay_after,
@@ -322,6 +342,7 @@ impl Manifest {
             prev: prev.map(&mut renamed).transpose()?,
             next_collection_id,
             collections,
+            left_out,
             segments: renamed_segments,
             replay: replay
                 .into_iter()
@@ -1262,6 +1283,7 @@ mod tests {
             next_collection_id: 3,
             collections: Vec::new(),
             replay_after: LogPosition(if replay.is_empty() { 0 } else { 14 }),
+            left_out: Vec::new(),
             segments,
             replay,
             answered: vec![(LogPosition(15), log().answered[0].clone())],
@@ -1752,12 +1774,14 @@ mod tests {
                 distance: Distance::Dot,
                 bm25: Bm25::default(),
                 access_rule: None,
+                backup: true,
             };
             let manifest = Manifest {
                 position: LogPosition(3),
                 prev: None,
                 next_collection_id: 2,
                 collections: vec![(CollectionId(1), schema)],
+                left_out: Vec::new(),
                 segments: vec![],
                 replay: vec!["a/0/log/x.log".into()],
                 replay_after: LogPosition(2),

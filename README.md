@@ -639,7 +639,9 @@ more for the store to apply one given up: 10 minutes 51 seconds as a node
 is set up by default) is how long a node that died
 holding one keeps others from the tenant's backups. A backup
 copies only the files no earlier one has, so keeping many costs little more
-than keeping one. Everything of a tenant lies under its own prefix of the
+than keeping one. A collection made with `"backup": false`, for data that
+can be rebuilt, is left out: a restore from a backup does not have it (see
+[the runbook](docs/runbook.md#collections-left-out-of-backups)). Everything of a tenant lies under its own prefix of the
 one bucket, `{tenant}/`.
 
 A tenant's backups are its own. Each tenant is given a lineage when it is

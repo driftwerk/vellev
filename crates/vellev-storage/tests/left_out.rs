@@ -1,0 +1,464 @@
+//! Collections left out of backups (DW-666): the primary holds them as any
+//! other; no file a backup keeps holds anything of them, and a restore from
+//! it does not have them.
+
+mod common;
+
+use std::sync::atomic::AtomicU16;
+
+use common::*;
+use vellev_storage::backups::{Backup, Backups, Held, Owner};
+use vellev_storage::coordinator::{Clock, Restore};
+use vellev_storage::{Batch, Embedded, Merging};
+
+/// What every object of the collection left out holds, to be looked for.
+const MARK: &str = "rebuildable-marker";
+const VALUE: f32 = 1234.5;
+
+struct Holding;
+
+#[async_trait]
+impl Held for Holding {
+    async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    fn still(&self) -> bool {
+        true
+    }
+}
+
+fn memory() -> Arc<dyn Blobs> {
+    Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())))
+}
+
+fn left_out(collection: &str) -> Mutation {
+    Mutation::CreateCollection(Box::new(Collection {
+        backup: false,
+        ..schema(collection)
+    }))
+}
+
+fn code(object: u8) -> Mutation {
+    Mutation::Upsert {
+        collection: name("code"),
+        id: id(object),
+        properties: json!({ "title": format!("{MARK} {object}"), "n": i64::from(object) })
+            .as_object()
+            .unwrap()
+            .clone(),
+        vector: Some(vec![VALUE, VALUE]),
+        only_if_version: None,
+    }
+}
+
+async fn writer(cluster: &Cluster) -> Writer {
+    cluster
+        .writer()
+        .await
+        .writing_format(Arc::new(AtomicU16::new(format::FORMAT_VERSION)))
+}
+
+/// Notes kept and code left out: in a checkpoint's segments, and in the
+/// logs after it.
+async fn written(cluster: &Cluster) -> Writer {
+    let writer = writer(cluster).await;
+    writer
+        .commit(vec![
+            create("notes"),
+            left_out("code"),
+            upsert("notes", 1, 1),
+            upsert("notes", 2, 2),
+            code(1),
+            code(2),
+        ])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    writer
+        .commit(vec![upsert("notes", 3, 3), code(3), delete("code", 1)])
+        .await
+        .unwrap();
+    writer
+}
+
+async fn owner(cluster: &Cluster) -> Owner {
+    let identity = cluster.coordinator.identity(&cluster.key.tenant).await;
+    let id = cluster.coordinator.cluster().await.unwrap();
+    Owner::new(&cluster.key.tenant, identity.unwrap().unwrap(), id)
+}
+
+async fn take(backups: &Backups, cluster: &Cluster) -> Backup {
+    let copied = backups
+        .copy(
+            &cluster.blobs,
+            cluster.coordinator.as_ref(),
+            &owner(cluster).await,
+            std::slice::from_ref(&cluster.key),
+            &Holding,
+        )
+        .await
+        .unwrap()
+        .expect("a partition that committed is backed up");
+    backups.complete(copied, &Holding).await.unwrap()
+}
+
+/// Every file under the backups' prefix, with what it holds.
+async fn kept(store: &Arc<dyn Blobs>) -> BTreeMap<String, Bytes> {
+    let mut kept = BTreeMap::new();
+    for listed in store.list("_backups/").await.unwrap() {
+        if listed.key.contains("/data/") {
+            let bytes = store.get(&listed.key).await.unwrap();
+            kept.insert(listed.key, bytes);
+        }
+    }
+    kept
+}
+
+fn holds(bytes: &[u8], found: &[u8]) -> bool {
+    bytes.windows(found.len()).any(|window| window == found)
+}
+
+/// No kept file holds an object of the collection left out.
+fn assert_holds_nothing_left_out(files: &BTreeMap<String, Bytes>) {
+    assert!(!files.is_empty());
+    for (key, bytes) in files {
+        assert!(!holds(bytes, MARK.as_bytes()), "{key} holds a property");
+        assert!(!holds(bytes, &VALUE.to_le_bytes()), "{key} holds a vector");
+        // As a log carries a vector: msgpack's 32-bit float.
+        let logged = [[0xca].as_slice(), &VALUE.to_be_bytes()].concat();
+        assert!(!holds(bytes, &logged), "{key} holds a logged vector");
+    }
+}
+
+/// Put `cluster`'s partition back as `backup` took it.
+async fn restore(backups: &Backups, backup: &Backup, cluster: &Cluster, writer: &Writer) {
+    let source: Arc<dyn Blobs> = Arc::new(backups.source(backup).unwrap());
+    let taken = &backup.partitions[0];
+    let asked = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: taken.position,
+        from_at: cluster.clock.now(),
+    };
+    let head = taken.head.clone().map(ManifestRef);
+    let ready = writer
+        .restore_from(source, head.as_ref(), asked, None, &Holding)
+        .await
+        .unwrap();
+    ready.commit().await.unwrap();
+}
+
+async fn assert_restored(cluster: &Cluster) {
+    cluster.open().await.partition().read(|state| {
+        assert!(state.collection(&name("code")).is_none(), "code is absent");
+        for object in 1..=3 {
+            assert_eq!(n_of(state, "notes", object), Some(i64::from(object)));
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_collection_left_out_is_absent_after_a_restore() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    assert_eq!(backup.left_out, [name("code")]);
+    assert_eq!(backup.version, 2);
+    assert_holds_nothing_left_out(&kept(&store).await);
+    // The primary holds it as before.
+    cluster.open().await.partition().read(|state| {
+        assert_eq!(n_of(state, "code", 2), Some(2));
+    });
+
+    // Into the same tenant, which still has the collection.
+    restore(&backups, &backup, &cluster, &writer).await;
+    assert_restored(&cluster).await;
+    // Its name is free, and its id is not given out again.
+    writer.commit(vec![create("code"), code(4)]).await.unwrap();
+    cluster.open().await.partition().read(|state| {
+        assert_eq!(n_of(state, "code", 4), Some(4));
+        assert_eq!(n_of(state, "code", 2), None);
+    });
+}
+
+#[tokio::test]
+async fn a_collection_made_since_the_last_checkpoint_is_left_out_too() {
+    let cluster = Cluster::new().await;
+    let writer = writer(&cluster).await;
+    writer
+        .commit(vec![create("notes"), upsert("notes", 1, 1)])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    writer
+        .commit(vec![left_out("code"), code(1), upsert("notes", 2, 2)])
+        .await
+        .unwrap();
+    writer
+        .commit(vec![code(2), upsert("notes", 3, 3)])
+        .await
+        .unwrap();
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    assert_eq!(backup.left_out, [name("code")]);
+    assert_holds_nothing_left_out(&kept(&store).await);
+    restore(&backups, &backup, &cluster, &writer).await;
+    assert_restored(&cluster).await;
+}
+
+#[tokio::test]
+async fn mending_puts_back_no_file_with_what_is_left_out() {
+    let cluster = Cluster::new().await;
+    let _writer = written(&cluster).await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    let before = kept(&store).await;
+    for key in before.keys() {
+        store.delete(key).await.unwrap();
+    }
+    let lacking = backups
+        .mended(&cluster.blobs, &backup, &Holding)
+        .await
+        .unwrap();
+    assert!(lacking.is_empty(), "{lacking:?}");
+    let after = kept(&store).await;
+    assert_holds_nothing_left_out(&after);
+    assert_eq!(after, before, "a file is derived the same each time");
+}
+
+#[tokio::test]
+async fn a_file_already_kept_is_not_read_or_written_again() {
+    let cluster = Cluster::new().await;
+    let _writer = written(&cluster).await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    take(&backups, &cluster).await;
+    let observed = cluster.observed();
+    let primary: Arc<dyn Blobs> = observed.clone();
+    let copied = backups
+        .copy(
+            &primary,
+            cluster.coordinator.as_ref(),
+            &owner(&cluster).await,
+            std::slice::from_ref(&cluster.key),
+            &Holding,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    backups.complete(copied, &Holding).await.unwrap();
+    let fetched = observed.fetched();
+    assert!(
+        !fetched
+            .iter()
+            .any(|key| key.contains("/segment/") || key.contains("/vectors/")),
+        "{fetched:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_nothing_left_out_a_backup_is_as_it_was() {
+    let cluster = Cluster::new().await;
+    let writer = writer(&cluster).await;
+    writer
+        .commit(vec![create("notes"), upsert("notes", 1, 1)])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    assert_eq!(backup.version, 1);
+    assert!(backup.left_out.is_empty());
+    let record = serde_json::to_string(&backup).unwrap();
+    assert!(!record.contains("left_out"), "{record}");
+    for file in backup.files() {
+        assert!(!file.ends_with(".lean"), "{file}");
+    }
+}
+
+#[tokio::test]
+async fn a_cluster_writing_an_older_format_takes_no_collection_left_out() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    let refused = writer.commit(vec![left_out("code")]).await.unwrap_err();
+    assert!(refused.to_string().contains("format 3"), "{refused}");
+}
+
+/// Object `n` of `collection`, for more of them than [`id`] numbers.
+fn row(collection: &str, n: u32) -> Mutation {
+    let left_out = collection == "code";
+    let title = match left_out {
+        true => format!("{MARK} {n}"),
+        false => format!("row {n}"),
+    };
+    let angle = n as f32 * 0.001;
+    Mutation::Upsert {
+        collection: name(collection),
+        id: ObjectId(uuid::Uuid::from_u128(u128::from(n))),
+        properties: json!({ "title": title, "n": n })
+            .as_object()
+            .unwrap()
+            .clone(),
+        vector: Some(match left_out {
+            true => vec![VALUE, VALUE],
+            false => vec![angle.cos(), angle.sin()],
+        }),
+        only_if_version: None,
+    }
+}
+
+#[tokio::test]
+async fn the_kept_collections_index_still_serves_after_a_restore() {
+    const ROWS: u32 = 4_100;
+    let cluster = Cluster::new().await;
+    let writer = writer(&cluster).await.merging_with(Merging {
+        clustered_above: 4_000,
+        ..Merging::default()
+    });
+    writer
+        .commit(vec![create("notes"), left_out("code")])
+        .await
+        .unwrap();
+    for from in (0..ROWS).step_by(500) {
+        let batch = (from..ROWS.min(from + 500))
+            .flat_map(|n| [row("notes", n), row("code", n)])
+            .collect();
+        writer.commit(batch).await.unwrap();
+    }
+    writer.flush().await.unwrap();
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    let files = kept(&store).await;
+    assert_holds_nothing_left_out(&files);
+    let indexed: Vec<usize> = files
+        .iter()
+        .filter(|(key, _)| key.contains("/index/"))
+        .map(|(key, bytes)| {
+            let index: SegmentIndex = format::decode(key, Kind::Index, bytes).unwrap();
+            index.vectors.len()
+        })
+        .collect();
+    assert_eq!(indexed, [1], "one index, of the collection kept");
+
+    restore(&backups, &backup, &cluster, &writer).await;
+    cluster.open().await.partition().read(|state| {
+        assert!(state.collection(&name("code")).is_none());
+        assert_eq!(state.rows(), ROWS as usize);
+    });
+}
+
+/// A collection dropped leaves its rows in the segments until a merge, and
+/// its name nowhere in the next checkpoint: still no backup holds them.
+#[tokio::test]
+async fn a_collection_dropped_before_the_backup_is_still_left_out() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    writer.flush().await.unwrap();
+    writer
+        .commit(vec![Mutation::DropCollection(name("code"))])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    assert!(backup.left_out.is_empty(), "there is none to name");
+    assert_holds_nothing_left_out(&kept(&store).await);
+    restore(&backups, &backup, &cluster, &writer).await;
+    assert_restored(&cluster).await;
+}
+
+/// A restore into the tenant backed up, on a node that has its files on
+/// disk: the copies are not the files it holds, and are not taken for them.
+#[tokio::test]
+async fn a_backup_after_a_restore_holds_nothing_left_out() {
+    let mut cluster = Cluster::new().await;
+    let cache = tempfile::tempdir().unwrap();
+    cluster.blobs = Arc::new(CachedBlobs::new(cluster.blobs.clone(), cache.path()));
+    let writer = written(&cluster).await;
+    writer.flush().await.unwrap();
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let first = take(&backups, &cluster).await;
+    restore(&backups, &first, &cluster, &writer).await;
+
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    take(&backups, &cluster).await;
+    assert_holds_nothing_left_out(&kept(&store).await);
+}
+
+/// An index that cannot be read is passed over, as a load passes over it.
+#[tokio::test]
+async fn an_index_that_cannot_be_read_does_not_fail_the_backup() {
+    const ROWS: u32 = 4_100;
+    let cluster = Cluster::new().await;
+    let writer = writer(&cluster).await.merging_with(Merging {
+        clustered_above: 4_000,
+        ..Merging::default()
+    });
+    writer
+        .commit(vec![create("notes"), left_out("code"), code(1)])
+        .await
+        .unwrap();
+    for from in (0..ROWS).step_by(500) {
+        let batch = (from..ROWS.min(from + 500))
+            .map(|n| row("notes", n))
+            .collect();
+        writer.commit(batch).await.unwrap();
+    }
+    writer.flush().await.unwrap();
+    let index = cluster.blobs.list("").await.unwrap();
+    let index = index.into_iter().find(|f| f.key.contains("/index/"));
+    cluster
+        .blobs
+        .put(&index.unwrap().key, Bytes::from_static(b"not a frame"))
+        .await
+        .unwrap();
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    restore(&backups, &backup, &cluster, &writer).await;
+    cluster.open().await.partition().read(|state| {
+        assert_eq!(state.rows(), ROWS as usize);
+    });
+}
+
+/// What a request was answered is kept for a try of it again, and an
+/// increment's answer is the value it came to.
+#[tokio::test]
+async fn an_answer_to_a_write_of_what_is_left_out_is_not_kept() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    let count = || Batch {
+        request: Some(RequestId::generate()),
+        mutations: vec![Mutation::Increment {
+            collection: name("code"),
+            id: id(2),
+            property: "score".into(),
+            by: 776_656.0,
+        }],
+    };
+    let answered = async |writer: &Writer| {
+        let made = writer.commit_batches(vec![count()], Embedded::new()).await;
+        assert!(made.unwrap().iter().all(Result::is_ok));
+    };
+    // One in the checkpoint, and one in a log after it.
+    answered(&writer).await;
+    writer.flush().await.unwrap();
+    answered(&writer).await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    take(&backups, &cluster).await;
+    for (key, bytes) in kept(&store).await {
+        for value in [776_656.0_f64, 1_553_312.0] {
+            assert!(!holds(&bytes, &value.to_be_bytes()), "{key} holds {value}");
+        }
+    }
+}

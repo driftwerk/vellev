@@ -250,6 +250,12 @@ pub struct Collection {
     pub bm25: Bm25,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_rule: Option<AccessRule>,
+    /// Whether backups hold the collection's objects. One whose objects can
+    /// be made again, as vectors of code can, may be left out: a restore
+    /// from a backup then does not have the collection at all. Set when the
+    /// collection is made and not changed after. Written only when false.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub backup: bool,
 }
 
 impl Collection {
@@ -371,6 +377,7 @@ pub(crate) mod tests {
             distance: Distance::Cosine,
             bm25: Bm25::default(),
             access_rule: None,
+            backup: true,
         }
     }
 
