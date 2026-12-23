@@ -85,14 +85,18 @@ fn read(name: &str) -> bool {
 }
 
 /// Refuses an address to connect to, `url`'s `hostaddr` or `PGHOSTADDR`
-/// (read by `var`), that sqlx (0.9) would not go by: with no host named its
-/// default host may be a local socket, which it takes before the address,
-/// and a `PGHOSTADDR` that is no IP address it drops. Either way the node
-/// could reach another database than the one meant.
+/// (read by `var`), that sqlx (0.9) would not go by, where `url` names no
+/// host. Its default host, or a `PGHOST` that is a directory, is a local
+/// socket, which it takes before the address; and a `PGHOSTADDR` that is no
+/// IP address it drops. Either way the node could reach another database than
+/// the one meant.
 fn address_named(url: &str, var: impl Fn(&str) -> Option<String>) -> Result<()> {
     let parsed = Url::parse(url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
     let has = |wanted: &str| parsed.query_pairs().any(|(name, _)| name == wanted);
-    let from_environment = var("PGHOSTADDR");
+    if parsed.host_str().is_some() || has("host") {
+        return Ok(());
+    }
+    let from_environment = var("PGHOSTADDR").filter(|address| !address.is_empty());
     if from_environment
         .as_ref()
         .is_some_and(|address| address.parse::<IpAddr>().is_err())
@@ -100,8 +104,7 @@ fn address_named(url: &str, var: impl Fn(&str) -> Option<String>) -> Result<()> 
         bail!("PGHOSTADDR isn't an IP address; a host name goes in PGHOST or the URL");
     }
     let addressed = from_environment.is_some() || has("hostaddr");
-    let named = parsed.host_str().is_some() || has("host") || var("PGHOST").is_some();
-    if addressed && !named {
+    if addressed && !var("PGHOST").is_some_and(|host| !host.starts_with('/')) {
         bail!(
             "hostaddr or PGHOSTADDR is set and no host is named: name the host too, \
              or a local Postgres may be reached instead"
@@ -271,7 +274,23 @@ mod tests {
         };
         assert!(address_named("postgres:///db?hostaddr=10.0.0.5", none).is_err());
         assert!(address_named("postgres:///db", ip).is_err());
-        assert!(address_named("postgres://db/x", named).is_err());
+        // The URL names the host, which the driver goes by.
+        assert!(address_named("postgres://db/x", named).is_ok());
+        assert!(address_named("postgres:///db", named).is_err());
+        let empty = |name: &str| (name == "PGHOSTADDR").then(String::new);
+        assert!(address_named("postgres:///db", empty).is_ok());
+        // A socket directory in PGHOST is taken before the address.
+        let socket = |name: &str| match name {
+            "PGHOSTADDR" => Some("10.0.0.5".to_owned()),
+            "PGHOST" => Some("/var/run/postgresql".to_owned()),
+            _ => None,
+        };
+        assert!(address_named("postgres:///db", socket).is_err());
+        let directory = |name: &str| (name == "PGHOST").then(|| "/run/pg".to_owned());
+        assert!(address_named("postgres:///db?hostaddr=10.0.0.5", directory).is_err());
+        assert!(address_named("postgres://db/x", socket).is_ok());
+        // As the node asks it.
+        assert!(for_driver("postgres:///db?hostaddr=10.0.0.5").is_err());
         assert!(address_named("postgres:///db", none).is_ok());
         assert!(address_named("postgres://db/x?hostaddr=10.0.0.5", none).is_ok());
         assert!(address_named("postgres:///db?host=db&hostaddr=10.0.0.5", none).is_ok());

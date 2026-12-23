@@ -147,9 +147,10 @@ differently:
   the certificate is now checked against the host name, not the address, and a
   `~/.pgpass` entry is matched by the host name too. **`PGHOSTADDR` now
   overrides the address of a host the URL names**, where the URL won before.
-  **A node given either with no host named (in the URL or `PGHOST`), or a
-  `PGHOSTADDR` that is not an IP address, does not start**: the driver could
-  reach a local Postgres instead.
+  Neither is used where the host is a socket directory. **Where the URL names
+  no host, a node does not start** if either is given and `PGHOST` names no
+  host either (unset, or a directory), or if `PGHOSTADDR` is not an IP
+  address: the driver could reach a local Postgres, or the wrong host.
 - With `sslmode=verify-ca` the server certificate's name is no longer checked,
   as other Postgres clients do not; use `verify-full` to have it checked.
 - A value given as `options[name]=value` has its spaces and backslashes
