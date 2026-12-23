@@ -431,17 +431,18 @@ async fn a_batch_of_changes_with_vectors_goes_as_strings_too() {
         ])
         .await
         .unwrap();
-    let seen = seen.lock().unwrap();
-    let (_, _, body) = seen
-        .iter()
-        .rev()
-        .find(|(_, p, _)| p.ends_with("/changes"))
-        .unwrap();
-    let changes = body["changes"].as_array().unwrap();
-    assert_eq!(changes[0]["vector"], json!(encode(&vector)));
-    assert_eq!(changes[1]["vector"], json!(encode(&vector)));
-    assert_eq!(changes[2]["vector"], json!(encode(&[8.0, 8.0])));
-    drop(seen);
+    {
+        let seen = seen.lock().unwrap();
+        let (_, _, body) = seen
+            .iter()
+            .rev()
+            .find(|(_, p, _)| p.ends_with("/changes"))
+            .unwrap();
+        let changes = body["changes"].as_array().unwrap();
+        assert_eq!(changes[0]["vector"], json!(encode(&vector)));
+        assert_eq!(changes[1]["vector"], json!(encode(&vector)));
+        assert_eq!(changes[2]["vector"], json!(encode(&[8.0, 8.0])));
+    }
     let got = records(&client).get(oid(2)).await.unwrap().unwrap();
     assert_eq!(got.vector().unwrap().unwrap().as_ref(), &vector[..]);
 }
