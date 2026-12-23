@@ -130,7 +130,7 @@ fn loading(loads: &Loads, accounts: u64, of: usize) {
 async fn a_load_is_counted_while_it_runs_and_while_work_of_it_does() {
     let loads = Loads::default();
     let (go, gone) = tokio::sync::oneshot::channel::<()>();
-    let mut load = std::pin::pin!(loads.of(async {
+    let mut load = Box::pin(loads.of(async {
         let held = vec![0u8; BIG];
         gone.await.unwrap();
         held

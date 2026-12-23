@@ -214,6 +214,8 @@ pub type Embedded = HashMap<(Embedding, String), Vec<f32>>;
 #[derive(Debug)]
 pub struct Partition {
     key: PartitionKey,
+    /// Where what it holds as it loads again is counted, if anywhere.
+    loads: std::sync::OnceLock<Arc<account::Loads>>,
     /// The partition as registered when this copy was loaded; a copy never
     /// follows it into another.
     incarnation: Incarnation,
@@ -597,6 +599,7 @@ impl Partition {
     fn empty(key: PartitionKey, blobs: Arc<dyn Blobs>, incarnation: Incarnation) -> Self {
         Self {
             key,
+            loads: Default::default(),
             incarnation,
             blobs,
             state: Published::default(),
@@ -1010,6 +1013,19 @@ impl Partition {
         }
     }
 
+    fn loading_into(&self, loads: Arc<account::Loads>) {
+        // Set once, as the copy is first kept.
+        let _ = self.loads.set(loads);
+    }
+
+    /// `load`, counted, unless it is already part of a load that is.
+    async fn counted<T>(&self, load: impl std::future::Future<Output = T>) -> T {
+        match self.loads.get() {
+            Some(loads) if account::current().is_none() => loads.of(load).await,
+            _ => load.await,
+        }
+    }
+
     /// Generations only grow, so a reading from an older generation than one
     /// already applied is out of date whatever its position, and so is a
     /// lower position from the same generation. A reading that is not ahead
@@ -1062,16 +1078,23 @@ impl Partition {
         *seen = committed.generation;
         match tail.checkpoint {
             Some((key, manifest)) => {
-                let Loading { held, reloading } = loading;
-                let held = held.unwrap_or_else(|| self.held());
-                let mut state = self.restore(&key, manifest, held, reloading).await?;
-                state.set_epoch(committed.epoch);
-                let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
-                let threads = threads.map_err(StorageError::Background)?;
-                let together = threads.run(|| state.apply_together(&tail.logs))?;
-                self.replayed_together(together);
-                let replaced = self.changing(|now| std::mem::replace(now, state));
-                off_the_async_threads(move || drop(replaced));
+                self.counted(async {
+                    let Loading { held, reloading } = loading;
+                    let held = held.unwrap_or_else(|| self.held());
+                    let mut state = self.restore(&key, manifest, held, reloading).await?;
+                    state.set_epoch(committed.epoch);
+                    let threads =
+                        account::Threads::of_the_current_account(Decodes::shared().slots());
+                    let threads = threads.map_err(StorageError::Background)?;
+                    let together = threads.run(|| state.apply_together(&tail.logs))?;
+                    self.replayed_together(together);
+                    let replaced = self.changing(|now| std::mem::replace(now, state));
+                    // What is replaced was not this load's to hold, and its
+                    // going is not booked to it.
+                    account::unbooked(|| off_the_async_threads(move || drop(replaced)));
+                    Ok::<_, StorageError>(())
+                })
+                .await?;
             }
             None => {
                 // A run of logs at a time, the codes of each made together
@@ -1432,7 +1455,9 @@ impl Follower {
     }
 
     /// Count in `loads` what this copy holds as it loads again.
-    pub fn loading_into(&self, _loads: Arc<account::Loads>) {}
+    pub fn loading_into(&self, loads: Arc<account::Loads>) {
+        self.0.loading_into(loads);
+    }
 }
 
 /// The one node allowed to change a partition, for as long as its lease's
@@ -2030,6 +2055,13 @@ impl Writer {
     /// ([`Self::clean`]), instead of by the machine's.
     pub fn timed_by(self, clock: Arc<dyn Clock>) -> Self {
         Self { clock, ..self }
+    }
+
+    /// Count in `loads` what this writer holds as it loads again, as it is
+    /// restored.
+    pub fn loading_into(self, loads: Arc<account::Loads>) -> Self {
+        self.partition.loading_into(loads);
+        self
     }
 
     /// Time this writer's background work into `timings`, shared with the
@@ -2875,7 +2907,10 @@ impl Writer {
             target.read(|target| current.restored_manifest(restored, target, segment))
         });
         let frame = self.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
-        let state = target.restore(&key, manifest, held, None).await?;
+        let state = self
+            .partition
+            .counted(target.restore(&key, manifest, held, None))
+            .await?;
         let turn = self.turn().await?;
         // Were the partition anywhere else, what was made above would put
         // back over commits it never saw; nothing is committed, and the
@@ -5724,7 +5759,10 @@ impl RestoreFrom<'_> {
             .read(|now| target.read(|target| now.restored_manifest(restored, target, segment)));
         kept_out(&manifest, &put, &source, rested_on.as_deref())?;
         let frame = writer.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
-        let state = target.restore(&key, manifest, held, None).await?;
+        let state = writer
+            .partition
+            .counted(target.restore(&key, manifest, held, None))
+            .await?;
         let turn = writer.turn().await?;
         // Nothing moves the partition while the building lock is held and
         // writes are refused, and a commit that follows anything else the

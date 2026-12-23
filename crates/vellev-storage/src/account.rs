@@ -11,7 +11,7 @@ use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 /// How many counts an account is split among, a thread to one, so that the
@@ -298,17 +298,50 @@ pub const FLOOR: u64 = 64 * 1024;
 
 /// The accounts of the loads under way (node memory note, M6b).
 #[derive(Debug, Default)]
-pub struct Loads {}
+pub struct Loads {
+    /// Held weakly: an account lasts as long as its load, and as whatever
+    /// work of it goes on after.
+    accounts: Mutex<Vec<Weak<Account>>>,
+}
 
 impl Loads {
     /// `load`, booked to an account of its own among these.
     pub fn of<F: Future>(&self, load: F) -> Accounted<F> {
-        Account::new().of(load)
+        let account = Account::new();
+        unbooked(|| {
+            let mut accounts = self.accounts.lock().expect("accounts lock");
+            accounts.retain(|account| account.strong_count() > 0);
+            accounts.push(Arc::downgrade(&account));
+        });
+        account.of(load)
     }
 
     /// What the loads under way hold, each at [`FLOOR`] and what is booked
     /// to it. None where the process's allocator books nothing.
     pub fn loading(&self) -> Option<u64> {
-        None
+        if !counting() {
+            return None;
+        }
+        let mut accounts = self.accounts.lock().expect("accounts lock");
+        let mut loading = 0;
+        accounts.retain(|account| {
+            let Some(account) = account.upgrade() else {
+                return false;
+            };
+            loading += FLOOR + u64::try_from(account.held()).unwrap_or(0);
+            true
+        });
+        Some(loading)
     }
+}
+
+/// Whether the process's allocator books what it gives out: asked by giving
+/// it something to book.
+fn counting() -> bool {
+    let account = Account::new();
+    let _entered = account.enter();
+    let asked = std::hint::black_box(Box::new([0u8; 64]));
+    let counting = account.held() > 0;
+    drop(asked);
+    counting
 }
