@@ -1560,9 +1560,9 @@ impl Drop for NotingUnanswered<'_> {
 /// A store that notes each delete sent through it that was not answered as
 /// done, and keeps the note: one that errors, is given up, or whose future
 /// is dropped may yet land, for the store may have it, and a later delete
-/// answered as done says nothing of it. For a
-/// claim to back up under which old log is cleared (DW-668), whose deletes
-/// go one at a time; contrast [`Deleting`], which notes any delete sent.
+/// answered as done says nothing of it. For a claim to back up under which
+/// old log is cleared (DW-668), whose deletes go one at a time; contrast
+/// [`Deleting`], which notes any delete sent.
 #[cfg(test)]
 #[derive(Debug)]
 struct Pruning {
@@ -1657,7 +1657,7 @@ pub(crate) struct Claimed {
     /// says so ([`Claim::deleting_through`]).
     pub(crate) deleted: Arc<AtomicBool>,
     /// Whether a delete sent under the claim through a store that says so
-    /// ([`Claim::pruning_through`]) has not been answered as done: sent
+    /// (`Claim::pruning_through`) has not been answered as done: sent
     /// and not answered, answered with an error, or dropped.
     pub(crate) unanswered: Arc<AtomicBool>,
     /// The tasks that let go a claim dropped before it was let go, for
@@ -1866,7 +1866,10 @@ impl Claim {
     }
 
     /// Whether the claim, dropped now, is to be left to run out rather
-    /// than let go: a claim to purge under which a delete was sent. The
+    /// than let go: a claim to purge under which a delete was sent, or (from
+    /// DW-668, once clearing old log uses it) a claim to back up under which
+    /// a delete was sent through `pruning_through` that was not answered as
+    /// done. The
     /// purge it was dropped from did not end well, or it would have been
     /// let go or ended, so the fate of its last deletes is not known: one
     /// given up unanswered, or cut short with the work, may yet land. It
@@ -1895,8 +1898,9 @@ impl Claim {
 /// own, which runs to its end whatever becomes of the one that held the
 /// claim: so a claim is not left to run out because the work under it was
 /// cut short. One that cannot be let go, the coordinator not answering,
-/// runs out by itself; and one to purge under which a delete was sent is
-/// left to ([`Claim::left_to_run_out`]).
+/// runs out by itself; and one to purge under which a delete was sent, or
+/// to back up under which one was left unanswered, is left to
+/// ([`Claim::left_to_run_out`]).
 impl Drop for Claim {
     fn drop(&mut self) {
         self.renewing.abort();
@@ -2461,7 +2465,9 @@ mod tests {
         assert!(!deleting.sent.load(Ordering::SeqCst));
     }
 
-    /// A clock that stands still: a claim is never past its deadline.
+    /// A clock that stands still: a claim is never past its deadline. A test
+    /// must not advance virtual time past a hold's third with the claim
+    /// alive: its renewal would wake, find the clock unmoved and sleep again.
     #[derive(Debug)]
     struct Still;
 
@@ -2519,7 +2525,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_claim_to_purge_let_go_after_a_delete_was_sent_is_let_go() {
+    async fn a_claim_to_purge_let_go_after_a_delete_was_sent_is_not_released_twice() {
         let (claim, releasing) = claim_to(Right::Purge);
         let store = claim.deleting_through(in_memory());
         store.delete("a-file").await.unwrap();
@@ -2527,8 +2533,20 @@ mod tests {
         assert_eq!(released(&releasing), 0, "a claim let go is not released twice");
     }
 
+    /// A claim to purge answers only for the deletes sent through
+    /// `deleting_through`: one noted unanswered by the other wrapper changes
+    /// nothing for it.
+    #[tokio::test]
+    async fn a_claim_to_purge_ignores_a_delete_noted_unanswered_by_the_other_wrapper() {
+        let (claim, releasing) = claim_to(Right::Purge);
+        let store = claim.pruning_through(Arc::new(Paced::default()));
+        store.delete("a-file").await.unwrap_err();
+        drop(claim);
+        assert_eq!(released(&releasing), 1, "left to run out");
+    }
+
     /// A claim to back up is let go on its drop whatever was deleted through
-    /// it, today: only purge's is left to run out.
+    /// `deleting_through`, today: only purge's is left to run out by it.
     #[tokio::test]
     async fn a_claim_to_back_up_dropped_after_a_delete_was_sent_is_let_go() {
         let (claim, releasing) = claim_to(Right::BackUp);
