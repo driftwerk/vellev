@@ -456,6 +456,21 @@ impl Spill {
         let mut name = named(&self.name);
         let from = name.path.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
         let was = seen(from)?;
+        // No spill any more, but an entry the spill still holds, and a
+        // column may map it as the merge loads it back: its exclusive lock,
+        // that told the cache's sweep it was held, is let down to a shared
+        // one, which a column's lock can stand beside and an evictor's
+        // cannot (DW-986). Before the rename, so that the entry is never
+        // seen under its name with the spill's exclusive lock on it. The
+        // conversion is not one step: an evictor asking at that moment is
+        // given the lock, and the shared one is then not had. The file is
+        // then one any evictor may take as it may any nobody maps, and what
+        // needs it reads it from the store.
+        if let Some(file) = &self.file {
+            if let Err(error) = file.try_lock_shared() {
+                tracing::debug!(%error, "a spill is taken up without its lock lowered");
+            }
+        }
         std::fs::rename(from, path)?;
         name.given_up();
         Ok(was)
