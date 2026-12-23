@@ -115,6 +115,22 @@ remove both variables from its environment, and `--database-url` and
 A node of an earlier release does not know the flag and exits with status
 2, as for any option it does not take.
 
+With the flag, the node takes nothing about Postgres from the environment. One
+started with a `PG*` variable the driver reads (`PGHOST`, `PGHOSTADDR`,
+`PGPORT`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`, `PGDATABASE`, `PGSSLMODE`,
+`PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`) does not
+start, and a URL without a password takes none from `~/.pgpass`.
+
+### The database URL in logs
+
+A query parameter of `VELLEV_DATABASE_URL` that the node does not read is
+ignored as before, but its value is no longer logged, and its name only when
+it is one other Postgres clients take. **A URL with a `#`, or with an `@`
+after the host or in a parameter neither the node nor other Postgres clients
+take, now stops the node starting**, as is an `sslmode` that is not one of
+Postgres's: a `/`, `?` or `#` in a user name or password must be
+percent-encoded. Check the URL a node is given before it takes this release.
+
 ### What a node answers
 
 - **An identity token is refused before its `nbf`**, where it used to be

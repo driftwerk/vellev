@@ -325,3 +325,180 @@ fn a_good_payload_is_taken_and_never_repeated() {
         assert!(!err.contains(secret), "stderr: {err}");
     }
 }
+
+/// Starts the node and gives its output once it has said it can't reach its
+/// database, or has stopped: whichever comes first, within a minute.
+fn until_not_ready(payload: &[u8], env: &[(&str, &str)]) -> (String, String) {
+    let mut node = start(payload, env);
+    let out = lines(node.0.stdout.take().unwrap());
+    let err = lines(node.0.stderr.take().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut said = Vec::new();
+    let mut ended = false;
+    loop {
+        match out.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(Said::Line(line)) => {
+                let not_ready = logged(&line).0 == "not ready yet";
+                said.push(line);
+                if not_ready {
+                    break;
+                }
+            }
+            Ok(Said::End(_)) => {
+                ended = true;
+                break;
+            }
+            Err(e) => panic!("the node neither warned nor stopped ({e}): {said:?}"),
+        }
+    }
+    let _ = node.0.kill();
+    let _ = node.0.wait();
+    let said = if ended { Ok(said) } else { rest(&out, said) };
+    let err = rest(&err, Vec::new());
+    outputs(said, err, "after its warning or its end")
+}
+
+/// No value from the database URL is logged: not an unknown parameter's,
+/// nor its name (which may be a piece of a password), nor a bad `sslmode`.
+#[test]
+fn nothing_from_the_database_url_is_logged() {
+    for query in [
+        "sslpassword=pw-fixture",
+        "pw-fixture=1",
+        "pw-fixture",
+        "sslmode=pw-fixture",
+        "ssl-mode=pw-fixture",
+    ] {
+        let payload = format!(
+            r#"{{"VELLEV_DATABASE_URL":"postgres://u:x@127.0.0.1:1/db?{query}","VELLEV_API_KEYS":"k-fixture"}}"#
+        );
+        let (out, err) = until_not_ready(payload.as_bytes(), &[]);
+        assert!(!out.contains("pw-fixture"), "{query}: stdout: {out}");
+        assert!(!err.contains("pw-fixture"), "{query}: stderr: {err}");
+    }
+}
+
+/// A password that wasn't percent-encoded, so that part of it reads as the
+/// database's name, is refused without being repeated.
+#[test]
+fn a_password_read_as_something_else_is_refused_unrepeated() {
+    for url in [
+        "postgres://u:12/34pw-fixture@127.0.0.1:1/db",
+        "postgres://u:12#34pw-fixture@127.0.0.1:1/db",
+        "postgres://127.0.0.1:1/pw-fixture?rest@127.0.0.1/db",
+    ] {
+        let payload = format!(r#"{{"VELLEV_DATABASE_URL":"{url}","VELLEV_API_KEYS":"k-fixture"}}"#);
+        let (out, err) = until_not_ready(payload.as_bytes(), &[]);
+        assert!(!out.contains("pw-fixture"), "stdout: {out}");
+        assert!(!err.contains("pw-fixture"), "stderr: {err}");
+        assert!(err.contains("percent-encoded"), "{out}\n{err}");
+    }
+}
+
+/// With a pipe, the URL is the whole of how to reach Postgres: a `PG*`
+/// variable the driver would read stops the start, named and not repeated.
+#[test]
+fn a_postgres_variable_beside_a_pipe_is_refused() {
+    for name in ["PGPASSWORD", "PGHOST", "PGSSLMODE", "PGPASSFILE"] {
+        let output = serve(
+            br#"{"VELLEV_DATABASE_URL":"postgres://u@127.0.0.1:1/db","VELLEV_API_KEYS":"k-fixture"}"#,
+            &[(name, "env-fixture")],
+        );
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let err = stderr(&output);
+        assert!(err.contains(&format!("{name} is set")), "{err}");
+        assert!(!err.contains("env-fixture"), "{err}");
+    }
+}
+
+/// A server that asks for the password in the clear and gives back what the
+/// node sends it.
+fn asks_for_a_password() -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut length = [0u8; 4];
+            stream.read_exact(&mut length).unwrap();
+            let mut startup = vec![0u8; u32::from_be_bytes(length) as usize - 4];
+            stream.read_exact(&mut startup).unwrap();
+            // AuthenticationCleartextPassword.
+            stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]).unwrap();
+            let mut head = [0u8; 5];
+            if stream.read_exact(&mut head).is_err() {
+                let _ = tx.send(String::new());
+                continue;
+            }
+            let length = u32::from_be_bytes(head[1..].try_into().unwrap());
+            let mut password = vec![0u8; length as usize - 4];
+            stream.read_exact(&mut password).unwrap();
+            password.pop();
+            let _ = tx.send(String::from_utf8_lossy(&password).into_owned());
+        }
+    });
+    (port, rx)
+}
+
+/// With a pipe, a URL without a password takes none from `~/.pgpass`, and
+/// one with a password sends that one.
+#[test]
+fn a_password_comes_only_from_the_url() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let pgpass = home.path().join(".pgpass");
+    std::fs::write(&pgpass, "*:*:*:*:pgpass-fixture\n").unwrap();
+    std::fs::set_permissions(&pgpass, std::fs::Permissions::from_mode(0o600)).unwrap();
+    for (userinfo, sent) in [("u", ""), ("u:url-fixture", "url-fixture")] {
+        let (port, password) = asks_for_a_password();
+        let payload = format!(
+            r#"{{"VELLEV_DATABASE_URL":"postgres://{userinfo}@127.0.0.1:{port}/db?sslmode=disable","VELLEV_API_KEYS":"k-fixture"}}"#
+        );
+        until_not_ready(
+            payload.as_bytes(),
+            &[("HOME", home.path().to_str().unwrap())],
+        );
+        let got = password
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(got, sent, "{userinfo}");
+    }
+}
+
+/// A URL the node refuses fails the start, rather than leaving a node that
+/// answers as live and never becomes ready.
+#[test]
+fn a_refused_url_fails_the_start() {
+    let output = serve(
+        br#"{"VELLEV_DATABASE_URL":"postgres://u:x@127.0.0.1:1/db?sslmode=pw-fixture","VELLEV_API_KEYS":"k-fixture"}"#,
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("pw-fixture"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// `coordinator renew-era` repeats nothing of a URL either.
+#[test]
+fn renew_era_repeats_nothing_of_the_url() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vellev"))
+        .args(["coordinator", "renew-era"])
+        .env_clear()
+        .env(
+            "VELLEV_DATABASE_URL",
+            "postgres://u:x@127.0.0.1:1/db?sslmode=pw-fixture",
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("pw-fixture"),
+        "{}",
+        stderr(&output)
+    );
+}

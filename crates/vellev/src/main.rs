@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 use vellev::config::Config;
+use vellev::database_url;
 use vellev::server::{App, Stopping};
 use vellev_api::{Adopt, RestoreTo};
 use vellev_core::{Embedding, TenantId};
@@ -358,6 +359,9 @@ async fn main() -> Result<ExitCode> {
                 // and is refused and left open.
                 let inherited = unsafe { vellev::inherited::Inherited::from_descriptor(fd) }?;
                 inherited.apply(&mut config)?;
+                config.database_url = database_url::alone(&config.database_url, |name| {
+                    std::env::var_os(name).is_some()
+                })?;
             }
             let (limits, store) = config.checked()?;
             let trusted = vellev::identity::IdentityKeys::parse(&config.identity_keys)?;
@@ -442,7 +446,7 @@ async fn main() -> Result<ExitCode> {
         }
         Command::Coordinator(CoordinatorAction::RenewEra { database_url }) => {
             let coordinator = vellev_storage::coordinator::PostgresCoordinator::connect(
-                &database_url,
+                &database_url::for_driver(&database_url)?,
                 1,
                 Duration::from_secs(30),
             )
