@@ -2553,3 +2553,17 @@ async fn a_change_turned_away_after_a_try_that_may_have_made_it_has_an_unknown_o
     assert!(failed.is_unknown_outcome(), "{failed}");
     assert_eq!(failed.code(), Some(Code::Limited), "{failed}");
 }
+
+#[tokio::test]
+async fn a_removal_tried_again_does_not_answer_that_there_was_nothing_to_remove() {
+    let stub = unsure_then(by_tenant).await;
+    let client = Client::connect(&[&stub.url], KEY, quick(2)).unwrap();
+    let missing = client.tenant(&tenant("missing"));
+    for failed in [
+        missing.drop().await.unwrap_err(),
+        missing.revoke_key(uuid::Uuid::nil()).await.unwrap_err(),
+    ] {
+        assert!(failed.is_unknown_outcome(), "{failed}");
+        assert!(failed.is_not_found(), "{failed}");
+    }
+}

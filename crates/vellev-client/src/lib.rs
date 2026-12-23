@@ -1167,10 +1167,12 @@ fn settled<T>(answer: Result<T>, unsure: bool) -> Result<T> {
 }
 
 /// What was asked for, or `None` if the node says there is no such thing.
+/// Not of a removal an earlier try may have made: that there is none now
+/// does not say there was none to remove.
 fn found<T>(answer: Result<T>) -> Result<Option<T>> {
     match answer {
         Ok(found) => Ok(Some(found)),
-        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) if error.is_not_found() && !error.is_unknown_outcome() => Ok(None),
         Err(error) => Err(error),
     }
 }

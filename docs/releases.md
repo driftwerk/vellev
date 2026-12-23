@@ -773,7 +773,9 @@ Breaking:
   away, a conflict), the error is the new `Error::Unsettled`, holding that
   failure, and `Error::is_unknown_outcome()` is true, where it was false.
   `Error::code()`, `limit()`, `missing()`, `reason()` and `version()` answer
-  as they did; a `match` on the variant has to look inside it.
+  as they did; a `match` on the variant has to look inside it. So
+  `Tenant::drop` and `revoke_key` fail this way, where they answered
+  `Ok(false)`, when a later try finds nothing to remove.
 
 New:
 
