@@ -267,6 +267,19 @@ impl App {
         self.measuring(memory)
     }
 
+    /// Report what the cache's size limit has done, as `stats` says: none
+    /// where it says none (the cache has no limit, or is not open yet).
+    pub fn counting_cache(
+        self,
+        stats: impl Fn() -> Option<vellev_storage::budget::CacheStats> + Send + Sync + 'static,
+    ) -> Self {
+        let memory = Sources {
+            cache_stats: Some(crate::metrics::CacheStatsSource::new(stats)),
+            ..self.memory.clone()
+        };
+        self.measuring(memory)
+    }
+
     /// Sample a share of the vector searches for their recall: see
     /// [`crate::sampler`].
     pub fn sampling(self, sampler: crate::sampler::Sampler) -> Self {

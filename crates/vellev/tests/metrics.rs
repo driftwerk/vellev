@@ -1411,9 +1411,59 @@ async fn a_node_with_a_cache_reports_its_size_and_the_room_on_its_disk_and_one_w
         "the plant check needs a disk with something on it"
     );
     assert!(sample(&text, "vellev_cache_walk_age_seconds", &[]).unwrap() < 60.0);
+    // Nothing says what a limit has done where none is set: no series.
     assert!(
-        !text.contains("evictions"),
-        "a cache that evicts nothing counts none: {text}"
+        !text.contains("cache_evictions") && !text.contains("cache_budget_bytes"),
+        "{text}"
+    );
+}
+
+/// What the cache's size limit has done is reported (DW-986): the budget as
+/// a gauge, what was taken away and what was not copied as counters.
+#[tokio::test]
+async fn what_the_cache_limit_has_done_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = vellev::server::Limits {
+        results: MAX_LIMIT,
+        body: MAX_BODY,
+        embedding_urls: Arc::from(Vec::new()),
+        reads: READS,
+        reads_wait: Duration::from_millis(50),
+    };
+    let stats = Arc::new(std::sync::Mutex::new(vellev_storage::budget::CacheStats {
+        budget_bytes: 4_000_000,
+        evictions: 3,
+        evicted_bytes: 123_456,
+        writes_skipped: 7,
+        held_unnamed_bytes: 999,
+    }));
+    let read = stats.clone();
+    let app = vellev::server::App::new([KEY.to_string()].into(), limits)
+        .watching_cache(dir.path())
+        .counting_cache(move || Some(*read.lock().unwrap()));
+    let text = app.metrics().encoded();
+    let reported = |name: &str| sample(&text, name, &[]);
+    assert_eq!(
+        reported("vellev_cache_budget_bytes"),
+        Some(4_000_000.0),
+        "{text}"
+    );
+    assert_eq!(
+        reported("vellev_cache_evictions_total"),
+        Some(3.0),
+        "{text}"
+    );
+    assert_eq!(
+        reported("vellev_cache_evicted_bytes_total"),
+        Some(123_456.0)
+    );
+    assert_eq!(reported("vellev_cache_writes_skipped_total"), Some(7.0));
+    assert_eq!(reported("vellev_cache_held_unnamed_bytes"), Some(999.0));
+    stats.lock().unwrap().evictions = 4;
+    let text = app.metrics().encoded();
+    assert_eq!(
+        sample(&text, "vellev_cache_evictions_total", &[]),
+        Some(4.0)
     );
 }
 

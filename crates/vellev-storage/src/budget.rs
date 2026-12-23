@@ -180,6 +180,21 @@ pub struct CacheStats {
     pub held_unnamed_bytes: u64,
 }
 
+/// The budget most lately made in this process, which is the node's: a node
+/// has one cache.
+static CURRENT: Mutex<std::sync::Weak<Budget>> = Mutex::new(std::sync::Weak::new());
+
+pub(crate) fn made_current(budget: &Arc<Budget>) {
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(budget);
+}
+
+/// What the cache's budget has done in this process, if a cache with one is
+/// open, for the node's metrics.
+pub fn current_stats() -> Option<CacheStats> {
+    let budget = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+    budget.map(|budget| budget.stats())
+}
+
 /// The budget of one cache directory, in one process.
 #[derive(Debug)]
 pub(crate) struct Budget {

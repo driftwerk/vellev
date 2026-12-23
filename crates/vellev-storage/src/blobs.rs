@@ -2142,7 +2142,9 @@ impl CachedBlobs {
                 );
             }
         }
-        self.budget = Some(Arc::new(Budget::new(self.dir.clone(), max, bytes)));
+        let budget = Arc::new(Budget::new(self.dir.clone(), max, bytes));
+        crate::budget::made_current(&budget);
+        self.budget = Some(budget);
         Ok(self)
     }
 
