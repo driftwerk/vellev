@@ -3129,13 +3129,13 @@ impl Unrenewing {
         self.renewals.fetch_add(1, Ordering::SeqCst);
         let failing = self
             .renewals_failing
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if failing.is_ok() {
             return Err(CoordinatorError::Backend("connection reset".into()));
         }
-        let answered =
-            self.renewals_answered
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        let answered = self
+            .renewals_answered
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if answered.is_err() {
             tokio::time::sleep(Duration::from_secs(60 * 60)).await;
         }
@@ -3239,7 +3239,7 @@ impl Coordinator for Unrenewing {
         }
         let lost = self
             .lose_answers
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         match lost {
             true => Err(CoordinatorError::Backend("connection reset".into())),

@@ -935,7 +935,7 @@ impl Blobs for FalselyThere {
     async fn put_new(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<Created> {
         let falsely = self
             .creates
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |more| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |more| {
                 more.checked_sub(1)
             });
         match falsely {

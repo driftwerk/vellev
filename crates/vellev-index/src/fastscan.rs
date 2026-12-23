@@ -143,8 +143,8 @@ impl Tables {
         self.columns = columns;
         self.bytes.resize(columns * 64, 0);
         let bytes = &mut self.bytes;
-        for (column, levels) in levels.chunks_exact(8).enumerate() {
-            for (half, levels) in levels.chunks_exact(4).enumerate() {
+        for (column, levels) in levels.as_chunks::<8>().0.iter().enumerate() {
+            for (half, levels) in levels.as_chunks::<4>().0.iter().enumerate() {
                 // Entry n adds the levels of n's set bits: all 16 entries
                 // at once as the bytes of one 128-bit integer, each level
                 // copied into every byte and kept in the entries with its

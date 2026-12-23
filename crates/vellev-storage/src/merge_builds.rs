@@ -471,7 +471,7 @@ impl MergeBuilds {
             let one_let_go = !goes_on
                 && self
                     .released
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                         left.checked_sub(1)
                     })
                     .is_ok();
