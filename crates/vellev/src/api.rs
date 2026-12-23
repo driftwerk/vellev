@@ -10,12 +10,12 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value as Document;
 use vellev_api::{
-    After, Backup, BackupRequest, Backups, Batch, Bounded, Change, Changes, Code, Collections,
-    Consistency, Content, Counted, Counting, Described as CollectionDescribed, Failure, Found,
-    Hybrid, IssuedKey, Keyword, Limits, Missing, Nearest, ObjectQuery, Objects, OnlyIf, Outcome,
-    Page, RestorePoint, RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Shipped,
-    Stored, TenantKey, TenantKeys, TenantPage, Tenants, VectorFormat, Weighted, Written, AFTER,
-    CONSISTENCY, REQUEST,
+    After, Backup, BackupRequest, BackupState, BackupStatus, Backups, Batch, Bounded, Change,
+    Changes, Code, Collections, Consistency, Content, Counted, Counting,
+    Described as CollectionDescribed, Failure, Found, Hybrid, IssuedKey, Keyword, Limits, Missing,
+    Nearest, ObjectQuery, Objects, OnlyIf, Outcome, Page, RestorePoint, RestorePoints, RestoreTo,
+    RestoreWindow, Restored, Results, Shipped, Stored, TenantKey, TenantKeys, TenantPage, Tenants,
+    VectorFormat, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
 };
 use vellev_core::{
     Collection, CollectionName, Object, ObjectId, Property, RequestId, TenantId, Version,
@@ -681,6 +681,42 @@ pub async fn back_up(
 pub async fn backups(Shared(app): Shared<App>, Named(tenant): Named<TenantId>) -> Answer<Backups> {
     let backups = app.node()?.backups(&tenant).await?;
     Ok(Json(Backups::new(backups.into_iter().map(kept).collect())))
+}
+
+/// What shipping the tenant's history to the backup store is doing: its
+/// state, how far it has shipped, how long what waits has waited, and why
+/// it stopped if it has. Told by the coordinator, so the same from any node.
+/// Asking changes nothing: nothing is deleted or begun, and shipping is
+/// not turned on or off.
+#[utoipa::path(
+    get,
+    path = "/v1/tenants/{tenant}/backups/status",
+    params(("tenant" = TenantId, Path,)),
+    responses((status = OK, body = BackupStatus), (status = "4XX", body = Failure),
+        (status = "5XX", body = Failure)
+    )
+)]
+pub async fn backup_status(
+    Shared(app): Shared<App>,
+    Named(tenant): Named<TenantId>,
+) -> Answer<BackupStatus> {
+    use vellev_node::ShippingState;
+    let made = app.node()?.shipping_status(&tenant).await?;
+    let mut status = BackupStatus::new(match made.state {
+        ShippingState::Off => BackupState::Off,
+        ShippingState::Paused => BackupState::Paused,
+        ShippingState::Bootstrapping => BackupState::Bootstrapping,
+        ShippingState::Ok => BackupState::Ok,
+        ShippingState::Behind => BackupState::Behind,
+        ShippingState::Stalled => BackupState::Stalled,
+    });
+    status.committed = made.committed.map(|position| position.0);
+    status.shipped = made.shipped.map(|position| position.0);
+    status.shipped_at = made.shipped_at;
+    status.lag_seconds = made.lag.map(|lag| lag.as_secs_f64());
+    status.stalled = made.stalled;
+    status.begins = made.begins.map(|position| position.0);
+    Ok(Json(status))
 }
 
 /// A backup as the API describes it.
