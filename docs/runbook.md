@@ -459,7 +459,7 @@ whole of it); with `86400:0,604800:3600,3024000:86400`, about 300 (about
 600 in the whole of it). These are at 30 ms a store call. The store in
 these runs was in memory with the delay simulated, so real object storage,
 Postgres and production will differ: read the numbers as how the cost
-grows, and check `vellev_backup_pass_seconds` once it runs.
+grows, and check `vellev_backup_pass_longest_recent_seconds` once it runs.
 
 What this means for the settings: with every backup kept 35 days and one
 made every 15 minutes, a tenant has 3,360 backups, and a node cannot
@@ -467,7 +467,7 @@ back up more than about 30 tenants in a pass well inside the interval.
 `VELLEV_BACKUP_TIERS` is the lever: `86400:0,604800:3600,3024000:86400`
 (every backup for a day, hourly to a week, daily to 35 days) keeps about
 270, so about 300 tenants a node, and thins what is read on every pass,
-not only what is stored. Watch `vellev_backup_pass_seconds` against the
+not only what is stored. Watch `vellev_backup_pass_longest_recent_seconds` against the
 interval, and see "Alerting on backups".
 
 Not in these numbers: the coordinator's calls for each tenant (a claim, a
