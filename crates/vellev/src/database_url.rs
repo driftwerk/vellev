@@ -78,9 +78,10 @@ const VARIABLES: [&str; 13] = [
     "PGOPTIONS",
 ];
 
-/// Whether sqlx reads the query parameter `name`.
+/// Whether sqlx reads the query parameter `name`: one without its `]` it
+/// passes over, and may be a password cut short by a '?'.
 fn read(name: &str) -> bool {
-    READ.contains(&name) || name.starts_with("options[")
+    READ.contains(&name) || (name.starts_with("options[") && name.ends_with(']'))
 }
 
 /// `url` as sqlx is to be given it: without the parameters it doesn't read,
@@ -101,7 +102,9 @@ pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
     // the '@' with it, reads as a parameter nothing takes.
     let cut_short = parsed.query().is_some_and(|query| {
         url::form_urlencoded::parse(query.as_bytes()).any(|(name, value)| {
-            (name.contains('@') || value.contains('@')) && !read(&name) && !NAMED.contains(&&*name)
+            // No setting's name holds an '@', while the ']' of an IPv6 host
+            // can close an `options[`.
+            name.contains('@') || (value.contains('@') && !read(&name) && !NAMED.contains(&&*name))
         })
     });
     if cut_short {
@@ -224,6 +227,10 @@ mod tests {
             "postgres://u:1#pw-fixture@h/db",
             "postgres://h:5432/pw-fixture?rest@db/x",
             "postgres://u:?pw-fixture@db/x",
+            "postgres://u:?options[pw-fixture@db/x",
+            "postgres://u:1?options[pw-fixture@db/x",
+            "postgres://u:1?options[pw-fixture@[::1]",
+            "postgres://u:?options[pw-fixture@[::1],[::2]",
             "postgres://u@h/db?ssl%6dode=pw-fixture",
         ] {
             let refused = format!("{:#}", for_driver(url).unwrap_err());
