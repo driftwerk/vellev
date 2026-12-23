@@ -2809,11 +2809,14 @@ struct LostGuard {
 }
 
 impl LostGuard {
-    /// The restore ended: let go of the tenant now.
+    /// The restore ended: let go of the tenant now. The guard stays armed
+    /// until that is done, so that a caller stopped meanwhile still has it
+    /// done, by the drop.
     async fn done(mut self) {
-        if let Some(opened) = self.opened.take() {
+        if let Some(opened) = self.opened.clone() {
             self.node.lost_done(&opened).await;
         }
+        self.opened = None;
     }
 }
 

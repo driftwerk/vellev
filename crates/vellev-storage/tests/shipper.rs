@@ -2094,6 +2094,113 @@ async fn the_newest_link_below_a_position_is_found_among_strays_pages_and_gaps()
     }
 }
 
+/// A store that lists as one on local disk does: the files after a key, any
+/// `limit` of them, in no order (here the worst: the greatest, greatest
+/// first).
+#[derive(Debug)]
+struct Unordered(Arc<dyn Blobs>);
+
+#[async_trait]
+impl Blobs for Unordered {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.0.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        let mut all = self.0.list_from(prefix, after, usize::MAX).await?;
+        all.reverse();
+        all.truncate(limit);
+        Ok(all)
+    }
+    fn lists_from_in_key_order(&self) -> bool {
+        false
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.0.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn the_newest_link_below_a_position_is_found_on_a_store_that_lists_in_no_order() {
+    let (cluster, _writer) = written().await;
+    let inner = a_backup();
+    let unordered: Arc<dyn Blobs> = Arc::new(Unordered(inner.clone()));
+    let shipper = shipper_of(&cluster, &unordered);
+    let timeline = shipper.timeline(cluster.committed().await.incarnation);
+    // More links than a page, so that a page of any of them is not the least.
+    for at in [1, 2, 3].into_iter().chain(20..=60).chain([200]) {
+        inner
+            .put(&timeline.link(LogPosition(at)), Bytes::from_static(b"link"))
+            .await
+            .unwrap();
+    }
+    for (position, newest) in [
+        (201, Some(200)),
+        (100, Some(60)),
+        (41, Some(40)),
+        (21, Some(20)),
+        (20, Some(3)),
+        (4, Some(3)),
+        (2, Some(1)),
+        (1, None),
+    ] {
+        assert_eq!(
+            shipper
+                .newest_link_below(&timeline, LogPosition(position))
+                .await
+                .unwrap(),
+            newest.map(LogPosition),
+            "below {position}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stall_names_a_lost_head_only_where_a_log_or_a_checkpoint_is_what_is_missing() {
+    let (cluster, _writer) = written().await;
+    let base = begun(&cluster).await;
+    let shipper = shipper_of(&cluster, &a_backup());
+    let said = |key: &str| format!("{key} is committed and not in the primary store");
+    let checkpoint = base.checkpoint.0.clone();
+    let after = rows_after(&cluster, &base).await;
+    let log = after[0].head.0.clone();
+    assert_eq!(
+        shipper.missing_head_in(&said(&checkpoint)),
+        Some(base.checkpoint_at)
+    );
+    assert_eq!(
+        shipper.missing_head_in(&said(&log)),
+        Some(after[0].position)
+    );
+    // A file a checkpoint needs is missing for other reasons.
+    let segment = checkpoint
+        .replace("/manifest/", "/segment/")
+        .replace(".manifest", ".segment");
+    assert_eq!(shipper.missing_head_in(&said(&segment)), None);
+    let vectors = segment
+        .replace("/segment/", "/vectors/")
+        .replace(".segment", ".vectors");
+    assert_eq!(shipper.missing_head_in(&said(&vectors)), None);
+    // Another partition's, another stall, and no stall.
+    let other = log.replacen("/0/", "/7/", 1);
+    assert_eq!(shipper.missing_head_in(&said(&other)), None);
+    assert_eq!(
+        shipper.missing_head_in("fork: the link at position 3"),
+        None
+    );
+    assert_eq!(shipper.missing_head_in(""), None);
+}
+
 #[tokio::test]
 async fn a_link_past_the_committed_position_stalls_a_run_on_its_first_batch_naming_t8() {
     let (cluster, _writer) = written().await;

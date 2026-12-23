@@ -550,7 +550,12 @@ impl Shipper {
     /// ([`Stall::PrimaryMissing`], as the coordinator holds it as text).
     pub fn missing_head_in(&self, why: &str) -> Option<LogPosition> {
         let key = why.strip_suffix(PRIMARY_MISSING)?;
-        Layout(&self.key).named_by(key).map(|named| named.position)
+        // A head, a log or a checkpoint: not a segment, index or vectors
+        // file, which are missing for other reasons.
+        Layout(&self.key)
+            .named_by(key)
+            .filter(|named| matches!(named.kind, "log" | "manifest"))
+            .map(|named| named.position)
     }
 
     /// The position of the newest checkpoint at or below the committed
@@ -932,40 +937,48 @@ impl Shipper {
 
     /// The position of the newest link of `timeline` below `position`, if
     /// there is one. The store is asked for the first link after a position,
-    /// never for all of them: first whether there is any below, then by
-    /// doubling steps down from `position`, and halving, so that it costs
-    /// a few asks that grow with how many positions lie between, not with
-    /// how many links there are. An ask that fails is the error; none is
-    /// read as there being no link.
+    /// never for all of them (a store that does not list in key order is
+    /// asked for all those after a position, by its own nature): first
+    /// whether there is any below, then by doubling steps down from
+    /// `position`, and halving, so that it costs a few asks that grow with
+    /// how many positions lie between, not with how many links there are.
+    /// What is returned is a link that was read, and the one just below
+    /// the asks' answer: if the links changed meanwhile so that they do
+    /// not agree, it is an error, asked again by the next batch. An ask
+    /// that fails is the error; none is read as there being no link.
     pub async fn newest_link_below(
         &self,
         timeline: &Timeline,
         position: LogPosition,
     ) -> Result<Option<LogPosition>> {
         let links = format!("{}links/", timeline.prefix());
-        // Whether the first link after `at` is below `position`.
-        let below = |at: u64| {
+        // The first link after `at`, if it is below `position`.
+        let first_below = |at: u64| {
             let links = links.clone();
             async move {
                 let first = self.link_after(timeline, &links, LogPosition(at)).await?;
-                Ok::<bool, StorageError>(first.is_some_and(|first| first < position))
+                Ok::<Option<LogPosition>, StorageError>(first.filter(|first| *first < position))
             }
         };
-        if position.0 <= 1 || !below(0).await? {
+        if position.0 <= 1 {
             return Ok(None);
         }
+        let Some(mut found) = first_below(0).await? else {
+            return Ok(None);
+        };
         // `at` is the greatest known to have a link above it and below
-        // `position`; `not_below` the least known to have none.
+        // `position`, `found` the first of them; `not_below` the least
+        // known to have none.
         let (mut at, mut not_below) = (0u64, position.0 - 1);
         let mut step = 1u64;
         while not_below.saturating_sub(at) > 1 {
             let probe = not_below.saturating_sub(step).max(at + 1);
-            match below(probe).await? {
-                true => {
-                    at = probe;
+            match first_below(probe).await? {
+                Some(first) => {
+                    (at, found) = (probe, first);
                     break;
                 }
-                false => {
+                None => {
                     not_below = probe;
                     step = step.saturating_mul(2);
                 }
@@ -973,19 +986,29 @@ impl Shipper {
         }
         while not_below - at > 1 {
             let middle = at + (not_below - at) / 2;
-            match below(middle).await? {
-                true => at = middle,
-                false => not_below = middle,
+            match first_below(middle).await? {
+                Some(first) => (at, found) = (middle, first),
+                None => not_below = middle,
             }
         }
-        // `not_below` is the least with no link between it and `position`:
-        // the link there is the newest below.
-        Ok(Some(LogPosition(not_below)))
+        // The first link after `at` is the newest below, if nothing lies
+        // between `not_below` and `position`, which is what `at + 1` is.
+        match found.0 == not_below {
+            true => Ok(Some(found)),
+            false => Err(StorageError::Blob {
+                key: links,
+                source: "the links changed while the newest below a position was looked for; \
+                         asked again on the next batch"
+                    .into(),
+            }),
+        }
     }
 
-    /// The position of the first link of `timeline` after `after`, if any,
+    /// The position of the least link of `timeline` after `after`, if any,
     /// as the store lists from there: a file that is not a link's key is
-    /// passed over.
+    /// passed over. A store that lists in key order is read a page at a
+    /// time from the last key; one that does not, in one request for all
+    /// after `after`, whose least is taken.
     async fn link_after(
         &self,
         timeline: &Timeline,
@@ -993,25 +1016,31 @@ impl Shipper {
         after: LogPosition,
     ) -> Result<Option<LogPosition>> {
         const PAGE: usize = 16;
+        let ordered = self.backup.lists_from_in_key_order();
+        let limit = if ordered { PAGE } else { usize::MAX };
         let mut cursor = timeline.link(after);
         loop {
-            let listed = self.backup.list_from(links, &cursor, PAGE).await?;
-            for file in &listed {
-                let position = file
-                    .key
-                    .strip_prefix(links)
-                    .and_then(|name| name.strip_suffix(".link"))
-                    .filter(|digits| {
-                        digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit())
-                    })
-                    .and_then(|digits| digits.parse().ok())
-                    .map(LogPosition);
-                if let Some(position) = position.filter(|at| timeline.link(*at) == file.key) {
-                    return Ok(Some(position));
-                }
+            let listed = self.backup.list_from(links, &cursor, limit).await?;
+            let least = listed
+                .iter()
+                .filter_map(|file| {
+                    let position = file
+                        .key
+                        .strip_prefix(links)
+                        .and_then(|name| name.strip_suffix(".link"))
+                        .filter(|digits| {
+                            digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit())
+                        })
+                        .and_then(|digits| digits.parse().ok())
+                        .map(LogPosition)?;
+                    (timeline.link(position) == file.key).then_some(position)
+                })
+                .min();
+            if least.is_some() {
+                return Ok(least);
             }
             match listed.last() {
-                Some(last) if listed.len() == PAGE => cursor = last.key.clone(),
+                Some(last) if ordered && listed.len() == PAGE => cursor = last.key.clone(),
                 _ => return Ok(None),
             }
         }
