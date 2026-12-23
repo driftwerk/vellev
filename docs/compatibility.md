@@ -5,6 +5,8 @@ the same Postgres and object storage: a rolling deploy runs both for a
 while, and a rollback runs the older one on everything the newer one
 wrote. This page says what a release may change so that both hold.
 
+CI holds each change to this against the commit it is made on: a cluster of that build is upgraded a node at a time, rolled back and upgraded again under load, and no request may fail and no acknowledged write be lost (`crates/vellev/tests/rolling.rs`).
+
 A release here is a version of the `vellev` node. The client crate is
 published separately and follows the same rules for the API.
 

@@ -14,6 +14,7 @@ use vellev_core::{NodeId, TenantId};
 use vellev_embed::Embedders;
 use vellev_node::{Node, RequestBounds, Served, Settings};
 
+use crate::memory::MemoryFiles;
 use crate::server::Limits;
 use object_store::aws::AmazonS3ConfigKey;
 use object_store::{BackoffConfig, ClientConfigKey, RetryConfig};
@@ -68,6 +69,15 @@ pub struct Config {
         value_delimiter = ','
     )]
     pub api_keys: Vec<String>,
+    /// What each admin key is called in the audit log, in the order of
+    /// `VELLEV_API_KEYS`, separated by commas; fewer names than keys, or an
+    /// empty one, leaves the rest as `admin-N`, N their place in the list.
+    /// A name is at most 32 characters of `a-z`, `0-9`, `-` and `_`, and no
+    /// two are the same. Names are not secret, so this one is given as any
+    /// other setting, with `--secrets-fd` as well. Naming each key is
+    /// advised: an unnamed key's label moves if the list is reordered.
+    #[arg(long, env = "VELLEV_API_KEY_NAMES", value_delimiter = ',')]
+    pub api_key_names: Vec<String>,
     /// The most results a search or a page may ask for.
     #[arg(long, env = "VELLEV_MAX_LIMIT", default_value_t = 1_000, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_limit: u32,
@@ -293,6 +303,13 @@ pub struct Config {
     /// `too_large`).
     #[arg(long, env = "VELLEV_RECALL_SAMPLE_MAX_BYTES", default_value_t = 4 * 1024 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..))]
     pub recall_sample_max_bytes: u64,
+    /// The hard memory line, as a percentage of the cgroup's `memory.max`:
+    /// while the node's anonymous memory is at or past it, merges are
+    /// stopped, the one planned last first, and its tenant is let go if
+    /// nothing is using it. 50 to 99, or 0 for no line; none either where the
+    /// cgroup has no limit.
+    #[arg(long, env = "VELLEV_MEMORY_HARD_LINE_PERCENT", default_value_t = 85, value_parser = hard_line_percent)]
+    pub memory_hard_line_percent: u8,
     /// The tenants this node serves, by id, comma separated; `*`, the
     /// default, for every one. A request for any other is refused with
     /// `not_served_here` (421), read or write, and is sent on to no other
@@ -515,6 +532,23 @@ impl Config {
         Ok(keys)
     }
 
+    /// What each of [`Self::keys`] is called in the audit log, or why the
+    /// names given cannot be used.
+    pub fn admin_labels(&self) -> Result<Vec<crate::audit::AdminLabel>> {
+        let keys = self.keys()?;
+        // A key put where a name belongs would be written to the log as
+        // the actor: refused, by place and not by content.
+        for (place, name) in self.api_key_names.iter().enumerate() {
+            if keys.iter().any(|key| key == name.trim()) {
+                bail!(
+                    "admin key name {} is an admin key: names are labels for the audit log, and must not hold a key",
+                    place + 1
+                );
+            }
+        }
+        crate::audit::labels(&self.api_key_names, keys.len())
+    }
+
     fn embedding_keys(&self) -> Result<HashMap<String, String>> {
         self.embedding_keys
             .iter()
@@ -655,11 +689,16 @@ impl Config {
             .wrap_err("opening the backup store")?
             .map(|store| Arc::new(store) as Arc<dyn Blobs>);
         let node = NodeId::reachable_at(address.trim_end_matches('/'), &host);
+        let settings = self.settings(node, backups)?;
+        match &settings.hard_line {
+            Some(line) => tracing::info!(bytes = line.at, "the hard memory line is set"),
+            None => tracing::info!("no hard memory line: it is off, or there is no memory.max"),
+        }
         Ok(Node::new(
             Arc::new(Bounded::new(Arc::new(coordinator), within)),
             blobs,
             Arc::new(embedders),
-            self.settings(node, backups)?,
+            settings,
         ))
     }
 
@@ -690,6 +729,16 @@ impl Config {
     /// How `node` is to run, backing tenants up to `backups` if anywhere:
     /// refused if a node could not run so.
     fn settings(&self, node: NodeId, backups: Option<Arc<dyn Blobs>>) -> Result<Settings> {
+        self.settings_reading(node, backups, MemoryFiles::of_this_process())
+    }
+
+    /// As [`Self::settings`], the node's memory read from `memory`.
+    fn settings_reading(
+        &self,
+        node: NodeId,
+        backups: Option<Arc<dyn Blobs>>,
+        memory: MemoryFiles,
+    ) -> Result<Settings> {
         let settings = Settings {
             lease: Duration::from_secs(self.lease_secs),
             flush_rows: self.flush_rows,
@@ -722,6 +771,7 @@ impl Config {
                 .memory_mb
                 .map(|megabytes| megabytes.saturating_mul(1024 * 1024)),
             served: self.served()?,
+            hard_line: memory.hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };
         if let Some(problem) = settings.request_bounds.grace_problem(settings.grace) {
@@ -751,6 +801,14 @@ fn share(text: &str) -> Result<f64, String> {
         return Err(format!("{text:?} is not between 0 and 1"));
     }
     Ok(share)
+}
+
+/// A share of the memory limit for the hard line: 0, or 50 to 99.
+fn hard_line_percent(given: &str) -> Result<u8, String> {
+    match given.parse() {
+        Ok(percent @ (0 | 50..=99)) => Ok(percent),
+        _ => Err("give 50 to 99, or 0 for no line".into()),
+    }
 }
 
 #[cfg(test)]
@@ -786,6 +844,61 @@ pub(crate) mod tests {
             .chain(["--recall-sample-max-bytes", "0"]);
         assert!(Parsed::try_parse_from(asked).is_err());
         assert_eq!(config(&[]).recall_sample_max_bytes, 4 << 30);
+    }
+
+    #[test]
+    fn admin_keys_are_named_in_order_and_the_rest_by_their_place() {
+        let config = config(&["--api-keys", "k1,k2,k3", "--api-key-names", "ops,,ci"]);
+        let labels: Vec<_> = config
+            .admin_labels()
+            .unwrap()
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(labels, ["ops", "admin-2", "ci"]);
+        let unnamed = super::tests::config(&["--api-keys", "k1,k2"]);
+        assert_eq!(unnamed.admin_labels().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_used_stops_the_node_and_the_reason_holds_no_key() {
+        let config = config(&["--api-keys", "sk-SECRETKEY", "--api-key-names", "Bad Name"]);
+        let said = config.admin_labels().unwrap_err().to_string();
+        assert!(said.contains("name 1"), "{said}");
+        assert!(
+            !said.contains("SECRET") && !said.contains("Bad Name"),
+            "{said}"
+        );
+        let two = super::tests::config(&["--api-keys", "k1", "--api-key-names", "a,b"]);
+        assert!(two.admin_labels().is_err());
+    }
+
+    #[test]
+    fn a_key_given_as_a_name_is_refused_without_being_repeated() {
+        let config = config(&[
+            "--api-keys",
+            "abcdef0123456789,k2",
+            "--api-key-names",
+            "ops,abcdef0123456789",
+        ]);
+        let said = config.admin_labels().unwrap_err().to_string();
+        assert!(
+            said.contains("name 2") && !said.contains("abcdef"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn names_count_against_the_keys_that_are_used_not_the_blanks_among_them() {
+        // `keys()` drops an empty key, so the second name is the second key used.
+        let config = config(&["--api-keys", "k1,,k2", "--api-key-names", "ops,ci"]);
+        let labels: Vec<_> = config
+            .admin_labels()
+            .unwrap()
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(labels, ["ops", "ci"]);
     }
 
     #[test]
@@ -1255,6 +1368,40 @@ pub(crate) mod tests {
             let conditional = builder.get_config_value(&AmazonS3ConfigKey::ConditionalPut);
             assert_eq!(conditional.as_deref(), Some("etag"), "{given}");
         }
+    }
+
+    /// The hard line is at 85% unless told otherwise, 0 is off, and a share
+    /// that would be met at once or never is refused.
+    #[test]
+    fn the_hard_line_is_at_85_percent_unless_told_otherwise() {
+        assert_eq!(config(&[]).memory_hard_line_percent, 85);
+        let required = ["vellev", "--database-url", "x", "--store", "memory://"];
+        let asked = |percent| {
+            let line = ["--memory-hard-line-percent", percent];
+            Parsed::try_parse_from(required.into_iter().chain(line))
+        };
+        for percent in ["0", "50", "99"] {
+            assert!(asked(percent).is_ok(), "{percent}");
+        }
+        for percent in ["1", "49", "100"] {
+            assert!(asked(percent).is_err(), "{percent}");
+        }
+    }
+
+    /// A node is set up with the line its memory files and settings give.
+    #[test]
+    fn a_node_is_set_up_with_its_hard_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.max"), "1000000\n").unwrap();
+        let files = MemoryFiles::at(dir.path().join("status"), Some(dir.path().into()));
+        let line = |args: &[&str]| {
+            let node = NodeId::generate("node");
+            let settings = config(args).settings_reading(node, None, files.clone());
+            settings.unwrap().hard_line.map(|line| line.at)
+        };
+        assert_eq!(line(&[]), Some(850_000));
+        assert_eq!(line(&["--memory-hard-line-percent", "60"]), Some(600_000));
+        assert_eq!(line(&["--memory-hard-line-percent", "0"]), None);
     }
 
     #[test]
