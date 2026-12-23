@@ -183,8 +183,26 @@ impl Decodes {
         held.into_iter().map(|(_, held)| *held).collect()
     }
 
+    /// How many slots there are. For tests.
+    pub fn slots(&self) -> usize {
+        self.lock().slots
+    }
+
     /// The most slots held at once since [`Self::set_slots`]. For tests.
     pub fn peak(&self) -> usize {
         self.lock().peak
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M6-R1. The process's decodes are bounded by the cores it may run on.
+    /// No test in this binary sets the slots.
+    #[test]
+    fn the_process_has_a_slot_for_each_core() {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(Decodes::shared().slots(), cores);
     }
 }

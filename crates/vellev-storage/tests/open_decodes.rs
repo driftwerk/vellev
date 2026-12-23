@@ -172,6 +172,10 @@ async fn an_open_given_up_leaves_no_slot_held() {
     let first = open(&one);
     comes("the open never filled the slots", || decodes.held() == [2]).await;
     first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    a_while().await;
+    // Its decodes run still, and hold their slots until they end.
+    assert_eq!(decodes.held(), [2]);
     decodes.hold(false);
     comes("a slot was kept", || decodes.held().is_empty()).await;
     ended(open(&one)).await;

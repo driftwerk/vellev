@@ -1,7 +1,7 @@
 //! A read waits for a writer's opening under way on its node rather than
 //! open a copy beside it (node memory note, M6a).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +23,11 @@ struct Store {
     inner: Arc<dyn Blobs>,
     held: tokio::sync::watch::Sender<Option<&'static str>>,
     waiting: AtomicUsize,
+    /// While stepping, each read of the held tenant's files takes a permit.
+    stepping: AtomicBool,
+    steps: tokio::sync::Semaphore,
+    /// Whether the next of them to take one fails.
+    failing: AtomicBool,
 }
 
 #[async_trait]
@@ -31,6 +36,13 @@ impl Blobs for Store {
         self.inner.put(key, bytes).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if self.stepping.load(Ordering::SeqCst) && key.contains("acme") {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            self.steps.acquire().await.unwrap().forget();
+            if self.failing.swap(false, Ordering::SeqCst) {
+                return Err(vellev_storage::StorageError::Background("failed".into()));
+            }
+        }
         let mut held = self.held.subscribe();
         if held.borrow().is_some_and(|tenant| key.contains(tenant)) {
             self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -62,6 +74,9 @@ impl Shared {
                 inner,
                 held: tokio::sync::watch::Sender::default(),
                 waiting: AtomicUsize::new(0),
+                stepping: AtomicBool::new(false),
+                steps: tokio::sync::Semaphore::new(0),
+                failing: AtomicBool::new(false),
             }),
         }
     }
@@ -170,6 +185,7 @@ async fn a_read_of_a_tenant_whose_writer_is_opening_waits_for_it() {
     assert!(within("the open", writer).await.unwrap());
     assert!(!within("the read", read).await.unwrap(), "read from a copy");
     assert_eq!(node.opens().copies, 0, "a copy was opened");
+    assert_eq!(node.reads_waited_for_writer(), (1, 0));
 }
 
 /// M6-R3b. A read asking once the writer's entry is made, and before its
@@ -235,6 +251,7 @@ async fn a_read_whose_writer_s_open_fails_is_answered_from_a_copy() {
     assert!(!within("the open", writer).await.unwrap());
     assert!(within("the read", read).await.unwrap(), "no copy");
     assert!(!node.writes_for(&tenant("acme")));
+    assert_eq!(node.reads_waited_for_writer(), (0, 1));
 }
 
 /// M6-R4. So too where the opener's task ends with nothing said.
@@ -295,4 +312,33 @@ async fn a_read_with_a_copy_already_open_does_not_wait() {
     node.hold_openings(OpeningHeld::Not);
     assert!(within("the open", writer).await.unwrap());
     assert_eq!(node.opens().copies, 1);
+}
+
+/// M6-R3. The try made again for a second caller, once the first's has
+/// failed, is waited for too.
+#[tokio::test]
+async fn an_open_tried_again_for_another_caller_is_waited_for() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    shared.store.stepping.store(true, Ordering::SeqCst);
+    let first = opening(&node, "acme");
+    a_while().await;
+    let second = opening(&node, "acme");
+    a_while().await;
+    shared.store.failing.store(true, Ordering::SeqCst);
+    shared.store.steps.add_permits(1);
+    assert!(!within("the first open", first).await.unwrap());
+    a_while().await;
+    let read = reading(&node, "acme");
+    a_while().await;
+    assert!(
+        !read.is_finished(),
+        "the read did not wait for the try again"
+    );
+    shared.store.stepping.store(false, Ordering::SeqCst);
+    shared.store.steps.add_permits(1_000);
+    assert!(within("the second open", second).await.unwrap());
+    assert!(!within("the read", read).await.unwrap(), "read from a copy");
+    assert_eq!(node.opens().copies, 0);
 }
