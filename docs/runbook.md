@@ -228,6 +228,72 @@ writes go on.
 The recovery point, from what is measured, is stated in the restore
 section once restore from the shipped log is in.
 
+## What a backup pass costs (DW-667)
+
+Measured on made-up data with `crates/vellev-storage/tests/backup_scale.rs`
+(an ignored test that prints; the command is in its header), on the store
+calls of what a node does for each tenant it backs up: copy and complete,
+look again that the files are all there (the mend), and prune. Every tenant
+is backed up each `VELLEV_BACKUP_EVERY_SECS` whether or not it changed, one
+after another on a node; nodes share the tenants by their claims, so a
+pass takes about the sum over the tenants divided by the nodes that run
+the loop. The store was in memory (`object_store`'s), with each call made
+to take 0, 30 or 100 ms as one to object storage may; 30 ms is a plain
+get or put to S3 from the same region, and a listing page took as long
+again. Each tenant had `R` backups kept, 15 minutes apart, each listing 30
+files, one of them new; 50 tenants for the in-memory run, 2 for the others.
+
+**Calls for one tenant, at `R` kept:** copy and complete are 2 file
+listings, 3 puts and 1 delete whatever `R` is; the mend is 1 listing of
+the files; prune is 1 listing of the records and **one get for every
+record kept (`R` + 1)**, which are read to decide which to forget, at 8 at
+a time, and 1 delete. A listing is a call for each 1,000 keys. So prune is
+what grows, linearly in `R`, and the files listed grow as `R` does too
+(about one new file per backup).
+
+| `R` kept | what it is | calls (gets) | 0 ms (memory) | 30 ms a call | 100 ms a call |
+|---|---|---|---|---|---|
+| 96 | 1 day, every backup | 98 | | 0.69 s | |
+| 288 | tiered (below) | 290 | | 1.4 s | |
+| 1,000 | 10 days, every backup | 1,002 | | 4.3 s | |
+| 3,360 | 35 days, every backup (the defaults) | 3,362 | 0.04 s | 13.8 s | 44.7 s |
+
+Seconds are for one tenant. The in-memory time is the node's own work and
+is small beside the store's. The model that fits the rows is
+`time = delay x (R / 8 + pages + 8)`, with `pages` the listing pages
+(4 at 3,360), and it is within 5% of each measured.
+
+**How many tenants a node backs up in a pass**, if it is to take no more
+than half of `VELLEV_BACKUP_EVERY_SECS` (the point at which the pass logs a
+warning, 450 s of 900), at 30 ms a call: 650 tenants at `R` = 96, 310 at
+288, 100 at 1,000 and **32 at 3,360**. At 100 ms a call: 10 at 3,360. The
+whole interval is twice those. Nodes that run the loop divide the tenants,
+so with three it is three times.
+
+**A 900-second interval needs `VELLEV_BACKUP_TIERS`.** Without them, a node
+backs up about 30 tenants a pass inside half the interval (about 65 in the
+whole of it); with `86400:0,604800:3600,3024000:86400`, about 300 (about
+600 in the whole of it). These are at 30 ms a store call. The store in
+these runs was in memory with the delay simulated, so real object storage,
+Postgres and production will differ: read the numbers as how the cost
+grows, and check `vellev_backup_pass_seconds` once it runs.
+
+What this means for the settings: with every backup kept 35 days and one
+made every 15 minutes, a tenant has 3,360 backups, and a node cannot
+back up more than about 30 tenants in a pass well inside the interval.
+`VELLEV_BACKUP_TIERS` is the lever: `86400:0,604800:3600,3024000:86400`
+(every backup for a day, hourly to a week, daily to 35 days) keeps about
+270, so about 300 tenants a node, and thins what is read on every pass,
+not only what is stored. Watch `vellev_backup_pass_seconds` against the
+interval, and see "Alerting on backups".
+
+Not in these numbers: the coordinator's calls for each tenant (a claim, a
+look at what is committed, who owns it: about ten, Postgres in production,
+here the in-memory one), the copying of files that changed (3 puts at
+most here, as one log was new), and tenants whose files are large. A
+pass that runs while the node serves requests shares its store connections
+with them.
+
 ## Clocks
 
 Three clocks matter, and nothing checks that they agree:

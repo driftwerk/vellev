@@ -35,6 +35,7 @@ use object_store::{
     PutPayload,
 };
 
+use crate::budget::{Budget, CacheMax, CacheStats, EVICTING_MARK, EVICT_LOCK};
 use crate::coordinator::{Generation, LogPosition, PartitionKey};
 use crate::failures::{store_fault, Failures, StoreFault, StoreOp};
 use crate::format::verify;
@@ -1892,6 +1893,8 @@ pub struct CachedBlobs {
     dir: PathBuf,
     disk: Disk,
     marks: Arc<Marks>,
+    /// How much of the disk the copies may take, if bounded (DW-986).
+    budget: Option<Arc<Budget>>,
 }
 
 /// The keys whose copies have work under way on them, each for as long as
@@ -2105,7 +2108,47 @@ impl CachedBlobs {
             dir: dir.into(),
             disk: Disk::shared().clone(),
             marks: Arc::default(),
+            budget: None,
         }
+    }
+
+    /// Bound the copies to `max`, evicting the entries read least recently,
+    /// unless a search holds them, to make room, and making no copy where
+    /// room cannot be made. Fails, saying why, where the cache's file system
+    /// does not lock files as the bound needs, or `max` is a share of a disk
+    /// whose size is not known: a bound that could not tell what is in use
+    /// would take it from under a search, and none would let the disk fill.
+    pub fn limited_to(mut self, max: CacheMax) -> std::result::Result<Self, String> {
+        if cfg!(not(unix)) {
+            return Err("the cache's size limit is kept on Unix only".to_string());
+        }
+        // A first start has no directory yet, and a share is of the disk it
+        // will be on.
+        std::fs::create_dir_all(&self.dir).map_err(|error| {
+            format!(
+                "the cache directory {} cannot be made: {error}",
+                self.dir.display()
+            )
+        })?;
+        let bytes = max.resolve(&self.dir)?;
+        crate::budget::locks_work_in(&self.dir)?;
+        crate::budget::raise_open_files_limit();
+        if let Some((_, size)) = disk_room(&self.dir) {
+            if bytes > size {
+                tracing::warn!(
+                    limit = bytes,
+                    disk = size,
+                    "the cache's size limit is more than its disk holds, and protects nothing"
+                );
+            }
+        }
+        self.budget = Some(Arc::new(Budget::new(self.dir.clone(), max, bytes)));
+        Ok(self)
+    }
+
+    /// What the bound has done, if the copies are bounded.
+    pub fn cache_stats(&self) -> Option<CacheStats> {
+        self.budget.as_ref().map(|budget| budget.stats())
     }
 
     /// Work on local disk as `disk` says, instead of on the shared one.
@@ -2204,7 +2247,12 @@ impl CachedBlobs {
             }
         };
         match verify(key, &bytes) {
-            Ok(()) => Some(bytes),
+            Ok(()) => {
+                if let Some(budget) = &self.budget {
+                    budget.read(path);
+                }
+                Some(bytes)
+            }
             Err(error) => {
                 tracing::warn!(key, %error, "dropping a damaged cache entry");
                 let path = path.to_path_buf();
@@ -2255,6 +2303,31 @@ impl CachedBlobs {
         if wrote {
             tracked.count_a_write();
         }
+        // Room first, then the bytes (DW-986): where there is none to be
+        // made the copy is not made, and what copy there was is taken away
+        // by a write, as the store holds a file the copy is not.
+        let reserved = match &self.budget {
+            Some(budget) => match budget.room_for(bytes.len() as u64, None).await {
+                Some(reserved) => Some(reserved),
+                None => {
+                    if !wrote {
+                        return true;
+                    }
+                    let away = self.disk.run(0, move || {
+                        let _installing = tracked.install();
+                        take_away(&path)
+                    });
+                    return match away.await {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::warn!(key, %error, "could not take away a copy with no room for its file");
+                            false
+                        }
+                    };
+                }
+            },
+            None => None,
+        };
         let written = self.disk.run(bytes.len(), {
             let bytes = bytes.clone();
             move || {
@@ -2295,7 +2368,13 @@ impl CachedBlobs {
             }
         });
         match written.await {
-            Ok(()) => true,
+            Ok(()) => {
+                if let (Some(budget), Some(reserved)) = (&self.budget, reserved) {
+                    reserved.installed();
+                    budget.settle().await;
+                }
+                true
+            }
             Err(error) => {
                 tracing::warn!(key, %error, "could not cache a file on local disk");
                 false
@@ -2332,6 +2411,7 @@ impl CachedBlobs {
             return true;
         };
         tracked.count_a_write();
+        let frame_len = spill.bytes().len() as u64;
         let mut taking = Linking {
             given_up: Arc::default(),
             answered: false,
@@ -2397,6 +2477,13 @@ impl CachedBlobs {
         match taken {
             Ok(()) => {
                 taking.answered = true;
+                // Its bytes are on the disk already, held by the spill that
+                // is the entry: no room is made for them, and what there is
+                // over the budget is taken from the entries not held.
+                if let Some(budget) = &self.budget {
+                    budget.landed(frame_len);
+                    budget.settle().await;
+                }
                 true
             }
             Err(error) => {
@@ -2560,9 +2647,12 @@ fn take_away(path: &Path) -> std::io::Result<()> {
 #[doc(hidden)]
 pub fn is_cache_entry(path: &Path) -> bool {
     let extension = path.extension().and_then(|extension| extension.to_str());
+    let name = path.file_name().and_then(|name| name.to_str());
     !extension.is_some_and(|extension| {
-        extension.starts_with(PARTIAL_MARK) || extension == SPILL_EXTENSION
-    })
+        extension.starts_with(PARTIAL_MARK)
+            || extension.starts_with(EVICTING_MARK)
+            || extension == SPILL_EXTENSION
+    }) && !name.is_some_and(|name| name == EVICT_LOCK || name.starts_with(".lockprobe-"))
 }
 
 /// Delete every file under `dir` left part written [`PARTIAL_STALE`] ago
@@ -2572,7 +2662,9 @@ fn sweep(dir: &Path) -> usize {
     let stale = |entry: &std::fs::DirEntry| {
         let path = entry.path();
         let extension = path.extension().and_then(|extension| extension.to_str());
-        let partial = extension.is_some_and(|extension| extension.starts_with(PARTIAL_MARK));
+        let partial = extension.is_some_and(|extension| {
+            extension.starts_with(PARTIAL_MARK) || extension.starts_with(EVICTING_MARK)
+        });
         let aged = || {
             let written = entry.metadata().and_then(|meta| meta.modified()).ok();
             let age = written.and_then(|written| written.elapsed().ok());
@@ -2717,7 +2809,13 @@ impl Blobs for CachedBlobs {
 
     async fn local(&self, key: &str) -> Result<Option<Local>> {
         match self.path(key) {
-            Some(path) => Ok(Local::on(&self.disk, path).await),
+            Some(path) => {
+                let local = Local::on(&self.disk, path.clone()).await;
+                if let (Some(budget), Some(_)) = (&self.budget, &local) {
+                    budget.read(&path);
+                }
+                Ok(local)
+            }
             None => Ok(None),
         }
     }
@@ -2774,6 +2872,16 @@ impl Blobs for CachedBlobs {
                 self.disk.run(bytes, written).await.map_err(unwritten)?;
                 self.disk.progress().made(0);
             }
+            // Room for what was fetched, made before it is put in place: if
+            // there is none the file is lent as it is, and no copy is kept.
+            let written = std::fs::metadata(&partial).map_or(0, |meta| meta.len());
+            let reserved = match &self.budget {
+                Some(budget) => match budget.room_for(written, Some(partial.clone())).await {
+                    Some(reserved) => Some(reserved),
+                    None => return Ok::<_, StorageError>((false, None)),
+                },
+                None => None,
+            };
             let (from, to) = (partial.clone(), path.clone());
             let renamed = self.disk.run(0, move || {
                 let installing = tracked.install();
@@ -2783,11 +2891,17 @@ impl Blobs for CachedBlobs {
                 crate::column::forget_summed(&to);
                 std::fs::rename(from, to).map(|()| true)
             });
-            renamed.await.map_err(unwritten)
+            let kept = renamed.await.map_err(unwritten)?;
+            Ok((kept, reserved.filter(|_| kept)))
         };
         // A failure, like a caller that stops waiting, leaves the guard to
         // remove what was written.
-        let kept = fetched.await?;
+        let (kept, reserved) = fetched.await?;
+        if let (Some(budget), Some(reserved)) = (&self.budget, reserved) {
+            reserved.installed();
+            budget.read(&path);
+            budget.settle().await;
+        }
         let disk = self.disk.clone();
         Ok(Some(match kept {
             true => {

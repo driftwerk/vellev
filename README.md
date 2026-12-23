@@ -799,6 +799,46 @@ dead connection passes to another node rather than waiting with it:
   Processes and containers on one host may share a cache directory. Files
   left part written there an hour ago or more are deleted as a node
   starts.
+- **The cache directory has a size limit**, `VELLEV_CACHE_MAX` (or
+  `--cache-max`), which is a number of bytes (`1073741824`), a size with a
+  unit (`64GiB`, `500MB`) or a share of the size of the disk the directory
+  is on, and is `50%` unless set. There is no unlimited setting: a cache
+  that grows without bound fills the disk, and a node whose disk is full
+  stops writing. Once the limit is reached, the files this process read
+  least recently are deleted to make room (reads by other processes on the
+  directory are seen only for the files they hold open, the rest by when
+  they were written), except those a search is using, which are never
+  taken from under it, by this process or by another on the directory; a
+  file that there is no room for, because it is larger than the limit or
+  everything is in use, is not copied, and is read from the store each time
+  it is asked for (and the write that put it there is on the store all the
+  same). Nothing is lost by it: the cache is a copy, and what is deleted is
+  fetched again when it is next wanted. The limit holds for the files in
+  the directory once the writes and fetches under way have ended. What
+  cannot be taken away (a merge's spills, files part written, a file lent
+  because there was no room for it, and the files a search still holds
+  after their names are gone) is counted inside the limit, so while a
+  large merge runs the cache has that much less room; and when that and
+  what is held leave none, files are read from the store, not copied.
+  Each mapped vectors file holds one open file descriptor while it is
+  mapped: the node raises its soft limit to the hard one, and a container
+  with a low hard limit wants it raised. Files another process maps are
+  not known to this one, only refused by their lock, so a pass that is
+  refused takes only what the write needs. A fetched file is not held
+  until it is mapped: with a limit below what the searches hold, it may be
+  taken away again, and after three fetches is read into memory.
+  Set it below what the disk can spare: if the cache disk is shared with
+  anything else, give a size and not a share, at most half of what is free
+  for the cache. A share is read again from the disk at the first pass of the cache
+  after an hour. The limit needs file locks to tell which files are in
+  use, so the node does not start on a file system whose locks do not hold
+  (some FUSE mounts), and says so: put `VELLEV_CACHE_DIR` on a local disk.
+  NFS is not supported. One host only: a directory shared between hosts is
+  not covered. **The directory is the cache and nothing else**: the limit
+  deletes files in it, so the node does not start if `VELLEV_MODEL_DIR` or a
+  `file://` store lies inside it. Each file a search maps takes a file
+  descriptor for as long as it does, so a node with many tenants wants a
+  generous `ulimit -n`.
 - Vectors are the exception to carrying on without the copy, since they
   may be more than memory holds: a vectors file not yet in the cache is
   fetched into it a part at a time and read there, never held whole in
@@ -1586,8 +1626,9 @@ port never serves metrics. Unset, no metrics are served.
   minute from a thread of its own; `vellev_cache_walk_age_seconds` says how
   long ago. Nothing is reported until the first walk is done, and neither
   of the two while the directory cannot be read (a directory that holds
-  nothing reports 0). The cache evicts nothing, so these only fall as
-  files are deleted, and no evictions are counted.
+  nothing reports 0). With the cache's size limit (`VELLEV_CACHE_MAX`) the
+  bytes stay near the limit once the cache is full, and fall as files are
+  evicted or deleted; the count of evictions has no series yet.
   `vellev_cache_disk_free_bytes` and `vellev_cache_disk_bytes` are the room
   and size of the file system it writes to, spills and all: alert on the
   room, as a full disk stops the cache writing.
