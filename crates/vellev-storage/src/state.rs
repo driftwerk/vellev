@@ -6519,6 +6519,20 @@ mod tests {
         }
     }
 
+    /// M9-R1. Rows overwritten or deleted after a flush's snapshot was taken
+    /// are in the flush still, and reckoned so.
+    #[test]
+    fn a_flush_is_reckoned_of_the_rows_it_took_whatever_dies_after() {
+        let mut built = Built::new(&["notes"]);
+        built.commit((0..3_000).map(|n| upsert(0, n, 1)).collect());
+        let snapshot = built.state.snapshot().unwrap();
+        let before = built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE);
+        built.commit((0..3_000).map(|n| delete(0, n)).collect());
+        let after = built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE);
+        assert!(before > 0);
+        assert_eq!(after, before);
+    }
+
     #[test]
     fn pages_walk_every_live_row_once_in_id_order_however_the_rows_lie() {
         let mut built = Built::new(&["notes", "other"]);
