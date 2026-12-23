@@ -798,6 +798,10 @@ mod tests {
             cached.put(&format!("t/{i}"), file_of(1_000)).await.unwrap();
         }
         assert!(partial.exists() && spill.exists());
+        assert!(
+            cached.cache_stats().unwrap().evictions > 0,
+            "nothing was evicted"
+        );
     }
 
     /// Several writers at once, each a quarter of the budget: the folder is
@@ -822,6 +826,10 @@ mod tests {
         for writer in writers {
             writer.await.unwrap();
         }
+        assert!(
+            cached.cache_stats().unwrap().evictions > 0,
+            "nothing was evicted"
+        );
         assert!(
             named_bytes(dir.path()) <= 8_000,
             "{}",
