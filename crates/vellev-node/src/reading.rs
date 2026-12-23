@@ -10,7 +10,7 @@ use tokio::sync::OnceCell;
 use vellev_core::{CollectionName, TenantId};
 use vellev_embed::Embedders;
 use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogPosition};
-use vellev_storage::{Follower, State, StorageError};
+use vellev_storage::{Follower, Observer, Partition, State, StorageError};
 
 use crate::{key, Asked, Inner, Node, NodeError, Result, Tenant};
 
@@ -23,6 +23,22 @@ pub enum Freshness {
     After(Incarnation, LogPosition),
     /// Everything committed when the read arrived.
     Strong,
+}
+
+/// The partition a read was answered from, as it was in the state the
+/// read saw.
+#[derive(Debug, Clone, Copy)]
+pub struct Sighting<'a> {
+    partition: &'a Arc<Partition>,
+    /// The partition's layer generation: see [`Partition::read_layers`].
+    pub generation: u64,
+}
+
+impl Sighting<'_> {
+    /// A weak look at the partition, which keeps nothing in memory.
+    pub fn observer(&self) -> Observer {
+        self.partition.observer()
+    }
 }
 
 /// What a read is answered from, and whether anything costly has been
@@ -77,6 +93,29 @@ impl Reader {
                 followed.follower.partition().read(f)
             }
         }
+    }
+
+    /// As [`Self::read`], also giving a [`Sighting`] of the partition read
+    /// and its layer generation, taken in the same look at the state: for a
+    /// read that may be sampled later, which must then know it is of the
+    /// layers the read saw.
+    pub fn read_sighted<T>(&self, f: impl FnOnce(&State, Sighting<'_>) -> T) -> T {
+        let partition = match &self.from {
+            From::Writer(tenant) => tenant.partition(),
+            From::Follower(followed) => {
+                followed.touch();
+                followed.follower.partition()
+            }
+        };
+        partition.read_layers(|state, generation| {
+            f(
+                state,
+                Sighting {
+                    partition,
+                    generation,
+                },
+            )
+        })
     }
 
     /// The vector to search `collection` with for `text`, or `None` if the

@@ -139,7 +139,7 @@ pub fn scoring_way() -> &'static str {
 pub(crate) mod f32s {
     use super::LANES;
 
-    /// A way of making the three sums.
+    /// A way of making the three sums, and the look for a zero.
     #[derive(Clone, Copy)]
     pub(crate) struct Way {
         /// What the rules call it.
@@ -148,6 +148,7 @@ pub(crate) mod f32s {
         dot: fn(&[f32], &[f32]) -> f32,
         squared_l2: fn(&[f32], &[f32]) -> f32,
         dot_and_norm: fn(&[f32], &[f32]) -> (f32, f32),
+        is_zero: fn(&[f32]) -> bool,
     }
 
     impl Way {
@@ -168,6 +169,12 @@ pub(crate) mod f32s {
             super::passes::note(|made| made.narrow += 1);
             (self.dot_and_norm)(a, b)
         }
+
+        pub(crate) fn is_zero(&self, a: &[f32]) -> bool {
+            #[cfg(test)]
+            super::passes::note(|made| made.zero_looks += 1);
+            (self.is_zero)(a)
+        }
     }
 
     /// The portable way, which every other is held to.
@@ -176,6 +183,7 @@ pub(crate) mod f32s {
         dot: |a, b| lanes(a, b, |x, y| x * y),
         squared_l2: |a, b| lanes(a, b, |x, y| (x - y) * (x - y)),
         dot_and_norm: dot_and_norm_portably,
+        is_zero,
     };
 
     /// Every way this machine can run, the portable first.
@@ -191,6 +199,7 @@ pub(crate) mod f32s {
                 dot: |a, b| unsafe { avx2::dot(a, b) },
                 squared_l2: |a, b| unsafe { avx2::squared_l2(a, b) },
                 dot_and_norm: |a, b| unsafe { avx2::dot_and_norm(a, b) },
+                is_zero: |a| unsafe { avx2::is_zero(a) },
             });
         }
         ways
@@ -202,6 +211,14 @@ pub(crate) mod f32s {
     pub(crate) fn chosen() -> &'static Way {
         static CHOSEN: std::sync::OnceLock<Way> = std::sync::OnceLock::new();
         CHOSEN.get_or_init(|| *ways_here().last().expect("the portable way is always here"))
+    }
+
+    /// Whether no value of `a` has a bit set but its sign: told without a
+    /// branch a value, rather than by comparing each to zero, which stops at
+    /// the first that is not and so cannot be vectorised.
+    #[inline(always)]
+    fn is_zero(a: &[f32]) -> bool {
+        a.iter().fold(0, |set, value| set | (value.to_bits() << 1)) == 0
     }
 
     #[inline]
@@ -289,6 +306,12 @@ pub(crate) mod f32s {
                 _mm256_storeu_ps(sums.as_mut_ptr().add(8), high);
             }
             (sums, whole)
+        }
+
+        /// The portable look, compiled to AVX2's width.
+        #[target_feature(enable = "avx2")]
+        pub(super) fn is_zero(a: &[f32]) -> bool {
+            super::is_zero(a)
         }
 
         #[target_feature(enable = "avx2")]
@@ -475,15 +498,8 @@ impl<'q> Scorer<'q> {
     /// when `vector` has no direction.
     fn wide_cosine(&self, query: f64, vector: &[f32]) -> Option<f32> {
         // A zero vector is the likeliest to come here, and need not be
-        // summed again: no value of it has a bit set but its sign. Told so,
-        // without a branch a value, rather than by comparing each to zero,
-        // which stops at the first that is not and so cannot be vectorised.
-        #[cfg(test)]
-        passes::note(|made| made.zero_looks += 1);
-        let set = vector
-            .iter()
-            .fold(0, |set, value| set | (value.to_bits() << 1));
-        if set == 0 {
+        // summed again.
+        if f32s::chosen().is_zero(vector) {
             return None;
         }
         let (along, squared) = wide_dot_and_norm(self.query, vector);
@@ -1976,6 +1992,36 @@ mod tests {
                 let (d, n) = way.dot_and_norm(&a, &b);
                 let (pd, pn) = portable.dot_and_norm(&a, &b);
                 proptest::prop_assert!(same(d, pd) && same(n, pn), "{} dot_and_norm", way.name);
+            }
+        }
+
+        /// Every way tells a zero vector, of either sign, from one with a
+        /// value anywhere in it, however small.
+        #[test]
+        fn every_way_tells_a_zero_vector(
+            len in 1usize..200,
+            at in 0usize..200,
+            negative in 0usize..200,
+            value in proptest::prop_oneof![
+                proptest::strategy::Just(f32::from_bits(1)),
+                proptest::strategy::Just(-1.0f32),
+                proptest::strategy::Just(f32::NAN),
+            ],
+        ) {
+            let mut a = vec![0.0f32; len];
+            a[negative % len] = -0.0;
+            for way in f32s::ways_here() {
+                proptest::prop_assert!(way.is_zero(&a), "{}", way.name);
+            }
+            a[at % len] = value;
+            for way in f32s::ways_here() {
+                proptest::prop_assert!(!way.is_zero(&a), "{}", way.name);
+                proptest::prop_assert!(way.is_zero(&[]), "{}", way.name);
+            }
+            // Twice over, which a look that let values cancel would miss.
+            a[(at + 1) % len] = value;
+            for way in f32s::ways_here() {
+                proptest::prop_assert!(!way.is_zero(&a), "{}", way.name);
             }
         }
     }

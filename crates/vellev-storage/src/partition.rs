@@ -46,7 +46,9 @@ use crate::state::{
     Snapshot, State, Stored,
 };
 use crate::stopping::{MergeStage, Stopping};
-use crate::timings::{Holder, Lag, MergeEnd, MergePhase, OpenWaits, Taking, Timed, Timings};
+use crate::timings::{
+    CommitKind, Holder, Lag, MergeEnd, MergePhase, OpenWaits, Taking, Timed, Timings,
+};
 use crate::{Refusal, Result, StorageError};
 use vellev_index::stop::Stop;
 
@@ -221,6 +223,47 @@ pub struct Partition {
     commits: Option<Arc<dyn Coordinator>>,
     /// What replaying commits into this copy has done.
     replayed: std::sync::Mutex<Replayed>,
+}
+
+/// A weak, read-only look at a partition: it does not keep the partition in
+/// memory, and looking is no use of it (a node's copy of a tenant is not
+/// kept warm by it, nor counted as read). For a task that samples
+/// partitions in the background.
+#[derive(Debug, Clone)]
+pub struct Observer {
+    partition: std::sync::Weak<Partition>,
+    incarnation: Incarnation,
+}
+
+impl Observer {
+    /// An observer of a partition that is not there, as one is once its
+    /// partition is let go. For tests of what holds observers.
+    #[doc(hidden)]
+    pub fn gone(incarnation: Incarnation) -> Self {
+        Self {
+            partition: std::sync::Weak::new(),
+            incarnation,
+        }
+    }
+
+    /// The incarnation of the partition as it was registered when this copy
+    /// was loaded.
+    pub fn incarnation(&self) -> Incarnation {
+        self.incarnation
+    }
+
+    /// Whether both look at the same copy of a partition.
+    pub fn is_of(&self, other: &Observer) -> bool {
+        std::sync::Weak::ptr_eq(&self.partition, &other.partition)
+    }
+
+    /// Run `f` against the partition's state and layer generation (see
+    /// [`Partition::read_layers`]), or `None` if the partition is gone.
+    pub fn observe<T>(&self, f: impl FnOnce(&State, u64) -> T) -> Option<T> {
+        // The strong handle lives only as long as the look.
+        let partition = self.partition.upgrade()?;
+        Some(partition.read_layers(f))
+    }
 }
 
 /// What loading a copy and replaying commits into it has done, since it
@@ -398,6 +441,14 @@ impl Partition {
         self.incarnation
     }
 
+    /// A weak, read-only look at this partition: see [`Observer`].
+    pub fn observer(self: &Arc<Self>) -> Observer {
+        Observer {
+            partition: Arc::downgrade(self),
+            incarnation: self.incarnation,
+        }
+    }
+
     /// Whether this copy has everything up to `position` of `incarnation`.
     /// A later incarnation has every point of an earlier one behind it.
     pub fn reached(&self, incarnation: Incarnation, position: LogPosition) -> bool {
@@ -412,6 +463,16 @@ impl Partition {
     /// blocking one and is never held across an await.
     pub fn read<T>(&self, f: impl FnOnce(&State) -> T) -> T {
         self.state.read(f)
+    }
+
+    /// As [`Self::read`], also giving the layer generation of the state `f`
+    /// sees: a count that changes with every change of the partition's
+    /// layers (a flush, a merge, curves, a restore, a state loaded in its
+    /// place), but not with a commit. Two looks that give one generation
+    /// and one position saw the same layers: the position alone does not
+    /// say, as a merge leaves it where it was.
+    pub fn read_layers<T>(&self, f: impl FnOnce(&State, u64) -> T) -> T {
+        self.state.read_layers(f)
     }
 
     /// What the partition comes to, as it was last changed: read without
@@ -2079,8 +2140,13 @@ impl Writer {
                     })
                     .await??;
                 let (encoded, bytes) = (turn.taken.elapsed(), frame.len());
-                self.publish(&turn, &key, frame, position, None, None)
-                    .await?;
+                let filed = Filed {
+                    kind: CommitKind::Write,
+                    key: &key,
+                    frame,
+                    position,
+                };
+                self.publish(&turn, filed, None, None).await?;
                 let published = turn.taken.elapsed();
                 // Applied to its end even if whoever waits here stops
                 // waiting, which closes the writer: the commit is made.
@@ -2306,7 +2372,13 @@ impl Writer {
         // The memtable it keeps, made while readers may still read: with
         // the turn held, nothing is committed before it is adopted.
         let kept = self.partition.read(|state| state.kept(&snapshot));
-        self.checkpoint(turn, &key, frame, position, Some(taking), |state| {
+        let filed = Filed {
+            kind: CommitKind::Flush,
+            key: &key,
+            frame,
+            position,
+        };
+        self.checkpoint(filed, turn, Some(taking), |state| {
             let discarded = state.flushed(&key, position, snapshot, segment, Some(kept));
             // Committed, as `adopt` runs only once it is: told before the
             // checkpoint frees what it took out, where a cut may yet fall.
@@ -2331,17 +2403,15 @@ impl Writer {
     /// the spell at the backlog it ends.
     async fn checkpoint(
         &self,
+        filed: Filed<'_>,
         turn: Turn<'_>,
-        key: &str,
-        frame: Bytes,
-        position: LogPosition,
         taking: Option<Taking<'_>>,
         adopt: impl FnOnce(&mut State) -> Discarded,
     ) -> Result<()> {
+        let position = filed.position;
         let discarded = self
             .attempt(async {
-                self.publish(&turn, key, frame, position, None, None)
-                    .await?;
+                self.publish(&turn, filed, None, None).await?;
                 let adopting = Instant::now();
                 let mut adopted = self.partition.adopting(adopt);
                 adopted.count_in(self.timings.freeing_counted());
@@ -2540,8 +2610,13 @@ impl Writer {
         staged.keep();
         let replaced = self
             .attempt(async {
-                self.publish(&turn, &key, frame, restored, restore, adopting)
-                    .await?;
+                let filed = Filed {
+                    kind: CommitKind::Restore,
+                    key: &key,
+                    frame,
+                    position: restored,
+                };
+                self.publish(&turn, filed, restore, adopting).await?;
                 let replaced = self.partition.changing(|now| std::mem::replace(now, state));
                 self.epoch.fetch_add(1, Ordering::SeqCst);
                 self.lag.put_back(self.partition.read(State::unflushed));
@@ -3365,7 +3440,13 @@ impl Writer {
         let frame = self.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
         staged.keep();
         let kept = self.partition.read(|state| state.kept(&snapshot));
-        self.checkpoint(turn, &key, frame, position, Some(taking), |state| {
+        let filed = Filed {
+            kind: CommitKind::Curves,
+            key: &key,
+            frame,
+            position,
+        };
+        self.checkpoint(filed, turn, Some(taking), |state| {
             state.tuned(&curves);
             state.flushed(&key, position, snapshot, segment, Some(kept))
         })
@@ -3768,7 +3849,13 @@ impl Writer {
         // Kept from here, and let go by the merge: see `Staged::keep`.
         staged.keep();
         let kept = self.partition.read(|state| state.kept(&snapshot));
-        self.checkpoint(turn, &key, frame, position, Some(taking), |state| {
+        let filed = Filed {
+            kind: CommitKind::Merge,
+            key: &key,
+            frame,
+            position,
+        };
+        self.checkpoint(filed, turn, Some(taking), |state| {
             let replaced = state.compacted(&merge, merged.into_inner());
             let segment = segment.into_inner();
             let flushed = state.flushed(&key, position, snapshot, segment, Some(kept));
@@ -4651,12 +4738,16 @@ impl Writer {
     async fn publish(
         &self,
         turn: &Turn<'_>,
-        key: &str,
-        frame: Bytes,
-        position: LogPosition,
+        filed: Filed<'_>,
         restore: Option<Restore>,
         adopting: Option<Lineage>,
     ) -> Result<()> {
+        let Filed {
+            kind,
+            key,
+            frame,
+            position,
+        } = filed;
         turn.allow(self.publish_within(frame.len()));
         self.partition.blobs.put(key, frame).await?;
         // The state this was built on, which nothing has changed since: the
@@ -4679,10 +4770,13 @@ impl Writer {
         };
         let mut tries = 1;
         loop {
+            let handed = Instant::now();
             let tried =
                 tokio::time::timeout(within, self.coordinator.commit(&self.lease, commit.clone()))
                     .await
                     .unwrap_or_else(|_| Err(unanswered()));
+            self.timings
+                .record(Timed::Commit(kind), &self.lease.key, handed.elapsed());
             match tried {
                 Err(error) if error.is_retryable() && tries < COMMIT_ATTEMPTS => {
                     tokio::time::sleep(COMMIT_RETRY_DELAY * tries).await;
@@ -4692,6 +4786,14 @@ impl Writer {
             }
         }
     }
+}
+
+/// A head file as it is committed: its kind, and where, and what it holds.
+struct Filed<'a> {
+    kind: CommitKind,
+    key: &'a str,
+    frame: Bytes,
+    position: LogPosition,
 }
 
 /// What a clean is to delete, and the checkpoint it deletes below with
@@ -5116,7 +5218,17 @@ impl RestoreFrom<'_> {
         let replaced = writer
             .attempt(async {
                 writer
-                    .publish(&turn, &key, frame, restored, Some(restore), adopting)
+                    .publish(
+                        &turn,
+                        Filed {
+                            kind: CommitKind::Restore,
+                            key: &key,
+                            frame,
+                            position: restored,
+                        },
+                        Some(restore),
+                        adopting,
+                    )
                     .await?;
                 let replaced = writer
                     .partition

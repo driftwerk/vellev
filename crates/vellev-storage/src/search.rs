@@ -272,6 +272,7 @@ fn candidates(
             estimated: None,
         };
     };
+    work.shortlisted += 1;
     let ties = |a, b| layer.id(a).cmp(&layer.id(b));
     let unmeasured = vectors.unmeasured_skipping(only.as_ref(), layer.dead);
     // The memtable's live allowed rows ranked by their codes: every one but

@@ -51,6 +51,41 @@ impl Holder {
     }
 }
 
+/// What a commit to the coordinator is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommitKind {
+    /// A write's log file.
+    Write,
+    /// A flush's checkpoint.
+    Flush,
+    /// The curves of segments' rows, committed as a checkpoint.
+    Curves,
+    /// A merge's checkpoint.
+    Merge,
+    /// A restore's checkpoint, in place or from another store's files.
+    Restore,
+}
+
+impl CommitKind {
+    pub const ALL: [CommitKind; 5] = [
+        CommitKind::Write,
+        CommitKind::Flush,
+        CommitKind::Curves,
+        CommitKind::Merge,
+        CommitKind::Restore,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CommitKind::Write => "write",
+            CommitKind::Flush => "flush",
+            CommitKind::Curves => "curves",
+            CommitKind::Merge => "merge",
+            CommitKind::Restore => "restore",
+        }
+    }
+}
+
 /// A phase of a merge, timed on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MergePhase {
@@ -221,6 +256,10 @@ pub enum Timed {
     /// tenant so to the first that did not, or, for a spell still open, to
     /// when it is read. For a bench: no metric serves it.
     KeptUpTo(KeptFor),
+    /// One try of a commit, from handing it to the coordinator to its
+    /// answer or the bound that gave it up, whatever the answer: a refused
+    /// commit and one never answered are as slow as the database was.
+    Commit(CommitKind),
 }
 
 impl Timed {
@@ -241,6 +280,7 @@ impl Timed {
         ]);
         all.extend(KeptFor::ALL.map(Timed::Kept));
         all.extend(KeptFor::ALL.map(Timed::KeptUpTo));
+        all.extend(CommitKind::ALL.map(Timed::Commit));
         all
     }
 
@@ -264,11 +304,20 @@ impl Timed {
             Timed::LetGoFlushNotReached => 2 * holders + 2 * phases + 5,
             Timed::Kept(why) => kept_base + kept(why),
             Timed::KeptUpTo(why) => kept_base + KeptFor::ALL.len() + kept(why),
+            Timed::Commit(kind) => {
+                kept_base
+                    + 2 * KeptFor::ALL.len()
+                    + CommitKind::ALL.iter().position(|k| *k == kind).unwrap()
+            }
         }
     }
 }
 
-const SLOTS: usize = 2 * Holder::ALL.len() + 2 * MergePhase::ALL.len() + 6 + 2 * KeptFor::ALL.len();
+const SLOTS: usize = 2 * Holder::ALL.len()
+    + 2 * MergePhase::ALL.len()
+    + 6
+    + 2 * KeptFor::ALL.len()
+    + CommitKind::ALL.len();
 
 /// The bucket bounds, in seconds: a millisecond, and twice as long each
 /// time, to 2,097 seconds, about 35 minutes. Past the last is counted only
