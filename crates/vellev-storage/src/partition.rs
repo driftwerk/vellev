@@ -3691,11 +3691,14 @@ impl Writer {
         // Counted by what ended it, once it has its turn: a stop too late
         // to end it, as one past loading back, hides nothing of what did.
         let mut asked_again = false;
+        let epoch = self.epoch();
         let ended = loop {
             let Some(build) = self.merge_turn(&stopping, flush_due, bytes).await? else {
                 // One that had a turn is counted by what ended it.
                 if asked_again {
-                    let restoring = self.restoring.load(Ordering::SeqCst);
+                    // Under way first, as in `merged_in_turn`: one that has
+                    // ended moved the epoch before it cleared this.
+                    let restoring = self.restoring.load(Ordering::SeqCst) || self.stale(epoch);
                     self.timings
                         .ended(match (restoring, stopping.is_stopped()) {
                             (true, _) => MergeEnd::Stale,
@@ -4232,7 +4235,8 @@ impl Writer {
 
     /// A merge's turn among the node's merge builds: `None` if the merge is
     /// stopped first, or a flush falls due while it waits for one, or the
-    /// writer is restoring, when the merge would only be dropped. It plans
+    /// writer is restoring as it is asked for or, under an allowance, begins
+    /// to as it waits, when the merge would only be dropped. It plans
     /// with the turn and no lock, so a flush, a clean or a restore holding
     /// the building lock costs it neither the turn nor an idle one: the
     /// plan is one read of the state, as it was under the lock.
