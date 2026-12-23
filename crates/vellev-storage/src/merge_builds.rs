@@ -826,7 +826,7 @@ enum Granted {
 
 impl Reservation {
     /// A place at the back of `builds`' queue.
-    fn new(builds: &Arc<MergeBuilds>, bytes: usize) -> Self {
+    pub(crate) fn new(builds: &Arc<MergeBuilds>, bytes: usize) -> Self {
         let kept = Arc::new(Kept::default());
         let parked = *lock(&builds.parked_at_most);
         let granted = kept.clone();

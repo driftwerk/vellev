@@ -5781,6 +5781,34 @@ mod tests {
         build_at_most: usize::MAX,
     };
 
+    /// A spare gives up the place or turn kept for the next merge, begins
+    /// no rows pass, and ends with a use; and a merge stopped already is not
+    /// spared for.
+    #[tokio::test]
+    async fn a_spare_keeps_no_place_begins_no_pass_and_is_not_for_a_stopped_merge() {
+        let writer = writer().await;
+        let kept = || Reservation::new(&writer.merge_builds, 0);
+        *lock(&writer.merge_place) = Some(kept());
+        writer.spare_merges();
+        assert!(lock(&writer.merge_place).is_none(), "spared, a place kept");
+        assert!(writer.rows_passing().is_none(), "a pass began");
+
+        *lock(&writer.merge_place) = Some(kept());
+        assert_eq!(writer.merge().await.unwrap(), None);
+        assert!(lock(&writer.merge_place).is_none(), "refused, a place kept");
+        assert_eq!(writer.merges_refused(), 1);
+        writer.unspare_merges();
+        assert!(writer.rows_passing().is_some(), "spared still");
+
+        let stop = Stop::default();
+        stop.stop();
+        *lock(&writer.merge_stop) = Some(stop);
+        writer.merge_planned_mark.store(true, Ordering::SeqCst);
+        let ended = writer.end_merges_unless_held();
+        assert_eq!(ended, MergesEnded::Ended { stopped: false });
+        assert!(!writer.merges_spared());
+    }
+
     /// The hard line's stop (node memory note, §2.7): only the planned
     /// merge it names, short of loading back and not stopped already; and
     /// a rows pass under way leaves the writer merging, its merge stopped.

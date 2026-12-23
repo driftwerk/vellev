@@ -463,7 +463,9 @@ answered 403.
 A node lets go of a tenant nobody has used for `VELLEV_TENANT_IDLE_SECS`
 (15 minutes), flushing it first, so any node can take it. `VELLEV_MEMORY_MB`
 bounds what the tenants a node holds may take in memory together; past it
-the least recently used are let go. It counts what the tenants hold at rest,
+the least recently used are let go. A tenant whose merge is under way is
+kept until the merge ends, and at most 15 minutes, so the node can hold more
+than that meanwhile. It counts what the tenants hold at rest,
 not what a flush or merge copies while it runs, and with one tenant there is
 nothing to let go.
 

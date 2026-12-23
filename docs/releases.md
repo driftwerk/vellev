@@ -540,12 +540,7 @@ A node of an earlier release does not know the flag and exits with status
   it. Counted in `vellev_hard_line_stops_total`, among
   `vellev_merges_stopped_total{reason="let_go"}`, and the tenants in
   `vellev_tenants_let_go_total{reason="hard_line"}`.
-- **`vellev_merges_stopped_for_budget_total` counts each merge once, and
-  none a stop came too late for**, where it counted one for every sweep
-  that found a merge stopped still under way, and for stops that let the
-  merge commit. It reads lower than before for the same load, so compare
-  neither its rate nor a bench's `stopped_for_budget` across the change.
-  `vellev_merges_stopped_total{reason}` is new: merges stopped or cut off
+- **`vellev_merges_stopped_total{reason}` is new: merges stopped or cut off
   as a hold on a tenant is lost, each once, by why.
 - **A large segment is no longer merged with a few small ones.** Segments
   are merged together only where the largest of them holds no more live rows than the
@@ -597,7 +592,9 @@ A node of an earlier release does not know the flag and exits with status
     `vellev_sweep_tenants_kept_total`.
   - *Flushes.* A tenant taken out has its building lock from then on,
     with the flush before letting go made under it, so nothing comes in
-    between and whatever queued for the lock ends with the hold. A sweep's
+    between and whatever queued for the lock ends with the hold. (One kept
+    for a merge as long as it is kept at the most is taken though the lock
+    is busy, and is not flushed.) A sweep's
     tenants go together, two flushing at a time, with 30 s for all those
     flushes. A flush cut once its checkpoint was adopted went through, and
     is not skipped. `vellev_let_go_flushes_skipped_total` is new and counts

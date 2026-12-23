@@ -331,6 +331,29 @@ async fn a_stop_waits_for_a_stopped_build_still_running_unless_memory_climbs() {
     node.merge_builds().hold(None);
 }
 
+/// The line takes a tenant a sweep spared, and counts it as ending its
+/// spare.
+#[tokio::test]
+async fn the_line_ends_a_spare() {
+    let measure = Arc::new(Measure::default());
+    let node = node_with(HeldPuts::new(), &measure, Duration::ZERO, |settings| {
+        settings.memory = Some(1);
+    });
+    node.merge_builds().hold(Some(Holding::UntilStopped));
+    four_flushes(&node, "spared").await;
+    until(30, "the merge never came to build", || {
+        node.merge_builds().held() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    node.sweep_now().await;
+    assert!(node.tenants_spared_bytes() > 0, "not spared");
+    measure.says(OVER);
+    assert!(node.check_hard_line());
+    assert_eq!(node.let_go_spares().line, 1);
+    assert_eq!(node.tenants_spared_bytes(), 0);
+}
+
 /// A tenant let go at the line is left for the next caller: its lease given
 /// up, before a shutdown that follows returns, and the rows it had not
 /// flushed replayed.

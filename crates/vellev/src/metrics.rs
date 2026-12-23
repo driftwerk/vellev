@@ -630,7 +630,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     let counter = ConstCounter::new(0u64);
     let mut family = encoder.encode_descriptor(
         "merges_ended",
-        "Merges that had a turn among the node's merge builds, by how they ended: committed; with nothing to merge once planned again; dropped as a restore came between or was under way (stale), as the run was not as planned (changed), or as a row it held live was missing from what was built (uncovered); stopped; skipped for want of room for its vectors on local disk (no_room); or failed",
+        "Merges that had a turn among the node's merge builds, by how they ended: committed; with nothing to merge once planned again, or refused as their tenant was being kept to be let go; dropped as a restore came between or was under way (stale), as the run was not as planned (changed), or as a row it held live was missing from what was built (uncovered); stopped; skipped for want of room for its vectors on local disk (no_room); or failed",
         None,
         counter.metric_type(),
     )?;
@@ -669,7 +669,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     let counter = ConstCounter::new(let_go.flushes_skipped);
     counter.encode(encoder.encode_descriptor(
         "let_go_flushes_skipped",
-        "Let-go flushes not made or not known to have landed: cut or not reached by the sweep's deadline, cut in the commit, or with the writer already closed; and every flush not made as the hard line let a tenant go. Their rows replay unless that commit landed",
+        "Let-go flushes not made or not known to have landed: cut or not reached by the sweep's deadline, cut in the commit, or with the writer already closed; and every flush not made as the hard line let a tenant go, or as one kept too long was taken with its building lock busy. Their rows replay unless that commit landed",
         None,
         counter.metric_type(),
     )?)?;
@@ -1045,7 +1045,7 @@ impl Collector for Counted {
         let counter = ConstCounter::new(0u64);
         let mut family = encoder.encode_descriptor(
             "let_go_spares",
-            "Tenants sweeps kept for a merge or a busy building lock, by how that ended: let go once the merge had ended (merge_ended), kept on as it was used or the node was back within its budget (used), taken as it was kept too long (bound), or taken at the hard line on measured memory (line)",
+            "Tenants sweeps kept for a merge or a busy building lock, by how that ended: let go once no merge held it (merge_ended), kept on as it was used or the node was back within its budget (used), taken as it was kept too long (bound), or taken at the hard line on measured memory (line)",
             None,
             counter.metric_type(),
         )?;
@@ -1061,7 +1061,7 @@ impl Collector for Counted {
         let gauge = ConstGauge::new(i64::try_from(spared).unwrap_or(i64::MAX));
         gauge.encode(encoder.encode_descriptor(
             "tenants_spared_bytes",
-            "About how many bytes the tenants sweeps are keeping for their merges hold",
+            "About how many bytes the tenants sweeps are keeping for a merge or a busy building lock hold",
             None,
             gauge.metric_type(),
         )?)?;
