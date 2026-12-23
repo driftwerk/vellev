@@ -117,6 +117,46 @@ What follows for operators:
   safe. A client that keeps retrying a restore that keeps failing leaves a
   tenant's worth of such copies each time.
 
+## A restore drill
+
+A backup nobody has restored from is a hope. Run this against a copy of
+the cluster with its own coordinator database and tenant store, never the
+live one, and never with the live backup store opened for writes: give the
+drill cluster the live backup bucket read-only, or a copy of it. The test
+`the_restore_drill_brings_a_tenant_back_whole_into_a_cluster_that_has_nothing`
+(`crates/vellev/tests/backups.rs`) runs these steps on made-up data.
+
+Every command is `vellev backup --node <url> --key <admin key> --tenant
+<tenant> ...`.
+
+1. **Pick the backup.** `list` on the drill cluster shows the backups kept
+   under the tenant's name, each with its id, when it was taken and the
+   position it was taken at. Write down the tenant's count of objects, and
+   a few object ids from both old and recent writes, on the live cluster
+   at about that moment (a live tenant moves on, so compare with the counts
+   the backup was taken at, not now).
+2. **Adopt it** into the drill cluster, which has nothing of the tenant:
+   `restore --adopt <backup id>`. Its keys are not carried unless you add
+   `--with-keys`; a drill needs none. The answer names the position it
+   came from, which must be the one the backup was taken at.
+3. **Compare.** The drill cluster's `count` equals the written-down count;
+   the ids you picked, from the part flushed to segments and from the
+   part that was still in the log, read back with their properties; a
+   listing and a search of the collection answer as the live ones did.
+4. **Write to it.** One write of its own lands and is counted. A restored
+   tenant that reads but takes no writes is not restored.
+5. **Time it** from step 2 to step 4, and set it against the restore
+   headroom above ("Head-room for a restore"): that is how long a tenant
+   of that size is out of service in a real restore.
+6. **Throw the drill cluster away.** If its coordinator database was
+   restored from a dump of the live one, `vellev coordinator renew-era`
+   comes before any node is started on it (see "Collection identities,
+   restores and the coordinator's database").
+
+A backup that lacks a file is refused with a `conflict` naming it (see
+"Restoring from a backup"); that is the drill finding a broken backup, which
+is what it is for. Run it with a recent backup of the largest tenant first.
+
 ## Alerting on backups
 
 A backup that has not been made is found by `vellev_backups_overdue`, not
