@@ -13310,7 +13310,7 @@ async fn tenants_backed_up_every_fifteen_minutes_are_backed_up_about_every_fifte
 /// DW-1085: a pass over the tenants that made a backup is not forgotten by
 /// the passes that follow it, which find nothing due and take no time: an
 /// alert on how long a pass takes has the ten minutes it had when the node
-/// looked every ten, whatever the interval.
+/// looked every ten, whatever the interval. The last pass is as it was.
 #[tokio::test(start_paused = true)]
 async fn how_long_a_pass_that_made_a_backup_took_is_told_for_ten_minutes_though_passes_that_follow_it_take_none(
 ) {
@@ -13324,25 +13324,33 @@ async fn how_long_a_pass_that_made_a_backup_took_is_told_for_ten_minutes_though_
     });
     node.create_tenant(&tenant("acme")).await.unwrap();
     noted(&node, 1, "fox").await;
+    assert_eq!(node.backup_report().longest_recent_pass, None);
 
     node.back_up_due().await.unwrap();
     let busy = node.backup_report();
-    assert!(busy.last_pass >= Some(Duration::from_secs(20)), "{busy:?}");
-    assert!(busy.longest_backup.is_some(), "{busy:?}");
+    let took = busy.last_pass.unwrap();
+    assert!(took >= Duration::from_secs(20), "{busy:?}");
+    assert_eq!(busy.longest_recent_pass, Some(took), "{busy:?}");
 
     // Passes after it, a look at a time, find nothing due.
     for _ in 0..5 {
         tokio::time::sleep(Duration::from_secs(90)).await;
         node.back_up_due().await.unwrap();
         let report = node.backup_report();
-        assert_eq!(report.last_pass, busy.last_pass, "within ten minutes");
-        assert_eq!(report.longest_backup, busy.longest_backup);
+        assert!(
+            report.last_pass < Some(Duration::from_secs(1)),
+            "{report:?}"
+        );
+        assert_eq!(report.longest_backup, None, "as it was: {report:?}");
+        assert_eq!(report.longest_recent_pass, Some(took), "within ten minutes");
     }
 
-    // Past ten minutes it is the last that is told, as it was.
+    // Past ten minutes it is forgotten.
     tokio::time::sleep(Duration::from_secs(300)).await;
     node.back_up_due().await.unwrap();
     let later = node.backup_report();
-    assert!(later.last_pass < Some(Duration::from_secs(1)), "{later:?}");
-    assert_eq!(later.longest_backup, None, "{later:?}");
+    assert!(
+        later.longest_recent_pass < Some(Duration::from_secs(1)),
+        "{later:?}"
+    );
 }

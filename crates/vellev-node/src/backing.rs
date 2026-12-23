@@ -187,13 +187,15 @@ pub struct BackupReport {
     /// was last read and the time since added: of every tenant of the
     /// cluster, not only those this node serves. `None` before it is read.
     pub ages: Option<BackupAges>,
-    /// How long the longest pass of the node over its tenants of the last
-    /// ten minutes took (the last, if none ended in them): a pass that
-    /// found nothing due takes next to none, and does not hide one that
-    /// did not.
+    /// How long the last pass of the node over its tenants took.
     pub last_pass: Option<Duration>,
-    /// How long the longest backup of those passes took, if any made one.
+    /// How long the longest backup of that pass took, if it made any.
     pub longest_backup: Option<Duration>,
+    /// How long the longest pass of the last ten minutes took (the last,
+    /// if none ended in them): a pass that finds nothing due takes next to
+    /// no time, and the node looks as often as every 30 seconds, so the
+    /// last pass says little of one that was slow.
+    pub longest_recent_pass: Option<Duration>,
     /// How many backups have failed since the node started, by
     /// [`BackupStage`], in the order of [`BackupStage::ALL`].
     pub failed: [u64; BackupStage::ALL.len()],
@@ -233,23 +235,18 @@ impl Stats {
                     .collect(),
             }
         });
-        // The longest pass of those lately, not the last only: the passes
-        // after a slow one find nothing due and take no time at all.
-        let lately = || {
-            seen.passes
-                .iter()
-                .filter(|(at, ..)| at.elapsed() <= PASSES_TOLD_FOR)
-        };
-        let last = seen.passes.back();
-        let last_pass = lately()
-            .map(|(_, took, _)| *took)
+        let longest_recent_pass = seen
+            .passes
+            .iter()
+            .filter(|(at, _)| at.elapsed() <= PASSES_TOLD_FOR)
+            .map(|(_, took)| *took)
             .max()
-            .or(last.map(|(_, took, _)| *took));
-        let longest_backup = lately().filter_map(|(_, _, longest)| *longest).max();
+            .or(seen.passes.back().map(|(_, took)| *took));
         BackupReport {
             ages,
-            last_pass,
-            longest_backup,
+            last_pass: seen.last_pass,
+            longest_backup: seen.longest_backup,
+            longest_recent_pass,
             failed: std::array::from_fn(|n| self.failed[n].load(Ordering::Relaxed)),
         }
     }
@@ -265,14 +262,16 @@ impl Stats {
 
     fn pass_took(&self, took: Duration) {
         let mut seen = self.seen.lock().expect("backup stats lock");
-        let (now, longest) = (tokio::time::Instant::now(), seen.longest_now);
-        seen.passes.push_back((now, took, longest));
+        seen.last_pass = Some(took);
+        seen.longest_backup = seen.longest_now;
+        let now = tokio::time::Instant::now();
+        seen.passes.push_back((now, took));
         // Those older than the time they are told for go, bar the last.
         while seen.passes.len() > 1
             && seen
                 .passes
                 .front()
-                .is_some_and(|(at, ..)| now.duration_since(*at) > PASSES_TOLD_FOR)
+                .is_some_and(|(at, _)| now.duration_since(*at) > PASSES_TOLD_FOR)
         {
             seen.passes.pop_front();
         }
@@ -287,9 +286,11 @@ impl Stats {
 #[derive(Debug, Default)]
 struct Seen {
     ages: Option<(BackupAges, tokio::time::Instant)>,
-    /// How long each pass took and the longest backup in it, with when it
-    /// ended, the last few minutes of them.
-    passes: std::collections::VecDeque<(tokio::time::Instant, Duration, Option<Duration>)>,
+    last_pass: Option<Duration>,
+    longest_backup: Option<Duration>,
+    /// How long each pass took, with when it ended, of the last few
+    /// minutes.
+    passes: std::collections::VecDeque<(tokio::time::Instant, Duration)>,
     /// The longest backup of the pass under way.
     longest_now: Option<Duration>,
 }

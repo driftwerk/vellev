@@ -220,12 +220,14 @@ the infra repo, which owns the alerts, and the numbers they stand on:
 - **Failing.** `increase(vellev_backup_failures_total[1h]) > 0` is a
   warning, not a page: `claim` is the coordinator, `backup` is the backup
   store or a tenant's own, `prune` leaves old backups and costs only space.
-- **Slow.** `vellev_backup_pass_seconds` over half of
+- **Slow.** `vellev_backup_pass_longest_recent_seconds` over half of
   `VELLEV_BACKUP_EVERY_SECS` means tenants are no longer backed up as often
   as that: the pass is behind, and backups it makes late are made later
-  still. It is the longest pass of the last ten minutes, as a node looks
-  more often than that where tenants are backed up often (below), and the
-  passes after a slow one find nothing due and take next to no time. `vellev_backup_longest_seconds` says whether it is one tenant. A
+  still. Alert on it, not on `vellev_backup_pass_seconds`, which is the last
+  pass only: a node looks as often as every 30 seconds where tenants are
+  backed up often (below), and a pass that finds nothing due takes next to
+  no time and overwrites it. The one named is the longest of the last ten
+  minutes. `vellev_backup_longest_seconds` says whether it is one tenant. A
   backup claim is held for `VELLEV_BACKUP_CLAIM_SECS`, which must be less
   than the interval (`VELLEV_BACKUP_CLAIM_SECS=660` is to ship in the same
   deploy as `VELLEV_BACKUP_EVERY_SECS=900`).
