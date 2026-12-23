@@ -60,21 +60,29 @@ impl Gate {
     }
 
     /// Hold grants to `allowance` bytes from now on.
-    pub(crate) fn allow(&self, _allowance: usize) {}
+    pub(crate) fn allow(&self, allowance: usize) {
+        self.change(|state| state.allowance = allowance);
+    }
 
     /// Ask for a turn with `bytes`, or with the whole allowance if it is
     /// less.
-    pub(crate) fn ask(&self, _bytes: usize) -> Ask {
-        let (_, told) = oneshot::channel();
+    pub(crate) fn ask(&self, bytes: usize) -> Ask {
+        let (tell, told) = oneshot::channel();
+        let number = self.change(|state| {
+            state.numbered += 1;
+            state.queue.push_back((state.numbered, bytes, tell));
+            state.numbered
+        });
         Ask {
             gate: self.clone(),
-            number: 0,
+            number,
             told,
         }
     }
 
     /// Hold `bytes` with no turn, however much is held already.
     pub(crate) fn charge(&self, bytes: usize) -> Charge {
+        self.change(|state| state.taken = state.taken.saturating_add(bytes));
         Charge {
             gate: self.clone(),
             bytes,
@@ -83,25 +91,109 @@ impl Gate {
 
     /// How many turns are free.
     pub(crate) fn free(&self) -> usize {
-        0
+        self.state().free
     }
 
     /// The bytes granted and charged.
     pub(crate) fn taken(&self) -> usize {
-        0
+        self.state().taken
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Change the state as `change` does, then grant what now can be, from
+    /// the head of the queue.
+    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        let mut state = self.state();
+        let changed = change(&mut state);
+        // Turns no one is left to take, given up once the lock is.
+        let mut untaken = Vec::new();
+        while let Some(&(_, asked, _)) = state.queue.front() {
+            let bytes = asked.min(state.allowance);
+            if state.free == 0 || !state.fits(bytes) {
+                break;
+            }
+            let Some((_, _, tell)) = state.queue.pop_front() else {
+                break;
+            };
+            state.free -= 1;
+            state.taken = state.taken.saturating_add(bytes);
+            let gate = self.clone();
+            if let Err(permit) = tell.send(Permit { gate, bytes }) {
+                untaken.push(permit);
+            }
+        }
+        drop(state);
+        drop(untaken);
+        changed
+    }
+}
+
+impl State {
+    /// Whether `bytes` more are within the allowance.
+    fn fits(&self, bytes: usize) -> bool {
+        self.allowance == usize::MAX || self.taken.saturating_add(bytes) <= self.allowance
     }
 }
 
 impl Permit {
     /// Hold `bytes` from now on if that is less than it holds, or if the
     /// more of it fits now; whether it does hold as much.
-    pub(crate) fn resize(&mut self, _bytes: usize) -> bool {
-        false
+    pub(crate) fn resize(&mut self, bytes: usize) -> bool {
+        let held = self.bytes;
+        let resized = self.gate.change(|state| {
+            let bytes = bytes.min(state.allowance);
+            let more = bytes.saturating_sub(held);
+            if more > 0 && !state.fits(more) {
+                return None;
+            }
+            state.taken = state.taken.saturating_sub(held).saturating_add(bytes);
+            Some(bytes)
+        });
+        match resized {
+            Some(bytes) => self.bytes = bytes,
+            None => return false,
+        }
+        true
     }
 
     /// Give the turn back, and go on holding `bytes`.
     pub(crate) fn give_back(self, bytes: usize) -> Charge {
-        self.gate.charge(bytes)
+        // Charged before the turn goes, so that nothing is granted between.
+        let kept = self.gate.charge(bytes);
+        drop(self);
+        kept
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let bytes = self.bytes;
+        self.gate.change(|state| {
+            state.free += 1;
+            state.taken = state.taken.saturating_sub(bytes);
+        });
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        let bytes = self.bytes;
+        self.gate
+            .change(|state| state.taken = state.taken.saturating_sub(bytes));
+    }
+}
+
+impl Drop for Ask {
+    fn drop(&mut self) {
+        let number = self.number;
+        // A turn already sent goes as `told` does, after this.
+        self.gate
+            .change(|state| state.queue.retain(|(other, ..)| *other != number));
     }
 }
 
@@ -111,6 +203,7 @@ impl Future for Ask {
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Permit> {
         match Pin::new(&mut self.told).poll(context) {
             Poll::Ready(Ok(permit)) => Poll::Ready(permit),
+            // The gate keeps the sender until it sends.
             _ => Poll::Pending,
         }
     }

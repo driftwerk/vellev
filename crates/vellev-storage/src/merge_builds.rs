@@ -15,11 +15,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vellev_index::pool::Passes;
 use vellev_index::stop::Stop;
 
 use crate::coordinator::PartitionKey;
+use crate::gate::{Ask, Charge, Gate, Permit};
 use crate::stopping::{MergeStage, Stopping};
 use crate::Result;
 
@@ -162,7 +162,7 @@ const OVER_PLAN: f64 = 2.6;
 /// one of its own.
 #[derive(Debug)]
 pub struct MergeBuilds {
-    turns: Arc<Semaphore>,
+    turns: Gate,
     /// Each build under way, from its turn to the end of the last work
     /// that holds what it gathered or built.
     under_way: Mutex<Vec<Arc<Reckoned>>>,
@@ -341,7 +341,7 @@ impl MergeBuilds {
     fn made(at_once: usize, pools: Vec<Arc<rayon::ThreadPool>>) -> Arc<Self> {
         assert!(at_once >= 1, "merges are built at least one at a time");
         Arc::new(Self {
-            turns: Arc::new(Semaphore::new(at_once)),
+            turns: Gate::new(at_once),
             under_way: Mutex::default(),
             holding: Mutex::default(),
             let_go: Condvar::new(),
@@ -445,7 +445,19 @@ impl MergeBuilds {
     /// How many turns are free. For tests.
     #[doc(hidden)]
     pub fn turns_free(&self) -> usize {
-        self.turns.available_permits()
+        self.turns.free()
+    }
+
+    /// Hold the builds' grants, with what else is charged, to `allowance`
+    /// bytes from now on: each build takes its bytes with its turn.
+    pub fn allow(&self, allowance: usize) {
+        self.turns.allow(allowance);
+    }
+
+    /// The bytes granted to builds and charged. For tests.
+    #[doc(hidden)]
+    pub fn bytes_taken(&self) -> usize {
+        self.turns.taken()
     }
 
     /// Hold each merge's build from now on as `holding` says, or none, and
@@ -548,7 +560,7 @@ impl MergeBuilds {
     /// place once it has looked for a restore under way, as it takes its
     /// turn and building lock, so a test that counts one more place than it
     /// made knows a merge is past that look. Each is counted from when it is
-    /// made until its turn is had, the turns are closed, or its place goes:
+    /// made until its turn is had, or its place goes:
     /// one granted at once is counted for the moment its task takes to
     /// acquire the turn, and one a merge keeps as it gives way to a flush
     /// is counted as it waits. For tests that order what they do on a merge
@@ -668,7 +680,7 @@ impl MergeBuilds {
     }
 
     /// A turn to build the merge of `key`'s partition that `stopping`
-    /// stops, once one is free; `None` if the merge is stopped first, or
+    /// stops, with `bytes` of the allowance, once both are free; `None` if the merge is stopped first, or
     /// `flush_due` says its writer's flush is due first, when it never
     /// builds. Its place among those waiting is kept in `kept` should it
     /// give way to a flush: the turn that comes to it meanwhile waits there
@@ -680,9 +692,11 @@ impl MergeBuilds {
         stopping: &Stopping,
         flush_due: &(dyn Fn() -> bool + Sync),
         kept: &Mutex<Option<Reservation>>,
+        bytes: usize,
     ) -> Result<Option<MergeBuild>> {
         let turn = loop {
-            let reservation = lock(kept).take().unwrap_or_else(|| Reservation::new(self));
+            let reservation = lock(kept).take();
+            let reservation = reservation.unwrap_or_else(|| Reservation::new(self, bytes));
             let flush_first = async {
                 while !flush_due() {
                     tokio::time::sleep(ASKS_EVERY).await;
@@ -721,7 +735,7 @@ impl MergeBuilds {
         self: &Arc<Self>,
         key: &PartitionKey,
         stopping: &Stopping,
-        turn: OwnedSemaphorePermit,
+        turn: Permit,
     ) -> MergeBuild {
         let reckoned = Arc::new(Reckoned {
             key: key.clone(),
@@ -742,6 +756,7 @@ impl MergeBuilds {
                 number: self.numbered.fetch_add(1, Ordering::SeqCst),
             },
             turn: Mutex::new(Some(turn)),
+            kept: Mutex::default(),
         }
     }
 }
@@ -775,37 +790,24 @@ struct Kept {
     counted: Mutex<Option<Place>>,
 }
 
-struct Acquiring(
-    std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError>,
-                > + Send,
-        >,
-    >,
-);
-
-impl std::fmt::Debug for Acquiring {
-    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        to.write_str("Acquiring")
-    }
-}
+#[derive(Debug)]
+struct Acquiring(Ask);
 
 #[derive(Debug, Default)]
 enum Granted {
     #[default]
     Asking,
-    Turn(OwnedSemaphorePermit),
+    Turn(Permit),
     Gone,
 }
 
 impl Reservation {
     /// A place at the back of `builds`' queue.
-    fn new(builds: &Arc<MergeBuilds>) -> Self {
+    fn new(builds: &Arc<MergeBuilds>, bytes: usize) -> Self {
         let kept = Arc::new(Kept::default());
         let parked = *lock(&builds.parked_at_most);
         let granted = kept.clone();
-        *lock(&kept.acquiring) = Some(Acquiring(Box::pin(builds.turns.clone().acquire_owned())));
+        *lock(&kept.acquiring) = Some(Acquiring(builds.turns.ask(bytes)));
         *lock(&kept.counted) = Some(Place::counted(&builds.queued));
         let asking = tokio::spawn(async move {
             // Polled with the wait's lock held, and the turn put where it is
@@ -816,14 +818,11 @@ impl Reservation {
                 let Some(waiting) = acquiring.as_mut() else {
                     return std::task::Poll::Ready(false);
                 };
-                match waiting.0.as_mut().poll(cx) {
+                match std::future::Future::poll(std::pin::Pin::new(&mut waiting.0), cx) {
                     std::task::Poll::Pending => std::task::Poll::Pending,
-                    std::task::Poll::Ready(acquired) => {
+                    std::task::Poll::Ready(turn) => {
                         *acquiring = None;
-                        *lock(&granted.turn) = match acquired {
-                            Ok(turn) => Granted::Turn(turn),
-                            Err(_) => Granted::Gone,
-                        };
+                        *lock(&granted.turn) = Granted::Turn(turn);
                         lock(&granted.counted).take();
                         std::task::Poll::Ready(true)
                     }
@@ -847,7 +846,7 @@ impl Reservation {
     }
 
     /// The turn, once granted; `None` if it was let go first.
-    async fn granted(&self) -> Option<OwnedSemaphorePermit> {
+    async fn granted(&self) -> Option<Permit> {
         loop {
             {
                 let mut turn = lock(&self.kept.turn);
@@ -882,7 +881,7 @@ impl Drop for Reservation {
 }
 
 /// A place in the queue for a turn, counted from when it is made until its
-/// turn is had, the turns are closed, or the task asking for it is aborted.
+/// turn is had, or the task asking for it is aborted.
 #[derive(Debug)]
 struct Place(Arc<AtomicUsize>);
 
@@ -908,7 +907,9 @@ impl Drop for Place {
 #[derive(Debug)]
 pub(crate) struct MergeBuild {
     counted: Counted,
-    turn: Mutex<Option<OwnedSemaphorePermit>>,
+    turn: Mutex<Option<Permit>>,
+    /// What it goes on holding of the allowance, its turn given back.
+    kept: Mutex<Option<Charge>>,
 }
 
 impl MergeBuild {
@@ -956,7 +957,17 @@ impl MergeBuild {
         reckoned.turn_given_back.store(true, Ordering::SeqCst);
         // The slot first, as ever: so that every turn finds one.
         self.counted.slot_back();
-        lock(&self.turn).take();
+        if let Some(turn) = lock(&self.turn).take() {
+            *lock(&self.kept) = Some(turn.give_back(holding));
+        }
+    }
+
+    /// Hold `bytes` of the allowance from now on: less at once, more only if
+    /// it fits now. Whether it does hold them.
+    pub(crate) fn resize(&self, bytes: usize) -> bool {
+        lock(&self.turn)
+            .as_mut()
+            .is_none_or(|turn| turn.resize(bytes))
     }
 
     /// This merge's number, as it took its turn.
@@ -1183,7 +1194,7 @@ impl Counted {
             #[cfg(test)]
             self.builds
                 .turns_free_at_slot
-                .store(self.builds.turns.available_permits(), Ordering::SeqCst);
+                .store(self.builds.turns.free(), Ordering::SeqCst);
         }
     }
 }
@@ -1242,7 +1253,7 @@ mod nesting {
             partition: PartitionNumber::DEFAULT,
         };
         let (kept, stopping) = (Mutex::new(None), Stopping::never());
-        let turn = builds.turn(&key, &stopping, &|| false, &kept);
+        let turn = builds.turn(&key, &stopping, &|| false, &kept, 0);
         turn.await.unwrap().expect("a turn free")
     }
 
@@ -1306,12 +1317,12 @@ mod nesting {
         let builds = MergeBuilds::new(1);
         let held = turn_of(&builds, "one").await;
         assert_eq!(builds.asking(), 0, "a turn had at once is not asked for");
-        let waiting = Reservation::new(&builds);
+        let waiting = Reservation::new(&builds, 0);
         assert_eq!(builds.asking(), 1);
         drop(held);
         let granted = waiting.granted().await.expect("the turn let go");
         assert_eq!(builds.asking(), 0, "counted once it has its turn");
-        let gone = Reservation::new(&builds);
+        let gone = Reservation::new(&builds, 0);
         assert_eq!(builds.asking(), 1);
         drop(gone);
         let counted_out = async {
@@ -1377,7 +1388,7 @@ mod giving_back {
     #[tokio::test]
     async fn a_reservation_dropped_with_its_turn_granted_gives_it_back_at_once() {
         let builds = MergeBuilds::new(1);
-        let reservation = Reservation::new(&builds);
+        let reservation = Reservation::new(&builds, 0);
         until("the turn was never granted", || builds.turns_free() == 0).await;
         until("the place was never given up", || builds.asking() == 0).await;
         drop(reservation);
@@ -1390,8 +1401,8 @@ mod giving_back {
     #[tokio::test]
     async fn a_reservation_dropped_as_a_turn_is_handed_to_it_gives_it_back_at_once() {
         let builds = MergeBuilds::new(1);
-        let holder = builds.turns.clone().acquire_owned().await.unwrap();
-        let reservation = Reservation::new(&builds);
+        let holder = builds.turns.ask(0).await;
+        let reservation = Reservation::new(&builds, 0);
         until("the place was never asked for", || builds.asking() == 1).await;
         // Its task has run once and is queued for the turn.
         tokio::task::yield_now().await;
@@ -1406,8 +1417,8 @@ mod giving_back {
     #[tokio::test]
     async fn a_reservation_dropped_while_it_waits_leaves_no_place_behind() {
         let builds = MergeBuilds::new(1);
-        let holder = builds.turns.clone().acquire_owned().await.unwrap();
-        let reservation = Reservation::new(&builds);
+        let holder = builds.turns.ask(0).await;
+        let reservation = Reservation::new(&builds, 0);
         until("the place was never asked for", || builds.asking() == 1).await;
         // Its task has run once and is queued for the turn.
         tokio::task::yield_now().await;

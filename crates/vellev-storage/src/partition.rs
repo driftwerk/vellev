@@ -3610,7 +3610,7 @@ impl Writer {
         // held, with what the build is reckoned to hold, by every piece of
         // work that holds what the merge gathers or builds, and let go with
         // the last of them, not when the merge is dropped (§7.7).
-        let Some(build) = self.merge_turn(&stopping, flush_due).await? else {
+        let Some(build) = self.merge_turn(&stopping, flush_due, 0).await? else {
             return Ok(None);
         };
         // Counted by what ended it, once it has its turn: a stop too late
@@ -4095,6 +4095,7 @@ impl Writer {
         &self,
         stopping: &Stopping,
         flush_due: &(dyn Fn() -> bool + Sync),
+        bytes: usize,
     ) -> Result<Option<MergeBuild>> {
         if self.restoring.load(Ordering::SeqCst) {
             // Its place, or a turn kept for it, is given up too.
@@ -4104,7 +4105,13 @@ impl Writer {
         let asked_turn = Instant::now();
         let turn = self
             .merge_builds
-            .turn(&self.lease.key, stopping, flush_due, &self.merge_place)
+            .turn(
+                &self.lease.key,
+                stopping,
+                flush_due,
+                &self.merge_place,
+                bytes,
+            )
             .await?;
         if turn.is_some() {
             self.timed(Timed::Merge(MergePhase::Turn), asked_turn.elapsed());

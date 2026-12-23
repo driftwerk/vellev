@@ -1739,6 +1739,7 @@ fn failing_flushes() -> Arc<FailingFlushes> {
         ))),
         failing: AtomicUsize::new(0),
         holding: AtomicBool::new(false),
+        of_merging_only: AtomicBool::new(false),
         held: AtomicUsize::new(0),
         holding_listings: AtomicBool::new(false),
         listing: AtomicBool::new(false),
@@ -2106,6 +2107,8 @@ struct FailingFlushes {
     failing: AtomicUsize,
     /// Whether writes of flushed vectors wait until it is cleared.
     holding: AtomicBool,
+    /// Whether only those of tenant "merging" wait.
+    of_merging_only: AtomicBool,
     /// How many writes of flushed vectors have come to wait.
     held: AtomicUsize,
     /// Whether listings wait until it is cleared: as a clean, which holds
@@ -2135,6 +2138,7 @@ impl Blobs for FailingFlushes {
         if key.ends_with(".vectors")
             && !key.contains("-merged")
             && self.holding.load(Ordering::SeqCst)
+            && (!self.of_merging_only.load(Ordering::SeqCst) || key.contains("merging"))
         {
             self.held.fetch_add(1, Ordering::SeqCst);
             while self.holding.load(Ordering::SeqCst) {
@@ -2225,4 +2229,78 @@ async fn a_written_tenant_s_flushes_go_up_one_at_a_time() {
     node.sweeping();
     until(30, "the tenant was never let go", || node.resident() == 0).await;
     assert_eq!(store.most.load(Ordering::SeqCst), 1, "two flushes at once");
+}
+
+/// What a merge that gave its turn back holds stays against the allowance: a
+/// merge that does not fit beside it waits, its turn free and all, until it
+/// commits or there is room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_given_back_merges_bytes_hold_back_a_merge_that_does_not_fit() {
+    let store = failing_flushes();
+    let node = node_on(store.clone(), |settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    builds.allow(usize::MAX - 1);
+    let (_held, flushing) = a_commit_waiting(&node, &store).await;
+    let held = builds.bytes_taken();
+    assert!(held > 0, "nothing held against the allowance");
+    builds.allow(held + 1);
+    let taken = builds.turns_taken();
+    // Another tenant's flushes go up; the first's stays held.
+    store.of_merging_only.store(true, Ordering::SeqCst);
+    four_flushes(&node, "third").await;
+    until(10, "the third tenant's merge never queued", || {
+        builds.asking() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        builds.turns_taken(),
+        taken,
+        "it was built beside what is held"
+    );
+    assert_eq!(builds.turns_free(), MERGE_BUILDS);
+    builds.allow(usize::MAX - 1);
+    until(30, "it was never built", || builds.turns_taken() > taken).await;
+    store.holding.store(false, Ordering::SeqCst);
+    within(30, "the flush never ended", flushing)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// A build holds twice what its own plan comes to, whatever the plan it
+/// queued with came to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_holds_twice_its_own_plan_not_the_one_it_queued_with() {
+    let node = node(|settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+        settings.merge_builds = Some(1);
+    });
+    let builds = node.merge_builds().clone();
+    builds.allow(usize::MAX - 1);
+    builds.hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "first").await;
+    until(30, "the first merge never built", || builds.held() == 1).await;
+    four_flushes(&node, "second").await;
+    until(10, "the second never queued", || builds.asking() == 1).await;
+    // More than it queued with.
+    let second = node.tenant(&tenant("second")).await.unwrap();
+    for flush in 4..6 {
+        let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+        second.write(batch).await.unwrap();
+        until(30, "no flush", || second.read(State::unflushed) == 0).await;
+    }
+    builds.let_one_go();
+    until(30, "the second never built", || {
+        builds.turns_taken() == 2 && builds.held() == 1
+    })
+    .await;
+    let holds = builds.bytes_taken();
+    builds.hold(None);
+    until(30, "the second never ended", || builds.under_way() == 0).await;
+    assert_eq!(holds, 2 * builds.last_planned());
 }
