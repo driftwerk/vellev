@@ -1500,6 +1500,9 @@ pub struct Writer {
     /// A probe for what the next merge builds, if a test has set one.
     #[cfg(test)]
     built_probe: std::sync::Mutex<Option<Arc<state::Probe>>>,
+    /// The threads that have encoded a segment's index file, in order.
+    #[cfg(test)]
+    encoded_on: Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
     /// The stop of the merge under way, if one is: see
     /// [`Self::stop_merges`].
     merge_stop: Arc<std::sync::Mutex<Option<Stop>>>,
@@ -1935,6 +1938,8 @@ impl Writer {
             discarded_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             built_probe: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            encoded_on: Arc::default(),
             merge_stop: Arc::default(),
             merge_stop_at: std::sync::Mutex::new(None),
             merges_stopped: AtomicU64::new(0),
@@ -3327,6 +3332,10 @@ impl Writer {
             return Err(stopped());
         };
         let prepared = Self::prepared(names.meta(shape), built, self.writes())?;
+        #[cfg(test)]
+        if prepared.index.is_some() {
+            lock(&self.encoded_on).push(std::thread::current().id());
+        }
         staged.flushing = snapshot.share.clone();
         let uploaded = self
             .upload_stopping(&prepared, staged, stopping, None)
@@ -4132,6 +4141,8 @@ impl Writer {
         let mut staged = self.staging();
         let encoding = Instant::now();
         let merged = Self::prepared(names.meta(shape), built, self.writes());
+        #[cfg(test)]
+        lock(&self.encoded_on).push(std::thread::current().id());
         self.phase_ended(MergePhase::Encode, merged.is_ok(), encoding);
         let merged = merged?;
         #[cfg(test)]
@@ -6256,6 +6267,39 @@ mod tests {
             "dropped, not built"
         );
         assert_eq!(writer.merge_builds.over_plan(), 1);
+    }
+
+    /// A commit of rows enough that a segment of them has a clustered index.
+    fn indexable(from: u128) -> Vec<Mutation> {
+        (from..from + state::SHORTLIST_ABOVE as u128 + 100)
+            .map(|n| Mutation::Upsert {
+                collection: notes(),
+                id: ObjectId(uuid::Uuid::from_u128(n)),
+                properties: serde_json::Map::new(),
+                vector: Some(vec![(n % 97) as f32 + 1.0, (n % 89) as f32 + 1.0]),
+                only_if_version: None,
+            })
+            .collect()
+    }
+
+    /// A segment's clustered index is encoded off the async threads, as it
+    /// is flushed and as it is merged: encoding one of 300k rows held a
+    /// worker 0.2 to 0.6 s (node memory note, §2.9 item 6).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_segments_index_is_encoded_off_the_async_threads() {
+        let writer = writer().await.merging_with(Merging {
+            clustered_above: state::SHORTLIST_ABOVE,
+            ..MERGING
+        });
+        writer.commit(vec![create()]).await.unwrap();
+        for from in [0, 10_000] {
+            writer.commit(indexable(from)).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+        writer.merge().await.unwrap().expect("a merge");
+        let on = writer.encoded_on.lock().unwrap().clone();
+        assert_eq!(on.len(), 3, "two flushes and a merge: {on:?}");
+        assert!(!on.contains(&std::thread::current().id()), "{on:?}");
     }
 
     async fn writer() -> Writer {
