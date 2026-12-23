@@ -614,7 +614,11 @@ seconds, comma-separated: `86400:0,604800:3600,3024000:86400` keeps every
 backup for a day, then the oldest of each hour to a week, then the oldest of
 each day to 35 days, and none after. Off unless set, so an upgrade deletes
 nothing today's 35 days keeps; a tenant's newest backup, and its newest
-holding data, are kept whatever the tiers say. The claim hold
+holding data, are kept whatever the tiers say. `VELLEV_BACKUP_SHIPPING=true` (off unless set) also ships every commit of
+the tenants a node serves to the backup store as it is made, while every
+node registered runs protocol 2 or later; it never delays or fails a write,
+and `vellev_shipping_lag_seconds` says how far behind it is (see the
+runbook). The claim hold
 (`VELLEV_BACKUP_CLAIM_SECS`) must be shorter than `VELLEV_BACKUP_EVERY_SECS`:
 a node refuses to start otherwise, so a backup every 900 seconds needs the
 hold at 660 in the same deploy. One node

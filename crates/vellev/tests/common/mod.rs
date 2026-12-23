@@ -193,6 +193,24 @@ impl Cluster {
         served
     }
 
+    /// As [`Self::serve_started_backing_up_to`], and shipping each commit to
+    /// the same store as it is made.
+    pub async fn serve_started_shipping_to(&self, store: Arc<dyn Blobs>) -> Served {
+        let often = Duration::from_millis(20);
+        let served = self
+            .unstarted_with(&[], None, &[], |settings| Settings {
+                backups: Some(store),
+                backups_scheduled: false,
+                shipping: true,
+                ship_every: often,
+                ship_begin_every: often,
+                ..settings
+            })
+            .await;
+        served.app.start(served.node.clone());
+        served
+    }
+
     /// A node limited to `queries` a second for each tenant.
     pub async fn serve_limited(&self, queries: f64) -> Served {
         self.serve_limited_embedding_through(queries, &[]).await
