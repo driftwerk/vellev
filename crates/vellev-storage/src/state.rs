@@ -4761,6 +4761,79 @@ mod tests {
         );
     }
 
+    /// The rows that die share their values two by two, so no value of theirs
+    /// is one row's alone: they still go.
+    #[test]
+    fn deaths_of_values_that_dead_rows_share_take_them() {
+        let row = |n: u128| {
+            let tag = match n % 2 {
+                0 => format!("own{n}"),
+                _ => format!("pair{}{}", n / 4, "p".repeat(200)),
+            };
+            with_title(n, "a", &[tag])
+        };
+        left_after(4_000, row, |n| n % 2 == 1);
+    }
+
+    /// Rows of short words die beside rows of long ones: each takes its own
+    /// bytes with it, not an average row's.
+    #[test]
+    fn deaths_of_short_words_leave_the_long_ones_bytes() {
+        let row = |n: u128| {
+            let long = if n % 2 == 0 {
+                "l".repeat(200)
+            } else {
+                String::new()
+            };
+            let words: Vec<String> = (0..100).map(|at| format!("{long}{at}")).collect();
+            with_title(n, &words.join(" "), &[])
+        };
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..2_000).map(row).collect());
+        built.flush();
+        built.commit((1..2_000).step_by(2).map(|n| delete(0, n)).collect());
+        let mut left = Built::new(&[]);
+        left.commit(two_shapes(&[0]));
+        left.commit((0..2_000).step_by(2).map(row).collect());
+        left.flush();
+        let (got, want) = (reckoned_whole(&built.state), reckoned_whole(&left.state));
+        let crest = |of: &Reckoning| of.indexing - of.indexed;
+        assert!(crest(&got) >= 0.95 * crest(&want), "{got:?}, of {want:?}");
+    }
+
+    /// A dead row's tokens come off its own block's.
+    #[test]
+    fn a_dead_rows_tokens_come_off_its_own_block() {
+        let block = ROWS_IN_BLOCK as u128;
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..2 * block).map(|n| titled(0, n, 3)).collect());
+        built.flush();
+        built.commit((block..2 * block).map(|n| delete(0, n)).collect());
+        let segment = &built.state.segments[0];
+        let blocks = &segment.parts.walked.blocks;
+        assert_eq!(segment.gone.tokens, [0, blocks[1].tokens]);
+    }
+
+    /// What a segment keeps to reckon its merges by is memory it holds.
+    #[test]
+    fn a_segments_resident_counts_what_it_keeps_for_reckoning() {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..2_000).map(|n| titled(0, n, 3)).collect());
+        built.flush();
+        let segment = &built.state.segments[0];
+        let besides =
+            segment_bytes(&segment.file.rows, &segment.vectors) + indexes_bytes(&segment.indexes);
+        // A row, its holders and its bytes of one field, and its values.
+        assert!(
+            segment.resident >= besides + 2_000 * 24,
+            "{}",
+            segment.resident - besides
+        );
+    }
+
     /// A row's postings are its different words, not its words: rows of one
     /// word over and over leave little when they die.
     #[test]
