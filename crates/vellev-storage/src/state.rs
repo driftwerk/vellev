@@ -4524,24 +4524,34 @@ mod tests {
         left_after(1_000, row, |n| n % 2 == 0);
     }
 
-    /// A field's postings keep a row for each row that has it, whatever its
-    /// tokens: they go by the larger of the holders and the rows left.
+    /// A field keeps a row and a length for each row that has it, which go by
+    /// the rows left; its postings past those go by the holders left.
     #[test]
-    fn a_fields_postings_go_by_the_larger_of_its_holders_and_rows_left() {
+    fn a_fields_rows_go_by_rows_left_and_its_postings_by_holders_left() {
         let shape = FieldShape {
             holders: 100,
-            postings: 1_000,
+            postings: 1_800,
+            rows: (0..100).collect(),
             ..FieldShape::default()
         };
         for (holders, rows) in [(0.1, 0.9), (0.9, 0.1)] {
             let mut field = RunField::default();
             field.add(&shape, holders, rows);
             assert_eq!(
-                field.postings, 900.0,
+                field.postings,
+                800.0 * rows + 1_000.0 * holders,
                 "{holders} of holders, {rows} of rows"
             );
             assert_eq!(field.live_holders, 100.0 * holders);
         }
+    }
+
+    /// Long rows, most of a segment's, die and short ones stay: what is left
+    /// is reckoned as the short rows, not as a share of the long rows'.
+    #[test]
+    fn deaths_of_most_rows_that_hold_nearly_all_the_tokens_leave_little() {
+        let row = |n: u128| titled(0, n, if n < 2_000 { 400 } else { 1 });
+        left_after(3_000, row, |n| n < 2_000);
     }
 
     /// Codes, training and an index's file go by each collection's own live
