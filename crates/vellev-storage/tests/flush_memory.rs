@@ -1418,7 +1418,7 @@ const BACKLOG: usize = 200_000;
 
 /// The flushes the reckoning is held to: of the shapes the merges are (M3's
 /// R9), each held in memory whole, and one at the backlog.
-const FLUSHED: [Unflushed; 21] = [
+const FLUSHED: [Unflushed; 22] = [
     (FEWER, WIDE, Text::Short, 1, 0),
     (MORE, WIDE, Text::Short, 1, 0),
     (FEWER, NARROW, Text::Short, 1, 0),
@@ -1431,6 +1431,20 @@ const FLUSHED: [Unflushed; 21] = [
     (FEWER, NARROW, Text::Short, 1, FEWER / 2),
     // Few tokens in the dictionary, and many in the rows.
     (CHUNKED, NARROW, Text::Few, 1, 0),
+    // Long documents written together, whose tokens one chunk holds all of.
+    (
+        CHUNKED_MORE,
+        NARROW,
+        Text::Block {
+            from: CHUNKED_MORE - AT_ONCE,
+            to: CHUNKED_MORE,
+            words: 1_600,
+            short: true,
+            unfiltered: true,
+        },
+        1,
+        0,
+    ),
     (CHUNKED, NARROW, Text::Passage, 1, 0),
     (CHUNKED, WIDE, Text::Passage, 1, 0),
     (CHUNKED, NARROW, Text::Even, 1, 0),

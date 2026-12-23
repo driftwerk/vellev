@@ -1573,11 +1573,38 @@ fn row_bytes(Row { object, .. }: &Row) -> usize {
 
 /// What the memtable's rows come to, as [`row_sizes`] counts each and by
 /// their vectors' bytes: added to as each is applied, dead or not.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Sizes {
     copied: usize,
     encoded: usize,
     values: usize,
+    /// About how many bytes each [`ROWS_IN_BLOCK`] rows take tokenized, so
+    /// that a flush's reckoning can say which chunk they fall in.
+    tokens: Blocks,
+}
+
+/// Token bytes by block of rows, in row order.
+#[derive(Debug, Clone, Default)]
+struct Blocks(Vec<usize>);
+
+impl Blocks {
+    fn add(&mut self, row: usize, bytes: usize) {
+        let block = row / ROWS_IN_BLOCK;
+        if block >= self.0.len() {
+            self.0.resize(block + 1, 0);
+        }
+        self.0[block] += bytes;
+    }
+}
+
+/// About how many bytes the rows `index` holds take tokenized: from running
+/// totals, so that a row's is what it grows by as the row goes in.
+fn tokenized_bytes(index: &LayerIndex) -> usize {
+    index
+        .text
+        .tallies()
+        .map(|tally| tally.tokenized_bytes)
+        .sum()
 }
 
 impl Sizes {
@@ -1661,6 +1688,7 @@ pub(crate) struct Kept {
     rows: usize,
     indexes: Indexes,
     applied: HashMap<CollectionId, usize>,
+    tokens: Blocks,
 }
 
 /// From how many versions of a collection's rows with a vector applied
@@ -3147,6 +3175,7 @@ impl State {
                             .entry(*collection)
                             .or_insert_with(|| searchable(schema));
                         let index = self.memtable.indexes.entry(*collection).or_default();
+                        let before = tokenized_bytes(index);
                         match text.filter(|(by, _)| **by == *now) {
                             Some((_, tokenized)) => {
                                 texts_applied.prepared += 1;
@@ -3158,6 +3187,8 @@ impl State {
                                 index.insert(schema, row as u32, object);
                             }
                         }
+                        let grown = tokenized_bytes(index) - before;
+                        self.memtable.sizes.tokens.add(row, grown);
                         &*index
                     });
                     self.corpora
@@ -3280,7 +3311,7 @@ impl State {
         let memtable = &self.memtable;
         let taken = snapshot.at.len();
         let share = taken as f64 / memtable.rows.len().max(1) as f64;
-        let sizes = memtable.sizes;
+        let sizes = &memtable.sizes;
         let tombstones = snapshot.tombstones.len();
         let mut reckoning = Reckoning {
             rows: sizes.copied as f64 * share,
@@ -3289,7 +3320,7 @@ impl State {
             encoded: sizes.encoded as f64 * share + (tombstones * FRAMED_TOMBSTONE) as f64,
             ..Reckoning::default()
         };
-        let (mut besides, mut tokenized) = (0.0, 0.0);
+        let mut besides = 0.0;
         let mut fields = Vec::new();
         for (collection, index) in &memtable.indexes {
             // A dropped collection's rows are dead, and no more is made of
@@ -3311,7 +3342,6 @@ impl State {
                     postings: (postings + of_rows) * share,
                     vocabulary: Vocabulary::default(),
                 });
-                tokenized += tally.tokenized_bytes as f64 * share;
             }
             let dimensions = schema.embedding.dimensions as usize;
             if rows <= SHORTLIST_ABOVE as f64 || dimensions == 0 {
@@ -3332,7 +3362,13 @@ impl State {
             .map(|field| field.dictionary() + field.postings)
             .sum();
         reckoning.indexed = besides + text;
-        let chunks = chunked(std::iter::once((taken as f64, tokenized)));
+        // Each block's tokens go by the share of its rows still live.
+        let blocks = memtable.dead[..snapshot.held].chunks(ROWS_IN_BLOCK);
+        let chunks = chunked(blocks.zip(&sizes.tokens.0).map(|(dead, tokens)| {
+            let live = dead.iter().filter(|dead| !**dead).count();
+            let tokens = *tokens as f64 * live as f64 / dead.len() as f64;
+            (live as f64, tokens)
+        }));
         reckoning.indexing = indexing_crest(&chunks, &fields, besides);
         reckoning.peak()
     }
@@ -3996,12 +4032,13 @@ impl State {
         let kept = rows.get(held..).unwrap_or_default();
         let mut indexes = Indexes::default();
         let mut applied: HashMap<CollectionId, usize> = HashMap::new();
+        let mut tokens = Blocks::default();
         for (row, Row { collection, object }) in kept.iter().enumerate() {
             if let Some(schema) = self.catalog.schema(*collection) {
-                indexes
-                    .entry(*collection)
-                    .or_default()
-                    .insert(schema, row as u32, object);
+                let index = indexes.entry(*collection).or_default();
+                let before = tokenized_bytes(index);
+                index.insert(schema, row as u32, object);
+                tokens.add(row, tokenized_bytes(index) - before);
             }
             if object.vector.is_some() {
                 *applied.entry(*collection).or_default() += 1;
@@ -4024,6 +4061,7 @@ impl State {
             rows: rows.len(),
             indexes,
             applied,
+            tokens,
         }
     }
 
@@ -4065,9 +4103,11 @@ impl State {
         if let Some(Kept {
             indexes: made,
             applied: counted,
+            tokens,
             ..
         }) = kept
         {
+            sizes.tokens = tokens;
             *indexes = made;
             *applied = counted;
             for location in self.live.values_mut() {
@@ -4079,10 +4119,10 @@ impl State {
         }
         for (row, Row { collection, object }) in rows.iter().enumerate() {
             if let Some(schema) = self.catalog.schema(*collection) {
-                indexes
-                    .entry(*collection)
-                    .or_default()
-                    .insert(schema, row as u32, object);
+                let index = indexes.entry(*collection).or_default();
+                let before = tokenized_bytes(index);
+                index.insert(schema, row as u32, object);
+                sizes.tokens.add(row, tokenized_bytes(index) - before);
             }
         }
         // The rows kept are the versions applied since the new checkpoint,
