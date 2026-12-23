@@ -13229,3 +13229,130 @@ async fn shipping_is_told_as_off_where_the_node_does_not_ship_and_as_paused_whil
     let status = shipping.shipping_status(&acme).await.unwrap();
     assert_eq!(status.state, vellev_node::ShippingState::Stalled);
 }
+
+/// DW-1085: a node looks for tenants due a backup often enough for the
+/// interval, by that and not by a setting of its own.
+#[test]
+fn a_node_looks_for_backups_a_tenth_of_the_interval_but_never_less_often_than_before_nor_under_thirty_seconds(
+) {
+    let looking = |backup_every: Duration| {
+        Settings {
+            backup_every,
+            ..Settings::new(NodeId::generate("node"))
+        }
+        .looked_for_every()
+    };
+    let secs = Duration::from_secs;
+    assert_eq!(looking(secs(900)), secs(90));
+    // Daily, and a week: as before, every ten minutes.
+    assert_eq!(looking(secs(24 * 60 * 60)), secs(600));
+    assert_eq!(looking(secs(7 * 24 * 60 * 60)), secs(600));
+    // The longest a tenth is of: the ten minutes there were.
+    assert_eq!(looking(secs(6_000)), secs(600));
+    assert_eq!(looking(secs(6_001)), secs(600));
+    // Not under thirty seconds, however short the interval.
+    assert_eq!(looking(secs(120)), secs(30));
+    assert_eq!(looking(secs(5)), secs(30));
+    // What a test or an operator sets, if less, goes.
+    let set = Settings {
+        backup_every: secs(900),
+        backups_looked_for_every: Duration::from_millis(20),
+        ..Settings::new(NodeId::generate("node"))
+    };
+    assert_eq!(set.looked_for_every(), Duration::from_millis(20));
+}
+
+/// DW-1085: tenants backed up every 15 minutes are, to within what a look
+/// adds, not every 20 as a look every 10 minutes made them.
+#[tokio::test(start_paused = true)]
+async fn tenants_backed_up_every_fifteen_minutes_are_backed_up_about_every_fifteen_minutes() {
+    let cluster = Cluster::new();
+    let every = Duration::from_secs(900);
+    let node = cluster.node_from(Settings {
+        backups: Some(backup_store()),
+        backup_every: every,
+        backup_claim: Duration::from_secs(660),
+        backups_scheduled: true,
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    noted(&node, 1, "fox").await;
+    node.backing_up();
+
+    // Time goes by a second at a time, the cluster's clock with the node's.
+    let step = Duration::from_secs(1);
+    let began = cluster.clock.now();
+    let mut seen = 0;
+    let mut made = Vec::new();
+    for _ in 0..4_000 {
+        tokio::time::sleep(step).await;
+        cluster.clock.advance(step);
+        let now = node.backups(&tenant("acme")).await.unwrap().len();
+        if now > seen {
+            seen = now;
+            made.push((cluster.clock.now() - began).to_std().unwrap());
+        }
+        if made.len() == 3 {
+            break;
+        }
+    }
+    node.shutdown().await;
+    assert_eq!(made.len(), 3, "backups made at {made:?}");
+    for pair in made.windows(2) {
+        let gap = pair[1] - pair[0];
+        // Never before due; and no later than a look and a second or two.
+        assert!(gap >= every - Duration::from_secs(2), "{gap:?} in {made:?}");
+        assert!(
+            gap <= every + Duration::from_secs(90 + 5),
+            "{gap:?} in {made:?}: a look every ten minutes makes it twenty"
+        );
+    }
+}
+
+/// DW-1085: a pass over the tenants that made a backup is not forgotten by
+/// the passes that follow it, which find nothing due and take no time: an
+/// alert on how long a pass takes has the ten minutes it had when the node
+/// looked every ten, whatever the interval. The last pass is as it was.
+#[tokio::test(start_paused = true)]
+async fn how_long_a_pass_that_made_a_backup_took_is_told_for_ten_minutes_though_passes_that_follow_it_take_none(
+) {
+    let cluster = Cluster::new();
+    let store = Arc::new(SlowStore::new(Duration::from_secs(20)));
+    let node = cluster.node_from(Settings {
+        backups: Some(store),
+        backup_every: Duration::from_secs(900),
+        backup_claim: Duration::from_secs(660),
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    noted(&node, 1, "fox").await;
+    assert_eq!(node.backup_report().longest_recent_pass, None);
+
+    node.back_up_due().await.unwrap();
+    let busy = node.backup_report();
+    let took = busy.last_pass.unwrap();
+    assert!(took >= Duration::from_secs(20), "{busy:?}");
+    assert_eq!(busy.longest_recent_pass, Some(took), "{busy:?}");
+
+    // Passes after it, a look at a time, find nothing due.
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        node.back_up_due().await.unwrap();
+        let report = node.backup_report();
+        assert!(
+            report.last_pass < Some(Duration::from_secs(1)),
+            "{report:?}"
+        );
+        assert_eq!(report.longest_backup, None, "as it was: {report:?}");
+        assert_eq!(report.longest_recent_pass, Some(took), "within ten minutes");
+    }
+
+    // Past ten minutes it is forgotten.
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    node.back_up_due().await.unwrap();
+    let later = node.backup_report();
+    assert!(
+        later.longest_recent_pass < Some(Duration::from_secs(1)),
+        "{later:?}"
+    );
+}

@@ -1724,6 +1724,14 @@ async fn how_long_tenants_have_gone_without_a_backup_and_how_backups_fail_are_re
         sample(&text, "vellev_backup_longest_seconds", &[]).is_some(),
         "{text}"
     );
+    // DW-1085: the longest of the passes lately, which a pass that finds
+    // nothing due does not take the time of.
+    let longest = sample(&text, "vellev_backup_pass_longest_recent_seconds", &[])
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        longest >= sample(&text, "vellev_backup_pass_seconds", &[]).unwrap(),
+        "{text}"
+    );
     for tenant in ["acme", "beta"] {
         assert!(
             sample(&text, "vellev_backup_age_seconds", &[("tenant", tenant)]).is_some(),

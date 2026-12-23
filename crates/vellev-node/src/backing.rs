@@ -138,6 +138,12 @@ pub const LANDED_AFTER: Duration = Duration::from_secs(30);
 /// How many tenants are looked through at a time.
 const PAGE: usize = 256;
 
+/// How long the time a pass took is told for: as long as it was while the
+/// node looked every 10 minutes whatever the interval, so that a pass that
+/// took long is not forgotten by the quick ones that follow it, which find
+/// nothing due.
+const PASSES_TOLD_FOR: Duration = Duration::from_secs(10 * 60);
+
 /// How many tenants a report of backups names, those that have gone longest
 /// without one. Every other tenant is counted, as overdue or not, and no more.
 pub const WORST_BACKUPS: usize = 20;
@@ -185,6 +191,11 @@ pub struct BackupReport {
     pub last_pass: Option<Duration>,
     /// How long the longest backup of that pass took, if it made any.
     pub longest_backup: Option<Duration>,
+    /// How long the longest pass of the last ten minutes took (the last,
+    /// if none ended in them): a pass that finds nothing due takes next to
+    /// no time, and the node looks as often as every 30 seconds, so the
+    /// last pass says little of one that was slow.
+    pub longest_recent_pass: Option<Duration>,
     /// How many backups have failed since the node started, by
     /// [`BackupStage`], in the order of [`BackupStage::ALL`].
     pub failed: [u64; BackupStage::ALL.len()],
@@ -224,10 +235,18 @@ impl Stats {
                     .collect(),
             }
         });
+        let longest_recent_pass = seen
+            .passes
+            .iter()
+            .filter(|(at, _)| at.elapsed() <= PASSES_TOLD_FOR)
+            .map(|(_, took)| *took)
+            .max()
+            .or(seen.passes.back().map(|(_, took)| *took));
         BackupReport {
             ages,
             last_pass: seen.last_pass,
             longest_backup: seen.longest_backup,
+            longest_recent_pass,
             failed: std::array::from_fn(|n| self.failed[n].load(Ordering::Relaxed)),
         }
     }
@@ -245,6 +264,17 @@ impl Stats {
         let mut seen = self.seen.lock().expect("backup stats lock");
         seen.last_pass = Some(took);
         seen.longest_backup = seen.longest_now;
+        let now = tokio::time::Instant::now();
+        seen.passes.push_back((now, took));
+        // Those older than the time they are told for go, bar the last.
+        while seen.passes.len() > 1
+            && seen
+                .passes
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at) > PASSES_TOLD_FOR)
+        {
+            seen.passes.pop_front();
+        }
     }
 
     fn ages_read(&self, ages: BackupAges) {
@@ -258,6 +288,9 @@ struct Seen {
     ages: Option<(BackupAges, tokio::time::Instant)>,
     last_pass: Option<Duration>,
     longest_backup: Option<Duration>,
+    /// How long each pass took, with when it ended, of the last few
+    /// minutes.
+    passes: std::collections::VecDeque<(tokio::time::Instant, Duration)>,
     /// The longest backup of the pass under way.
     longest_now: Option<Duration>,
 }
@@ -789,7 +822,7 @@ impl Node {
         }
         let inner = Arc::downgrade(&self.0);
         let stopped = self.0.backing_stopped.clone();
-        let every = self.0.settings.backups_looked_for_every;
+        let every = self.0.settings.looked_for_every();
         let first = every.mul_f64(f64::from(Uuid::new_v4().as_u128() as u16) / 65_536.0);
         let task = tokio::spawn(async move {
             let waited = |wait: Duration| {

@@ -220,13 +220,38 @@ the infra repo, which owns the alerts, and the numbers they stand on:
 - **Failing.** `increase(vellev_backup_failures_total[1h]) > 0` is a
   warning, not a page: `claim` is the coordinator, `backup` is the backup
   store or a tenant's own, `prune` leaves old backups and costs only space.
-- **Slow.** `vellev_backup_pass_seconds` over half of
+- **Slow.** `vellev_backup_pass_longest_recent_seconds` over half of
   `VELLEV_BACKUP_EVERY_SECS` means tenants are no longer backed up as often
   as that: the pass is behind, and backups it makes late are made later
-  still. `vellev_backup_longest_seconds` says whether it is one tenant. A
+  still. Alert on it, not on `vellev_backup_pass_seconds`, which is the last
+  pass only: a node looks as often as every 30 seconds where tenants are
+  backed up often (below), and a pass that finds nothing due takes next to
+  no time and overwrites it. The one named is the longest of the last ten
+  minutes. `vellev_backup_longest_seconds` says whether it is one tenant. A
   backup claim is held for `VELLEV_BACKUP_CLAIM_SECS`, which must be less
   than the interval (`VELLEV_BACKUP_CLAIM_SECS=660` is to ship in the same
   deploy as `VELLEV_BACKUP_EVERY_SECS=900`).
+
+How often a node looks for tenants due a backup (DW-1085) is not a setting:
+it is a tenth of `VELLEV_BACKUP_EVERY_SECS`, no more than 10 minutes and no
+less than 30 seconds. A backup is made, once due, within that of being due:
+at 15 minutes (`VELLEV_BACKUP_EVERY_SECS=900`) a look is every 90 seconds, and
+a backup is made 15 minutes after the last was finished, plus up to a look
+(90 seconds) and the time the backup takes; a look every 10 minutes made it
+20 minutes. A day is as it was, a look every 10 minutes. A look that finds
+nothing due reads each tenant's committed position and takes, and finds it
+does not hold, its backup claim, one statement under the tenant's lock, and
+once the age of the worst backups: at 90 seconds that is about 7 times as
+many as at 10 minutes, so with many tenants watch the coordinator's load
+when the interval is set that short. A backup that fails (the backup store
+down, say) leaves the tenant due, so it is tried again at the next look: at 90
+seconds that is every 90 seconds for each tenant, with a warning in the log and
+a count in `vellev_backup_failures_total{stage="backup"}` each time, about 7
+times as often as at 10 minutes; an outage of the backup store is that for
+every tenant. Looks of nodes are one pass at a time
+each, and a tenant's backup claim keeps two nodes from backing it up at
+once, as before; a backup not made before the next is due is not made again
+beside it.
 
 ## Alerting on continuous backup (DW-668)
 
@@ -440,7 +465,7 @@ whole of it); with `86400:0,604800:3600,3024000:86400`, about 300 (about
 600 in the whole of it). These are at 30 ms a store call. The store in
 these runs was in memory with the delay simulated, so real object storage,
 Postgres and production will differ: read the numbers as how the cost
-grows, and check `vellev_backup_pass_seconds` once it runs.
+grows, and check `vellev_backup_pass_longest_recent_seconds` once it runs.
 
 What this means for the settings: with every backup kept 35 days and one
 made every 15 minutes, a tenant has 3,360 backups, and a node cannot
@@ -448,7 +473,7 @@ back up more than about 30 tenants in a pass well inside the interval.
 `VELLEV_BACKUP_TIERS` is the lever: `86400:0,604800:3600,3024000:86400`
 (every backup for a day, hourly to a week, daily to 35 days) keeps about
 270, so about 300 tenants a node, and thins what is read on every pass,
-not only what is stored. Watch `vellev_backup_pass_seconds` against the
+not only what is stored. Watch `vellev_backup_pass_longest_recent_seconds` against the
 interval, and see "Alerting on backups".
 
 Not in these numbers: the coordinator's calls for each tenant (a claim, a
