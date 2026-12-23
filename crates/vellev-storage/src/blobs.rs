@@ -36,6 +36,7 @@ use object_store::{
 };
 
 use crate::coordinator::{Generation, LogPosition, PartitionKey};
+use crate::failures::{store_fault, Failures, StoreFault, StoreOp};
 use crate::format::verify;
 use crate::spill::{left_behind, SpillsCounted, SPILL_EXTENSION};
 pub use crate::spill::{Spill, SpillFigures, Spills, SpillsTold};
@@ -1215,7 +1216,7 @@ impl ObjectBlobs {
         let (store, path, named) = (self.store.clone(), path.clone(), key.to_string());
         let mut starting = Starting {
             start: Some(tokio::spawn(async move {
-                bounded(&named, within, store.put_multipart(&path)).await
+                bounded(StoreOp::Put, &named, within, store.put_multipart(&path)).await
             })),
             within,
             aborts: self.aborts.clone(),
@@ -1246,9 +1247,9 @@ impl ObjectBlobs {
             for start in (0..bytes.len()).step_by(part) {
                 let piece = bytes.slice(start..(start + part).min(bytes.len()));
                 let sent = upload.parts().put_part(PutPayload::from_bytes(piece));
-                bounded(key, within, sent).await?;
+                bounded(StoreOp::Put, key, within, sent).await?;
             }
-            bounded(key, within, upload.parts().complete()).await
+            bounded(StoreOp::Put, key, within, upload.parts().complete()).await
         }
         .await;
         match uploaded {
@@ -1292,7 +1293,12 @@ impl ObjectBlobs {
         let within = self.transfers.request_within;
         let mut tries = 1;
         loop {
-            let asked = bounded(key, within, reading.more(self.store.as_ref(), path, upto));
+            let asked = bounded(
+                StoreOp::Get,
+                key,
+                within,
+                reading.more(self.store.as_ref(), path, upto),
+            );
             match asked.await.and_then(|()| reading.reached(key, upto)) {
                 Err(StorageError::Missing { key }) => return Err(StorageError::Missing { key }),
                 Err(error) if tries < RANGE_TRIES => {
@@ -1329,7 +1335,7 @@ impl ObjectBlobs {
     /// it can be asked for to tell.
     async fn empty(&self, key: &str, path: &ObjectPath) -> bool {
         let within = self.transfers.request_within;
-        matches!(bounded(key, within, self.store.head(path)).await, Ok(meta) if meta.size == 0)
+        matches!(bounded(StoreOp::Head, key, within, self.store.head(path)).await, Ok(meta) if meta.size == 0)
     }
 }
 
@@ -1519,7 +1525,7 @@ impl Unfinished {
     /// stays unfinished, so that dropping this part way aborts it still.
     async fn abort(&mut self, key: &str) {
         if let Some(upload) = self.upload.as_mut() {
-            if let Err(error) = bounded(key, self.within, upload.abort()).await {
+            if let Err(error) = bounded(StoreOp::Abort, key, self.within, upload.abort()).await {
                 tracing::warn!(key, %error, "an upload given up could not be aborted");
             }
         }
@@ -1545,7 +1551,9 @@ impl Drop for Starting {
         runtime.spawn(async move {
             let _aborting = aborting;
             if let Ok(Ok(mut upload)) = start.await {
-                if let Err(error) = bounded("an upload", within, upload.abort()).await {
+                if let Err(error) =
+                    bounded(StoreOp::Abort, "an upload", within, upload.abort()).await
+                {
                     tracing::warn!(%error, "an upload started for nobody could not be aborted");
                 }
             }
@@ -1566,7 +1574,7 @@ impl Drop for Unfinished {
         let aborting = self.aborts.begun();
         runtime.spawn(async move {
             let _aborting = aborting;
-            if let Err(error) = bounded("an upload", within, upload.abort()).await {
+            if let Err(error) = bounded(StoreOp::Abort, "an upload", within, upload.abort()).await {
                 tracing::warn!(%error, "an upload dropped unfinished could not be aborted");
             }
         });
@@ -1575,16 +1583,24 @@ impl Drop for Unfinished {
 
 /// `request` to the store for `key`, given up after `within`.
 async fn bounded<T>(
+    op: StoreOp,
     key: &str,
     within: Duration,
     request: impl std::future::Future<Output = object_store::Result<T>>,
 ) -> Result<T> {
+    let failures = Failures::process();
     match tokio::time::timeout(within, request).await {
-        Ok(answered) => answered.map_err(|error| blob_error(key, error)),
-        Err(_) => Err(StorageError::Blob {
-            key: key.to_string(),
-            source: format!("the store did not answer within {within:?}").into(),
+        Ok(answered) => answered.map_err(|error| {
+            failures.store_failed(op, store_fault(&error));
+            blob_error(key, error)
         }),
+        Err(_) => {
+            failures.store_failed(op, StoreFault::Timeout);
+            Err(StorageError::Blob {
+                key: key.to_string(),
+                source: format!("the store did not answer within {within:?}").into(),
+            })
+        }
     }
 }
 
@@ -1613,7 +1629,7 @@ impl Blobs for ObjectBlobs {
         }
         let within = self.transfers.request_within;
         let payload = PutPayload::from_bytes(bytes);
-        bounded(key, within, self.store.put(&path, payload))
+        bounded(StoreOp::Put, key, within, self.store.put(&path, payload))
             .await
             .map(|_| ())
     }
@@ -1665,7 +1681,7 @@ impl Blobs for ObjectBlobs {
                 Err(error) => Err(error),
             }
         };
-        bounded(key, self.transfers.request_within, created).await
+        bounded(StoreOp::Put, key, self.transfers.request_within, created).await
     }
 
     fn creates_at_most(&self) -> Option<usize> {
@@ -1727,7 +1743,7 @@ impl Blobs for ObjectBlobs {
                         return Err(too_many());
                     }
                     let piece = PutPayload::from_iter(std::mem::take(&mut held));
-                    bounded(key, within, upload.parts().put_part(piece)).await?;
+                    bounded(StoreOp::Put, key, within, upload.parts().put_part(piece)).await?;
                     (holding, sent) = (0, sent + 1);
                 }
                 holding += came.len();
@@ -1735,14 +1751,14 @@ impl Blobs for ObjectBlobs {
             }
             let last = PutPayload::from_iter(held);
             if upload.upload.is_none() {
-                let put = bounded(key, within, self.store.put(&path, last));
+                let put = bounded(StoreOp::Put, key, within, self.store.put(&path, last));
                 return put.await.map(|_| ());
             }
             if sent == MOST_PARTS {
                 return Err(too_many());
             }
-            bounded(key, within, upload.parts().put_part(last)).await?;
-            bounded(key, within, upload.parts().complete()).await?;
+            bounded(StoreOp::Put, key, within, upload.parts().put_part(last)).await?;
+            bounded(StoreOp::Put, key, within, upload.parts().complete()).await?;
             Ok(())
         }
         .await;
@@ -1786,7 +1802,7 @@ impl Blobs for ObjectBlobs {
         let under = ObjectPath::from(prefix);
         let mut listing = self.store.list(Some(&under));
         let mut listed = Vec::new();
-        while let Some(meta) = bounded(prefix, within, listing.try_next()).await? {
+        while let Some(meta) = bounded(StoreOp::List, prefix, within, listing.try_next()).await? {
             listed.push(Listed {
                 key: meta.location.to_string(),
                 modified: meta.last_modified,
@@ -1805,7 +1821,8 @@ impl Blobs for ObjectBlobs {
         let mut listing = self.store.list_with_offset(Some(&under), &offset);
         let mut listed = Vec::new();
         while listed.len() < limit {
-            let Some(meta) = bounded(prefix, within, listing.try_next()).await? else {
+            let Some(meta) = bounded(StoreOp::List, prefix, within, listing.try_next()).await?
+            else {
                 break;
             };
             listed.push(Listed {
@@ -1824,10 +1841,7 @@ impl Blobs for ObjectBlobs {
         // The store answers a page at a time, and each file of a page at
         // once: the wait for the next file is the wait for its page.
         loop {
-            let next = tokio::time::timeout(each, listing.try_next())
-                .await
-                .map_err(|_| unanswered(prefix, each))?
-                .map_err(|e| blob_error(prefix, e))?;
+            let next = bounded(StoreOp::List, prefix, each, listing.try_next()).await?;
             match next {
                 Some(meta) => listed.push(Listed {
                     key: meta.location.to_string(),
@@ -1840,7 +1854,14 @@ impl Blobs for ObjectBlobs {
 
     async fn delete(&self, key: &str) -> Result<()> {
         let within = self.transfers.request_within;
-        match bounded(key, within, self.store.delete(&ObjectPath::from(key))).await {
+        match bounded(
+            StoreOp::Delete,
+            key,
+            within,
+            self.store.delete(&ObjectPath::from(key)),
+        )
+        .await
+        {
             Ok(()) | Err(StorageError::Missing { .. }) => Ok(()),
             Err(error) => Err(error),
         }
@@ -4855,5 +4876,88 @@ mod tests {
         assert_eq!(store.lands_within(), transfers.request_within);
         let cached = CachedBlobs::new(Arc::new(store), "unused");
         assert_eq!(cached.lands_within(), transfers.request_within);
+    }
+
+    fn failed(op: StoreOp, fault: StoreFault) -> u64 {
+        Failures::process().store(op, fault)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_the_store_leaves_unanswered_is_counted_as_a_timeout_of_that_operation() {
+        let (gets, puts) = (
+            failed(StoreOp::Get, StoreFault::Timeout),
+            failed(StoreOp::Put, StoreFault::Timeout),
+        );
+        let silent = bounded(
+            StoreOp::Get,
+            "k",
+            Duration::from_secs(3),
+            std::future::pending::<object_store::Result<()>>(),
+        )
+        .await;
+        assert!(silent.is_err());
+        assert_eq!(failed(StoreOp::Get, StoreFault::Timeout), gets + 1);
+        assert_eq!(failed(StoreOp::Put, StoreFault::Timeout), puts);
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_and_another_error_are_counted_apart_and_an_answer_is_not_counted() {
+        let (missing, other) = (
+            failed(StoreOp::Head, StoreFault::Missing),
+            failed(StoreOp::Head, StoreFault::Other),
+        );
+        let gone = bounded(StoreOp::Head, "k", Duration::from_secs(3), async {
+            Err::<(), _>(object_store::Error::NotFound {
+                path: "k".into(),
+                source: "gone".into(),
+            })
+        })
+        .await;
+        assert!(matches!(gone, Err(StorageError::Missing { .. })));
+        let broken = bounded(StoreOp::Head, "k", Duration::from_secs(3), async {
+            Err::<(), _>(object_store::Error::Generic {
+                store: "s3",
+                source: "boom".into(),
+            })
+        })
+        .await;
+        assert!(broken.is_err());
+        let fine = bounded(StoreOp::Head, "k", Duration::from_secs(3), async { Ok(()) }).await;
+        assert!(fine.is_ok());
+        assert_eq!(failed(StoreOp::Head, StoreFault::Missing), missing + 1);
+        assert_eq!(failed(StoreOp::Head, StoreFault::Other), other + 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_already_there_is_an_answer_and_is_not_counted_as_a_failure() {
+        let blobs = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
+        assert_eq!(
+            blobs.put_new("k", Bytes::from_static(b"a")).await.unwrap(),
+            Created::Written
+        );
+        assert_eq!(
+            blobs.put_new("k", Bytes::from_static(b"b")).await.unwrap(),
+            Created::AlreadyThere
+        );
+        for fault in StoreFault::ALL {
+            assert_eq!(failed(StoreOp::Put, fault), 0, "{fault:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_the_store_stalls_is_counted_as_a_list_timeout_by_list_within() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let slow = ThrottleConfig {
+            wait_list_per_call: Duration::from_secs(3600),
+            ..ThrottleConfig::default()
+        };
+        let blobs = ObjectBlobs::new(Arc::new(ThrottledStore::new(
+            object_store::memory::InMemory::new(),
+            slow,
+        )));
+        let listed = blobs.list_within("a/", Duration::from_secs(3)).await;
+        assert!(listed.is_err());
+        assert_eq!(failed(StoreOp::List, StoreFault::Timeout), 1);
+        assert_eq!(failed(StoreOp::List, StoreFault::Other), 0);
     }
 }

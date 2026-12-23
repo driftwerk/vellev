@@ -6,6 +6,8 @@ use async_trait::async_trait;
 use uuid::Uuid;
 use vellev_core::{NodeId, RequestId, TenantId};
 
+use crate::failures::{CoordinatorFault, CoordinatorOp, Failures};
+
 use super::{
     Acquired, Adoption, Cleaned, ClusterId, Commit, Committed, Coordinator, CoordinatorError,
     Forgotten, Generation, Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef,
@@ -28,8 +30,12 @@ impl Bounded {
         Self { inner, within }
     }
 
-    async fn bounded<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
-        tokio::time::timeout(self.within, call)
+    async fn bounded<T>(
+        &self,
+        op: CoordinatorOp,
+        call: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let answered = tokio::time::timeout(self.within, call)
             .await
             .unwrap_or_else(|_| {
                 let reason = format!("the coordinator did not answer within {:?}", self.within);
@@ -37,18 +43,33 @@ impl Bounded {
                     std::io::ErrorKind::TimedOut,
                     reason,
                 )))
-            })
+            });
+        if let Err(CoordinatorError::Backend(source)) = &answered {
+            let timed_out = source
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
+            Failures::process().coordinator_failed(
+                op,
+                match timed_out {
+                    true => CoordinatorFault::Timeout,
+                    false => CoordinatorFault::Other,
+                },
+            );
+        }
+        answered
     }
 }
 
 #[async_trait]
 impl Coordinator for Bounded {
     async fn register(&self, key: &PartitionKey) -> Result<()> {
-        self.bounded(self.inner.register(key)).await
+        self.bounded(CoordinatorOp::Other, self.inner.register(key))
+            .await
     }
 
     async fn remove(&self, key: &PartitionKey) -> Result<bool> {
-        self.bounded(self.inner.remove(key)).await
+        self.bounded(CoordinatorOp::Other, self.inner.remove(key))
+            .await
     }
 
     async fn acquire(
@@ -57,27 +78,33 @@ impl Coordinator for Bounded {
         holder: &NodeId,
         ttl: Duration,
     ) -> Result<Acquired> {
-        self.bounded(self.inner.acquire(key, holder, ttl)).await
+        self.bounded(CoordinatorOp::Acquire, self.inner.acquire(key, holder, ttl))
+            .await
     }
 
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease> {
-        self.bounded(self.inner.renew(lease, ttl)).await
+        self.bounded(CoordinatorOp::Renew, self.inner.renew(lease, ttl))
+            .await
     }
 
     async fn release(&self, lease: &Lease) -> Result<()> {
-        self.bounded(self.inner.release(lease)).await
+        self.bounded(CoordinatorOp::Release, self.inner.release(lease))
+            .await
     }
 
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed> {
-        self.bounded(self.inner.commit(lease, commit)).await
+        self.bounded(CoordinatorOp::Commit, self.inner.commit(lease, commit))
+            .await
     }
 
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
-        self.bounded(self.inner.committed(key)).await
+        self.bounded(CoordinatorOp::Read, self.inner.committed(key))
+            .await
     }
 
     async fn cleaned(&self, key: &PartitionKey) -> Result<Option<Cleaned>> {
-        self.bounded(self.inner.cleaned(key)).await
+        self.bounded(CoordinatorOp::Read, self.inner.cleaned(key))
+            .await
     }
 
     async fn clean_below(
@@ -86,12 +113,16 @@ impl Coordinator for Bounded {
         base: &ManifestRef,
         position: LogPosition,
     ) -> Result<Cleaned> {
-        self.bounded(self.inner.clean_below(lease, base, position))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.clean_below(lease, base, position),
+        )
+        .await
     }
 
     async fn shipping(&self, key: &PartitionKey) -> Result<Shipping> {
-        self.bounded(self.inner.shipping(key)).await
+        self.bounded(CoordinatorOp::Other, self.inner.shipping(key))
+            .await
     }
     async fn hold_for_shipping(
         &self,
@@ -99,8 +130,11 @@ impl Coordinator for Bounded {
         incarnation: Incarnation,
         cap: LogPosition,
     ) -> Result<Shipping> {
-        self.bounded(self.inner.hold_for_shipping(key, incarnation, cap))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.hold_for_shipping(key, incarnation, cap),
+        )
+        .await
     }
     async fn record_base(
         &self,
@@ -108,8 +142,11 @@ impl Coordinator for Bounded {
         incarnation: Incarnation,
         base: &ShipBase,
     ) -> Result<Shipping> {
-        self.bounded(self.inner.record_base(key, incarnation, base))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.record_base(key, incarnation, base),
+        )
+        .await
     }
     async fn raise_ship_cap(
         &self,
@@ -118,8 +155,11 @@ impl Coordinator for Bounded {
         base: LogPosition,
         cap: LogPosition,
     ) -> Result<Shipping> {
-        self.bounded(self.inner.raise_ship_cap(key, incarnation, base, cap))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.raise_ship_cap(key, incarnation, base, cap),
+        )
+        .await
     }
     async fn note_shipped(
         &self,
@@ -128,8 +168,11 @@ impl Coordinator for Bounded {
         base: LogPosition,
         position: LogPosition,
     ) -> Result<Shipping> {
-        self.bounded(self.inner.note_shipped(key, incarnation, base, position))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.note_shipped(key, incarnation, base, position),
+        )
+        .await
     }
     async fn stall_shipping(
         &self,
@@ -141,6 +184,7 @@ impl Coordinator for Bounded {
         reason: &str,
     ) -> Result<Shipping> {
         self.bounded(
+            CoordinatorOp::Other,
             self.inner
                 .stall_shipping(key, incarnation, base, seen, through, reason),
         )
@@ -154,8 +198,11 @@ impl Coordinator for Bounded {
         after: LogPosition,
         limit: usize,
     ) -> Result<Vec<RestorePoint>> {
-        self.bounded(self.inner.commits_after(key, incarnation, after, limit))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.commits_after(key, incarnation, after, limit),
+        )
+        .await
     }
 
     async fn commits_to_ship(
@@ -167,6 +214,7 @@ impl Coordinator for Bounded {
         limit: usize,
     ) -> Result<Vec<RestorePoint>> {
         self.bounded(
+            CoordinatorOp::Other,
             self.inner
                 .commits_to_ship(key, incarnation, base, seen, limit),
         )
@@ -178,7 +226,8 @@ impl Coordinator for Bounded {
         after: Option<&PartitionKey>,
         limit: usize,
     ) -> Result<Vec<Unshipped>> {
-        self.bounded(self.inner.unshipped(after, limit)).await
+        self.bounded(CoordinatorOp::Other, self.inner.unshipped(after, limit))
+            .await
     }
 
     async fn partitions(
@@ -186,36 +235,45 @@ impl Coordinator for Bounded {
         after: Option<&PartitionKey>,
         limit: usize,
     ) -> Result<Vec<PartitionKey>> {
-        self.bounded(self.inner.partitions(after, limit)).await
-    }
-
-    async fn ping(&self) -> Result<()> {
-        self.bounded(self.inner.ping()).await
-    }
-
-    async fn announce(&self, node: &NodeId, versions: Versions) -> Result<u16> {
-        self.bounded(self.inner.announce(node, versions)).await
-    }
-
-    async fn depart(&self, node: &NodeId) -> Result<()> {
-        self.bounded(self.inner.depart(node)).await
-    }
-
-    async fn older_node(&self, protocol: u16, seen_within: Duration) -> Result<Option<OlderNode>> {
-        self.bounded(self.inner.older_node(protocol, seen_within))
+        self.bounded(CoordinatorOp::Other, self.inner.partitions(after, limit))
             .await
     }
 
+    async fn ping(&self) -> Result<()> {
+        self.bounded(CoordinatorOp::Other, self.inner.ping()).await
+    }
+
+    async fn announce(&self, node: &NodeId, versions: Versions) -> Result<u16> {
+        self.bounded(CoordinatorOp::Other, self.inner.announce(node, versions))
+            .await
+    }
+
+    async fn depart(&self, node: &NodeId) -> Result<()> {
+        self.bounded(CoordinatorOp::Other, self.inner.depart(node))
+            .await
+    }
+
+    async fn older_node(&self, protocol: u16, seen_within: Duration) -> Result<Option<OlderNode>> {
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.older_node(protocol, seen_within),
+        )
+        .await
+    }
+
     async fn oldest(&self) -> Result<Option<Versions>> {
-        self.bounded(self.inner.oldest()).await
+        self.bounded(CoordinatorOp::Other, self.inner.oldest())
+            .await
     }
 
     async fn format(&self) -> Result<u16> {
-        self.bounded(self.inner.format()).await
+        self.bounded(CoordinatorOp::Other, self.inner.format())
+            .await
     }
 
     async fn raise_format(&self, format: u16) -> Result<u16> {
-        self.bounded(self.inner.raise_format(format)).await
+        self.bounded(CoordinatorOp::Other, self.inner.raise_format(format))
+            .await
     }
 
     async fn issue_key(
@@ -224,19 +282,23 @@ impl Coordinator for Bounded {
         id: Uuid,
         hash: &KeyHash,
     ) -> Result<Option<TenantKey>> {
-        self.bounded(self.inner.issue_key(tenant, id, hash)).await
+        self.bounded(CoordinatorOp::Other, self.inner.issue_key(tenant, id, hash))
+            .await
     }
 
     async fn keys(&self, tenant: &TenantId) -> Result<Vec<TenantKey>> {
-        self.bounded(self.inner.keys(tenant)).await
+        self.bounded(CoordinatorOp::Other, self.inner.keys(tenant))
+            .await
     }
 
     async fn revoke_key(&self, tenant: &TenantId, id: Uuid) -> Result<bool> {
-        self.bounded(self.inner.revoke_key(tenant, id)).await
+        self.bounded(CoordinatorOp::Other, self.inner.revoke_key(tenant, id))
+            .await
     }
 
     async fn key_tenant(&self, hash: &KeyHash) -> Result<Option<TenantId>> {
-        self.bounded(self.inner.key_tenant(hash)).await
+        self.bounded(CoordinatorOp::Other, self.inner.key_tenant(hash))
+            .await
     }
 
     async fn restore_point(
@@ -245,8 +307,11 @@ impl Coordinator for Bounded {
         point: Point,
         window: Duration,
     ) -> Result<Option<RestorePoint>> {
-        self.bounded(self.inner.restore_point(key, point, window))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.restore_point(key, point, window),
+        )
+        .await
     }
 
     async fn restore_points(
@@ -254,15 +319,18 @@ impl Coordinator for Bounded {
         key: &PartitionKey,
         window: Duration,
     ) -> Result<Option<(RestorePoint, RestorePoint)>> {
-        self.bounded(self.inner.restore_points(key, window)).await
+        self.bounded(CoordinatorOp::Other, self.inner.restore_points(key, window))
+            .await
     }
 
     async fn forget_history(&self, key: &PartitionKey, window: Duration) -> Result<u64> {
-        self.bounded(self.inner.forget_history(key, window)).await
+        self.bounded(CoordinatorOp::Other, self.inner.forget_history(key, window))
+            .await
     }
 
     async fn restored(&self, key: &PartitionKey, request: RequestId) -> Result<Option<Restored>> {
-        self.bounded(self.inner.restored(key, request)).await
+        self.bounded(CoordinatorOp::Other, self.inner.restored(key, request))
+            .await
     }
 
     async fn forget_removed(
@@ -271,20 +339,26 @@ impl Coordinator for Bounded {
         after: Option<Forgotten>,
         limit: usize,
     ) -> Result<Option<Forgotten>> {
-        self.bounded(self.inner.forget_removed(key, after, limit))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.forget_removed(key, after, limit),
+        )
+        .await
     }
 
     async fn forget_restores(&self) -> Result<u64> {
-        self.bounded(self.inner.forget_restores()).await
+        self.bounded(CoordinatorOp::Other, self.inner.forget_restores())
+            .await
     }
 
     async fn identity(&self, tenant: &TenantId) -> Result<Option<Identity>> {
-        self.bounded(self.inner.identity(tenant)).await
+        self.bounded(CoordinatorOp::Other, self.inner.identity(tenant))
+            .await
     }
 
     async fn cluster(&self) -> Result<ClusterId> {
-        self.bounded(self.inner.cluster()).await
+        self.bounded(CoordinatorOp::Other, self.inner.cluster())
+            .await
     }
 
     async fn adopt_on_commit(
@@ -293,13 +367,19 @@ impl Coordinator for Bounded {
         generation: Generation,
         adoption: &Adoption,
     ) -> Result<bool> {
-        self.bounded(self.inner.adopt_on_commit(key, generation, adoption))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.adopt_on_commit(key, generation, adoption),
+        )
+        .await
     }
 
     async fn adopt_no_more(&self, key: &PartitionKey, generation: Generation) -> Result<()> {
-        self.bounded(self.inner.adopt_no_more(key, generation))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.adopt_no_more(key, generation),
+        )
+        .await
     }
 
     async fn claim_backup(
@@ -309,22 +389,32 @@ impl Coordinator for Bounded {
         due: Option<Duration>,
         hold: Duration,
     ) -> Result<bool> {
-        self.bounded(self.inner.claim_backup(tenant, claim, due, hold))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.claim_backup(tenant, claim, due, hold),
+        )
+        .await
     }
 
     async fn renew_backup(&self, tenant: &TenantId, claim: Uuid, hold: Duration) -> Result<bool> {
-        self.bounded(self.inner.renew_backup(tenant, claim, hold))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.renew_backup(tenant, claim, hold),
+        )
+        .await
     }
 
     async fn release_backup(&self, tenant: &TenantId, claim: Uuid, made: bool) -> Result<()> {
-        self.bounded(self.inner.release_backup(tenant, claim, made))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.release_backup(tenant, claim, made),
+        )
+        .await
     }
 
     async fn purges(&self, due: Duration, lately: Duration) -> Result<Purges> {
-        self.bounded(self.inner.purges(due, lately)).await
+        self.bounded(CoordinatorOp::Other, self.inner.purges(due, lately))
+            .await
     }
 
     async fn claim_purge(
@@ -333,21 +423,32 @@ impl Coordinator for Bounded {
         due: Duration,
         hold: Duration,
     ) -> Result<Option<PurgeClaim>> {
-        self.bounded(self.inner.claim_purge(tenant, due, hold))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.claim_purge(tenant, due, hold),
+        )
+        .await
     }
 
     async fn renew_purge(&self, tenant: &TenantId, claim: Uuid, hold: Duration) -> Result<bool> {
-        self.bounded(self.inner.renew_purge(tenant, claim, hold))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.renew_purge(tenant, claim, hold),
+        )
+        .await
     }
 
     async fn release_purge(&self, tenant: &TenantId, claim: Uuid) -> Result<()> {
-        self.bounded(self.inner.release_purge(tenant, claim)).await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.release_purge(tenant, claim),
+        )
+        .await
     }
 
     async fn reopen_purge(&self, tenant: &TenantId) -> Result<bool> {
-        self.bounded(self.inner.reopen_purge(tenant)).await
+        self.bounded(CoordinatorOp::Other, self.inner.reopen_purge(tenant))
+            .await
     }
 
     async fn look_overs(
@@ -356,17 +457,24 @@ impl Coordinator for Bounded {
         every: Duration,
         limit: usize,
     ) -> Result<Vec<Removed>> {
-        self.bounded(self.inner.look_overs(lately, every, limit))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.look_overs(lately, every, limit),
+        )
+        .await
     }
 
     async fn purged(&self, tenant: &TenantId, claim: Uuid, forget_after: Duration) -> Result<()> {
-        self.bounded(self.inner.purged(tenant, claim, forget_after))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.purged(tenant, claim, forget_after),
+        )
+        .await
     }
 
     async fn restore_window(&self, tenant: &TenantId) -> Result<Option<Duration>> {
-        self.bounded(self.inner.restore_window(tenant)).await
+        self.bounded(CoordinatorOp::Other, self.inner.restore_window(tenant))
+            .await
     }
 
     async fn set_restore_window(
@@ -374,8 +482,11 @@ impl Coordinator for Bounded {
         tenant: &TenantId,
         window: Option<Duration>,
     ) -> Result<bool> {
-        self.bounded(self.inner.set_restore_window(tenant, window))
-            .await
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.set_restore_window(tenant, window),
+        )
+        .await
     }
 }
 
@@ -396,9 +507,73 @@ mod tests {
         assert!(bounded.committed(&key).await.unwrap().is_some());
 
         let started = tokio::time::Instant::now();
-        let silent = bounded.bounded(std::future::pending::<Result<()>>());
+        let silent = bounded.bounded(CoordinatorOp::Commit, std::future::pending::<Result<()>>());
         let given_up = silent.await.unwrap_err();
         assert!(given_up.is_retryable(), "{given_up}");
         assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    fn counted(op: CoordinatorOp, fault: CoordinatorFault) -> u64 {
+        Failures::process().coordinator(op, fault)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_given_up_is_counted_as_a_timeout_of_the_operation_asked() {
+        let memory = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+        let bounded = Bounded::new(memory, Duration::from_secs(5));
+        let (renews, commits) = (
+            counted(CoordinatorOp::Renew, CoordinatorFault::Timeout),
+            counted(CoordinatorOp::Commit, CoordinatorFault::Timeout),
+        );
+        let _ = bounded
+            .bounded(CoordinatorOp::Renew, std::future::pending::<Result<()>>())
+            .await;
+        assert_eq!(
+            counted(CoordinatorOp::Renew, CoordinatorFault::Timeout),
+            renews + 1
+        );
+        assert_eq!(
+            counted(CoordinatorOp::Commit, CoordinatorFault::Timeout),
+            commits
+        );
+    }
+
+    #[tokio::test]
+    async fn another_backend_failure_is_counted_as_other_and_a_definite_answer_is_not_counted() {
+        let memory = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+        let bounded = Bounded::new(memory, Duration::from_secs(5));
+        let other = counted(CoordinatorOp::Acquire, CoordinatorFault::Other);
+        let timeouts = counted(CoordinatorOp::Acquire, CoordinatorFault::Timeout);
+        let refused: Result<()> = bounded
+            .bounded(CoordinatorOp::Acquire, async {
+                Err(CoordinatorError::backend(std::io::Error::other(
+                    "connection reset",
+                )))
+            })
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(
+            counted(CoordinatorOp::Acquire, CoordinatorFault::Other),
+            other + 1
+        );
+        assert_eq!(
+            counted(CoordinatorOp::Acquire, CoordinatorFault::Timeout),
+            timeouts
+        );
+
+        let key = PartitionKey {
+            tenant: TenantId::new("acme").unwrap(),
+            partition: vellev_core::Partition::DEFAULT,
+        };
+        let unknown = bounded
+            .bounded(CoordinatorOp::Acquire, async {
+                Err::<(), _>(CoordinatorError::UnknownPartition(key))
+            })
+            .await;
+        assert!(unknown.is_err());
+        assert_eq!(
+            counted(CoordinatorOp::Acquire, CoordinatorFault::Other),
+            other + 1
+        );
     }
 }

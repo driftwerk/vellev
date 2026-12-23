@@ -26,8 +26,9 @@ use vellev_storage::coordinator::{
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
 use vellev_storage::{
-    Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds, MergesEnded, Mutation,
-    Receipt, State, Stop, StorageError, Transfers, Unembedded, Vectorize, Writer, MERGE_BUILDS,
+    Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds, MergesEnded, Merging,
+    Mutation, Receipt, State, Stop, StorageError, Transfers, Unembedded, Vectorize, Writer,
+    MERGE_BUILDS,
 };
 
 mod backing;
@@ -231,6 +232,9 @@ pub struct Settings {
     pub backups_scheduled: bool,
     /// How long a backup is kept; the newest of a tenant always is.
     pub backups_kept: Duration,
+    /// How backups are thinned as they age, if they are; with none, every
+    /// backup is kept for `backups_kept`.
+    pub backup_tiers: Vec<vellev_storage::backups::Tier>,
     /// How long a claim to back a tenant up or restore it lasts unless it
     /// is renewed, as it is every third of that while the work runs: a node
     /// gone, or a claim it never heard it took, blocks the tenant for no
@@ -387,6 +391,7 @@ impl Settings {
             backup_every: Duration::from_secs(24 * 60 * 60),
             backups_scheduled: true,
             backups_kept: Duration::from_secs(35 * 24 * 60 * 60),
+            backup_tiers: Vec::new(),
             backup_claim: Duration::from_secs(15 * 60),
             request_bounds: RequestBounds::default(),
             claim_clock: Arc::new(BootClock),
@@ -3589,6 +3594,10 @@ impl Inner {
                 Arc::new(
                     writer
                         .writing_format(self.writes_format.clone())
+                        .merging_with(Merging {
+                            flush_rows: *flush_rows,
+                            ..Merging::default()
+                        })
                         .merging_among(self.merge_builds.clone())
                         .measured_by(self.timings.clone())
                         .flushing_due_at(*flush_rows, self.settings.backlog())

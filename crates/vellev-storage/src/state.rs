@@ -49,8 +49,9 @@ pub struct Merging {
     /// A segment with at least this share of its rows dead is rewritten on
     /// its own, to give the space back.
     pub stale: f64,
-    /// How many adjacent small segments are merged into one. Fewer than two
-    /// is taken as two.
+    /// How long a run of adjacent small segments is when it is merged; one
+    /// that can grow no further is merged at two. Fewer than two is taken as
+    /// two.
     pub fanout: usize,
     /// The most live rows a merge produces; a segment holding under half
     /// of it counts as small.
@@ -58,6 +59,9 @@ pub struct Merging {
     /// A collection with more vectors than this in one segment gets a
     /// clustered index.
     pub clustered_above: usize,
+    /// How many rows a flush makes: in the size ratio, a segment of fewer
+    /// live rows counts as this many.
+    pub flush_rows: usize,
 }
 
 impl Default for Merging {
@@ -67,8 +71,64 @@ impl Default for Merging {
             fanout: 4,
             rows: 1_000_000,
             clustered_above: CLUSTERED_ABOVE,
+            flush_rows: 50_000,
         }
     }
+}
+
+/// Whether the largest of `run`, as `(rows, live rows)`, holds no more live
+/// rows than the others together, each counted as a flush's at least.
+fn balanced(run: &[(usize, usize)], merging: &Merging) -> bool {
+    // A floor past a merge's rows would count no differently, and could not
+    // be summed.
+    let floor = merging.flush_rows.min(merging.rows);
+    let counted = run.iter().map(|&(_, live)| live.max(floor));
+    let (all, most) = counted.fold((0, 0), |(all, most), live| (all + live, most.max(live)));
+    most <= all - most
+}
+
+/// The run of segments to merge next, of segments oldest first as
+/// `(rows, live rows)`, if any is due.
+fn planned_run(segments: &[(usize, usize)], merging: &Merging) -> Option<std::ops::Range<usize>> {
+    let fanout = merging.fanout.max(2);
+    let stale = segments.iter().position(|&(rows, live)| {
+        let dead = rows - live;
+        dead > 0 && dead as f64 >= rows as f64 * merging.stale
+    });
+    if let Some(at) = stale {
+        return Some(at..at + 1);
+    }
+    // A segment is small while it holds under half a merge's worth of
+    // rows. A run of small ones is merged once it is `fanout` long, or
+    // once it is as large as it can grow, the next being too many to
+    // add: flushes take in what is written while they build, so they
+    // do not come out a neat fraction of a merge.
+    let small = |live: usize| live < merging.rows / 2;
+    let mut start = 0;
+    while start < segments.len() {
+        let mut end = start;
+        let mut rows = 0;
+        while end < segments.len()
+            && small(segments[end].1)
+            && rows + segments[end].1 <= merging.rows
+        {
+            rows += segments[end].1;
+            end += 1;
+        }
+        let full = end < segments.len() && small(segments[end].1) || rows >= merging.rows / 2;
+        // The longest of it whose largest segment holds no more than the
+        // rest: a merge at least doubles the segment each row is in, past a
+        // flush's rows, so no row is written many times over.
+        let mut held = end;
+        while held > start + 1 && !balanced(&segments[start..held], merging) {
+            held -= 1;
+        }
+        if held - start >= fanout || held - start >= 2 && held == end && full {
+            return Some(start..held);
+        }
+        start += 1;
+    }
+    None
 }
 
 /// A run of adjacent segments to be replaced by one holding their live rows.
@@ -2846,50 +2906,24 @@ impl State {
         self.answers.stamp(now)
     }
 
-    /// The merge most worth doing, if any: a stale segment on its own, else
-    /// the oldest run of enough adjacent small segments.
+    /// The merge most worth doing, if any: see [`planned_run`].
     pub(crate) fn merge_plan(&self, merging: &Merging) -> Option<Merge> {
-        let fanout = merging.fanout.max(2);
-        let live: Vec<usize> = self
-            .segments
-            .iter()
-            .map(|segment| segment.dead.rows() - segment.dead.count())
+        let sizes = self.segments.iter();
+        let sizes: Vec<(usize, usize)> = sizes
+            .map(|segment| {
+                (
+                    segment.file.rows.len(),
+                    segment.dead.rows() - segment.dead.count(),
+                )
+            })
             .collect();
-        let plan = |run: std::ops::Range<usize>| Merge {
+        planned_run(&sizes, merging).map(|run| Merge {
             keys: self.segments[run.clone()]
                 .iter()
                 .map(|segment| segment.meta.key.clone())
                 .collect(),
             run,
-        };
-        let stale = self.segments.iter().zip(&live).position(|(segment, live)| {
-            let dead = segment.file.rows.len() - live;
-            dead > 0 && dead as f64 >= segment.file.rows.len() as f64 * merging.stale
-        });
-        if let Some(at) = stale {
-            return Some(plan(at..at + 1));
-        }
-        // A segment is small while it holds under half a merge's worth of
-        // rows. A run of small ones is merged once it is `fanout` long, or
-        // once it is as large as it can grow, the next being too many to
-        // add: flushes take in what is written while they build, so they
-        // do not come out a neat fraction of a merge.
-        let small = |live: usize| live < merging.rows / 2;
-        let mut start = 0;
-        while start < live.len() {
-            let mut end = start;
-            let mut rows = 0;
-            while end < live.len() && small(live[end]) && rows + live[end] <= merging.rows {
-                rows += live[end];
-                end += 1;
-            }
-            let full = end < live.len() && small(live[end]) || rows >= merging.rows / 2;
-            if end - start >= fanout || end - start >= 2 && full {
-                return Some(plan(start..end));
-            }
-            start = end.max(start + 1);
-        }
-        None
+        })
     }
 
     /// What gathering `merge`'s run takes of its segments, in moments, as
@@ -4190,6 +4224,138 @@ mod tests {
             dropped.indexed <= untexted.indexed,
             "{dropped:?}, {untexted:?}"
         );
+    }
+
+    fn sized(flush_rows: usize) -> Merging {
+        Merging {
+            flush_rows,
+            ..Merging::default()
+        }
+    }
+
+    fn whole(sizes: &[usize]) -> Vec<(usize, usize)> {
+        sizes.iter().map(|&rows| (rows, rows)).collect()
+    }
+
+    /// M2-R2: a run's largest segment holds no more than the rest of it
+    /// together, so a large segment waits until what follows it comes to as
+    /// much, and the small ones behind it merge among themselves.
+    #[test]
+    fn a_large_segment_waits_for_the_rest_of_its_run_to_come_to_as_much() {
+        let t0 = whole(&[400_000, 60_000, 60_000, 60_000, 10_000]);
+        assert_eq!(planned_run(&t0, &sized(10_000)), Some(1..5));
+        // Once they come to as much, it is taken in.
+        let grown = whole(&[200_000, 60_000, 60_000, 60_000, 20_000]);
+        assert_eq!(planned_run(&grown, &sized(10_000)), Some(0..5));
+        // Its live rows are what it holds, those dead short of stale aside.
+        let part_dead = [
+            (100_000, 60_000),
+            (20_000, 20_000),
+            (20_000, 20_000),
+            (20_000, 20_000),
+        ];
+        assert_eq!(planned_run(&part_dead, &sized(10_000)), Some(0..4));
+        // The longest of a run that holds to it, not all or nothing.
+        let after = whole(&[40_000, 40_000, 40_000, 40_000, 400_000]);
+        assert_eq!(planned_run(&after, &sized(10_000)), Some(0..4));
+    }
+
+    /// M2-R2, invariant (iii): a segment under a flush's rows counts as one,
+    /// so that what let-goes flush, of a few rows each, merges at `fanout`.
+    #[test]
+    fn segments_under_a_flush_count_as_one() {
+        let tail = whole(&[9_000, 10, 1, 500]);
+        assert_eq!(planned_run(&tail, &sized(10_000)), Some(0..4));
+        assert_eq!(planned_run(&tail, &sized(1)), None);
+        // However large a flush, the sum of those counted holds.
+        let tail = whole(&[10; 12]);
+        assert_eq!(planned_run(&tail, &sized(usize::MAX / 8)), Some(0..12));
+    }
+
+    /// A run the ratio cuts short is not a full one: it waits to be
+    /// `fanout` long, though the run it was cut from could grow no further.
+    #[test]
+    fn a_run_cut_short_by_the_ratio_is_not_full() {
+        let sizes = whole(&[200_000, 200_000, 450_000, 450_000]);
+        assert_eq!(planned_run(&sizes, &sized(10_000)), Some(2..4));
+    }
+
+    /// Writes to a tenant: rows flushed, some upserted over or deleted from
+    /// the segments there are, then merged until nothing is due. What the
+    /// merges wrote, and the segments left.
+    fn simulated(flushes: &[(usize, usize)], merging: &Merging) -> (usize, Vec<(usize, usize)>) {
+        let (mut segments, mut written) = (Vec::new(), 0);
+        for (at, &(rows, mut killed)) in flushes.iter().enumerate() {
+            // Spread over the segments, from another each time.
+            let count = segments.len();
+            for place in 0..count {
+                let (_, live): &mut (usize, usize) = &mut segments[(at + place) % count];
+                let taken = killed.min(live.div_ceil(3));
+                (*live, killed) = (*live - taken, killed - taken);
+            }
+            segments.push((rows, rows));
+            while let Some(run) = planned_run(&segments, merging) {
+                let live: usize = segments[run.clone()].iter().map(|&(_, live)| live).sum();
+                written += live;
+                segments.splice(run, (live > 0).then_some((live, live)));
+            }
+        }
+        (written, segments)
+    }
+
+    /// M2-R3: under steady flushes a row is written by merges about once
+    /// each time its segment doubles or more, however much the tenant holds.
+    #[test]
+    fn steady_flushes_are_each_merged_a_few_times() {
+        let merging = Merging {
+            rows: 1_024_000,
+            ..sized(1_000)
+        };
+        let (written, _) = simulated(&[(1_000, 0); 500], &merging);
+        assert!(written <= 6 * 500_000, "{written} rows written for 500,000");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+        /// M2-R3 and invariant (iv): whatever is flushed and killed, what
+        /// merges write stays within the worst the ratio allows, and the
+        /// segments left are few. With L = log2(rows / flush_rows): a row is
+        /// in at most L + 1 merges that at least double its segment; a stale
+        /// rewrite writes no more rows than the dead it drops, and those may
+        /// climb again, a series under 1.5 of the rows killed; merges under a
+        /// flush's rows write at most `fanout` of them.
+        #[test]
+        fn merges_write_a_row_about_as_often_as_its_segment_doubles(
+            flushes in proptest::collection::vec((1usize..=4_000, 0usize..1_200), 1..400),
+        ) {
+            let merging = Merging { rows: 64_000, ..sized(1_000) };
+            let (written, segments) = simulated(&flushes, &merging);
+            let flushed: usize = flushes.iter().map(|flush| flush.0).sum();
+            let killed: usize = flushes.iter().map(|flush| flush.1).sum();
+            let levels = (merging.rows / merging.flush_rows).next_power_of_two().ilog2() as usize;
+            let flushes_of = merging.flush_rows * flushes.len();
+            let bound = (levels + 1) * flushed.max(flushes_of) + killed * 3 / 2
+                + merging.fanout * merging.flush_rows;
+            proptest::prop_assert!(written <= bound, "{written} rows written, of {bound}");
+            let live: usize = segments.iter().map(|segment| segment.1).sum();
+            let most = merging.fanout * (live / (merging.rows / 2) + levels + 1);
+            proptest::prop_assert!(segments.len() <= most, "{segments:?}");
+        }
+
+        /// M2-R2: no run's largest segment exceeds the rest of it.
+        #[test]
+        fn a_planned_run_is_balanced(
+            sizes in proptest::collection::vec(1usize..100_000, 0..24),
+        ) {
+            let merging = sized(1_000);
+            if let Some(run) = planned_run(&whole(&sizes), &merging) {
+                let counted = sizes[run].iter().map(|&rows| rows.max(merging.flush_rows));
+                let (all, most) = counted.fold((0, 0), |(all, most), rows| {
+                    (all + rows, most.max(rows))
+                });
+                proptest::prop_assert!(most <= all - most, "{most} of {all}: {sizes:?}");
+            }
+        }
     }
 
     /// A run of tombstones alone is what they take, when anything older is
