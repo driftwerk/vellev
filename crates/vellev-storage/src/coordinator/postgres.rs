@@ -13,10 +13,10 @@ use vellev_core::{NodeId, Partition, RequestId, TenantId};
 use super::{
     base_decision, checked_hold, checked_note, checked_ship_base, checked_ttl, checked_window,
     hold_decision, past_shipped, same_incarnation, Acquired, Adoption, Cleaned, ClusterId, Commit,
-    Committed, Coordinator, CoordinatorError, Forgotten, Generation, Identity, Incarnation,
-    KeyHash, Lease, Lineage, LogPosition, ManifestRef, PartitionKey, Point, PurgeClaim, Purges,
-    Removed, Restore, RestorePoint, Restored, Result, Ship, ShipBase, ShipFacts, Shipping,
-    TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
+    Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten, Generation, Identity,
+    Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, PartitionKey, Point,
+    PurgeClaim, Purges, Removed, Restore, RestorePoint, Restored, Result, Ship, ShipBase,
+    ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
 };
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -32,6 +32,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (10, include_str!("../../migrations/0010_lineage.sql")),
     (11, include_str!("../../migrations/0011_cleaned.sql")),
     (12, include_str!("../../migrations/0012_shipping.sql")),
+    (13, include_str!("../../migrations/0013_restore_epoch.sql")),
 ];
 
 /// The lock shipping's hold on a partition takes, and `forget_history`
@@ -97,9 +98,21 @@ impl PostgresCoordinator {
         Ok(Self { pool })
     }
 
+    /// Give the coordinator a new era, which nothing it has said carries:
+    /// to be run once the database is restored from a backup of itself,
+    /// before any node serves from it, and every node restarted.
+    pub async fn renew_era(&self) -> Result<Era> {
+        let era: Uuid =
+            sqlx::query_scalar("UPDATE vellev.cluster SET era = gen_random_uuid() RETURNING era")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(Era(era))
+    }
+
     async fn row(&self, key: &PartitionKey) -> Result<Option<Snapshot>> {
         Ok(snapshot(
-            "SELECT generation, incarnation, lease_holder, lease_expires_at, log_position, manifest
+            "SELECT generation, incarnation, lease_holder, lease_expires_at, log_position, manifest, restores,
+                    (SELECT era FROM vellev.cluster) AS era
              FROM vellev.partitions WHERE tenant = $1 AND partition = $2",
             key,
         )
@@ -605,14 +618,17 @@ macro_rules! commit {
                  WHERE tenant = $1 AND partition = $2
              ), done AS (
                  UPDATE vellev.partitions
-                 SET log_position = $4, manifest = $5
+                 SET log_position = $4, manifest = $5,
+                     restores = restores
+                         + CASE WHEN $6::uuid IS NOT NULL AND log_position < $4 THEN 1 ELSE 0 END
                  WHERE tenant = $1 AND partition = $2 AND generation = $3
                    AND ((log_position < $4
                          AND ($10::bigint IS NULL
                               OR (log_position = $10 AND manifest IS NOT DISTINCT FROM $11)))
                         OR (log_position = $4 AND manifest IS NOT DISTINCT FROM $5))",
             $guard,
-            "    RETURNING generation, incarnation, lease_holder, lease_expires_at, log_position, manifest
+            "    RETURNING generation, incarnation, lease_holder, lease_expires_at, log_position, manifest, restores,
+                    (SELECT era FROM vellev.cluster) AS era
              ), noted AS (
                  INSERT INTO vellev.commits (tenant, partition, incarnation, position, head)
                  SELECT $1, $2, incarnation, log_position, manifest FROM done
@@ -654,6 +670,9 @@ struct Snapshot {
     #[sqlx(try_from = "i64")]
     log_position: LogPosition,
     manifest: Option<String>,
+    #[sqlx(try_from = "i64")]
+    restores: u64,
+    era: Uuid,
 }
 
 impl Snapshot {
@@ -663,7 +682,10 @@ impl Snapshot {
             incarnation: self.incarnation,
             log_position: self.log_position,
             manifest: self.manifest.clone().map(ManifestRef),
-            epoch: Default::default(),
+            epoch: Epoch {
+                era: Era(self.era),
+                restores: self.restores,
+            },
         }
     }
 
@@ -1022,7 +1044,8 @@ impl Coordinator for PostgresCoordinator {
                      lease_expires_at = now() + make_interval(secs => $4)
                  WHERE tenant = $1 AND partition = $2
                    AND (lease_expires_at IS NULL OR lease_expires_at <= now() OR lease_holder = $3)
-                 RETURNING generation, incarnation, lease_holder, lease_expires_at, log_position, manifest",
+                 RETURNING generation, incarnation, lease_holder, lease_expires_at, log_position, manifest, restores,
+                    (SELECT era FROM vellev.cluster) AS era",
                 key,
             )
             .bind(holder.as_str())

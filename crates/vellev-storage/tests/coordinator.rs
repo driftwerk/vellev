@@ -426,7 +426,7 @@ async fn commits_advance_the_position_and_followers_see_them(h: &dyn Harness) {
             incarnation: leased.incarnation,
             log_position: LogPosition(10),
             manifest: Some(ManifestRef("m10".into())),
-            epoch: Default::default(),
+            epoch: leased.epoch,
         }
     );
     c.commit(
@@ -448,7 +448,7 @@ async fn commits_advance_the_position_and_followers_see_them(h: &dyn Harness) {
             incarnation: leased.incarnation,
             log_position: LogPosition(11),
             manifest: None,
-            epoch: Default::default(),
+            epoch: leased.epoch,
         })
     );
 }
@@ -548,7 +548,7 @@ async fn a_stalled_writer_is_fenced_and_changes_nothing(h: &dyn Harness) {
             incarnation: registered_as,
             log_position: LogPosition(6),
             manifest: Some(ManifestRef("m6".into())),
-            epoch: Default::default(),
+            epoch: leased.epoch,
         })
     );
 }
@@ -3484,6 +3484,7 @@ async fn a_restore_commit_counts_one_restore_and_no_other_commit_does(h: &dyn Ha
         .await
         .unwrap();
     assert_eq!(again.epoch.restores, 2, "a second restore is a second");
+    c.release(&held).await.unwrap();
     let (_, taken) = lease(h, &key, &node("b")).await;
     assert_eq!(
         taken.epoch.restores, 2,
@@ -4244,7 +4245,10 @@ async fn postgres_the_cleaned_record_rolls_forward_over_the_release_before() {
     // As the release before left it: no record anywhere, nor anything a
     // later release added.
     sqlx::raw_sql(
-        "DROP TABLE vellev.shipping;
+        "ALTER TABLE vellev.partitions DROP COLUMN restores;
+         ALTER TABLE vellev.cluster DROP COLUMN era;
+         DELETE FROM vellev.schema_version WHERE version = 13;
+         DROP TABLE vellev.shipping;
          ALTER TABLE vellev.partitions
              DROP CONSTRAINT ship_held,
              DROP CONSTRAINT ship_base_whole,
@@ -5318,7 +5322,10 @@ async fn postgres_shipping_rolls_forward_over_the_release_before() {
     committed_heads(&pg, &before, &[(1, "l1"), (2, "m2")]).await;
     // As the release before left it: no shipping anywhere.
     sqlx::raw_sql(
-        "DROP TABLE vellev.shipping;
+        "ALTER TABLE vellev.partitions DROP COLUMN restores;
+         ALTER TABLE vellev.cluster DROP COLUMN era;
+         DELETE FROM vellev.schema_version WHERE version = 13;
+         DROP TABLE vellev.shipping;
          ALTER TABLE vellev.partitions
              DROP CONSTRAINT ship_held,
              DROP CONSTRAINT ship_base_whole,
@@ -5533,7 +5540,10 @@ async fn postgres_tenants_there_before_lineages_are_each_given_one() {
     // As the release before left it: no lineage anywhere, nor anything a
     // later release added.
     sqlx::raw_sql(
-        "DROP TABLE vellev.shipping;
+        "ALTER TABLE vellev.partitions DROP COLUMN restores;
+         ALTER TABLE vellev.cluster DROP COLUMN era;
+         DELETE FROM vellev.schema_version WHERE version = 13;
+         DROP TABLE vellev.shipping;
          ALTER TABLE vellev.partitions
              DROP CONSTRAINT ship_held,
              DROP CONSTRAINT ship_base_whole,

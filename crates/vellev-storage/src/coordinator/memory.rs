@@ -14,8 +14,8 @@ use vellev_core::{NodeId, RequestId, TenantId};
 use super::{
     base_decision, checked_hold, checked_note, checked_ship_base, checked_ttl, checked_window,
     hold_decision, past_shipped, same_incarnation, window_start, Acquired, Adoption, Cleaned,
-    ClusterId, Commit, Committed, Coordinator, CoordinatorError, Forgotten, Generation, Identity,
-    Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, PartitionKey, Point,
+    ClusterId, Commit, Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten, Generation,
+    Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, PartitionKey, Point,
     PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, Ship, ShipBase, ShipFacts,
     Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
 };
@@ -62,6 +62,10 @@ struct Row {
     lease: Option<(NodeId, DateTime<Utc>)>,
     log_position: LogPosition,
     manifest: Option<ManifestRef>,
+    /// How many restores the partition has had in its incarnation.
+    restores_made: u64,
+    /// The era of the coordinator the row is of, as it is renewed.
+    era: Arc<Mutex<Era>>,
     /// Every commit since the partition was registered, oldest first.
     history: Vec<RestorePoint>,
     /// The restores recorded lately, with when each was.
@@ -125,7 +129,10 @@ impl Row {
             incarnation: self.incarnation,
             log_position: self.log_position,
             manifest: self.manifest.clone(),
-            epoch: Default::default(),
+            epoch: Epoch {
+                era: *self.era.lock().expect("era lock"),
+                restores: self.restores_made,
+            },
         }
     }
 
@@ -157,6 +164,7 @@ struct Purge {
 #[derive(Debug)]
 pub struct MemoryCoordinator {
     cluster: ClusterId,
+    era: Arc<Mutex<Era>>,
     clock: Arc<dyn Clock>,
     generations: AtomicU64,
     rows: Mutex<HashMap<PartitionKey, Row>>,
@@ -183,6 +191,7 @@ impl MemoryCoordinator {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             cluster: ClusterId(Uuid::new_v4()),
+            era: Arc::new(Mutex::new(Era(Uuid::new_v4()))),
             clock,
             generations: AtomicU64::new(0),
             rows: Mutex::new(HashMap::new()),
@@ -191,6 +200,13 @@ impl MemoryCoordinator {
             keys: Mutex::new(Vec::new()),
             purges: Mutex::default(),
         }
+    }
+
+    /// Give the coordinator a new era: see `PostgresCoordinator::renew_era`.
+    pub fn renew_era(&self) -> Era {
+        let era = Era(Uuid::new_v4());
+        *self.era.lock().expect("era lock") = era;
+        era
     }
 
     /// Whether `tenant` has any key.
@@ -300,6 +316,8 @@ impl Coordinator for MemoryCoordinator {
                 lease: None,
                 log_position: LogPosition(0),
                 manifest: None,
+                restores_made: 0,
+                era: self.era.clone(),
                 history: Vec::new(),
                 restores: Vec::new(),
                 restore_window: None,
@@ -510,6 +528,7 @@ impl Coordinator for MemoryCoordinator {
             });
         }
         if let (true, Some(restore)) = (advances, commit.restore) {
+            row.restores_made += 1;
             let restored = Restored {
                 restore,
                 incarnation: row.incarnation,
