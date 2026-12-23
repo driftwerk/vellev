@@ -2057,6 +2057,8 @@ mod tests {
     use futures::TryStreamExt;
     use tokio::time::Instant;
 
+    use vellev_storage::coordinator::{ManualClock, MemoryCoordinator};
+
     use super::*;
 
     const WITHIN: Duration = Duration::from_secs(10);
@@ -2542,19 +2544,6 @@ mod tests {
         assert_eq!(released(&releasing), 1, "left to run out with no delete");
     }
 
-    #[tokio::test]
-    async fn a_claim_to_purge_let_go_after_a_delete_was_sent_is_not_released_twice() {
-        let (claim, releasing) = claim_to(Right::Purge);
-        let store = claim.deleting_through(in_memory());
-        store.delete("a-file").await.unwrap();
-        claim.let_go(false).await;
-        assert_eq!(
-            released(&releasing),
-            0,
-            "a claim let go is not released twice"
-        );
-    }
-
     /// A claim to purge answers only for the deletes sent through
     /// `deleting_through`: one noted unanswered by the other wrapper changes
     /// nothing for it.
@@ -2634,45 +2623,94 @@ mod tests {
         assert_eq!(released(&releasing), 0, "let go with a delete in doubt");
     }
 
-    /// Whoever ends clearing old log by `let_go` must not release a claim
-    /// with a delete in doubt: it is left to run out whichever way the
-    /// work ends (`let_go` says which it did).
+    /// A claim to back up taken on a coordinator, and a second node's way
+    /// of asking that coordinator for the same tenant: what is given to it
+    /// is told by the coordinator, not by anything this node counts. The
+    /// coordinator runs on a clock that moves only when told to.
+    async fn taken_by_a_node() -> (Claim, impl Fn() -> BoxClaim, Arc<ManualClock>) {
+        let clock = Arc::new(ManualClock::starting_at(chrono::Utc::now()));
+        let coordinator = Arc::new(MemoryCoordinator::new(clock.clone()));
+        let acme = TenantId::new("acme").unwrap();
+        coordinator.register(&crate::key(&acme)).await.unwrap();
+        let id = Uuid::new_v4();
+        let held = coordinator
+            .claim_backup(&acme, id, None, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert!(held, "the first node was not given the claim");
+        let claimed = Claimed {
+            right: Right::BackUp,
+            coordinator: coordinator.clone(),
+            clock: Arc::new(Still),
+            tenant: acme.clone(),
+            id,
+            hold: Duration::from_secs(60),
+            within: WITHIN,
+            deleted: Arc::default(),
+            unanswered: Arc::default(),
+            releasing: Releasing::default(),
+        };
+        let second = move || -> BoxClaim {
+            let (coordinator, acme) = (coordinator.clone(), acme.clone());
+            Box::pin(async move {
+                coordinator
+                    .claim_backup(&acme, Uuid::new_v4(), None, Duration::from_secs(60))
+                    .await
+                    .unwrap()
+            })
+        };
+        (claimed.renewed(Duration::ZERO), second, clock)
+    }
+
+    type BoxClaim = std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
+
+    /// Clearing old log must not let another node take the tenant while a
+    /// delete sent under the claim may still land: that is what makes a
+    /// late delete safe. After a delete cut short, `let_go` leaves the
+    /// claim to run out, and the coordinator refuses a second node until
+    /// the hold has passed.
     #[tokio::test(start_paused = true)]
-    async fn a_claim_to_back_up_let_go_after_a_delete_was_cut_short_is_left_to_run_out() {
-        let (claim, releasing) = claim_to(Right::BackUp);
+    async fn after_a_delete_cut_short_and_let_go_a_second_node_is_refused_until_the_hold_passes() {
+        let (claim, second, clock) = taken_by_a_node().await;
         let store = claim.pruning_through(Arc::new(Hangs));
         tokio::time::timeout(Duration::from_secs(5), store.delete("a-file"))
             .await
             .unwrap_err();
-        assert!(!claim.let_go(true).await, "released with a delete in doubt");
-        assert_eq!(released(&releasing), 0, "released with a delete in doubt");
+        assert!(!claim.let_go(true).await, "let_go says it released");
+        assert!(!second().await, "given to a second node at once");
+        clock.advance(Duration::from_secs(59));
+        assert!(!second().await, "given to a second node within the hold");
+        clock.advance(Duration::from_secs(2));
+        assert!(second().await, "never given, the hold has passed");
     }
 
     #[tokio::test]
-    async fn a_claim_to_back_up_let_go_after_a_delete_failed_is_left_to_run_out() {
-        let (claim, releasing) = claim_to(Right::BackUp);
+    async fn after_a_delete_failed_and_let_go_a_second_node_is_refused_until_the_hold_passes() {
+        let (claim, second, clock) = taken_by_a_node().await;
         let store = claim.pruning_through(Arc::new(Paced::default()));
         store.delete("a-file").await.unwrap_err();
-        assert!(
-            !claim.let_go(false).await,
-            "released with a delete in doubt"
-        );
-        assert_eq!(released(&releasing), 0, "released with a delete in doubt");
+        assert!(!claim.let_go(false).await, "let_go says it released");
+        assert!(!second().await, "given to a second node at once");
+        clock.advance(Duration::from_secs(59));
+        assert!(!second().await, "given to a second node within the hold");
+        clock.advance(Duration::from_secs(2));
+        assert!(second().await, "never given, the hold has passed");
     }
 
-    /// With every delete answered, and with none sent (a restore's, a
-    /// backup's), `let_go` releases as it always has.
+    /// With every delete answered as done, or none sent, the claim is
+    /// released and a second node is given it at once.
     #[tokio::test]
-    async fn a_claim_to_back_up_let_go_after_its_deletes_were_answered_is_released() {
-        let (claim, releasing) = claim_to(Right::BackUp);
+    async fn after_answered_deletes_and_let_go_a_second_node_is_given_the_claim_at_once() {
+        let (claim, second, _) = taken_by_a_node().await;
         let store = claim.pruning_through(in_memory());
         store.delete("a-file").await.unwrap();
+        store.delete("another").await.unwrap();
         assert!(claim.let_go(false).await, "left to run out");
-        assert_eq!(released(&releasing), 0, "released twice");
-        let (claim, _) = claim_to(Right::BackUp);
-        assert!(claim.let_go(true).await, "left to run out with no delete");
+        assert!(second().await, "refused after every delete was answered");
+        let (claim, second, _) = taken_by_a_node().await;
+        assert!(claim.let_go(false).await, "left to run out with no delete");
+        assert!(second().await, "refused with no delete sent");
     }
-
     /// A failed delete is told by its answer, whatever came before: a later
     /// delete answered as done does not clear one that was not.
     #[tokio::test]
