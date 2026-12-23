@@ -9,7 +9,7 @@ use vellev_core::{
     Collection, CollectionName, Distance, Object, ObjectId, RequestId, Value, Version,
 };
 use vellev_index::clustered::{ClusteredIndex, Unfit};
-use vellev_index::filter::{Filter, Predicate, RowIndex};
+use vellev_index::filter::{Filter, Predicate, RowIndex, RowValues};
 use vellev_index::text::{
     dictionary_bytes, last_grown_at, table_bytes, FieldShape, TextIndex, Tokenized, Vocabulary,
     VOCABULARY_OFF,
@@ -1010,8 +1010,6 @@ struct Block {
 struct Walked {
     /// Each searchable property, by collection.
     fields: Vec<(CollectionId, String, FieldShape)>,
-    /// The properties each collection's filter index holds values of.
-    filtered: HashMap<CollectionId, HashSet<String>>,
     /// Its rows, in order.
     blocks: Vec<Block>,
 }
@@ -1026,8 +1024,11 @@ struct Gone {
     encoded: usize,
     /// The bytes of their vectors' values.
     values: usize,
-    /// How many of each collection's rows, and their [`payload_bytes`].
-    collections: HashMap<CollectionId, (usize, usize)>,
+    /// How many of each collection's rows, and the bytes of the filter
+    /// values they alone held and held at all.
+    collections: HashMap<CollectionId, (usize, usize, usize)>,
+    /// About how many bytes each block's rows take tokenized.
+    tokens: Vec<usize>,
     /// How many of each field's holders, and of the rows that have it, in
     /// the order [`Walked`] has them.
     holders: Vec<usize>,
@@ -1041,7 +1042,18 @@ impl Gone {
         self.encoded += encoded;
         self.values += vectors.get(at).map_or(0, std::mem::size_of_val);
         let of = self.collections.entry(row.collection).or_default();
-        *of = (of.0 + 1, of.1 + payload_bytes(row, &parts.walked.filtered));
+        let values = parts
+            .collections
+            .iter()
+            .find(|filtered| filtered.collection == row.collection)
+            .and_then(|filtered| {
+                let by_row = &filtered.by_row;
+                let of = by_row.binary_search_by_key(&(at as u32), |of| of.row);
+                of.ok().map(|of| by_row[of])
+            });
+        let (alone, held) = values.map_or((0, 0), |of| (of.alone, of.held));
+        *of = (of.0 + 1, of.1 + alone as usize, of.2 + held as usize);
+        self.tokens.resize(parts.walked.blocks.len(), 0);
         self.holders.resize(parts.walked.fields.len(), 0);
         self.with_field.resize(parts.walked.fields.len(), 0);
         let fields = &parts.walked.fields;
@@ -1054,8 +1066,11 @@ impl Gone {
             .zip(&mut self.with_field[first..]);
         for ((_, _, shape), (holders, with_field)) in its.zip(counts) {
             if let Ok(of) = shape.rows.binary_search(&(at as u32)) {
-                *holders += usize::from(shape.per_row[of]);
+                *holders += shape.per_row[of] as usize;
                 *with_field += 1;
+                if let Some(tokens) = self.tokens.get_mut(at / ROWS_IN_BLOCK) {
+                    *tokens += shape.held_by(shape.per_row[of]);
+                }
             }
         }
     }
@@ -1077,11 +1092,12 @@ impl Gone {
 struct Filtered {
     collection: CollectionId,
     rows: usize,
-    /// Their [`payload_bytes`].
-    payload: usize,
-    /// The bytes of its filter index, and of those the text of its values.
+    /// The bytes of its filter index, of those the ones that are no value's,
+    /// and what each row holds of the values, with their sum.
     index: usize,
-    text: usize,
+    rest: usize,
+    by_row: Vec<RowValues>,
+    held: usize,
 }
 
 /// What a segment's rows and indexes come to, for a merge's [`Reckoning`]:
@@ -1112,38 +1128,28 @@ impl Parts {
     /// once.
     pub(crate) fn of(file: &SegmentFile, indexes: &Indexes) -> Self {
         use rayon::prelude::*;
-        let filtered: HashMap<CollectionId, HashSet<String>> = indexes
-            .iter()
-            .map(|(collection, index)| {
-                let names = index.rows.properties().map(str::to_string);
-                (*collection, names.collect())
-            })
-            .collect();
         let rows = || {
             let sizes = file.rows.par_iter().map(row_sizes);
             let sizes: Vec<(usize, usize)> = sizes.collect();
-            let mut payloads: HashMap<CollectionId, usize> = HashMap::new();
-            for row in &file.rows {
-                *payloads.entry(row.collection).or_default() += payload_bytes(row, &filtered);
-            }
             let (copied, encoded) = sizes.iter().fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
-            (copied, encoded, payloads)
+            (copied, encoded)
         };
         let indexed = || {
             let (mut collections, mut fields) = (Vec::new(), Vec::new());
             let mut tokens = vec![0; file.rows.len().div_ceil(ROWS_IN_BLOCK)];
             for (collection, index) in indexes {
-                let ((bytes, text), shapes) = rayon::join(
-                    || (index.rows.resident(), index.rows.value_text()),
+                let ((bytes, (by_row, values)), shapes) = rayon::join(
+                    || (index.rows.resident(), index.rows.held_by_row()),
                     || index.text.shapes(ROWS_IN_BLOCK, &mut tokens),
                 );
                 let rows = index.rows.rows().len() as usize;
                 collections.push(Filtered {
                     collection: *collection,
                     rows,
-                    payload: 0,
                     index: bytes,
-                    text,
+                    rest: bytes.saturating_sub(values),
+                    held: by_row.iter().map(|of| of.held as usize).sum(),
+                    by_row,
                 });
                 for (name, shape) in shapes {
                     fields.push((*collection, name.to_string(), shape));
@@ -1151,15 +1157,7 @@ impl Parts {
             }
             (collections, fields, tokens)
         };
-        let ((copied, encoded, payloads), (collections, fields, tokens)) =
-            rayon::join(rows, indexed);
-        let collections = collections
-            .into_iter()
-            .map(|filtered| Filtered {
-                payload: payloads.get(&filtered.collection).copied().unwrap_or(0),
-                ..filtered
-            })
-            .collect();
+        let ((copied, encoded), (collections, fields, tokens)) = rayon::join(rows, indexed);
         let blocks = tokens.into_iter().map(|tokens| Block { tokens }).collect();
         Self {
             #[cfg(test)]
@@ -1176,7 +1174,6 @@ impl Parts {
                     fields
                 },
                 blocks,
-                filtered,
             }),
         }
     }
@@ -1373,26 +1370,6 @@ fn framed_int(value: i64) -> usize {
         -2_147_483_648..=4_294_967_295 => 5,
         _ => 9,
     }
-}
-
-/// The bytes of a row's values that its collection's filter index holds,
-/// `filtered` naming them: what that index's share of them goes by.
-fn payload_bytes(row: &Row, filtered: &HashMap<CollectionId, HashSet<String>>) -> usize {
-    let Some(filtered) = filtered.get(&row.collection) else {
-        return 0;
-    };
-    let values = row.object.properties.iter();
-    let values = values.filter(|(name, _)| filtered.contains(*name));
-    values
-        .map(|(_, value)| match value {
-            Value::Text(text) => text.len(),
-            Value::TextArray(texts) => texts
-                .iter()
-                .map(|text| std::mem::size_of::<String>() + text.len())
-                .sum(),
-            _ => std::mem::size_of::<i64>(),
-        })
-        .sum()
 }
 
 fn row_sizes(Row { object, .. }: &Row) -> (usize, usize) {
@@ -3079,31 +3056,21 @@ impl State {
             frames += kept;
             values += held as f64;
             for filtered in &parts.collections {
-                let Filtered {
-                    collection,
-                    rows,
-                    payload,
-                    index,
-                    text,
-                } = filtered;
-                let (dead, dead_payload) = gone
+                let (dead, alone, held) = gone
                     .collections
-                    .get(collection)
+                    .get(&filtered.collection)
                     .copied()
                     .unwrap_or_default();
-                let live = rows.saturating_sub(dead);
-                *rows_of.entry(*collection).or_default() += live as f64;
-                // The text of the values left is no more than the live rows
-                // hold. The rest of the index may lie on its long rows or its
-                // short.
-                let live_payload = payload.saturating_sub(dead_payload);
-                let by_rows = live as f64 / (*rows).max(1) as f64;
-                let by_payload = live_payload as f64 / (*payload).max(1) as f64;
-                let text = (*text).min(*index);
-                besides +=
-                    text.min(live_payload) as f64 + (index - text) as f64 * by_rows.max(by_payload);
+                let live = filtered.rows.saturating_sub(dead);
+                *rows_of.entry(filtered.collection).or_default() += live as f64;
+                // No more values are left than all but those a dead row alone
+                // held, nor than the live rows hold between them.
+                let but_alone = filtered.index.saturating_sub(alone);
+                let by_live = filtered.rest + filtered.held.saturating_sub(held);
+                if live > 0 {
+                    besides += but_alone.min(by_live) as f64;
+                }
             }
-            let mut tokens_kept = 0.0;
             for (at, (collection, name, shape)) in parts.walked.fields.iter().enumerate() {
                 // A dropped collection's text counts for nothing.
                 if self.catalog.schema(*collection).is_none() {
@@ -3111,25 +3078,17 @@ impl State {
                 }
                 let dead = gone.holders.get(at).copied().unwrap_or(0);
                 let share = 1.0 - dead as f64 / shape.holders.max(1) as f64;
-                tokens_kept += shape.held as f64 * share;
                 let dead = gone.with_field.get(at).copied().unwrap_or(0);
                 let rows = 1.0 - dead as f64 / shape.rows.len().max(1) as f64;
                 let field = fields.entry((*collection, name.as_str())).or_default();
                 field.add(shape, share, rows);
             }
-            // Which chunk the tokens fall in goes by each block's live rows,
-            // and how many they are by the holders left.
-            let in_blocks = parts.walked.blocks.iter().enumerate().map(|(at, block)| {
+            tokens.extend(parts.walked.blocks.iter().enumerate().map(|(at, block)| {
                 let rows = (parts.count - at * ROWS_IN_BLOCK).min(ROWS_IN_BLOCK);
                 let live = rows - segment.dead.dead_in_block(at);
-                (live, block.tokens as f64 * live as f64 / rows as f64)
-            });
-            let spread: f64 = in_blocks.clone().map(|(_, tokens)| tokens).sum();
-            let scale = match spread > 0.0 && live_rows < parts.count {
-                true => tokens_kept / spread,
-                false => 1.0,
-            };
-            tokens.extend(in_blocks.map(|(live, those)| (live as f64, those * scale)));
+                let dead = gone.tokens.get(at).copied().unwrap_or(0);
+                (live as f64, block.tokens.saturating_sub(dead) as f64)
+            }));
         }
         for (collection, rows) in rows_of {
             let dimensions = self

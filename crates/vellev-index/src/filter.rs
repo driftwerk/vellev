@@ -483,6 +483,28 @@ impl PropertyIndex {
     }
 }
 
+/// The bytes of the values one row holds: those no other row does, and all of
+/// them, each whole however many hold it.
+#[derive(Debug, Clone, Copy)]
+pub struct RowValues {
+    pub row: u32,
+    pub alone: u32,
+    pub held: u32,
+}
+
+/// About how many bytes one value and the rows holding it take.
+fn value_bytes(key: &Key, rows: &RoaringBitmap) -> usize {
+    // Its place in its map, a node's share of it, and what a bitmap's
+    // vector of containers takes at its least, four of them: as a value
+    // held by one row is measured to take, 245 bytes past its text.
+    const VALUE: usize = std::mem::size_of::<(Key, RoaringBitmap)>() + 176;
+    let text = match key {
+        Key::Text(text) => text.capacity(),
+        _ => 0,
+    };
+    VALUE + text + rows.serialized_size()
+}
+
 /// Which rows hold which value, for each filterable property of one
 /// collection's rows. Rows are numbered by the caller.
 ///
@@ -501,18 +523,31 @@ impl RowIndex {
         self.properties.keys().map(String::as_str)
     }
 
-    /// The bytes of the text of its values: of [`Self::resident`], what each
-    /// different value takes for its own length.
-    pub fn value_text(&self) -> usize {
-        let keys = self
-            .properties
-            .values()
-            .flat_map(|index| index.values.keys());
-        keys.map(|key| match key {
-            Key::Text(text) => text.capacity(),
-            _ => 0,
-        })
-        .sum()
+    /// What each row holding a value has of [`Self::resident`], rows
+    /// ascending, and the bytes of all the values, each counted once.
+    pub fn held_by_row(&self) -> (Vec<RowValues>, usize) {
+        let mut rows = std::collections::BTreeMap::<u32, (usize, usize)>::new();
+        let mut all = 0;
+        for index in self.properties.values() {
+            for (key, holders) in &index.values {
+                let bytes = value_bytes(key, holders);
+                all += bytes;
+                for row in holders {
+                    let of = rows.entry(row).or_default();
+                    of.1 += bytes;
+                    if holders.len() == 1 {
+                        of.0 += bytes;
+                    }
+                }
+            }
+        }
+        let said = |bytes: usize| u32::try_from(bytes).unwrap_or(u32::MAX);
+        let rows = rows.into_iter().map(|(row, (alone, held))| RowValues {
+            row,
+            alone: said(alone),
+            held: said(held),
+        });
+        (rows.collect(), all)
     }
 
     /// About how many bytes the index takes in memory: every row recorded,
@@ -521,10 +556,6 @@ impl RowIndex {
     /// property to a thread.
     pub fn resident(&self) -> usize {
         use rayon::prelude::*;
-        // Its place in its map, a node's share of it, and what a bitmap's
-        // vector of containers takes at its least, four of them: as a value
-        // held by one row is measured to take, 245 bytes past its text.
-        const VALUE: usize = std::mem::size_of::<(Key, RoaringBitmap)>() + 176;
         let bitmap = |rows: &RoaringBitmap| rows.serialized_size();
         let properties: usize = self
             .properties
@@ -533,13 +564,7 @@ impl RowIndex {
                 let values: usize = index
                     .values
                     .iter()
-                    .map(|(key, rows)| {
-                        let text = match key {
-                            Key::Text(text) => text.capacity(),
-                            _ => 0,
-                        };
-                        VALUE + text + bitmap(rows)
-                    })
+                    .map(|(key, rows)| value_bytes(key, rows))
                     .sum();
                 let runs: usize = index.runs.as_ref().map_or(0, |runs| {
                     runs.levels

@@ -154,10 +154,16 @@ pub struct FieldShape {
     /// About how many bytes its rows make tokenized.
     pub held: usize,
     /// The rows that have it, ascending, and how many of its
-    /// [`Self::holders`] each of them is: the different tokens it holds, up
-    /// to the most a `u16` says.
+    /// [`Self::holders`] each of them is: the different tokens it holds.
     pub rows: Vec<u32>,
-    pub per_row: Vec<u16>,
+    pub per_row: Vec<u32>,
+}
+
+impl FieldShape {
+    /// About how many bytes of [`Self::held`] a row of `holders` is.
+    pub fn held_by(&self, holders: u32) -> usize {
+        (u128::from(holders) * self.held as u128 / self.holders.max(1) as u128) as usize
+    }
 }
 
 /// The least a token's postings hold: a vector's first allocation is of
@@ -416,7 +422,7 @@ impl TextIndex {
     /// What a merge's reckoning takes of each property, adding to `tokens`
     /// about how many bytes each `every` rows take tokenized, as
     /// [`Self::tokenized_resident`] counts them, their share going by how
-    /// many words each row has. Bytes for rows past its end are left out. A
+    /// many different tokens each row holds. Bytes for rows past its end are left out. A
     /// walk over every token and every row holding text, once.
     pub fn shapes(&self, every: usize, tokens: &mut [usize]) -> Vec<(&str, FieldShape)> {
         const HELD: usize = std::mem::size_of::<(String, u32)>();
@@ -428,7 +434,7 @@ impl TextIndex {
             let mut postings = field.rows.capacity() * 4 + field.lengths.capacity() * 4;
             let mut held = 0;
             shape.rows = field.rows.clone();
-            shape.per_row = vec![0u16; field.rows.len()];
+            shape.per_row = vec![0u32; field.rows.len()];
             for (token, of) in &field.postings {
                 shape.vocabulary.add(token);
                 shape.token_bytes += token.len();
@@ -444,12 +450,10 @@ impl TextIndex {
                     + of.blocks.capacity() * std::mem::size_of::<Block>();
             }
             shape.postings = postings.saturating_sub(shape.tokens * LEAST_POSTINGS);
-            let words: u64 = field.lengths.iter().map(|words| u64::from(*words)).sum();
             shape.held = held;
-            let each = held as f64 / words.max(1) as f64;
-            for (row, words) in field.rows.iter().zip(&field.lengths) {
+            for (row, holders) in field.rows.iter().zip(&shape.per_row) {
                 if let Some(tokens) = tokens.get_mut(*row as usize / every) {
-                    *tokens += (f64::from(*words) * each) as usize;
+                    *tokens += shape.held_by(*holders);
                 }
             }
             shape
