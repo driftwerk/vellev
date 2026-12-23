@@ -3183,7 +3183,7 @@ impl Node {
     }
 
     /// Whether this node writes for `tenant` now.
-    pub fn holds(&self, tenant: &TenantId) -> bool {
+    pub fn writes_for(&self, tenant: &TenantId) -> bool {
         self.0.held(tenant).is_some()
     }
 
@@ -3194,11 +3194,13 @@ impl Node {
     /// model it cannot run.
     pub async fn refuse_unembeddable(&self, tenant: &TenantId, batch: &Batch) -> Result<()> {
         self.0.served(tenant)?;
-        if self.unusable_models() == 0 || self.holds(tenant) || self.holder(tenant).await?.is_some()
+        if self.unusable_models() == 0
+            || self.writes_for(tenant)
+            || self.holder(tenant).await?.is_some()
         {
             return Ok(());
         }
-        let reader = self.reader(tenant, Freshness::Strong).await?;
+        let reader = self.current_copy(tenant).await?;
         // A request answered already is answered as it was.
         let answered = batch
             .request
@@ -3206,9 +3208,8 @@ impl Node {
         if answered {
             return Ok(());
         }
-        let wanted = reader.read_sighted(|_, sighted| sighted.partition.clone());
-        let cannot = wanted
-            .wanted(&batch.mutations, FORMAT_VERSION)
+        let cannot = reader
+            .wanted(&batch.mutations)
             .into_iter()
             .find_map(|(embedding, _)| self.0.embedders.cannot(&embedding));
         match cannot {

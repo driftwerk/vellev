@@ -1181,13 +1181,22 @@ request:
   against the tenant's queries on both nodes. A hybrid search that has its
   answer by the words waits 5 seconds at most for the holder's.
 - A write is embedded for by the one node that holds its tenant, whichever
-  node it reaches. If that node cannot use the model, every node answers
-  every such write `model_unavailable` until it is put right, or is
-  stopped and so lets the tenant go to another node. No node sends a
-  request on to one that can embed it.
+  node it reaches. A holder that finds it cannot use the model answers
+  `model_unavailable` and gives the tenant up, unless a restore is running
+  on it; other writes of that tenant under way there at that moment are
+  told to try again, or that their outcome is unknown. A node that knows
+  it cannot make a vector a write needs does not take a tenant nobody
+  holds for it, but answers `model_unavailable` and leaves it for a node
+  that can; once one has taken it, the others send its writes on to it.
+  So such writes go through once one reaches an able node; with none able,
+  each is refused and the tenant is left where it is. Writes that need no
+  vector made, those that bring their own and deletes among them, are made
+  as ever. `vellev_embedding_models_unusable` on a node's `/metrics` counts
+  the models it has been asked for and cannot run.
 
 So the Rust client does not treat the two alike. A write answered
-`model_unavailable` fails at once: no other address would say otherwise.
+`model_unavailable` fails at once: it asks no other address. Sending it
+again, as the same request, may reach a node that can make it.
 A search is asked of every other address the client knows first, at once,
 and then tried again as it is after `unavailable`, with the same tries and
 waits, failing with `model_unavailable` only when they are spent. A client

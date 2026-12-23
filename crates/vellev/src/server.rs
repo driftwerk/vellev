@@ -929,7 +929,7 @@ async fn forwarded(
     // A node that cannot run some model takes no tenant here, before it
     // is known what the write needs: it only looks for who holds it, and
     // leaves the rest to the handler (DW-669).
-    let holder = if node.unusable_models() > 0 && !node.holds(&tenant) {
+    let holder = if node.unusable_models() > 0 && !node.writes_for(&tenant) {
         match node.holder(&tenant).await {
             Ok(Some(holder)) => holder,
             _ => return Ok(next.run(request).await),

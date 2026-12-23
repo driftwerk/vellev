@@ -519,7 +519,7 @@ impl Embedders {
     /// Why this node is known to be unable to embed as `embedding` says,
     /// if it is: its build or setup never runs the model, or a lasting
     /// fault met in using it stands now. Nothing is asked of the model.
-    pub fn cannot(&self, embedding: &Embedding) -> Option<EmbedError> {
+    pub fn cannot(&self, embedding: &Embedding) -> Option<crate::EmbedError> {
         let run = match self.run(embedding) {
             Ok(run) => run?,
             Err(error) => return error.lasting().is_some().then_some(error),
@@ -533,7 +533,7 @@ impl Embedders {
     pub fn unusable_models(&self) -> usize {
         let never = self.never.lock().expect("never lock").len();
         let models = self.models.lock().expect("models lock");
-        never + models.held.values().filter(|held| held.lacking()).count()
+        never + models.held.values().filter(|held| held.0.lacking()).count()
     }
 
     /// Whether a collection that embeds as `embedding` says could be

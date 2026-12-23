@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::time::Instant;
 
 use tokio::sync::OnceCell;
-use vellev_core::{CollectionName, TenantId};
+use vellev_core::{CollectionName, Embedding, TenantId};
 use vellev_embed::Embedders;
 use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogPosition};
-use vellev_storage::{Follower, Observer, Partition, State, StorageError};
+use vellev_storage::format::FORMAT_VERSION;
+use vellev_storage::{Follower, Mutation, Observer, Partition, State, StorageError};
 
 use crate::{key, Asked, Inner, Node, NodeError, Result, Tenant};
 
@@ -116,6 +117,16 @@ impl Reader {
                 },
             )
         })
+    }
+
+    /// The texts `mutations` would leave to be embedded, as far as what
+    /// the reader has can tell: see [`Partition::wanted`].
+    pub(crate) fn wanted(&self, mutations: &[Mutation]) -> Vec<(Embedding, String)> {
+        let partition = match &self.from {
+            From::Writer(tenant) => tenant.partition(),
+            From::Follower(followed) => followed.follower.partition(),
+        };
+        partition.wanted(mutations, FORMAT_VERSION)
     }
 
     /// The vector to search `collection` with for `text`, or `None` if the
@@ -284,6 +295,14 @@ impl Node {
         }
     }
 
+    /// A copy of `tenant` with all that is committed now, for the node's
+    /// own looking: no query of the tenant's is counted for it.
+    pub(crate) async fn current_copy(&self, tenant: &TenantId) -> Result<Reader> {
+        let (followed, _) = self.copy_of(tenant).await?;
+        let (caught_up, _) = self.caught_up(tenant, followed).await?;
+        Ok(Reader::new(From::Follower(caught_up), true))
+    }
+
     /// Tell the node that the read of `tenant` it gave `reader` for was
     /// turned away unanswered, for want of a thread to read on. If
     /// the read had nothing costly done, it is counted as never asked,
@@ -384,7 +403,7 @@ impl Node {
 
 impl Inner {
     /// The writer, if this node holds the tenant now.
-    fn held(&self, tenant: &TenantId) -> Option<Arc<Tenant>> {
+    pub(crate) fn held(&self, tenant: &TenantId) -> Option<Arc<Tenant>> {
         let open = self.opened();
         let writer = open.tenants.get(tenant)?.get()?;
         writer.held().then(|| writer.clone())

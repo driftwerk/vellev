@@ -4,8 +4,8 @@ use common::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use vellev_api::REQUEST;
-use vellev_core::{NodeId, TenantId};
-use vellev_storage::coordinator::{Generation, Partition, PartitionKey};
+use vellev_core::{NodeId, Partition, TenantId};
+use vellev_storage::coordinator::{Generation, PartitionKey};
 
 /// An object as answered, without its version, which every object has
 /// and versions.rs checks.
@@ -2878,15 +2878,6 @@ async fn a_holder_that_cannot_embed_gives_the_tenant_up_to_a_node_that_can() {
     wrong.with_notes(embedded_by(&url)).await;
     let fox = json!({ "properties": { "title": "a red fox" } });
     let named = [(REQUEST, "6f1c2b9e-1d0a-4c55-9a3e-2f6c4d8b7a13")];
-    let write = |node: &Served| {
-        node.call_headed(
-            Some(KEY),
-            Method::PUT,
-            &object(1),
-            Some(fox.clone()),
-            &named,
-        )
-    };
     let unusable = |node: &Served| {
         sample(
             &node.app.metrics().encoded(),
@@ -2895,7 +2886,10 @@ async fn a_holder_that_cannot_embed_gives_the_tenant_up_to_a_node_that_can() {
         )
     };
     assert_eq!(unusable(&wrong), Some(0.0));
-    assert_eq!(write(&wrong).await, model_unavailable("setup"));
+    assert_eq!(
+        write(&wrong, &named, &fox).await,
+        model_unavailable("setup")
+    );
     assert_eq!(unusable(&wrong), Some(1.0), "and says so");
     assert_eq!(holder(&cluster).await, None, "given up");
     // Nor taken again, by a write it cannot make.
@@ -2908,7 +2902,7 @@ async fn a_holder_that_cannot_embed_gives_the_tenant_up_to_a_node_that_can() {
     assert_eq!(self::generation(&cluster).await, generation, "not taken");
     // Nothing of the refusal is kept: the same request is made by a node
     // that can, and from then on the unable one sends writes on to it.
-    let (status, body) = write(&right).await;
+    let (status, body) = write(&right, &named, &fox).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let other = json!({ "properties": { "title": "a brown fox" } });
     wrong.ok(Method::PUT, &object(2), Some(other)).await;
@@ -2953,6 +2947,13 @@ async fn with_no_node_able_the_lease_stops_moving_and_what_needs_no_model_is_don
     let supplied = json!({ "properties": { "title": "a red fox" }, "vector": [9.0, 3.0] });
     first.ok(Method::PUT, &object(1), Some(supplied)).await;
     second.ok(Method::DELETE, &object(1), None).await;
+}
+
+/// The first object written to `node`, as `named` says.
+async fn write(node: &Served, named: &[(&str, &str)], body: &Value) -> (StatusCode, Value) {
+    let body = Some(body.clone());
+    node.call_headed(Some(KEY), Method::PUT, &object(1), body, named)
+        .await
 }
 
 fn embedded_by(url: &str) -> Value {
