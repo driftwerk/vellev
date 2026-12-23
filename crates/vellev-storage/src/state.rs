@@ -4515,6 +4515,111 @@ mod tests {
         planned_run(sizes, merging, &|_| 0).run
     }
 
+    /// A tenant of the benchmark: its segments' live rows, oldest first, and
+    /// those not yet flushed.
+    struct Soaked {
+        segments: Vec<usize>,
+        unflushed: usize,
+    }
+
+    /// The largest merged segment the step-3 benchmark's preload and soak
+    /// make under a cap of `cap` rows, and when the first past
+    /// [`CLUSTERED_ABOVE`] was committed: §9.5's six tenants, three of them
+    /// active, the set moving on by one each minute; 1,000 rows a second in
+    /// flushes of 10,000; one merge turn, asked for in order; 2,000 rows a
+    /// second built (a build of 300,000 rows took 150 s); and a tenant that
+    /// is merging kept until its merge ends, as the spare does.
+    fn soaked(cap: usize) -> (usize, Option<usize>) {
+        const FLUSH: usize = 10_000;
+        const SOAK: usize = 1_800;
+        const TURN: usize = 60;
+        const ACTIVE: usize = 3;
+        const RATE: usize = 1_000;
+        const BUILT: usize = 2_000;
+        let preload = [
+            (400_000, 60_000),
+            (300_000, 50_000),
+            (0, 80_000),
+            (0, 60_000),
+            (0, 40_000),
+            (0, 30_000),
+        ];
+        let mut tenants: Vec<Soaked> = preload
+            .iter()
+            .map(|&(merged, flushed)| Soaked {
+                segments: [merged, flushed, flushed, flushed]
+                    .into_iter()
+                    .filter(|&rows| rows > 0)
+                    .collect(),
+                unflushed: 0,
+            })
+            .collect();
+        let merging = Merging {
+            build_at_most: cap,
+            ..sized(FLUSH)
+        };
+        let due = |segments: &[usize]| {
+            let sizes = whole(segments);
+            planned_run(&sizes, &merging, &|run| segments[run].iter().sum()).run
+        };
+        let mut queue = std::collections::VecDeque::new();
+        // The tenant building, its run, and the second it commits.
+        let mut building: Option<(usize, std::ops::Range<usize>, usize)> = None;
+        let (mut largest, mut first) = (0, None);
+        for now in 0..SOAK {
+            for place in 0..ACTIVE {
+                let at = (now / TURN + place) % tenants.len();
+                let tenant = &mut tenants[at];
+                tenant.unflushed += RATE / ACTIVE;
+                if tenant.unflushed >= FLUSH {
+                    tenant.segments.push(tenant.unflushed);
+                    tenant.unflushed = 0;
+                }
+            }
+            if let Some((at, run, ends)) = building.clone() {
+                if ends <= now {
+                    let rows: usize = tenants[at].segments[run.clone()].iter().sum();
+                    tenants[at].segments.splice(run, [rows]);
+                    largest = largest.max(rows);
+                    if rows > CLUSTERED_ABOVE {
+                        first.get_or_insert(now);
+                    }
+                    building = None;
+                }
+            }
+            for (at, tenant) in tenants.iter().enumerate() {
+                let busy = queue.contains(&at) || building.as_ref().is_some_and(|b| b.0 == at);
+                if !busy && due(&tenant.segments).is_some() {
+                    queue.push_back(at);
+                }
+            }
+            if building.is_none() {
+                if let Some(at) = queue.pop_front() {
+                    if let Some(run) = due(&tenants[at].segments) {
+                        let rows: usize = tenants[at].segments[run.clone()].iter().sum();
+                        building = Some((at, run, now + rows.div_ceil(BUILT)));
+                    }
+                }
+            }
+        }
+        (largest, first)
+    }
+
+    /// M2-R6: the benchmark makes a clustered merge early in its soak at a
+    /// cap of 400,000 rows, and still makes one at 230,000, its preload's
+    /// segments merging with the soak's. A cap no past `CLUSTERED_ABOVE`
+    /// makes none.
+    #[test]
+    fn the_benchmarks_soak_makes_a_clustered_merge_past_the_cap_it_needs() {
+        for cap in [400_000, 230_000] {
+            let (largest, first) = soaked(cap);
+            println!("cap {cap}: largest {largest}, first clustered at {first:?} s of 1,800");
+            assert!(largest <= cap, "{largest} rows, past {cap}");
+            assert!(first.is_some_and(|at| at < 900), "{first:?} at {cap}");
+        }
+        assert_eq!(soaked(CLUSTERED_ABOVE).1, None);
+    }
+
     /// Writes to a tenant: rows flushed, some upserted over or deleted from
     /// the segments there are, then merged until nothing is due. What the
     /// merges wrote, and the segments left.
