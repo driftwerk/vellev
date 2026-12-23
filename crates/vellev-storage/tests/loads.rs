@@ -7,6 +7,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::AtomicU64;
 
 use common::*;
+use object_store::path::Path;
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use vellev_storage::account::{note, Account, Loads, FLOOR};
 use vellev_storage::{Batch, Embedded, Follower, Writer};
 
@@ -179,4 +184,127 @@ async fn what_a_restore_loads_to_go_back_to_is_counted() {
     let restored = writer.restore(then.manifest.as_ref(), then.log_position);
     restored.await.unwrap();
     assert!(blobs.most.load(Ordering::SeqCst) > FLOOR);
+}
+
+const KEPT: usize = 1 << 20;
+
+/// A store that keeps [`KEPT`] bytes of its own at each read, as one opening
+/// connections keeps them.
+#[derive(Debug, Default)]
+struct Pooling {
+    inner: InMemory,
+    keeping: AtomicBool,
+    kept: Mutex<Vec<Vec<u8>>>,
+}
+
+impl std::fmt::Display for Pooling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pooling")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Pooling {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if self.keeping.load(Ordering::SeqCst) {
+            self.kept.lock().unwrap().push(vec![0; KEPT]);
+        }
+        self.inner.get_opts(location, options).await
+    }
+    async fn delete(&self, location: &Path) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
+/// What an open through `commits` is booked with.
+async fn opened_through(cluster: &Cluster, commits: Arc<Unreliable>) -> isize {
+    let committed = cluster.committed().await;
+    let account = Account::new();
+    let key = cluster.key.clone();
+    let open = Follower::open_through(key, cluster.blobs.clone(), commits, &committed);
+    let follower = account.of(open).await.unwrap();
+    let held = account.held();
+    drop(follower);
+    held
+}
+
+/// A cluster with logs to replay past a checkpoint, over `store`.
+async fn with_logs(store: Arc<Pooling>) -> Cluster {
+    let mut cluster = Cluster::new().await;
+    cluster.blobs = Arc::new(ObjectBlobs::new(store));
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("docs")]).await.unwrap();
+    writer.flush().await.unwrap();
+    for n in 0..20 {
+        writer.commit(vec![upsert("docs", n, 1)]).await.unwrap();
+    }
+    cluster
+}
+
+/// What the store keeps for itself as it is read is its own, not the load's.
+#[tokio::test]
+async fn what_the_store_keeps_for_itself_is_no_loads() {
+    let store = Arc::new(Pooling::default());
+    let cluster = with_logs(store.clone()).await;
+    let commits = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let plain = opened_through(&cluster, commits.clone()).await;
+    store.keeping.store(true, Ordering::SeqCst);
+    let pooled = opened_through(&cluster, commits).await;
+    assert!(!store.kept.lock().unwrap().is_empty(), "nothing read");
+    assert!(
+        pooled <= plain + FLOOR as isize,
+        "{pooled} booked, {plain} without the store's own"
+    );
+}
+
+/// As [`what_the_store_keeps_for_itself_is_no_loads`], of the coordinator.
+#[tokio::test]
+async fn what_the_coordinator_keeps_for_itself_is_no_loads() {
+    let cluster = with_logs(Arc::new(Pooling::default())).await;
+    let commits = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let plain = opened_through(&cluster, commits.clone()).await;
+    commits.keeps.store(KEPT, Ordering::SeqCst);
+    let pooled = opened_through(&cluster, commits.clone()).await;
+    assert!(
+        !commits.kept.lock().unwrap().is_empty(),
+        "no commits listed"
+    );
+    assert!(
+        pooled <= plain + FLOOR as isize,
+        "{pooled} booked, {plain} without the coordinator's own"
+    );
 }

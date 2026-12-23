@@ -225,6 +225,9 @@ pub struct Partition {
     /// Serialises catch-up, and remembers the newest coordinator generation
     /// seen so an older reading of the committed state is recognised as stale.
     seen: Mutex<Generation>,
+    /// What a test has run as logs are replayed into this copy.
+    #[cfg(test)]
+    replaying: std::sync::Mutex<Option<Hook>>,
     /// Where the partition's commits are recorded, if known: so that the
     /// logs a load replays can be fetched together, named by the commits'
     /// rows, rather than one after another, each named by the next.
@@ -614,6 +617,8 @@ impl Partition {
             blobs,
             state: Published::default(),
             seen: Mutex::new(Generation(0)),
+            #[cfg(test)]
+            replaying: std::sync::Mutex::new(None),
             commits: None,
             replayed: std::sync::Mutex::default(),
         }
@@ -1109,6 +1114,11 @@ impl Partition {
                         let threads =
                             account::Threads::of_the_current_account(Decodes::shared().slots());
                         let threads = threads.map_err(StorageError::Background)?;
+                        #[cfg(test)]
+                        if let Some(Hook(then)) = self.replaying.lock().expect("hook lock").clone()
+                        {
+                            then();
+                        }
                         let together = threads.run(|| state.apply_together(&tail.logs))?;
                         self.replayed_together(together);
                         let replaced = self.changing(|now| std::mem::replace(now, state));
@@ -1129,6 +1139,10 @@ impl Partition {
                 let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
                 let threads = threads.map_err(StorageError::Background)?;
                 for run in tail.logs.chunks(REPLAYED_TOGETHER) {
+                    #[cfg(test)]
+                    if let Some(Hook(then)) = self.replaying.lock().expect("hook lock").clone() {
+                        then();
+                    }
                     let prepared: Vec<state::Prepared> = self.read(|state| {
                         let (prepared, most) = threads.run(|| state.prepared_together(run));
                         self.replayed_together(state::Together {
@@ -6551,6 +6565,76 @@ mod tests {
         let on = on.lock().unwrap().clone();
         assert_eq!(on.len(), 3, "two flushes and a merge: {on:?}");
         assert!(!on.contains(&std::thread::current().id()), "{on:?}");
+    }
+
+    /// Have `follower` run `then` as it replays logs.
+    fn at_replaying(follower: &Follower, then: impl Fn() + Send + Sync + 'static) {
+        *follower.0.replaying.lock().unwrap() = Some(Hook(Arc::new(then)));
+    }
+
+    /// A writer with a collection made, and a copy that follows it.
+    async fn followed() -> (Writer, Arc<Follower>) {
+        let writer = writer().await;
+        writer.commit(vec![create()]).await.unwrap();
+        let blobs = writer.partition.blobs.clone();
+        let key = writer.lease.key.clone();
+        let committed = writer.coordinator.committed(&key).await.unwrap().unwrap();
+        let follower = Follower::open(key, blobs, &committed).await.unwrap();
+        (writer, Arc::new(follower))
+    }
+
+    async fn caught_up(writer: &Writer, follower: &Follower) {
+        let key = &writer.lease.key;
+        let committed = writer.coordinator.committed(key).await.unwrap().unwrap();
+        follower.catch_up(&committed).await.unwrap();
+    }
+
+    /// A copy catching up replays logs off the async threads, whether it
+    /// loads a checkpoint first or only follows the log (M6b, review).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_catch_up_replays_off_the_async_threads() {
+        let (writer, follower) = followed().await;
+        let on: Arc<std::sync::Mutex<Vec<_>>> = Arc::default();
+        let seen = on.clone();
+        at_replaying(&follower, move || {
+            seen.lock().unwrap().push(std::thread::current().id());
+        });
+        writer.commit(indexable(0)).await.unwrap();
+        caught_up(&writer, &follower).await;
+        writer.flush().await.unwrap();
+        writer.commit(indexable(10_000)).await.unwrap();
+        caught_up(&writer, &follower).await;
+        let on = on.lock().unwrap().clone();
+        assert_eq!(on.len(), 2, "{on:?}");
+        assert!(!on.contains(&std::thread::current().id()), "{on:?}");
+    }
+
+    /// A catch-up given up as it replays is still the one under way until
+    /// its replay ends: no other begins beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catch_up_dropped_as_it_replays_is_waited_for() {
+        let (writer, follower) = followed().await;
+        let writer = Arc::new(writer);
+        let (reached, at_replay) = std::sync::mpsc::channel();
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        at_replaying(&follower, move || {
+            let _ = reached.send(());
+            let _ = held.lock().unwrap().recv_timeout(FREE_HELD);
+        });
+        writer.commit(indexable(0)).await.unwrap();
+        let catch_up = || {
+            let (writer, follower) = (writer.clone(), follower.clone());
+            tokio::spawn(async move { caught_up(&writer, &follower).await })
+        };
+        let first = catch_up();
+        until("the replay reached", || at_replay.try_recv().is_ok()).await;
+        first.abort();
+        let second = catch_up();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!second.is_finished(), "beside a replay under way");
+        let_go.send(()).unwrap();
+        second.await.unwrap();
     }
 
     /// A merge dropped as its segment is encoded holds its turn until the
