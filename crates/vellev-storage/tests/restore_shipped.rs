@@ -1,0 +1,283 @@
+//! A point of a partition's history restored from what was shipped to the
+//! backup store (DW-668), into a cluster that has nothing of the old one.
+
+mod common;
+
+use common::*;
+use vellev_storage::backups::Held;
+use vellev_storage::coordinator::{ClusterId, Lineage, Restore, ShipBase};
+use vellev_storage::link::Timeline;
+use vellev_storage::restore_shipped::{assemble, Point};
+use vellev_storage::shipper::{Batch, Shipper};
+
+struct Always;
+
+#[async_trait]
+impl Held for Always {
+    async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    fn still(&self) -> bool {
+        true
+    }
+}
+
+fn lineage() -> Lineage {
+    Lineage(uuid::Uuid::from_u128(1))
+}
+
+fn cluster_id() -> ClusterId {
+    ClusterId(uuid::Uuid::from_u128(2))
+}
+
+fn a_backup() -> Arc<dyn Blobs> {
+    Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())))
+}
+
+fn ns(state: &State, objects: &[u8]) -> Vec<Option<i64>> {
+    objects
+        .iter()
+        .map(|object| n_of(state, "notes", *object))
+        .collect()
+}
+
+/// A partition with a checkpoint at 3 (notes 1 and 2, then a flush), and
+/// writes at 4, 5 and 6, each 10 seconds after the one before.
+async fn written() -> (Cluster, Writer) {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![create("notes"), upsert("notes", 1, 1)])
+        .await
+        .unwrap();
+    writer.commit(vec![upsert("notes", 2, 2)]).await.unwrap();
+    writer.flush().await.unwrap();
+    for object in 3..=5 {
+        cluster.clock.advance(Duration::from_secs(10));
+        writer
+            .commit(vec![upsert("notes", object, i64::from(object))])
+            .await
+            .unwrap();
+    }
+    (cluster, writer)
+}
+
+/// Shipping begun at the newest checkpoint, and all that is committed
+/// shipped.
+async fn shipped(cluster: &Cluster, backup: &Arc<dyn Blobs>) -> Timeline {
+    let now = cluster.committed().await.incarnation;
+    let rows = cluster
+        .coordinator
+        .commits_after(&cluster.key, now, LogPosition(0), 1_000)
+        .await
+        .unwrap();
+    let row = rows
+        .into_iter()
+        .rfind(|row| row.head.0.contains("/manifest/"))
+        .expect("a checkpoint");
+    let c = &cluster.coordinator;
+    c.hold_for_shipping(&cluster.key, now, row.position)
+        .await
+        .unwrap();
+    let base = ShipBase {
+        position: row.position,
+        checkpoint: row.head.clone(),
+        checkpoint_at: row.position,
+    };
+    c.record_base(&cluster.key, now, &base).await.unwrap();
+    let shipper = Shipper::new(
+        cluster.blobs.clone(),
+        backup.clone(),
+        cluster.coordinator.clone(),
+        cluster.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    let batch = shipper.ship_batch(now, 100).await.unwrap();
+    assert!(matches!(batch, Batch::Shipped { stalled: None, .. }), "{batch:?}");
+    shipper.timeline(now)
+}
+
+/// The partition of a cluster of nothing, restored to what `assembled` says,
+/// and the notes it then holds.
+async fn restored(assembled: &vellev_storage::restore_shipped::Assembled) -> Vec<Option<i64>> {
+    let lost = Cluster {
+        blobs: a_backup(),
+        ..Cluster::new().await
+    };
+    let writer = lost.writer().await;
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = writer
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    ready.commit().await.unwrap();
+    let committed = lost.committed().await;
+    let follower = Follower::open(lost.key.clone(), lost.blobs.clone(), &committed)
+        .await
+        .unwrap();
+    follower
+        .partition()
+        .read(|state| ns(state, &[1, 2, 3, 4, 5]))
+}
+
+#[tokio::test]
+async fn the_latest_point_is_put_back_whole_in_a_cluster_that_has_nothing() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(assembled.position, cluster.committed().await.log_position);
+    assert_eq!(assembled.newest_shipped, assembled.position);
+    assert_eq!(assembled.checkpoint, Some(LogPosition(3)));
+    assert_eq!(
+        restored(&assembled).await,
+        [Some(1), Some(2), Some(3), Some(4), Some(5)]
+    );
+}
+
+#[tokio::test]
+async fn a_position_is_put_back_as_it_was_then() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    for (position, expected) in [
+        (3, [Some(1), Some(2), None, None, None]),
+        (4, [Some(1), Some(2), Some(3), None, None]),
+        (5, [Some(1), Some(2), Some(3), Some(4), None]),
+    ] {
+        let assembled = assemble(&backup, &timeline, Point::Position(LogPosition(position)))
+            .await
+            .unwrap();
+        assert_eq!(assembled.position, LogPosition(position));
+        assert_eq!(restored(&assembled).await, expected, "position {position}");
+    }
+}
+
+#[tokio::test]
+async fn a_moment_is_the_last_commit_at_or_before_it() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let now = cluster.committed().await.incarnation;
+    let rows = cluster
+        .coordinator
+        .commits_after(&cluster.key, now, LogPosition(0), 1_000)
+        .await
+        .unwrap();
+    let at = |position: u64| {
+        rows.iter()
+            .find(|row| row.position == LogPosition(position))
+            .unwrap()
+            .at
+    };
+    // Exactly at a commit, and between two.
+    let exactly = assemble(&backup, &timeline, Point::At(at(4))).await.unwrap();
+    assert_eq!(exactly.position, LogPosition(4));
+    let between = at(4) + chrono::Duration::seconds(5);
+    let between = assemble(&backup, &timeline, Point::At(between)).await.unwrap();
+    assert_eq!(between.position, LogPosition(4));
+    assert_eq!(between.committed_at, at(4));
+    // After the last, the last; before the first shipped, none.
+    let late = at(6) + chrono::Duration::days(1);
+    let late = assemble(&backup, &timeline, Point::At(late)).await.unwrap();
+    assert_eq!(late.position, LogPosition(6));
+    let early = at(3) - chrono::Duration::seconds(1);
+    assert!(assemble(&backup, &timeline, Point::At(early)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_point_before_what_was_shipped_or_not_shipped_is_refused() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    // Shipping began at the checkpoint, 3: nothing of 2 is there, and
+    // nothing of 7.
+    for position in [1, 2, 7] {
+        let refused = assemble(&backup, &timeline, Point::Position(LogPosition(position))).await;
+        assert!(refused.is_err(), "position {position}: {refused:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_latest_stops_where_the_links_stop_being_unbroken_and_says_what_was_shipped() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    // The link of 5 is lost from the backup store.
+    backup.delete(&timeline.link(LogPosition(5))).await.unwrap();
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(assembled.newest_shipped, LogPosition(6));
+    assert_eq!(assembled.position, LogPosition(4), "the last reached unbroken");
+    assert_eq!(
+        restored(&assembled).await,
+        [Some(1), Some(2), Some(3), None, None]
+    );
+    // A point asked for by name is refused, not moved.
+    let asked = assemble(&backup, &timeline, Point::Position(LogPosition(6))).await;
+    assert!(asked.is_err());
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_what_was_shipped_is_refused_not_restored() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let files = backup
+        .list(&format!("{}files/", timeline.prefix()))
+        .await
+        .unwrap();
+    assert!(!files.is_empty());
+    for file in &files {
+        let mut bytes = backup.get(&file.key).await.unwrap().to_vec();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        backup.put(&file.key, Bytes::from(bytes)).await.unwrap();
+    }
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    let lost = Cluster {
+        blobs: a_backup(),
+        ..Cluster::new().await
+    };
+    let writer = lost.writer().await;
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let refused = match writer
+        .restore_from(assembled.source.clone(), Some(&assembled.head), restore, None, &Always)
+        .await
+    {
+        Ok(ready) => ready.commit().await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+    assert!(refused.is_err(), "a damaged checkpoint file is not put back");
+}
+
+#[tokio::test]
+async fn nothing_shipped_is_nothing_to_restore() {
+    let (cluster, _writer) = written().await;
+    let now = cluster.committed().await.incarnation;
+    let timeline = Timeline {
+        tenant: cluster.key.tenant.clone(),
+        lineage: lineage(),
+        cluster: cluster_id(),
+        incarnation: now,
+        partition: cluster.key.partition,
+    };
+    let refused = assemble(&a_backup(), &timeline, Point::Latest).await;
+    assert!(refused.is_err());
+}

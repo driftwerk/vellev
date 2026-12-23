@@ -22,6 +22,7 @@ mod merge_builds;
 mod mutation;
 mod partition;
 pub mod prefix;
+pub mod restore_shipped;
 mod published;
 mod search;
 pub mod shipper;
