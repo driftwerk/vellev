@@ -151,9 +151,15 @@ differently:
   no host, a node does not start** if either is given and `PGHOST` names no
   host either (unset, or a directory), or if `PGHOSTADDR` is not an IP
   address: the driver could reach a local Postgres, or the wrong host.
-- `sslmode=verify-ca` now works. In earlier releases the node panicked on it
-  as it connected. It checks that the server's certificate is signed by a
-  trusted authority, not the name in it; use `verify-full` to check both.
+- `sslmode=verify-ca` now connects. In earlier releases the node panicked on
+  it. **Use `verify-full`**: under `verify-ca` the name in the certificate is
+  not checked, and the public certificate authorities are trusted as well as
+  `sslrootcert`, so a certificate anyone obtained from one of them for their
+  own name is accepted.
+- **Before upgrading, change a database password or user name that holds an
+  emoji, a control or private-use character, or a mix of right-to-left and
+  left-to-right text.** Under SCRAM authentication the driver now refuses it,
+  and the node does not start.
 - A value given as `options[name]=value` has its spaces and backslashes
   escaped by the driver. Remove any escaping done by hand, or it is doubled.
 - Backslash escapes in a `~/.pgpass` password are now undone, as other
@@ -162,7 +168,8 @@ differently:
 
 The driver keeps what it read of the TLS files (`sslrootcert`, `sslcert`,
 `sslkey`), so a node has it read them again every minute: a certificate or key
-renewed on disk is used by connections opened after that.
+renewed on disk is used by connections opened after that. Replace a file
+whole (write beside it and rename), so that none is read half-written.
 
 ### What a node answers
 

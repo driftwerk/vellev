@@ -67,6 +67,23 @@ const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// giving up; each retry needs a release to land between its two statements.
 const ACQUIRE_ATTEMPTS: usize = 3;
 
+/// A failure to connect, as it may be said. sqlx (0.9) puts a user name and
+/// password through SASLprep for SCRAM, and fails where Postgres and libpq
+/// take the bytes as they are; its error names the character it stopped at.
+fn repeating_no_secret(error: sqlx::Error) -> CoordinatorError {
+    match &error {
+        sqlx::Error::Configuration(why) if why.to_string().starts_with("Failed to saslprep") => {
+            CoordinatorError::InvalidArgument(
+                "the database user name or password holds a character SASLprep does not \
+                 allow, such as an emoji or a control character, which the database driver \
+                 refuses: change it"
+                    .into(),
+            )
+        }
+        _ => error.into(),
+    }
+}
+
 /// Give rustls a provider for what does not name one, as sqlx does not under
 /// `sslmode=verify-ca`: the node has two in its build (`aws-lc-rs` through the
 /// AWS SDK), and rustls then panics rather than pick. `ring` is what sqlx
@@ -129,7 +146,8 @@ impl PostgresCoordinator {
             .max_connections(max_connections)
             .acquire_timeout(acquire_within)
             .connect(url)
-            .await?;
+            .await
+            .map_err(repeating_no_secret)?;
         let mut made = Self::with_pool(pool).await?;
         made.rereading = Some(Arc::new(rereading(made.pool.clone())));
         Ok(made)

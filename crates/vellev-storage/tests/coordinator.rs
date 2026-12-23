@@ -6611,6 +6611,47 @@ async fn a_tls_file_changed_on_disk_is_read_again() {
     assert_eq!(greetings.recv().await, Some(false), "not read again");
 }
 
+/// sqlx (0.9) refuses, under SCRAM, a password SASLprep does not allow, and
+/// its error names the character it stopped at: what the node says must
+/// repeat none of it.
+#[tokio::test]
+async fn a_password_sqlx_cannot_prepare_is_refused_without_repeating_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            let mut read = vec![0; 1024];
+            // The startup message; ask for SCRAM.
+            assert!(near.read(&mut read).await.unwrap() > 0);
+            let mut ask = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0".to_vec();
+            near.write_all(&ask).await.unwrap();
+            // The client's first message, which ends with its nonce.
+            let length = near.read(&mut read).await.unwrap();
+            let first = String::from_utf8_lossy(&read[..length]).into_owned();
+            let nonce = first.rsplit_once("r=").unwrap().1;
+            let challenge = format!("r={nonce}server,s=c2FsdA==,i=4096");
+            ask = b"R".to_vec();
+            ask.extend((8 + challenge.len() as u32).to_be_bytes());
+            ask.extend(11u32.to_be_bytes());
+            ask.extend(challenge.as_bytes());
+            near.write_all(&ask).await.unwrap();
+        }
+    });
+    let url = format!("postgres://u:pw%F0%9F%94%91@127.0.0.1:{port}/db?sslmode=disable");
+    let refused = PostgresCoordinator::connect(&url, 1, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    let mut said = format!("{refused} {refused:?}");
+    let mut source = std::error::Error::source(&refused);
+    while let Some(error) = source {
+        said += &format!(" {error} {error:?}");
+        source = error.source();
+    }
+    assert!(said.contains("SASLprep"), "{said}");
+    assert!(!said.contains('\u{1F511}'), "{said}");
+}
+
 #[tokio::test]
 async fn a_call_waiting_for_a_connection_gives_up_within_its_bound() {
     let Some(pg) = Pg::connect_beside(1).await else {
