@@ -2411,6 +2411,17 @@ struct Kept {
     for_budget: bool,
 }
 
+/// What a test has writers' openings do before they begin: see
+/// [`Node::hold_openings`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OpeningHeld {
+    #[default]
+    Not,
+    Waiting,
+    Dies,
+}
+
 #[derive(Debug, Default)]
 struct Open {
     tenants: HashMap<TenantId, Opening>,
@@ -2434,6 +2445,8 @@ struct Inner {
     /// How many writers and copies for reads this node has opened.
     writers_opened: AtomicU64,
     copies_opened: AtomicU64,
+    /// See [`Node::hold_openings`].
+    openings_held: watch::Sender<OpeningHeld>,
     limits: Arc<Limits>,
     /// The tenants purged lately whose cached files this node has dropped.
     dropped: Mutex<std::collections::HashSet<TenantId>>,
@@ -2827,6 +2840,7 @@ impl Node {
             keys: Keys::default(),
             writers_opened: AtomicU64::new(0),
             copies_opened: AtomicU64::new(0),
+            openings_held: watch::Sender::default(),
             dropped: Mutex::default(),
             cluster_format: AtomicU16::new(0),
             writes_format: Arc::new(AtomicU16::new(0)),
@@ -3454,7 +3468,11 @@ impl Node {
             open.tenants.entry(tenant.clone()).or_default().clone()
         };
         let (inner, id, shared) = (self.0.clone(), tenant.clone(), opening.clone());
+        let mut held_by_test = self.0.openings_held.subscribe();
         let opened = tokio::spawn(async move {
+            let held = held_by_test.wait_for(|held| *held != OpeningHeld::Waiting);
+            let dies = held.await.is_ok_and(|held| *held == OpeningHeld::Dies);
+            assert!(!dies, "an opening's task ends, as a test asks");
             let opened = shared.get_or_try_init(|| inner.opening(&id)).await;
             if opened.is_ok() {
                 inner.opened().followers.remove(&id);
@@ -3481,6 +3499,13 @@ impl Node {
             }
         }
         opened
+    }
+
+    /// Test hook: from now on, have each writer's opening wait before it
+    /// begins, its entry made, until told otherwise; or end its task there.
+    #[doc(hidden)]
+    pub fn hold_openings(&self, holding: OpeningHeld) {
+        self.0.openings_held.send_replace(holding);
     }
 
     /// The other node that holds `tenant` now, if one does. Takes and
