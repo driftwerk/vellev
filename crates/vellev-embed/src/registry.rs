@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -324,6 +324,9 @@ pub struct Embedders {
     models: Mutex<Models>,
     /// The models lately found to be ones this node does not run, so that
     /// each is logged once while it stands.
+    /// The models collections here asked for that this node's build or
+    /// setup never runs: [`NEVER_KEPT`] of them at most.
+    never: Mutex<HashSet<(EmbeddingProvider, String, u32)>>,
     refused: Mutex<Told>,
     /// The local models the node has loaded.
     #[cfg(feature = "local")]
@@ -363,6 +366,10 @@ impl Told {
         }
     }
 }
+
+/// How many models a node's build or setup never runs are kept count of: a
+/// collection may name any region, so there is no end of them.
+const NEVER_KEPT: usize = 64;
 
 impl Embedders {
     pub fn new(settings: Settings) -> Self {
@@ -423,6 +430,7 @@ impl Embedders {
         Self {
             models: Mutex::default(),
             refused: Mutex::default(),
+            never: Mutex::default(),
             #[cfg(feature = "local")]
             room: crate::local::Room::new(
                 settings.local_models,
@@ -458,6 +466,10 @@ impl Embedders {
                     ..
                 } = embedding;
                 let asked = (provider.clone(), model.clone(), *dimensions);
+                let mut never = self.never.lock().expect("never lock");
+                if never.len() < NEVER_KEPT {
+                    never.insert(asked.clone());
+                }
                 let mut refused = self.refused.lock().expect("refused lock");
                 refused.first(&asked, Instant::now(), self.settings.fault_stands)
             };
@@ -502,6 +514,38 @@ impl Embedders {
         let shared = Arc::new(Shared::new(self.provider(&run)?));
         models.hold(run, shared.clone());
         Ok(Some(shared))
+    }
+
+    /// Why this node is known to be unable to embed as `embedding` says,
+    /// if it is: its build or setup never runs the model, or a lasting
+    /// fault met in using it stands now. Nothing is asked of the model.
+    pub fn cannot(&self, embedding: &Embedding) -> Option<crate::EmbedError> {
+        let run = match self.run(embedding) {
+            Ok(run) => run?,
+            Err(error) => return error.lasting().is_some().then_some(error),
+        };
+        let shared = self.models.lock().expect("models lock").asked_for(&run)?;
+        shared.fault(self.settings.fault_stands)
+    }
+
+    /// Whether this node met a lasting fault in embedding as `embedding`
+    /// says and has not embedded so since, or never runs the model.
+    pub fn lacking(&self, embedding: &Embedding) -> bool {
+        let run = match self.run(embedding) {
+            Ok(Some(run)) => run,
+            Ok(None) => return false,
+            Err(error) => return error.lasting().is_some(),
+        };
+        let shared = self.models.lock().expect("models lock").asked_for(&run);
+        shared.is_some_and(|shared| shared.lacking())
+    }
+
+    /// How many models collections have asked this node for that it could
+    /// not run, and has not run since.
+    pub fn unusable_models(&self) -> usize {
+        let never = self.never.lock().expect("never lock").len();
+        let models = self.models.lock().expect("models lock");
+        never + models.held.values().filter(|held| held.0.lacking()).count()
     }
 
     /// Whether a collection that embeds as `embedding` says could be

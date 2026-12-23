@@ -1,9 +1,13 @@
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use vellev_api::REQUEST;
+use vellev_core::{NodeId, Partition, TenantId};
+use vellev_storage::coordinator::{Generation, PartitionKey};
 
 /// An object as answered, without its version, which every object has
 /// and versions.rs checks.
@@ -2860,51 +2864,179 @@ async fn embedding_server_down_for(down: &'static str) -> String {
     url
 }
 
+/// A node that finds it cannot embed for a tenant it holds gives the
+/// tenant up, so that the next write goes to one that can; and does not
+/// take it again for a write it cannot make (DW-669).
 #[tokio::test]
-async fn a_write_the_holding_node_cannot_embed_is_refused_by_every_node_and_makes_nothing() {
+async fn a_holder_that_cannot_embed_gives_the_tenant_up_to_a_node_that_can() {
     let url = keyed_embedding_server("sk-right-0123456789abcdef").await;
     let cluster = Cluster::new();
-    let wrong = cluster
-        .serve_embedding_keyed(&url, "sk-wrong-0123456789abcdef")
-        .await;
+    // A fault met stands no longer than a second on this one.
+    let brief = vellev_embed::Settings {
+        keys: [(url.clone(), "sk-wrong-0123456789abcdef".to_string())].into(),
+        fault_stands: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let wrong = cluster.serve_embedding_with(&url, brief).await;
     let right = cluster
         .serve_embedding_keyed(&url, "sk-right-0123456789abcdef")
         .await;
-    let embedding = json!({
+    wrong.with_notes(embedded_by(&url)).await;
+    // Another collection on the same model, which words its texts its own
+    // way.
+    let docs = "/v1/tenants/acme/collections/docs";
+    let mut schema = notes(embedded_by(&url));
+    schema["name"] = json!("docs");
+    schema["embedding"]["document_prefix"] = json!("a ");
+    wrong.ok(Method::PUT, docs, Some(schema)).await;
+    let fox = json!({ "properties": { "title": "a red fox" } });
+    let named = [(REQUEST, "6f1c2b9e-1d0a-4c55-9a3e-2f6c4d8b7a13")];
+    let unusable = |node: &Served| {
+        sample(
+            &node.app.metrics().encoded(),
+            "vellev_embedding_models_unusable",
+            &[],
+        )
+    };
+    assert_eq!(unusable(&wrong), Some(0.0));
+    assert_eq!(
+        write(&wrong, &named, &fox).await,
+        model_unavailable("setup")
+    );
+    assert_eq!(unusable(&wrong), Some(1.0), "and says so");
+    assert_eq!(holder(&cluster).await, None, "given up");
+    // Nor taken again, by a write it cannot make.
+    let generation = generation(&cluster).await;
+    let other = json!({ "properties": { "title": "a brown fox" } });
+    assert_eq!(
+        wrong.put(&object(2), other).await,
+        model_unavailable("setup")
+    );
+    assert_eq!(self::generation(&cluster).await, generation, "not taken");
+    let inserted = json!({ "changes": [{ "op": "insert", "collection": "notes", "id": id(3), "properties": { "title": "a red fox" } }] });
+    assert_eq!(
+        wrong.post("/v1/tenants/acme/changes", inserted).await,
+        model_unavailable("setup")
+    );
+    assert_eq!(
+        self::generation(&cluster).await,
+        generation,
+        "nor inserting"
+    );
+    // Nor once the fault no longer stands, so soon after giving it up.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let other = json!({ "properties": { "title": "a brown fox" } });
+    assert_eq!(
+        wrong.put(&object(2), other).await,
+        model_unavailable("setup")
+    );
+    assert_eq!(self::generation(&cluster).await, generation, "nor later");
+    let doc = format!("{docs}/objects/{}", id(1));
+    assert_eq!(
+        wrong.put(&doc, fox.clone()).await,
+        model_unavailable("setup")
+    );
+    assert_eq!(
+        self::generation(&cluster).await,
+        generation,
+        "nor for another collection on the model"
+    );
+    // Nothing of the refusal is kept: the same request is made by a node
+    // that can, and from then on the unable one sends writes on to it.
+    let (status, body) = write(&right, &named, &fox).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let other = json!({ "properties": { "title": "a brown fox" } });
+    wrong.ok(Method::PUT, &object(2), Some(other)).await;
+    assert_eq!(right.get(&object(2)).await.1["vector"], json!([11.0, 3.0]));
+}
+
+/// With no node able, each refuses, the lease stops moving, and what
+/// needs no model is still done (DW-669).
+#[tokio::test]
+async fn with_no_node_able_the_lease_stops_moving_and_what_needs_no_model_is_done() {
+    let url = keyed_embedding_server("sk-right-0123456789abcdef").await;
+    let cluster = Cluster::new();
+    let first = cluster
+        .serve_embedding_keyed(&url, "sk-wrong-0123456789abcdef")
+        .await;
+    let second = cluster
+        .serve_embedding_keyed(&url, "sk-wrong-0123456789abcdef")
+        .await;
+    first.with_notes(embedded_by(&url)).await;
+    let fox = json!({ "properties": { "title": "a red fox" } });
+    for node in [&first, &second] {
+        assert_eq!(
+            node.put(&object(1), fox.clone()).await,
+            model_unavailable("setup")
+        );
+    }
+    let generation = generation(&cluster).await;
+    let batched = json!({ "changes": [{ "op": "upsert", "collection": "notes", "id": id(1), "properties": { "title": "a red fox" } }] });
+    for node in [&first, &second, &first, &second] {
+        assert_eq!(
+            node.put(&object(1), fox.clone()).await,
+            model_unavailable("setup")
+        );
+        assert_eq!(
+            node.post("/v1/tenants/acme/changes", batched.clone()).await,
+            model_unavailable("setup")
+        );
+    }
+    assert_eq!(self::generation(&cluster).await, generation, "not taken");
+    assert_eq!(holder(&cluster).await, None);
+
+    let supplied = json!({ "properties": { "title": "a red fox" }, "vector": [9.0, 3.0] });
+    first.ok(Method::PUT, &object(1), Some(supplied)).await;
+    second.ok(Method::DELETE, &object(1), None).await;
+
+    // Writes that need the model among those that do not: the tenant stays
+    // where it is, and is not given up and taken again at each.
+    let held = holder(&cluster).await.expect("held");
+    let generation = self::generation(&cluster).await;
+    for _ in 0..3 {
+        for node in [&first, &second] {
+            assert_eq!(
+                node.put(&object(1), fox.clone()).await,
+                model_unavailable("setup")
+            );
+            let supplied = json!({ "properties": { "title": "a red fox" }, "vector": [9.0, 3.0] });
+            node.ok(Method::PUT, &object(2), Some(supplied)).await;
+        }
+    }
+    assert_eq!(holder(&cluster).await, Some(held));
+    assert_eq!(self::generation(&cluster).await, generation, "not moved");
+}
+
+/// The first object written to `node`, as `named` says.
+async fn write(node: &Served, named: &[(&str, &str)], body: &Value) -> (StatusCode, Value) {
+    let body = Some(body.clone());
+    node.call_headed(Some(KEY), Method::PUT, &object(1), body, named)
+        .await
+}
+
+fn embedded_by(url: &str) -> Value {
+    json!({
         "provider": "http",
         "api": "openai",
         "url": url,
         "model": "stand-in",
         "dimensions": 2,
         "properties": ["title"],
-    });
-    wrong.with_notes(embedding).await;
-    let fox = json!({ "properties": { "title": "a red fox" } });
-    let named = [(REQUEST, "6f1c2b9e-1d0a-4c55-9a3e-2f6c4d8b7a13")];
-    for node in [&wrong, &right, &wrong] {
-        let refused = node
-            .call_headed(
-                Some(KEY),
-                Method::PUT,
-                &object(1),
-                Some(fox.clone()),
-                &named,
-            )
-            .await;
-        assert_eq!(refused, model_unavailable("setup"));
+    })
+}
+
+async fn holder(cluster: &Cluster) -> Option<NodeId> {
+    cluster.coordinator().holder(&acme()).await.unwrap()
+}
+
+async fn generation(cluster: &Cluster) -> Generation {
+    let committed = cluster.coordinator().committed(&acme()).await;
+    committed.unwrap().unwrap().generation
+}
+
+fn acme() -> PartitionKey {
+    PartitionKey {
+        tenant: TenantId::new("acme").unwrap(),
+        partition: Partition::DEFAULT,
     }
-    assert_eq!(wrong.get(&object(1)).await.0, StatusCode::NOT_FOUND);
-    let batched = json!({ "changes": [{ "op": "upsert", "collection": "notes", "id": id(1), "properties": { "title": "a red fox" } }] });
-    assert_eq!(
-        right.post("/v1/tenants/acme/changes", batched).await,
-        model_unavailable("setup")
-    );
-    // Nothing of the refusal is kept: the same write, named the same,
-    // is made once it brings what the node could not make.
-    let supplied = json!({ "properties": { "title": "a red fox" }, "vector": [9.0, 3.0] });
-    let made = right
-        .call_headed(Some(KEY), Method::PUT, &object(1), Some(supplied), &named)
-        .await;
-    assert_eq!(made.0, StatusCode::OK, "{}", made.1);
-    assert_eq!(wrong.get(&object(1)).await.0, StatusCode::OK);
 }

@@ -721,6 +721,19 @@ async fn restore_window(
         .min(MAX_RESTORE_WINDOW))
 }
 
+/// How long a node that gave a tenant up for a model it cannot run keeps
+/// it, should it come to hold it again: so that where no node can run the
+/// model, or the tenant's other writes bring it back, the lease does not
+/// move at each write that needs the model.
+const GIVEN_UP_AGAIN_AFTER: Duration = Duration::from_secs(60);
+
+/// A tenant given up for a model: when, and the fault.
+#[derive(Debug)]
+struct GivenUp {
+    at: Instant,
+    error: EmbedError,
+}
+
 /// The node's embedders, as a writer asks for vectors.
 #[derive(Debug)]
 struct Documents(Arc<Embedders>);
@@ -2234,6 +2247,9 @@ struct Open {
 
 #[derive(Debug)]
 struct Inner {
+    /// The tenants given up in the last [`GIVEN_UP_AGAIN_AFTER`] for a
+    /// model this node cannot run.
+    unable: Mutex<HashMap<TenantId, GivenUp>>,
     coordinator: Arc<dyn Coordinator>,
     blobs: Arc<dyn Blobs>,
     embedders: Arc<Embedders>,
@@ -2617,6 +2633,7 @@ impl Node {
         Self(Arc::new(Inner {
             coordinator,
             blobs,
+            unable: Mutex::default(),
             embedders,
             open: Mutex::default(),
             store_answered: Mutex::default(),
@@ -3269,6 +3286,156 @@ impl Node {
         Ok(holder.filter(|holder| *holder != self.0.settings.node))
     }
 
+    /// How many models this node's tenants have asked it for that it could
+    /// not run: see [`vellev_embed::Embedders::unusable_models`].
+    pub fn unusable_models(&self) -> usize {
+        self.0.embedders.unusable_models()
+    }
+
+    /// Whether this node writes for `tenant` now.
+    pub fn writes_for(&self, tenant: &TenantId) -> bool {
+        self.0.held(tenant).is_some()
+    }
+
+    /// Refuse `batch` if this node does not hold `tenant`, nobody else
+    /// does, and it is known that this node cannot make a vector the batch
+    /// needs: the tenant is then not taken, and is left for a node that can.
+    /// Looks at a copy of the tenant, and only on a node that has met a
+    /// model it cannot run, for a batch that may need a vector made. A
+    /// refusal is counted as the write it refuses.
+    pub async fn refuse_unembeddable(&self, tenant: &TenantId, batch: &Batch) -> Result<()> {
+        self.0.served(tenant)?;
+        // All but what can never need a vector made.
+        let may_embed = batch.mutations.iter().any(|mutation| {
+            !matches!(
+                mutation,
+                Mutation::CreateCollection(_)
+                    | Mutation::AddProperty { .. }
+                    | Mutation::DropCollection(_)
+                    | Mutation::Increment { .. }
+                    | Mutation::Delete { .. }
+                    | Mutation::DeleteWhere { .. }
+                    | Mutation::Upsert {
+                        vector: Some(_),
+                        ..
+                    }
+                    | Mutation::Insert {
+                        vector: Some(_),
+                        ..
+                    }
+                    | Mutation::Patch {
+                        vector: Some(_),
+                        ..
+                    }
+            )
+        });
+        if !may_embed
+            || self.unusable_models() == 0
+            || self.writes_for(tenant)
+            || self.holder(tenant).await?.is_some()
+        {
+            return Ok(());
+        }
+        let reader = self.current_copy(tenant).await?;
+        // A request answered already is answered as it was.
+        let answered = batch
+            .request
+            .is_some_and(|request| reader.read(|state| state.answered(request)));
+        if answered {
+            return Ok(());
+        }
+        // A collection the batch makes with a model this node's build or
+        // setup never runs is left to be refused as that.
+        let there: Vec<Embedding> = reader.read(|state| {
+            state
+                .collections()
+                .map(|schema| schema.embedding.clone())
+                .collect()
+        });
+        let cannot = reader
+            .wanted(&batch.mutations)
+            .into_iter()
+            .filter(|(embedding, _)| {
+                there.contains(embedding) || self.0.embedders.admits(embedding).is_ok()
+            })
+            .find_map(|(embedding, _)| {
+                self.0
+                    .embedders
+                    .cannot(&embedding)
+                    .or_else(|| self.0.still_unable(tenant, &embedding))
+            });
+        match cannot {
+            Some(error) => {
+                self.0.admit(tenant, Asked::Write, batch.mutations.len())?;
+                Err(error.into())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Give `tenant` up if `error`, met in writing for it, is that this
+    /// node cannot run a model of its: so that the next write goes to a
+    /// node that may. No more than once in [`GIVEN_UP_AGAIN_AFTER`], and
+    /// not while a restore runs on it, which giving it up would stop.
+    pub async fn give_up_if_unable(&self, tenant: &Arc<Tenant>, error: &NodeError) {
+        let NodeError::Storage(error) = error else {
+            return;
+        };
+        let StorageError::Embedding {
+            model,
+            lasting: Some(_),
+            ..
+        } = error.root()
+        else {
+            return;
+        };
+        let unable = tenant.read(|state| {
+            state.collections().find_map(|schema| {
+                let embedding = &schema.embedding;
+                (embedding.model == *model)
+                    .then(|| self.0.embedders.cannot(embedding))
+                    .flatten()
+            })
+        });
+        let Some(error) = unable else {
+            return;
+        };
+        {
+            // Held until the hold is lost, so that no restore begins
+            // between the look and the loss.
+            let running = tenant.running.lock().expect("running lock");
+            if running.is_some() {
+                return;
+            }
+            let mut open = self.0.opened();
+            let same = open
+                .tenants
+                .get(tenant.id())
+                .and_then(|opening| opening.get())
+                .is_some_and(|held| Arc::ptr_eq(held, tenant));
+            if !same {
+                return;
+            }
+            let mut given_up = self.0.unable.lock().expect("unable lock");
+            given_up.retain(|_, given| given.at.elapsed() < GIVEN_UP_AGAIN_AFTER);
+            if given_up.contains_key(tenant.id()) {
+                return;
+            }
+            let given = GivenUp {
+                at: Instant::now(),
+                error,
+            };
+            given_up.insert(tenant.id().clone(), given);
+            open.tenants.remove(tenant.id());
+            tenant.work.hold.lose(Lost::LetGo);
+        }
+        tracing::warn!(tenant = %tenant.id(), %model, "giving up a tenant whose model this node cannot run");
+        let lease = tenant.work.writer.lease().clone();
+        self.0
+            .release(&lease, !tenant.work.hold.lease_was_lost())
+            .await;
+    }
+
     /// Give up every tenant, so that another node can write for them at
     /// once rather than when the leases run out, and open no more. Each
     /// lease is given up as its opening resolves, at most
@@ -3322,6 +3489,16 @@ impl Node {
 }
 
 impl Inner {
+    /// The fault `tenant` was given up for lately, if the model of
+    /// `embedding` met one and has not answered since: whichever of the
+    /// tenant's collections it was given up over.
+    fn still_unable(&self, tenant: &TenantId, embedding: &Embedding) -> Option<EmbedError> {
+        let given_up = self.unable.lock().expect("unable lock");
+        let given = given_up.get(tenant)?;
+        (given.at.elapsed() < GIVEN_UP_AGAIN_AFTER && self.embedders.lacking(embedding))
+            .then(|| given.error.clone())
+    }
+
     fn opened(&self) -> std::sync::MutexGuard<'_, Open> {
         self.open.lock().expect("tenants lock")
     }

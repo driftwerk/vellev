@@ -144,6 +144,9 @@ pub struct Embedder {
 struct Health {
     /// The lasting fault that stands, and since when.
     fault: Option<(Instant, EmbedError)>,
+    /// Whether a call met a lasting fault and none has been answered
+    /// since: kept past the time the fault stands.
+    lacking: bool,
     /// How many times the model has answered well.
     answered: u64,
     /// When a fault was last said, for each place one can lie: a fault of
@@ -180,6 +183,19 @@ impl Shared {
             queries: Mutex::default(),
             health: Mutex::default(),
         }
+    }
+
+    /// The lasting fault that stands now, if one has stood no longer than
+    /// `stands`.
+    pub(crate) fn fault(&self, stands: Duration) -> Option<EmbedError> {
+        let health = self.health.lock().expect("health lock");
+        let fault = health.fault.as_ref()?;
+        (fault.0.elapsed() < stands).then(|| fault.1.clone())
+    }
+
+    /// Whether the model met a lasting fault and has not answered since.
+    pub(crate) fn lacking(&self) -> bool {
+        self.health.lock().expect("health lock").lacking
     }
 
     /// Whether nothing is known of the model that would have to be found
@@ -437,11 +453,15 @@ impl Embedder {
             Ok(_) => {
                 health.answered += 1;
                 health.fault = None;
+                health.lacking = false;
                 None
             }
             Err(error) => {
                 let lies_in = error.lasting()?;
                 let now = Instant::now();
+                if health.answered == before {
+                    health.lacking = true;
+                }
                 if health.answered == before && health.fault.is_none() {
                     health.fault = Some((now, error.clone()));
                 }
