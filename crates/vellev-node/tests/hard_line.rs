@@ -489,7 +489,8 @@ async fn a_merge_a_request_makes_is_stopped_and_its_tenant_kept() {
 /// clean or rows pass, as the stop may be for memory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_round_whose_merge_the_line_stops_leaves_its_tenant_unsettled() {
-    let (listed, rows_passes) = a_round_stopped_at_the_line(Duration::from_secs(60 * 60)).await;
+    let (listed, rows_passes) =
+        a_round_stopped_at_the_line(Duration::from_secs(60 * 60), false).await;
     assert_eq!((listed, rows_passes), (0, 0), "cleaned up all the same");
 }
 
@@ -497,14 +498,23 @@ async fn a_round_whose_merge_the_line_stops_leaves_its_tenant_unsettled() {
 /// merge was stopped, or a tenant whose merges are all stopped never would be.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_round_whose_merge_the_line_stops_cleans_up_if_overdue() {
-    let (listed, rows_passes) = a_round_stopped_at_the_line(Duration::ZERO).await;
+    let (listed, rows_passes) = a_round_stopped_at_the_line(Duration::ZERO, false).await;
     assert!(listed > 0, "never cleaned up");
     assert!(rows_passes > 0, "no rows pass");
 }
 
+/// A spared tenant's round runs no clean or rows pass, overdue or not: they
+/// would keep the tenant past its merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spared_tenant_s_round_stopped_at_the_line_does_not_clean_up() {
+    let (listed, rows_passes) = a_round_stopped_at_the_line(Duration::ZERO, true).await;
+    assert_eq!((listed, rows_passes), (0, 0), "cleaned up all the same");
+}
+
 /// The listings and rows passes of a round from the line's stop of its
-/// merge on, the tenant held, on a node that cleans at least every `every`.
-async fn a_round_stopped_at_the_line(every: Duration) -> (u64, u64) {
+/// merge on, the tenant held, and spared if `spared`, on a node that cleans
+/// at least every `every`.
+async fn a_round_stopped_at_the_line(every: Duration, spared: bool) -> (u64, u64) {
     let measure = Arc::new(Measure::default());
     let store = HeldPuts::new();
     let node = node_with(
@@ -524,6 +534,9 @@ async fn a_round_stopped_at_the_line(every: Duration) -> (u64, u64) {
     // Cleaning beside the merge is at most once a second: not yet.
     let listed = store.listings.load(Ordering::SeqCst);
     let rows_passes = kept.rows_passes();
+    if spared {
+        kept.writer().spare_merges();
+    }
     measure.says(OVER);
     assert!(node.check_hard_line());
     measure.says(0);

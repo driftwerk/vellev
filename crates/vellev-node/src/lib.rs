@@ -2008,6 +2008,10 @@ impl TenantWork {
         // merge due still.
         let stopped = matches!(merged, Err(NodeError::MergeStopped(_)));
         if self.writer.is_closed() {
+            // Not made, and no failure to warn of.
+            if stopped {
+                return Ok(None);
+            }
             merged?;
             return Ok(Some(0));
         }
