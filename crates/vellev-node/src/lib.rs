@@ -49,7 +49,7 @@ pub use claim_clock::{BootClock, ClaimClock};
 pub use hard_line::{AnonBytes, HardLine};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
-pub use reading::{Freshness, Reader};
+pub use reading::{Freshness, Reader, Sighting};
 
 /// The node-to-node protocol this release speaks: what a request one node
 /// sends on to another may hold. A release that lets requests hold

@@ -267,6 +267,21 @@ impl App {
         self.measuring(memory)
     }
 
+    /// Sample a share of the vector searches for their recall: see
+    /// [`crate::sampler`].
+    pub fn sampling(self, sampler: crate::sampler::Sampler) -> Self {
+        let memory = Sources {
+            recall: Some(sampler),
+            ..self.memory.clone()
+        };
+        self.measuring(memory)
+    }
+
+    /// The sampler of recall, if the node samples any.
+    pub(crate) fn sampler(&self) -> Option<&crate::sampler::Sampler> {
+        self.memory.recall.as_ref()
+    }
+
     /// Read the process's and its cgroup's memory from `files`, in place
     /// of this process's own.
     pub fn reading_memory_from(self, files: MemoryFiles) -> Self {

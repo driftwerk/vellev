@@ -351,6 +351,13 @@ async fn main() -> Result<ExitCode> {
                 Some(dir) => app.watching_cache(dir),
                 None => app,
             };
+            let app = match config.sampler() {
+                Some(sampler) => {
+                    tracing::info!(share = sampler.share(), "sampling recall");
+                    app.sampling(sampler)
+                }
+                None => app,
+            };
             let listener = TcpListener::bind(listen).await?;
             tracing::info!(%listen, version = env!("CARGO_PKG_VERSION"), "vellev listening");
             let port = listener.local_addr()?.port();
