@@ -172,6 +172,13 @@ jobs:
           # The rules ran, every one listed: not left out by their names or
           # their ignore, however many the list comes to.
           grep -q "test result: ok. ${#rules[@]} passed" reckoning.log
+      # What an open's account says it holds, against what the process holds,
+      # at every allocation, over rows of every shape (M6-R2).
+      - name: Loading count, optimised
+        run: |
+          cargo test --release --locked -p vellev-storage --test open_account -- \
+            --ignored --nocapture | tee loading.log
+          grep -q "test result: ok. 1 passed" loading.log
 
   # The check a merge requires (the ruleset names `Test`): green only when
   # both halves are. `always()` so that a failed or cancelled half fails this

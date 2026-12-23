@@ -118,21 +118,25 @@ pub fn booking() -> bool {
     !CURRENT.with(Cell::get).is_null()
 }
 
-/// Have `bytes` pending on the account this thread works for while `filled`.
-pub(crate) async fn pending<T>(bytes: usize, filled: impl Future<Output = T>) -> T {
-    struct Pending(Option<Arc<Account>>, isize);
-    impl Drop for Pending {
-        fn drop(&mut self) {
-            if let Some(account) = &self.0 {
-                account.pending.fetch_sub(self.1, Ordering::Relaxed);
-            }
+/// Bytes pending on the account this thread works for, while this is held.
+pub(crate) struct Pending(Option<Arc<Account>>, isize);
+
+impl Pending {
+    pub(crate) fn of(bytes: usize) -> Self {
+        let pending = Self(current(), bytes as isize);
+        if let Some(account) = &pending.0 {
+            account.pending.fetch_add(pending.1, Ordering::Relaxed);
+        }
+        pending
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(account) = &self.0 {
+            account.pending.fetch_sub(self.1, Ordering::Relaxed);
         }
     }
-    let pending = Pending(current(), bytes as isize);
-    if let Some(account) = &pending.0 {
-        account.pending.fetch_add(pending.1, Ordering::Relaxed);
-    }
-    filled.await
 }
 
 /// Run `f` booking nothing.

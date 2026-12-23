@@ -1425,14 +1425,23 @@ impl Reading {
                 (futures::stream::once(found.bytes()).boxed(), asked)
             }
         };
-        let mut arrive = async || crate::account::pending(filling, arriving.try_next()).await;
+        // Made by another thread: an open's to hold while it is here, and
+        // neither its allocation nor its free the open's to book. It is noted
+        // while still pending, so that no allocation between finds it neither.
+        let mut arrive = async || {
+            let _filled = crate::account::Pending::of(filling);
+            let piece = arriving.try_next().await;
+            if let Ok(Some(piece)) = &piece {
+                crate::account::note(piece.len() as isize);
+            }
+            piece
+        };
         while let Some(piece) = arrive().await? {
-            // Made by another thread: an open's to hold while it is here,
-            // and neither its allocation nor its free the open's to book.
             let held = piece.len() as isize;
-            crate::account::note(held);
             self.received.extend_from_slice(&piece);
-            // Off the books first, so as never to be counted once freed.
+            // Off the books first, so as never to be counted once freed, and
+            // pending until it is, so as not to be missed while still there.
+            let _going = crate::account::Pending::of(piece.len());
             crate::account::note(-held);
             crate::account::unbooked(|| drop(piece));
         }

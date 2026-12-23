@@ -14,8 +14,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use common::shapes::*;
 use common::*;
-use serde_json::{Map, Value as JsonValue};
 
 /// The system allocator, counting what is held now and at most since the
 /// peak was last reset.
@@ -116,32 +116,6 @@ const NARROW: usize = 8;
 const WRITTEN_WITHIN: u64 = 600;
 const MERGED_WITHIN: u64 = 600;
 
-/// The most properties a row here holds besides those of `schema`.
-const WIDEST_SCHEMA: usize = 30;
-
-/// The name of the `of`th collection written to.
-fn docs(of: usize) -> CollectionName {
-    name(&format!("docs{of}"))
-}
-
-fn collection(of: usize, dimensions: usize) -> Mutation {
-    let mut schema = schema(&format!("docs{of}"));
-    schema.embedding.dimensions = dimensions as u32;
-    schema.properties.push(Property {
-        filterable: false,
-        ..Property::new("body", DataType::Text)
-    });
-    schema.properties.push(Property {
-        filterable: false,
-        ..Property::new("notes", DataType::Text).searchable()
-    });
-    for property in 0..WIDEST_SCHEMA {
-        let name = format!("p{property}");
-        schema.properties.push(Property::new(&name, DataType::Int));
-    }
-    Mutation::CreateCollection(Box::new(schema))
-}
-
 /// A writer on a store that is a local directory, as a node's cache is:
 /// nothing the store keeps is held in memory.
 async fn on_disk(dir: &std::path::Path) -> (Cluster, Writer) {
@@ -178,186 +152,6 @@ async fn cached_on_disk(
     });
     let writer = cluster.writer().await;
     (cluster, writer)
-}
-
-/// The text each row's title holds.
-#[derive(Debug, Clone, Copy)]
-enum Text {
-    /// "row" and its number.
-    Short,
-    /// 200 words, each found in this row alone: as code, paths and ids are.
-    Unique,
-    /// 200 words drawn from 50,000, the commoner far more often.
-    Wide,
-    /// 200 words drawn from 20.
-    Few,
-    /// 200 words drawn evenly from 50,000, each of a row's nearly always
-    /// different: as many tokens as text of its length can hold.
-    Even,
-    /// 100 words of 40 characters, each found in this row alone.
-    LongUnique,
-    /// About 120 words in about 690 bytes, about 60 of them different and
-    /// no stopwords, the rest of them stopwords: as the bench's passages
-    /// are.
-    Passage,
-    /// The rows from `from` up to `to` of the run, however its segments
-    /// fall, hold `words` words drawn evenly from 50,000, as a bulk import of
-    /// long documents does, or if `short`, of four letters drawn from 65,536,
-    /// whose tokens outweigh their text the more, and if `unfiltered`, in a
-    /// property searched on and not filtered on, so that tokens are most of
-    /// all such a row comes to; of the rest, one in two holds "row" and its
-    /// number and the other no text at all.
-    Block {
-        from: usize,
-        to: usize,
-        words: usize,
-        short: bool,
-        unfiltered: bool,
-    },
-    /// "row" and its number, and a body of 800 words, each found in this row
-    /// alone, in a property neither searched nor filtered on.
-    Bodied,
-    /// "row" and its number, and this many properties of a number found in
-    /// this row alone, each filtered on.
-    Properties(usize),
-    /// "row" and its number, and a text array of this many tags, each found
-    /// in this row alone and filtered on.
-    Tags(usize),
-}
-
-impl Text {
-    /// Row `n`'s title.
-    fn of(self, n: usize, random: &mut Random) -> String {
-        let words = |word: &mut dyn FnMut(usize) -> String| {
-            (0..200).map(word).collect::<Vec<_>>().join(" ")
-        };
-        match self {
-            Self::Short | Self::Bodied | Self::Properties(_) | Self::Tags(_) => {
-                format!("row {n}")
-            }
-            Self::Unique => words(&mut |at| format!("u{n}x{at}")),
-            Self::Wide => words(&mut |_| format!("w{}", Self::ranked(random))),
-            Self::Few => words(&mut |_| format!("f{}", (Self::drawn(random) * 20.0) as usize)),
-            Self::Even => words(&mut |_| format!("e{}", (Self::drawn(random) * 50_000.0) as usize)),
-            Self::LongUnique => (0..100)
-                .map(|at| format!("{:x>40}", format!("l{n}y{at}")))
-                .collect::<Vec<_>>()
-                .join(" "),
-            Self::Passage => {
-                const STOPWORDS: [&str; 8] = ["the", "of", "and", "in", "to", "a", "that", "it"];
-                (0..120)
-                    .map(|at| match at % 3 {
-                        0 => STOPWORDS[(Self::drawn(random) * 8.0) as usize].to_string(),
-                        _ => format!("pas{}", Self::ranked(random)),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }
-            Self::Block {
-                from,
-                to,
-                words,
-                short,
-                ..
-            } if (from..to).contains(&n) => (0..words)
-                .map(|_| match short {
-                    true => format!("{:04x}", (Self::drawn(random) * 65_536.0) as usize),
-                    false => format!("e{}", (Self::drawn(random) * 50_000.0) as usize),
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-            Self::Block { .. } if n.is_multiple_of(2) => String::new(),
-            Self::Block { .. } => format!("row {n}"),
-        }
-    }
-
-    /// The properties of the row at `place` of the run, numbered `n`.
-    fn properties(self, place: usize, n: usize, random: &mut Random) -> Map<String, JsonValue> {
-        let mut properties = json!({ "n": n }).as_object().unwrap().clone();
-        let title = self.of(place, random);
-        let in_notes = matches!(self, Self::Block { from, to, unfiltered: true, .. }
-            if (from..to).contains(&place));
-        if !title.is_empty() {
-            let name = if in_notes { "notes" } else { "title" };
-            properties.insert(name.to_string(), json!(title));
-        }
-        match self {
-            Self::Bodied => {
-                let words: Vec<String> = (0..800).map(|at| format!("b{n}x{at}")).collect();
-                properties.insert("body".to_string(), json!(words.join(" ")));
-            }
-            Self::Properties(many) => {
-                for property in 0..many {
-                    properties.insert(format!("p{property}"), json!(n * WIDEST_SCHEMA + property));
-                }
-            }
-            Self::Tags(many) => {
-                let tags: Vec<String> = (0..many).map(|at| format!("t{n}x{at}")).collect();
-                properties.insert("tags".to_string(), json!(tags));
-            }
-            _ => {}
-        }
-        properties
-    }
-
-    /// A draw from 0 up to 1.
-    fn drawn(random: &mut Random) -> f32 {
-        random.unit() + 0.5
-    }
-
-    /// A rank of 50,000: that to the power of a uniform draw, each rank
-    /// about as often as its inverse, as words are.
-    fn ranked(random: &mut Random) -> usize {
-        50_000f32.powf(Self::drawn(random)) as usize
-    }
-}
-
-/// Rows to commit.
-#[derive(Debug, Clone, Copy)]
-struct Writes {
-    /// How many rows, of how many dimensions.
-    rows: usize,
-    dimensions: usize,
-    /// The first row's number, which its id is made from.
-    first: usize,
-    /// The first row's place among all the rows the run holds.
-    place: usize,
-    text: Text,
-    /// If given, every fourth row rewrites the one this many rows before
-    /// it, which dies.
-    rewriting: Option<usize>,
-    /// How many collections the rows go to, each taking every so many rows.
-    collections: usize,
-}
-
-impl Writes {
-    /// The id of the row numbered `n`.
-    fn id(&self, n: usize) -> ObjectId {
-        let n = match self.rewriting {
-            Some(back) if n % 4 == 3 && n >= back => n - back,
-            _ => n,
-        };
-        ObjectId(uuid::Uuid::from_u128(n as u128))
-    }
-}
-
-/// Commit `writes`.
-async fn committed(writer: &Writer, random: &mut Random, writes: Writes) {
-    for batch in (0..writes.rows).step_by(500) {
-        let commit = (batch..(batch + 500).min(writes.rows))
-            .map(|at| {
-                let n = writes.first + at;
-                Mutation::Upsert {
-                    collection: docs(n % writes.collections),
-                    id: writes.id(n),
-                    properties: writes.text.properties(writes.place + at, n, random),
-                    vector: Some(random.vector(writes.dimensions)),
-                    only_if_version: None,
-                }
-            })
-            .collect();
-        writer.commit(commit).await.unwrap();
-    }
 }
 
 /// What a flush of `rows` rows of `dimensions` holds at its peak beyond

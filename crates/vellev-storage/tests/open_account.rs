@@ -9,10 +9,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 
+use common::shapes::*;
 use common::*;
 use vellev_storage::account::{self, Account};
 use vellev_storage::blobs::ObjectBlobs;
-use vellev_storage::{Follower, Mutation};
+use vellev_storage::{Follower, Mutation, Writer};
 
 /// What every account starts at, for what is made elsewhere and only freed
 /// or kept here.
@@ -73,76 +74,113 @@ unsafe impl GlobalAlloc for Watching {
 static WATCHING: Watching = Watching;
 
 #[derive(Debug, Clone, Copy)]
-enum Text {
-    Short,
-    Unique,
+enum Rows {
+    Test(Text),
+    Like(Like),
 }
 
-async fn rows(writer: &vellev_storage::Writer, count: u128, text: Text) {
-    writer.commit(vec![create("docs")]).await.unwrap();
-    for batch in (0..count).step_by(500) {
-        let commit: Vec<Mutation> = (batch..(batch + 500).min(count))
-            .map(|n| {
-                let title = match text {
-                    Text::Short => format!("row {n}"),
-                    Text::Unique => (0..100)
-                        .map(|at| format!("u{n}x{at}"))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                };
-                Mutation::Upsert {
-                    collection: name("docs"),
-                    id: vellev_core::ObjectId(uuid::Uuid::from_u128(n)),
-                    properties: serde_json::Map::from_iter([("title".to_string(), title.into())]),
-                    vector: Some(vec![(n % 97) as f32 + 1.0, 1.0]),
-                    only_if_version: None,
-                }
-            })
-            .collect();
-        writer.commit(commit).await.unwrap();
+/// Rows, their dimensions and their shape: VEL-11's, then Driftwerk's.
+const SHAPES: &[(usize, usize, Rows)] = &[
+    (20_000, 768, Rows::Test(Text::Short)),
+    (20_000, 8, Rows::Test(Text::Short)),
+    (80_000, 8, Rows::Test(Text::Short)),
+    (10_000, 8, Rows::Test(Text::Unique)),
+    (20_000, 8, Rows::Test(Text::Wide)),
+    (20_000, 768, Rows::Test(Text::Passage)),
+    (20_000, 8, Rows::Test(Text::Few)),
+    (20_000, 8, Rows::Test(Text::Bodied)),
+    (20_000, 8, Rows::Test(Text::Properties(30))),
+    (20_000, 8, Rows::Test(Text::Tags(100))),
+    (10_000, 8, Rows::Test(Text::LongUnique)),
+    (20_000, 768, Rows::Like(Like::Memories)),
+    (5_000, 768, Rows::Like(Like::Artifacts)),
+    (20_000, 768, Rows::Like(Like::CodeEntities)),
+    (20_000, 768, Rows::Like(Like::CodeSummaries)),
+];
+
+/// Write `count` rows of the shape, flushed into `segments` segments.
+async fn written(writer: &Writer, count: usize, dimensions: usize, shape: Rows, segments: usize) {
+    let created = match shape {
+        Rows::Test(_) => collection(0, dimensions),
+        Rows::Like(like) => like.collection(0, dimensions),
+    };
+    writer.commit(vec![created]).await.unwrap();
+    let mut random = Random(7);
+    let each = count / segments;
+    for part in 0..segments {
+        for batch in (part * each..(part + 1) * each).step_by(500) {
+            let commit = (batch..(batch + 500).min((part + 1) * each)).map(|n| Mutation::Upsert {
+                collection: docs(0),
+                id: ObjectId(uuid::Uuid::from_u128(n as u128)),
+                properties: match shape {
+                    Rows::Test(text) => text.properties(n, n, &mut random),
+                    Rows::Like(like) => like.properties(n, &mut random),
+                },
+                vector: Some(random.vector(dimensions)),
+                only_if_version: None,
+            });
+            writer.commit(commit.collect()).await.unwrap();
+        }
+        writer.flush().await.unwrap();
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "measured optimised, in CI's Test job"]
 async fn an_opens_account_says_what_it_holds_at_every_allocation() {
+    let only = std::env::var("ONLY").unwrap_or_default();
     let mut failures = Vec::new();
-    for (count, text) in [(5_000, Text::Short), (5_000, Text::Unique)] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cluster = Cluster::new().await;
-        let local = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
-        cluster.blobs = Arc::new(ObjectBlobs::on_disk(Arc::new(local), dir.path()));
-        let writer = cluster.writer().await;
-        rows(&writer, count, text).await;
-        writer.flush().await.unwrap();
-        drop(writer);
-        let committed = cluster.committed().await;
-        // What earlier work sent off to be freed, freed.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-        // What the process makes once and keeps, such as the threads an open
-        // is lent, made: it is no one open's to hold.
-        let open = Follower::open(cluster.key.clone(), cluster.blobs.clone(), &committed);
-        drop(Account::new().of(open).await.unwrap());
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-        let account = Account::new();
-        BEFORE.store(ACTUAL.load(Ordering::Relaxed), Ordering::Relaxed);
-        let _ = [&UNDER, &OVER, &MOST].map(|worst| worst.store(0, Ordering::Relaxed));
-        WATCHED.store(Arc::as_ptr(&account).cast_mut(), Ordering::Relaxed);
-        let open = Follower::open(cluster.key.clone(), cluster.blobs.clone(), &committed);
-        let follower = account.of(open).await.unwrap();
-        WATCHED.store(std::ptr::null_mut(), Ordering::Relaxed);
-        let [under, over, most] = [&UNDER, &OVER, &MOST].map(|worst| worst.load(Ordering::Relaxed));
-        let kept = ACTUAL.load(Ordering::Relaxed) - BEFORE.load(Ordering::Relaxed);
-        let said = account.held();
-        let line = format!(
-            "{count} {text:?}: most {most}, kept {kept}, said {said}, under by {under}, over by {over}"
-        );
-        println!("{line}");
-        if under > 0 || over > 0 {
-            failures.push(line);
+    for &(count, dimensions, shape) in SHAPES {
+        // Its vectors mapped from a node's disk, then held on the heap.
+        for (segments, mapped) in [(1, true), (4, true), (1, false)] {
+            let what =
+                format!("{shape:?} {count} x{dimensions}, {segments} segments, mapped {mapped}");
+            if !what.contains(&only) {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut cluster = Cluster::new().await;
+            let local = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+            let local = Arc::new(local);
+            cluster.blobs = match mapped {
+                true => Arc::new(ObjectBlobs::on_disk(local, dir.path())),
+                false => Arc::new(ObjectBlobs::new(local)),
+            };
+            let writer = cluster.writer().await;
+            written(&writer, count, dimensions, shape, segments).await;
+            drop(writer);
+            let (line, broken) = measured(&cluster, &what).await;
+            println!("{line}");
+            if broken {
+                failures.push(line);
+            }
         }
-        drop(follower);
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Open the partition with an account, watched; what was seen, and whether
+/// the rule was broken.
+async fn measured(cluster: &Cluster, what: &str) -> (String, bool) {
+    let committed = cluster.committed().await;
+    let open = || Follower::open(cluster.key.clone(), cluster.blobs.clone(), &committed);
+    // What the process makes once and keeps, such as the threads an open is
+    // lent, made: it is no one open's to hold.
+    drop(Account::new().of(open()).await.unwrap());
+    // What earlier work sent off to be freed, freed.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let account = Account::new();
+    BEFORE.store(ACTUAL.load(Ordering::Relaxed), Ordering::Relaxed);
+    let _ = [&UNDER, &OVER, &MOST].map(|worst| worst.store(0, Ordering::Relaxed));
+    WATCHED.store(Arc::as_ptr(&account).cast_mut(), Ordering::Relaxed);
+    let follower = account.of(open()).await.unwrap();
+    WATCHED.store(std::ptr::null_mut(), Ordering::Relaxed);
+    let [under, over, most] = [&UNDER, &OVER, &MOST].map(|worst| worst.load(Ordering::Relaxed));
+    let kept = ACTUAL.load(Ordering::Relaxed) - BEFORE.load(Ordering::Relaxed);
+    let said = account.held();
+    drop(follower);
+    let line =
+        format!("{what}: most {most}, kept {kept}, said {said}, under by {under}, over by {over}");
+    (line, under > 0 || over > 0)
 }

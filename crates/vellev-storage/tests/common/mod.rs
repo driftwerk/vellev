@@ -1,5 +1,7 @@
 #![allow(dead_code, unused_imports)]
 
+pub mod shapes;
+
 pub use std::collections::{BTreeMap, BTreeSet};
 pub use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub use std::sync::{Arc, Mutex};
