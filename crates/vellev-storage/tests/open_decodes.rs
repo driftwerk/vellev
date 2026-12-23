@@ -100,13 +100,13 @@ async fn a_while() {
 
 /// M6-R1. One open alone decodes as many segments at once as there are
 /// slots, fetching at most two beyond them; two opens at once, no more
-/// between them.
+/// between them, and no more fetched than two each and one for each slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn opens_decode_no_more_segments_at_once_than_there_are_slots() {
     let _alone = ALONE.lock().await;
     let decodes = Decodes::shared();
     decodes.set_slots(3);
-    let ((one, read), (other, _)) = (segmented().await, segmented().await);
+    let ((one, read), (other, others)) = (segmented().await, segmented().await);
     decodes.hold(true);
     let first = open(&one);
     comes("one open never filled the slots", || {
@@ -118,6 +118,8 @@ async fn opens_decode_no_more_segments_at_once_than_there_are_slots() {
     let second = open(&other);
     a_while().await;
     assert_eq!(decodes.peak(), 3);
+    // The second has its own two, and none of the node's to share.
+    assert_eq!(others.read.load(Ordering::SeqCst), 2, "fetched ahead");
     decodes.hold(false);
     ended(first).await;
     ended(second).await;
