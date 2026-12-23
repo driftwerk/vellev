@@ -301,12 +301,15 @@ under a key of its own; it needs the backup store and refuses without one.
   coordinator's database.
   - What the lost store held beyond what was shipped is gone: the commits
     from the last shipped one to the one committed. They are not
-    restorable. The answer to the restore says which: `lost`, with the
-    `first` and `last` position, both included (not said where nothing was
-    lost, nor when the request is asked again and answered as it was).
-    The restore is at the latest shipped position, not the committed one.
-  - Shipping starts over at the restore's checkpoint, and the link of that
-    checkpoint declares the gap (link version 2, see
+    restorable. The answer to a restore **from the shipped log** says
+    which: `lost`, with the `first` and `last` position, both included
+    (not said where nothing was lost, nor when the request is asked again
+    and answered as it was; a restore from a backup does not say it, and
+    the link that declares the gap is where to read it then). The restore
+    is at the latest shipped position, not the committed one.
+  - Shipping starts over at the checkpoint the restore made, and no newer
+    one: the commits after it are in the primary and are shipped. The link
+    of that checkpoint declares the gap (link version 2, see
     `docs/compatibility.md`): the positions between the last shipped link
     and it were committed and lost. A restore to a position inside it is a
     404 `restore_point` whose reason names them, as is one to a moment
@@ -314,12 +317,17 @@ under a key of its own; it needs the backup store and refuses without one.
     history before it stays restorable, and so does the checkpoint and
     what follows. The link of version 2 is written only while every node
     registered speaks protocol 3: until a deploy that adds it is done,
-    shipping is paused.
+    shipping is paused. Finding what lies below a run's first link costs a
+    few more reads of the backup store's listing, once, as the run starts:
+    never one per batch.
   - If the node stops between the restore's commit and shipping being
     based again, shipping shows as stopped
-    (`vellev_shipping_partitions_stalled`). Ask the same restore again,
-    with the same request id: it is answered as it was, and a stopped run
-    is based at the restore's checkpoint.
+    (`vellev_shipping_partitions_stalled`) once it meets a commit whose
+    file is gone. Ask the same restore again, with the same request id
+    (from the shipped log or from a backup): it is answered as it was,
+    and a run stopped for a file of a position below the restore's is
+    based at the restore's checkpoint. A run stopped for any other reason,
+    or not stopped, is left as it is: that stop is to be looked at.
   - One restore of a lost tenant runs at a time; another is told a restore
     is running.
 

@@ -200,6 +200,18 @@ impl Stall {
     }
 }
 
+/// What a checkpoint's row comes to as a base.
+enum Checked {
+    /// Its file is not in the primary store.
+    Gone,
+    /// Its restore starts below what the run keeps rows for.
+    Below,
+    Base(ShipBase),
+}
+
+/// What [`Stall::PrimaryMissing`] says after the key.
+const PRIMARY_MISSING: &str = " is committed and not in the primary store";
+
 impl fmt::Display for Stall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -219,9 +231,7 @@ impl fmt::Display for Stall {
                 "the link at position {} cannot be created in the backup store: {why}",
                 position.0
             ),
-            Stall::PrimaryMissing { key } => {
-                write!(f, "{key} is committed and not in the primary store")
-            }
+            Stall::PrimaryMissing { key } => write!(f, "{key}{PRIMARY_MISSING}"),
             Stall::Corrupt { key, why } => write!(f, "{key} is corrupt: {why}"),
             Stall::NotTheRowsHead { position } => write!(
                 f,
@@ -486,21 +496,23 @@ impl Shipper {
         }))
     }
 
-    /// Start the run over from the newest checkpoint, if it is above the
-    /// run's base: for a partition put back from the shipped log after its
-    /// primary files were lost (DW-668). The commits between what the run
-    /// shipped and the restore's checkpoint were committed and are lost,
-    /// their files with the store, so they are not shipped: the run's base
-    /// is the checkpoint the restore made, and the positions between the
-    /// last link shipped and that base are a gap that was committed and
-    /// lost. A restore walks back from a base and no further, and a
-    /// position inside the gap is not a point to restore to.
+    /// Start the run over at `checkpoint`, a restore's own checkpoint, if
+    /// it is above the run's base: for a partition put back from the
+    /// shipped log or a backup after its primary files were lost (DW-668).
+    /// The commits between what the run shipped and the checkpoint were
+    /// committed and are lost, their files with the store, so they are not
+    /// shipped: the run's base is the checkpoint the restore made, and the
+    /// first link of the run declares the positions between the last link
+    /// shipped and it as committed and lost (link version 2). A restore
+    /// walks back from a base and no further, and nothing is restored
+    /// across the gap.
     ///
-    /// With no base yet this is [`Self::begin`]. Not for any checkpoint
-    /// but a restore's: the run is started over, and the commits not yet
-    /// shipped are skipped. Safe to call again: a base already at the
-    /// newest checkpoint is returned.
-    pub async fn rebase(&self, incarnation: Incarnation) -> Result<Begin> {
+    /// The base is `checkpoint` itself, and no newer one, however many
+    /// commits and checkpoints have come since: the commits after it are
+    /// in the primary and are shipped. With no base yet this is
+    /// [`Self::begin`]. Safe to call again: a base at or above
+    /// `checkpoint` is returned as it is.
+    pub async fn rebase(&self, incarnation: Incarnation, checkpoint: LogPosition) -> Result<Begin> {
         let shipping = self.coordinator.shipping(&self.key).await?;
         if shipping.incarnation != incarnation {
             return Ok(Begin::Idle(Idle::OtherIncarnation));
@@ -508,10 +520,13 @@ impl Shipper {
         let Some(current) = shipping.base.clone() else {
             return self.begin(incarnation).await;
         };
-        let Some((floor, cap)) = shipping.hold_from.zip(shipping.cap) else {
+        if checkpoint <= current.checkpoint_at {
+            return Ok(Begin::Already(current));
+        }
+        let Some(floor) = shipping.hold_from else {
             return Ok(Begin::Already(current));
         };
-        let Some(base) = self.choose_base(incarnation, floor, cap).await? else {
+        let Some(base) = self.base_at(incarnation, floor, checkpoint).await? else {
             return Ok(Begin::Already(current));
         };
         if base.position <= current.position {
@@ -528,6 +543,14 @@ impl Shipper {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// The position of the head `why` says is missing from the primary
+    /// store, if `why` is the stall of a run that met one
+    /// ([`Stall::PrimaryMissing`], as the coordinator holds it as text).
+    pub fn missing_head_in(&self, why: &str) -> Option<LogPosition> {
+        let key = why.strip_suffix(PRIMARY_MISSING)?;
+        Layout(&self.key).named_by(key).map(|named| named.position)
     }
 
     /// The position of the newest checkpoint at or below the committed
@@ -555,6 +578,74 @@ impl Shipper {
             }
         }
         Ok(None)
+    }
+
+    /// The base of the checkpoint the run starts from at `checkpoint`, if
+    /// it is a checkpoint the run can start from, as its own row is read.
+    async fn base_at(
+        &self,
+        incarnation: Incarnation,
+        floor: LogPosition,
+        checkpoint: LogPosition,
+    ) -> Result<Option<ShipBase>> {
+        let rows = self
+            .coordinator
+            .commits_after(
+                &self.key,
+                incarnation,
+                LogPosition(checkpoint.0.saturating_sub(1)),
+                1,
+            )
+            .await?;
+        let row = rows
+            .into_iter()
+            .next()
+            .filter(|row| row.position == checkpoint && row.head.0.contains("/manifest/"));
+        match row {
+            Some(row) => Ok(match self.checkpoint_base(&row, floor).await? {
+                Checked::Base(base) => Some(base),
+                Checked::Gone | Checked::Below => None,
+            }),
+            None => Ok(None),
+        }
+    }
+
+    /// What the checkpoint of `row` makes of a base, its file read and
+    /// verified.
+    async fn checkpoint_base(&self, row: &RestorePoint, floor: LogPosition) -> Result<Checked> {
+        let bytes = match self.primary.get(&row.head.0).await {
+            Ok(bytes) => bytes,
+            Err(StorageError::Missing { .. }) => return Ok(Checked::Gone),
+            Err(error) => return Err(error),
+        };
+        let Stored::Manifest(manifest) = decode_head(&row.head.0, &bytes)? else {
+            return Err(StorageError::corrupt(
+                &row.head.0,
+                "a log where a checkpoint was",
+            ));
+        };
+        if manifest.position != row.position {
+            return Err(StorageError::corrupt(
+                &row.head.0,
+                "not at the position committed",
+            ));
+        }
+        if !replay_in_place(&manifest) {
+            return Err(StorageError::corrupt(
+                &row.head.0,
+                "the logs it replays are not those just before it",
+            ));
+        }
+        let start = replay_start(&manifest);
+        if start < floor {
+            // Nothing older starts higher: the rows from here are gone.
+            return Ok(Checked::Below);
+        }
+        Ok(Checked::Base(ShipBase {
+            position: start,
+            checkpoint: row.head.clone(),
+            checkpoint_at: row.position,
+        }))
     }
 
     /// The base of the newest checkpoint at or above `cap` the run can
@@ -586,39 +677,11 @@ impl Shipper {
             after = last;
         }
         for row in checkpoints.into_iter().rev() {
-            let bytes = match self.primary.get(&row.head.0).await {
-                Ok(bytes) => bytes,
-                Err(StorageError::Missing { .. }) => continue,
-                Err(error) => return Err(error),
-            };
-            let Stored::Manifest(manifest) = decode_head(&row.head.0, &bytes)? else {
-                return Err(StorageError::corrupt(
-                    &row.head.0,
-                    "a log where a checkpoint was",
-                ));
-            };
-            if manifest.position != row.position {
-                return Err(StorageError::corrupt(
-                    &row.head.0,
-                    "not at the position committed",
-                ));
+            match self.checkpoint_base(&row, floor).await? {
+                Checked::Gone => continue,
+                Checked::Below => return Ok(None),
+                Checked::Base(base) => return Ok(Some(base)),
             }
-            if !replay_in_place(&manifest) {
-                return Err(StorageError::corrupt(
-                    &row.head.0,
-                    "the logs it replays are not those just before it",
-                ));
-            }
-            let start = replay_start(&manifest);
-            if start < floor {
-                // Nothing older starts higher: the rows from here are gone.
-                return Ok(None);
-            }
-            return Ok(Some(ShipBase {
-                position: start,
-                checkpoint: row.head,
-                checkpoint_at: row.position,
-            }));
         }
         Ok(None)
     }
@@ -846,12 +909,112 @@ impl Shipper {
     /// positions after the newest link below it, if any is and any
     /// position lies between. The same however often it is asked, as it
     /// looks only below `position`, where nothing is written after.
-    async fn gap_below(&self, timeline: &Timeline, position: LogPosition) -> Result<Option<Gap>> {
-        let below = crate::restore_shipped::positions(&self.backup, timeline).await?;
-        let newest = below.iter().rev().find(|at| **at < position).copied();
-        Ok(newest
+    ///
+    /// A listing that fails is the batch's error, to be shipped on from by
+    /// the next, and a store that cannot list is a stall: neither is read
+    /// as there being nothing below.
+    async fn gap_below(
+        &self,
+        timeline: &Timeline,
+        position: LogPosition,
+    ) -> Result<std::result::Result<Option<Gap>, Stall>> {
+        let newest = match self.newest_link_below(timeline, position).await {
+            Ok(newest) => newest,
+            Err(StorageError::NotListed { reason, .. }) => {
+                return Ok(Err(Stall::NotListed { why: reason }))
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Ok(newest
             .map(|after| Gap { after })
-            .filter(|gap| gap.lost(position).is_some()))
+            .filter(|gap| gap.lost(position).is_some())))
+    }
+
+    /// The position of the newest link of `timeline` below `position`, if
+    /// there is one. The store is asked for the first link after a position,
+    /// never for all of them: first whether there is any below, then by
+    /// doubling steps down from `position`, and halving, so that it costs
+    /// a few asks that grow with how many positions lie between, not with
+    /// how many links there are. An ask that fails is the error; none is
+    /// read as there being no link.
+    pub async fn newest_link_below(
+        &self,
+        timeline: &Timeline,
+        position: LogPosition,
+    ) -> Result<Option<LogPosition>> {
+        let links = format!("{}links/", timeline.prefix());
+        // Whether the first link after `at` is below `position`.
+        let below = |at: u64| {
+            let links = links.clone();
+            async move {
+                let first = self.link_after(timeline, &links, LogPosition(at)).await?;
+                Ok::<bool, StorageError>(first.is_some_and(|first| first < position))
+            }
+        };
+        if position.0 <= 1 || !below(0).await? {
+            return Ok(None);
+        }
+        // `at` is the greatest known to have a link above it and below
+        // `position`; `not_below` the least known to have none.
+        let (mut at, mut not_below) = (0u64, position.0 - 1);
+        let mut step = 1u64;
+        while not_below.saturating_sub(at) > 1 {
+            let probe = not_below.saturating_sub(step).max(at + 1);
+            match below(probe).await? {
+                true => {
+                    at = probe;
+                    break;
+                }
+                false => {
+                    not_below = probe;
+                    step = step.saturating_mul(2);
+                }
+            }
+        }
+        while not_below - at > 1 {
+            let middle = at + (not_below - at) / 2;
+            match below(middle).await? {
+                true => at = middle,
+                false => not_below = middle,
+            }
+        }
+        // `not_below` is the least with no link between it and `position`:
+        // the link there is the newest below.
+        Ok(Some(LogPosition(not_below)))
+    }
+
+    /// The position of the first link of `timeline` after `after`, if any,
+    /// as the store lists from there: a file that is not a link's key is
+    /// passed over.
+    async fn link_after(
+        &self,
+        timeline: &Timeline,
+        links: &str,
+        after: LogPosition,
+    ) -> Result<Option<LogPosition>> {
+        const PAGE: usize = 16;
+        let mut cursor = timeline.link(after);
+        loop {
+            let listed = self.backup.list_from(links, &cursor, PAGE).await?;
+            for file in &listed {
+                let position = file
+                    .key
+                    .strip_prefix(links)
+                    .and_then(|name| name.strip_suffix(".link"))
+                    .filter(|digits| {
+                        digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .and_then(|digits| digits.parse().ok())
+                    .map(LogPosition);
+                if let Some(position) = position.filter(|at| timeline.link(*at) == file.key) {
+                    return Ok(Some(position));
+                }
+            }
+            match listed.last() {
+                Some(last) if listed.len() == PAGE => cursor = last.key.clone(),
+                _ => return Ok(None),
+            }
+        }
     }
 
     /// Ship the commit of `row`, made on `last`, or at the run's base if
@@ -894,7 +1057,12 @@ impl Shipper {
         // newest link below it are in no link: a run started again over
         // commits that were lost (DW-1031).
         let gap = match last {
-            None => self.gap_below(timeline, position).await?,
+            None => match self.gap_below(timeline, position).await? {
+                Ok(gap) => gap,
+                // Not carried on as if there were none: nothing is shipped
+                // until the store says what is below.
+                Err(stall) => return Ok(Err(stall)),
+            },
             Some(_) => None,
         };
         let header = |sum: Sum, size: u64, files: Vec<Needed>, body: Body| Header {

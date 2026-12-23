@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use vellev_storage::blobs::Blobs;
-use vellev_storage::coordinator::{Incarnation, PartitionKey};
+use vellev_storage::coordinator::{Incarnation, LogPosition, PartitionKey};
 use vellev_storage::shipper::{Batch, Begin, Idle, Shipper};
 
 use crate::backing::Within;
@@ -192,17 +192,23 @@ impl Inner {
         Ok(shipper)
     }
 
-    /// Start the run of shipping `key` over at the restore's checkpoint,
-    /// after the partition was put back from the shipped log where its
-    /// primary files were lost (DW-668): the commits between what was
-    /// shipped and that checkpoint are lost with the store, and no run can
-    /// ship them. With `only_if_stalled`, as for a restore asked again, it
-    /// does so only for a run that is stopped, which a lost commit's file
-    /// stops. Nothing is done where shipping is off, or for a partition
-    /// not shipped. Returns whether the run was based again.
+    /// Start the run of shipping `key` over at `checkpoint`, the one a
+    /// restore made, after the partition was put back from the shipped log
+    /// or a backup where its primary files were lost (DW-668): the commits
+    /// between what was shipped and that checkpoint are lost with the
+    /// store, and no run can ship them. The base is that checkpoint, not a
+    /// newer one.
+    ///
+    /// With `only_if_stalled`, as for a restore asked again, it does so
+    /// only for a run stopped because a head of a position below
+    /// `checkpoint` is not in the primary store, which is what a lost
+    /// commit's file does: a run stopped for any other reason is left as
+    /// it is, to be seen. Nothing is done where shipping is off, or for a
+    /// partition not shipped. Returns whether the run was based again.
     pub(crate) async fn rebase_shipping(
         &self,
         key: &PartitionKey,
+        checkpoint: LogPosition,
         only_if_stalled: bool,
     ) -> Result<bool> {
         if self.settings.backups.is_none() || !self.settings.shipping {
@@ -212,17 +218,28 @@ impl Inner {
             return Ok(false);
         };
         let shipping = self.coordinator.shipping(key).await?;
-        if shipping.base.is_none() || (only_if_stalled && shipping.stalled.is_none()) {
+        if shipping.base.is_none() {
             return Ok(false);
         }
         let shipper = self.shipper(key, committed.incarnation).await?;
+        if only_if_stalled {
+            let lost_below = shipping
+                .stalled
+                .as_deref()
+                .and_then(|why| shipper.missing_head_in(why))
+                .is_some_and(|missing| missing < checkpoint);
+            if !lost_below {
+                return Ok(false);
+            }
+        }
         let based = matches!(
-            shipper.rebase(committed.incarnation).await?,
+            shipper.rebase(committed.incarnation, checkpoint).await?,
             Begin::Based(_)
         );
         if based {
             tracing::warn!(
                 partition = %key,
+                checkpoint = checkpoint.0,
                 "shipping starts over at the restore's checkpoint; the commits between what was shipped and it are lost"
             );
         }

@@ -85,10 +85,7 @@ pub struct Assembled {
 }
 
 /// The positions the timeline has links for, oldest first.
-pub(crate) async fn positions(
-    store: &Arc<dyn Blobs>,
-    timeline: &Timeline,
-) -> Result<Vec<LogPosition>> {
+async fn positions(store: &Arc<dyn Blobs>, timeline: &Timeline) -> Result<Vec<LogPosition>> {
     let prefix = format!("{}links/", timeline.prefix());
     let mut positions: Vec<LogPosition> = store
         .list(&prefix)

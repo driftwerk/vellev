@@ -12347,6 +12347,330 @@ async fn a_tenant_whose_primary_files_are_lost_is_put_back_from_what_was_shipped
     assert_eq!(again.restored, made.restored);
 }
 
+/// A restore from what was shipped where the primary's files were lost,
+/// made by a node that does not ship, as one whose node stopped before the
+/// run was based again: the restore is recorded, and the run is still
+/// based where it was. Returns the cluster, the backup, the request, what
+/// it answered, and the partition's key.
+async fn a_restore_made_before_the_run_was_based_again() -> (
+    Cluster,
+    Arc<dyn Blobs>,
+    RequestId,
+    vellev_storage::coordinator::Restored,
+) {
+    let (cluster, backup) = a_primary_lost_after_shipping().await;
+    let settings = |shipping: bool| Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        shipping,
+        ..cluster.settings()
+    };
+    let acme = tenant("acme");
+    let request = RequestId::generate();
+    let node = cluster.node_from(settings(false));
+    let made = node
+        .restore_shipped(&acme, ShippedPoint::Latest, request)
+        .await
+        .unwrap();
+    node.shutdown().await;
+    (cluster, backup, request, made.restored)
+}
+
+/// A tenant shipped through two commits and written one more, whose
+/// primary store was then lost: its coordinator and backup store are as
+/// they were.
+async fn a_primary_lost_after_shipping() -> (Cluster, Arc<dyn Blobs>) {
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let settings = |shipping: bool| Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        shipping,
+        ..cluster.settings()
+    };
+    let node = cluster.node_from(settings(true));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+    shipped_through(&cluster, &node, &backup, &acme).await;
+    opened.write(vec![note(3, "owl", None)]).await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+    for listed in cluster.store.list("").await.unwrap() {
+        cluster.store.delete(&listed.key).await.unwrap();
+    }
+    (cluster, backup)
+}
+
+#[tokio::test]
+async fn a_restore_asked_again_bases_a_run_stopped_by_a_head_lost_below_it_and_no_other() {
+    for case in [
+        "not stopped",
+        "stopped for another reason",
+        "stopped by a head at the restore's own position",
+        "stopped by a head lost below it",
+    ] {
+        let (cluster, backup, request, restored) =
+            a_restore_made_before_the_run_was_based_again().await;
+        let key = acme_key();
+        let now = restored.incarnation;
+        let before = cluster.coordinator.shipping(&key).await.unwrap();
+        let base = before.base.clone().expect("a run was begun");
+        assert!(
+            base.checkpoint_at < restored.position,
+            "{case}: not yet based"
+        );
+        let head_at = |at: vellev_storage::coordinator::LogPosition| {
+            let (coordinator, key) = (cluster.coordinator.clone(), key.clone());
+            async move {
+                let rows = coordinator
+                    .commits_after(
+                        &key,
+                        now,
+                        vellev_storage::coordinator::LogPosition(at.0 - 1),
+                        1,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(rows[0].position, at);
+                rows[0].head.0.clone()
+            }
+        };
+        let why = match case {
+            "not stopped" => None,
+            "stopped for another reason" => Some(
+                "fork: the link at position 3 is of another commit, differing in sum".to_string(),
+            ),
+            "stopped by a head at the restore's own position" => Some(format!(
+                "{} is committed and not in the primary store",
+                head_at(restored.position).await
+            )),
+            _ => Some(format!(
+                "{} is committed and not in the primary store",
+                head_at(vellev_storage::coordinator::LogPosition(
+                    base.checkpoint_at.0 + 1
+                ))
+                .await
+            )),
+        };
+        if let Some(why) = &why {
+            cluster
+                .coordinator
+                .stall_shipping(
+                    &key,
+                    now,
+                    base.position,
+                    before.shipped,
+                    before.shipped,
+                    why,
+                )
+                .await
+                .unwrap();
+        }
+        let node = cluster.node_from(Settings {
+            backups: Some(backup.clone()),
+            backups_scheduled: false,
+            shipping: true,
+            ..cluster.settings()
+        });
+        let acme = tenant("acme");
+        let again = node
+            .restore_shipped(&acme, ShippedPoint::Latest, request)
+            .await
+            .unwrap();
+        assert_eq!(again.restored, restored, "{case}: answered as it was");
+        assert_eq!(again.lost, None, "{case}: not told again");
+        let after = cluster.coordinator.shipping(&key).await.unwrap();
+        let based = case == "stopped by a head lost below it";
+        match based {
+            true => {
+                let base = after.base.expect("a base");
+                assert_eq!(
+                    base.checkpoint_at, restored.position,
+                    "{case}: at the restore's"
+                );
+                assert_eq!(after.stalled, None, "{case}");
+            }
+            false => {
+                assert_eq!(after.base, before.base, "{case}: left as it was");
+                assert_eq!(after.stalled.is_some(), why.is_some(), "{case}");
+            }
+        }
+        node.shutdown().await;
+    }
+}
+
+/// A backup store whose reads of a link wait, once armed, until they are
+/// let go: a restore held part way.
+#[derive(Debug)]
+struct Parked {
+    inner: Arc<dyn Blobs>,
+    armed: AtomicBool,
+    entered: tokio::sync::Semaphore,
+    gate: tokio::sync::Semaphore,
+}
+
+impl Parked {
+    fn over(inner: Arc<dyn Blobs>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            armed: AtomicBool::new(false),
+            entered: tokio::sync::Semaphore::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl Blobs for Parked {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn put_new(
+        &self,
+        key: &str,
+        bytes: Bytes,
+    ) -> vellev_storage::Result<vellev_storage::blobs::Created> {
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.inner.put_parts(key, parts).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if key.contains("/links/") && self.armed.load(Ordering::SeqCst) {
+            self.entered.add_permits(1);
+            self.gate.acquire().await.expect("gate").forget();
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list_from(prefix, after, limit).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_being_put_back_is_not_opened_by_a_read_and_its_restore_finishes() {
+    let (cluster, backup) = a_primary_lost_after_shipping().await;
+    let parked = Parked::over(backup);
+    let store: Arc<dyn Blobs> = parked.clone();
+    let node = cluster.node_from(Settings {
+        backups: Some(store),
+        backups_scheduled: false,
+        shipping: true,
+        ..cluster.settings()
+    });
+    let acme = tenant("acme");
+    parked.armed.store(true, Ordering::SeqCst);
+    let restoring = {
+        let (node, acme) = (node.clone(), acme.clone());
+        tokio::spawn(async move {
+            node.restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+                .await
+        })
+    };
+    // Held at its first read of what was shipped, with the lease taken.
+    parked.entered.acquire().await.unwrap().forget();
+    // A read, or a write, or a second restore, of the tenant meanwhile: told
+    // a restore is running, and the lease the restore holds is not taken.
+    for _ in 0..3 {
+        let read = node.tenant(&acme).await;
+        assert!(
+            matches!(read, Err(NodeError::Restoring(_))),
+            "{:?}",
+            read.err()
+        );
+    }
+    let second = node
+        .restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+        .await;
+    assert!(
+        matches!(second, Err(NodeError::Restoring(_))),
+        "{:?}",
+        second.err()
+    );
+    parked.armed.store(false, Ordering::SeqCst);
+    parked.gate.add_permits(1_000);
+    let made = restoring
+        .await
+        .unwrap()
+        .expect("the restore was not disturbed");
+    assert!(made.lost.is_some());
+    // Let go of: the tenant opens as any, with what was put back.
+    let opened = node.tenant(&acme).await.unwrap();
+    assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
+}
+
+#[tokio::test]
+async fn a_restore_of_a_lost_tenant_whose_caller_went_away_lets_go_of_the_tenant() {
+    let (cluster, backup) = a_primary_lost_after_shipping().await;
+    let parked = Parked::over(backup);
+    let store: Arc<dyn Blobs> = parked.clone();
+    let node = cluster.node_from(Settings {
+        backups: Some(store),
+        backups_scheduled: false,
+        shipping: true,
+        ..cluster.settings()
+    });
+    let acme = tenant("acme");
+    parked.armed.store(true, Ordering::SeqCst);
+    let restoring = {
+        let (node, acme) = (node.clone(), acme.clone());
+        tokio::spawn(async move {
+            node.restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+                .await
+        })
+    };
+    parked.entered.acquire().await.unwrap().forget();
+    // The caller goes away: a client that hung up, or a timeout.
+    restoring.abort();
+    assert!(restoring.await.unwrap_err().is_cancelled());
+    parked.armed.store(false, Ordering::SeqCst);
+    parked.gate.add_permits(1_000);
+    // The tenant is let go of, by what was left behind, and put back by
+    // another try: it is not left told a restore is running for good.
+    let mut made = None;
+    for _ in 0..200 {
+        match node
+            .restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+            .await
+        {
+            Err(NodeError::Restoring(_)) => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            other => {
+                made = Some(other);
+                break;
+            }
+        }
+    }
+    let made = made.expect("the tenant was let go of").expect("restored");
+    assert!(made.lost.is_some());
+    assert!(node.tenant(&acme).await.is_ok());
+}
+
 #[tokio::test]
 async fn a_tenant_whose_primary_files_are_lost_is_put_back_from_a_backup() {
     let cluster = Cluster::new();
@@ -12501,6 +12825,13 @@ async fn killing_the_primary_store_mid_write_loses_only_what_was_not_shipped() {
         }
     }
     assert_eq!(shipped_at, 20, "the last sweep that shipped");
+    let committed_at_kill = cluster
+        .coordinator
+        .committed(&acme_key())
+        .await
+        .unwrap()
+        .unwrap()
+        .log_position;
 
     // The store dies, and a write is in flight: it is not acknowledged.
     primary.dead.store(true, Ordering::SeqCst);
@@ -12545,7 +12876,10 @@ async fn killing_the_primary_store_mid_write_loses_only_what_was_not_shipped() {
         Some(told.0 .0),
         made.newest_shipped.map(|shipped| shipped.0 + 1)
     );
-    assert!(told.1 >= told.0);
+    // Exactly the commits since the last that shipped, to the last that was
+    // committed when the store died: one commit to a write.
+    assert_eq!(told.1, committed_at_kill);
+    assert_eq!(told.1 .0 - told.0 .0 + 1, lost.len() as u64);
     assert_eq!(kept, (1..=shipped_at).collect::<Vec<_>>());
     assert_eq!(
         lost,

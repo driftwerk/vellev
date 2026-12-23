@@ -378,6 +378,13 @@ impl Node {
             let recorded = asking.recorded(coordinator, tenant).await?;
             return recorded.ok_or_else(|| NodeError::UnknownBackup(tenant.clone(), id));
         };
+        // As for a restore from shipped history: asked again after the
+        // node stopped before shipping was based again, it is based now.
+        let coordinator = self.0.coordinator.as_ref();
+        if let Some(recorded) = asking.recorded(coordinator, tenant).await? {
+            self.rebase_after(tenant, &recorded, true).await;
+            return Ok(recorded);
+        }
         self.restored(backups, backup, Asked::ItsOwn, asking).await
     }
 
@@ -406,8 +413,9 @@ impl Node {
         if let Some(recorded) = asking.recorded(coordinator, tenant).await? {
             // A restore made where the primary's files were lost, whose
             // node stopped before the run of shipping was based again, left
-            // the run stopped: asked again, it is based now. A run that is
-            // not stopped is left as it is.
+            // the run stopped for a head lost below the restore: asked
+            // again, it is based at the restore's checkpoint now. A run
+            // that is not stopped so is left as it is.
             self.rebase_after(tenant, &recorded, true).await;
             return Ok(ShippedRestored {
                 restored: recorded,
@@ -458,11 +466,15 @@ impl Node {
 
     /// Start the run of shipping `tenant` over at the checkpoint `restored`
     /// made, if the partition was put back where its files were lost
-    /// (`only_if_stalled`: only a run that is stopped). Said, not failed:
-    /// the restore is made, and shipping is seen by its own alerts.
+    /// (`only_if_stalled`: only a run stopped for a head lost below it, as
+    /// for a restore asked again). Said, not failed: the restore is made,
+    /// and shipping is seen by its own alerts.
     async fn rebase_after(&self, tenant: &TenantId, restored: &Restored, only_if_stalled: bool) {
         let key = key(tenant);
-        let based = self.0.rebase_shipping(&key, only_if_stalled).await;
+        let based = self
+            .0
+            .rebase_shipping(&key, restored.position, only_if_stalled)
+            .await;
         if let Err(error) = based {
             tracing::error!(%tenant, position = ?restored.position, %error, "shipping was not based again after a restore; it stays stopped until it is");
         }

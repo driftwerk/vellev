@@ -2425,7 +2425,8 @@ struct Open {
     stopped: bool,
     /// The tenants a restore from another store has opened where their
     /// files in the primary store are lost, one at a time: such a tenant
-    /// is never among `tenants`, and reads and writes of it go to none.
+    /// is never among `tenants`, and a read or write of it is told a
+    /// restore is running (`Node::tenant`) until the restore lets go.
     lost: HashSet<TenantId>,
 }
 
@@ -2798,6 +2799,41 @@ pub struct Flushing {
     pub unflushed_rows: usize,
     /// About how many bytes those rows take in memory.
     pub unflushed_bytes: usize,
+}
+
+/// A tenant opened as lost, to be let go of whatever ends the restore of it
+/// (see [`Node::guarding`]).
+struct LostGuard {
+    node: Node,
+    opened: Option<Arc<Tenant>>,
+}
+
+impl LostGuard {
+    /// The restore ended: let go of the tenant now.
+    async fn done(mut self) {
+        if let Some(opened) = self.opened.take() {
+            self.node.lost_done(&opened).await;
+        }
+    }
+}
+
+impl Drop for LostGuard {
+    fn drop(&mut self) {
+        let Some(opened) = self.opened.take() else {
+            return;
+        };
+        let node = self.node.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move { node.lost_done(&opened).await });
+            }
+            // No runtime to give the lease back on: it runs out, as any
+            // lease of a node that stopped does.
+            Err(_) => {
+                node.0.opened().lost.remove(&opened.work.id);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3433,9 +3469,10 @@ impl Node {
                 node.no_older_node_runs().await?;
                 made.await
             };
+            let guard = lost.then(|| self.guarding(&opened));
             let done = opened.restoring(&self.0.coordinator, asking, made).await;
-            if lost {
-                self.lost_done(&opened).await;
+            if let Some(guard) = guard {
+                guard.done().await;
             }
             if let Some(restored) = done? {
                 return Ok((restored, lost));
@@ -3461,6 +3498,18 @@ impl Node {
             self.0.opened().lost.remove(tenant);
         }
         opened
+    }
+
+    /// Let go of `opened`, a tenant opened as lost, when the guard is
+    /// dropped without [`LostGuard::done`]: the caller stopped waiting, by
+    /// a client that went or a timeout, and nothing else would give the
+    /// lease back or clear the tenant from the set of those being put
+    /// back.
+    fn guarding(&self, opened: &Arc<Tenant>) -> LostGuard {
+        LostGuard {
+            node: self.clone(),
+            opened: Some(opened.clone()),
+        }
     }
 
     /// Let go of a tenant opened as lost, its restore made or failed: its
@@ -3529,6 +3578,11 @@ impl Node {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
+            }
+            // Being put back from another store: opening it now would take
+            // the lease from the restore that holds it.
+            if open.lost.contains(tenant) {
+                return Err(NodeError::Restoring(tenant.clone()));
             }
             let lost = open
                 .tenants

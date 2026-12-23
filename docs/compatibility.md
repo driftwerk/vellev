@@ -352,7 +352,9 @@ files were lost (the commits between the last one shipped and the
 restore's checkpoint have no files left to ship) starts its run again at
 the restore's checkpoint, and that link declares them. No other link
 declares one, and a run that starts where nothing was shipped before it
-does not. It is the version-2 header's one added field.
+does not. (A run starts again only where its base is raised, which only
+a restore of a partition whose files were lost does.) It is the
+version-2 header's one added field.
 
 - **Version 1 is untouched.** A link that declares no gap is written as
   version 1, byte for byte as before: the field is left out of the
@@ -384,6 +386,12 @@ does not. It is the version-2 header's one added field.
   the one stored first stands: where a link without a gap was stored first,
   the declaration is not stored, and a restore that needs it is told its
   history is broken, not that positions were lost.
+- **What is written below a gap after it** is not read as a gap: a link
+  put below the base after the link that declares the gap (by a shipper
+  of an older run that was still going) makes the declaration not hold,
+  and a restore at or above the base is refused as corrupt, not restored
+  across it. A restore to the latest looks past it to what is not
+  affected.
 - **A gap holds only against what was shipped.** A restore refuses a link
   whose `after` is not the newest position shipped below it (or, where
   none is, whatever it says), so that it never names shipped positions as
