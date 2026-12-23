@@ -892,18 +892,21 @@ struct Settling {
 
 /// A flush under way, from before it starts until it is counted. One
 /// dropped with nothing said of how it went, as by a caller that stops
-/// waiting, is counted as through: its checkpoint may have been adopted,
-/// and a round that finds nothing to merge costs little.
+/// waiting, is counted as through and has a round asked for: its checkpoint
+/// may have been adopted, and a round that finds nothing to merge costs
+/// little.
 struct FlushUnderWay<'a> {
     settling: &'a Settling,
+    round_due: &'a tokio::sync::Notify,
     said: bool,
 }
 
 impl<'a> FlushUnderWay<'a> {
-    fn new(settling: &'a Settling) -> Self {
+    fn new(settling: &'a Settling, round_due: &'a tokio::sync::Notify) -> Self {
         settling.flushing.fetch_add(1, Ordering::SeqCst);
         Self {
             settling,
+            round_due,
             said: false,
         }
     }
@@ -921,6 +924,7 @@ impl Drop for FlushUnderWay<'_> {
     fn drop(&mut self) {
         if !self.said {
             self.settling.flushed.fetch_add(1, Ordering::SeqCst);
+            self.round_due.notify_one();
         }
         // After the count, so that whoever sees none under way sees it.
         self.settling.flushing.fetch_sub(1, Ordering::SeqCst);
@@ -1696,7 +1700,7 @@ impl TenantWork {
     /// As [`Tenant::flush`].
     async fn flush(&self) -> Result<LogPosition> {
         self.not_lost()?;
-        let under_way = FlushUnderWay::new(&self.settling);
+        let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let flushed = self.writer.flush().await;
         self.flush_tried(flushed.is_ok());
         under_way.ended(flushed.is_ok());
@@ -1707,7 +1711,7 @@ impl TenantWork {
     /// it has the building lock: `None` if a flush's worth of rows is not
     /// there by then, and nothing was tried.
     async fn flush_when_due(&self) -> Result<Option<LogPosition>> {
-        let under_way = FlushUnderWay::new(&self.settling);
+        let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let flushed = self.writer.flush_if_holding(self.flush_rows).await;
         if matches!(flushed, Ok(None)) {
             under_way.ended(false);
@@ -1756,11 +1760,13 @@ impl TenantWork {
             return Ok(ended);
         }
         let stop = StopOnDrop(Stop::new());
-        let under_way = FlushUnderWay::new(&self.settling);
+        let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let Some(flushed) = before(deadline, building.flush(&stop.0)).await else {
-            // Counted there, if it went through.
+            // Counted there, if it went through, and before it is no
+            // longer under way.
+            let cut = self.cut_short(building);
             under_way.ended(false);
-            return Ok(self.cut_short(building));
+            return Ok(cut);
         };
         self.flush_tried(flushed.is_ok());
         under_way.ended(flushed.is_ok());

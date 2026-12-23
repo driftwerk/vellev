@@ -11494,16 +11494,18 @@ async fn a_tenant_stays_unsettled_between_a_flushs_checkpoint_and_its_merges() {
 
     // One asked for, and given up on there.
     written_in_batches(&acme, 10, 15, 5).await;
-    let asked = tokio::spawn({
-        let acme = acme.clone();
-        async move { acme.flush().await }
-    });
-    gate.reached.notified().await;
-    assert_eq!(node.unsettled(), 1, "asked for and under way");
-    asked.abort();
-    assert!(asked.await.unwrap_err().is_cancelled());
+    tokio::select! {
+        biased;
+        flushed = acme.flush() => panic!("held at its checkpoint, not {flushed:?}"),
+        () = gate.reached.notified() => {}
+    }
+    // Dropped there, with nothing run since.
     assert_eq!(acme.read(State::unflushed), 0);
     assert_eq!(node.unsettled(), 1, "made, and no round since");
+    assert!(
+        settled_within(&node, Duration::from_secs(10)).await,
+        "no round was asked for"
+    );
     node.shutdown().await;
 }
 
