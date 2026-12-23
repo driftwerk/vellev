@@ -66,3 +66,12 @@ uuid = { version = "1", features = ["serde", "v4"] }
 utoipa = { version = "6", features = ["uuid", "chrono"] }
 utoipa-axum = "0.3"
 tracing-subscriber = { version = "0.3", features = ["json"] }
+
+# The tests run unoptimised so that debug assertions and overflow checks are
+# on, and they stay on: this changes only how fast the index's arithmetic
+# runs. Clustering 3,000 vectors of 768 numbers (k-means, scores, the
+# curve) at opt-level 0 was most of what the unoptimised tests took in CI
+# (DW-993). Nothing else is optimised here, so a test of the other crates
+# still runs as it did.
+[profile.dev.package.vellev-index]
+opt-level = 3
