@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use vellev::config::Config;
 use vellev::database_url;
 use vellev::server::{App, Stopping};
-use vellev_api::{Adopt, RestoreTo};
+use vellev_api::{Adopt, RestoreTo, Shipped};
 use vellev_core::{Embedding, TenantId};
 use vellev_storage::blobs::ObjectBlobs;
 use zeroize::Zeroize;
@@ -107,7 +107,7 @@ enum BackupAction {
     List,
     /// Show how far back the tenant may be restored.
     Points,
-    /// Put the tenant back as it stood at a moment, a commit, or a backup.
+    /// Put the tenant back as it stood at a moment, a commit, a backup, or what was shipped.
     #[command(group(clap::ArgGroup::new("to").required(true)))]
     Restore {
         /// A moment in its restore window, as RFC 3339.
@@ -128,6 +128,16 @@ enum BackupAction {
         /// when the backup was taken, one revoked since among them.
         #[arg(long, requires = "adopt")]
         with_keys: bool,
+        /// A moment, as RFC 3339, of the history shipped to the backup
+        /// store: the newest shipped commit at or before it.
+        #[arg(long, group = "to")]
+        shipped_at: Option<chrono::DateTime<chrono::Utc>>,
+        /// A position of the history shipped to the backup store.
+        #[arg(long, group = "to")]
+        shipped_position: Option<u64>,
+        /// The newest position of the shipped history that is unbroken.
+        #[arg(long, group = "to")]
+        shipped_latest: bool,
     },
     /// Set how far back the tenant may be restored.
     Window {
@@ -483,15 +493,26 @@ async fn main() -> Result<ExitCode> {
                     backup,
                     adopt,
                     with_keys,
+                    shipped_at,
+                    shipped_position,
+                    shipped_latest,
                 } => {
                     let adopt = adopt.map(|backup| Adopt { backup, with_keys });
+                    let shipped = shipped_at
+                        .map(Shipped::At)
+                        .or(shipped_position.map(Shipped::Position))
+                        .or(shipped_latest.then_some(Shipped::Latest));
                     let to = at
                         .map(RestoreTo::At)
                         .or(position.map(RestoreTo::Position))
                         .or(backup.map(RestoreTo::Backup))
                         .or(adopt.map(RestoreTo::Adopt))
+                        .or(shipped.map(RestoreTo::Shipped))
                         .ok_or_else(|| {
-                            eyre::eyre!("restore to --at, --position, --backup or --adopt")
+                            eyre::eyre!(
+                                "restore to --at, --position, --backup, --adopt, \
+                                 --shipped-at, --shipped-position or --shipped-latest"
+                            )
                         })?;
                     serde_json::to_value(tenant.restore(to).await?)?
                 }

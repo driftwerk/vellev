@@ -573,6 +573,79 @@ async fn the_restore_drill_brings_a_tenant_back_whole_into_a_cluster_that_has_no
     assert_eq!(counted["count"], 31);
 }
 
+/// Ask for `body` until it is answered, as what is shipped lags a little.
+async fn restored_when_shipped(served: &Served, body: Value) -> Value {
+    let mut last = None;
+    for _ in 0..400 {
+        let (status, answer) = served.post(RESTORE, body.clone()).await;
+        if status == StatusCode::OK {
+            return answer;
+        }
+        last = Some((status, answer));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never restored from {body}: {last:?}");
+}
+
+#[tokio::test]
+async fn a_tenant_is_put_back_through_the_api_from_what_was_shipped() {
+    let served = Cluster::new().serve_started_shipping_to(memory()).await;
+    served.with_notes(supplied()).await;
+    // Shipping begins at a checkpoint, and what was committed before it
+    // is not among what was shipped: write once it has begun.
+    restored_when_shipped(&served, json!({ "shipped": "latest" })).await;
+    served.ok(Method::PUT, &object(1), Some(titled(1))).await;
+    let points = served
+        .ok(Method::GET, "/v1/tenants/acme/restore-points", None)
+        .await;
+    let kept = points["latest"]["position"].as_u64().unwrap();
+
+    let first = restored_when_shipped(&served, json!({ "shipped": { "position": kept } })).await;
+    assert_eq!(first["from"]["position"], json!(kept));
+    assert!(first["newest_shipped"].as_u64().unwrap() >= kept, "{first}");
+    served.delete(&object(1)).await;
+    served.ok(Method::PUT, &object(2), Some(titled(2))).await;
+    assert_eq!(titles(&served).await, ["note 2"]);
+
+    let again = restored_when_shipped(&served, json!({ "shipped": { "position": kept } })).await;
+    assert_eq!(again["from"]["position"], json!(kept));
+    assert_eq!(
+        titles(&served).await,
+        ["note 1"],
+        "as it was at that position"
+    );
+
+    served.delete(&object(1)).await;
+    let moment = points["latest"]["at"].clone();
+    let at = restored_when_shipped(&served, json!({ "shipped": { "at": moment } })).await;
+    assert_eq!(
+        at["from"]["position"],
+        json!(kept),
+        "the commit at that moment"
+    );
+    assert_eq!(titles(&served).await, ["note 1"]);
+
+    let latest = restored_when_shipped(&served, json!({ "shipped": "latest" })).await;
+    assert!(latest["newest_shipped"].as_u64().is_some(), "{latest}");
+
+    let (status, refused) = served
+        .post(RESTORE, json!({ "shipped": { "position": 9_999_999 } }))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_eq!(refused["error"]["missing"], json!("restore_point"));
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn nothing_is_put_back_from_what_was_shipped_where_nothing_is_shipped_to() {
+    let served = Cluster::new().serve().await;
+    served.with_notes(supplied()).await;
+    served.ok(Method::PUT, &object(1), Some(titled(1))).await;
+    let (status, _) = served.post(RESTORE, json!({ "shipped": "latest" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(titles(&served).await, ["note 1"]);
+}
+
 #[tokio::test]
 async fn a_collection_left_out_is_named_by_listings_and_restores() {
     let served = Cluster::new().serve_backing_up_in_format(memory(), 3).await;

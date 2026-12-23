@@ -265,6 +265,35 @@ writes go on.
 The recovery point, from what is measured, is stated in the restore
 section once restore from the shipped log is in.
 
+### Restoring from the shipped log (DW-668)
+
+A tenant whose primary store still works is put back to a point of what was
+shipped, as a new commit of its own, by `vellev backup restore` with one of:
+
+- `--shipped-position <n>`: the commit at position `n`;
+- `--shipped-at <RFC 3339>`: the newest shipped commit at or before the
+  moment;
+- `--shipped-latest`: the newest position whose history is unbroken.
+
+Over the API it is `POST /v1/tenants/{tenant}/restore` with
+`{"shipped": {"position": n}}`, `{"shipped": {"at": "..."}}` or
+`{"shipped": "latest"}`, an admin's call like any restore. The answer is
+the restore's, with `newest_shipped`: the newest position shipped, which is
+above `from.position` where an earlier point was asked for or the history
+beyond it is broken. A request made again is answered as it was, without it. The restore
+reads each file by the key and sum it was shipped under, and copies it in
+under a key of its own; it needs the backup store and refuses without one.
+
+- **A point that was not shipped is a 404** (`restore_point`), and changes
+  nothing: one before shipping began at a checkpoint, one after the newest
+  shipped, or a moment earlier than the first. Damage to what was shipped
+  is not a 404: it is an error of the node's, in its log.
+- **Only the tenant's current incarnation is read.** Shipping begins at a
+  checkpoint, so nothing before the first one is a point to restore to.
+- **A tenant whose primary files are lost is not covered by this yet.**
+  The restore opens the tenant first, and cannot. That is the next piece
+  of DW-668.
+
 ## What a backup pass costs (DW-667)
 
 Measured on made-up data with `crates/vellev-storage/tests/backup_scale.rs`

@@ -13,14 +13,14 @@ use vellev_api::{
     After, Backup, BackupRequest, Backups, Batch, Bounded, Change, Changes, Code, Collections,
     Consistency, Content, Counted, Counting, Described as CollectionDescribed, Failure, Found,
     Hybrid, IssuedKey, Keyword, Limits, Missing, Nearest, ObjectQuery, Objects, OnlyIf, Outcome,
-    Page, RestorePoint, RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Stored,
-    TenantKey, TenantKeys, TenantPage, Tenants, VectorFormat, Weighted, Written, AFTER,
+    Page, RestorePoint, RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Shipped,
+    Stored, TenantKey, TenantKeys, TenantPage, Tenants, VectorFormat, Weighted, Written, AFTER,
     CONSISTENCY, REQUEST,
 };
 use vellev_core::{
     Collection, CollectionName, Object, ObjectId, Property, RequestId, TenantId, Version,
 };
-use vellev_node::{Freshness, Reader};
+use vellev_node::{Freshness, Reader, ShippedPoint};
 use vellev_storage::coordinator::{Incarnation, LogPosition, Point, MAX_RESTORE_WINDOW};
 use vellev_storage::{Batch as Writes, Hybrid as HybridQuery, Keywords, Work};
 use vellev_storage::{
@@ -599,11 +599,12 @@ pub async fn restore(
 ) -> Answer<Restored> {
     let node = app.node()?;
     let request = request.unwrap_or_else(RequestId::generate);
+    let mut newest_shipped = None;
     // Looked up first: once adopted, or pruned, it may not be found again.
     let left_out = match &to {
         RestoreTo::Backup(id) => node.left_out_of(&tenant, *id).await?,
         RestoreTo::Adopt(adopt) => node.left_out_of(&tenant, adopt.backup).await?,
-        RestoreTo::At(_) | RestoreTo::Position(_) => Vec::new(),
+        RestoreTo::At(_) | RestoreTo::Position(_) | RestoreTo::Shipped(_) => Vec::new(),
     };
     let restored = match to {
         RestoreTo::At(at) => node.restore(&tenant, Point::At(at), request).await?,
@@ -617,6 +618,16 @@ pub async fn restore(
                 .await?
         }
         RestoreTo::Backup(id) => node.restore_backup(&tenant, id, request).await?,
+        RestoreTo::Shipped(shipped) => {
+            let point = match shipped {
+                Shipped::At(at) => ShippedPoint::At(at),
+                Shipped::Position(position) => ShippedPoint::Position(LogPosition(position)),
+                Shipped::Latest => ShippedPoint::Latest,
+            };
+            let made = node.restore_shipped(&tenant, point, request).await?;
+            newest_shipped = made.newest_shipped.map(|position| position.0);
+            made.restored
+        }
     };
     let vellev_storage::coordinator::Restored {
         restore,
@@ -624,7 +635,7 @@ pub async fn restore(
         position,
     } = restored;
     let from = RestorePoint::new(restore.from.0, restore.from_at);
-    let mut answer = Restored::new(from, incarnation.0, position.0);
+    let mut answer = Restored::new(from, incarnation.0, position.0).shipped_through(newest_shipped);
     answer.left_out = left_out.iter().map(ToString::to_string).collect();
     Ok(Json(answer))
 }

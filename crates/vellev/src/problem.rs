@@ -180,6 +180,8 @@ fn code(error: &StorageError) -> Code {
         // cannot be, as it is stored, and whoever asked needs to know
         // which backup lacks which file. It names no secret.
         E::BackupLacks { .. } => Code::Conflict,
+        // Asked of wrongly, not a fault: there is no such point.
+        E::NotShipped { .. } => Code::NotFound,
         E::Missing { .. }
         | E::Corrupt { .. }
         | E::NotCreated { .. }
@@ -197,6 +199,9 @@ fn code(error: &StorageError) -> Code {
 /// it was says what it kept: nothing, if it was kept by a release from
 /// before that was.
 fn missing(error: &StorageError) -> Option<Missing> {
+    if matches!(error, StorageError::NotShipped { .. }) {
+        return Some(Missing::RestorePoint);
+    }
     let lacking = match error {
         StorageError::UnknownCollection(_) => Some(Lacking::Collection),
         StorageError::UnknownObject { .. } => Some(Lacking::Object),
@@ -386,6 +391,25 @@ mod tests {
         assert_eq!(told(NodeError::ClaimLost(acme())), unavailable);
         let unheld = NodeError::Storage(StorageError::Unheld(acme()));
         assert_eq!(told(unheld), unavailable);
+    }
+
+    #[test]
+    fn a_point_that_was_never_shipped_is_not_found_and_damage_to_what_was_is_not_told() {
+        let never = StorageError::NotShipped {
+            reason: "no link of position 9 was shipped".into(),
+        };
+        let ApiError {
+            status, problem, ..
+        } = NodeError::Storage(never).into();
+        assert_eq!(
+            (status, problem.code, problem.missing),
+            (
+                StatusCode::NOT_FOUND,
+                Code::NotFound,
+                Some(Missing::RestorePoint)
+            )
+        );
+        assert!(problem.message.contains("position 9"), "{problem:?}");
     }
 
     #[test]

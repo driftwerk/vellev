@@ -227,7 +227,10 @@ async fn a_point_before_what_was_shipped_or_not_shipped_is_refused() {
     // nothing of 7.
     for position in [1, 2, 7] {
         let refused = assemble(&backup, &timeline, Point::Position(LogPosition(position))).await;
-        assert!(refused.is_err(), "position {position}: {refused:?}");
+        assert!(
+            matches!(refused, Err(StorageError::NotShipped { .. })),
+            "position {position}: {refused:?}"
+        );
     }
 }
 
@@ -251,7 +254,13 @@ async fn the_latest_stops_where_the_links_stop_being_unbroken_and_says_what_was_
     );
     // A point asked for by name is refused, not moved.
     let asked = assemble(&backup, &timeline, Point::Position(LogPosition(6))).await;
-    assert!(asked.is_err());
+    assert!(
+        matches!(
+            asked,
+            Err(StorageError::Corrupt { .. } | StorageError::Missing { .. })
+        ),
+        "it was shipped, and its history is damaged: {asked:?}"
+    );
 }
 
 #[tokio::test]
@@ -322,7 +331,10 @@ async fn nothing_shipped_is_nothing_to_restore() {
         partition: cluster.key.partition,
     };
     let refused = assemble(&a_backup(), &timeline, Point::Latest).await;
-    assert!(refused.is_err());
+    assert!(
+        matches!(refused, Err(StorageError::NotShipped { .. })),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
