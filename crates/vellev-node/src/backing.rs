@@ -393,14 +393,25 @@ impl Node {
         let newest = Arc::new(std::sync::Mutex::new(None));
         let restored = self
             .restoring(tenant, asking, |node, opened| {
-                let (store, owner, newest) = (store.clone(), owner.clone(), newest.clone());
+                let (store, asked, newest) = (store.clone(), owner.clone(), newest.clone());
                 async move {
                     let tenant = opened.id();
                     let claim = node.0.claim(tenant, None).await?;
                     let claim = claim.ok_or_else(|| NodeError::BackingUp(tenant.clone()))?;
-                    let restored = node
-                        .restored_shipped(&store, &owner, &opened, point, asking, &claim, &newest)
-                        .await;
+                    // The tenant as it is now that the claim is held, which
+                    // is the one asked about only if it is still: another
+                    // restore, that took it up from a backup, may have run
+                    // while this one waited its turn.
+                    let restored = match claim.during(node.0.known(tenant)).await {
+                        Ok(Some((_, owner))) if owner == asked => {
+                            node.restored_shipped(
+                                &store, &owner, &opened, point, asking, &claim, &newest,
+                            )
+                            .await
+                        }
+                        Ok(_) => Err(NodeError::UnknownTenant(tenant.clone())),
+                        Err(error) => Err(error),
+                    };
                     claim.let_go(false).await;
                     restored
                 }
@@ -441,7 +452,6 @@ impl Node {
         let assembled = claim
             .during(async { assemble(store, &timeline, point).await.map_err(told) })
             .await?;
-        *newest.lock().expect("newest lock") = Some(assembled.newest_shipped);
         let restore = asking.to(assembled.position, assembled.committed_at);
         let preparing = opened.work.writer.restore_from(
             assembled.source.clone(),
@@ -455,6 +465,9 @@ impl Node {
             .await?;
         claim.still()?;
         let position = prepared.commit().await.map_err(told)?;
+        // Only of a try that made the restore: one that ended unrecorded and
+        // was asked again is not what the answer then given came from.
+        *newest.lock().expect("newest lock") = Some(assembled.newest_shipped);
         let restored = Restored {
             restore,
             incarnation,
