@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc afca9b1c97480c6f1c1cd6c58127c6f5b2ec1ae8a4a7f97b148db653f3a1aae2 # shrinks to steps = [(0, 75), (2, 0), (0, 75)]
+cc 018fb3c9f9d8fa2720a1c8c41b429eaf1fd3bc77d547b682db606bf12232dfc8 # shrinks to sizes = [1, 1, 4934, 1]

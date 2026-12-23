@@ -5380,6 +5380,7 @@ mod tests {
         fanout: 2,
         rows: 1_000_000,
         clustered_above: state::CLUSTERED_ABOVE,
+        flush_rows: 50_000,
     };
 
     /// The hard line's stop (node memory note, §2.7): only the planned

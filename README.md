@@ -550,7 +550,7 @@ call -X POST "$notes/hybrid" -d '{"text":"fox","vector":[1,0],"limit":5}'
 ```
 
 A tenant's segments are merged in the background once enough small ones
-have piled up or one is half deleted rows. Files nothing needs any more are
+of like size have piled up, or one is half deleted rows. Files nothing needs any more are
 deleted once no restore within the tenant's window can need them, and
 `VELLEV_GRACE_SECS` (an hour) later. A node does not start with a grace
 below fifteen minutes, or below three times what one request to the store

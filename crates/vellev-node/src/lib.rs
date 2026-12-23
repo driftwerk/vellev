@@ -26,8 +26,9 @@ use vellev_storage::coordinator::{
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
 use vellev_storage::{
-    Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds, MergesEnded, Mutation,
-    Receipt, State, Stop, StorageError, Transfers, Unembedded, Vectorize, Writer, MERGE_BUILDS,
+    Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds, MergesEnded, Merging,
+    Mutation, Receipt, State, Stop, StorageError, Transfers, Unembedded, Vectorize, Writer,
+    MERGE_BUILDS,
 };
 
 mod backing;
@@ -3543,6 +3544,10 @@ impl Inner {
                 Arc::new(
                     writer
                         .writing_format(self.writes_format.clone())
+                        .merging_with(Merging {
+                            flush_rows: *flush_rows,
+                            ..Merging::default()
+                        })
                         .merging_among(self.merge_builds.clone())
                         .measured_by(self.timings.clone())
                         .flushing_due_at(*flush_rows, self.settings.backlog())
