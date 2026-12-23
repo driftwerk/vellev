@@ -134,7 +134,10 @@ it is one other Postgres clients take. **A URL with a `#`, or with an `@`
 after the host or in a parameter neither the node nor other Postgres clients
 take, now stops the node starting**, as is an `sslmode` that is not one of
 Postgres's: a `/`, `?` or `#` in a user name or password must be
-percent-encoded. Check the URL a node is given before it takes this release.
+percent-encoded. So does one the driver could never connect by, which a node
+used to retry for ever: a port, `hostaddr` or `statement-cache-capacity` that
+can't be read, percent-encoding that isn't UTF-8, or a list of hosts. Check the
+URL a node is given before it takes this release.
 
 ### What a node answers
 

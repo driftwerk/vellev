@@ -7,8 +7,10 @@
 //! from the `PG*` variables and `~/.pgpass`, and lets the URL override them.
 
 use std::borrow::Cow;
+use std::str::FromStr;
 
 use eyre::{bail, eyre, Result};
+use sqlx::postgres::PgConnectOptions;
 use url::Url;
 use zeroize::Zeroize;
 
@@ -88,6 +90,28 @@ fn read(name: &str) -> bool {
 /// each warned of. Unchanged when it has none. What is refused is refused
 /// without repeating any of it.
 pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
+    let url = only_what_is_read(url)?;
+    usable(&url)?;
+    Ok(url)
+}
+
+/// Refuses what sqlx would fail on only once connecting, and be retried
+/// with for ever. Its error is dropped, so that nothing of the URL is in ours.
+fn usable(url: &str) -> Result<()> {
+    let options = PgConnectOptions::from_str(url).map_err(|_| {
+        eyre!(
+            "VELLEV_DATABASE_URL has a port, hostaddr or statement-cache-capacity \
+             that can't be read, or percent-encoding that isn't UTF-8"
+        )
+    })?;
+    // libpq takes a list of hosts; sqlx looks the whole of it up as one name.
+    if options.get_socket().is_none() && options.get_host().contains(',') {
+        bail!("VELLEV_DATABASE_URL names more than one host; the node takes one");
+    }
+    Ok(())
+}
+
+fn only_what_is_read(url: &str) -> Result<Cow<'_, str>> {
     let mut parsed = Url::parse(url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
     // A `/`, `?` or `#` left unencoded in a password ends the URL's
     // authority early, and the rest of the password is then read as a name
@@ -235,6 +259,34 @@ mod tests {
         ] {
             let refused = format!("{:#}", for_driver(url).unwrap_err());
             assert!(!refused.contains("pw-fixture"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_url_the_driver_cannot_use_is_refused() {
+        for url in [
+            "postgres://u:pw-fixture@h/db?port=",
+            "postgres://u:pw-fixture@h/db?port=pw-fixture",
+            "postgres://u:pw-fixture@h/db?hostaddr=pw-fixture",
+            "postgres://u:pw-fixture@h/db?statement-cache-capacity=pw-fixture",
+            "postgres://u:pw-fixture%ff@h/db",
+            "postgres://pw-fixture%ff@h/db",
+            "postgres://u@h/pw-fixture%ff",
+            "postgres://u:pw-fixture@h1,h2/db",
+            "postgres://u:pw-fixture@h/db?host=h1,h2",
+        ] {
+            let refused = format!("{:#}", for_driver(url).expect_err(url));
+            assert!(!refused.contains("pw-fixture"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_socket_in_a_directory_with_a_comma_is_taken() {
+        for url in [
+            "postgres://u@%2Fvar%2Frun%2Fa,b/db",
+            "postgres:///db?host=/var/run/a,b",
+        ] {
+            assert_eq!(for_driver(url).unwrap(), url);
         }
     }
 
