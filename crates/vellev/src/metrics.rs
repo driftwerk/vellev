@@ -250,6 +250,11 @@ impl Metrics {
             requests.clone(),
         );
         registry.register(
+            "reads_in_flight_at_start",
+            "How many reads had a turn, its own included, as each read was given one: how many were being answered at once as reads began, which a gauge read at a scrape cannot show for bursts shorter than the scrape interval",
+            turns.at_start(),
+        );
+        registry.register(
             "stage_seconds",
             "How long each stage of a request took",
             stages.clone(),
