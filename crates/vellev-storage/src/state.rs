@@ -1072,6 +1072,18 @@ impl Gone {
     }
 }
 
+/// What a segment holds of one collection indexed.
+#[derive(Debug, Clone)]
+struct Filtered {
+    collection: CollectionId,
+    rows: usize,
+    /// Their [`payload_bytes`].
+    payload: usize,
+    /// The bytes of its filter index, and of those the text of its values.
+    index: usize,
+    text: usize,
+}
+
 /// What a segment's rows and indexes come to, for a merge's [`Reckoning`]:
 /// worked out once, as the segment is built or loaded, off the state's
 /// lock, so that planning a merge is a walk over its run's segments, not
@@ -1089,9 +1101,7 @@ pub(crate) struct Parts {
     tombstones: usize,
     /// Its frame's rows, as [`encoded_bytes`] counts them.
     encoded: usize,
-    /// Of each collection indexed, how many rows it has, their
-    /// [`payload_bytes`], and the bytes of its filter index.
-    collections: Vec<(CollectionId, usize, usize, usize)>,
+    collections: Vec<Filtered>,
     walked: Arc<Walked>,
 }
 
@@ -1123,12 +1133,18 @@ impl Parts {
             let (mut collections, mut fields) = (Vec::new(), Vec::new());
             let mut tokens = vec![0; file.rows.len().div_ceil(ROWS_IN_BLOCK)];
             for (collection, index) in indexes {
-                let (values, shapes) = rayon::join(
-                    || index.rows.resident(),
+                let ((bytes, text), shapes) = rayon::join(
+                    || (index.rows.resident(), index.rows.value_text()),
                     || index.text.shapes(ROWS_IN_BLOCK, &mut tokens),
                 );
                 let rows = index.rows.rows().len() as usize;
-                collections.push((*collection, rows, values));
+                collections.push(Filtered {
+                    collection: *collection,
+                    rows,
+                    payload: 0,
+                    index: bytes,
+                    text,
+                });
                 for (name, shape) in shapes {
                     fields.push((*collection, name.to_string(), shape));
                 }
@@ -1139,9 +1155,9 @@ impl Parts {
             rayon::join(rows, indexed);
         let collections = collections
             .into_iter()
-            .map(|(collection, rows, filters)| {
-                let payload = payloads.get(&collection).copied().unwrap_or(0);
-                (collection, rows, payload, filters)
+            .map(|filtered| Filtered {
+                payload: payloads.get(&filtered.collection).copied().unwrap_or(0),
+                ..filtered
             })
             .collect();
         let blocks = tokens.into_iter().map(|tokens| Block { tokens }).collect();
@@ -3062,7 +3078,14 @@ impl State {
             reckoning.vectors += kept;
             frames += kept;
             values += held as f64;
-            for (collection, rows, payload, filters) in &parts.collections {
+            for filtered in &parts.collections {
+                let Filtered {
+                    collection,
+                    rows,
+                    payload,
+                    index,
+                    text,
+                } = filtered;
                 let (dead, dead_payload) = gone
                     .collections
                     .get(collection)
@@ -3070,11 +3093,15 @@ impl State {
                     .unwrap_or_default();
                 let live = rows.saturating_sub(dead);
                 *rows_of.entry(*collection).or_default() += live as f64;
-                // Its filter values may lie on its long rows or its short.
+                // The text of the values left is no more than the live rows
+                // hold. The rest of the index may lie on its long rows or its
+                // short.
+                let live_payload = payload.saturating_sub(dead_payload);
                 let by_rows = live as f64 / (*rows).max(1) as f64;
-                let by_payload =
-                    payload.saturating_sub(dead_payload) as f64 / (*payload).max(1) as f64;
-                besides += *filters as f64 * by_rows.max(by_payload);
+                let by_payload = live_payload as f64 / (*payload).max(1) as f64;
+                let text = (*text).min(*index);
+                besides +=
+                    text.min(live_payload) as f64 + (index - text) as f64 * by_rows.max(by_payload);
             }
             let mut tokens_kept = 0.0;
             for (at, (collection, name, shape)) in parts.walked.fields.iter().enumerate() {
@@ -4560,11 +4587,20 @@ mod tests {
     #[test]
     fn deaths_of_long_filtered_values_take_their_text() {
         let row = |n: u128| {
-            let title = match n < 2_000 {
+            let tag = match n < 2_000 {
                 true => format!("v{n:05}").repeat(2_000),
                 false => format!("v{n:05}"),
             };
-            only_a_title(n, Some(&title))
+            let Op::Upsert {
+                collection,
+                mut object,
+            } = only_a_title(n, None)
+            else {
+                unreachable!("a row is upserted");
+            };
+            let tags = Value::TextArray(vec![tag]);
+            object.properties.insert("tags".to_string(), tags);
+            Op::Upsert { collection, object }
         };
         left_after(3_000, row, |n| n < 2_000);
     }

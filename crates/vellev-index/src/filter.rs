@@ -501,6 +501,20 @@ impl RowIndex {
         self.properties.keys().map(String::as_str)
     }
 
+    /// The bytes of the text of its values: of [`Self::resident`], what each
+    /// different value takes for its own length.
+    pub fn value_text(&self) -> usize {
+        let keys = self
+            .properties
+            .values()
+            .flat_map(|index| index.values.keys());
+        keys.map(|key| match key {
+            Key::Text(text) => text.capacity(),
+            _ => 0,
+        })
+        .sum()
+    }
+
     /// About how many bytes the index takes in memory: every row recorded,
     /// and each property's values, with the text of each, the rows holding
     /// each, and the runs over them. Rough, and a walk over every value, a
