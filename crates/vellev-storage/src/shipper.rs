@@ -320,8 +320,19 @@ const BEGIN_ROWS: usize = 1_000;
 pub fn replay_start(manifest: &Manifest) -> LogPosition {
     match manifest.replay.is_empty() {
         true => manifest.position,
-        false => LogPosition(manifest.replay_after.0 + 1),
+        false => LogPosition(manifest.replay_after.0.saturating_add(1)),
     }
+}
+
+/// Whether `manifest`'s replay is where a restore from it expects it: the
+/// logs it names are the ones just after `replay_after`, up to just before
+/// itself (see `chain::needed`).
+pub fn replay_in_place(manifest: &Manifest) -> bool {
+    manifest.replay.is_empty()
+        || (manifest.replay_after.0)
+            .checked_add(manifest.replay.len() as u64)
+            .and_then(|last| last.checked_add(1))
+            == Some(manifest.position.0)
 }
 
 /// Ships one partition's history to the backup store.
@@ -441,6 +452,9 @@ impl Shipper {
                             refused = Some(error);
                             continue;
                         }
+                        Err(CoordinatorError::OtherIncarnation { .. }) => {
+                            return Ok(Begin::Idle(Idle::OtherIncarnation))
+                        }
                         Err(error) => return Err(error.into()),
                     }
                 }
@@ -448,6 +462,12 @@ impl Shipper {
             let Some(base) = self.choose_base(incarnation, floor, cap).await? else {
                 return Ok(Begin::NeedsFlush);
             };
+            // Another node may have based the run while this one chose: a base
+            // is raised only when the run's rows can no longer be shipped, not
+            // to a newer checkpoint, which would start the run over.
+            if let Some(base) = self.coordinator.shipping(&self.key).await?.base {
+                return Ok(Begin::Already(base));
+            }
             match self
                 .coordinator
                 .record_base(&self.key, incarnation, &base)
@@ -455,6 +475,9 @@ impl Shipper {
             {
                 Ok(recorded) => return Ok(Begin::Based(recorded.base.unwrap_or(base))),
                 Err(error @ CoordinatorError::StaleShipping { .. }) => refused = Some(error),
+                Err(CoordinatorError::OtherIncarnation { .. }) => {
+                    return Ok(Begin::Idle(Idle::OtherIncarnation))
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -502,7 +525,7 @@ impl Shipper {
         // come; the key's own directory says which are manifests, and each
         // is decoded before it is used.
         let mut checkpoints = Vec::new();
-        let mut after = LogPosition(floor.0.saturating_sub(1));
+        let mut after = LogPosition(floor.max(cap).0.saturating_sub(1));
         loop {
             let rows = self
                 .coordinator
@@ -534,6 +557,12 @@ impl Shipper {
                 return Err(StorageError::corrupt(
                     &row.head.0,
                     "not at the position committed",
+                ));
+            }
+            if !replay_in_place(&manifest) {
+                return Err(StorageError::corrupt(
+                    &row.head.0,
+                    "the logs it replays are not those just before it",
                 ));
             }
             let start = replay_start(&manifest);
