@@ -628,13 +628,11 @@ async fn a_tenant_is_put_back_through_the_api_from_what_was_shipped() {
     let latest = restored_when_shipped(&served, json!({ "shipped": "latest" })).await;
     assert!(latest["newest_shipped"].as_u64().is_some(), "{latest}");
 
-    let (status, _) = served
+    let (status, refused) = served
         .post(RESTORE, json!({ "shipped": { "position": 9_999_999 } }))
         .await;
-    assert!(
-        status.is_client_error(),
-        "what was never shipped is refused as asked wrongly, not as a failure: {status}"
-    );
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_eq!(refused["error"]["missing"], json!("restore_point"));
     served.stop().await;
 }
 
@@ -644,6 +642,6 @@ async fn nothing_is_put_back_from_what_was_shipped_where_nothing_is_shipped_to()
     served.with_notes(supplied()).await;
     served.ok(Method::PUT, &object(1), Some(titled(1))).await;
     let (status, _) = served.post(RESTORE, json!({ "shipped": "latest" })).await;
-    assert!(!status.is_success(), "{status}");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(titles(&served).await, ["note 1"]);
 }

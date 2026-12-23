@@ -267,7 +267,8 @@ Over the API it is `POST /v1/tenants/{tenant}/restore` with
 `{"shipped": {"position": n}}`, `{"shipped": {"at": "..."}}` or
 `{"shipped": "latest"}`, an admin's call like any restore. The answer is
 the restore's, with `newest_shipped`: the newest position shipped, which is
-above `from.position` where the history beyond it is broken. The restore
+above `from.position` where an earlier point was asked for or the history
+beyond it is broken. A request made again is answered as it was, without it. The restore
 reads each file by the key and sum it was shipped under, and copies it in
 under a key of its own; it needs the backup store and refuses without one.
 

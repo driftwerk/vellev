@@ -255,7 +255,10 @@ async fn the_latest_stops_where_the_links_stop_being_unbroken_and_says_what_was_
     // A point asked for by name is refused, not moved.
     let asked = assemble(&backup, &timeline, Point::Position(LogPosition(6))).await;
     assert!(
-        !matches!(asked, Err(StorageError::NotShipped { .. })) && asked.is_err(),
+        matches!(
+            asked,
+            Err(StorageError::Corrupt { .. } | StorageError::Missing { .. })
+        ),
         "it was shipped, and its history is damaged: {asked:?}"
     );
 }

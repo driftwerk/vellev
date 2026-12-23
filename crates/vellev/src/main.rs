@@ -105,7 +105,7 @@ enum BackupAction {
     List,
     /// Show how far back the tenant may be restored.
     Points,
-    /// Put the tenant back as it stood at a moment, a commit, or a backup.
+    /// Put the tenant back as it stood at a moment, a commit, a backup, or what was shipped.
     #[command(group(clap::ArgGroup::new("to").required(true)))]
     Restore {
         /// A moment in its restore window, as RFC 3339.

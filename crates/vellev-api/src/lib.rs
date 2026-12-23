@@ -548,8 +548,9 @@ pub struct Restored {
     pub incarnation: u64,
     pub position: u64,
     /// For a restore from what was shipped: the newest position shipped,
-    /// which is above what was restored where it was asked to go no
-    /// further than the latest unbroken one. Not said for any other.
+    /// which is above `from.position` where an earlier point was asked
+    /// for, or the history beyond it is broken. Not said for any other
+    /// restore, nor when a request made again is answered as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_shipped: Option<u64>,
 }
