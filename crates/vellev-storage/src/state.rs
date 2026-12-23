@@ -4560,6 +4560,73 @@ mod tests {
         left_after(1_000, row, |n| n % 2 == 0);
     }
 
+    /// Many rows share a value and a few long ones each hold their own, and
+    /// die: the values only they held go, though nearly all rows are left.
+    #[test]
+    fn deaths_of_few_rows_that_hold_nearly_all_the_values_take_them() {
+        let row = |n: u128| {
+            let tags: Vec<String> = match n % 100 {
+                0 => (0..1_000)
+                    .map(|at| format!("t{}", n * 1_000 + at))
+                    .collect(),
+                _ => vec!["shared".to_string()],
+            };
+            with_title(n, "a", &tags)
+        };
+        left_after(1_000, row, |n| n % 100 == 0);
+    }
+
+    /// Most rows die, holding a value or two between them; the few left each
+    /// hold their own, which stay whole.
+    #[test]
+    fn deaths_of_rows_that_share_a_value_leave_each_others_own() {
+        let row = |n: u128| {
+            let Op::Upsert {
+                collection,
+                mut object,
+            } = only_a_title(n, None)
+            else {
+                unreachable!("a row is upserted");
+            };
+            let tag = match n % 10 {
+                0 => format!("own{n}"),
+                _ => "shared".to_string(),
+            };
+            let tags = Value::TextArray(vec![tag]);
+            object.properties.insert("tags".to_string(), tags);
+            Op::Upsert { collection, object }
+        };
+        left_after(10_000, row, |n| n % 10 != 0);
+    }
+
+    /// Long rows lie in every chunk of a merge; one chunk's die. The other
+    /// chunk's tokens are still all in it.
+    #[test]
+    fn deaths_of_one_chunks_long_rows_leave_anothers() {
+        let at_once = TOKENIZED_AT_ONCE as u128;
+        let row = |n: u128| match n % 100 {
+            0 => {
+                let words: Vec<String> = (0..2_000).map(|at| format!("w{}", at % 1_000)).collect();
+                with_title(n, &words.join(" "), &[])
+            }
+            _ => titled(0, n, 1),
+        };
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..2 * at_once).map(row).collect());
+        built.flush();
+        let dies = |n: u128| n < at_once && n.is_multiple_of(100);
+        let dead = (0..at_once).filter(|&n| dies(n));
+        built.commit(dead.map(|n| delete(0, n)).collect());
+        let mut left = Built::new(&[]);
+        left.commit(two_shapes(&[0]));
+        left.commit((0..2 * at_once).filter(|&n| !dies(n)).map(row).collect());
+        left.flush();
+        let (got, want) = (reckoned_whole(&built.state), reckoned_whole(&left.state));
+        let crest = |of: &Reckoning| of.indexing - of.indexed;
+        assert!(crest(&got) >= 0.9 * crest(&want), "{got:?}, of {want:?}");
+    }
+
     /// A field keeps a row and a length for each row that has it, which go by
     /// the rows left; its postings past those go by the holders left.
     #[test]
