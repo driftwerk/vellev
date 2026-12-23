@@ -1536,6 +1536,9 @@ pub struct Writer {
     /// to begin on it: set and read only under `merge_stop`'s lock, and
     /// never cleared.
     merges_closed: AtomicBool,
+    /// Set while the writer was opened where what is committed is lost,
+    /// and nothing has yet been put back: see [`Self::open_lost`].
+    lost: AtomicBool,
     /// Set while a sweep spares the tenant for the merge under way, so that
     /// no other merge or rows pass begins: read and set under `merge_stop`'s
     /// lock, and cleared by a use of the tenant.
@@ -1918,11 +1921,48 @@ impl Writer {
             Partition::load_through(lease.key.clone(), blobs, coordinator.clone(), committed)
                 .await?,
         );
+        Ok(Self::of(partition, coordinator, lease))
+    }
+
+    /// Start a writer at what is committed without loading it: for a
+    /// partition whose files in the store are lost, to be put back from
+    /// another store by [`Self::restore_from`] and nothing else. It knows
+    /// the committed position and head, so that what it commits follows
+    /// them as the coordinator requires, and holds no data: every other
+    /// write, flush, merge and clean is refused until a restore has been
+    /// committed, after which it is a writer like any other. The restore's
+    /// checkpoint takes its collection ids, and its requests answered,
+    /// from the target alone, so that what was committed in the lost range
+    /// is lost with it.
+    pub async fn open_lost(
+        blobs: Arc<dyn Blobs>,
+        coordinator: Arc<dyn Coordinator>,
+        lease: Lease,
+        committed: &Committed,
+    ) -> Result<Self> {
+        let partition = Partition::empty(lease.key.clone(), blobs, committed.incarnation);
+        let head = committed.manifest.as_ref().map(|head| head.0.clone());
+        partition.applying(|state| state.lost_at(committed.log_position, head));
+        partition.with_epoch(committed.epoch);
+        let writer = Self::of(Arc::new(partition), coordinator, lease);
+        writer.lost.store(true, Ordering::SeqCst);
+        Ok(writer)
+    }
+
+    /// Refuse what a writer opened lost may not do until it is put back.
+    fn not_lost(&self) -> Result<()> {
+        match self.lost.load(Ordering::SeqCst) {
+            true => Err(StorageError::Closed),
+            false => Ok(()),
+        }
+    }
+
+    fn of(partition: Arc<Partition>, coordinator: Arc<dyn Coordinator>, lease: Lease) -> Self {
         let author = Author {
             generation: lease.generation,
             writer: uuid::Uuid::new_v4(),
         };
-        Ok(Self {
+        Self {
             partition,
             coordinator,
             lease,
@@ -1962,6 +2002,7 @@ impl Writer {
             merge_planned_order: AtomicU64::new(0),
             over_cap: std::sync::Mutex::default(),
             merges_closed: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
             merges_spared: AtomicBool::new(false),
             merges_refused: AtomicU64::new(0),
             rows_passes: Arc::default(),
@@ -1970,7 +2011,7 @@ impl Writer {
             merge_place: std::sync::Mutex::new(None),
             timings: Arc::default(),
             lag: Arc::default(),
-        })
+        }
     }
 
     /// Write the format `format` holds, as it is when each file is
@@ -2107,6 +2148,12 @@ impl Writer {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// Whether this writer was opened over a partition whose files were
+    /// lost, and has not yet restored it (see [`Self::open_lost`]).
+    pub fn is_primary_lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+
     /// Wait until nothing else is committing, unless the writer is closed.
     /// From then until the turn is given back the writer is known to be
     /// held, and for how long it may be: what is done in memory while it
@@ -2236,6 +2283,7 @@ impl Writer {
         batches: Vec<Batch>,
         made: Embedded,
     ) -> Result<Vec<Result<Receipt>>> {
+        self.not_lost()?;
         let turn = self.turn().await?;
         if self.restoring.load(Ordering::SeqCst) {
             return Ok(batches
@@ -2605,6 +2653,7 @@ impl Writer {
         stopping: &Stopping,
         adopted: Option<&AtomicBool>,
     ) -> Result<LogPosition> {
+        self.not_lost()?;
         // Noted under the lock it is taken under, so that no rows are
         // applied between: the rows it takes are exactly those it notes.
         let taken = self.partition.read(|state| {
@@ -2812,6 +2861,7 @@ impl Writer {
         restore: Option<Restore>,
         adopting: Option<Lineage>,
     ) -> Result<LogPosition> {
+        self.not_lost()?;
         let _restoring = Restoring::begun(self).await;
         self.abreast().await?;
         let at = Committed {
@@ -3850,6 +3900,7 @@ impl Writer {
         flush_due: &(dyn Fn() -> bool + Sync),
         flush_first: FlushFirst<'_>,
     ) -> Result<MergeOutcome> {
+        self.not_lost()?;
         let gate = self.asked_gate.lock().expect("gate lock").clone();
         if let Some(gate) = gate {
             gate.reached.notify_one();
@@ -5003,6 +5054,7 @@ impl Writer {
     /// the next call, which finds it again. Finding what to delete is
     /// given a minute too, and a call that takes longer fails.
     pub async fn clean(&self, grace: Duration) -> Result<usize> {
+        self.not_lost()?;
         let _building = self.building(Holder::Clean).await;
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
         let Unneeded { orphans, below } = unneeded.await.map_err(|_| StorageError::Blob {
@@ -5765,6 +5817,7 @@ impl RestoreFrom<'_> {
                 let replaced = writer
                     .partition
                     .changing(|now| std::mem::replace(now, state));
+                writer.lost.store(false, Ordering::SeqCst);
                 writer.epoch.fetch_add(1, Ordering::SeqCst);
                 writer.lag.put_back(writer.partition.read(State::unflushed));
                 Ok(replaced)

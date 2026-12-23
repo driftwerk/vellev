@@ -345,13 +345,16 @@ field added without a new version fails it.
 
 A link of version 2 declares a **gap**: `gap: {after}`, in its header,
 says that the positions after `after` and before the link's own were
-committed and lost. It is for the link that starts a run of shipping
-again after a partition was put back from what was shipped where its
-primary files were lost (the commits between the last one shipped and the
-restore's checkpoint have no files left to ship), and for no other. It is
-the version-2 header's one added field. This release reads and refuses
-version 2 as below; the code that writes a link that declares a gap is a
-later change, and until it is in, no link is written as version 2.
+committed and lost. It is written for the first link of a run of shipping
+when positions lie between it and the newest link below it in the same
+timeline: a partition put back from what was shipped where its primary
+files were lost (the commits between the last one shipped and the
+restore's checkpoint have no files left to ship) starts its run again at
+the restore's checkpoint, and that link declares them. No other link
+declares one, and a run that starts where nothing was shipped before it
+does not. (A run starts again only where its base is raised, which only
+a restore of a partition whose files were lost does.) It is the
+version-2 header's one added field.
 
 - **Version 1 is untouched.** A link that declares no gap is written as
   version 1, byte for byte as before: the field is left out of the
@@ -383,6 +386,12 @@ later change, and until it is in, no link is written as version 2.
   the one stored first stands: where a link without a gap was stored first,
   the declaration is not stored, and a restore that needs it is told its
   history is broken, not that positions were lost.
+- **What is written below a gap after it** is not read as a gap: a link
+  put below the base after the link that declares the gap (by a shipper
+  of an older run that was still going) makes the declaration not hold,
+  and a restore at or above the base is refused as corrupt, not restored
+  across it. A restore to the latest looks past it to what is not
+  affected.
 - **A gap holds only against what was shipped.** A restore refuses a link
   whose `after` is not the newest position shipped below it (or, where
   none is, whatever it says), so that it never names shipped positions as
@@ -553,8 +562,9 @@ every node registered speaks it.
 
 Protocol 3 (DW-1031): a node reads links of version 2 (see "Links"). While
 a node that speaks less is registered, shipping is paused, as it is for 2,
-so that a link of version 2, once something writes one, is written only
-while every node registered reads it. A restore is not made while a node
+so that a link of version 2 is written only while every node registered
+reads it (the check is of the moment: a node of a lower protocol that
+starts later finds links it cannot read, as under "Rollout" above). A restore is not made while a node
 of a lower protocol has been heard from within a lease, as for 2: finish a
 deploy that adds 3 before asking for a restore.
 

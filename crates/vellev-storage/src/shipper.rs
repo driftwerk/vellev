@@ -69,7 +69,7 @@ use crate::coordinator::{
     RestorePoint, ShipBase,
 };
 use crate::format::{decode_head, Framed, Head as Stored, Kind, Manifest};
-use crate::link::{self, Before, Body, Head, Header, Needed, Sum, Timeline, Unlinkable};
+use crate::link::{self, Before, Body, Gap, Head, Header, Needed, Sum, Timeline, Unlinkable};
 use crate::prefix::{Found, Prefix};
 use crate::{Result, StorageError};
 
@@ -200,6 +200,18 @@ impl Stall {
     }
 }
 
+/// What a checkpoint's row comes to as a base.
+enum Checked {
+    /// Its file is not in the primary store.
+    Gone,
+    /// Its restore starts below what the run keeps rows for.
+    Below,
+    Base(ShipBase),
+}
+
+/// What [`Stall::PrimaryMissing`] says after the key.
+const PRIMARY_MISSING: &str = " is committed and not in the primary store";
+
 impl fmt::Display for Stall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -219,9 +231,7 @@ impl fmt::Display for Stall {
                 "the link at position {} cannot be created in the backup store: {why}",
                 position.0
             ),
-            Stall::PrimaryMissing { key } => {
-                write!(f, "{key} is committed and not in the primary store")
-            }
+            Stall::PrimaryMissing { key } => write!(f, "{key}{PRIMARY_MISSING}"),
             Stall::Corrupt { key, why } => write!(f, "{key} is corrupt: {why}"),
             Stall::NotTheRowsHead { position } => write!(
                 f,
@@ -486,6 +496,68 @@ impl Shipper {
         }))
     }
 
+    /// Start the run over at `checkpoint`, a restore's own checkpoint, if
+    /// it is above the run's base: for a partition put back from the
+    /// shipped log or a backup after its primary files were lost (DW-668).
+    /// The commits between what the run shipped and the checkpoint were
+    /// committed and are lost, their files with the store, so they are not
+    /// shipped: the run's base is the checkpoint the restore made, and the
+    /// first link of the run declares the positions between the last link
+    /// shipped and it as committed and lost (link version 2). A restore
+    /// walks back from a base and no further, and nothing is restored
+    /// across the gap.
+    ///
+    /// The base is `checkpoint` itself, and no newer one, however many
+    /// commits and checkpoints have come since: the commits after it are
+    /// in the primary and are shipped. With no base yet this is
+    /// [`Self::begin`]. Safe to call again: a base at or above
+    /// `checkpoint` is returned as it is.
+    pub async fn rebase(&self, incarnation: Incarnation, checkpoint: LogPosition) -> Result<Begin> {
+        let shipping = self.coordinator.shipping(&self.key).await?;
+        if shipping.incarnation != incarnation {
+            return Ok(Begin::Idle(Idle::OtherIncarnation));
+        }
+        let Some(current) = shipping.base.clone() else {
+            return self.begin(incarnation).await;
+        };
+        if checkpoint <= current.checkpoint_at {
+            return Ok(Begin::Already(current));
+        }
+        let Some(floor) = shipping.hold_from else {
+            return Ok(Begin::Already(current));
+        };
+        let Some(base) = self.base_at(incarnation, floor, checkpoint).await? else {
+            return Ok(Begin::Already(current));
+        };
+        if base.position <= current.position {
+            return Ok(Begin::Already(current));
+        }
+        match self
+            .coordinator
+            .record_base(&self.key, incarnation, &base)
+            .await
+        {
+            Ok(recorded) => Ok(Begin::Based(recorded.base.unwrap_or(base))),
+            Err(CoordinatorError::OtherIncarnation { .. }) => {
+                Ok(Begin::Idle(Idle::OtherIncarnation))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The position of the head `why` says is missing from the primary
+    /// store, if `why` is the stall of a run that met one
+    /// ([`Stall::PrimaryMissing`], as the coordinator holds it as text).
+    pub fn missing_head_in(&self, why: &str) -> Option<LogPosition> {
+        let key = why.strip_suffix(PRIMARY_MISSING)?;
+        // A head, a log or a checkpoint: not a segment, index or vectors
+        // file, which are missing for other reasons.
+        Layout(&self.key)
+            .named_by(key)
+            .filter(|named| matches!(named.kind, "log" | "manifest"))
+            .map(|named| named.position)
+    }
+
     /// The position of the newest checkpoint at or below the committed
     /// head, found by walking back from the head in the primary, a log at
     /// a time; none if there is none.
@@ -511,6 +583,74 @@ impl Shipper {
             }
         }
         Ok(None)
+    }
+
+    /// The base of the checkpoint the run starts from at `checkpoint`, if
+    /// it is a checkpoint the run can start from, as its own row is read.
+    async fn base_at(
+        &self,
+        incarnation: Incarnation,
+        floor: LogPosition,
+        checkpoint: LogPosition,
+    ) -> Result<Option<ShipBase>> {
+        let rows = self
+            .coordinator
+            .commits_after(
+                &self.key,
+                incarnation,
+                LogPosition(checkpoint.0.saturating_sub(1)),
+                1,
+            )
+            .await?;
+        let row = rows
+            .into_iter()
+            .next()
+            .filter(|row| row.position == checkpoint && row.head.0.contains("/manifest/"));
+        match row {
+            Some(row) => Ok(match self.checkpoint_base(&row, floor).await? {
+                Checked::Base(base) => Some(base),
+                Checked::Gone | Checked::Below => None,
+            }),
+            None => Ok(None),
+        }
+    }
+
+    /// What the checkpoint of `row` makes of a base, its file read and
+    /// verified.
+    async fn checkpoint_base(&self, row: &RestorePoint, floor: LogPosition) -> Result<Checked> {
+        let bytes = match self.primary.get(&row.head.0).await {
+            Ok(bytes) => bytes,
+            Err(StorageError::Missing { .. }) => return Ok(Checked::Gone),
+            Err(error) => return Err(error),
+        };
+        let Stored::Manifest(manifest) = decode_head(&row.head.0, &bytes)? else {
+            return Err(StorageError::corrupt(
+                &row.head.0,
+                "a log where a checkpoint was",
+            ));
+        };
+        if manifest.position != row.position {
+            return Err(StorageError::corrupt(
+                &row.head.0,
+                "not at the position committed",
+            ));
+        }
+        if !replay_in_place(&manifest) {
+            return Err(StorageError::corrupt(
+                &row.head.0,
+                "the logs it replays are not those just before it",
+            ));
+        }
+        let start = replay_start(&manifest);
+        if start < floor {
+            // Nothing older starts higher: the rows from here are gone.
+            return Ok(Checked::Below);
+        }
+        Ok(Checked::Base(ShipBase {
+            position: start,
+            checkpoint: row.head.clone(),
+            checkpoint_at: row.position,
+        }))
     }
 
     /// The base of the newest checkpoint at or above `cap` the run can
@@ -542,39 +682,11 @@ impl Shipper {
             after = last;
         }
         for row in checkpoints.into_iter().rev() {
-            let bytes = match self.primary.get(&row.head.0).await {
-                Ok(bytes) => bytes,
-                Err(StorageError::Missing { .. }) => continue,
-                Err(error) => return Err(error),
-            };
-            let Stored::Manifest(manifest) = decode_head(&row.head.0, &bytes)? else {
-                return Err(StorageError::corrupt(
-                    &row.head.0,
-                    "a log where a checkpoint was",
-                ));
-            };
-            if manifest.position != row.position {
-                return Err(StorageError::corrupt(
-                    &row.head.0,
-                    "not at the position committed",
-                ));
+            match self.checkpoint_base(&row, floor).await? {
+                Checked::Gone => continue,
+                Checked::Below => return Ok(None),
+                Checked::Base(base) => return Ok(Some(base)),
             }
-            if !replay_in_place(&manifest) {
-                return Err(StorageError::corrupt(
-                    &row.head.0,
-                    "the logs it replays are not those just before it",
-                ));
-            }
-            let start = replay_start(&manifest);
-            if start < floor {
-                // Nothing older starts higher: the rows from here are gone.
-                return Ok(None);
-            }
-            return Ok(Some(ShipBase {
-                position: start,
-                checkpoint: row.head,
-                checkpoint_at: row.position,
-            }));
         }
         Ok(None)
     }
@@ -798,6 +910,142 @@ impl Shipper {
         })
     }
 
+    /// The gap the link at `position`, a run's first, declares: the
+    /// positions after the newest link below it, if any is and any
+    /// position lies between. The same however often it is asked, as it
+    /// looks only below `position`, where nothing is written after.
+    ///
+    /// A listing that fails is the batch's error, to be shipped on from by
+    /// the next, and a store that cannot list is a stall: neither is read
+    /// as there being nothing below.
+    async fn gap_below(
+        &self,
+        timeline: &Timeline,
+        position: LogPosition,
+    ) -> Result<std::result::Result<Option<Gap>, Stall>> {
+        let newest = match self.newest_link_below(timeline, position).await {
+            Ok(newest) => newest,
+            Err(StorageError::NotListed { reason, .. }) => {
+                return Ok(Err(Stall::NotListed { why: reason }))
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Ok(newest
+            .map(|after| Gap { after })
+            .filter(|gap| gap.lost(position).is_some())))
+    }
+
+    /// The position of the newest link of `timeline` below `position`, if
+    /// there is one. The store is asked for the first link after a position,
+    /// never for all of them (a store that does not list in key order is
+    /// asked for all those after a position, by its own nature): first
+    /// whether there is any below, then by doubling steps down from
+    /// `position`, and halving, so that it costs a few asks that grow with
+    /// how many positions lie between, not with how many links there are.
+    /// What is returned is a link that was read, and the one just below
+    /// the asks' answer: if the links changed meanwhile so that they do
+    /// not agree, it is an error, asked again by the next batch. An ask
+    /// that fails is the error; none is read as there being no link.
+    pub async fn newest_link_below(
+        &self,
+        timeline: &Timeline,
+        position: LogPosition,
+    ) -> Result<Option<LogPosition>> {
+        let links = format!("{}links/", timeline.prefix());
+        // The first link after `at`, if it is below `position`.
+        let first_below = |at: u64| {
+            let links = links.clone();
+            async move {
+                let first = self.link_after(timeline, &links, LogPosition(at)).await?;
+                Ok::<Option<LogPosition>, StorageError>(first.filter(|first| *first < position))
+            }
+        };
+        if position.0 <= 1 {
+            return Ok(None);
+        }
+        let Some(mut found) = first_below(0).await? else {
+            return Ok(None);
+        };
+        // `at` is the greatest known to have a link above it and below
+        // `position`, `found` the first of them; `not_below` the least
+        // known to have none.
+        let (mut at, mut not_below) = (0u64, position.0 - 1);
+        let mut step = 1u64;
+        while not_below.saturating_sub(at) > 1 {
+            let probe = not_below.saturating_sub(step).max(at + 1);
+            match first_below(probe).await? {
+                Some(first) => {
+                    (at, found) = (probe, first);
+                    break;
+                }
+                None => {
+                    not_below = probe;
+                    step = step.saturating_mul(2);
+                }
+            }
+        }
+        while not_below - at > 1 {
+            let middle = at + (not_below - at) / 2;
+            match first_below(middle).await? {
+                Some(first) => (at, found) = (middle, first),
+                None => not_below = middle,
+            }
+        }
+        // The first link after `at` is the newest below, if nothing lies
+        // between `not_below` and `position`, which is what `at + 1` is.
+        match found.0 == not_below {
+            true => Ok(Some(found)),
+            false => Err(StorageError::Blob {
+                key: links,
+                source: "the links changed while the newest below a position was looked for; \
+                         asked again on the next batch"
+                    .into(),
+            }),
+        }
+    }
+
+    /// The position of the least link of `timeline` after `after`, if any,
+    /// as the store lists from there: a file that is not a link's key is
+    /// passed over. A store that lists in key order is read a page at a
+    /// time from the last key; one that does not, in one request for all
+    /// after `after`, whose least is taken.
+    async fn link_after(
+        &self,
+        timeline: &Timeline,
+        links: &str,
+        after: LogPosition,
+    ) -> Result<Option<LogPosition>> {
+        const PAGE: usize = 16;
+        let ordered = self.backup.lists_from_in_key_order();
+        let limit = if ordered { PAGE } else { usize::MAX };
+        let mut cursor = timeline.link(after);
+        loop {
+            let listed = self.backup.list_from(links, &cursor, limit).await?;
+            let least = listed
+                .iter()
+                .filter_map(|file| {
+                    let position = file
+                        .key
+                        .strip_prefix(links)
+                        .and_then(|name| name.strip_suffix(".link"))
+                        .filter(|digits| {
+                            digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit())
+                        })
+                        .and_then(|digits| digits.parse().ok())
+                        .map(LogPosition)?;
+                    (timeline.link(position) == file.key).then_some(position)
+                })
+                .min();
+            if least.is_some() {
+                return Ok(least);
+            }
+            match listed.last() {
+                Some(last) if ordered && listed.len() == PAGE => cursor = last.key.clone(),
+                _ => return Ok(None),
+            }
+        }
+    }
+
     /// Ship the commit of `row`, made on `last`, or at the run's base if
     /// there is none.
     async fn ship(
@@ -834,6 +1082,18 @@ impl Shipper {
             position: last.position,
             sum: last.sum.clone(),
         });
+        // The first link of a run says so if positions between it and the
+        // newest link below it are in no link: a run started again over
+        // commits that were lost (DW-1031).
+        let gap = match last {
+            None => match self.gap_below(timeline, position).await? {
+                Ok(gap) => gap,
+                // Not carried on as if there were none: nothing is shipped
+                // until the store says what is below.
+                Err(stall) => return Ok(Err(stall)),
+            },
+            Some(_) => None,
+        };
         let header = |sum: Sum, size: u64, files: Vec<Needed>, body: Body| Header {
             tenant: timeline.tenant.clone(),
             lineage: timeline.lineage,
@@ -850,9 +1110,7 @@ impl Shipper {
             before: made_on.clone(),
             files,
             body,
-            // Nothing here declares a gap yet (DW-1031): a run that
-            // starts again after one will.
-            gap: None,
+            gap,
         };
         // A log is read a part at a time, and spilled as it comes if it is
         // too large to go inline (amendment 1, A2); a checkpoint, which is
