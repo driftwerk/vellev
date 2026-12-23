@@ -550,8 +550,14 @@ impl Backups {
     /// be used. Nothing may back the tenant up meanwhile: `held` is asked
     /// so just before anything is deleted, and nothing more is if it is
     /// not.
-    pub async fn prune(&self, owner: &Owner, keep: Duration, held: &dyn Held) -> Result<usize> {
+    pub async fn prune(
+        &self,
+        owner: &Owner,
+        keep: impl Into<Retention>,
+        held: &dyn Held,
+    ) -> Result<usize> {
         let (home, now) = (owner.home(), self.clock.now());
+        let keep = keep.into();
         let Records { usable, unusable } = self
             .records(&home, ".json")
             .await?
@@ -561,10 +567,19 @@ impl Backups {
             let newest = complete().rev().find(|(_, backup)| holding(backup));
             newest.map(|(key, _)| key.clone())
         };
+        let mut by_time: Vec<&(String, Backup)> = complete().collect();
+        by_time.sort_by_key(|(_, backup)| backup.taken_at);
+        let times: Vec<_> = by_time.iter().map(|(_, backup)| backup.taken_at).collect();
+        let kept_whatever = [newest(|_| true), newest(Backup::holds_data)];
         let aged = Aged {
-            keep,
             now,
-            kept: [newest(|_| true), newest(Backup::holds_data)],
+            dropped: by_time
+                .iter()
+                .zip(keep.drops(now, &times))
+                .filter(|(_, dropped)| *dropped)
+                .map(|((key, _), _)| key.clone())
+                .filter(|key| !kept_whatever.iter().flatten().any(|kept| kept == key))
+                .collect(),
         };
         let (gone, kept): (Vec<_>, Vec<_>) = usable.iter().partition(|record| aged.out(record));
         let gone: Vec<String> = gone
@@ -806,30 +821,85 @@ async fn deleted(store: &dyn Blobs, tenant: &TenantId, key: &str, held: &dyn Hel
     store.delete(key).await
 }
 
+/// One step of how backups are thinned as they age (DW-667): backups
+/// younger than `until` are kept one to each `every`, the oldest of them,
+/// or all of them when `every` is zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tier {
+    pub until: Duration,
+    pub every: Duration,
+}
+
+/// How long complete backups are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Retention {
+    /// Every backup younger than the age, and none older.
+    Age(Duration),
+    /// Backups thinned by age, none kept past the last tier's end. Tiers
+    /// are in order of `until`.
+    Tiers(Vec<Tier>),
+}
+
+impl From<Duration> for Retention {
+    fn from(keep: Duration) -> Self {
+        Self::Age(keep)
+    }
+}
+
+impl Retention {
+    /// Which of the complete backups taken at `times`, oldest first, are
+    /// to go at `now`, not counting any that is kept whatever its age.
+    pub fn drops(&self, now: DateTime<Utc>, times: &[DateTime<Utc>]) -> Vec<bool> {
+        let age = |at: &DateTime<Utc>| now.signed_duration_since(*at).to_std().unwrap_or_default();
+        match self {
+            // A time not yet come is no age at all, so is kept.
+            Self::Age(keep) => times.iter().map(|at| age(at) > *keep).collect(),
+            Self::Tiers(tiers) => {
+                let mut seen = HashSet::new();
+                // The oldest of each stretch is the first met, oldest first.
+                times
+                    .iter()
+                    .map(|at| {
+                        let age = age(at);
+                        let Some((tier, step)) =
+                            tiers.iter().enumerate().find(|(_, tier)| age < tier.until)
+                        else {
+                            return true;
+                        };
+                        if step.every.is_zero() {
+                            return false;
+                        }
+                        let stretch = at
+                            .timestamp()
+                            .div_euclid(step.every.as_secs().max(1) as i64);
+                        !seen.insert((tier, stretch))
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
 /// Which of the records a cluster keeps of a tenant have aged out.
 struct Aged {
-    /// How long a complete backup is kept.
-    keep: Duration,
     now: DateTime<Utc>,
-    /// The keys of the records kept whatever their age.
-    kept: [Option<String>; 2],
+    /// The keys of the complete records that retention drops, but for any
+    /// that is kept whatever its age.
+    dropped: HashSet<String>,
 }
 
 impl Aged {
-    /// Whether the record is to be forgotten: a complete one taken longer
-    /// ago than backups are kept, unless it is kept whatever its age; or a
-    /// pending one left longer than any backup takes.
+    /// Whether the record is to be forgotten: a complete one that retention
+    /// drops, unless it is kept whatever its age; or a pending one left
+    /// longer than any backup takes.
     fn out(&self, (key, backup): &(String, Backup)) -> bool {
-        let before = |kept: Duration| {
-            chrono::Duration::from_std(kept)
+        if key.ends_with(PENDING) {
+            chrono::Duration::from_std(PENDING_KEPT)
                 .ok()
                 .and_then(|kept| self.now.checked_sub_signed(kept))
                 .is_some_and(|at| backup.taken_at < at)
-        };
-        if key.ends_with(PENDING) {
-            before(PENDING_KEPT)
         } else {
-            !self.kept.iter().flatten().any(|kept| kept == key) && before(self.keep)
+            self.dropped.contains(key)
         }
     }
 }
@@ -1037,5 +1107,108 @@ mod tests {
         let fine = DateTime::<Utc>::from_timestamp(1_760_000_000, 123_456_789).unwrap();
         assert_eq!(taken_at(fine).timestamp_subsec_nanos(), 123_456_000);
         assert_eq!(taken_at(fine).timestamp(), 1_760_000_000);
+    }
+
+    fn at(hours: i64) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(1_760_000_000 + hours * 3_600, 0).unwrap()
+    }
+
+    fn hours(hours: u64) -> Duration {
+        Duration::from_secs(hours * 3_600)
+    }
+
+    fn tiers() -> Retention {
+        // everything for a day; then one a day for a week; nothing after.
+        Retention::Tiers(vec![
+            Tier {
+                until: hours(24),
+                every: Duration::ZERO,
+            },
+            Tier {
+                until: hours(24 * 7),
+                every: hours(24),
+            },
+        ])
+    }
+
+    /// Hourly backups for ten days, the last at `at(240)`.
+    fn hourly() -> Vec<DateTime<Utc>> {
+        (0..=240).map(at).collect()
+    }
+
+    #[test]
+    fn an_age_keeps_what_is_younger_and_drops_what_is_older() {
+        let times = hourly();
+        let dropped = Retention::Age(hours(48)).drops(at(240), &times);
+        for (time, dropped) in times.iter().zip(dropped) {
+            assert_eq!(dropped, *time < at(240 - 48), "{time}");
+        }
+    }
+
+    #[test]
+    fn tiers_keep_all_the_young_one_a_day_of_the_middle_and_none_of_the_old() {
+        let times = hourly();
+        let dropped = tiers().drops(at(240), &times);
+        let age = |h: i64| 240 - h;
+        let mut expected = vec![false; times.len()];
+        // Past a week, none.
+        for h in 0..=240i64 {
+            expected[h as usize] = age(h) >= 24 * 7;
+        }
+        // Between a day and a week, the oldest of each day only.
+        let day = |h: i64| (1_760_000_000 / 3_600 + h) / 24;
+        for h in 0..=240i64 {
+            if (24..24 * 7).contains(&age(h)) {
+                let older_in_day =
+                    (0..h).any(|o| day(o) == day(h) && (24..24 * 7).contains(&age(o)));
+                expected[h as usize] = older_in_day;
+            }
+        }
+        // The last day, all.
+        assert_eq!(dropped, expected);
+        assert!(dropped.iter().filter(|dropped| !**dropped).count() < 24 + 8 + 1);
+    }
+
+    #[test]
+    fn what_thinning_kept_it_keeps_at_every_later_time_until_it_is_too_old() {
+        let times = hourly();
+        let mut was = tiers().drops(at(0), &times[..1]);
+        for now in 1..=240usize {
+            // Only what the earlier thinning kept is left to be thinned.
+            let left: Vec<DateTime<Utc>> = times[..=now - 1]
+                .iter()
+                .zip(&was)
+                .filter(|(_, gone)| !**gone)
+                .map(|(time, _)| *time)
+                .chain([times[now]])
+                .collect();
+            let gone = tiers().drops(at(now as i64), &left);
+            let mut next = Vec::new();
+            let mut at_left = 0;
+            for dropped in was.iter() {
+                if *dropped {
+                    next.push(true);
+                } else {
+                    next.push(gone[at_left]);
+                    at_left += 1;
+                }
+            }
+            next.push(gone[at_left]);
+            was = next;
+        }
+        // Thinned run by run it keeps nothing that thinning all at once
+        // would not, and the same of all but what is ageing out: a day's
+        // one backup goes with its day, where all at once, one that was
+        // dropped for being a day's second would be kept in its place.
+        let at_once = tiers().drops(at(240), &times);
+        for h in 0..=240usize {
+            if !was[h] {
+                assert!(!at_once[h], "{h} kept, but not by one go");
+            }
+            if 240 - h < 24 * 6 {
+                assert_eq!(was[h], at_once[h], "{h}");
+            }
+        }
+        assert_eq!(tiers().drops(at(240), &[]), Vec::<bool>::new());
     }
 }

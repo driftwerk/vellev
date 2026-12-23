@@ -3,7 +3,9 @@
 mod common;
 
 use common::*;
-use vellev_storage::backups::{Backup, Backups, Held, Owner, DELETED_AT_ONCE, RECORD_VERSION};
+use vellev_storage::backups::{
+    Backup, Backups, Held, Owner, Retention, Tier, DELETED_AT_ONCE, RECORD_VERSION,
+};
 use vellev_storage::blobs::unanswered;
 use vellev_storage::coordinator::{ClusterId, Lineage, Restore};
 use vellev_storage::{Merging, Transfers};
@@ -150,6 +152,122 @@ async fn pruning_keeps_the_newest_backup_holding_data_whatever_is_newer() {
         copied,
         "the files of the newest backup holding data are kept"
     );
+}
+
+/// A record of `backup` as of `taken_at`, put in the store as another.
+async fn recorded_at(
+    store: &Arc<dyn Blobs>,
+    owner: &Owner,
+    backup: &Backup,
+    taken_at: chrono::DateTime<Utc>,
+    data: bool,
+) -> Backup {
+    let another = Backup {
+        id: uuid::Uuid::new_v4(),
+        taken_at,
+        partitions: vec![vellev_storage::backups::Taken {
+            head: if data {
+                backup.partitions[0].head.clone()
+            } else {
+                None
+            },
+            files: if data {
+                backup.partitions[0].files.clone()
+            } else {
+                Vec::new()
+            },
+            ..backup.partitions[0].clone()
+        }],
+        ..backup.clone()
+    };
+    let record = format!(
+        "{}{:020}-{}.backup.json",
+        records(owner),
+        another.taken_at.timestamp_millis(),
+        another.id.simple()
+    );
+    store
+        .put(&record, Bytes::from(serde_json::to_vec(&another).unwrap()))
+        .await
+        .unwrap();
+    another
+}
+
+#[tokio::test]
+async fn tiers_thin_old_backups_but_never_the_newest_or_the_newest_holding_data() {
+    let cluster = Cluster::new().await;
+    let store = memory();
+    written(&cluster).await;
+    let first = take(&Backups::new(store.clone()), &cluster).await;
+    let owner = owner(&cluster).await;
+    let day = chrono::Duration::days(1);
+    let older = recorded_at(&store, &owner, &first, first.taken_at - day * 2, true).await;
+    let empty = recorded_at(&store, &owner, &first, first.taken_at + day, false).await;
+    // A hundred days on, all of them past every tier.
+    let clock = Arc::new(ManualClock::starting_at(first.taken_at + day * 100));
+    let backups = Backups::new(store.clone()).timed_by(clock);
+    let tiers = Retention::Tiers(vec![
+        Tier {
+            until: Duration::from_secs(3_600),
+            every: Duration::ZERO,
+        },
+        Tier {
+            until: Duration::from_secs(7 * 86_400),
+            every: Duration::from_secs(86_400),
+        },
+    ]);
+
+    assert_eq!(
+        backups
+            .prune(&owner, tiers.clone(), &Claimed(true))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        backups.list(&owner).await.unwrap(),
+        [first.clone(), empty.clone()]
+    );
+    assert!(!backups.list(&owner).await.unwrap().contains(&older));
+    assert_eq!(
+        backups.prune(&owner, tiers, &Claimed(true)).await.unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn tiers_keep_one_a_stretch_of_the_backups_not_yet_past_them() {
+    let cluster = Cluster::new().await;
+    let store = memory();
+    written(&cluster).await;
+    let base = take(&Backups::new(store.clone()), &cluster).await;
+    let owner = owner(&cluster).await;
+    let hour = chrono::Duration::hours(1);
+    // Three taken within one stretch of a day, a day and a half back.
+    let start = base.taken_at;
+    let a = recorded_at(&store, &owner, &base, start + hour, true).await;
+    let b = recorded_at(&store, &owner, &base, start + hour * 2, true).await;
+    let c = recorded_at(&store, &owner, &base, start + hour * 3, true).await;
+    let clock = Arc::new(ManualClock::starting_at(
+        start + chrono::Duration::hours(40),
+    ));
+    let backups = Backups::new(store.clone()).timed_by(clock);
+    let tiers = Retention::Tiers(vec![
+        Tier {
+            until: Duration::from_secs(3_600),
+            every: Duration::ZERO,
+        },
+        Tier {
+            until: Duration::from_secs(7 * 86_400),
+            every: Duration::from_secs(86_400 * 30),
+        },
+    ]);
+    let pruned = backups.prune(&owner, tiers, &Claimed(true)).await.unwrap();
+    // `c` is the newest and kept whatever; of the rest, one stretch
+    // holds one: the oldest, `base`.
+    assert_eq!(pruned, 2);
+    assert_eq!(backups.list(&owner).await.unwrap(), [base, c]);
+    let _ = (a, b);
 }
 
 async fn keys(store: &Arc<dyn Blobs>, prefix: &str) -> BTreeSet<String> {
