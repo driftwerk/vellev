@@ -217,6 +217,74 @@ async fn a_search_that_scored_every_row_or_chose_its_oversample_is_not_scanned()
     served.stop().await;
 }
 
+const HYBRID: &str = "/v1/tenants/acme/collections/notes/hybrid";
+
+/// A hybrid search is sampled for its vector leg, not for the fused answer.
+/// Thirty notes far from every query, saying "fox" six times, come to the
+/// top of the fused answer when the words weigh most, and are nowhere near
+/// the vector leg's nearest: a sampler that compared the fused list would
+/// report a recall far under the floor.
+#[tokio::test]
+async fn a_hybrid_search_is_sampled_for_its_vector_leg_and_not_its_fused_answer() {
+    let (served, sampler) = sampling(1.0).await;
+    let loud: Vec<Value> = (0..30u64)
+        .map(|n| {
+            json!({
+                "op": "upsert", "collection": "notes", "id": id(100_000 + n),
+                "properties": { "title": "fox fox fox fox fox fox", "n": 1 },
+                "vector": [-1.0, 0.001 * n as f64],
+            })
+        })
+        .collect();
+    served
+        .ok(
+            Method::POST,
+            "/v1/tenants/acme/changes",
+            Some(json!({ "changes": loud })),
+        )
+        .await;
+    for n in 0..20u64 {
+        let angle = 0.1 + n as f64 * 0.2;
+        let (status, answer) = served
+            .post(
+                HYBRID,
+                json!({ "text": "fox", "vector": [angle.cos(), angle.sin()],
+                        "alpha": 0.3, "limit": 10 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let first = answer.to_string();
+        assert!(
+            first.contains("-0000001000"),
+            "the loud notes lead the fused answer: {answer}"
+        );
+        until(&sampler, Outcome::Compared, n + 1).await;
+    }
+    let acme = TenantId::new("acme").unwrap();
+    let notes = CollectionName::new("notes").unwrap();
+    let recall = sampler.recall(&acme, &notes).expect("20 samples");
+    assert!(recall >= 0.99, "{recall}");
+    served.stop().await;
+}
+
+/// Words alone, or no weight on the meaning, run no vector leg: nothing to
+/// sample, and nothing counted.
+#[tokio::test]
+async fn a_hybrid_search_with_no_vector_leg_is_not_sampled() {
+    let (served, sampler) = sampling(1.0).await;
+    for body in [
+        json!({ "text": "fox", "alpha": 0.0, "vector": [1.0, 0.0], "limit": 10 }),
+        json!({ "text": "fox", "limit": 10, "alpha": 0.0 }),
+    ] {
+        let (status, answer) = served.post(HYBRID, body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(Outcome::ALL.map(|o| sampler.count(o)), [0; 10]);
+    assert_eq!(sampler.queued(), 0);
+    served.stop().await;
+}
+
 #[tokio::test]
 async fn a_sample_not_scanned_in_time_is_stale() {
     let (served, sampler) =

@@ -118,6 +118,20 @@ impl State {
         query: &Hybrid<'_>,
         work: &mut Work,
     ) -> Result<Vec<Fused<'_>>> {
+        Ok(self.hybrid_with_leg(collection, query, work)?.0)
+    }
+
+    /// As [`Self::hybrid_counted`], with the list the vector leg offered
+    /// for fusing: object ids and distances, nearest first, at most
+    /// `candidates` of them, and none when no vector leg ran (no vector, or
+    /// no weight on it). The fused answer is not that list, so the leg's own
+    /// recall, which a sampler measures, is read from this.
+    pub fn hybrid_with_leg(
+        &self,
+        collection: &CollectionName,
+        query: &Hybrid<'_>,
+        work: &mut Work,
+    ) -> Result<(Vec<Fused<'_>>, Vec<(ObjectId, f32)>)> {
         if !(0.0..=1.0).contains(&query.alpha) {
             return Err(StorageError::InvalidQuery(format!(
                 "alpha must be from 0 to 1, not {}",
@@ -166,6 +180,10 @@ impl State {
             Vec::new()
         };
 
+        let leg: Vec<(ObjectId, f32)> = nearest
+            .iter()
+            .map(|hit| (hit.object.id, hit.distance))
+            .collect();
         let by_meaning: Vec<(ObjectId, f32)> = nearest
             .iter()
             .map(|hit| (hit.object.id, 1.0 - hit.distance))
@@ -181,7 +199,7 @@ impl State {
             .map(|scored| (scored.object.id, scored))
             .collect();
         let ranked = fuse(query.fusion, alpha, &by_meaning, &by_wording, query.limit);
-        Ok(ranked
+        let fused = ranked
             .into_iter()
             .map(|ranked| {
                 let hit = hits.get(&ranked.key);
@@ -201,6 +219,7 @@ impl State {
                     keyword: worded.map(|scored| scored.score),
                 }
             })
-            .collect())
+            .collect();
+        Ok((fused, leg))
     }
 }

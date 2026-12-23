@@ -1210,27 +1210,57 @@ pub async fn hybrid(
             Err(error) => return Err(error.into()),
         },
     };
-    let results = read(&app, &tenant, reader, move |state, work, split| {
-        let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
-        let query = HybridQuery {
-            text: &asked.text,
-            vector: vector.as_deref(),
-            alpha,
-            fusion: asked.fusion,
-            properties: &weights(&asked.properties),
-            limit,
-            candidates,
-            filter: filter.as_ref(),
-            oversample,
-            split,
-        };
-        let found = state.hybrid_counted(&collection, &query, work)?;
-        Ok(found
-            .into_iter()
-            .map(|found| fused(found, asked.vectors))
-            .collect())
-    })
+    let sampling = app.sampler().cloned();
+    let (named, own_oversample) = (collection.clone(), asked.oversample.is_some());
+    let (results, drawn) = read_sighted(
+        &app,
+        &tenant,
+        reader,
+        move |state, work, split, sighting| {
+            let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
+            let query = HybridQuery {
+                text: &asked.text,
+                vector: vector.as_deref(),
+                alpha,
+                fusion: asked.fusion,
+                properties: &weights(&asked.properties),
+                limit,
+                candidates,
+                filter: filter.as_ref(),
+                oversample,
+                split,
+            };
+            let (found, leg) = state.hybrid_with_leg(&collection, &query, work)?;
+            let results: Vec<_> = found
+                .into_iter()
+                .map(|found| fused(found, asked.vectors))
+                .collect();
+            // The vector leg is what a sampler measures the recall of, not
+            // the fused answer: the leg's own list, and the pool it offered
+            // for fusing as the limit of the exact scan to compare it to.
+            let drawn = match (&vector, sampling.as_ref()) {
+                (Some(_), Some(sampler)) if !leg.is_empty() && sampler.draws() => {
+                    vector.map(|vector| Drawn {
+                        vector,
+                        filter,
+                        limit: candidates.max(limit),
+                        default_oversample: !own_oversample,
+                        shortlisted: work.shortlisted > 0,
+                        returned: leg,
+                        observer: sighting.observer(),
+                        position: state.position(),
+                        generation: sighting.generation,
+                    })
+                }
+                _ => None,
+            };
+            Ok((results, drawn))
+        },
+    )
     .await?;
+    if let (Some(sampler), Some(drawn)) = (app.sampler(), drawn) {
+        sampler.take(&tenant, &named, drawn);
+    }
     Ok(Json(match degraded_by {
         Some(refused) => Results::by_words(results, refused),
         None => Results::found(results),
