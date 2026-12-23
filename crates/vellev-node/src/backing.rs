@@ -308,7 +308,9 @@ impl Node {
         }
         let (inner, tenant) = (self.0.clone(), tenant.clone());
         finished(async move {
-            let claim = inner.claim(&tenant, None).await?;
+            let claim = inner.claim(&tenant, None).await.inspect_err(|_| {
+                inner.backup_stats.failed(BackupStage::Claim);
+            })?;
             let claim = claim.ok_or_else(|| NodeError::BackingUp(tenant.clone()))?;
             inner.backed_up(&backups, claim).await
         })
@@ -768,7 +770,10 @@ impl Inner {
         let began = tokio::time::Instant::now();
         let looked = self.back_up_each_due().await;
         let took = began.elapsed();
-        self.backup_stats.pass_took(took);
+        // A pass that failed to look is not one to report the time of.
+        if looked.is_ok() {
+            self.backup_stats.pass_took(took);
+        }
         if took > self.settings.backup_every / 2 {
             tracing::warn!(
                 ?took,
@@ -809,7 +814,10 @@ impl Inner {
                         Err(error) => tracing::warn!(tenant = %key.tenant, %error, "backup failed"),
                     },
                     Ok(None) => {}
-                    Err(error) => tracing::warn!(tenant = %key.tenant, %error, "could not claim"),
+                    Err(error) => {
+                        self.backup_stats.failed(BackupStage::Claim);
+                        tracing::warn!(tenant = %key.tenant, %error, "could not claim")
+                    }
                 }
             }
             match page.last() {
@@ -843,7 +851,6 @@ impl Inner {
         {
             Ok(taken) => Ok(taken.then(|| claimed.renewed(asked))),
             Err(error) => {
-                self.backup_stats.failed(BackupStage::Claim);
                 claimed.released(false).await;
                 Err(error.into())
             }

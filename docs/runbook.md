@@ -131,6 +131,11 @@ the infra repo, which owns the alerts, and the numbers they stand on:
   cluster's, so the maximum over the nodes is the one to take, and a node
   that has not run a pass yet has no series and says nothing. Which tenants
   is in `vellev_backup_age_seconds{tenant}`, the 20 longest only.
+  A tenant never backed up is counted from the first commit the
+  coordinator still keeps, and commits older than the tenant's restore
+  window are forgotten bar one: with a restore window shorter than twice
+  the interval, such a tenant's time stops growing short of overdue and
+  it is not counted. The default window is far longer.
 - **Gone quiet.** `absent(vellev_backups_overdue)` for an hour on a cluster
   that backs up, as no node is running the loop or none can read the
   coordinator; `increase(vellev_backup_failures_total{stage="ages"}[1h]) > 0`
