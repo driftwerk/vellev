@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use sqlx::pool::MaybePoolConnection;
 use sqlx::postgres::{PgArguments, PgConnection, PgPool, PgPoolOptions};
 use sqlx::query::{Query, QueryAs};
-use sqlx::{Connection, Executor, FromRow, Postgres, Row};
+use sqlx::{Executor, FromRow, Postgres, Row};
 use uuid::Uuid;
 use vellev_core::{NodeId, Partition, RequestId, TenantId};
 
@@ -420,10 +420,9 @@ fn snapshot<'q>(
 /// Whether Postgres has `connection` outside any transaction. It is asked,
 /// as what sqlx counts says nothing of a `BEGIN` it was dropped waiting on.
 /// A statement sent alone by the simple protocol starts its own transaction
-/// as it starts, so the two times differ only inside one begun before. The
-/// ping first takes in the reply to anything still on its way.
+/// as it starts, so the two times differ only inside one begun before. sqlx
+/// takes in the reply to anything still on its way before it sends this.
 async fn outside_a_transaction(connection: &mut PgConnection) -> sqlx::Result<bool> {
-    connection.ping().await?;
     let row = connection
         .fetch_one("SELECT now() = statement_timestamp()")
         .await?;
