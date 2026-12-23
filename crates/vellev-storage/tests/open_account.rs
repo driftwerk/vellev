@@ -5,21 +5,32 @@
 
 mod common;
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
+use std::io::{Read, Seek};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, Ordering};
 use std::sync::Arc;
 
 use common::shapes::*;
 use common::*;
+use object_store::local::LocalFileSystem;
+use object_store::path::Path;
+use object_store::{
+    GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+use tikv_jemallocator::{usable_size, Jemalloc};
 use vellev_storage::account::{self, Account};
 use vellev_storage::blobs::ObjectBlobs;
+use vellev_storage::coordinator::PostgresCoordinator;
 use vellev_storage::{Follower, Merging, Mutation, Writer};
 
 /// What every account starts at, for what is made elsewhere and only freed
 /// or kept here.
 const FLOOR: isize = 64 * 1024;
 
-/// Counts the process's bytes, and at each allocation and free holds the
+/// Counts the process's bytes, at the sizes jemalloc gives out, as a node's
+/// allocator does, and at each allocation and free holds the
 /// account under watch to them.
 struct Watching;
 
@@ -28,7 +39,7 @@ struct Watching;
 static HELD: AtomicBool = AtomicBool::new(false);
 static ACTUAL: AtomicIsize = AtomicIsize::new(0);
 /// The most opens watched at once.
-const AT_ONCE: usize = 4;
+const AT_ONCE: usize = 8;
 static WATCHED: [AtomicPtr<Account>; AT_ONCE] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; AT_ONCE];
 /// The process's bytes as the watch began.
@@ -38,11 +49,11 @@ static UNDER: AtomicIsize = AtomicIsize::new(0);
 static OVER: AtomicIsize = AtomicIsize::new(0);
 static MOST: AtomicIsize = AtomicIsize::new(0);
 
-fn counted(by: isize, make: impl FnOnce()) {
+fn counted(make: impl FnOnce() -> isize) {
     while HELD.swap(true, Ordering::Acquire) {
         std::hint::spin_loop();
     }
-    make();
+    let by = make();
     let actual = ACTUAL.fetch_add(by, Ordering::Relaxed) + by - BEFORE.load(Ordering::Relaxed);
     account::note(by);
     let (mut said, mut pending, mut floors) = (0, 0, 0);
@@ -63,19 +74,31 @@ fn counted(by: isize, make: impl FnOnce()) {
     HELD.store(false, Ordering::Release);
 }
 
-// SAFETY: every call goes to the system's allocator as it came.
+// SAFETY: every call goes to jemalloc as it came.
 unsafe impl GlobalAlloc for Watching {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let mut at = std::ptr::null_mut();
-        counted(layout.size() as isize, || {
-            at = unsafe { System.alloc(layout) }
+        counted(|| {
+            // SAFETY: as the caller gave it; sized only where one was given.
+            unsafe {
+                at = Jemalloc.alloc(layout);
+                match at.is_null() {
+                    true => 0,
+                    false => usable_size(at) as isize,
+                }
+            }
         });
         at
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        counted(-(layout.size() as isize), || unsafe {
-            System.dealloc(at, layout)
+        counted(|| {
+            // SAFETY: as the caller gave it; its size asked while it is there.
+            unsafe {
+                let size = usable_size(at) as isize;
+                Jemalloc.dealloc(at, layout);
+                -size
+            }
         });
     }
 }
@@ -178,12 +201,27 @@ async fn an_opens_account_says_what_it_holds_at_every_allocation() {
 async fn measured(cluster: &Cluster, what: &str, opens: usize) -> (String, bool) {
     let committed = cluster.committed().await;
     let open = || Follower::open(cluster.key.clone(), cluster.blobs.clone(), &committed);
+    watched(open, opens, what, || {}).await
+}
+
+/// As [`measured`], of whatever `open` opens; `before` runs between the
+/// warm opens and the ones watched.
+async fn watched<F>(
+    open: impl Fn() -> F,
+    opens: usize,
+    what: &str,
+    before: impl FnOnce(),
+) -> (String, bool)
+where
+    F: std::future::Future<Output = vellev_storage::Result<Follower>>,
+{
     // What the process makes once and keeps, such as the threads an open is
     // lent, made: it is no one open's to hold.
     let warm: Vec<_> = (0..opens).map(|_| Account::new()).collect();
     for follower in join_all(warm.iter().map(|account| account.of(open()))).await {
         drop(follower.unwrap());
     }
+    before();
     // What earlier work sent off to be freed, freed.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
@@ -192,16 +230,16 @@ async fn measured(cluster: &Cluster, what: &str, opens: usize) -> (String, bool)
     BEFORE.store(ACTUAL.load(Ordering::Relaxed), Ordering::Relaxed);
     let _ = [&UNDER, &OVER, &MOST].map(|worst| worst.store(0, Ordering::Relaxed));
     let loads = join_all(accounts.iter().map(|account| account.of(open())));
-    for (watched, account) in WATCHED.iter().zip(&accounts) {
-        watched.store(Arc::as_ptr(account).cast_mut(), Ordering::Relaxed);
+    for (slot, account) in WATCHED.iter().zip(&accounts) {
+        slot.store(Arc::as_ptr(account).cast_mut(), Ordering::Relaxed);
     }
     // What `join_all` itself holds, made before the watch began, is no
     // open's.
     for follower in loads.await {
         followers.push(follower.unwrap());
     }
-    for watched in &WATCHED {
-        watched.store(std::ptr::null_mut(), Ordering::Relaxed);
+    for slot in &WATCHED {
+        slot.store(std::ptr::null_mut(), Ordering::Relaxed);
     }
     let [under, over, most] = [&UNDER, &OVER, &MOST].map(|worst| worst.load(Ordering::Relaxed));
     let kept = ACTUAL.load(Ordering::Relaxed) - BEFORE.load(Ordering::Relaxed);
@@ -283,11 +321,11 @@ async fn an_opens_account_holds_however_the_partition_was_left() {
     let only = std::env::var("ONLY").unwrap_or_default();
     let mut failures = Vec::new();
     let cases = [Left::InLogs, Left::LogsAfter, Left::Dead, Left::Clustered];
-    for (case, opens) in cases
-        .into_iter()
-        .map(|case| (case, 1))
-        .chain([(Left::LogsAfter, 2), (Left::Dead, AT_ONCE)])
-    {
+    for (case, opens) in cases.into_iter().map(|case| (case, 1)).chain([
+        (Left::LogsAfter, 2),
+        (Left::Dead, 4),
+        (Left::LogsAfter, AT_ONCE),
+    ]) {
         let what = format!("{case:?}, {opens} at once");
         if !what.contains(&only) {
             continue;
@@ -309,4 +347,205 @@ async fn an_opens_account_holds_however_the_partition_was_left() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A store that answers as S3 does: a stream whose pieces are made as it is
+/// read, on the reader's own thread, the file never whole in memory.
+#[derive(Debug)]
+struct Streamed {
+    inner: LocalFileSystem,
+    root: PathBuf,
+}
+
+/// The most a piece of a stream holds.
+const PIECE: u64 = 64 << 10;
+
+impl std::fmt::Display for Streamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Streamed")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Streamed {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let found = self.inner.get_opts(location, options).await?;
+        let (meta, range, attributes) = (
+            found.meta.clone(),
+            found.range.clone(),
+            found.attributes.clone(),
+        );
+        drop(found);
+        let mut file = std::fs::File::open(self.root.join(location.as_ref())).expect("the file");
+        file.seek(std::io::SeekFrom::Start(range.start as u64))
+            .expect("a seek");
+        let left = (range.end - range.start) as u64;
+        let pieces = futures::stream::unfold((file, left), |(mut file, left)| async move {
+            if left == 0 {
+                return None;
+            }
+            let mut piece = vec![0; left.min(PIECE) as usize];
+            file.read_exact(&mut piece).expect("a read");
+            let left = left - piece.len() as u64;
+            Some((Ok(Bytes::from(piece)), (file, left)))
+        });
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(Box::pin(pieces)),
+            meta,
+            range,
+            attributes,
+        })
+    }
+    async fn delete(&self, location: &Path) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
+fn streamed(dir: &std::path::Path) -> Arc<Streamed> {
+    Arc::new(Streamed {
+        inner: LocalFileSystem::new_with_prefix(dir).unwrap(),
+        root: dir.to_path_buf(),
+    })
+}
+
+/// Where the files an open reads come from, besides a node's own disk.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// A store that streams them.
+    Store,
+    /// The same, past a disk cache holding none of them.
+    ColdCache,
+    /// A disk cache holding them.
+    WarmCache,
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "measured optimised, in CI's Test job"]
+async fn an_opens_account_holds_whatever_it_is_read_from() {
+    let _alone = ALONE.lock().await;
+    let only = std::env::var("ONLY").unwrap_or_default();
+    let mut failures = Vec::new();
+    let sources = [Source::Store, Source::ColdCache, Source::WarmCache];
+    for from in sources {
+        for segments in [1, 4] {
+            let what = format!("{from:?}, {segments} segments");
+            if !what.contains(&only) {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let mut cluster = Cluster::new().await;
+            let store = Arc::new(ObjectBlobs::new(streamed(dir.path())));
+            cluster.blobs = match from {
+                Source::Store => store,
+                Source::ColdCache | Source::WarmCache => {
+                    Arc::new(CachedBlobs::new(store, cache.path()))
+                }
+            };
+            let writer = cluster.writer().await;
+            written(&writer, 20_000, 768, Rows::Like(Like::Memories), segments).await;
+            drop(writer);
+            let committed = cluster.committed().await;
+            let open = || Follower::open(cluster.key.clone(), cluster.blobs.clone(), &committed);
+            let (line, broken) = watched(open, 1, &what, || {
+                if matches!(from, Source::ColdCache) {
+                    for entry in std::fs::read_dir(cache.path()).unwrap() {
+                        let path = entry.unwrap().path();
+                        match path.is_dir() {
+                            true => std::fs::remove_dir_all(path).unwrap(),
+                            false => std::fs::remove_file(path).unwrap(),
+                        }
+                    }
+                }
+            })
+            .await;
+            println!("{line}");
+            if broken {
+                failures.push(line);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The commits to fetch listed by Postgres, over a pool of its own.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "measured optimised, in CI's Test job"]
+async fn an_opens_account_holds_with_its_commits_listed_by_postgres() {
+    let _alone = ALONE.lock().await;
+    let url = std::env::var("VELLEV_TEST_DATABASE_URL").expect("a database for this rule");
+    let coordinator = PostgresCoordinator::connect(&url, 4, Duration::from_secs(10));
+    let coordinator: Arc<dyn Coordinator> = Arc::new(coordinator.await.unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(streamed(dir.path())));
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap();
+    let key = PartitionKey {
+        tenant: TenantId::new(format!("loading-{nanos}")).unwrap(),
+        partition: PartitionNumber::DEFAULT,
+    };
+    coordinator.register(&key).await.unwrap();
+    let holder = NodeId::generate("node");
+    let ttl = Duration::from_secs(600);
+    let Acquired::Lease { lease, committed } =
+        coordinator.acquire(&key, &holder, ttl).await.unwrap()
+    else {
+        panic!("a partition just registered is held");
+    };
+    let writer = Writer::open(blobs.clone(), coordinator.clone(), lease, &committed)
+        .await
+        .unwrap();
+    // A checkpoint, and logs past it to be listed and replayed.
+    written(&writer, 20_000, 768, Rows::Like(Like::Memories), 1).await;
+    let mut random = Random(11);
+    for batch in 0..40 {
+        let commit = (batch * 50..(batch + 1) * 50).map(|n| Mutation::Upsert {
+            collection: docs(0),
+            id: ObjectId(uuid::Uuid::from_u128(1 << 64 | n as u128)),
+            properties: Like::Memories.properties(n, &mut random),
+            vector: Some(random.vector(768)),
+            only_if_version: None,
+        });
+        writer.commit(commit.collect()).await.unwrap();
+    }
+    drop(writer);
+    let committed = coordinator.committed(&key).await.unwrap().unwrap();
+    let open =
+        || Follower::open_through(key.clone(), blobs.clone(), coordinator.clone(), &committed);
+    let (line, broken) = watched(open, 1, "Postgres", || {}).await;
+    println!("{line}");
+    assert!(!broken, "{line}");
 }
