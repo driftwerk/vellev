@@ -66,7 +66,7 @@ const SEGMENTS_COPIED_AT_ONCE: usize = 4;
 /// beside the live state, which it keeps until it commits.
 const RESTORED_DECODED_AT_ONCE: usize = 2;
 
-/// How many segments an open fetches beyond those it is decoding.
+/// How many segments an open fetches beyond those the slots can decode.
 const FETCHED_AHEAD: usize = 2;
 /// How many times in all a restore from another store tries a step on
 /// local disk that did not answer in time, as it loads the state.
@@ -1163,11 +1163,12 @@ impl Partition {
         );
         // Each segment is decoded and indexed holding one of the process's
         // slots, taken once its files are fetched, so that a slow store
-        // holds none; and the open fetches at most two segments beyond
-        // those it is decoding (M6a).
+        // holds none. The open has the segment and index files of at most
+        // two segments more than there are slots, fetched or decoding, so
+        // that alone it fetches two beyond those it decodes (M6a).
         let decodes = Decodes::shared();
         let open = decodes.open();
-        let ahead = tokio::sync::Semaphore::new(FETCHED_AHEAD);
+        let ahead = tokio::sync::Semaphore::new(decodes.slots() + FETCHED_AHEAD);
         let segment = |meta: &SegmentMeta| {
             let (decodes, ahead) = (decodes.clone(), &ahead);
             let held = held.get(&meta.key).cloned();
@@ -1177,26 +1178,35 @@ impl Partition {
                 if let Some(loaded) = held {
                     return Ok::<_, StorageError>(loaded);
                 }
-                let fetching = ahead
-                    .acquire()
-                    .await
-                    .map_err(|error| StorageError::Background(error.to_string()))?;
-                let bytes = self.fetch(&meta.key).await?;
-                let vectors = match &meta.vectors {
-                    Some(key) => Some(self.column_reloaded(key, reloading).await?),
-                    None => None,
+                // Every segment's vectors are loaded at once, outside the
+                // bound on fetching ahead: a node maps them from its disk
+                // cache, and where a load fails on a slow disk, the checks
+                // under way run on and are remembered.
+                let vectors = async {
+                    match &meta.vectors {
+                        Some(key) => self.column_reloaded(key, reloading).await.map(Some),
+                        None => Ok(None),
+                    }
                 };
-                let stored = match &meta.index {
-                    Some(index) => self.stored(index, &meta.key).await,
-                    None => Stored::default(),
+                let files = async {
+                    let fetching = ahead
+                        .acquire()
+                        .await
+                        .map_err(|error| StorageError::Background(error.to_string()))?;
+                    let bytes = self.fetch(&meta.key).await?;
+                    let stored = match &meta.index {
+                        Some(index) => self.stored(index, &meta.key).await,
+                        None => Stored::default(),
+                    };
+                    Ok::<_, StorageError>((fetching, bytes, stored))
                 };
+                let (vectors, (fetching, bytes, stored)) = futures::try_join!(vectors, files)?;
                 let key = meta.key.clone();
                 let slot = decodes
                     .slot(open)
                     .await
                     .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
-                drop(fetching);
-                blocking(move || {
+                let loaded = blocking(move || {
                     // Held until the work ends, whoever stops waiting for it.
                     let _slot = slot;
                     decodes.held_here();
@@ -1204,7 +1214,10 @@ impl Partition {
                     let vectors = vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
                     Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
                 })
-                .await?
+                .await?;
+                // Counted against the open until it is decoded.
+                drop(fetching);
+                loaded
             }
         };
         let segments = match reloading {

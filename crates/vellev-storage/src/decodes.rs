@@ -183,7 +183,7 @@ impl Decodes {
         held.into_iter().map(|(_, held)| *held).collect()
     }
 
-    /// How many slots there are. For tests.
+    /// How many slots there are.
     pub fn slots(&self) -> usize {
         self.lock().slots
     }
