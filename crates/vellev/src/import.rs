@@ -1403,6 +1403,12 @@ fn conditional(change: &Change) -> bool {
 const OLD_NODE: &str = "the node refused a write conditional on an object's version, which every node of 0.2 knows: one of an earlier release is among those asked, and the import replaces and deletes nothing through it";
 
 fn refusal(error: &vellev_client::Error) -> Option<Refusal> {
+    // What refused the last try settles what to do next, whatever an
+    // earlier one did.
+    let error = match error {
+        vellev_client::Error::Unsettled { source, .. } => source,
+        error => error,
+    };
     let large =
         matches!(error, vellev_client::Error::Status { status, .. } if status.as_u16() == 413);
     if large || error.limit_max(Bounded::BodyBytes).is_some() {
