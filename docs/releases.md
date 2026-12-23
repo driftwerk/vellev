@@ -593,8 +593,8 @@ A node of an earlier release does not know the flag and exits with status
   - *Flushes.* A tenant taken out has its building lock from then on,
     with the flush before letting go made under it, so nothing comes in
     between and whatever queued for the lock ends with the hold. (One kept
-    for a merge as long as it is kept at the most is taken though the lock
-    is busy, and is not flushed.) A sweep's
+    as long as it is kept at the most is taken though the lock is busy,
+    and is not flushed.) A sweep's
     tenants go together, two flushing at a time, with 30 s for all those
     flushes. A flush cut once its checkpoint was adopted went through, and
     is not skipped. `vellev_let_go_flushes_skipped_total` is new and counts

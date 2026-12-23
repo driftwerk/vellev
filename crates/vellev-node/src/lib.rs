@@ -2484,7 +2484,7 @@ impl Segments {
 /// started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LetGoSpares {
-    /// Let go once the merge they were kept for had ended.
+    /// Let go once no merge held them.
     pub merge_ended: u64,
     /// Kept on: used again, or the node back within its budget.
     pub used: u64,
@@ -3511,12 +3511,12 @@ impl Inner {
     /// end: what is left unflushed is in the log, and a lease not given up
     /// runs out.
     ///
-    /// Over the budget, a tenant chosen whose merge has planned, or whose
-    /// building lock is busy, is spared: kept, with no further merge, until
-    /// the merge has ended, and at most [`Settings::spared_at_most`], past
-    /// which it is taken whatever it is at (node memory note, §2.7). Its
-    /// next use, or a sweep within the budget, ends the spare. No merge is
-    /// stopped for the budget. What a store keeps of an abandoned merge
+    /// A tenant chosen whose merge has planned, or whose building lock is
+    /// busy, is spared: kept, with no further merge, until the merge has
+    /// ended, and at most [`Settings::spared_at_most`], past which it is
+    /// taken whatever it is at (node memory note, §2.7). Its next use ends
+    /// the spare, as does a sweep within the budget if it is not idle. No
+    /// merge is stopped for the budget. What a store keeps of an abandoned merge
     /// counts against it.
     async fn sweep(&self) {
         self.sweeps_begun.fetch_add(1, Ordering::Relaxed);
