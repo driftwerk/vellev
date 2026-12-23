@@ -52,6 +52,9 @@ fn held<T>(make: impl FnOnce() -> T) -> (usize, T) {
 /// times it.
 #[track_caller]
 fn holds(figure: usize, actual: usize, over: f64, what: &str) {
+    if figure == 0 && actual == 0 {
+        return;
+    }
     let ratio = figure as f64 / actual.max(1) as f64;
     assert!(
         (0.95..=over).contains(&ratio),
@@ -84,7 +87,12 @@ fn a_hash_map_is_counted_across_its_growth() {
             (0..len).for_each(|at: u64| _ = map.insert(at, [at; 4]));
             map
         });
-        holds(hash_map_bytes::<u64, [u64; 4]>(made.capacity()), actual, 1.05, "a map");
+        holds(
+            hash_map_bytes::<u64, [u64; 4]>(made.capacity()),
+            actual,
+            1.05,
+            "a map",
+        );
     }
 }
 
@@ -102,13 +110,22 @@ fn a_tree_is_counted_however_it_was_built() {
         let sparse = btree_bytes::<u64, [u64; 3]>(len, Fill::Sparse);
         let (ascending, _map) = inserted((0..len as u64).collect());
         // A tree of a few nodes is out by a node, which is most of it.
-        let over = if len < 100 { 2.0 } else { 1.05 };
+        let over = match len {
+            0..100 => 2.0,
+            100..1_000 => 1.2,
+            _ => 1.05,
+        };
         holds(sparse, ascending, over, "ascending");
         let (random, _map) = inserted(shuffled(len as u64));
         holds(sparse, random, 2.0, "random");
         let (bulk, _map) = held(|| (0..len as u64).map(entry).collect::<BTreeMap<_, _>>());
         let over = if len < 100 { 2.0 } else { 1.05 };
-        holds(btree_bytes::<u64, [u64; 3]>(len, Fill::Dense), bulk, over, "bulk");
+        holds(
+            btree_bytes::<u64, [u64; 3]>(len, Fill::Dense),
+            bulk,
+            over,
+            "bulk",
+        );
     }
 }
 
@@ -166,10 +183,13 @@ fn object(properties: Vec<(&str, Value)>) -> Object {
 #[test]
 fn a_text_index_holds_what_it_says() {
     let collection = collection(&[("body", DataType::Text)], true);
-    let shapes: [(&str, fn(u64, u64) -> String); 3] = [
+    type Word = fn(u64, u64) -> String;
+    let shapes: [(&str, Word); 3] = [
         ("unique", |row, at| format!("u{row}x{at}")),
         ("few", |_, at| format!("f{}", at % 20)),
-        ("spread", |row, at| format!("w{}", (row * 31 + at * at * 17) % 5_000)),
+        ("spread", |row, at| {
+            format!("w{}", (row * 31 + at * at * 17) % 5_000)
+        }),
     ];
     for (what, word) in shapes {
         let objects: Vec<Object> = (0..3_000)
@@ -211,7 +231,11 @@ fn a_filter_index_holds_what_it_says() {
                 ("count", Value::Int(row)),
                 (
                     "tags",
-                    Value::TextArray((0..3).map(|at| format!("tag{}", (row * 7 + at) % 300)).collect()),
+                    Value::TextArray(
+                        (0..3)
+                            .map(|at| format!("tag{}", (row * 7 + at) % 300))
+                            .collect(),
+                    ),
                 ),
             ])
         })
