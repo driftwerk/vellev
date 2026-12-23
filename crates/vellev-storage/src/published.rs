@@ -28,6 +28,10 @@ pub fn off_the_runtime<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// The longest between two looks of one who waits for the state to be
+/// readable.
+const LOOKED_EVERY: Duration = Duration::from_millis(10);
+
 /// Where a test holds what a merge's commit took out of a partition, as its
 /// free is about to begin. Not for use.
 #[doc(hidden)]
@@ -84,6 +88,21 @@ pub(crate) struct Published {
 }
 
 impl Published {
+    /// Wait, holding no thread, until the state can be read: not while a
+    /// change holds its lock or waits for it. For a caller there may be any
+    /// number of, as of requests: each that waits for the lock itself keeps
+    /// a thread of the blocking pool ([`off_the_runtime`]), which searches
+    /// and commits need, and with none left the runtime's threads wait
+    /// after all. A change that comes between this and the read is waited
+    /// for by the read.
+    pub(crate) async fn readable(&self) {
+        let mut wait = Duration::from_micros(100);
+        while matches!(self.state.try_read(), Err(TryLockError::WouldBlock)) {
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(LOOKED_EVERY);
+        }
+    }
+
     /// The state's lock for reading. One held or waited for by a writer is
     /// waited for [`off_the_runtime`]: a search holds it for as long as it
     /// runs, and a commit waiting for it holds back the readers after it.

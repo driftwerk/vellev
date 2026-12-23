@@ -20,7 +20,7 @@ use vellev_core::{
     ObjectId, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{Node, Settings, Tenant};
+use vellev_node::{Freshness, Node, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, CachedBlobs, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
 use vellev_storage::{Holding, Mutation, Query, State};
@@ -305,6 +305,11 @@ fn a_gather_held_on_one_worker_holds_up_no_timer_and_no_lease() {
 
 /// How long the search of the rules below goes on for: the whole of a watch.
 const SEARCHED: Duration = Duration::from_millis(2_500);
+/// The reads and writes of the searched tenant that come while the commit
+/// waits, and the threads the runtime may have off its own.
+const REQUESTS: usize = 40;
+const WRITES: u128 = 4;
+const BLOCKING: usize = 8;
 
 /// With a search of a tenant under way over vectors in a mapped file, a
 /// flush of that tenant come to adopt its checkpoint, and a read of it on an
@@ -317,6 +322,7 @@ fn nothing_waits_on_a_search_on(workers: usize) {
         .unwrap_or_else(|held| held.into_inner());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
+        .max_blocking_threads(BLOCKING)
         .enable_all()
         .build()
         .unwrap();
@@ -391,15 +397,29 @@ fn nothing_waits_on_a_search_on(workers: usize) {
     });
     begin.recv().unwrap();
     builds.hold(None);
-    // As a fetch of one object does, on an async thread, once the commit
-    // has come to wait.
-    let reading = runtime.spawn({
-        let searched = searched.clone();
-        async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            searched.read(State::unflushed)
-        }
-    });
+    // Requests of the tenant that come once the commit waits: reads, as a
+    // fetch of one object is, and writes. More of them than the runtime has
+    // threads to hand its work to, were each to wait on a thread.
+    let reading: Vec<_> = (0..REQUESTS)
+        .map(|_| {
+            let node = node.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let searched = tenant("searched");
+                let reader = node.reader(&searched, Freshness::Eventual);
+                reader.await.unwrap().read(State::unflushed)
+            })
+        })
+        .collect();
+    let writing: Vec<_> = (0..WRITES)
+        .map(|n| {
+            let searched = searched.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                searched.write(vec![note(1_000 + n)]).await.unwrap();
+            })
+        })
+        .collect();
 
     let watch = watched(&other, &fired);
     let unflushed_as_searched = search.join().unwrap();
@@ -413,13 +433,20 @@ fn nothing_waits_on_a_search_on(workers: usize) {
         unflushed_as_searched, NOTES as usize,
         "the commit waited for the search"
     );
-    let unflushed_as_read = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(30), reading)
-            .await
-            .unwrap()
-            .unwrap()
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for read in reading {
+                // Behind the commit: the rows it took are out of memory,
+                // and no more are there than were written since.
+                assert!(read.await.unwrap() <= WRITES as usize);
+            }
+            for write in writing {
+                write.await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
     });
-    assert_eq!(unflushed_as_read, 0, "the read waited behind the commit");
     drop((searched, other, node));
     runtime.shutdown_timeout(Duration::from_secs(30));
 }

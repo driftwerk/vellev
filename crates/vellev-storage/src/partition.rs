@@ -492,6 +492,13 @@ impl Partition {
         }
     }
 
+    /// Wait, holding no thread, until [`Self::read`] would not have to for
+    /// a change of the partition: a request does before it reads on an
+    /// async thread.
+    pub async fn readable(&self) {
+        self.state.readable().await;
+    }
+
     /// Run `f` against a consistent view of the partition. The lock is a
     /// blocking one and is never held across an await.
     pub fn read<T>(&self, f: impl FnOnce(&State) -> T) -> T {

@@ -1384,6 +1384,8 @@ impl Tenant {
     /// answered as it was, and not made again.
     pub async fn write(&self, batch: impl Into<Batch>) -> Result<Receipt> {
         let batch = batch.into();
+        // What is read of the tenant here is read on an async thread.
+        self.partition().readable().await;
         // A request answered already is answered as it was: it costs
         // nothing, and needs no vectors made.
         let answered = batch
@@ -1417,7 +1419,8 @@ impl Tenant {
             });
             self.limits.owe(&self.work.id, Asked::Write, deleted.sum());
         }
-        if self.read(State::unflushed) >= self.work.flush_rows {
+        // Without the lock: a commit may be waiting for it again by now.
+        if self.figures().unflushed >= self.work.flush_rows {
             let _ = self.work.flushes.try_send(());
         }
         Ok(receipt)
@@ -1446,7 +1449,7 @@ impl Tenant {
     /// rows unflushed, asking for a flush, and saying when one may next
     /// be tried.
     fn not_backlogged(&self) -> Result<()> {
-        if self.read(State::unflushed) < self.backlog_rows {
+        if self.figures().unflushed < self.backlog_rows {
             return Ok(());
         }
         let _ = self.work.flushes.try_send(());
@@ -3740,6 +3743,7 @@ impl Node {
         else {
             return;
         };
+        tenant.partition().readable().await;
         let unable = tenant.read(|state| {
             state.collections().find_map(|schema| {
                 let embedding = &schema.embedding;

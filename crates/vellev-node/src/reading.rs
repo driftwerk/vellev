@@ -85,6 +85,15 @@ impl Reader {
         self.worked.load(Ordering::Relaxed)
     }
 
+    /// Wait, holding no thread, until [`Self::read`] would not have to: see
+    /// [`Partition::readable`].
+    async fn readable(&self) {
+        match &self.from {
+            From::Writer(tenant) => tenant.partition().readable().await,
+            From::Follower(followed) => followed.follower.partition().readable().await,
+        }
+    }
+
     /// Run `f` against the data the reader has.
     pub fn read<T>(&self, f: impl FnOnce(&State) -> T) -> T {
         match &self.from {
@@ -244,6 +253,13 @@ impl Node {
     /// not serve is refused first, counted against nothing and with no
     /// copy opened.
     pub async fn reader(&self, tenant: &TenantId, fresh: Freshness) -> Result<Reader> {
+        let reader = self.reader_found(tenant, fresh).await?;
+        // What the caller reads next, it reads on an async thread.
+        reader.readable().await;
+        Ok(reader)
+    }
+
+    async fn reader_found(&self, tenant: &TenantId, fresh: Freshness) -> Result<Reader> {
         self.0.served(tenant)?;
         self.0.admit(tenant, Asked::Query, 1)?;
         // Whether the coordinator was asked, here or below.
@@ -251,6 +267,7 @@ impl Node {
         if let Some(writer) = self.0.held(tenant) {
             writer.touch();
             let partition = writer.work.writer.partition();
+            partition.readable().await;
             let current = match fresh {
                 Freshness::Eventual => true,
                 Freshness::After(incarnation, position) => partition.reached(incarnation, position),
@@ -262,6 +279,7 @@ impl Node {
                 Freshness::Strong => {
                     asked = true;
                     let committed = self.committed(tenant).await?;
+                    partition.readable().await;
                     !writer.work.writer.is_closed()
                         && committed.generation == writer.work.writer.lease().generation
                         && committed.incarnation == partition.incarnation()
@@ -282,10 +300,12 @@ impl Node {
             }
             Freshness::After(incarnation, position) => (incarnation, position),
         };
+        followed.follower.partition().readable().await;
         if followed.reached(incarnation, position) {
             return Ok(Reader::new(From::Follower(followed), worked));
         }
         let (caught_up, committed) = self.caught_up(tenant, followed).await?;
+        caught_up.follower.partition().readable().await;
         if caught_up.reached(incarnation, position) {
             Ok(Reader::new(From::Follower(caught_up), true))
         } else if committed.incarnation == incarnation {
@@ -300,7 +320,9 @@ impl Node {
     pub(crate) async fn current_copy(&self, tenant: &TenantId) -> Result<Reader> {
         let (followed, _) = self.copy_of(tenant).await?;
         let (caught_up, _) = self.caught_up(tenant, followed).await?;
-        Ok(Reader::new(From::Follower(caught_up), true))
+        let reader = Reader::new(From::Follower(caught_up), true);
+        reader.readable().await;
+        Ok(reader)
     }
 
     /// Tell the node that the read of `tenant` it gave `reader` for was
