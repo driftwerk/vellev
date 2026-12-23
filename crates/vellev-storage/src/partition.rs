@@ -2427,6 +2427,7 @@ impl Writer {
                 let adopting = Instant::now();
                 let mut adopted = self.partition.adopting(adopt);
                 adopted.count_in(self.timings.freeing_counted());
+                adopted.charge_to(&self.merge_builds);
                 if let Some(taking) = taking {
                     let unflushed = self.partition.read(State::unflushed);
                     let (waited, capped) = taking.committed(unflushed);
@@ -3985,7 +3986,9 @@ impl Writer {
                 return (guard, asked.elapsed());
             }
             // Weighed first, or it would read as holding nothing meanwhile.
-            let holding = at_once(merged.weighing()).await.unwrap_or_default();
+            // Not weighed, it goes on holding what its turn took.
+            let weighed = at_once(merged.weighing()).await;
+            let holding = weighed.unwrap_or_else(|_| build.granted());
             build.give_turn_back(holding);
         }
         let guard = building.await;

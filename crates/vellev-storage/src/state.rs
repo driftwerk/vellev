@@ -25,6 +25,8 @@ use crate::format::{
     SegmentMeta,
 };
 use crate::freed::off_the_async_threads;
+use crate::gate::Charge;
+use crate::merge_builds::MergeBuilds;
 use crate::merge_builds::OnPool;
 use crate::published::FreesHeld;
 use crate::spill::{SpillAsked, SPILLED_AT_ONCE};
@@ -1736,6 +1738,9 @@ pub(crate) struct Discarded {
     bytes: usize,
     /// Those bytes as counted until they are freed, if they are.
     counted: Vec<Counted>,
+    /// And as charged to the allowance on merges until then, if a merge
+    /// replaced segments.
+    charged: Option<Charge>,
 }
 
 /// `bytes` counted in `freeing` until this goes.
@@ -1768,6 +1773,14 @@ impl Discarded {
         self.counted.push(Counted { freeing, bytes });
     }
 
+    /// Charge it to `builds`' allowance until it is freed, if a merge
+    /// replaced segments: they are held beside whatever is built.
+    pub(crate) fn charge_to(&mut self, builds: &MergeBuilds) {
+        if self.replaced() {
+            self.charged = Some(builds.charge(self.bytes));
+        }
+    }
+
     /// Whether it holds segments a merge replaced: all of it then goes on
     /// alone, the rows of the flush committed with them too.
     pub(crate) fn replaced(&self) -> bool {
@@ -1785,6 +1798,7 @@ impl Discarded {
         let indexes = std::mem::take(&mut self.indexes);
         let segments = std::mem::take(&mut self.segments);
         let counted = std::mem::take(&mut self.counted);
+        let charged = self.charged.take();
         let held = self.held.take();
         #[cfg(test)]
         let probe = self.probe.take();
@@ -1795,7 +1809,7 @@ impl Discarded {
             #[cfg(test)]
             drop(probe);
             drop((segments, rows, indexes));
-            drop(counted);
+            drop((counted, charged));
         }
     }
 }
@@ -3539,6 +3553,7 @@ impl State {
             bytes: segments.iter().map(|segment| segment.resident).sum(),
             segments,
             counted: Vec::new(),
+            charged: None,
         }
     }
 
@@ -3837,6 +3852,7 @@ impl State {
             segments: Vec::new(),
             bytes: *bytes,
             counted: Vec::new(),
+            charged: None,
         };
         *bytes = rows.iter().map(row_bytes).sum();
         discarded.bytes -= *bytes;

@@ -146,6 +146,11 @@ impl State {
 }
 
 impl Permit {
+    /// The bytes it holds.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Hold `bytes` from now on if that is less than it holds, or if the
     /// more of it fits now; whether it does hold as much.
     pub(crate) fn resize(&mut self, bytes: usize) -> bool {

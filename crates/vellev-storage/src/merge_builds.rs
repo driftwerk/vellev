@@ -459,6 +459,12 @@ impl MergeBuilds {
         self.turns.limited()
     }
 
+    /// Hold `bytes` of the allowance with no turn, until what is given back
+    /// is dropped.
+    pub(crate) fn charge(&self, bytes: usize) -> Charge {
+        self.turns.charge(bytes)
+    }
+
     /// The bytes granted to builds and charged. For tests.
     #[doc(hidden)]
     pub fn bytes_taken(&self) -> usize {
@@ -967,6 +973,11 @@ impl MergeBuild {
         }
     }
 
+    /// The bytes of the allowance its turn holds.
+    pub(crate) fn granted(&self) -> usize {
+        lock(&self.turn).as_ref().map_or(0, Permit::bytes)
+    }
+
     /// Hold `bytes` of the allowance from now on: less at once, more only if
     /// it fits now. Whether it does hold them.
     pub(crate) fn resize(&self, bytes: usize) -> bool {
@@ -1038,6 +1049,8 @@ pub(crate) struct Uploading {
     /// share was let go as a store held the bytes too long, until the last
     /// copy goes: see [`MergeBuilds::abandoned`].
     abandoned: Mutex<Option<(Arc<MergeBuilds>, usize)>>,
+    /// The same, charged to the allowance until then.
+    charged: Mutex<Option<Charge>>,
 }
 
 impl Drop for Uploading {
@@ -1055,6 +1068,7 @@ impl Uploading {
             share: Mutex::new(Some(build)),
             bytes: AtomicUsize::new(0),
             abandoned: Mutex::new(None),
+            charged: Mutex::default(),
         })
     }
 
@@ -1078,6 +1092,8 @@ impl Uploading {
         let bytes = build.counted.reckoned.bytes.load(Ordering::SeqCst);
         builds.abandoned.fetch_add(bytes, Ordering::SeqCst);
         builds.held_let_go.fetch_add(1, Ordering::SeqCst);
+        // Charged before the turn goes with the share, as `build` drops.
+        *lock(&self.charged) = Some(builds.charge(bytes));
         *lock(&self.abandoned) = Some((builds, bytes));
     }
 
