@@ -2343,6 +2343,82 @@ mod tests {
         assert!(!deleting.sent.load(Ordering::SeqCst));
     }
 
+    /// A clock that stands still: a claim is never past its deadline.
+    #[derive(Debug)]
+    struct Still;
+
+    impl ClaimClock for Still {
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    /// A claim to `right` on a tenant, taken as if at time zero, and the
+    /// tasks that let go claims dropped unreleased, which a claim let go
+    /// on its drop adds one to and one left to run out adds none.
+    fn claim_to(right: Right) -> (Claim, Releasing) {
+        let releasing = Releasing::default();
+        let claimed = Claimed {
+            right,
+            coordinator: Arc::new(vellev_storage::coordinator::MemoryCoordinator::new(
+                Arc::new(vellev_storage::coordinator::SystemClock),
+            )),
+            clock: Arc::new(Still),
+            tenant: TenantId::new("acme").unwrap(),
+            id: Uuid::new_v4(),
+            hold: Duration::from_secs(60),
+            within: WITHIN,
+            deleted: Arc::default(),
+            releasing: releasing.clone(),
+        };
+        (claimed.renewed(Duration::ZERO), releasing)
+    }
+
+    fn released(releasing: &Releasing) -> usize {
+        releasing.lock().unwrap().len()
+    }
+
+    /// Pins what purge does with its claim, which a change to the claims
+    /// (DW-668 retention) must leave as it is: a purge that sent a delete
+    /// and was dropped leaves its claim to run out, for the delete may yet
+    /// land (see `Claim::left_to_run_out`).
+    #[tokio::test]
+    async fn a_claim_to_purge_dropped_after_a_delete_was_sent_is_left_to_run_out() {
+        let (claim, releasing) = claim_to(Right::Purge);
+        let store = claim.deleting_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        drop(claim);
+        assert_eq!(released(&releasing), 0, "let go with a delete sent");
+    }
+
+    #[tokio::test]
+    async fn a_claim_to_purge_dropped_before_any_delete_was_sent_is_let_go() {
+        let (claim, releasing) = claim_to(Right::Purge);
+        let _store = claim.deleting_through(in_memory());
+        drop(claim);
+        assert_eq!(released(&releasing), 1, "left to run out with no delete");
+    }
+
+    #[tokio::test]
+    async fn a_claim_to_purge_let_go_after_a_delete_was_sent_is_let_go() {
+        let (claim, releasing) = claim_to(Right::Purge);
+        let store = claim.deleting_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        claim.let_go(false).await;
+        assert_eq!(released(&releasing), 0, "a claim let go is not released twice");
+    }
+
+    /// A claim to back up is let go on its drop whatever was deleted through
+    /// it, today: only purge's is left to run out.
+    #[tokio::test]
+    async fn a_claim_to_back_up_dropped_after_a_delete_was_sent_is_let_go() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.deleting_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        drop(claim);
+        assert_eq!(released(&releasing), 1, "left to run out");
+    }
+
     /// A right that ran out under a store's work is told as the claim
     /// lost, whatever work it was; anything else as it was.
     #[test]
