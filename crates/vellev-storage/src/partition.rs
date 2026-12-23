@@ -414,6 +414,16 @@ impl Partition {
         self.state.read(f)
     }
 
+    /// As [`Self::read`], also giving the layer generation of the state `f`
+    /// sees: a count that changes with every change of the partition's
+    /// layers (a flush, a merge, curves, a restore, a state loaded in its
+    /// place), but not with a commit. Two looks that give one generation
+    /// and one position saw the same layers: the position alone does not
+    /// say, as a merge leaves it where it was.
+    pub fn read_layers<T>(&self, f: impl FnOnce(&State, u64) -> T) -> T {
+        self.state.read_layers(f)
+    }
+
     /// What the partition comes to, as it was last changed: read without
     /// its lock, so never waiting on a change under way, as a node reads it
     /// of every tenant for its metrics and its memory budget.
