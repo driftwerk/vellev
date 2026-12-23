@@ -900,6 +900,20 @@ impl Collector for Counted {
         ] {
             ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
         }
+        let leases = node.leases();
+        let mut family = encoder.encode_descriptor(
+            "lease_changes",
+            "Leases on tenants this node took (acquired), lost (its renewal was refused or ran out, or its writer could write no more) and gave back (released), each lease once: a lease lost is not also counted as given back. A node that keeps losing tenants shows here as a rate",
+            None,
+            counter.metric_type(),
+        )?;
+        for (change, count) in [
+            ("acquired", leases.acquired),
+            ("lost", leases.lost),
+            ("released", leases.released),
+        ] {
+            ConstCounter::new(count).encode(family.encode_family(&[("change", change)])?)?;
+        }
         let counter = ConstCounter::new(merges.hard_line_stops);
         counter.encode(encoder.encode_descriptor(
             "hard_line_stops",
