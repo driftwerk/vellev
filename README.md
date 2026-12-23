@@ -467,6 +467,16 @@ the least recently used are let go. It counts what the tenants hold at rest,
 not what a flush or merge copies while it runs, and with one tenant there is
 nothing to let go.
 
+Merges are also held to what the node is measured to hold. While its
+anonymous memory is at or past `VELLEV_MEMORY_HARD_LINE_PERCENT` (85) of the
+cgroup's `memory.max`, the node stops the merge planned last, a `compact`
+request's included, and lets its tenant go if nothing is using it, without
+flushing it: its latest writes are read back from the log at the next open.
+It then waits ten seconds, thirty while a stopped merge is still ending,
+before stopping another, unless memory has climbed by 2% of the limit
+meanwhile (`vellev_hard_line_stops_total`). 0 turns the line off, and a
+cgroup with no `memory.max` has none. Flushes and opens are not stopped.
+
 The node runs on jemalloc rather than the system's malloc. A flush or merge
 copies a run's vectors and frees the copies among what it keeps; glibc's
 malloc did not give that memory back, so a node held its high-water mark

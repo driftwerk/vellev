@@ -1235,7 +1235,12 @@ async fn the_nodes_background_work_is_served_as_it_is_timed() {
         Some(0.0),
         "{text}"
     );
-    for reason in ["idle", "budget"] {
+    assert_eq!(
+        sample(&text, "vellev_hard_line_stops_total", &[]),
+        Some(0.0),
+        "{text}"
+    );
+    for reason in ["idle", "budget", "hard_line"] {
         let let_go = sample(&text, "vellev_tenants_let_go_total", &[("reason", reason)]);
         assert_eq!(let_go, Some(0.0), "{reason}: {text}");
     }

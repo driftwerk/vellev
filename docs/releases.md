@@ -516,6 +516,13 @@ A node of an earlier release does not know the flag and exits with status
   13,340 objects/s, group commits unchanged), opening 4M rows from
   their segments about 12% longer, resident memory about 10% more.
   Searches are unchanged.
+- **Merges are stopped at a hard line on measured memory.** A node whose
+  cgroup has a `memory.max` watches its anonymous memory, and at
+  `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),
+  stops the merge planned last and lets its tenant go if nothing is using
+  it. Counted in `vellev_hard_line_stops_total`, among
+  `vellev_merges_stopped_total{reason="let_go"}`, and the tenants in
+  `vellev_tenants_let_go_total{reason="hard_line"}`.
 - **`vellev_merges_stopped_for_budget_total` counts each merge once, and
   none a stop came too late for**, where it counted one for every sweep
   that found a merge stopped still under way, and for stops that let the
