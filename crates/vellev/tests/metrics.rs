@@ -1418,6 +1418,48 @@ async fn a_node_with_a_cache_reports_its_size_and_the_room_on_its_disk_and_one_w
     );
 }
 
+/// While the node is still starting (its coordinator unreachable) the cache
+/// has no budget yet, and the counters read 0 from the first scrape, so that
+/// a rate over them misses nothing and an alert on their absence does not
+/// fire; the budget is not known, and is not reported as 0.
+#[tokio::test]
+async fn the_cache_counters_read_zero_before_its_budget_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = vellev::server::Limits {
+        results: MAX_LIMIT,
+        body: MAX_BODY,
+        embedding_urls: Arc::from(Vec::new()),
+        reads: READS,
+        reads_wait: Duration::from_millis(50),
+    };
+    let app = vellev::server::App::new([KEY.to_string()].into(), limits)
+        .watching_cache(dir.path())
+        .counting_cache(|| Some(Default::default()));
+    let text = app.metrics().encoded();
+    for name in [
+        "vellev_cache_evictions_total",
+        "vellev_cache_evicted_bytes_total",
+        "vellev_cache_writes_skipped_total",
+        "vellev_cache_held_unnamed_bytes",
+    ] {
+        assert_eq!(sample(&text, name, &[]), Some(0.0), "{name}: {text}");
+    }
+    assert!(!text.contains("vellev_cache_budget_bytes"), "{text}");
+    // And a source that says there is no cache says nothing.
+    let none = vellev::server::App::new(
+        [KEY.to_string()].into(),
+        vellev::server::Limits {
+            results: MAX_LIMIT,
+            body: MAX_BODY,
+            embedding_urls: Arc::from(Vec::new()),
+            reads: READS,
+            reads_wait: Duration::from_millis(50),
+        },
+    )
+    .counting_cache(|| None);
+    assert!(!none.metrics().encoded().contains("vellev_cache_evictions"));
+}
+
 /// What the cache's size limit has done is reported (DW-986): the budget as
 /// a gauge, what was taken away and what was not copied as counters.
 #[tokio::test]
