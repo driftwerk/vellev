@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
-    ObjectId, Property, TenantId,
+    ObjectId, Property, RequestId, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{MergesStopped, Node, NodeError, Settings};
 use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs, SpillFigures, SpillsTold};
-use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
+use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, Point};
 use vellev_storage::timings::{Holder, MergeEnd, Timed};
 use vellev_storage::{Disk, Holding, MergeGate, Mutation, State, MERGE_BUILDS};
 
@@ -1740,6 +1740,7 @@ fn failing_flushes() -> Arc<FailingFlushes> {
         failing: AtomicUsize::new(0),
         holding: AtomicBool::new(false),
         of_merging_only: AtomicBool::new(false),
+        fail_held: AtomicUsize::new(0),
         held: AtomicUsize::new(0),
         holding_listings: AtomicBool::new(false),
         listing: AtomicBool::new(false),
@@ -2107,6 +2108,8 @@ struct FailingFlushes {
     failing: AtomicUsize,
     /// Whether writes of flushed vectors wait until it is cleared.
     holding: AtomicBool,
+    /// How many of those waiting are to go on, failing.
+    fail_held: AtomicUsize,
     /// Whether only those of tenant "merging" wait.
     of_merging_only: AtomicBool,
     /// How many writes of flushed vectors have come to wait.
@@ -2142,6 +2145,17 @@ impl Blobs for FailingFlushes {
         {
             self.held.fetch_add(1, Ordering::SeqCst);
             while self.holding.load(Ordering::SeqCst) {
+                let failed =
+                    self.fail_held
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                            left.checked_sub(1)
+                        });
+                if failed.is_ok() {
+                    return Err(vellev_storage::StorageError::Blob {
+                        key: key.into(),
+                        source: "connection reset".into(),
+                    });
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
@@ -2331,4 +2345,71 @@ async fn what_a_merge_replaced_is_held_against_the_allowance_until_freed() {
     assert!(freeing > 0, "nothing was being freed");
     assert!(taken >= freeing, "{taken} taken, {freeing} being freed");
     until(30, "the free kept its bytes", || builds.bytes_taken() == 0).await;
+}
+
+/// A merge that gave its turn back is dropped once a restore is under way,
+/// its bytes coming free with what it built, and not when the restore ends.
+/// Should the restore fail, the same segments are merged again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_drops_a_given_back_merge_and_its_bytes() {
+    let store = failing_flushes();
+    let node = node_on(store.clone(), |settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    builds.allow(usize::MAX - 1);
+    builds.idle_for(Duration::from_millis(100));
+    let gate = past_loading(&node, "merging").await;
+    let held = node.tenant(&tenant("merging")).await.unwrap();
+    let segments = held.read(|state| state.segments().count());
+    let batch: Vec<Mutation> = (0..NOTES / 2).map(|n| note(1_000 + n)).collect();
+    held.write(batch).await.unwrap();
+    store.holding.store(true, Ordering::SeqCst);
+    let flushing = tokio::spawn({
+        let held = held.clone();
+        async move { held.flush().await }
+    });
+    until(10, "the flush never began to go up", || {
+        store.held.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // Rows past the flush, for the restore to upload.
+    let batch: Vec<Mutation> = (0..NOTES / 4).map(|n| note(2_000 + n)).collect();
+    let last = held.write(batch).await.unwrap().position;
+    let restoring = tokio::spawn({
+        let node = node.clone();
+        async move {
+            let point = Point::Position(last);
+            node.restore(&tenant("merging"), point, RequestId::generate())
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    gate.release.notify_one();
+    until(5, "the commit never gave its turn back", || {
+        builds.turns_free() == MERGE_BUILDS
+    })
+    .await;
+    assert!(builds.bytes_taken() > 0, "it holds nothing");
+    // The flush goes, failing, and the restore's own upload is held.
+    store.fail_held.store(1, Ordering::SeqCst);
+    until(10, "the restore never began to upload", || {
+        store.held.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    until(10, "its bytes stayed through the restore", || {
+        builds.bytes_taken() == 0
+    })
+    .await;
+    store.fail_held.store(1, Ordering::SeqCst);
+    let restored = within(30, "the restore never ended", restoring).await;
+    assert!(restored.unwrap().is_err(), "the restore did not fail");
+    let _ = within(30, "the flush never ended", flushing).await;
+    store.holding.store(false, Ordering::SeqCst);
+    held.flush().await.unwrap();
+    until(30, "the segments were never merged", || {
+        held.read(|state| state.segments().count()) < segments
+    })
+    .await;
 }
