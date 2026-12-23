@@ -275,7 +275,24 @@ pub struct Backups {
     store: Arc<dyn Blobs>,
     /// What tells when a backup is taken, and how old one is.
     clock: Arc<dyn Clock>,
+    /// The keys under a files prefix as [`Self::mended`] listed them, for
+    /// the sweep that follows it in the same pass to use rather than list
+    /// them again (DW-667): a listing takes the store as long as the
+    /// tenant has files, and a pass listed them four times.
+    listed: Arc<std::sync::Mutex<Option<Listing>>>,
 }
+
+/// A listing of the files under `prefix`, and when it was made.
+#[derive(Debug)]
+struct Listing {
+    prefix: String,
+    at: std::time::Instant,
+    keys: HashSet<String>,
+}
+
+/// How long a listing made by [`Backups::mended`] may serve the sweep
+/// after it: the rest of one pass, which the claim keeps to the node.
+const LISTING_GOOD_FOR: Duration = Duration::from_secs(60);
 
 impl Backups {
     /// The backups kept in `store`, timed by the machine's clock.
@@ -283,6 +300,7 @@ impl Backups {
         Self {
             store,
             clock: Arc::new(SystemClock),
+            listed: Arc::default(),
         }
     }
 
@@ -389,7 +407,10 @@ impl Backups {
         backup: &Backup,
         held: &dyn Held,
     ) -> Result<()> {
-        self.copy_missing(primary, backup, held).await?;
+        let present = self.keys(&backup.home().files()).await?;
+        self.copy_missing(primary, backup, held, &present).await?;
+        // Listed again: a file put may have gone from the store since, as
+        // one a prune under a claim that ran out takes.
         match self.missing(backup).await?.into_iter().next() {
             Some(key) => Err(StorageError::Missing { key }),
             None => Ok(()),
@@ -401,39 +422,41 @@ impl Backups {
     async fn missing(&self, backup: &Backup) -> Result<Vec<String>> {
         let prefix = &backup.home().files();
         let present = self.keys(prefix).await?;
-        Ok(backup
-            .files()
-            .map(|key| format!("{prefix}{key}"))
-            .filter(|copied| !present.contains(copied))
-            .collect())
+        Ok(lacking(backup, prefix, &present))
     }
 
-    /// Copy from `primary` the files of `backup` not in the store, each
-    /// while `held` still is. A file `primary` no longer has is left out.
+    /// Copy from `primary` the files of `backup` that are not among
+    /// `present`, the keys listed under its files prefix, each while `held`
+    /// still is. A file `primary` no longer has is left out, and returned.
     async fn copy_missing(
         &self,
         primary: &Arc<dyn Blobs>,
         backup: &Backup,
         held: &dyn Held,
-    ) -> Result<()> {
+        present: &HashSet<String>,
+    ) -> Result<Vec<String>> {
         let prefix = &backup.home().files();
-        let copies = self.missing(backup).await?.into_iter().map(|copied| {
+        let copies = lacking(backup, prefix, present).into_iter().map(|copied| {
             let key = copied[prefix.len()..].to_string();
             async move {
                 let bytes = match primary.get(&key).await {
-                    Err(StorageError::Missing { .. }) => return Ok(()),
+                    Err(StorageError::Missing { .. }) => {
+                        return Ok::<_, StorageError>(Some(copied))
+                    }
                     bytes => bytes?,
                 };
                 // Asked once the file is read, which may take long, and
                 // just before it is written.
                 still(held, &backup.tenant)?;
-                self.store.put(&copied, bytes).await
+                self.store.put(&copied, bytes).await?;
+                Ok(None)
             }
         });
-        stream::iter(copies)
+        let left_out: Vec<Option<String>> = stream::iter(copies)
             .buffer_unordered(AT_ONCE)
-            .try_collect::<()>()
-            .await
+            .try_collect()
+            .await?;
+        Ok(left_out.into_iter().flatten().collect())
     }
 
     /// Put back, from `primary`, any file `backup` lists that the store
@@ -446,13 +469,23 @@ impl Backups {
         backup: &Backup,
         held: &dyn Held,
     ) -> Result<Vec<String>> {
-        let lacking = self.missing(backup).await?;
+        // None left from an earlier pass serves the sweep if this listing fails.
+        *self.listed.lock().expect("listing lock") = None;
+        let prefix = backup.home().files();
+        let present = self.keys(&prefix).await?;
+        let lacking = lacking(backup, &prefix, &present);
         if lacking.is_empty() {
+            // Left for the sweep that follows to use.
+            *self.listed.lock().expect("listing lock") = Some(Listing {
+                prefix,
+                at: std::time::Instant::now(),
+                keys: present,
+            });
             return Ok(lacking);
         }
         tracing::error!(tenant = %backup.tenant, backup = %backup.id, ?lacking, "a backup lacks files; copying them again");
-        self.copy_missing(primary, backup, held).await?;
-        self.missing(backup).await
+        *self.listed.lock().expect("listing lock") = None;
+        self.copy_missing(primary, backup, held, &present).await
     }
 
     /// The complete backups of `owner`'s tenant, oldest first: those of its
@@ -606,12 +639,16 @@ impl Backups {
             .flat_map(Backup::files)
             .map(|key| format!("{prefix}{key}"))
             .collect();
-        let unlisted: Vec<String> = self
-            .keys(&prefix)
-            .await?
-            .difference(&listed)
-            .cloned()
-            .collect();
+        // The listing the check just before made, if it is of these files
+        // and recent: this pass has the tenant's backups to itself.
+        let made = self.listed.lock().expect("listing lock").take();
+        let present = match made {
+            Some(made) if made.prefix == prefix && made.at.elapsed() < LISTING_GOOD_FOR => {
+                made.keys
+            }
+            _ => self.keys(&prefix).await?,
+        };
+        let unlisted: Vec<String> = present.difference(&listed).cloned().collect();
         self.delete(&home.tenant, &unlisted, held).await
     }
 
@@ -682,6 +719,16 @@ impl Backups {
             .map(|listed| listed.key)
             .collect())
     }
+}
+
+/// The keys, under `prefix`, of the files `backup` lists that are not
+/// among `present`.
+fn lacking(backup: &Backup, prefix: &str, present: &HashSet<String>) -> Vec<String> {
+    backup
+        .files()
+        .map(|key| format!("{prefix}{key}"))
+        .filter(|copied| !present.contains(copied))
+        .collect()
 }
 
 /// Refused, naming the file, if `backup` lists one outside the partition
