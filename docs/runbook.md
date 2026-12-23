@@ -262,6 +262,41 @@ writes go on.
   cluster that ships: no node is running the loop, or it is off, or no
   node can read the coordinator.
 
+### Asking what shipping a tenant is doing (DW-668)
+
+The metrics above say how the nodes are doing; this says how one tenant is.
+With an admin key:
+
+    vellev backup --node <url> --key <admin key> --tenant acme status
+    GET /v1/tenants/acme/backups/status
+
+It is read from the coordinator, so it is the same whichever node answers
+and whether or not a node holds the tenant. Asking changes nothing: it
+deletes nothing, begins no run, and does not turn shipping on or off.
+
+| `state` | Means | What to do |
+| --- | --- | --- |
+| `ok` | Shipped, or nothing waits, or what waits has waited under three sweeps (6 seconds at the default `ship_every` of 2). | Nothing. |
+| `behind` | A commit has waited three sweeps or more. | A few under write load are normal. If it stays, look at `vellev_shipping_failures_total` and the backup store. |
+| `stalled` | The run stopped and `stalled` says why. It never skips a commit, and ships nothing more until it is looked into. | Page. See the reason; do not clear it by restoring over the tenant. |
+| `bootstrapping` | Committed, and the run has yet to begin: it begins at a checkpoint, and waits for the tenant to be flushed. | If it stays for an hour, no node holds the tenant: it begins when one does. |
+| `paused` | A node of a release before protocol 3 is registered, and nothing is shipped while one is. What was shipped stays. | Finish the roll. |
+| `off` | The node asked does not ship: shipping is not on, or there is no backup store. | Nothing, unless it is meant to ship. |
+
+`committed` is the position of the tenant's last commit, `shipped` the
+position its run has shipped up to and `shipped_at` when that commit was
+made. `lag_seconds` is how long the first commit not yet shipped has
+waited, 0 if none waits (it is the node's clock against the database's, as
+the metric is). `begins` is the position the run starts at: nothing before
+it is in this run. `state` is told by the node asked, so `behind` goes by
+its `ship_every`.
+
+A stall shows as `stalled` whichever node is asked, one that does not ship
+included, and over `paused` and `off`: it is what an operator is to look at.
+
+`shipped` is what has been written to the backup store, not what a restore
+can be made from: for that, see the restore section below.
+
 The recovery point is stated under "Restoring from the shipped log" below.
 
 ### Restoring from the shipped log (DW-668)

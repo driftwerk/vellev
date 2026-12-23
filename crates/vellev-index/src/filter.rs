@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use vellev_core::{Collection, DataType, Object, Value};
 
+use crate::heap::{self, Fill};
+
 /// How deeply filters may nest; far beyond any real query, and shallow
 /// enough that evaluating one cannot exhaust the stack. An `and` at the
 /// root is not counted: it is where a node joins a collection's access rule
@@ -504,19 +506,27 @@ pub struct RowValues {
 /// What a value takes besides its text and its rows: its place in its map,
 /// a node's share of it, and what a bitmap's vector of containers takes at
 /// its least, four of them: as a value held by one row is measured to take,
-/// 245 bytes past its text.
+/// 245 bytes past its text. What [`RowIndex::running_bytes`] adds a value.
 const VALUE_BYTES: usize = std::mem::size_of::<(Key, RoaringBitmap)>() + 176;
 
 /// What a bitmap with no row, or its first, takes besides its rows.
 const EMPTY_BITMAP: usize = 16;
 
-/// About how many bytes one value and the rows holding it take.
-fn value_bytes(key: &Key, rows: &RoaringBitmap) -> usize {
+/// What one value's text and the rows holding it take on the heap.
+fn value_heap(key: &Key, rows: &RoaringBitmap) -> usize {
     let text = match key {
-        Key::Text(text) => text.capacity(),
+        Key::Text(text) => heap::vec_bytes::<u8>(text.capacity()),
         _ => 0,
     };
-    VALUE_BYTES + text + rows.serialized_size()
+    text + heap::bitmap_bytes(rows)
+}
+
+/// About how many bytes one value and the rows holding it take, its share
+/// of its map with them.
+fn value_bytes(key: &Key, rows: &RoaringBitmap) -> usize {
+    // A node's worth of entries, by the share of one.
+    const SHARE: usize = 6;
+    heap::btree_bytes::<Key, RoaringBitmap>(SHARE, Fill::Sparse) / SHARE + value_heap(key, rows)
 }
 
 /// Which rows hold which value, for each filterable property of one
@@ -534,8 +544,10 @@ pub struct RowIndex {
 }
 
 impl RowIndex {
-    /// About what [`Self::resident`] says, without its walk: from a total
-    /// added to as each row goes in, its bitmaps at two bytes a row.
+    /// About what the index comes to, without a walk: from a total added to
+    /// as each row goes in, its bitmaps at two bytes a row. Under what
+    /// [`Self::resident`] says, which counts the room each allocation has;
+    /// the flush reckoning is fitted to this.
     pub fn running_bytes(&self) -> usize {
         self.running
     }
@@ -571,13 +583,12 @@ impl RowIndex {
         (rows.collect(), all)
     }
 
-    /// About how many bytes the index takes in memory: every row recorded,
-    /// and each property's values, with the text of each, the rows holding
-    /// each, and the runs over them. Rough, and a walk over every value, a
-    /// property to a thread.
+    /// What the index takes on the heap: every row recorded, and each
+    /// property's map of values, with the text of each, the rows holding
+    /// each, and the runs over them, each at the class the allocator gives
+    /// it. A walk over every value, a property to a thread.
     pub fn resident(&self) -> usize {
         use rayon::prelude::*;
-        let bitmap = |rows: &RoaringBitmap| rows.serialized_size();
         let properties: usize = self
             .properties
             .par_iter()
@@ -585,20 +596,31 @@ impl RowIndex {
                 let values: usize = index
                     .values
                     .iter()
-                    .map(|(key, rows)| value_bytes(key, rows))
+                    .map(|(key, rows)| value_heap(key, rows))
                     .sum();
                 let runs: usize = index.runs.as_ref().map_or(0, |runs| {
-                    runs.levels
+                    let levels: usize = runs
+                        .levels
                         .iter()
-                        .flatten()
-                        .map(|rows| std::mem::size_of::<RoaringBitmap>() + bitmap(rows))
-                        .sum::<usize>()
-                        + runs.firsts.len() * std::mem::size_of::<Key>()
+                        .map(|level| {
+                            heap::vec_bytes::<RoaringBitmap>(level.capacity())
+                                + level.iter().map(heap::bitmap_bytes).sum::<usize>()
+                        })
+                        .sum();
+                    levels
+                        + heap::vec_bytes::<Vec<RoaringBitmap>>(runs.levels.capacity())
+                        + heap::vec_bytes::<Key>(runs.firsts.capacity())
                 });
-                name.capacity() + bitmap(&index.present) + values + runs
+                heap::vec_bytes::<u8>(name.capacity())
+                    + heap::bitmap_bytes(&index.present)
+                    + heap::btree_bytes::<Key, RoaringBitmap>(index.values.len(), Fill::Sparse)
+                    + values
+                    + runs
             })
             .sum();
-        bitmap(&self.rows) + properties
+        heap::bitmap_bytes(&self.rows)
+            + heap::hash_map_bytes::<String, PropertyIndex>(self.properties.capacity())
+            + properties
     }
 
     /// Every row recorded.

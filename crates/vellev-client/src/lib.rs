@@ -21,10 +21,10 @@ use reqwest::{Method, StatusCode};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Serialize;
 use vellev_api::{
-    After, Backup, BackupRequest, Backups, Batch, Bounded, Change, Changes, Code, Collections,
-    Content, Counted, Described, Failure, Hybrid, IssuedKey, Keyword, Limit, Limits, Missing,
-    Nearest, Objects, Page, Reason, RestorePoints, RestoreTo, RestoreWindow, Restored, Results,
-    Stored, TenantKey, TenantKeys, Tenants, VectorFormat, Written, AFTER, REQUEST, ROOT,
+    After, Backup, BackupRequest, BackupStatus, Backups, Batch, Bounded, Change, Changes, Code,
+    Collections, Content, Counted, Described, Failure, Hybrid, IssuedKey, Keyword, Limit, Limits,
+    Missing, Nearest, Objects, Page, Reason, RestorePoints, RestoreTo, RestoreWindow, Restored,
+    Results, Stored, TenantKey, TenantKeys, Tenants, VectorFormat, Written, AFTER, REQUEST, ROOT,
 };
 use vellev_core::{Collection, CollectionName, ObjectId, Property, RequestId, TenantId, Version};
 use vellev_index::filter::Filter;
@@ -891,6 +891,13 @@ impl Tenant {
     pub async fn backups(&self) -> Result<Vec<Backup>> {
         let listed: Backups = self.read(Method::GET, "/backups", None::<&()>).await?;
         Ok(listed.backups)
+    }
+
+    /// What shipping this tenant's history to the backup store is doing:
+    /// its state, how far it has shipped and how long what waits has
+    /// waited. Changes nothing; needs an admin key.
+    pub async fn backup_status(&self) -> Result<BackupStatus> {
+        self.read(Method::GET, "/backups/status", None::<&()>).await
     }
 
     /// How far back this tenant may be restored, and the earliest and

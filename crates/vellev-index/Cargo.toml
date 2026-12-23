@@ -40,4 +40,5 @@ vellev-index = { path = ".", features = ["scoring-way"] }
 libc = "0.2"
 proptest.workspace = true
 rmp-serde.workspace = true
+tikv-jemallocator = "0.6"
 uuid.workspace = true

@@ -534,7 +534,7 @@ fn same(a: &str, b: &str) -> bool {
 /// The routes only an admin key reaches: the tenants themselves, their
 /// keys, backing them up and putting them back as they were. Every other
 /// route that needs a key is one tenant's, or one of [`EVERY_KEY`].
-pub const ADMIN_ONLY: [&str; 8] = [
+pub const ADMIN_ONLY: [&str; 9] = [
     "/v1/tenants",
     "/v1/tenants/{tenant}",
     "/v1/tenants/{tenant}/keys",
@@ -543,6 +543,7 @@ pub const ADMIN_ONLY: [&str; 8] = [
     "/v1/tenants/{tenant}/restore-window",
     "/v1/tenants/{tenant}/restore",
     "/v1/tenants/{tenant}/backups",
+    "/v1/tenants/{tenant}/backups/status",
 ];
 
 /// The routes every key reaches, which say nothing of any tenant: what the
@@ -552,7 +553,7 @@ pub const EVERY_KEY: [&str; 1] = ["/v1/limits"];
 /// The admin routes done where the request arrives, which need no writer:
 /// a backup is read from the store. A restore is sent on to the node that
 /// writes the tenant, as its writes are.
-const COORDINATED: [&str; 7] = [
+const COORDINATED: [&str; 8] = [
     "/v1/tenants",
     "/v1/tenants/{tenant}",
     "/v1/tenants/{tenant}/keys",
@@ -560,6 +561,7 @@ const COORDINATED: [&str; 7] = [
     "/v1/tenants/{tenant}/restore-points",
     "/v1/tenants/{tenant}/restore-window",
     "/v1/tenants/{tenant}/backups",
+    "/v1/tenants/{tenant}/backups/status",
 ];
 
 /// Let a request through if its key reaches what it asks for. An admin key,
@@ -1128,6 +1130,7 @@ fn described() -> (Router<App>, OpenApi) {
         .routes(routes!(api::restore))
         .routes(routes!(api::set_restore_window))
         .routes(routes!(api::back_up, api::backups))
+        .routes(routes!(api::backup_status))
         .routes(routes!(api::revoke_key))
         .routes(routes!(api::changes))
         .routes(routes!(api::collections))

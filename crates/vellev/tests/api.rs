@@ -654,7 +654,8 @@ async fn the_description_covers_every_route_that_needs_a_key() {
                 .map(move |method| (method.to_uppercase(), path.clone()))
         })
         .collect();
-    assert_eq!(operations.len(), 27, "{operations:?}");
+    // 28: the backup status is one operation more (DW-668).
+    assert_eq!(operations.len(), 28, "{operations:?}");
 
     served.with_notes(supplied()).await;
     for (method, path) in &operations {

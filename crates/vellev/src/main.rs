@@ -107,6 +107,9 @@ enum BackupAction {
     List,
     /// Show how far back the tenant may be restored.
     Points,
+    /// Show what shipping the tenant's history is doing: how far it has
+    /// got, and how long what waits has waited. Changes nothing.
+    Status,
     /// Put the tenant back as it stood at a moment, a commit, a backup, or what was shipped.
     #[command(group(clap::ArgGroup::new("to").required(true)))]
     Restore {
@@ -487,6 +490,7 @@ async fn main() -> Result<ExitCode> {
                 BackupAction::Take => serde_json::to_value(tenant.back_up().await?)?,
                 BackupAction::List => serde_json::to_value(tenant.backups().await?)?,
                 BackupAction::Points => serde_json::to_value(tenant.restore_points().await?)?,
+                BackupAction::Status => serde_json::to_value(tenant.backup_status().await?)?,
                 BackupAction::Restore {
                     at,
                     position,
