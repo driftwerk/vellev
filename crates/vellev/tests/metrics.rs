@@ -272,6 +272,11 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
         "{text}"
     );
     assert_eq!(value("vellev_merge_draining_bytes"), Some(0.0), "{text}");
+    assert_eq!(value("vellev_tenants_spared_bytes"), Some(0.0), "{text}");
+    for how in ["merge_ended", "used", "bound", "line"] {
+        let spared = sample(&text, "vellev_let_go_spares_total", &[("how", how)]);
+        assert_eq!(spared, Some(0.0), "{how}: {text}");
+    }
     assert_eq!(
         value("vellev_merge_commits_waiting_bytes"),
         Some(0.0),

@@ -1037,13 +1037,37 @@ impl Collector for Counted {
         let counter = ConstCounter::new(merges.stopped_for_budget);
         counter.encode(encoder.encode_descriptor(
             "merges_stopped_for_budget",
-            "Merges sweeps stopped, each counted once, so that a tenant over the memory budget, held by something else as it merged, could be let go",
+            "Merges sweeps stopped for the memory budget: none since a tenant is kept for its merge instead, and always 0",
             None,
             counter.metric_type(),
         )?)?;
+        let spares = node.let_go_spares();
+        let counter = ConstCounter::new(0u64);
+        let mut family = encoder.encode_descriptor(
+            "let_go_spares",
+            "Tenants sweeps kept for a merge or a busy building lock, by how that ended: let go once the merge had ended (merge_ended), kept on as it was used or the node was back within its budget (used), taken as it was kept too long (bound), or taken at the hard line on measured memory (line)",
+            None,
+            counter.metric_type(),
+        )?;
+        for (how, count) in [
+            ("merge_ended", spares.merge_ended),
+            ("used", spares.used),
+            ("bound", spares.bound),
+            ("line", spares.line),
+        ] {
+            ConstCounter::new(count).encode(family.encode_family(&[("how", how)])?)?;
+        }
+        let spared = node.tenants_spared_bytes();
+        let gauge = ConstGauge::new(i64::try_from(spared).unwrap_or(i64::MAX));
+        gauge.encode(encoder.encode_descriptor(
+            "tenants_spared_bytes",
+            "About how many bytes the tenants sweeps are keeping for their merges hold",
+            None,
+            gauge.metric_type(),
+        )?)?;
         let mut family = encoder.encode_descriptor(
             "merges_stopped",
-            "Merges stopped, or cut off with their task past where a stop ends them, each counted once, by what first stopped it: a sweep letting its tenant go (one whose merge had not planned, which includes an attempt yet to find it had nothing to do) or the hard line on measured memory (counted as let_go, though a tenant something holds is kept), its lease lost or its writer unable to write, its tenant dropped, or the node shutting down. Those stopped for the memory budget are counted apart, in merges_stopped_for_budget",
+            "Merges stopped, or cut off with their task past where a stop ends them, each counted once, by what first stopped it: a sweep letting its tenant go (one whose merge had not planned, which includes an attempt yet to find it had nothing to do, or one kept for its merge as long as it is kept at the most) or the hard line on measured memory (counted as let_go, though a tenant something holds is kept), its lease lost or its writer unable to write, its tenant dropped, or the node shutting down",
             None,
             counter.metric_type(),
         )?;
@@ -1167,8 +1191,8 @@ impl Collector for Counted {
         for (name, help, value) in [
             (
                 "merge_draining_bytes",
-                "About how many bytes merges stopped and not yet ended hold, counted against \
-                 the memory budget",
+                "About how many bytes merges stopped and not yet ended hold, and stores keep \
+                 of abandoned ones; only the latter is counted against the memory budget",
                 merges.draining,
             ),
             (
@@ -1180,7 +1204,8 @@ impl Collector for Counted {
             ),
             (
                 "merge_abandoned_bytes",
-                "About how many bytes stores keep of merges whose turns were let go for it",
+                "About how many bytes stores keep of merges whose turns were let go for it, \
+                 counted against the memory budget",
                 merges.abandoned,
             ),
         ] {

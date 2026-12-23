@@ -117,6 +117,17 @@ async fn four_flushes(node: &Node, name: &str) {
     }
 }
 
+/// Sweep until `node` holds no tenant.
+async fn swept_away(node: &Node) {
+    within(10, "never let go once its merge ended", async {
+        while node.resident() > 0 {
+            node.sweep_now().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
 /// The tenants a sweep during a free finds: "freeing", held, with what its
 /// merge replaced waiting to be freed; "merging", with a merge of its own
 /// under way, held where it builds; and "idle", which nothing holds.
@@ -242,7 +253,7 @@ async fn over_its_budget_a_node_keeps_a_tenant_for_its_merge_no_longer_than_its_
     assert_eq!(builds.held(), 1, "its merge was stopped");
     assert_eq!(builds.draining(), 0, "its merge was stopped");
     assert!(node.resident() > 0, "the tenant was let go mid-merge");
-    assert!(node.tenants_spared_bytes() > 0);
+    assert_eq!(node.tenants_spared_bytes(), node.resident(), "M7-R20");
     tokio::time::sleep_until((chosen + bound + Duration::from_millis(200)).into()).await;
     node.sweep_now().await;
     until(2, "the merge ran on past the bound", || {
@@ -250,6 +261,7 @@ async fn over_its_budget_a_node_keeps_a_tenant_for_its_merge_no_longer_than_its_
     })
     .await;
     until(5, "the tenant was never let go", || node.resident() == 0).await;
+    assert_eq!(node.tenants_spared_bytes(), 0, "M7-R20");
     assert_eq!(node.merges().stopped.let_go, 1);
     assert_eq!(node.merges().stopped_for_budget, 0);
     assert_eq!(
@@ -974,13 +986,7 @@ async fn a_merge_keeps_its_tenant_from_its_plan_at_every_stage_of_its_build() {
         assert!(node.resident() > 0, "let go at {stage:?}");
         builds.hold(None);
         until(30, "the merge never ended", || builds.under_way() == 0).await;
-        until(10, "never let go once its merge ended", || {
-            node.resident() == 0 || {
-                node.sweeping();
-                false
-            }
-        })
-        .await;
+        swept_away(&node).await;
         assert_eq!(node.merges().stopped, MergesStopped::default(), "{stage:?}");
         assert_eq!(node.let_go_spares().merge_ended, 1, "{stage:?}");
     }
@@ -1122,13 +1128,7 @@ async fn a_sweep_leaves_a_merge_past_loading_to_commit() {
     }
     assert!(node.resident() > 0, "let go past loading");
     gate.release.notify_one();
-    until(10, "never let go once its merge ended", || {
-        node.resident() == 0 || {
-            node.sweeping();
-            false
-        }
-    })
-    .await;
+    swept_away(&node).await;
     assert_eq!(node.merges().stopped, MergesStopped::default());
     let held = node.tenant(&tenant("merging")).await.unwrap();
     assert_eq!(held.read(|state| state.segments().count()), 1, "merged");
@@ -1189,13 +1189,7 @@ async fn a_spared_tenant_begins_no_further_merge() {
     let turns = builds.turns_taken();
     builds.hold(None);
     until(30, "the merge never ended", || builds.under_way() == 0).await;
-    until(10, "never let go once its merge ended", || {
-        node.resident() == 0 || {
-            node.sweeping();
-            false
-        }
-    })
-    .await;
+    swept_away(&node).await;
     assert_eq!(builds.turns_taken(), turns, "a second merge began");
 }
 
@@ -1236,6 +1230,115 @@ async fn a_use_of_a_spared_tenant_has_its_merges_go_on() {
     assert_eq!(node.let_go_spares().used, 1);
 }
 
+/// M7-R18: a node back within its budget spares no tenant in use any longer,
+/// and its merges go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_back_within_its_budget_ends_its_spares() {
+    let over = 1 << 31;
+    let node = node(|settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1 << 30);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    tokio::time::sleep(RESIDENT_PAST).await;
+    builds.count_as_abandoned(over);
+    node.sweep_now().await;
+    assert!(
+        node.tenants_spared_bytes() > 0,
+        "not spared over the budget"
+    );
+    // Taken back: the count wraps.
+    builds.count_as_abandoned(over.wrapping_neg());
+    node.sweep_now().await;
+    assert_eq!(node.tenants_spared_bytes(), 0, "spared within the budget");
+    assert_eq!(node.let_go_spares().used, 1);
+    builds.hold(None);
+    until(30, "the merge never ended", || builds.under_way() == 0).await;
+    assert_eq!(node.resident().min(1), 1, "let go within the budget");
+}
+
+/// The round a spared tenant's merge ends makes no clean or rows pass, which
+/// would keep the tenant past its merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spared_tenant_is_not_cleaned_up_as_its_merge_ends() {
+    let store = failing_flushes();
+    let node = node_on(store.clone(), |settings| {
+        settings.flush_rows = NOTES as usize;
+        settings.memory = Some(1);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "merging").await;
+    until(30, "the merge never came to build", || builds.held() == 1).await;
+    // Four flushes more: a second merge is due, to be refused.
+    {
+        let held = node.tenant(&tenant("merging")).await.unwrap();
+        for flush in 4..8 {
+            let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+            held.write(batch).await.unwrap();
+            until(30, "never flushed", || held.read(State::unflushed) == 0).await;
+        }
+    }
+    tokio::time::sleep(RESIDENT_PAST).await;
+    node.sweep_now().await;
+    // A clean lists the store, and would wait there.
+    store.holding_listings.store(true, Ordering::SeqCst);
+    builds.hold(None);
+    swept_away(&node).await;
+    assert!(!store.listing.load(Ordering::SeqCst), "it was cleaned up");
+    store.holding_listings.store(false, Ordering::SeqCst);
+}
+
+/// M7-R19: a spared merge gathering in the store's cache commits, and one cut
+/// at the bound, gathering or past taking its file up, leaves nothing of it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spared_merge_gathered_on_disk_commits_or_leaves_nothing() {
+    for bound in [None, Some(Duration::from_secs(1))] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
+        let disk = Disk::new(Duration::from_secs(10), 20 * 1024 * 1024, 64);
+        let cached = CachedBlobs::new(Arc::new(store), dir.path()).on(disk);
+        let node = node_on(Arc::new(cached), |settings| {
+            settings.flush_rows = NOTES as usize;
+            settings.memory = Some(1);
+            settings.tenant_idle = Duration::from_secs(60 * 60);
+            settings.spared_at_most = bound.unwrap_or(settings.spared_at_most);
+        });
+        let builds = node.merge_builds().clone();
+        builds.hold(Some(Holding::GatheringUntilLetGo));
+        four_flushes(&node, "merging").await;
+        until(30, "the merge never gathered", || builds.held() == 1).await;
+        assert_eq!(spills(dir.path()), 1, "gathered on the heap");
+        tokio::time::sleep(RESIDENT_PAST).await;
+        node.sweep_now().await;
+        if let Some(bound) = bound {
+            tokio::time::sleep(bound).await;
+            node.sweep_now().await;
+        }
+        builds.hold(None);
+        builds.let_one_go();
+        swept_away(&node).await;
+        until(30, "a spill stays", || {
+            spills(dir.path()) == 0 && builds.under_way() == 0 && node.spills().bytes == 0
+        })
+        .await;
+        assert_eq!(builds.draining(), 0);
+        let held = node.tenant(&tenant("merging")).await.unwrap();
+        let rows = held.read(|state| {
+            (state.segments())
+                .map(|segment| (segment.rows - segment.tombstones) as usize)
+                .sum::<usize>()
+        });
+        assert_eq!(rows, 4 * NOTES as usize, "rows lost");
+    }
+}
+
 /// A merge queued behind its tenant's flush or clean, not yet planned, is
 /// not spared: a sweep that finds the building lock busy has it make no
 /// plan.
@@ -1265,11 +1368,15 @@ async fn a_merge_yet_to_plan_behind_a_busy_tenant_does_not_plan() {
     let building = writer.building_when_free().await;
     tokio::time::sleep(RESIDENT_PAST).await;
     node.sweep_now().await;
-    let turns = builds.turns_taken();
     builds.hold(None);
+    // It takes its turn as the other ends, and is refused as it would plan.
+    until(10, "it planned, though spared", || {
+        writer.merges_refused() == 1
+    })
+    .await;
     until(30, "the merge never ended", || builds.under_way() == 0).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(builds.turns_taken(), turns, "it planned, though spared");
+    let segments = writer.partition().read(|state| state.segments().count());
+    assert_eq!(segments, 4, "it merged");
     drop(building);
 }
 

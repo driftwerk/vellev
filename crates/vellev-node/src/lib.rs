@@ -794,6 +794,54 @@ struct TenantWork {
     deadline: Arc<Mutex<Instant>>,
     /// Set once its full segments with no clustered index have been logged.
     said_unclustered: AtomicBool,
+    /// Since when sweeps have spared the tenant, if they do: set under the
+    /// node's lock, cleared by a use and by a sweep within the budget.
+    spared: Mutex<Option<Instant>>,
+    /// Has the maintenance task run a round, as one ends at a merge refused.
+    round_due: Arc<tokio::sync::Notify>,
+    /// The node's counts of spares ended.
+    spares: Arc<SpareCounts>,
+}
+
+/// See [`LetGoSpares`].
+#[derive(Debug, Default)]
+struct SpareCounts {
+    merge_ended: AtomicU64,
+    used: AtomicU64,
+    bound: AtomicU64,
+    line: AtomicU64,
+}
+
+impl TenantWork {
+    /// Note that a sweep spares the tenant, from now if not already.
+    fn spare(&self) {
+        self.spared
+            .lock()
+            .expect("spared lock")
+            .get_or_insert_with(Instant::now);
+    }
+
+    fn spared_since(&self) -> Option<Instant> {
+        *self.spared.lock().expect("spared lock")
+    }
+
+    /// End the tenant's spare, if it is spared, as it is used or the node is
+    /// within its budget: its merges may go on.
+    fn end_spare(&self) {
+        if self.spared.lock().expect("spared lock").take().is_none() {
+            return;
+        }
+        self.spares.used.fetch_add(1, Ordering::Relaxed);
+        self.writer.unspare_merges();
+        self.round_due.notify_one();
+    }
+
+    /// Count how the spare of a tenant taken out ended, if it was spared.
+    fn spare_taken(&self, how: impl Fn(&SpareCounts) -> &AtomicU64) {
+        if self.spared_since().is_some() {
+            how(&self.spares).fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What a tenant's tasks have done, to tell whether a flush or merge is due
@@ -1153,6 +1201,7 @@ impl Tenant {
 
     fn touch(&self) {
         *self.used.lock().expect("used lock") = Instant::now();
+        self.work.end_spare();
     }
 
     fn idle(&self) -> Duration {
@@ -1775,6 +1824,10 @@ impl TenantWork {
                 continue;
             }
             tried = Instant::now();
+            // A clean would hold a spared tenant past its merge.
+            if self.writer.merges_spared() {
+                continue;
+            }
             match self.cleaned(grace).await {
                 Ok(_) => self.rows_passed().await,
                 Err(error) => {
@@ -1801,11 +1854,12 @@ impl TenantWork {
         coordinator: &dyn Coordinator,
         default_window: Duration,
         grace: Duration,
-    ) -> Result<usize> {
+    ) -> Result<Option<usize>> {
         let window = restore_window(coordinator, &self.id, default_window).await?;
         coordinator.forget_history(&key(&self.id), window).await?;
         let grace = window.saturating_add(grace);
         let merges_ended = tokio::sync::Notify::new();
+        let refused = self.writer.merges_refused();
         let merged = async {
             let merged = self.merged().await;
             self.say_unclustered();
@@ -1823,7 +1877,14 @@ impl TenantWork {
         // nothing to fail on, and comes here as any other.
         if self.writer.is_closed() {
             merged?;
-            return Ok(0);
+            return Ok(Some(0));
+        }
+        // A merge refused as the tenant is spared ends the round, with no
+        // clean or rows pass to keep the tenant past its merge, and the
+        // round does not count as made.
+        if self.writer.merges_refused() != refused {
+            merged?;
+            return Ok(None);
         }
         // The round ends here if cleaning up was left for a later round:
         // the flush due goes first, and the rest is done then.
@@ -1831,10 +1892,10 @@ impl TenantWork {
         let cleaned = self.cleaned_unless(grace, &flush_due).await;
         merged?;
         let Some(deleted) = cleaned? else {
-            return Ok(0);
+            return Ok(Some(0));
         };
         self.rows_passed().await;
-        Ok(deleted)
+        Ok(Some(deleted))
     }
 
     /// A failure of the writer's, as its caller should see it, noting
@@ -2061,7 +2122,9 @@ enum Kind {
 /// with the hold.
 struct Going {
     tenant: Arc<Tenant>,
-    building: BuildingHeld,
+    /// `None` for one taken at the end of its spare with its lock busy,
+    /// which is not flushed.
+    building: Option<BuildingHeld>,
 }
 
 /// What a sweep took out of what the node holds, and what it chose and
@@ -2080,6 +2143,8 @@ struct Taken {
     /// How many were taken out for being idle, and for the budget.
     idle: u64,
     for_budget: u64,
+    /// [`Settings::spared_at_most`].
+    spared_at_most: Duration,
 }
 
 impl Taken {
@@ -2087,10 +2152,12 @@ impl Taken {
     /// the node and this sweep has it, nor is opening it, its building lock
     /// is free, no merge of its has planned and no rows pass of its holds
     /// its segments; else keep it, for a later sweep to look at, as a sweep
-    /// waits on no lock of a tenant's. A tenant taken has no merge or rows
-    /// pass begin on it from then on, and the merge queued for a turn is
-    /// stopped and counted here. Counted as taken out for the budget, or
-    /// for being idle.
+    /// waits on no lock of a tenant's. A tenant kept that nothing else holds
+    /// is spared if its merge has planned or its building lock is busy, and
+    /// one spared for [`Settings::spared_at_most`] is taken whatever it is
+    /// at. A tenant taken has no merge or rows pass begin on it from then on,
+    /// and the merge queued for a turn is stopped and counted here. Counted
+    /// as taken out for the budget, or for being idle.
     fn take(&mut self, open: &mut Open, held: &Held, for_budget: bool) {
         if !self.taken(open, held, for_budget) {
             return;
@@ -2111,6 +2178,23 @@ impl Taken {
                     .is_some_and(|now| Arc::ptr_eq(now, opening));
                 let unheld = Arc::strong_count(opening) == 2 && Arc::strong_count(tenant) == 2;
                 let free_of_others = same && unheld;
+                let spared_out = free_of_others
+                    && (tenant.work.spared_since())
+                        .is_some_and(|since| since.elapsed() >= self.spared_at_most);
+                if spared_out {
+                    let building = tenant.work.writer.building_if_free();
+                    // Stopped at the take, not when the hold is lost, so that
+                    // it does not run on while this waits to flush.
+                    if tenant.work.writer.close_merges() {
+                        tenant.work.hold.stops.count(Lost::LetGo);
+                    }
+                    tenant.work.spare_taken(|spares| &spares.bound);
+                    open.tenants.remove(&held.id);
+                    let tenant = tenant.clone();
+                    self.going.push(Going { tenant, building });
+                    self.freed += held.size;
+                    return true;
+                }
                 // The lock before what is asked of the merges, so that a
                 // tenant whose lock is busy is kept and no merge is stopped
                 // for nothing. The mark and the stop are ordered by the
@@ -2126,14 +2210,24 @@ impl Taken {
                             if stopped {
                                 tenant.work.hold.stops.count(Lost::LetGo);
                             }
+                            tenant.work.spare_taken(|spares| &spares.merge_ended);
                             open.tenants.remove(&held.id);
                             let tenant = tenant.clone();
+                            let building = Some(building);
                             self.going.push(Going { tenant, building });
                             self.freed += held.size;
                             return true;
                         }
-                        MergesEnded::Planned | MergesEnded::RowsPassing => worked_on = true,
+                        MergesEnded::Planned => {
+                            tenant.work.spare();
+                            worked_on = true;
+                        }
+                        // A pass is short, and no merge of it has planned.
+                        MergesEnded::RowsPassing => worked_on = true,
                     }
+                } else if free_of_others {
+                    tenant.work.writer.spare_merges();
+                    tenant.work.spare();
                 }
                 if same {
                     let why = match free_of_others && !worked_on {
@@ -2143,7 +2237,6 @@ impl Taken {
                     self.kept_by.count(why);
                     self.kept.push(Kept {
                         tenant: tenant.clone(),
-                        size: held.size,
                         why,
                         for_budget,
                     });
@@ -2200,7 +2293,6 @@ impl KeptSpell {
 /// whether it was chosen for the budget.
 struct Kept {
     tenant: Arc<Tenant>,
-    size: usize,
     why: KeptFor,
     for_budget: bool,
 }
@@ -2288,6 +2380,7 @@ struct Inner {
     /// How many merges sweeps have stopped so that a tenant over the
     /// budget could be let go.
     stopped_for_budget: AtomicU64,
+    spares: Arc<SpareCounts>,
     /// How many merges losing a hold on a tenant has stopped.
     merges_stopped: Arc<StopCounts>,
     leases: Arc<LeaseCounts>,
@@ -2638,6 +2731,7 @@ impl Node {
             kept_by_sweeps: Mutex::default(),
             kept_since: Mutex::default(),
             stopped_for_budget: AtomicU64::new(0),
+            spares: Arc::default(),
             merges_stopped: Arc::default(),
             leases: Arc::default(),
             let_go_idle: AtomicU64::new(0),
@@ -2881,12 +2975,19 @@ impl Node {
 
     /// How tenants spared by sweeps have fared.
     pub fn let_go_spares(&self) -> LetGoSpares {
-        LetGoSpares::default()
+        let spares = &self.0.spares;
+        let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        LetGoSpares {
+            merge_ended: read(&spares.merge_ended),
+            used: read(&spares.used),
+            bound: read(&spares.bound),
+            line: read(&spares.line),
+        }
     }
 
     /// About how many bytes the tenants spared by sweeps hold.
     pub fn tenants_spared_bytes(&self) -> usize {
-        0
+        self.0.spared_bytes()
     }
 
     /// The merges this node builds, as memory goes.
@@ -3369,12 +3470,13 @@ impl Inner {
     /// end: what is left unflushed is in the log, and a lease not given up
     /// runs out.
     ///
-    /// Over the budget, a tenant chosen that something else holds, as a
-    /// request does, or that has a merge planned, has its merge
-    /// stopped, and is let go at a later round, once its build has ended
-    /// and nothing else holds it. What a stopped merge was reckoned to hold
-    /// counts against the budget until its work has ended (merge note,
-    /// §7.7).
+    /// Over the budget, a tenant chosen whose merge has planned, or whose
+    /// building lock is busy, is spared: kept, with no further merge, until
+    /// the merge has ended, and at most [`Settings::spared_at_most`], past
+    /// which it is taken whatever it is at (node memory note, §2.7). Its
+    /// next use, or a sweep within the budget, ends the spare. No merge is
+    /// stopped for the budget. What a store keeps of an abandoned merge
+    /// counts against it.
     async fn sweep(&self) {
         self.sweeps_begun.fetch_add(1, Ordering::Relaxed);
         *self.last_swept.lock().expect("last swept lock") = Some(Instant::now());
@@ -3384,8 +3486,16 @@ impl Inner {
             ..Census::of(&held)
         };
         let (idle, recent) = (self.settings.tenant_idle, RESIDENT_AT_LEAST);
-        let draining = self.merge_builds.draining();
-        let total = held.iter().map(|held| held.size).sum::<usize>() + draining;
+        let abandoned = self.merge_builds.abandoned();
+        let total = held.iter().map(|held| held.size).sum::<usize>() + abandoned;
+        // Within the budget, no tenant in use need be spared any longer.
+        if self.settings.memory.is_none_or(|budget| total <= budget) {
+            for held in held.iter().filter(|held| held.unused < idle) {
+                if let Kind::Writer(_, tenant) = &held.kind {
+                    tenant.work.end_spare();
+                }
+            }
+        }
         let mut idle: Vec<&Held> = held
             .iter()
             .filter(|held| matches!(held.kind, Kind::Writer(..)) && held.unused >= idle)
@@ -3422,26 +3532,11 @@ impl Inner {
             // is held still.
             let left = total - taken.freed;
             if left > budget {
-                // Still over with all that could go taken out: the merges of
-                // tenants chosen that something else holds are stopped, the
-                // least recently used first, as many as cover what is over,
-                // so that each can be let go at a later round. None is
-                // stopped while letting others go is enough.
-                let mut over = left - budget;
-                for Kept { tenant, size, .. } in &taken.kept {
-                    if over == 0 {
-                        break;
-                    }
-                    tracing::debug!(tenant = %tenant.id(), "over the memory budget: a merge is stopped so that the tenant can be let go");
-                    if tenant.work.writer.stop_merges_counted() {
-                        self.stopped_for_budget.fetch_add(1, Ordering::Relaxed);
-                    }
-                    over = over.saturating_sub(*size);
-                }
                 tracing::warn!(
                     budget,
                     held = left,
-                    draining,
+                    abandoned,
+                    spared = self.spared_bytes(),
                     "over the memory budget with nothing more that can be let go now"
                 );
             }
@@ -3476,20 +3571,27 @@ impl Inner {
             mut building,
         } = going;
         let work = &tenant.work;
-        match work.flush_to_let_go(&mut building, flushes, deadline).await {
-            Ok(LetGoFlush::Done) => {}
-            Ok(LetGoFlush::Superseded) => {
-                tracing::info!(tenant = %tenant.id(), "flush before letting go not made: the hold on the tenant was lost");
-            }
-            Ok(flush) => {
-                if let Some(why) = flush.skipped_because() {
-                    self.let_go_flushes_skipped.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(tenant = %tenant.id(), "{why}");
+        match building.as_mut() {
+            Some(building) => match work.flush_to_let_go(building, flushes, deadline).await {
+                Ok(LetGoFlush::Done) => {}
+                Ok(LetGoFlush::Superseded) => {
+                    tracing::info!(tenant = %tenant.id(), "flush before letting go not made: the hold on the tenant was lost");
                 }
+                Ok(flush) => {
+                    if let Some(why) = flush.skipped_because() {
+                        self.let_go_flushes_skipped.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(tenant = %tenant.id(), "{why}");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(tenant = %tenant.id(), %error, "flush before letting go failed");
+                }
+            },
+            None if work.read(State::unflushed) > 0 => {
+                self.let_go_flushes_skipped.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(tenant = %tenant.id(), "no flush before letting go: the building lock is busy");
             }
-            Err(error) => {
-                tracing::warn!(tenant = %tenant.id(), %error, "flush before letting go failed");
-            }
+            None => {}
         }
         releases.flush_ended();
         work.hold.lose(Lost::LetGo);
@@ -3572,6 +3674,15 @@ impl Inner {
             tokio::time::sleep_until(last + SWEEPS_SPACED).await;
         }
         tokio::task::yield_now().await;
+    }
+
+    /// See [`Node::tenants_spared_bytes`].
+    fn spared_bytes(&self) -> usize {
+        (self.opened().tenants.values())
+            .filter_map(|opening| opening.get())
+            .filter(|tenant| tenant.work.spared_since().is_some())
+            .map(|tenant| tenant.figures().resident)
+            .sum()
     }
 
     /// What the tenants and copies held take, read under the node's lock
@@ -3675,7 +3786,10 @@ impl Inner {
     /// first.
     fn taken_out(&self, idle: &[&Held], older: &[&Held], total: usize) -> Taken {
         let mut open = self.opened();
-        let mut taken = Taken::default();
+        let mut taken = Taken {
+            spared_at_most: self.settings.spared_at_most,
+            ..Taken::default()
+        };
         for held in idle {
             taken.take(&mut open, held, false);
         }
@@ -3808,6 +3922,7 @@ impl Inner {
         let (flushes, wanted) = mpsc::channel(1);
         let commits = GroupCommitter::spawn(writer.clone(), *group, *queue);
         hold.opened(&writer, &commits);
+        let flushed = Arc::new(tokio::sync::Notify::new());
         let work = Arc::new(TenantWork {
             id: tenant.clone(),
             writer,
@@ -3818,12 +3933,14 @@ impl Inner {
             cleaned_at: Mutex::new(Instant::now()),
             backoff: Mutex::new((0, None)),
             said_unclustered: AtomicBool::new(false),
+            spared: Mutex::new(None),
+            round_due: flushed.clone(),
+            spares: self.spares.clone(),
             flushing: self.flushing.clone(),
             settling: Settling::default(),
             hold,
             deadline,
         });
-        let flushed = Arc::new(tokio::sync::Notify::new());
         self.flushing(&work, wanted, flushed.clone());
         self.maintaining(&work, flushed);
         Ok(Arc::new(Tenant {
@@ -3973,7 +4090,8 @@ impl Inner {
                 let through = work.settling.flushed.load(Ordering::SeqCst);
                 let maintained = work.maintained(coordinator.as_ref(), restore_window, grace);
                 match maintained.await {
-                    Ok(deleted) => {
+                    Ok(None) => {}
+                    Ok(Some(deleted)) => {
                         work.settling
                             .maintained
                             .fetch_max(through, Ordering::SeqCst);

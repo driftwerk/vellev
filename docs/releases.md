@@ -524,6 +524,15 @@ A node of an earlier release does not know the flag and exits with status
   once a restore is under way, allowance or none; should the restore fail,
   its segments are merged again.
   `vellev_merge_cap_short` and `vellev_segments_full_unclustered` are new.
+- **A merge keeps its tenant.** A node over its memory budget no longer
+  stops a merge to let its tenant go: a tenant whose merge has planned is
+  kept, begins no further merge, and is let go once the merge ends, or
+  after 15 minutes. A use of the tenant ends that. Its memory then counts
+  above the budget for as long as the merge runs, so keep the hard line
+  below. What a stopped merge still holds no longer counts against the
+  budget; what a store keeps of an abandoned one does.
+  `vellev_merges_stopped_for_budget_total` stays at 0.
+  `vellev_let_go_spares_total` and `vellev_tenants_spared_bytes` are new.
 - **Merges are stopped at a hard line on measured memory.** A node whose
   cgroup has a `memory.max` watches its anonymous memory, and at
   `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),
