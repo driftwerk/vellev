@@ -12,11 +12,11 @@ use vellev_core::{NodeId, Partition, RequestId, TenantId};
 
 use super::{
     base_decision, checked_hold, checked_note, checked_ship_base, checked_ttl, checked_window,
-    hold_decision, past_shipped, same_incarnation, Acquired, Adoption, Cleaned, ClusterId, Commit,
-    Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten, Generation, Identity,
-    Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, OlderNode, PartitionKey, Point,
-    PurgeClaim, Purges, Removed, Restore, RestorePoint, Restored, Result, Ship, ShipBase,
-    ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
+    hold_decision, past_shipped, same_incarnation, Acquired, Adoption, BackupAges, Cleaned,
+    ClusterId, Commit, Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten, Generation,
+    Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, OlderNode,
+    PartitionKey, Point, PurgeClaim, Purges, Removed, Restore, RestorePoint, Restored, Result,
+    Ship, ShipBase, ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
 };
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -2044,6 +2044,48 @@ impl Coordinator for PostgresCoordinator {
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected())
+    }
+
+    async fn backup_ages(&self, worst: usize, overdue_over: Duration) -> Result<BackupAges> {
+        // How long each tenant that holds data has gone without a backup,
+        // as of its partition that has gone longest: from its last backup,
+        // or from its first commit still kept if it has had none.
+        const AGES: &str = "WITH tenants AS (
+                SELECT p.tenant,
+                       min(COALESCE(p.backed_up_at,
+                                    (SELECT min(c.committed_at) FROM vellev.commits c
+                                     WHERE c.tenant = p.tenant AND c.partition = p.partition),
+                                    to_timestamp(0))) AS since
+                FROM vellev.partitions p
+                WHERE p.manifest IS NOT NULL
+                GROUP BY p.tenant),
+            ages AS (
+                SELECT tenant, GREATEST(EXTRACT(EPOCH FROM now() - since), 0)::float8 AS age
+                FROM tenants)";
+        let (tenants, overdue): (i64, i64) = sqlx::query_as(&format!(
+            "{AGES} SELECT count(*), count(*) FILTER (WHERE age > $1) FROM ages"
+        ))
+        .bind(overdue_over.as_secs_f64())
+        .fetch_one(&self.pool)
+        .await?;
+        let worst: Vec<(String, f64)> = sqlx::query_as(&format!(
+            "{AGES} SELECT tenant, age FROM ages ORDER BY age DESC, tenant LIMIT $1"
+        ))
+        .bind(i64::try_from(worst).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(BackupAges {
+            tenants: tenants as u64,
+            overdue: overdue as u64,
+            worst: worst
+                .into_iter()
+                .map(|(tenant, age)| {
+                    let tenant =
+                        TenantId::new(tenant).map_err(|error| invariant(error.to_string()))?;
+                    Ok((tenant, Duration::from_secs_f64(age)))
+                })
+                .collect::<Result<_>>()?,
+        })
     }
 
     async fn purges(&self, due: Duration, lately: Duration) -> Result<Purges> {

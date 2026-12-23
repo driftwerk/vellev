@@ -25,6 +25,8 @@ const TTL: Duration = Duration::from_secs(30);
 trait Harness: Send + Sync {
     fn coordinator(&self) -> &dyn Coordinator;
     async fn pass(&self, key: &PartitionKey, duration: Duration);
+    /// Time passes for every partition there is.
+    async fn pass_all(&self, duration: Duration);
 }
 
 struct Memory {
@@ -49,6 +51,9 @@ impl Harness for Memory {
         &self.coordinator
     }
     async fn pass(&self, _: &PartitionKey, duration: Duration) {
+        self.clock.advance(duration);
+    }
+    async fn pass_all(&self, duration: Duration) {
         self.clock.advance(duration);
     }
 }
@@ -142,6 +147,26 @@ impl Harness for Pg {
     fn coordinator(&self) -> &dyn Coordinator {
         &self.coordinator
     }
+    async fn pass_all(&self, duration: Duration) {
+        sqlx::query(
+            "UPDATE vellev.partitions
+             SET lease_expires_at = lease_expires_at - make_interval(secs => $1),
+                 backup_claimed_until = backup_claimed_until - make_interval(secs => $1),
+                 backed_up_at = backed_up_at - make_interval(secs => $1)",
+        )
+        .bind(duration.as_secs_f64())
+        .execute(&self.pool)
+        .await
+        .expect("rewind lease and backups");
+        sqlx::query(
+            "UPDATE vellev.commits SET committed_at = committed_at - make_interval(secs => $1)",
+        )
+        .bind(duration.as_secs_f64())
+        .execute(&self.pool)
+        .await
+        .expect("rewind commits");
+    }
+
     async fn pass(&self, key: &PartitionKey, duration: Duration) {
         sqlx::query(
             "UPDATE vellev.partitions
@@ -1922,6 +1947,102 @@ async fn one_node_at_a_time_backs_a_tenant_up_and_only_when_due(h: &dyn Harness)
         None,
         "no such tenant"
     );
+}
+
+/// Back `key`'s tenant up, as a node that did would.
+async fn backed_up(h: &dyn Harness, key: &PartitionKey) {
+    let claim = claimed(h.coordinator(), &key.tenant, None).await;
+    let claim = claim.expect("not held");
+    h.coordinator()
+        .release_backup(&key.tenant, claim, true)
+        .await
+        .unwrap();
+}
+
+/// A tenant with something committed.
+async fn written(h: &dyn Harness) -> PartitionKey {
+    let key = registered(h).await;
+    let (held, _) = lease(h, &key, &node("writer")).await;
+    h.coordinator()
+        .commit(&held, commit(1, "m1"))
+        .await
+        .unwrap();
+    h.coordinator().release(&held).await.unwrap();
+    key
+}
+
+/// Within a minute above `age`: the clock of a database moves on while a
+/// test runs.
+fn about(age: Duration, expected: Duration) -> bool {
+    age >= expected && age < expected + Duration::from_secs(60)
+}
+
+async fn backup_ages_count_every_tenant_and_name_the_longest_without_first(h: &dyn Harness) {
+    let c = h.coordinator();
+    let empty = registered(h).await;
+    assert_eq!(
+        c.backup_ages(5, HOUR).await.unwrap(),
+        Default::default(),
+        "a tenant that never committed holds nothing to back up"
+    );
+    let (a, b, d) = (written(h).await, written(h).await, written(h).await);
+    h.pass_all(HOUR).await;
+    backed_up(h, &a).await;
+    h.pass_all(HOUR).await;
+    backed_up(h, &d).await;
+    h.pass_all(HOUR / 2).await;
+    // a was backed up 1.5 hours ago, d half an hour ago, and b never, its
+    // first commit being 2.5 hours ago.
+    let ages = c.backup_ages(2, HOUR).await.unwrap();
+    assert_eq!((ages.tenants, ages.overdue), (3, 2), "{ages:?}");
+    let names: Vec<_> = ages.worst.iter().map(|(t, _)| t.clone()).collect();
+    assert_eq!(names, [b.tenant.clone(), a.tenant.clone()], "{ages:?}");
+    assert!(about(ages.worst[0].1, 5 * HOUR / 2), "{ages:?}");
+    assert!(about(ages.worst[1].1, 3 * HOUR / 2), "{ages:?}");
+
+    let all = c.backup_ages(0, HOUR).await.unwrap();
+    assert_eq!((all.tenants, all.overdue, all.worst.len()), (3, 2, 0));
+    let wide = c.backup_ages(9, 2 * HOUR).await.unwrap();
+    assert_eq!((wide.tenants, wide.overdue, wide.worst.len()), (3, 1, 3));
+    assert!(about(wide.worst[2].1, HOUR / 2), "{wide:?}");
+    assert_eq!(c.backup_ages(9, 3 * HOUR).await.unwrap().overdue, 0);
+
+    c.remove(&b).await.unwrap();
+    c.remove(&empty).await.unwrap();
+    let after = c.backup_ages(9, HOUR).await.unwrap();
+    assert_eq!((after.tenants, after.overdue), (2, 1), "{after:?}");
+}
+
+async fn a_tenant_just_written_is_not_overdue_and_one_backed_up_just_now_is_not(h: &dyn Harness) {
+    let c = h.coordinator();
+    let fresh = written(h).await;
+    let ages = c.backup_ages(5, HOUR).await.unwrap();
+    assert_eq!((ages.tenants, ages.overdue), (1, 0), "{ages:?}");
+    h.pass_all(3 * HOUR).await;
+    assert_eq!(c.backup_ages(5, HOUR).await.unwrap().overdue, 1);
+    backed_up(h, &fresh).await;
+    let ages = c.backup_ages(5, HOUR).await.unwrap();
+    assert_eq!((ages.tenants, ages.overdue), (1, 0), "{ages:?}");
+    assert!(ages.worst[0].1 < Duration::from_secs(60), "{ages:?}");
+}
+
+async fn a_tenant_of_many_partitions_is_aged_as_its_least_recently_backed_up(h: &dyn Harness) {
+    let c = h.coordinator();
+    let first = written(h).await;
+    backed_up(h, &first).await;
+    h.pass_all(2 * HOUR).await;
+    // A partition made since, which has never been backed up.
+    let second = beside(&first, 1);
+    c.register(&second).await.unwrap();
+    let (held, _) = lease(h, &second, &node("writer")).await;
+    c.commit(&held, commit(1, "m1")).await.unwrap();
+    let ages = c.backup_ages(5, HOUR).await.unwrap();
+    assert_eq!(
+        (ages.tenants, ages.overdue),
+        (1, 1),
+        "counted once, as its oldest: {ages:?}"
+    );
+    assert!(about(ages.worst[0].1, 2 * HOUR), "{ages:?}");
 }
 
 async fn a_claim_asked_for_again_is_still_held_and_only_its_holder_renews_it(h: &dyn Harness) {
@@ -3706,6 +3827,9 @@ conformance! {
     restores_a_day_old_are_forgotten_whether_or_not_their_partition_is_kept_up,
     a_tenant_keeps_its_own_restore_window_until_told_otherwise,
     one_node_at_a_time_backs_a_tenant_up_and_only_when_due,
+    backup_ages_count_every_tenant_and_name_the_longest_without_first,
+    a_tenant_just_written_is_not_overdue_and_one_backed_up_just_now_is_not,
+    a_tenant_of_many_partitions_is_aged_as_its_least_recently_backed_up,
     a_claim_asked_for_again_is_still_held_and_only_its_holder_renews_it,
     a_removed_tenant_is_purged_before_it_is_made_again,
     a_purge_done_is_taken_up_again_only_while_its_tenant_is_not_made_again,
@@ -4347,6 +4471,9 @@ async fn a_bounded_coordinator_answers_what_cleans_record_as_the_one_it_wraps() 
         }
         async fn pass(&self, key: &PartitionKey, duration: Duration) {
             self.memory.pass(key, duration).await;
+        }
+        async fn pass_all(&self, duration: Duration) {
+            self.memory.pass_all(duration).await;
         }
     }
     let memory = Memory::new();
@@ -5424,6 +5551,9 @@ async fn a_bounded_coordinator_answers_shipping_as_the_one_it_wraps() {
         async fn pass(&self, key: &PartitionKey, duration: Duration) {
             self.memory.pass(key, duration).await;
         }
+        async fn pass_all(&self, duration: Duration) {
+            self.memory.pass_all(duration).await;
+        }
     }
     let memory = Memory::new();
     let inner = Arc::new(MemoryCoordinator::new(memory.clock.clone()));
@@ -5637,6 +5767,9 @@ async fn a_bounded_coordinator_answers_what_a_shipper_reads_as_the_one_it_wraps(
         }
         async fn pass(&self, key: &PartitionKey, duration: Duration) {
             self.memory.pass(key, duration).await;
+        }
+        async fn pass_all(&self, duration: Duration) {
+            self.memory.pass_all(duration).await;
         }
     }
     let memory = Memory::new();
