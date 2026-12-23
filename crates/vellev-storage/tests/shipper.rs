@@ -1820,9 +1820,12 @@ async fn a_shipper_checks_what_is_past_the_committed_position_once_a_run_and_nev
     let counted = Counted::over(a_backup());
     let backup: Arc<dyn Blobs> = counted.clone();
     let shipper = shipper_of(&cluster, &backup);
-    // Its first batch of the run checks, and its next do not.
+    // Its first batch of the run checks, and its next do not. The first
+    // link of a run also asks the store whether there is a link below it,
+    // to declare the positions between as lost if there are (DW-1031): a
+    // run with none below asks once. Only the first link of a run does.
     ship(&shipper, &cluster, 1).await;
-    assert_eq!(counted.listed(), 1);
+    assert_eq!(counted.listed(), 2);
     let committed = cluster.committed().await.log_position;
     let shipped = ship(&shipper, &cluster, 100).await;
     assert_eq!(
@@ -1848,11 +1851,421 @@ async fn a_shipper_checks_what_is_past_the_committed_position_once_a_run_and_nev
         .await
         .unwrap();
     ship(&shipper, &cluster, 100).await;
-    assert_eq!(counted.listed(), 1);
-    // And so is a run another shipper takes over, as on a handover.
+    // The check, and the asks that find the newest link below the new base:
+    // one for whether there is any, and one more here for the one position
+    // between it and the base. They grow with the positions between, and
+    // are asked once, for the run's first link.
+    assert_eq!(counted.listed(), 3);
+    // And so is a run another shipper takes over, as on a handover: it
+    // resumes after a link shipped and asks nothing about below.
     let taken_over = shipper_of(&cluster, &backup);
     ship(&taken_over, &cluster, 100).await;
     assert_eq!(counted.listed(), 1);
+}
+
+/// A backup store whose `n`th request to list from a key (counting from
+/// zero, over its life) is refused as `refusal` says, and every other is
+/// answered: the first of a run's batch is the check past the committed
+/// position, the second the ask that finds what is below.
+#[derive(Debug)]
+struct ListRefused {
+    inner: Arc<dyn Blobs>,
+    asked: AtomicUsize,
+    nth: usize,
+    not_listed: bool,
+}
+
+#[async_trait]
+impl Blobs for ListRefused {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn put_new(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<Created> {
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.inner.put_parts(key, parts).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == self.nth {
+            return Err(match self.not_listed {
+                true => StorageError::NotListed {
+                    prefix: prefix.into(),
+                    reason: "this store does not list from a key".into(),
+                },
+                false => StorageError::Blob {
+                    key: prefix.into(),
+                    source: "the listing failed".into(),
+                },
+            });
+        }
+        self.inner.list_from(prefix, after, limit).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// A run shipped to the last commit and then based again two commits on,
+/// over those two, whose links are not made: positions 6 and 7 lie between
+/// the last link and the new base at 8. Returns the store, the links
+/// before, and the new base's position.
+async fn a_run_started_again_over_two_positions(
+    cluster: &Cluster,
+    writer: &Writer,
+) -> (Arc<dyn Blobs>, LogPosition, LogPosition) {
+    let base = begun(cluster).await;
+    let inner = a_backup();
+    let shipper = shipper_of(cluster, &inner);
+    ship(&shipper, cluster, 100).await;
+    let shipped = cluster.committed().await.log_position;
+    assert_eq!(shipped, LogPosition(5));
+    assert!(base.position < shipped);
+    writer.commit(vec![upsert("notes", 7, 7)]).await.unwrap();
+    writer.commit(vec![upsert("notes", 8, 8)]).await.unwrap();
+    writer.flush().await.unwrap();
+    let now = cluster.committed().await.incarnation;
+    let (at, checkpoint) = newest_checkpoint(cluster).await;
+    assert_eq!(at, LogPosition(8));
+    let raised = ShipBase {
+        position: at,
+        checkpoint,
+        checkpoint_at: at,
+    };
+    cluster
+        .coordinator
+        .record_base(&cluster.key, now, &raised)
+        .await
+        .unwrap();
+    (inner, shipped, at)
+}
+
+#[tokio::test]
+async fn a_run_started_again_declares_the_positions_between_and_a_failed_ask_is_retried_not_read_as_none(
+) {
+    let (cluster, writer) = written().await;
+    let (inner, shipped, at) = a_run_started_again_over_two_positions(&cluster, &writer).await;
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper_of(&cluster, &inner).timeline(now);
+    // The ask for what is below fails: the batch is an error, nothing is
+    // linked at the base, the run is not stalled, and no link is made
+    // without the gap it must declare.
+    let refusing = Arc::new(ListRefused {
+        inner: inner.clone(),
+        asked: AtomicUsize::new(0),
+        nth: 1,
+        not_listed: false,
+    });
+    let backup: Arc<dyn Blobs> = refusing.clone();
+    let shipper = shipper_of(&cluster, &backup);
+    assert!(shipper.ship_batch(now, 100).await.is_err());
+    assert!(inner.get(&timeline.link(at)).await.is_err(), "no link made");
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(shipping.stalled, None);
+    // Asked again, it is answered, and the link declares what lies between.
+    let batch = shipper.ship_batch(now, 100).await.unwrap();
+    assert!(
+        matches!(batch, Batch::Shipped { stalled: None, .. }),
+        "{batch:?}"
+    );
+    let made = links(&inner, &timeline).await;
+    let first = &made[&at].header;
+    assert_eq!(first.before, None);
+    assert_eq!(first.gap, Some(link::Gap { after: shipped }));
+    assert_eq!(
+        first.gap.unwrap().lost(at),
+        Some((LogPosition(6), LogPosition(7)))
+    );
+    // Links above it declare nothing; those below are as they were.
+    assert!(made
+        .range(..=shipped)
+        .all(|(_, link)| link.header.gap.is_none()));
+}
+
+#[tokio::test]
+async fn a_store_that_cannot_say_what_is_below_stops_this_node_and_no_link_is_made_without_the_gap()
+{
+    let (cluster, writer) = written().await;
+    let (inner, _shipped, at) = a_run_started_again_over_two_positions(&cluster, &writer).await;
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper_of(&cluster, &inner).timeline(now);
+    let backup: Arc<dyn Blobs> = Arc::new(ListRefused {
+        inner: inner.clone(),
+        asked: AtomicUsize::new(0),
+        nth: 1,
+        not_listed: true,
+    });
+    let shipper = shipper_of(&cluster, &backup);
+    match shipper.ship_batch(now, 100).await.unwrap() {
+        Batch::Stopped {
+            through: None,
+            why: Stall::NotListed { .. },
+        } => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(inner.get(&timeline.link(at)).await.is_err(), "no link made");
+    // This node's verdict, not the run's.
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(shipping.stalled, None);
+}
+
+#[tokio::test]
+async fn a_run_with_no_link_below_it_declares_no_gap_and_is_version_1() {
+    let (cluster, _writer) = written().await;
+    begun(&cluster).await;
+    let backup = a_backup();
+    let shipper = shipper_of(&cluster, &backup);
+    ship(&shipper, &cluster, 100).await;
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper.timeline(now);
+    let made = links(&backup, &timeline).await;
+    assert!(!made.is_empty());
+    assert!(made.values().all(|link| link.header.gap.is_none()));
+    for position in made.keys() {
+        let bytes = backup.get(&timeline.link(*position)).await.unwrap();
+        assert_eq!(bytes[4..6], 1u16.to_le_bytes(), "{position:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_newest_link_below_a_position_is_found_among_strays_pages_and_gaps() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let shipper = shipper_of(&cluster, &backup);
+    let timeline = shipper.timeline(cluster.committed().await.incarnation);
+    let put = |at: u64| {
+        let (backup, key) = (backup.clone(), timeline.link(LogPosition(at)));
+        async move { backup.put(&key, Bytes::from_static(b"link")).await.unwrap() }
+    };
+    let below = |at: u64| shipper.newest_link_below(&timeline, LogPosition(at));
+    assert_eq!(below(100).await.unwrap(), None, "no link at all");
+    for at in [1, 2, 3, 17, 18, 40, 41, 200] {
+        put(at).await;
+    }
+    // Files among the links that are not a link's key: more than a page of
+    // them between 41 and 200, and one before the first.
+    let links = format!("{}links/", timeline.prefix());
+    for stray in 0..40 {
+        let key = format!("{links}{:020}.tmp{stray}", 100 + stray);
+        backup.put(&key, Bytes::from_static(b"x")).await.unwrap();
+    }
+    backup
+        .put(&format!("{links}README"), Bytes::from_static(b"x"))
+        .await
+        .unwrap();
+    for (position, newest) in [
+        (201, Some(200)),
+        (200, Some(41)),
+        (100, Some(41)),
+        (42, Some(41)),
+        (41, Some(40)),
+        (40, Some(18)),
+        (18, Some(17)),
+        (17, Some(3)),
+        (4, Some(3)),
+        (3, Some(2)),
+        (2, Some(1)),
+        (1, None),
+        (0, None),
+    ] {
+        assert_eq!(
+            below(position).await.unwrap(),
+            newest.map(LogPosition),
+            "below {position}"
+        );
+    }
+}
+
+/// A store that lists as one on local disk does: the files after a key, any
+/// `limit` of them, in no order (here the worst: the greatest, greatest
+/// first).
+#[derive(Debug)]
+struct Unordered(Arc<dyn Blobs>);
+
+#[async_trait]
+impl Blobs for Unordered {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.0.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        let mut all = self.0.list_from(prefix, after, usize::MAX).await?;
+        all.reverse();
+        all.truncate(limit);
+        Ok(all)
+    }
+    fn lists_from_in_key_order(&self) -> bool {
+        false
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.0.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn the_newest_link_below_a_position_is_found_on_a_store_that_lists_in_no_order() {
+    let (cluster, _writer) = written().await;
+    let inner = a_backup();
+    let unordered: Arc<dyn Blobs> = Arc::new(Unordered(inner.clone()));
+    let shipper = shipper_of(&cluster, &unordered);
+    let timeline = shipper.timeline(cluster.committed().await.incarnation);
+    // More links than a page, so that a page of any of them is not the least.
+    for at in [1, 2, 3].into_iter().chain(20..=60).chain([200]) {
+        inner
+            .put(&timeline.link(LogPosition(at)), Bytes::from_static(b"link"))
+            .await
+            .unwrap();
+    }
+    for (position, newest) in [
+        (201, Some(200)),
+        (100, Some(60)),
+        (41, Some(40)),
+        (21, Some(20)),
+        (20, Some(3)),
+        (4, Some(3)),
+        (2, Some(1)),
+        (1, None),
+    ] {
+        assert_eq!(
+            shipper
+                .newest_link_below(&timeline, LogPosition(position))
+                .await
+                .unwrap(),
+            newest.map(LogPosition),
+            "below {position}"
+        );
+    }
+}
+
+/// A backup store that deletes `victim` just before its `nth` request to
+/// list from a key: a link gone between two asks.
+#[derive(Debug)]
+struct Vanishing {
+    inner: Arc<dyn Blobs>,
+    asked: AtomicUsize,
+    nth: usize,
+    victim: String,
+}
+
+#[async_trait]
+impl Blobs for Vanishing {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == self.nth {
+            self.inner.delete(&self.victim).await?;
+        }
+        self.inner.list_from(prefix, after, limit).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn links_that_change_while_the_newest_below_is_looked_for_are_an_error_not_an_answer() {
+    let (cluster, _writer) = written().await;
+    let inner = a_backup();
+    let timeline = shipper_of(&cluster, &inner).timeline(cluster.committed().await.incarnation);
+    for at in [1, 8] {
+        inner
+            .put(&timeline.link(LogPosition(at)), Bytes::from_static(b"link"))
+            .await
+            .unwrap();
+    }
+    // Looking below 10: 1 is the first; the link at 8 is seen by the third
+    // ask and gone by the fourth.
+    let vanishing: Arc<dyn Blobs> = Arc::new(Vanishing {
+        inner: inner.clone(),
+        asked: AtomicUsize::new(0),
+        nth: 3,
+        victim: timeline.link(LogPosition(8)),
+    });
+    let shipper = shipper_of(&cluster, &vanishing);
+    let looked = shipper.newest_link_below(&timeline, LogPosition(10)).await;
+    assert!(
+        matches!(&looked, Err(StorageError::Blob { .. })),
+        "{looked:?}"
+    );
+    // Asked again with the links as they are, it is answered.
+    let looked = shipper.newest_link_below(&timeline, LogPosition(10)).await;
+    assert_eq!(looked.unwrap(), Some(LogPosition(1)));
+}
+
+#[tokio::test]
+async fn a_stall_names_a_lost_head_only_where_a_log_or_a_checkpoint_is_what_is_missing() {
+    let (cluster, _writer) = written().await;
+    let base = begun(&cluster).await;
+    let shipper = shipper_of(&cluster, &a_backup());
+    let said = |key: &str| format!("{key} is committed and not in the primary store");
+    let checkpoint = base.checkpoint.0.clone();
+    let after = rows_after(&cluster, &base).await;
+    let log = after[0].head.0.clone();
+    assert_eq!(
+        shipper.missing_head_in(&said(&checkpoint)),
+        Some(base.checkpoint_at)
+    );
+    assert_eq!(
+        shipper.missing_head_in(&said(&log)),
+        Some(after[0].position)
+    );
+    // A file a checkpoint needs is missing for other reasons.
+    let segment = checkpoint
+        .replace("/manifest/", "/segment/")
+        .replace(".manifest", ".segment");
+    assert_eq!(shipper.missing_head_in(&said(&segment)), None);
+    let vectors = segment
+        .replace("/segment/", "/vectors/")
+        .replace(".segment", ".vectors");
+    assert_eq!(shipper.missing_head_in(&said(&vectors)), None);
+    // Another partition's, another stall, and no stall.
+    let other = log.replacen("/0/", "/7/", 1);
+    assert_eq!(shipper.missing_head_in(&said(&other)), None);
+    assert_eq!(
+        shipper.missing_head_in("fork: the link at position 3"),
+        None
+    );
+    assert_eq!(shipper.missing_head_in(""), None);
 }
 
 #[tokio::test]
