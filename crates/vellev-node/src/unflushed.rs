@@ -4,18 +4,24 @@
 //! to at once fill a container before any of them is due a flush.
 //!
 //! Past half of [`crate::Settings::unflushed_bytes`] the tenants holding the
-//! most are flushed early, [`AT_ONCE`] at a time, until what the others hold
-//! is under that half again. At the whole of it writes are refused,
-//! [`NodeError::Full`], until a flush frees room. A tenant whose flushes are
-//! failing counts for no more than a [`SHARE`] of the bound, and is refused
-//! once it holds that much: what it cannot give up is not to stop the rest.
+//! most are flushed early, [`AT_ONCE`] at a time. At the whole of it writes
+//! are refused, [`NodeError::Full`], until a flush frees room, and so they
+//! are while the measured memory is at the line for writes.
 //!
-//! A write let through is counted until it is committed by what it is
-//! reckoned to add, a row changed in part counted whole, so that writes
-//! arriving at once cannot all take the same room. One is let through while
-//! there is any room, so the bound is passed by at most that write; besides
-//! it, by what failing tenants hold past their share, by rows replayed as a
-//! tenant is opened, and by what deletes add.
+//! A tenant is stuck while its flushes fail or its hold has run out: what it
+//! holds cannot be freed. A failing tenant takes writes only while it holds
+//! under a [`SHARE`] of the bound and the stuck hold under half of it
+//! between them. A tenant that is not stuck is refused only while something
+//! can be freed: with nothing but stuck rows held, its write is taken and
+//! flushed. At the hard line every write is refused. All that is held is
+//! counted, stuck or not.
+//!
+//! A write is counted until it is committed by what it is reckoned to add, a
+//! row changed in part counted whole. One whose vectors are still to be made
+//! is not counted as held while the embedder is at it, so that a slow one
+//! holds no other tenant back: such writes wait within half the bound
+//! between them, a tenant's within a share, each passed by at most one
+//! write, and are looked at again once their vectors are made.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -34,7 +40,8 @@ const LOOKED_FOR: Duration = Duration::from_millis(100);
 const AT_ONCE: usize = 2;
 
 /// The part of the bound, one in this many, that a tenant whose flushes are
-/// failing may hold.
+/// failing may hold, and that one tenant's writes may wait to be embedded
+/// within.
 const SHARE: usize = 4;
 
 #[derive(Debug)]
@@ -51,8 +58,8 @@ pub(crate) struct Unflushed {
 #[derive(Debug, Default)]
 struct Held {
     tenants: Vec<Weak<TenantWork>>,
-    /// What the writes let through and not yet committed are reckoned at.
-    coming: usize,
+    /// What the writes waiting for their vectors are reckoned at.
+    waiting: usize,
     /// The last reading of the process's memory, and when.
     looked: Option<(Instant, u64)>,
 }
@@ -78,14 +85,46 @@ pub(crate) struct Coming {
 
 impl Drop for Coming {
     fn drop(&mut self) {
-        self.node.held.lock().expect("unflushed lock").coming -= self.bytes;
         if let Some(tenant) = self.tenant.upgrade() {
+            let _held = self.node.held.lock().expect("unflushed lock");
             tenant.coming.fetch_sub(self.bytes, Ordering::SeqCst);
         }
         // Its rows are held by now, if it was committed: the last of a
         // burst is seen to here, whether or not its caller still waits.
         self.node.relieve();
     }
+}
+
+/// The room a write takes while its vectors are made.
+#[derive(Debug)]
+pub(crate) struct Waiting {
+    node: Arc<Unflushed>,
+    tenant: Weak<TenantWork>,
+    bytes: usize,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut held = self.node.held.lock().expect("unflushed lock");
+        held.waiting -= self.bytes;
+        if let Some(tenant) = self.tenant.upgrade() {
+            tenant.waiting.fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+    }
+}
+
+/// What is held and coming, and what the memory reads.
+struct Look {
+    tenants: Vec<Arc<TenantWork>>,
+    sizes: Vec<usize>,
+    /// Of the tenants that can be flushed.
+    free: usize,
+    /// Of those that cannot.
+    stuck: usize,
+    /// The memory is at the line for writes, or past it.
+    over: bool,
+    /// And at the hard line.
+    hard: bool,
 }
 
 impl Unflushed {
@@ -104,90 +143,135 @@ impl Unflushed {
         held.tenants.push(Arc::downgrade(work));
     }
 
-    /// Ask for early flushes if more than half the bound is held, or the
-    /// memory is at the line for writes.
+    /// Ask for early flushes if more than half of what can be freed of the
+    /// bound is held, or the memory is at the line for writes.
     pub(crate) fn relieve(&self) {
         if self.limit.is_none() && self.line.is_none() {
             return;
         }
-        let ((tenants, sizes), over) = {
-            let mut held = self.held.lock().expect("unflushed lock");
-            (held.sizes(), self.over_the_line(&mut held))
+        let look = self.look(&mut self.held.lock().expect("unflushed lock"));
+        self.press_for(&look);
+    }
+
+    fn press_for(&self, look: &Look) {
+        let under = match (look.over, self.limit) {
+            (true, _) => 0,
+            (false, Some(limit)) => limit.saturating_sub(look.stuck) / 2,
+            (false, None) => usize::MAX,
         };
-        let under = match over {
-            true => 0,
-            false => self.limit.map_or(usize::MAX, |limit| limit / 2),
-        };
-        if sizes.iter().sum::<usize>() >= under {
-            press(&tenants, &sizes, under);
+        if look.free >= under {
+            press(&look.tenants, &look.sizes, under);
         }
     }
 
-    /// Take room for `batch`, written to `work`'s tenant and reckoned to add
-    /// `bytes`, or refuse it.
-    pub(crate) fn admit(
-        self: &Arc<Self>,
-        work: &Arc<TenantWork>,
-        batch: &Batch,
-        bytes: impl FnOnce() -> usize,
-    ) -> Result<Option<Coming>> {
-        // What adds no rows is never refused: deletes make room, and a client
-        // that declares its collections as it starts is not turned away.
-        if (self.limit.is_none() && self.line.is_none()) || batch.mutations.iter().all(adds_no_rows)
-        {
-            return Ok(None);
-        }
-        let limit = self.limit.unwrap_or(usize::MAX);
-        let share = self.limit.map_or(usize::MAX, |limit| limit / SHARE);
-        // Reckoned first: it reads the tenant's state.
-        let bytes = bytes();
-        let mut held = self.held.lock().expect("unflushed lock");
+    fn look(&self, held: &mut Held) -> Look {
         let (tenants, sizes) = held.sizes();
-        let counted: usize = tenants
-            .iter()
-            .zip(&sizes)
-            .map(|(tenant, &size)| match tenant.failing() {
-                true => size.min(share),
-                false => size,
-            })
-            .sum();
-        let total = counted + held.coming;
-        let over = self.over_the_line(&mut held);
-        let its_share_taken =
-            work.failing() && work.held_bytes() + work.coming.load(Ordering::SeqCst) >= share;
-        // With nothing held and nothing coming a write is taken, however
-        // large it is and whatever the memory: refused, it might be refused
-        // for ever. It is flushed once it is in.
-        if its_share_taken || total > 0 && (over || total >= limit) {
-            // At the memory line, whatever is held is worth freeing.
-            press(&tenants, &sizes, if over { 0 } else { limit / 2 });
-            if its_share_taken {
-                // Tried again as its backoff allows until it goes through.
-                work.press();
+        let (mut free, mut stuck) = (0, 0);
+        for (tenant, &size) in tenants.iter().zip(&sizes) {
+            let bytes = size + tenant.coming.load(Ordering::SeqCst);
+            match tenant.failing() || !tenant.held() {
+                true => stuck += bytes,
+                false => free += bytes,
             }
-            self.refused.fetch_add(1, Ordering::Relaxed);
-            return Err(NodeError::Full {
-                tenant: work.id.clone(),
-                wait: work.flush_backoff.max(Duration::from_secs(1)),
-            });
         }
-        held.coming += bytes;
-        work.coming.fetch_add(bytes, Ordering::SeqCst);
-        Ok(Some(Coming {
+        let anon = self.anon(held);
+        let line = self.line.as_ref();
+        let past =
+            |at: fn(&HardLine) -> u64| line.zip(anon).is_some_and(|(line, anon)| anon >= at(line));
+        Look {
+            tenants,
+            sizes,
+            free,
+            stuck,
+            over: past(|line| line.writes_at),
+            hard: past(|line| line.at),
+        }
+    }
+
+    /// Refuse a write to `work`'s tenant if there is no room for one now,
+    /// asking for what would make room.
+    fn room_for(&self, work: &Arc<TenantWork>, held: &mut Held) -> Result<()> {
+        let limit = self.limit.unwrap_or(usize::MAX);
+        let look = self.look(held);
+        let total = look.free + look.stuck;
+        let failing = work.failing();
+        let refused = look.hard
+            || match failing {
+                true => {
+                    let own = work.held_bytes() + work.coming.load(Ordering::SeqCst);
+                    look.over
+                        || total >= limit
+                        || self
+                            .limit
+                            .is_some_and(|limit| own >= limit / SHARE || look.stuck >= limit / 2)
+                }
+                // With nothing that can be freed a write is taken, however
+                // large: refused, it might be refused for ever.
+                false => look.free > 0 && (look.over || total >= limit),
+            };
+        if !refused {
+            return Ok(());
+        }
+        self.press_for(&look);
+        if failing {
+            // Tried again as its backoff allows until it goes through.
+            work.press();
+        }
+        Err(self.full(work))
+    }
+
+    fn full(&self, work: &TenantWork) -> NodeError {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        NodeError::Full {
+            tenant: work.id.clone(),
+            wait: work.flush_backoff.max(Duration::from_secs(1)),
+        }
+    }
+
+    /// Whether `batch` is ever refused: what adds no rows is not, as deletes
+    /// make room, and a client that declares its collections as it starts is
+    /// not turned away.
+    pub(crate) fn weighs(&self, batch: &Batch) -> bool {
+        (self.limit.is_some() || self.line.is_some()) && !batch.mutations.iter().all(adds_no_rows)
+    }
+
+    /// Take room for a write of `bytes` to `work`'s tenant while its vectors
+    /// are made, or refuse it.
+    pub(crate) fn wait(self: &Arc<Self>, work: &Arc<TenantWork>, bytes: usize) -> Result<Waiting> {
+        let mut held = self.held.lock().expect("unflushed lock");
+        self.room_for(work, &mut held)?;
+        if let Some(limit) = self.limit {
+            let own = work.waiting.load(Ordering::SeqCst);
+            if held.waiting >= (limit / 2).max(1) || own >= (limit / SHARE).max(1) {
+                return Err(self.full(work));
+            }
+        }
+        held.waiting += bytes;
+        work.waiting.fetch_add(bytes, Ordering::SeqCst);
+        Ok(Waiting {
             node: self.clone(),
             tenant: Arc::downgrade(work),
             bytes,
-        }))
+        })
     }
-}
 
-impl Unflushed {
-    /// Whether the process's measured memory is at or past the line for
-    /// writes. Not where it cannot be read.
-    fn over_the_line(&self, held: &mut Held) -> bool {
-        let Some(line) = &self.line else {
-            return false;
-        };
+    /// Take room for a write of `bytes` to `work`'s tenant until it is
+    /// committed, or refuse it.
+    pub(crate) fn admit(self: &Arc<Self>, work: &Arc<TenantWork>, bytes: usize) -> Result<Coming> {
+        let mut held = self.held.lock().expect("unflushed lock");
+        self.room_for(work, &mut held)?;
+        work.coming.fetch_add(bytes, Ordering::SeqCst);
+        Ok(Coming {
+            node: self.clone(),
+            tenant: Arc::downgrade(work),
+            bytes,
+        })
+    }
+
+    /// The process's measured memory, where there is a line to hold it to
+    /// and it can be read.
+    fn anon(&self, held: &mut Held) -> Option<u64> {
+        let line = self.line.as_ref()?;
         let now = Instant::now();
         let stale = held
             .looked
@@ -195,7 +279,7 @@ impl Unflushed {
         if stale {
             held.looked = line.anon.anon().map(|anon| (now, anon));
         }
-        held.looked.is_some_and(|(_, anon)| anon >= line.writes_at)
+        held.looked.map(|(_, anon)| anon)
     }
 }
 

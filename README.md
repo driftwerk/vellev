@@ -509,10 +509,13 @@ changes to collections, which add no rows, are always taken:
   bound (the memory line below still holds). Past half of it the tenants
   holding the most are flushed early, two at a time, however few their rows.
   A tenant whose flushes are failing is refused once it holds a quarter of
-  the bound, so that it does not stop the others.
+  the bound, or the failing hold half of it between them, so that they do not
+  stop the others. Writes waiting for their vectors to be made wait within
+  half the bound between them, a tenant's within a quarter.
 - While anonymous memory is at or past ten points under the hard line (75%
   of `memory.max` by default) writes are refused, one being taken whenever
-  nothing is held unflushed. Rows already flushed
+  nothing is held that a flush could free. At the hard line itself every
+  write is refused. Rows already flushed
   stay in memory while their tenants are in use, so a node written to faster
   than its tenants are let go reaches its capacity and stays there: give it
   more memory, or fewer tenants. 0 for the hard line turns this off too.

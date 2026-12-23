@@ -840,6 +840,9 @@ struct TenantWork {
     /// What the writes to this tenant let through and not yet committed are
     /// reckoned at.
     coming: AtomicUsize,
+    /// What the writes to this tenant waiting for their vectors are reckoned
+    /// at.
+    waiting: AtomicUsize,
     /// See [`Settings::clean_at_least_every`].
     clean_at_least_every: Duration,
     /// When it was last cleaned up all through, or opened.
@@ -1361,9 +1364,9 @@ impl Tenant {
     /// now. Callers embed side by side here; whatever is not made here,
     /// for any reason, is made or refused by the commit, one commit at a
     /// time.
-    async fn embedded(&self, mutations: &[Mutation]) -> Embedded {
+    async fn embedded(&self, wanted: Vec<(Embedding, String)>) -> Embedded {
         let mut alike: HashMap<Embedding, Vec<String>> = HashMap::new();
-        for (embedding, text) in self.work.writer.wanted(mutations) {
+        for (embedding, text) in wanted {
             alike.entry(embedding).or_default().push(text);
         }
         let made = alike.into_iter().map(|(embedding, texts)| async move {
@@ -1432,24 +1435,45 @@ impl Tenant {
             // Refused for its backlog before it is counted against the
             // tenant's limits: a write turned away costs it nothing.
             self.not_backlogged()?;
-        }
-        // Kept with the batch until its rows are applied, and counted as
-        // held by then.
-        let coming = match answered {
-            true => None,
-            false => self.unflushed.admit(&self.work, &batch, || {
-                self.read(|state| state.bytes_to_be_held(&batch.mutations))
-            })?,
-        };
-        if !answered {
             self.limits
                 .admit(&self.work.id, Asked::Write, batch.mutations.len())?;
             self.can_embed(&batch.mutations)?;
         }
-        let made = match answered {
-            true => Embedded::new(),
-            false => self.embedded(&batch.mutations).await,
+        // A write turned away for want of memory costs its tenant nothing.
+        let given_back = |refused| {
+            let cost = batch.mutations.len();
+            self.limits.give_back(&self.work.id, Asked::Write, cost);
+            refused
         };
+        let wanted = match answered {
+            true => Vec::new(),
+            false => self.work.writer.wanted(&batch.mutations),
+        };
+        let weighed = !answered && self.unflushed.weighs(&batch);
+        let reckoned = match weighed {
+            true => self.read(|state| state.bytes_to_be_held(&batch.mutations)),
+            false => 0,
+        };
+        // Kept with the batch until its rows are applied, and counted as
+        // held by then. With vectors still to be made, only looked for now,
+        // and taken once they are.
+        let mut coming = None;
+        let mut waiting = None;
+        if weighed {
+            if wanted.is_empty() {
+                let admitted = self.unflushed.admit(&self.work, reckoned);
+                coming = Some(admitted.map_err(given_back)?);
+            } else {
+                let admitted = self.unflushed.wait(&self.work, reckoned);
+                waiting = Some(admitted.map_err(given_back)?);
+            }
+        }
+        let made = self.embedded(wanted).await;
+        if waiting.is_some() {
+            drop(waiting);
+            let admitted = self.unflushed.admit(&self.work, reckoned);
+            coming = Some(admitted.map_err(given_back)?);
+        }
         let receipt = self
             .commits
             .submit_holding(batch, made, coming.map(|coming| Box::new(coming) as _))
@@ -4572,6 +4596,7 @@ impl Inner {
             flush_backoff: *flush_backoff,
             pressed: AtomicBool::new(false),
             coming: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
             clean_at_least_every: self.settings.clean_at_least_every,
             cleaned_at: Mutex::new(Instant::now()),
             backoff: Mutex::new((0, None)),
@@ -4691,6 +4716,8 @@ impl Inner {
                         // Still asked for: tried again as the backoff allows.
                         Err(error) => {
                             tracing::error!(tenant = %work.id, %error, "flush failed; rows wait in memory");
+                            // Its place among the early flushes is another's.
+                            unflushed.relieve();
                         }
                     }
                 }
