@@ -3152,6 +3152,14 @@ impl Node {
         opened
     }
 
+    /// The other node that holds `tenant` now, if one does. Takes and
+    /// opens nothing.
+    pub async fn holder(&self, tenant: &TenantId) -> Result<Option<NodeId>> {
+        self.0.served(tenant)?;
+        let holder = self.0.coordinator.holder(&key(tenant)).await?;
+        Ok(holder.filter(|holder| *holder != self.0.settings.node))
+    }
+
     /// Give up every tenant, so that another node can write for them at
     /// once rather than when the leases run out, and open no more. Each
     /// lease is given up as its opening resolves, at most

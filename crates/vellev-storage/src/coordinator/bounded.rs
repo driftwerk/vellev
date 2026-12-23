@@ -97,6 +97,11 @@ impl Coordinator for Bounded {
             .await
     }
 
+    async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>> {
+        self.bounded(CoordinatorOp::Read, self.inner.holder(key))
+            .await
+    }
+
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
         self.bounded(CoordinatorOp::Read, self.inner.committed(key))
             .await

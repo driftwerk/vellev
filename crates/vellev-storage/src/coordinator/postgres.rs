@@ -1082,6 +1082,19 @@ impl Coordinator for PostgresCoordinator {
         )))
     }
 
+    async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>> {
+        let holder: Option<String> = sqlx::query_scalar(
+            "SELECT lease_holder FROM vellev.partitions
+             WHERE tenant = $1 AND partition = $2 AND lease_expires_at > now()",
+        )
+        .bind(key.tenant.as_str())
+        .bind(i64::from(key.partition.0))
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        Ok(holder.map(NodeId::from))
+    }
+
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease> {
         let ttl = checked_ttl(ttl)?;
         let requested_at = Instant::now();

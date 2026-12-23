@@ -2756,9 +2756,7 @@ async fn a_node_set_up_wrong_for_a_model_says_so_and_one_set_up_right_answers() 
         wrong.post(&nearest_path, nearest).await,
         model_unavailable("setup")
     );
-    let by_words = wrong
-        .ok(Method::POST, &hybrid_path, Some(by_meaning))
-        .await;
+    let by_words = wrong.ok(Method::POST, &hybrid_path, Some(by_meaning)).await;
     assert_eq!(ids(&by_words), [id(1)]);
     assert_eq!(by_words["degraded"], true);
     assert_eq!(

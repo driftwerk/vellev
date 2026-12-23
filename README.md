@@ -1169,8 +1169,12 @@ right by starting the node again. Meanwhile
 another node may be able to answer, and which node embeds depends on the
 request:
 
-- A search is embedded for by the node it reaches. Another node, set up
-  right, answers it.
+- A search is embedded for by the node it reaches. If that node cannot
+  use the model, and another holds the tenant, it sends the search on to
+  the holder, once, and answers with the holder's answer if the holder
+  searched in full; otherwise, as when nobody holds the tenant or the
+  holder cannot be reached, with its own. A search sent on is counted
+  against the tenant's queries on both nodes.
 - A write is embedded for by the one node that holds its tenant, whichever
   node it reaches. If that node cannot use the model, every node answers
   every such write `model_unavailable` until it is put right, or is

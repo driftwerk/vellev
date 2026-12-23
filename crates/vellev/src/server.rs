@@ -3,10 +3,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::body::{Body, Bytes};
 use axum::extract::{
     DefaultBodyLimit, FromRequestParts, MatchedPath, RawPathParams, Request, State as Shared,
 };
 use axum::http::header::{self, HeaderMap, HeaderName, AUTHORIZATION};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +25,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use uuid::Uuid;
 use vellev_api::{Bounded, Code, Missing};
-use vellev_core::{Collection, EmbeddingProvider, TenantId};
+use vellev_core::{Collection, EmbeddingProvider, NodeId, TenantId};
 use vellev_node::{Node, NodeError};
 use vellev_storage::coordinator::MAX_RESTORE_WINDOW;
 use vellev_storage::{DEFAULT_CANDIDATES, DEFAULT_OVERSAMPLE, DELETED_AT_MOST};
@@ -815,6 +817,25 @@ const QUERIES: [&str; 5] = [
     "/v1/tenants/{tenant}/collections/{collection}/count",
 ];
 
+/// The queries whose text the node asked may have to embed.
+const EMBEDDED: [&str; 2] = [
+    "/v1/tenants/{tenant}/collections/{collection}/nearest",
+    "/v1/tenants/{tenant}/collections/{collection}/hybrid",
+];
+
+/// Marks an answer by words alone that a node able to use the collection's
+/// model would have given in full.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WordsAlone;
+
+/// Whether a path holds a segment that a URL would read as a step.
+fn dotted(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("%2e")
+        || path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+}
+
 /// Whether a request to the route `matched` only reads, and so is answered
 /// by whichever node it reaches: every GET and HEAD, and the queries.
 fn reads(method: &Method, matched: Option<&str>) -> bool {
@@ -881,6 +902,10 @@ async fn forwarded(
     next: Next,
 ) -> Result<Response, ApiError> {
     let matched = request.extensions().get::<MatchedPath>();
+    let embedded = matched.is_some_and(|route| EMBEDDED.contains(&route.as_str()));
+    if embedded && !request.headers().contains_key(FORWARDED) {
+        return answered_or_sent_on(app, request, next).await;
+    }
     // A tenant's keys are the coordinator's, and are changed where the
     // request arrives, so that node forgets the old ones at once.
     if reads(request.method(), matched.map(MatchedPath::as_str))
@@ -888,12 +913,7 @@ async fn forwarded(
     {
         return Ok(next.run(request).await);
     }
-    let path = request.uri().path();
-    let dotted = path.to_ascii_lowercase().contains("%2e")
-        || path
-            .split('/')
-            .any(|segment| segment == "." || segment == "..");
-    if dotted {
+    if dotted(request.uri().path()) {
         return Err(ApiError::invalid("a path may not hold dot segments"));
     }
     let tenant = tenant_of(request.uri().path());
@@ -905,30 +925,62 @@ async fn forwarded(
         Err(NodeError::Elsewhere { holder, .. }) => holder,
         _ => return Ok(next.run(request).await),
     };
-    let Some(address) = holder.address() else {
+    if holder.address().is_none() {
         return Ok(next.run(request).await);
-    };
+    }
     // A restore sent on is made by the holder, which may be a node of the
     // release before that would not count it: no restore is asked of it
     // while one runs (DW-672).
     if matched.is_some_and(|route| route.as_str() == "/v1/tenants/{tenant}/restore") {
         node.no_older_node_runs().await?;
     }
-    // Only a request that never reached the holder certainly had no effect.
-    let unreachable = |error: &reqwest::Error| {
-        tracing::warn!(%tenant, %holder, %error, "the node holding the tenant could not be reached");
-        let message = format!("the node holding tenant {tenant} could not be reached");
-        match error.is_connect() {
-            true => ApiError::unavailable(message),
-            false => ApiError::new(Code::Uncertain, message),
-        }
-    };
     let timeout = match matched {
         Some(route) if route.as_str() == "/v1/tenants/{tenant}/restore" => RESTORE_TIMEOUT,
         _ => FORWARD_TIMEOUT,
     };
     let (parts, body) = request.into_parts();
-    let body = axum::body::to_bytes(body, app.limits.body)
+    let body = buffered(&app, body).await?;
+    Ok(send_on(&app, &tenant, &holder, parts, body, timeout)
+        .await?
+        .into_response())
+}
+
+/// A query answered here, or by the node that holds its tenant if this one
+/// cannot use the collection's model: one hop, under [`FORWARDED`]. With no
+/// holder to ask, or none that does better, this node's answer stands.
+async fn answered_or_sent_on(app: App, request: Request, next: Next) -> Result<Response, ApiError> {
+    let tenant = tenant_of(request.uri().path()).filter(|_| !dotted(request.uri().path()));
+    let (Some(tenant), Ok(node)) = (tenant, app.node()) else {
+        return Ok(next.run(request).await);
+    };
+    let (parts, body) = request.into_parts();
+    let body = buffered(&app, body).await?;
+    let here = next
+        .run(Request::from_parts(parts.clone(), Body::from(body.clone())))
+        .await;
+    // Only a fault of the model's that stands is answered so.
+    let lacking = here.status() == StatusCode::NOT_IMPLEMENTED
+        || here.extensions().get::<WordsAlone>().is_some();
+    if !lacking {
+        return Ok(here);
+    }
+    let holder = match node.holder(&tenant).await {
+        Ok(Some(holder)) if holder.address().is_some() => holder,
+        Ok(_) => return Ok(here),
+        Err(error) => {
+            tracing::warn!(%tenant, %error, "the node holding the tenant could not be looked up");
+            return Ok(here);
+        }
+    };
+    match send_on(&app, &tenant, &holder, parts, body, FORWARD_TIMEOUT).await {
+        Ok(there) if there.in_full() => Ok(there.into_response()),
+        _ => Ok(here),
+    }
+}
+
+/// A request's body, whole, to send on.
+async fn buffered(app: &App, body: Body) -> Result<Bytes, ApiError> {
+    axum::body::to_bytes(body, app.limits.body)
         .await
         .map_err(|error| {
             let message = error.to_string();
@@ -938,7 +990,60 @@ async fn forwarded(
                     ApiError::invalid(format!("the request's body could not be read: {message}"))
                 }
             }
-        })?;
+        })
+}
+
+/// What the node a request was sent on to answered.
+struct SentOn {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl SentOn {
+    /// Whether it answered the query, and not by words alone.
+    fn in_full(&self) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Answered {
+            #[serde(default)]
+            degraded: bool,
+        }
+        self.status.is_success()
+            && serde_json::from_slice::<Answered>(&self.body)
+                .is_ok_and(|answered| !answered.degraded)
+    }
+}
+
+impl IntoResponse for SentOn {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, self.body).into_response();
+        for (name, value) in self.headers.iter().filter(|(name, _)| !hop_by_hop(name)) {
+            response.headers_mut().append(name, value.clone());
+        }
+        response
+    }
+}
+
+/// Send a request for `tenant` to `holder`, whose address is known, and
+/// read its answer.
+async fn send_on(
+    app: &App,
+    tenant: &TenantId,
+    holder: &NodeId,
+    parts: Parts,
+    body: Bytes,
+    timeout: Duration,
+) -> Result<SentOn, ApiError> {
+    let address = holder.address().unwrap_or_default();
+    // Only a request that never reached the holder certainly had no effect.
+    let unreachable = |error: &reqwest::Error| {
+        tracing::warn!(%tenant, %holder, %error, "the node holding the tenant could not be reached");
+        let message = format!("the node holding tenant {tenant} could not be reached");
+        match error.is_connect() {
+            true => ApiError::unavailable(message),
+            false => ApiError::new(Code::Uncertain, message),
+        }
+    };
     let url = format!(
         "{address}{}",
         parts.uri.path_and_query().map_or("", |pq| pq.as_str())
@@ -962,13 +1067,13 @@ async fn forwarded(
         .await
         .map_err(|error| unreachable(&error))?;
     let status = answer.status();
-    let answered = answer.headers().clone();
-    let bytes = answer.bytes().await.map_err(|error| unreachable(&error))?;
-    let mut response = (status, bytes).into_response();
-    for (name, value) in answered.iter().filter(|(name, _)| !hop_by_hop(name)) {
-        response.headers_mut().append(name, value.clone());
-    }
-    Ok(response)
+    let headers = answer.headers().clone();
+    let body = answer.bytes().await.map_err(|error| unreachable(&error))?;
+    Ok(SentOn {
+        status,
+        headers,
+        body,
+    })
 }
 
 #[derive(utoipa::OpenApi)]

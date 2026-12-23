@@ -3250,6 +3250,9 @@ impl Coordinator for Unrenewing {
             false => Ok(committed),
         }
     }
+    async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>, CoordinatorError> {
+        self.inner.holder(key).await
+    }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
         self.inner.committed(key).await
     }
