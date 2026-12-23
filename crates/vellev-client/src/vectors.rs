@@ -32,6 +32,9 @@ pub(crate) fn shaped(mut body: Value) -> (Value, bool) {
             request.insert("vector_format".into(), Value::from("base64"));
             changed = true;
         }
+        // One that asked for base64 itself needs a node that knows it just
+        // the same.
+        changed |= request.get("vector_format") == Some(&Value::from("base64"));
     }
     (body, changed)
 }
@@ -195,6 +198,25 @@ mod tests {
         ] {
             assert_eq!(shaped_of(&body), (body.clone(), false), "{body}");
         }
+    }
+
+    #[test]
+    fn a_caller_who_asked_for_base64_itself_needs_a_node_that_knows_it_as_much_as_one_the_client_asked_for(
+    ) {
+        let own = of(Nearest::to_text("fox", 5)
+            .vectors(true)
+            .vector_format(vellev_api::VectorFormat::Base64));
+        let (shaped, changed) = shaped(own.clone());
+        assert_eq!((shaped, changed), (own, true));
+    }
+
+    #[test]
+    fn a_number_that_json_cannot_hold_is_left_for_the_node_to_refuse_as_it_would_have() {
+        let body = of(Content::new(Default::default()).vector(vec![1.0, f32::NAN]));
+        assert_eq!(body["vector"], json!([1.0, null]));
+        assert_eq!(shaped(body.clone()), (body, false));
+        let empty = of(Content::new(Default::default()).vector(vec![]));
+        assert_eq!(shaped(empty.clone()), (empty, false));
     }
 
     fn shaped_of(body: &Value) -> (Value, bool) {

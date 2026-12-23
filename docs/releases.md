@@ -821,6 +821,8 @@ first request that needs it the client asks `/v1/limits` and fails with
 `Error::Unusable` where the node does not say `vector_base64`, rather than
 send what a node of the release before would refuse (a search or list) or
 answer with an array it did not ask for (a read of one object).
+The answer is kept for the client, not for each address: upgrade every
+node before setting `Base64`, and restart a client after a rollback.
 
 ### vellev-api
 

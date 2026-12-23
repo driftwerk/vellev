@@ -296,7 +296,9 @@ pub struct Options {
     /// serves either. Only a node of the release that says `vector_base64`
     /// in [`Client::limits`] takes it; a client set to base64 asks once,
     /// before the first request that needs it, and fails with
-    /// [`Error::Unusable`] where the node does not say so.
+    /// [`Error::Unusable`] where the node does not say so. A yes is kept for
+    /// the client, not for each address: upgrade every node before setting
+    /// it, and restart a client after a node is rolled back.
     pub vector_format: VectorFormat,
 }
 

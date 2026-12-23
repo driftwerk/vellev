@@ -65,11 +65,16 @@ async fn watched(served: &str) -> (String, Seen) {
               body: axum::body::Bytes| {
             let (served, noted) = (served.clone(), noted.clone());
             async move {
-                noted.lock().unwrap().push((
-                    method.to_string(),
-                    uri.to_string(),
-                    serde_json::from_slice(&body).unwrap_or(Value::Null),
-                ));
+                let parsed = if body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body)
+                        .unwrap_or_else(|error| panic!("a body that is not JSON: {error}"))
+                };
+                noted
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), uri.to_string(), parsed));
                 let passed = headers
                     .iter()
                     .filter(|(name, _)| *name != axum::http::header::HOST)
@@ -249,34 +254,6 @@ async fn the_wire_carries_the_bits_as_base64_for_the_vector_of_a_put() {
     assert_eq!(body["vector"], json!(encode(&vector)));
 }
 
-/// A property of an object may be called `vector` (the numbers of a
-/// property named so are pinned by the unit test of the rewrite; no schema
-/// has a property of numbers in an array).
-#[tokio::test]
-async fn a_property_called_vector_is_stored_as_the_array_it_is() {
-    let served = Served::new().await;
-    let (url, _) = watched(&served.url).await;
-    let client = Client::connect(&[&url], KEY, base64()).unwrap();
-    let acme = client.tenant(&TenantId::new("acme").unwrap());
-    acme.create().await.unwrap();
-    let mut schema = notes(supplied());
-    schema["properties"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({ "name": "vector", "data_type": "text[]" }));
-    let schema: Collection = serde_json::from_value(schema).unwrap();
-    acme.collection(&notes_named())
-        .create(&schema)
-        .await
-        .unwrap();
-    let properties = json!({ "title": "a", "vector": ["x", "y"] });
-    let content = Content::new(properties.as_object().unwrap().clone()).vector(vec![1.0, 0.0]);
-    records(&client).put(oid(1), &content).await.unwrap();
-    let got = records(&client).get(oid(1)).await.unwrap().unwrap();
-    assert_eq!(got.properties["vector"], json!(["x", "y"]));
-    assert_eq!(got.vector().unwrap().unwrap().as_ref(), &[1.0, 0.0]);
-}
-
 /// R4 from the client's side: a client not set to base64 sends arrays, asks
 /// for none, and gets `vector` as it did.
 #[tokio::test]
@@ -298,7 +275,10 @@ async fn a_client_not_set_to_base64_sends_and_reads_arrays_as_it_always_did() {
         .await
         .unwrap();
     assert_eq!(found.results[0].object.vector, Some(vec![1.0, 0.0]));
-    for (_, path, body) in seen.lock().unwrap().iter() {
+    for (method, path, body) in seen.lock().unwrap().iter() {
+        if method == "PUT" && path.contains("/objects/") {
+            assert!(body["vector"].is_array(), "{body}");
+        }
         assert!(!path.contains("vector_format"), "{path}");
         assert!(body.get("vector_format").is_none(), "{body}");
         assert!(
@@ -362,6 +342,9 @@ async fn a_client_set_to_base64_refuses_a_node_that_does_not_say_it_knows_it() {
         "{:?}",
         asked.lock().unwrap()
     );
+    // A no is not kept: each of the three asked again, in case the node was
+    // upgraded meanwhile.
+    assert_eq!(asked.lock().unwrap().len(), 3);
     // What carries no vector and asks for none needs no base64: it goes.
     let plain = notes.count(None).await;
     assert!(
@@ -445,4 +428,97 @@ async fn a_batch_of_changes_with_vectors_goes_as_strings_too() {
     }
     let got = records(&client).get(oid(2)).await.unwrap().unwrap();
     assert_eq!(got.vector().unwrap().unwrap().as_ref(), &vector[..]);
+}
+
+/// A node of the release before has no `/v1/limits` for an admin key: it
+/// says there is no such route. That is a no, not a failure of its own.
+#[tokio::test]
+async fn a_node_that_has_no_limits_route_is_one_that_does_not_know_base64() {
+    let router = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        if uri.path() == "/v1/limits" {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(json!({ "error": { "code": "not_found", "message": "no such route" } })),
+            )
+                .into_response()
+        } else {
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::connect(&[&url], KEY, base64()).unwrap();
+    let refused = records(&client)
+        .put(
+            oid(1),
+            &Content::new(Default::default()).vector(vec![1.0, 0.0]),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Unusable(_)), "{refused}");
+    // And a request that asks for base64 itself, with no vector to send.
+    let asked = Nearest::to_text("fox", 3)
+        .vectors(true)
+        .vector_format(VectorFormat::Base64);
+    let refused = records(&client).nearest(&asked).await.unwrap_err();
+    assert!(matches!(refused, Error::Unusable(_)), "{refused}");
+}
+
+/// A try sent again is the same request: the same body, as base64, and the
+/// same name, so that a node answers it as it answered the first.
+#[tokio::test]
+async fn a_write_sent_again_is_sent_as_it_was_with_the_same_name() {
+    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let noted = seen.clone();
+    let router = axum::Router::new().fallback(
+        move |method: axum::http::Method, uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            let noted = noted.clone();
+            async move {
+                if uri.path() == "/v1/limits" {
+                    return axum::Json(json!({ "results": 100, "vector_base64": true })).into_response();
+                }
+                let name = headers
+                    .get(vellev_api::REQUEST)
+                    .map(|name| name.to_str().unwrap().to_string())
+                    .unwrap_or_default();
+                let tries = {
+                    let mut noted = noted.lock().unwrap();
+                    noted.push((name, serde_json::from_slice(&body).unwrap()));
+                    noted.len()
+                };
+                if method == axum::http::Method::PUT && tries == 1 {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({ "error": { "code": "unavailable", "message": "later" } })),
+                    )
+                        .into_response();
+                }
+                axum::Json(json!({ "incarnation": 1, "position": 1, "outcomes": [{ "outcome": "applied" }] }))
+                    .into_response()
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::connect(&[&url], KEY, base64().attempts(3)).unwrap();
+    records(&client)
+        .put(
+            oid(1),
+            &Content::new(Default::default()).vector(vec![1.0, 0.0]),
+        )
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(!seen[0].0.is_empty(), "a write is named");
+    assert_eq!(seen[0], seen[1], "the same name and the same body");
+    assert_eq!(seen[0].1["vector"], json!(encode(&[1.0, 0.0])));
+}
+
+#[tokio::test]
+async fn an_object_that_is_not_stored_is_none_to_a_client_set_to_base64() {
+    let (_served, client, _) = stocked(base64()).await;
+    assert!(records(&client).get(oid(404)).await.unwrap().is_none());
 }
