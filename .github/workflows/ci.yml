@@ -162,6 +162,7 @@ jobs:
             a_merge_gathered_on_disk_reckons_what_it_holds_within_thirty_percent
             an_index_file_holds_as_it_is_encoded_what_a_merge_reckons_it_to
             a_merge_at_the_size_of_a_cap_reckons_what_it_holds
+            a_merge_waiting_to_commit_holds_no_more_than_it_is_charged
           )
           cargo test --release --locked -p vellev-storage --test flush_memory -- \
             --ignored --nocapture --exact "${rules[@]}" | tee reckoning.log

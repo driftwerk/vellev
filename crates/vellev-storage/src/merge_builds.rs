@@ -241,6 +241,9 @@ struct Reckoned {
     turn_given_back: AtomicBool,
     /// What its merge holds as it does: see [`MergeBuilds::waiting_to_commit`].
     holding: AtomicUsize,
+    /// What the segment it builds comes to in memory, reckoned: see
+    /// [`MergeBuild::charged_for`].
+    made: AtomicUsize,
 }
 
 /// How a test holds each merge's build off the async threads, with its
@@ -757,6 +760,7 @@ impl MergeBuilds {
             committing: AtomicBool::new(false),
             turn_given_back: AtomicBool::new(false),
             holding: AtomicUsize::new(0),
+            made: AtomicUsize::new(0),
         });
         lock(&self.under_way).push(reckoned.clone());
         let slot = self.slot_taken();
@@ -938,6 +942,19 @@ impl MergeBuild {
         builds.largest.fetch_max(bytes, Ordering::SeqCst);
     }
 
+    /// Reckon what the segment built comes to in memory, its rows and
+    /// indexes.
+    pub(crate) fn reckon_made(&self, bytes: usize) {
+        self.counted.reckoned.made.store(bytes, Ordering::SeqCst);
+    }
+
+    /// The bytes of the allowance held for what it built, weighed at
+    /// `weighed`: the larger of that and what was reckoned, as the weighing
+    /// reads well short of what rows and indexes take.
+    pub(crate) fn charged_for(&self, weighed: usize) -> usize {
+        weighed.max(self.counted.reckoned.made.load(Ordering::SeqCst))
+    }
+
     /// The node's merge builds this is one of.
     pub(crate) fn builds(&self) -> &Arc<MergeBuilds> {
         &self.counted.builds
@@ -969,7 +986,7 @@ impl MergeBuild {
         // The slot first, as ever: so that every turn finds one.
         self.counted.slot_back();
         if let Some(turn) = lock(&self.turn).take() {
-            *lock(&self.kept) = Some(turn.give_back(holding));
+            *lock(&self.kept) = Some(turn.give_back(self.charged_for(holding)));
         }
     }
 

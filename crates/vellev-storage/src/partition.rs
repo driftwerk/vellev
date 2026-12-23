@@ -1413,6 +1413,9 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct MergeGate {
     pub reached: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
+    /// What the merge that last arrived would hold of the allowance for
+    /// what it built.
+    pub weighed: AtomicUsize,
 }
 
 /// A writer's building lock held, for whom and since when: the hold is
@@ -3837,6 +3840,8 @@ impl Writer {
         let merged = merged?;
         let gate = self.merge_gate.lock().expect("gate lock").clone();
         if let Some(gate) = gate {
+            let charged = build.charged_for((merged.weighing())());
+            gate.weighed.store(charged, Ordering::SeqCst);
             gate.reached.notify_one();
             gate.release.notified().await;
         }
@@ -4156,6 +4161,7 @@ impl Writer {
                             "a merge gathered far more than it planned; it is built all the same"
                         );
                     }
+                    build.reckon_made((reckoning.rows + reckoning.indexed) as usize);
                     build.reckon(reckoning.peak());
                 }
                 timings.record(Timed::Merge(MergePhase::Gather), &key, gathering.elapsed());

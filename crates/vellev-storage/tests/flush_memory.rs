@@ -504,6 +504,13 @@ enum Gathered {
     OnDisk,
 }
 
+/// A writer ready to merge, and what must outlive it.
+struct Ready {
+    writer: vellev_storage::Writer,
+    builds: std::sync::Arc<vellev_storage::MergeBuilds>,
+    _kept: (Tokenizing, tempfile::TempDir, tempfile::TempDir, Cluster),
+}
+
 /// What a merge is measured to hold, and reckoned to.
 #[derive(Debug, Clone, Copy)]
 struct Measured {
@@ -570,10 +577,10 @@ async fn count_settled() {
 const COUNT_STILL_FOR: usize = 5;
 const COUNT_STILL_WITHIN: usize = 16 * 1024;
 
-/// What a merge of `shape`, `at_once` rows' text tokenized at a time, is
-/// [`Measured`] to hold.
-async fn merge_measured(shape: Shape, at_once: usize, gathered: Gathered) -> Measured {
-    let _tokenizing = Tokenizing::at_once(at_once);
+/// A writer holding `shape`'s segments, ready to be merged, and what must
+/// outlive it.
+async fn ready_to_merge(shape: Shape, at_once: usize, gathered: Gathered) -> Ready {
+    let tokenizing = Tokenizing::at_once(at_once);
     let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (_cluster, writer) = within(WRITTEN_WITHIN, "the writer opened", async {
         match gathered {
@@ -628,6 +635,18 @@ async fn merge_measured(shape: Shape, at_once: usize, gathered: Gathered) -> Mea
         }
     };
     within(WRITTEN_WITHIN, "the rows written and flushed", written).await;
+    Ready {
+        writer,
+        builds,
+        _kept: (tokenizing, dir, cache, _cluster),
+    }
+}
+
+/// What a merge of `shape`, `at_once` rows' text tokenized at a time, is
+/// [`Measured`] to hold.
+async fn merge_measured(shape: Shape, at_once: usize, gathered: Gathered) -> Measured {
+    let ready = ready_to_merge(shape, at_once, gathered).await;
+    let (writer, builds) = (&ready.writer, &ready.builds);
     count_settled().await;
     COUNTING.reset_peak();
     let before = COUNTING.now();
@@ -679,6 +698,46 @@ async fn a_merge_holds_its_vectors_once() {
     let _alone = ALONE.lock().await;
     // The merged segment's column, which is its encoded frame too.
     held_to("a merge", merge_peak, 1).await;
+}
+
+/// A merge that gave its turn back holds what it is charged against the
+/// node's allowance, which must not read short of what it holds.
+///
+/// As the rules below: run optimised, in CI's Test job.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "measured optimised, in CI's Test job"]
+async fn a_merge_waiting_to_commit_holds_no_more_than_it_is_charged() {
+    let _alone = ALONE.lock().await;
+    let mut measured = Vec::new();
+    for shape in [
+        Shape::of(20_000, WIDE, Text::Short),
+        Shape::of(20_000, WIDE, Text::Short).clustered(),
+        Shape::of(20_000, NARROW, Text::Short),
+    ] {
+        let ready = ready_to_merge(shape, AT_ONCE, Gathered::InMemory).await;
+        let gate = ready.writer.hold_merges_before_commit();
+        count_settled().await;
+        let before = COUNTING.now();
+        let held = async {
+            gate.reached.notified().await;
+            count_settled().await;
+            let held = COUNTING.now().saturating_sub(before);
+            let charged = gate.weighed.load(std::sync::atomic::Ordering::SeqCst);
+            gate.release.notify_one();
+            (held, charged)
+        };
+        let both = async { tokio::join!(ready.writer.merge(), held) };
+        let (merged, (held, charged)) = within(MERGED_WITHIN, "the merge ended", both).await;
+        merged.unwrap().expect("the segments merge");
+        eprintln!("a merge of {shape:?} waiting to commit held {held} bytes, charged {charged}");
+        measured.push((shape, held, charged));
+    }
+    for (shape, held, charged) in measured {
+        assert!(
+            held <= charged + charged / 3,
+            "a merge of {shape:?} was charged {charged} bytes, held {held}"
+        );
+    }
 }
 
 /// M3-R3: the same bounds at the size a cap is for, 200,000 rows of 768
