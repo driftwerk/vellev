@@ -151,8 +151,9 @@ differently:
   no host, a node does not start** if either is given and `PGHOST` names no
   host either (unset, or a directory), or if `PGHOSTADDR` is not an IP
   address: the driver could reach a local Postgres, or the wrong host.
-- With `sslmode=verify-ca` the server certificate's name is no longer checked,
-  as other Postgres clients do not; use `verify-full` to have it checked.
+- `sslmode=verify-ca` now works. In earlier releases the node panicked on it
+  as it connected. It checks that the server's certificate is signed by a
+  trusted authority, not the name in it; use `verify-full` to check both.
 - A value given as `options[name]=value` has its spaces and backslashes
   escaped by the driver. Remove any escaping done by hand, or it is doubled.
 - Backslash escapes in a `~/.pgpass` password are now undone, as other

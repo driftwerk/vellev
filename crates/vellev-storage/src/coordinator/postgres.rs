@@ -67,6 +67,15 @@ const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// giving up; each retry needs a release to land between its two statements.
 const ACQUIRE_ATTEMPTS: usize = 3;
 
+/// Give rustls a provider for what does not name one, as sqlx does not under
+/// `sslmode=verify-ca`: the node has two in its build (`aws-lc-rs` through the
+/// AWS SDK), and rustls then panics rather than pick. `ring` is what sqlx
+/// names everywhere else. One already chosen is left as it is.
+fn choose_crypto_provider() {
+    // Refused when there is one already, which is as good.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// How often a pool [`PostgresCoordinator::connect`] made is told to read its
 /// TLS files again.
 const TLS_REREAD: Duration = Duration::from_secs(60);
@@ -130,6 +139,7 @@ impl PostgresCoordinator {
     /// of while still inside a transaction is closed, never handed out
     /// again. What it did next would be answered as done and not committed.
     pub fn pool_options() -> PgPoolOptions {
+        choose_crypto_provider();
         PgPoolOptions::new()
             .after_release(|connection, _| Box::pin(outside_a_transaction(connection)))
     }

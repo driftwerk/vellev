@@ -6599,7 +6599,7 @@ async fn a_tls_file_changed_on_disk_is_read_again() {
         .port(port)
         .ssl_mode(PgSslMode::VerifyCa)
         .ssl_root_cert(root.path());
-    let pool = PgPoolOptions::new()
+    let pool = PostgresCoordinator::pool_options()
         .acquire_timeout(Duration::from_secs(5))
         .connect_lazy_with(options);
 
