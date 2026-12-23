@@ -3884,12 +3884,12 @@ impl Writer {
         flush_due: &(dyn Fn() -> bool + Sync),
         flush_first: FlushFirst<'_>,
     ) -> Result<Option<LogPosition>> {
+        self.not_lost()?;
         let gate = self.asked_gate.lock().expect("gate lock").clone();
         if let Some(gate) = gate {
             gate.reached.notify_one();
             gate.release.notified().await;
         }
-        self.not_lost()?;
         let asked = self.merges_stopped.load(Ordering::SeqCst);
         let _merging = self.merge_build.lock().await;
         // Stopped by whoever lets the tenant go, or finds the lease lost,
