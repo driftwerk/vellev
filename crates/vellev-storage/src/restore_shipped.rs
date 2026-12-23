@@ -11,6 +11,14 @@
 //! read against the sum its link says, and every checkpoint file is read
 //! against the size and sum its checkpoint's link lists, as it is read.
 //!
+//! Two limits, said plainly. `Point::At` takes commit times to rise with
+//! position, as the shipper keeps them (a run whose time went back is
+//! stalled), and finds the last by halving; where they do not it may give
+//! an earlier commit than the last at or before the moment. `Latest` proves
+//! the chain of headers and the checkpoint's manifest, not that each
+//! checkpoint file is there and whole: that is found as each is read, which
+//! fails the restore and goes on to no older point.
+//!
 //! `Latest` is the newest position whose history is unbroken, which is the
 //! newest shipped if all is there, and otherwise the last that is: the
 //! caller is told both.
@@ -85,7 +93,9 @@ async fn positions(store: &Arc<dyn Blobs>, timeline: &Timeline) -> Result<Vec<Lo
         .iter()
         .filter_map(|listed| {
             let name = listed.key.strip_prefix(&prefix)?.strip_suffix(".link")?;
-            name.parse().ok().map(LogPosition)
+            // Only a key a link is put under: no other file is a position.
+            let position = LogPosition(name.parse().ok()?);
+            (timeline.link(position) == listed.key).then_some(position)
         })
         .collect();
     positions.sort_unstable();
@@ -174,11 +184,26 @@ pub async fn assemble(
         match assembled(store, timeline, target, newest_shipped).await {
             Ok(assembled) => return Ok(assembled),
             // Only the newest, by `Latest`, is looked past.
-            Err(error) if point == Point::Latest => broken = broken.or(Some(error)),
+            // Only a history that is broken is looked past, never a store
+            // that did not answer: that would understate the point.
+            Err(error) if point == Point::Latest && is_broken(&error) => {
+                broken = broken.or(Some(error))
+            }
             Err(error) => return Err(error),
         }
     }
     Err(broken.unwrap_or_else(|| StorageError::corrupt(&timeline.prefix(), "nothing to restore")))
+}
+
+/// Whether `error` says what was shipped is lost or damaged, as opposed to
+/// the store not answering.
+fn is_broken(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::Missing { .. }
+            | StorageError::Corrupt { .. }
+            | StorageError::UnsupportedVersion { .. }
+    )
 }
 
 async fn assembled(
@@ -219,6 +244,18 @@ async fn assembled(
     }
     // Down from the checkpoint to where its restore starts.
     if let Some(manifest) = &manifest {
+        // Before it is walked down to: a checkpoint's say-so of where its
+        // replay starts is not trusted to be anywhere, as the walk is a
+        // fetch for each position.
+        let replayed = u64::try_from(manifest.replay.len()).unwrap_or(u64::MAX);
+        if replayed > 0
+            && manifest.replay_after.0.checked_add(replayed + 1) != Some(manifest.position.0)
+        {
+            return Err(StorageError::corrupt(
+                &current.key,
+                "the logs it replays are not those just before it",
+            ));
+        }
         let start = replay_start(manifest);
         while current.position > start {
             let Some(before) = current.before.clone() else {
