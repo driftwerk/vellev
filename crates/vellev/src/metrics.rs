@@ -829,6 +829,21 @@ impl Collector for Counted {
             None,
             counter.metric_type(),
         )?)?;
+        let mut family = encoder.encode_descriptor(
+            "merges_skipped",
+            "Merges not started, by why: over_cap, a half-dead segment whose rewrite is reckoned over the cap on a merge's build, counted once each time its tenant is opened",
+            None,
+            ConstCounter::new(0u64).metric_type(),
+        )?;
+        ConstCounter::new(merges.over_cap)
+            .encode(family.encode_family(&[("reason", "over_cap")])?)?;
+        let counter = ConstCounter::new(merges.over_plan);
+        counter.encode(encoder.encode_descriptor(
+            "merge_reckoning_over_plan",
+            "Merges whose gathered reckoning came to more than 2.6 times what was planned, each built all the same",
+            None,
+            counter.metric_type(),
+        )?)?;
         let spills = node.spills();
         let gauge = gauge_of(spills.bytes);
         gauge.encode(encoder.encode_descriptor(
