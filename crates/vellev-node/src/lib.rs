@@ -1264,6 +1264,20 @@ impl Tenant {
         self.work.writer.hold_merges_at_plan()
     }
 
+    /// Hold the tenant's merges as they are asked for, before they have
+    /// looked for any stop, until let go. For tests.
+    #[doc(hidden)]
+    pub fn hold_merges_as_asked(&self) -> Arc<vellev_storage::MergeGate> {
+        self.work.writer.hold_merges_as_asked()
+    }
+
+    /// Lose the hold on the tenant with its lease left as it is, as a
+    /// shutdown whose release hangs does. For tests.
+    #[doc(hidden)]
+    pub fn lose_hold(&self) {
+        self.work.hold.lose(Lost::Shutdown);
+    }
+
     /// Stop the tenant's merges, as a sweep does. For tests.
     #[doc(hidden)]
     pub fn stop_merges(&self) {
@@ -1830,7 +1844,7 @@ impl TenantWork {
             self.not_lost()?;
             let merged = self
                 .writer
-                .merge_giving_way(&|| false, flush_first)
+                .merge_giving_way(&|| self.hold.is_lost(), &|| false, flush_first)
                 .await
                 .map_err(|error| self.failed(error))?;
             if merged.is_none() {

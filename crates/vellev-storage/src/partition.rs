@@ -1444,6 +1444,8 @@ pub struct Writer {
     /// Where a test holds each merge as it has planned, with its turn and
     /// no lock: see [`Self::hold_merges_at_plan`].
     plan_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
+    /// See [`Self::hold_merges_as_asked`].
+    asked_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
     /// Where a test holds each rows pass off the async threads: see
     /// [`Self::hold_rows_passes`].
     rows_pass_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
@@ -1888,6 +1890,7 @@ impl Writer {
             keeping: Arc::default(),
             merge_gate: std::sync::Mutex::new(None),
             plan_gate: std::sync::Mutex::new(None),
+            asked_gate: std::sync::Mutex::new(None),
             rows_pass_gate: std::sync::Mutex::new(None),
             flushes_asked: AtomicUsize::new(0),
             adopted_gate: std::sync::Mutex::new(None),
@@ -3720,12 +3723,18 @@ impl Writer {
     /// it makes before its commit, and told how it went. Also returns a
     /// position, as a checkpoint was made, for a merge dropped once it had
     /// flushed first: what that made due is for the next to look at.
+    ///
+    /// `given_up` says whether the caller wants no merge made any more, as
+    /// once its hold on the tenant is lost. It is asked once this merge is
+    /// where a stop finds it, so a caller that has it say so before it stops
+    /// the writer's merges is either heard here or stops this one.
     pub async fn merge_giving_way(
         &self,
+        given_up: &(dyn Fn() -> bool + Sync),
         flush_due: &(dyn Fn() -> bool + Sync),
         flush_first: FlushFirst<'_>,
     ) -> Result<Option<LogPosition>> {
-        self.merging(None, flush_due, flush_first).await
+        self.merging(None, given_up, flush_due, flush_first).await
     }
 
     /// Time a merge's `phase`, begun at `began`, as come through or not.
@@ -3768,7 +3777,7 @@ impl Writer {
     /// merge planned at another epoch commits nothing. Not for use.
     #[doc(hidden)]
     pub async fn merge_planned_at(&self, planned: Option<u64>) -> Result<Option<LogPosition>> {
-        self.merging(planned, &|| false, FlushFirst::default())
+        self.merging(planned, &|| false, &|| false, FlushFirst::default())
             .await
     }
 
@@ -3777,9 +3786,15 @@ impl Writer {
     async fn merging(
         &self,
         planned: Option<u64>,
+        given_up: &(dyn Fn() -> bool + Sync),
         flush_due: &(dyn Fn() -> bool + Sync),
         flush_first: FlushFirst<'_>,
     ) -> Result<Option<LogPosition>> {
+        let gate = self.asked_gate.lock().expect("gate lock").clone();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
         let asked = self.merges_stopped.load(Ordering::SeqCst);
         let _merging = self.merge_build.lock().await;
         // Stopped by whoever lets the tenant go, or finds the lease lost,
@@ -3809,7 +3824,7 @@ impl Writer {
         let may_merge = async {
             // Stopped while it waited its turn: the stop is looked for once
             // this merge's own is where a stop finds it, so none is missed.
-            if self.merges_stopped.load(Ordering::SeqCst) != asked {
+            if self.merges_stopped.load(Ordering::SeqCst) != asked || given_up() {
                 return Ok(None);
             }
             if stopping.stopped(MergeStage::Planning) {
@@ -4771,6 +4786,16 @@ impl Writer {
     pub fn hold_merges_at_plan(&self) -> Arc<MergeGate> {
         let gate = Arc::new(MergeGate::default());
         *self.plan_gate.lock().expect("gate lock") = Some(gate.clone());
+        gate
+    }
+
+    /// Hold every merge from now on as it is asked for, before it has looked
+    /// for any stop, at the gate given back, until it is released. For tests
+    /// that lose a hold there.
+    #[doc(hidden)]
+    pub fn hold_merges_as_asked(&self) -> Arc<MergeGate> {
+        let gate = Arc::new(MergeGate::default());
+        *self.asked_gate.lock().expect("gate lock") = Some(gate.clone());
         gate
     }
 
