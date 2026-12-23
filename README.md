@@ -467,6 +467,16 @@ the least recently used are let go. It counts what the tenants hold at rest,
 not what a flush or merge copies while it runs, and with one tenant there is
 nothing to let go.
 
+Merges are also held to what the node is measured to hold. While its
+anonymous memory is at or past `VELLEV_MEMORY_HARD_LINE_PERCENT` (85) of the
+cgroup's `memory.max`, the node stops the merge planned last, a `compact`
+request's included, and lets its tenant go if nothing is using it, without
+flushing it: its latest writes are read back from the log at the next open.
+It then waits ten seconds, thirty while a stopped merge is still ending,
+before stopping another, unless memory has climbed by 2% of the limit
+meanwhile (`vellev_hard_line_stops_total`). 0 turns the line off, and a
+cgroup with no `memory.max` has none. Flushes and opens are not stopped.
+
 The node runs on jemalloc rather than the system's malloc. A flush or merge
 copies a run's vectors and frees the copies among what it keeps; glibc's
 malloc did not give that memory back, so a node held its high-water mark
@@ -1428,6 +1438,48 @@ cargo run --release -p vellev-index --example clustered_bench -- 200000 768   # 
 OBJECTS=1000000 cargo run --release -p vellev-storage --example vector_scale  # commit, flush, merge, search
 ```
 
+## Audit log
+
+Every operation only an admin key may do (the tenants and their keys, restore
+points, the restore window, restoring and backing up) is written to the node's log as one JSON
+line with the target `audit`, by the node that received the request,
+from its answer: so a refusal is written as well as a success. A request the
+node never answers (the client went, or a handler failed) is written as
+`cancelled` with status 0, as it may have been done; one the node cut off
+while handing over is written with the status of the `uncertain` answer it was
+given. One the node turns away while it is stopping, before it is taken on, is
+not written: nothing was done.
+
+| field | holds |
+|---|---|
+| `actor` | the admin key's name (`VELLEV_API_KEY_NAMES`), or `admin-N` for the Nth key in `VELLEV_API_KEYS` (blank entries not counted) with none; `tenant:<id>` for a tenant's key refused on an admin route |
+| `action`, `method` | the route as written in the API's description, and the HTTP method |
+| `tenant` | the tenant the route acts on (as the router read the path), `invalid` if that cannot be a tenant's name, empty for the routes of tenants as a whole |
+| `outcome`, `status` | `ok`, `unauthorized`, `forbidden`, `not_found`, `refused`, `error` or `cancelled`, and the status behind it (0 for cancelled) |
+| `request_id` | the client's `x-vellev-request` if it sent a UUID, else one the node made; the client picks it, so it is a correlation id and not unique or trusted (a replayed request repeats it) |
+
+The log's own `timestamp` says when. A body, a search text, a key, a part of
+one and a hash of one are never written.
+
+Name each admin key: `VELLEV_API_KEY_NAMES=ops,ci` for `VELLEV_API_KEYS=k1,k2`,
+in the same order of the keys that are used (a blank entry in `VELLEV_API_KEYS` is not a key and takes no name), each of at most 32 characters of `a-z`, `0-9`, `-` and `_`
+and none the same; fewer names than keys leaves the rest `admin-N`. A bad or
+repeated name stops the node at start-up and the message says which place
+it is, not what it holds. Names are not secrets, so they are set as any other
+setting, with `--secrets-fd` as well (the pipe takes only the database URL and the keys). A name that is a key is refused. **An unnamed key's label is its place
+in the list, so it changes if the list is reordered**; name them.
+
+A restore for a tenant another node holds is sent on to it: both write an
+event, with the same `request_id`. A duplicate is accepted; a missing event is
+not.
+
+A request with no key at all, or with a key that is nobody's, is no
+operation anyone did, so it is no event: it is counted in
+`vellev_unauthenticated_requests_total` and `vellev_unknown_key_requests_total`
+and written of, with the number kept back, at most once a second (target
+`probe`). Where the logs go, and how long they are kept, is the log
+shipper's: the node keeps no audit store of its own.
+
 ## Metrics
 
 Set `VELLEV_METRICS_LISTEN` (for example `0.0.0.0:9464`) and a node serves
@@ -1463,6 +1515,8 @@ port never serves metrics. Unset, no metrics are served.
   a `copy` to read from.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a
   turn, and waiting for one, now.
+- `vellev_unauthenticated_requests_total`, `vellev_unknown_key_requests_total`:
+  requests with no key, and with a key that is nobody's (see the audit log).
 - `vellev_store_errors_total{operation,kind}`: requests to the object store
   that failed, each try of one counted. `operation` is `get`, `put`,
   `head`, `list`, `delete` or `abort`; `kind` is `timeout` (no answer in
@@ -1566,3 +1620,33 @@ started to Docker Hub as `kingsleyh/vellev:sha-<commit>` (linux/amd64). A
 release tag names that same image by its version as well, for example
 `kingsleyh/vellev:0.2.0`. Pin a deployment to the `sha-` name or a version;
 there is no `latest`.
+
+## Instructions per search
+
+A pull request that touches what a search runs is held to the instructions
+each of six searches runs, counted under valgrind's callgrind on the pull
+request's head and on its base, one after the other on one runner
+(`.github/workflows/bench-instructions.yml`). A case may rise by the share
+`crates/vellev-storage/benches/limits.tsv` gives it, two per cent to begin
+with; raising that share is a visible change to that file, reviewed as any
+gate change; the limit applied to a case the base has is the base's, so a pull
+request cannot pass by raising its own (the gate's scripts and workflow are
+the pull request's own, and a change to them runs the gate and is reviewed). Only the instructions in the bench binary's own code
+are counted: libc's memcpy and malloc vary with where a buffer lies, by up to
+a per cent of a search, so they are reported and not gated, and a change that
+costs only in libc (more allocation, more copying) is not caught by this gate.
+The rise is measured against the base, so a run of changes each under its
+limit can add up; `limits.tsv` records the counts expected on main, and a
+case more than a tenth from them is warned of. The head's bench is built on
+the base's code, so a change a new bench needs from the code goes in its own
+pull request first. The gate is skipped for a change to nothing a search
+runs, and a manual run compares a commit with itself, which shows only that
+its counts are the same each time. The base and the head are
+each run twice, and the gate fails if two runs of one commit differ by more
+than a tenth of a per cent, so a count that is not the same each time is
+never believed. Locally:
+
+```sh
+cargo build --release -p vellev-storage --bench search_instructions
+scripts/bench-instructions/run-cases.sh target/release/deps/search_instructions-<hash> /tmp/ir
+```

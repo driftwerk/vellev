@@ -1,6 +1,8 @@
 //! What goes over the wire between a client and a node: the bodies of the
 //! HTTP API's requests and responses.
 
+pub mod wire;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use vellev_core::{Collection, CollectionName, ModelFault, ObjectId, Property, TenantId, Version};
@@ -575,7 +577,12 @@ pub struct Content {
     pub properties: Map<String, Json>,
     /// Left out, the collection embeds the object itself if it is set up
     /// to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::wire::vector"
+    )]
+    #[cfg_attr(feature = "openapi", schema(schema_with = crate::wire::vector_schema))]
     pub vector: Option<Vec<f32>>,
     /// Store it only if an object is stored under the id and is at this
     /// version: `conflict` (409) otherwise, with the version it is at,
@@ -603,7 +610,12 @@ pub struct Changes {
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub properties: Map<String, Json>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::wire::vector"
+    )]
+    #[cfg_attr(feature = "openapi", schema(schema_with = crate::wire::vector_schema))]
     pub vector: Option<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_if: Option<OnlyIf>,
@@ -655,7 +667,12 @@ pub enum Change {
         #[serde(default)]
         #[cfg_attr(feature = "openapi", schema(value_type = Object))]
         properties: Map<String, Json>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::wire::vector"
+        )]
+        #[cfg_attr(feature = "openapi", schema(schema_with = crate::wire::vector_schema))]
         vector: Option<Vec<f32>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         only_if_version: Option<Version>,
@@ -667,7 +684,12 @@ pub enum Change {
         #[serde(default)]
         #[cfg_attr(feature = "openapi", schema(value_type = Object))]
         properties: Map<String, Json>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::wire::vector"
+        )]
+        #[cfg_attr(feature = "openapi", schema(schema_with = crate::wire::vector_schema))]
         vector: Option<Vec<f32>>,
     },
     /// Merge into a stored object: a property sent as null is removed.
@@ -679,7 +701,12 @@ pub enum Change {
         #[serde(default)]
         #[cfg_attr(feature = "openapi", schema(value_type = Object))]
         properties: Map<String, Json>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::wire::vector"
+        )]
+        #[cfg_attr(feature = "openapi", schema(schema_with = crate::wire::vector_schema))]
         vector: Option<Vec<f32>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         only_if: Option<OnlyIf>,
@@ -804,7 +831,12 @@ pub struct Weighted {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Nearest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::wire::vector"
+    )]
+    #[cfg_attr(feature = "openapi", schema(schema_with = crate::wire::vector_schema))]
     pub vector: Option<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -847,7 +879,12 @@ pub struct Hybrid {
     pub text: String,
     /// What `text` means. Left out, the collection embeds the text if it
     /// is set up to; failing that, the words alone decide.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::wire::vector"
+    )]
+    #[cfg_attr(feature = "openapi", schema(schema_with = crate::wire::vector_schema))]
     pub vector: Option<Vec<f32>>,
     /// The weight of meaning against wording, from 0 to 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]

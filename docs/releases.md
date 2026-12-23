@@ -516,6 +516,13 @@ A node of an earlier release does not know the flag and exits with status
   13,340 objects/s, group commits unchanged), opening 4M rows from
   their segments about 12% longer, resident memory about 10% more.
   Searches are unchanged.
+- **Merges are stopped at a hard line on measured memory.** A node whose
+  cgroup has a `memory.max` watches its anonymous memory, and at
+  `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),
+  stops the merge planned last and lets its tenant go if nothing is using
+  it. Counted in `vellev_hard_line_stops_total`, among
+  `vellev_merges_stopped_total{reason="let_go"}`, and the tenants in
+  `vellev_tenants_let_go_total{reason="hard_line"}`.
 - **`vellev_merges_stopped_for_budget_total` counts each merge once, and
   none a stop came too late for**, where it counted one for every sweep
   that found a merge stopped still under way, and for stops that let the
@@ -759,6 +766,21 @@ New:
 - `Records::delete_if_version(id, version)`, and `Error::version()`: the
   version an object is at, when a write conditional on it was refused.
   `Stored::version` on everything read.
+
+### Vectors as base64
+
+A vector in a request (`vector` of an object, a change, a batch's `upsert`,
+`insert` and `patch`, `nearest` and `hybrid`) may be a string of base64
+holding its little-endian `f32`s, four bytes each, instead of an array of
+numbers: `"AACAPw=="` is `[1.0]`. Standard alphabet, padding required. A node
+reads a string without parsing a number from text: about five times fewer
+instructions to read the body of a search with a 768-number vector (measured
+on the path the node reads a body by), and a body under a third the size.
+What a node answers is unchanged. A node of the release before refuses the
+string as a bad vector, so send it only to nodes of this release;
+`vellev-api` gains `wire::{encode, decode}` and the field attribute
+`wire::vector`, and the field types of the request types are as they were.
+The import format (`vellev import`) still takes arrays only.
 
 ### vellev-api
 

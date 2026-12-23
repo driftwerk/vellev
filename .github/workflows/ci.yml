@@ -8,9 +8,13 @@ on:
   # A release is checked by the same gates first.
   workflow_call:
 
+# A newer push to a pull request supersedes the run it started. A run on main
+# (or on a tag, through a release) is the gate for that commit's image, so
+# it is never cancelled by a later merge, and each commit and ref has a group of its
+# own, so a run is not held pending, and then dropped, behind another.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -57,8 +61,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  test:
-    name: Test
+  # The unoptimised tests, and the one that needs a file system that fills.
+  # The rules that only mean something optimised run beside this in
+  # `test-optimised`; `test` below waits for both.
+  test-debug:
+    name: Tests, unoptimised
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -80,6 +87,44 @@ jobs:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+      # A merge gathering its vectors on a file system that really fills.
+      - name: A merge on a full disk
+        env:
+          VELLEV_SMALL_DISK: /mnt/small
+        run: |
+          sudo mkdir -p "$VELLEV_SMALL_DISK"
+          sudo mount -t tmpfs -o size=64m tmpfs "$VELLEV_SMALL_DISK"
+          sudo chmod 777 "$VELLEV_SMALL_DISK"
+          cargo test --locked -p vellev-storage --test merge_spill -- \
+            --ignored --exact a_disk_that_really_fills_fails_the_merge_and_leaves_nothing \
+            | tee full-disk.log
+          grep -q "test result: ok. 1 passed" full-disk.log
+
+  # What is built for release and measured: the rules left out of the job
+  # above because built for debugging they take far too long. Same tests as
+  # before, in a job of their own so that the two build and run at once.
+  test-optimised:
+    name: Tests, optimised
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
       # The index's own tests again, optimised, as it ships.
       - name: Index tests, optimised
         run: cargo test --release --locked -p vellev-index --lib
@@ -122,18 +167,23 @@ jobs:
           # The rules ran, every one listed: not left out by their names or
           # their ignore, however many the list comes to.
           grep -q "test result: ok. ${#rules[@]} passed" reckoning.log
-      # A merge gathering its vectors on a file system that really fills.
-      - name: A merge on a full disk
+
+  # The check a merge requires (the ruleset names `Test`): green only when
+  # both halves are. `always()` so that a failed or cancelled half fails this
+  # one, and does not leave it skipped, which a required check counts as met.
+  test:
+    name: Test
+    needs: [test-debug, test-optimised]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Both halves passed
         env:
-          VELLEV_SMALL_DISK: /mnt/small
+          DEBUG: ${{ needs.test-debug.result }}
+          OPTIMISED: ${{ needs.test-optimised.result }}
         run: |
-          sudo mkdir -p "$VELLEV_SMALL_DISK"
-          sudo mount -t tmpfs -o size=64m tmpfs "$VELLEV_SMALL_DISK"
-          sudo chmod 777 "$VELLEV_SMALL_DISK"
-          cargo test --locked -p vellev-storage --test merge_spill -- \
-            --ignored --exact a_disk_that_really_fills_fails_the_merge_and_leaves_nothing \
-            | tee full-disk.log
-          grep -q "test result: ok. 1 passed" full-disk.log
+          echo "unoptimised: $DEBUG, optimised: $OPTIMISED"
+          [ "$DEBUG" = success ] && [ "$OPTIMISED" = success ]
 
   # The benchmark fixture's tools, on tiny hand-made data.
   fixture-scripts:

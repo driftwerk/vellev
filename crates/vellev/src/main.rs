@@ -344,6 +344,7 @@ async fn main() -> Result<ExitCode> {
             let (limits, store) = config.checked()?;
             let trusted = vellev::identity::IdentityKeys::parse(&config.identity_keys)?;
             let app = App::new(config.keys()?, limits)
+                .naming(config.admin_labels()?)
                 .trusting(trusted)
                 .running_on(&GLOBAL);
             let app = match &config.cache_dir {
