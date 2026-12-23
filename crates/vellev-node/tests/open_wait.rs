@@ -267,3 +267,20 @@ async fn a_read_whose_opener_ended_is_answered_and_the_next_open_is_waited_for()
     assert!(within("the next open", writer).await.unwrap());
     assert!(!within("the next read", read).await.unwrap());
 }
+
+/// M6-R3. A copy already open opens nothing to read from: a read is
+/// answered from it at once, as the writer opens.
+#[tokio::test]
+async fn a_read_with_a_copy_already_open_does_not_wait() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    assert!(within("the copy", reading(&node, "acme")).await.unwrap());
+    node.hold_openings(OpeningHeld::Waiting);
+    let writer = opening(&node, "acme");
+    a_while().await;
+    assert!(within("the read", reading(&node, "acme")).await.unwrap());
+    node.hold_openings(OpeningHeld::Not);
+    assert!(within("the open", writer).await.unwrap());
+    assert_eq!(node.opens().copies, 1);
+}
