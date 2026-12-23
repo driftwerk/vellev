@@ -525,6 +525,19 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
         ConstCounter::new(timings.merges_ended(end))
             .encode(family.encode_family(&[("outcome", end.name())])?)?;
     }
+    let stalls = vellev_storage::shipper::stalls_taken();
+    let mut family = encoder.encode_descriptor(
+        "shipping_stalls",
+        "Stalls the shippers of continuous backup have taken, by reason: a run that stalls ships nothing more until it is looked into. corrupt is a head, link or checkpoint file that is not a whole frame, which no link is made over",
+        None,
+        counter.metric_type(),
+    )?;
+    for (reason, count) in vellev_storage::shipper::STALL_REASONS
+        .into_iter()
+        .zip(stalls)
+    {
+        ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
+    }
     let let_go = node.let_go();
     let mut family = encoder.encode_descriptor(
         "tenants_let_go",

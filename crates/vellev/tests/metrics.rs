@@ -1387,3 +1387,17 @@ async fn every_way_the_store_and_the_coordinator_can_fail_has_a_series_from_the_
     );
     served.stop().await;
 }
+
+/// DW-692: a run of continuous backup that stalls is counted, by why, so
+/// that a corrupt checkpoint file is seen without reading logs.
+#[tokio::test]
+async fn the_stalls_of_continuous_backup_are_reported_by_reason() {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    for reason in vellev_storage::shipper::STALL_REASONS {
+        assert!(
+            sample(&text, "vellev_shipping_stalls_total", &[("reason", reason)]).is_some(),
+            "{reason}: {text}"
+        );
+    }
+}
