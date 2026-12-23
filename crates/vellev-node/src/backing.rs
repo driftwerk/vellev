@@ -1114,6 +1114,7 @@ impl Inner {
             hold: self.settings.backup_claim,
             within: self.settings.request_bounds.coordinator,
             deleted: Arc::default(),
+            unanswered: Arc::default(),
             releasing: self.releasing.clone(),
         };
         let asked = self.settings.claim_clock.now();
@@ -1540,6 +1541,97 @@ impl Blobs for Deleting {
     }
 }
 
+/// Notes on drop that a delete was not answered as done.
+#[cfg(test)]
+struct NotingUnanswered<'a> {
+    to: &'a AtomicBool,
+    done: bool,
+}
+
+#[cfg(test)]
+impl Drop for NotingUnanswered<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.to.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A store that notes each delete sent through it that was not answered as
+/// done, and keeps the note: one that errors, is given up, or whose future
+/// is dropped may yet land, for the store may have it, and a later delete
+/// answered as done says nothing of it. For a
+/// claim to back up under which old log is cleared (DW-668), whose deletes
+/// go one at a time; contrast [`Deleting`], which notes any delete sent.
+#[cfg(test)]
+#[derive(Debug)]
+struct Pruning {
+    inner: Arc<dyn Blobs>,
+    unanswered: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl Blobs for Pruning {
+    fn as_written(&self, key: &str) -> bool {
+        self.inner.as_written(key)
+    }
+    fn lists_from_in_key_order(&self) -> bool {
+        self.inner.lists_from_in_key_order()
+    }
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn put_new(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<Created> {
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    fn lands_within(&self) -> Duration {
+        self.inner.lands_within()
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.inner.put_parts(key, parts).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list_from(prefix, after, limit).await
+    }
+    async fn list_within(
+        &self,
+        prefix: &str,
+        each: Duration,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list_within(prefix, each).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        // Noted when this is dropped unless the answer was that it was done:
+        // an error, a request given up, and a future dropped, all alike.
+        let mut noting = NotingUnanswered {
+            to: &self.unanswered,
+            done: false,
+        };
+        let answered = self.inner.delete(key).await;
+        noting.done = answered.is_ok();
+        answered
+    }
+}
+
 /// What a claim is the right to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Right {
@@ -1564,6 +1656,10 @@ pub(crate) struct Claimed {
     /// Whether a delete was sent under the claim, through a store that
     /// says so ([`Claim::deleting_through`]).
     pub(crate) deleted: Arc<AtomicBool>,
+    /// Whether a delete sent under the claim through a store that says so
+    /// ([`Claim::pruning_through`]) has not been answered as done: sent
+    /// and not answered, answered with an error, or dropped.
+    pub(crate) unanswered: Arc<AtomicBool>,
     /// The tasks that let go a claim dropped before it was let go, for
     /// whoever must wait for them ([`Inner::backing_ended`]).
     pub(crate) releasing: Releasing,
@@ -1753,6 +1849,22 @@ impl Claim {
         })
     }
 
+    /// `store`, noting on the claim each delete sent through it that was
+    /// not answered as done: so that the claim, dropped, knows whether one
+    /// may still be on its way ([`Claim::left_to_run_out`]). For deletes
+    /// sent one at a time, as clearing old log does (DW-668): not
+    /// [`Claim::deleting_through`], which notes any delete sent.
+    ///
+    /// Built for tests only until the clearing of old log is (build step 3
+    /// of the design), as nothing else uses it.
+    #[cfg(test)]
+    pub(crate) fn pruning_through(&self, store: Arc<dyn Blobs>) -> Arc<dyn Blobs> {
+        Arc::new(Pruning {
+            inner: store,
+            unanswered: self.of.unanswered.clone(),
+        })
+    }
+
     /// Whether the claim, dropped now, is to be left to run out rather
     /// than let go: a claim to purge under which a delete was sent. The
     /// purge it was dropped from did not end well, or it would have been
@@ -1768,7 +1880,13 @@ impl Claim {
     /// on the very keys, if it took the old one's lineage up from a
     /// backup.
     fn left_to_run_out(&self) -> bool {
-        self.of.right == Right::Purge && self.of.deleted.load(Ordering::SeqCst)
+        match self.of.right {
+            Right::Purge => self.of.deleted.load(Ordering::SeqCst),
+            // A backup's claim under which a delete was sent that may yet
+            // land: one that errored, was given up or was dropped. Every
+            // other exit lets the claim go at once.
+            Right::BackUp => self.of.unanswered.load(Ordering::SeqCst),
+        }
     }
 }
 
@@ -2369,6 +2487,7 @@ mod tests {
             hold: Duration::from_secs(60),
             within: WITHIN,
             deleted: Arc::default(),
+            unanswered: Arc::default(),
             releasing: releasing.clone(),
         };
         (claimed.renewed(Duration::ZERO), releasing)
@@ -2417,6 +2536,75 @@ mod tests {
         store.delete("a-file").await.unwrap();
         drop(claim);
         assert_eq!(released(&releasing), 1, "left to run out");
+    }
+
+    /// A store whose deletes are never answered.
+    #[derive(Debug)]
+    struct Hangs;
+
+    #[async_trait::async_trait]
+    impl Blobs for Hangs {
+        async fn put(&self, key: &str, _bytes: Bytes) -> vellev_storage::Result<()> {
+            Err(whole(key))
+        }
+        async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+            Err(whole(key))
+        }
+        async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+            Err(whole(prefix))
+        }
+        async fn delete(&self, _key: &str) -> vellev_storage::Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    /// Clearing old log deletes under a claim to back up, one at a time. A
+    /// delete that was answered as done leaves nothing on its way, so the
+    /// claim is let go at once.
+    #[tokio::test]
+    async fn a_claim_to_back_up_dropped_after_its_deletes_were_answered_is_let_go() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.pruning_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        store.delete("another").await.unwrap();
+        drop(claim);
+        assert_eq!(released(&releasing), 1, "left to run out");
+    }
+
+    /// One answered with an error, or given up, may yet land: the claim is
+    /// left to run out, as a claim to purge is, so that no other node
+    /// claims the tenant under a delete still to land.
+    #[tokio::test]
+    async fn a_claim_to_back_up_dropped_after_a_delete_failed_is_left_to_run_out() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.pruning_through(Arc::new(Paced::default()));
+        store.delete("a-file").await.unwrap_err();
+        drop(claim);
+        assert_eq!(released(&releasing), 0, "let go with a delete in doubt");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_claim_to_back_up_dropped_after_a_delete_was_cut_short_is_left_to_run_out() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.pruning_through(Arc::new(Hangs));
+        tokio::time::timeout(Duration::from_secs(5), store.delete("a-file"))
+            .await
+            .unwrap_err();
+        drop(claim);
+        assert_eq!(released(&releasing), 0, "let go with a delete in doubt");
+    }
+
+    /// A failed delete is told by its answer, whatever came before: a later
+    /// delete answered as done does not clear one that was not.
+    #[tokio::test]
+    async fn a_delete_answered_after_one_that_failed_does_not_clear_it() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let failing = claim.pruning_through(Arc::new(Paced::default()));
+        let working = claim.pruning_through(in_memory());
+        failing.delete("a-file").await.unwrap_err();
+        working.delete("another").await.unwrap();
+        drop(claim);
+        assert_eq!(released(&releasing), 0, "the failed delete was forgotten");
     }
 
     /// A right that ran out under a store's work is told as the claim
