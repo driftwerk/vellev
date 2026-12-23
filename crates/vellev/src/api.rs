@@ -389,9 +389,17 @@ async fn write(
         Mutation::CreateCollection(schema) => app.embeds_through(schema),
         _ => Ok(()),
     })?;
-    let tenant = app.node()?.tenant(tenant).await?;
+    let node = app.node()?;
     let batch = Writes { request, mutations };
-    Ok(Json(written(tenant.write(batch).await?)))
+    node.refuse_unembeddable(tenant, &batch).await?;
+    let held = node.tenant(tenant).await?;
+    match held.write(batch).await {
+        Ok(receipt) => Ok(Json(written(receipt))),
+        Err(error) => {
+            node.give_up_if_unable(&held, &error).await;
+            Err(error.into())
+        }
+    }
 }
 
 /// Read `tenant` through `reader` in a turn of the node's, off the async

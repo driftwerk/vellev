@@ -434,6 +434,21 @@ struct Loading<'a> {
 }
 
 impl Partition {
+    /// The texts `mutations` would leave to be embedded were they committed
+    /// to this state, written in `format`, with how each is embedded: for a
+    /// node that only follows the partition, to see what a write would need.
+    pub fn wanted(&self, mutations: &[Mutation], format: u16) -> Vec<(Embedding, String)> {
+        self.read(|state| {
+            let mut draft = Draft::new(state, format);
+            let _ = draft.batch(mutations.to_vec());
+            let (_, wanted) = draft.finish();
+            wanted
+                .into_iter()
+                .map(|wanted| (wanted.embedding, wanted.text))
+                .collect()
+        })
+    }
+
     pub fn key(&self) -> &PartitionKey {
         &self.key
     }
@@ -1974,15 +1989,7 @@ impl Writer {
     /// [`Self::commit_group_with`], rather than have the commit make them
     /// while every other write waits.
     pub fn wanted(&self, mutations: &[Mutation]) -> Vec<(Embedding, String)> {
-        self.partition.read(|state| {
-            let mut draft = Draft::new(state, self.writes());
-            let _ = draft.batch(mutations.to_vec());
-            let (_, wanted) = draft.finish();
-            wanted
-                .into_iter()
-                .map(|wanted| (wanted.embedding, wanted.text))
-                .collect()
-        })
+        self.partition.wanted(mutations, self.writes())
     }
 
     /// As [`Self::commit_group`], using `made` for any vector the commit

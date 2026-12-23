@@ -1179,6 +1179,13 @@ impl Collector for Counted {
                 )?;
             }
         }
+        let gauge = gauge_of(node.unusable_models());
+        gauge.encode(encoder.encode_descriptor(
+            "embedding_models_unusable",
+            "Embedding models collections asked this node for that it could not run, by its build or setup or a lasting fault, and has not run since",
+            None,
+            gauge.metric_type(),
+        )?)?;
         let gauge = gauge_of(node.local_models_loaded());
         gauge.encode(encoder.encode_descriptor(
             "local_models_loaded",

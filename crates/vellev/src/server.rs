@@ -926,9 +926,19 @@ async fn forwarded(
     let (Some(tenant), false, Ok(node)) = (tenant, sent_on, app.node()) else {
         return Ok(next.run(request).await);
     };
-    let holder = match node.tenant(&tenant).await {
-        Err(NodeError::Elsewhere { holder, .. }) => holder,
-        _ => return Ok(next.run(request).await),
+    // A node that cannot run some model takes no tenant here, before it
+    // is known what the write needs: it only looks for who holds it, and
+    // leaves the rest to the handler (DW-669).
+    let holder = if node.unusable_models() > 0 && !node.holds(&tenant) {
+        match node.holder(&tenant).await {
+            Ok(Some(holder)) => holder,
+            _ => return Ok(next.run(request).await),
+        }
+    } else {
+        match node.tenant(&tenant).await {
+            Err(NodeError::Elsewhere { holder, .. }) => holder,
+            _ => return Ok(next.run(request).await),
+        }
     };
     if holder.address().is_none() {
         return Ok(next.run(request).await);

@@ -3176,6 +3176,92 @@ impl Node {
         Ok(holder.filter(|holder| *holder != self.0.settings.node))
     }
 
+    /// How many models this node's tenants have asked it for that it could
+    /// not run: see [`vellev_embed::Embedders::unusable_models`].
+    pub fn unusable_models(&self) -> usize {
+        self.0.embedders.unusable_models()
+    }
+
+    /// Whether this node writes for `tenant` now.
+    pub fn holds(&self, tenant: &TenantId) -> bool {
+        self.0.held(tenant).is_some()
+    }
+
+    /// Refuse `batch` if this node does not hold `tenant`, nobody else
+    /// does, and it is known that this node cannot make a vector the batch
+    /// needs: the tenant is then not taken, and is left for a node that can.
+    /// Looks at a copy of the tenant, and only on a node that has met a
+    /// model it cannot run.
+    pub async fn refuse_unembeddable(&self, tenant: &TenantId, batch: &Batch) -> Result<()> {
+        self.0.served(tenant)?;
+        if self.unusable_models() == 0 || self.holds(tenant) || self.holder(tenant).await?.is_some()
+        {
+            return Ok(());
+        }
+        let reader = self.reader(tenant, Freshness::Strong).await?;
+        // A request answered already is answered as it was.
+        let answered = batch
+            .request
+            .is_some_and(|request| reader.read(|state| state.answered(request)));
+        if answered {
+            return Ok(());
+        }
+        let wanted = reader.read_sighted(|_, sighted| sighted.partition.clone());
+        let cannot = wanted
+            .wanted(&batch.mutations, FORMAT_VERSION)
+            .into_iter()
+            .find_map(|(embedding, _)| self.0.embedders.cannot(&embedding));
+        match cannot {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Give `tenant` up if `error`, met in writing for it, is that this
+    /// node cannot run a model of its: so that the next write goes to a
+    /// node that may. Kept while a restore runs on it, which giving it up
+    /// would stop.
+    pub async fn give_up_if_unable(&self, tenant: &Arc<Tenant>, error: &NodeError) {
+        let NodeError::Storage(error) = error else {
+            return;
+        };
+        let StorageError::Embedding {
+            model,
+            lasting: Some(_),
+            ..
+        } = error.root()
+        else {
+            return;
+        };
+        // Only if it will not be taken again for such a write, so that the
+        // lease does not move back and forth.
+        let unable = tenant.read(|state| {
+            state.collections().any(|schema| {
+                schema.embedding.model == *model
+                    && self.0.embedders.cannot(&schema.embedding).is_some()
+            })
+        });
+        if !unable || tenant.running.lock().expect("running lock").is_some() {
+            return;
+        }
+        {
+            let mut open = self.0.opened();
+            let same = open
+                .tenants
+                .get(tenant.id())
+                .and_then(|opening| opening.get())
+                .is_some_and(|held| Arc::ptr_eq(held, tenant));
+            if !same {
+                return;
+            }
+            open.tenants.remove(tenant.id());
+        }
+        tracing::warn!(tenant = %tenant.id(), %model, "giving up a tenant whose model this node cannot run");
+        tenant.work.hold.lose(Lost::LetGo);
+        let lease = tenant.work.writer.lease().clone();
+        self.0.release(&lease, true).await;
+    }
+
     /// Give up every tenant, so that another node can write for them at
     /// once rather than when the leases run out, and open no more. Each
     /// lease is given up as its opening resolves, at most
