@@ -1585,7 +1585,9 @@ port never serves metrics. Unset, no metrics are served.
 
 - `vellev_request_seconds{route,method,status}`: each request to a keyed
   route, whole.
-- `vellev_stage_seconds{route,stage}`: the stages a request passes
+- `vellev_stage_seconds{route,stage}`: (buckets, here and in
+  `vellev_request_seconds`: 0.1 ms doubling to 3.3 s, and an edge at 0.5, 1,
+  2, 5, 10 and 25 ms) the stages a request passes
   through. `auth` finds a tenant key's tenant (an admin key has no
   lookup); `body` receives and parses a JSON body; `reader` finds what a
   read is answered from, opening a tenant if it must; `embed` embeds a

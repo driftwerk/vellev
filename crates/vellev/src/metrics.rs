@@ -153,9 +153,22 @@ struct RouteLabels {
 
 type Histograms<L> = Family<L, Histogram, fn() -> Histogram>;
 
+/// The edges of a histogram of seconds: from 100 µs to about 3.3 s,
+/// doubling, and besides them an edge at each of section 6's stage targets
+/// (0.5, 1, 2, 5, 10 and 25 ms), so that a p99 is under a target or over
+/// it, not somewhere inside a bucket. Every edge there was stays, so what
+/// is keyed on one keeps working.
+fn seconds_edges() -> Vec<f64> {
+    let mut edges: Vec<f64> = exponential_buckets(0.0001, 2.0, 16).collect();
+    edges.extend([0.0005, 0.001, 0.002, 0.005, 0.010, 0.025]);
+    edges.sort_by(f64::total_cmp);
+    edges.dedup();
+    edges
+}
+
 /// Seconds, from 100 µs to about 3.3 s.
 fn seconds() -> Histogram {
-    Histogram::new(exponential_buckets(0.0001, 2.0, 16))
+    Histogram::new(seconds_edges())
 }
 
 /// Counts of work, from 1 to about 4 million.
@@ -1421,6 +1434,29 @@ pub fn router(app: App) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_seconds_buckets_keep_every_old_edge_and_have_an_edge_at_each_stage_target() {
+        let edges = seconds_edges();
+        // Sorted, no edge twice.
+        assert!(edges.windows(2).all(|w| w[0] < w[1]), "{edges:?}");
+        // Every edge a dashboard or alert may already name stays.
+        for k in 0..16 {
+            let old = 0.0001 * 2f64.powi(k);
+            assert!(
+                edges.iter().any(|e| (e - old).abs() < old * 1e-9),
+                "the old edge {old} is gone"
+            );
+        }
+        // Section 6's stage targets, so a p99 is held or over, never inside
+        // a bucket: 0.5, 1, 2, 5, 10 and 25 ms.
+        for target in [0.0005, 0.001, 0.002, 0.005, 0.010, 0.025] {
+            assert!(
+                edges.iter().any(|e| (e - target).abs() < target * 1e-9),
+                "no edge at {target} s"
+            );
+        }
+    }
 
     #[test]
     fn every_stage_has_its_own_name() {
