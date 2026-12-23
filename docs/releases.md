@@ -516,6 +516,13 @@ A node of an earlier release does not know the flag and exits with status
   13,340 objects/s, group commits unchanged), opening 4M rows from
   their segments about 12% longer, resident memory about 10% more.
   Searches are unchanged.
+- **Merges are stopped at a hard line on measured memory.** A node whose
+  cgroup has a `memory.max` watches its anonymous memory, and at
+  `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),
+  stops the merge planned last and lets its tenant go if nothing is using
+  it. Counted in `vellev_hard_line_stops_total`, among
+  `vellev_merges_stopped_total{reason="let_go"}`, and the tenants in
+  `vellev_tenants_let_go_total{reason="hard_line"}`.
 - **`vellev_merges_stopped_for_budget_total` counts each merge once, and
   none a stop came too late for**, where it counted one for every sweep
   that found a merge stopped still under way, and for stops that let the
@@ -523,6 +530,11 @@ A node of an earlier release does not know the flag and exits with status
   neither its rate nor a bench's `stopped_for_budget` across the change.
   `vellev_merges_stopped_total{reason}` is new: merges stopped or cut off
   as a hold on a tenant is lost, each once, by why.
+- **A large segment is no longer merged with a few small ones.** Segments
+  are merged together only where the largest of them holds no more live rows than the
+  rest together, one of fewer rows than `flush_rows` counting as that many.
+  A large tenant has merges write far less, and can have more segments for a
+  search to visit. A segment half dead is still rewritten on its own.
 - **A tenant's flushes no longer wait behind its merges.** They run on a
   task of their own, so a flush due while the tenant's merge builds
   commits in a flush's own time, where it waited for the build. A merge
@@ -759,6 +771,21 @@ New:
 - `Records::delete_if_version(id, version)`, and `Error::version()`: the
   version an object is at, when a write conditional on it was refused.
   `Stored::version` on everything read.
+
+### Vectors as base64
+
+A vector in a request (`vector` of an object, a change, a batch's `upsert`,
+`insert` and `patch`, `nearest` and `hybrid`) may be a string of base64
+holding its little-endian `f32`s, four bytes each, instead of an array of
+numbers: `"AACAPw=="` is `[1.0]`. Standard alphabet, padding required. A node
+reads a string without parsing a number from text: about five times fewer
+instructions to read the body of a search with a 768-number vector (measured
+on the path the node reads a body by), and a body under a third the size.
+What a node answers is unchanged. A node of the release before refuses the
+string as a bad vector, so send it only to nodes of this release;
+`vellev-api` gains `wire::{encode, decode}` and the field attribute
+`wire::vector`, and the field types of the request types are as they were.
+The import format (`vellev import`) still takes arrays only.
 
 ### vellev-api
 

@@ -1241,6 +1241,9 @@ pub struct Writer {
     /// Whether the merge under way has planned, holding its turn: read only
     /// under `merge_stop`'s lock, and meaning nothing unless it holds a stop.
     merge_planned_mark: AtomicBool,
+    /// Its place among all the node's plans, the later the greater: set with
+    /// the planned mark, and meaning nothing without it.
+    merge_planned_order: AtomicU64,
     /// Whether the writer is being let go, so that no merge or rows pass is
     /// to begin on it: set and read only under `merge_stop`'s lock, and
     /// never cleared.
@@ -1284,6 +1287,18 @@ pub enum MergesEnded {
     /// begins on the writer from now on, and the merge under way, if any,
     /// is stopped; `stopped` says this call stopped it.
     Ended { stopped: bool },
+}
+
+/// What [`Writer::stop_planned`] did.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoppedPlanned {
+    /// Nothing: the merge is no longer one a stop ends.
+    Not,
+    /// The merge was stopped, and the writer goes on merging.
+    Kept,
+    /// The merge was stopped, and none begins on the writer from now on.
+    Closed,
 }
 
 /// A rows pass under way, counted in its writer's `rows_passes` until it
@@ -1621,6 +1636,7 @@ impl Writer {
             stops_past_loading: AtomicU64::new(0),
             merge_past_loading: AtomicBool::new(false),
             merge_planned_mark: AtomicBool::new(false),
+            merge_planned_order: AtomicU64::new(0),
             merges_closed: AtomicBool::new(false),
             rows_passes: Arc::default(),
             merge_task: std::sync::Mutex::new(None),
@@ -3528,6 +3544,8 @@ impl Writer {
         let _under_way = lock(&self.merge_stop);
         let stopped = stopping.is_stopped();
         if !stopped {
+            let order = self.merge_builds.next_plan();
+            self.merge_planned_order.store(order, Ordering::SeqCst);
             self.merge_planned_mark.store(true, Ordering::SeqCst);
         }
         !stopped
@@ -4064,6 +4082,43 @@ impl Writer {
         MergesEnded::Ended {
             stopped: stopping.stopped,
         }
+    }
+
+    /// The merge under way that a stop would end and that has planned, as
+    /// its place among the node's plans: the later the greater. None queued
+    /// for a turn, stopped already, or past loading back what it built.
+    #[doc(hidden)]
+    pub fn planned_at(&self) -> Option<u64> {
+        let under_way = lock(&self.merge_stop);
+        self.planned_at_under(&under_way)
+    }
+
+    fn planned_at_under(&self, under_way: &Option<Stop>) -> Option<u64> {
+        let stoppable = under_way.as_ref().is_some_and(|stop| !stop.is_stopped())
+            && self.merge_planned_mark.load(Ordering::SeqCst)
+            && !self.merge_past_loading.load(Ordering::SeqCst);
+        stoppable.then(|| self.merge_planned_order.load(Ordering::SeqCst))
+    }
+
+    /// Stop the merge [`Self::planned_at`] gave as `order`, if it still is
+    /// one a stop ends, all under the lock it is asked under. That merge and
+    /// no other: one waiting behind it goes on. With `close`, and no rows
+    /// pass under way, no merge or rows pass begins on the writer from now
+    /// on, as for a tenant being let go.
+    #[doc(hidden)]
+    pub fn stop_planned(&self, order: u64, close: bool) -> StoppedPlanned {
+        let under_way = lock(&self.merge_stop);
+        if self.planned_at_under(&under_way) != Some(order) {
+            return StoppedPlanned::Not;
+        }
+        if let Some(stop) = under_way.as_ref() {
+            stop.stop();
+        }
+        if !close || self.rows_passes.load(Ordering::SeqCst) > 0 {
+            return StoppedPlanned::Kept;
+        }
+        self.merges_closed.store(true, Ordering::SeqCst);
+        StoppedPlanned::Closed
     }
 
     /// Have each merge's build panic from now on, or not. For tests that
@@ -5325,7 +5380,39 @@ mod tests {
         fanout: 2,
         rows: 1_000_000,
         clustered_above: state::CLUSTERED_ABOVE,
+        flush_rows: 50_000,
     };
+
+    /// The hard line's stop (node memory note, §2.7): only the planned
+    /// merge it names, short of loading back and not stopped already; and
+    /// a rows pass under way leaves the writer merging, its merge stopped.
+    #[tokio::test]
+    async fn a_planned_merge_is_stopped_only_as_it_was_found() {
+        let writer = writer().await;
+        let planned = |order: u64| {
+            *lock(&writer.merge_stop) = Some(Stop::default());
+            writer.merge_planned_mark.store(true, Ordering::SeqCst);
+            writer.merge_planned_order.store(order, Ordering::SeqCst);
+            writer.merge_past_loading.store(false, Ordering::SeqCst);
+        };
+        planned(7);
+        assert_eq!(writer.planned_at(), Some(7));
+        assert_eq!(writer.stop_planned(6, true), StoppedPlanned::Not);
+        writer.merge_past_loading.store(true, Ordering::SeqCst);
+        assert_eq!(writer.stop_planned(7, true), StoppedPlanned::Not);
+        planned(8);
+        let passing = writer.rows_passing().unwrap();
+        assert_eq!(writer.stop_planned(8, true), StoppedPlanned::Kept);
+        assert_eq!(writer.stop_planned(8, true), StoppedPlanned::Not);
+        drop(passing);
+        assert!(
+            writer.rows_passing().is_some(),
+            "closed with a pass under way"
+        );
+        planned(9);
+        assert_eq!(writer.stop_planned(9, true), StoppedPlanned::Closed);
+        assert!(writer.rows_passing().is_none(), "not closed");
+    }
 
     /// Blobs that tell of each segment they are given and keep it waiting
     /// until let go.

@@ -26,13 +26,15 @@ use vellev_storage::coordinator::{
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
 use vellev_storage::{
-    Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds, MergesEnded, Mutation,
-    Receipt, State, Stop, StorageError, Transfers, Unembedded, Vectorize, Writer, MERGE_BUILDS,
+    Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds, MergesEnded, Merging,
+    Mutation, Receipt, State, Stop, StorageError, Transfers, Unembedded, Vectorize, Writer,
+    MERGE_BUILDS,
 };
 
 mod backing;
 pub use backing::LANDED_AFTER;
 mod claim_clock;
+mod hard_line;
 mod keys;
 mod limits;
 mod purging;
@@ -44,6 +46,7 @@ use limits::Asked;
 use limits::Limits;
 
 pub use claim_clock::{BootClock, ClaimClock};
+pub use hard_line::{AnonBytes, HardLine};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
 pub use reading::{Freshness, Reader};
@@ -208,6 +211,10 @@ pub struct Settings {
     pub memory: Option<usize>,
     /// Where tenants are backed up to, if anywhere.
     pub backups: Option<Arc<dyn Blobs>>,
+    /// The aborts of uploads cut off that a stop waits for: those of the
+    /// stores of the process, unless the backup store was given others
+    /// ([`vellev_storage::blobs::ObjectBlobs::aborting`]), when it is those.
+    pub aborts: vellev_storage::blobs::Aborts,
     /// How often each tenant is backed up.
     pub backup_every: Duration,
     /// Whether the node looks for tenants due a backup of its own accord
@@ -274,6 +281,9 @@ pub struct Settings {
     /// How many leases a sweep gives up at once, at least one:
     /// [`RELEASES_AT_ONCE`] unless told otherwise.
     pub releases_at_once: usize,
+    /// The line on the process's measured memory past which merges are
+    /// stopped, if there is one.
+    pub hard_line: Option<HardLine>,
 }
 
 /// The threads a node builds its merges on.
@@ -367,6 +377,7 @@ impl Settings {
             writes_per_second: None,
             memory: None,
             backups: None,
+            aborts: vellev_storage::blobs::Aborts::process(),
             backup_every: Duration::from_secs(24 * 60 * 60),
             backups_scheduled: true,
             backups_kept: Duration::from_secs(35 * 24 * 60 * 60),
@@ -384,6 +395,7 @@ impl Settings {
             let_go_flushes_at_once: LET_GO_FLUSHES_AT_ONCE,
             release_within: RELEASE_WITHIN,
             releases_at_once: RELEASES_AT_ONCE,
+            hard_line: None,
         }
     }
 
@@ -399,6 +411,7 @@ impl Settings {
             .or_else(|| self.backlog_problem())
             .or_else(|| self.merge_pool.problem(MERGE_BUILDS))
             .or_else(|| self.let_go_problem())
+            .or_else(|| self.hard_line.as_ref().and_then(HardLine::problem))
             .map_or(Ok(()), |problem| Err(NodeError::Settings(problem)))
     }
 
@@ -2168,6 +2181,8 @@ struct Inner {
     let_go_idle: AtomicU64,
     let_go_for_budget: AtomicU64,
     let_go_flushes_skipped: AtomicU64,
+    /// What the watch of the hard line remembers between its looks.
+    hard_line: hard_line::Watch,
     /// How many tenants were given up as their maintenance panicked.
     given_up: Arc<AtomicU64>,
     /// Where every writer this node opens times its background work.
@@ -2234,6 +2249,9 @@ pub struct Merges {
     /// a stop came too late for, which goes on to commit. None is among
     /// [`Self::stopped`].
     pub stopped_for_budget: u64,
+    /// How many merges the hard line has stopped since the node started:
+    /// each once, and counted in [`Self::stopped`] too, as `let_go`.
+    pub hard_line_stops: u64,
     /// How many merges losing a hold on a tenant has stopped or cut off
     /// since the node started, each once, by what first stopped it.
     pub stopped: MergesStopped,
@@ -2248,7 +2266,8 @@ pub struct Merges {
 
 /// How many merges losing a hold on a tenant has stopped, or cut off with
 /// their task past where a stop ends them, since the node started, by why
-/// the hold was lost: a sweep let the tenant go, its lease was lost or its
+/// the hold was lost, the hard line's stops among `let_go` whether or not the
+/// tenant went: a sweep let the tenant go, its lease was lost or its
 /// writer can write no more, it was dropped, or the node shut down. A merge
 /// cut off in its commit may have landed all the same, and is counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2259,16 +2278,20 @@ pub struct MergesStopped {
     pub shutdown: u64,
 }
 
-/// How many tenants sweeps have let go: those idle for
-/// [`Settings::tenant_idle`], and those let go for the memory budget.
+/// How many tenants have been let go: by sweeps, those idle for
+/// [`Settings::tenant_idle`] and those for the memory budget; and by the hard
+/// line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LetGo {
     pub idle: u64,
     pub for_budget: u64,
     /// Let-go flushes not made or not known to have landed: cut or not
     /// reached by the sweep's deadline, cut in the commit, or with the
-    /// writer already closed. Their rows replay unless that commit landed.
+    /// writer already closed; and those not made at the hard line. Their rows
+    /// replay unless that commit landed.
     pub flushes_skipped: u64,
+    /// How many tenants the hard line let go.
+    pub for_hard_line: u64,
 }
 
 /// The tenants sweeps chose to let go but kept, by why: each counted once,
@@ -2461,6 +2484,7 @@ impl Node {
             let_go_idle: AtomicU64::new(0),
             let_go_for_budget: AtomicU64::new(0),
             let_go_flushes_skipped: AtomicU64::new(0),
+            hard_line: hard_line::Watch::default(),
             given_up: Arc::default(),
             timings: Arc::default(),
             limits: Arc::new(Limits::new(
@@ -2657,6 +2681,7 @@ impl Node {
             held_let_go: builds.held_let_go(),
             stopped_for_budget: self.0.stopped_for_budget.load(Ordering::Relaxed),
             stopped: self.0.merges_stopped.counted(),
+            hard_line_stops: self.0.hard_line.stops.load(Ordering::Relaxed),
             largest: builds.largest_reckoned(),
             waiting_to_commit: builds.waiting_to_commit(),
         }
@@ -2683,6 +2708,7 @@ impl Node {
             idle: self.0.let_go_idle.load(Ordering::Relaxed),
             for_budget: self.0.let_go_for_budget.load(Ordering::Relaxed),
             flushes_skipped: self.0.let_go_flushes_skipped.load(Ordering::Relaxed),
+            for_hard_line: self.0.hard_line.let_go.load(Ordering::Relaxed),
         }
     }
 
@@ -2707,6 +2733,7 @@ impl Node {
     }
 
     pub fn sweeping(&self) {
+        self.0.watching_hard_line();
         let every = self.0.sweep_every();
         let inner = Arc::downgrade(&self.0);
         tokio::spawn(async move {
@@ -3056,6 +3083,7 @@ impl Node {
             backing
         );
         warn_unsent(sent, "shutdown's");
+        self.0.released_at_the_line().await;
         if let Err(error) = self.0.coordinator.depart(&self.0.settings.node).await {
             tracing::warn!(%error, "the node could not take itself off the register");
         }
@@ -3193,11 +3221,17 @@ impl Inner {
                 );
             }
         }
+        // Dropped before the flushes, so that the hard line finds these
+        // tenants held by nothing else while this flushes.
+        let going = taken.going;
+        drop(taken.kept);
+        drop((idle, older));
+        drop(held);
         let deadline = Instant::now() + self.settings.let_go_flush_within;
         let flushes = Semaphore::new(self.settings.let_go_flushes_at_once);
-        let releases = Releases::new(&self.settings, deadline, taken.going.len());
+        let releases = Releases::new(&self.settings, deadline, going.len());
         let letting_go = |going| self.let_go_of(going, &flushes, deadline, &releases);
-        let sent = join_all(taken.going.into_iter().map(letting_go)).await;
+        let sent = join_all(going.into_iter().map(letting_go)).await;
         warn_unsent(sent, "the sweep's");
     }
 
@@ -3510,6 +3544,10 @@ impl Inner {
                 Arc::new(
                     writer
                         .writing_format(self.writes_format.clone())
+                        .merging_with(Merging {
+                            flush_rows: *flush_rows,
+                            ..Merging::default()
+                        })
                         .merging_among(self.merge_builds.clone())
                         .measured_by(self.timings.clone())
                         .flushing_due_at(*flush_rows, self.settings.backlog())

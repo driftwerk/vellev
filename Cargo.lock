@@ -4288,6 +4288,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "tempfile",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
@@ -4311,6 +4312,7 @@ dependencies = [
 name = "vellev-api"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "serde",
  "serde_json",

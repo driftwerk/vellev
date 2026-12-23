@@ -9,6 +9,7 @@ mod column;
 pub mod coordinator;
 mod draft;
 mod error;
+pub mod failures;
 #[doc(hidden)]
 pub mod format;
 mod freed;
@@ -45,7 +46,7 @@ pub use mutation::{
 };
 pub use partition::{
     BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergesEnded, Partition, RestoreFrom,
-    Writer, GATHERED_AT_ONCE,
+    StoppedPlanned, Writer, GATHERED_AT_ONCE,
 };
 pub use published::FreesHeld;
 pub use search::{Hit, Query, DEFAULT_OVERSAMPLE};

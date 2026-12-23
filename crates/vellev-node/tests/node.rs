@@ -7100,6 +7100,30 @@ async fn a_cluster_that_lost_a_tenant_takes_it_up_again_from_a_backup_only_when_
     assert!(matches!(refused, Err(NodeError::NotLost(_))), "{refused:?}");
 }
 
+/// DW-667: a backup holds the log written since the tenant's last
+/// checkpoint, so that every write acknowledged before it comes back in a
+/// fresh cluster, though nothing flushed it.
+#[tokio::test]
+async fn a_backup_of_a_tenant_not_flushed_since_its_last_writes_brings_them_back_in_a_fresh_cluster(
+) {
+    let (store, backup) = backed_up_elsewhere_with_a_segment().await;
+    assert!(
+        backup.files().any(|key| key.contains("/log/")),
+        "the backup lists the log written since the segment: {:?}",
+        backup.files().collect::<Vec<_>>()
+    );
+    let cluster = Cluster::new();
+    let node = backing_up_to(&cluster, store);
+    node.adopt_backup(&tenant("acme"), backup.id, true, RequestId::generate())
+        .await
+        .unwrap();
+    assert_eq!(
+        notes_held(&node).await,
+        [true, true],
+        "the note flushed into the segment, and the one written after it"
+    );
+}
+
 #[tokio::test]
 async fn a_tenant_never_written_to_takes_up_a_backup_when_asked_and_not_while_its_name_is_purged() {
     let (store, backup) = backed_up_elsewhere().await;
@@ -8086,6 +8110,92 @@ async fn a_scheduled_backup_that_outlasts_the_stop_is_aborted_and_the_node_stops
     );
 }
 
+/// An object store whose uploads in parts take their time to abort: as
+/// long as `ABORT_TAKES`, after which the abort is made on `inner`.
+#[derive(Debug)]
+struct SlowAbort<S>(S);
+
+const ABORT_TAKES: Duration = Duration::from_millis(150);
+
+impl<S: object_store::ObjectStore> std::fmt::Display for SlowAbort<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SlowAbort({})", self.0)
+    }
+}
+
+#[derive(Debug)]
+struct SlowAborting(Box<dyn object_store::MultipartUpload>);
+
+#[async_trait]
+impl object_store::MultipartUpload for SlowAborting {
+    fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
+        self.0.put_part(data)
+    }
+    async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+        self.0.complete().await
+    }
+    async fn abort(&mut self) -> object_store::Result<()> {
+        tokio::time::sleep(ABORT_TAKES).await;
+        self.0.abort().await
+    }
+}
+
+#[async_trait]
+impl<S: object_store::ObjectStore> object_store::ObjectStore for SlowAbort<S> {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        let upload = self.0.put_multipart_opts(location, opts).await?;
+        Ok(Box::new(SlowAborting(upload)))
+    }
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.0.get_opts(location, options).await
+    }
+    async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+        self.0.delete(location).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.0.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        self.0.copy(from, to).await
+    }
+    async fn copy_if_not_exists(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        self.0.copy_if_not_exists(from, to).await
+    }
+}
+
 /// The uploads of a backup aborted past the stop are aborted at the store,
 /// and answered, by the time the node has stopped: no part of one is left
 /// in it.
@@ -8094,23 +8204,27 @@ async fn a_backup_aborted_by_the_stop_leaves_no_upload_in_the_store() {
     let cluster = Cluster::new();
     let dir = tempfile::tempdir().unwrap();
     let local = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
-    let stalled = ThrottledStore::new(
+    let aborts = vellev_storage::blobs::Aborts::default();
+    let stalled = SlowAbort(ThrottledStore::new(
         local,
         ThrottleConfig {
             wait_put_per_call: Duration::from_secs(60 * 60),
             ..ThrottleConfig::default()
         },
-    );
-    let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(stalled)).transferring(
-        vellev_storage::blobs::Transfers {
-            part_bytes: 16,
-            request_within: Duration::from_secs(60 * 60),
-        },
     ));
+    let store: Arc<dyn Blobs> = Arc::new(
+        ObjectBlobs::new(Arc::new(stalled))
+            .transferring(vellev_storage::blobs::Transfers {
+                part_bytes: 16,
+                request_within: Duration::from_secs(60 * 60),
+            })
+            .aborting(aborts.clone()),
+    );
     let node = cluster.node_from(Settings {
         backups: Some(store),
+        aborts: aborts.clone(),
         backups_looked_for_every: Duration::from_millis(20),
-        release_within: Duration::from_millis(300),
+        release_within: Duration::from_secs(1),
         request_bounds: RequestBounds {
             store: Duration::from_secs(24 * 60 * 60),
             ..RequestBounds::default()
@@ -8136,11 +8250,7 @@ async fn a_backup_aborted_by_the_stop_leaves_no_upload_in_the_store() {
     node.shutdown().await;
 
     assert_eq!(staged(), 0, "an upload's parts are left in the store");
-    assert_eq!(
-        vellev_storage::blobs::Aborts::process().pending(),
-        0,
-        "an abort is still on its way"
-    );
+    assert_eq!(aborts.pending(), 0, "an abort is still on its way");
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
