@@ -98,7 +98,8 @@ impl Unflushed {
         work: &TenantWork,
         batch: &Batch,
     ) -> Result<Option<Coming>> {
-        if self.limit.is_none() && self.line.is_none() {
+        // Deletes are never refused: they are how a full node is given room.
+        if (self.limit.is_none() && self.line.is_none()) || batch.mutations.iter().all(removes) {
             return Ok(None);
         }
         let limit = self.limit.unwrap_or(usize::MAX);
@@ -170,6 +171,13 @@ fn press(tenants: &[Arc<TenantWork>], sizes: &[usize], under: usize) {
         let _ = tenant.flushes.try_send(());
         left -= size;
     }
+}
+
+fn removes(mutation: &Mutation) -> bool {
+    matches!(
+        mutation,
+        Mutation::Delete { .. } | Mutation::DeleteWhere { .. } | Mutation::DropCollection(_)
+    )
 }
 
 /// About what `batch` will add to the rows held: its vectors and text.
