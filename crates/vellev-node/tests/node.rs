@@ -12399,6 +12399,7 @@ async fn a_tenant_made_anew_is_not_told_as_shipped_or_stalled_by_what_its_name_w
     assert_eq!(node.shipping_status(&acme).await.unwrap().state, Stalled);
 
     node.drop_tenant(&acme).await.unwrap();
+    cluster.clock.advance(hold());
     node.purge_due().await.unwrap();
     node.create_tenant(&acme).await.unwrap();
     let opened = node.tenant(&acme).await.unwrap();
@@ -12409,7 +12410,7 @@ async fn a_tenant_made_anew_is_not_told_as_shipped_or_stalled_by_what_its_name_w
     let status = node.shipping_status(&acme).await.unwrap();
     assert_eq!(status.state, Bootstrapping, "{status:?}");
     assert_eq!(
-        (status.shipped, status.stalled, status.begins),
+        (status.shipped, status.stalled.as_deref(), status.begins),
         (None, None, None),
         "{status:?}"
     );
