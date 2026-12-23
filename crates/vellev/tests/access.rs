@@ -423,5 +423,8 @@ async fn a_filter_at_the_depth_limit_is_still_narrowed_for_a_person() {
         }
         let (status, refused) = ask(&too_deep).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{read}: {refused}");
+        // An `and` at the root is not counted, under a rule as without one.
+        let (status, found) = ask(&json!({ "and": [deepest.clone()] })).await;
+        assert_eq!(status, StatusCode::OK, "{read}: {found}");
     }
 }
