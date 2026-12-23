@@ -1468,6 +1468,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn shipping_is_off_unless_set() {
+        let shipping = |args: &[&str]| {
+            let config = config(args);
+            let node = NodeId::generate("node");
+            config.settings(node, None).unwrap().shipping
+        };
+        assert!(!shipping(&[]));
+        assert!(shipping(&["--backup-shipping", "true"]));
+    }
+
+    #[test]
     fn a_node_backs_up_of_its_own_accord_unless_told_not_to() {
         let scheduled = |args: &[&str]| {
             let config = config(args);
