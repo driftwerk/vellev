@@ -16,7 +16,7 @@ use vellev_core::{
     ObjectId, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{Node, Settings};
+use vellev_node::{Node, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
 use vellev_storage::{Holding, Mutation, State};
@@ -31,6 +31,11 @@ const WATCHED: Duration = Duration::from_secs(2);
 /// The timer that goes on, and how long it may take to fire at most.
 const TIMER: Duration = Duration::from_millis(50);
 const FIRES_WITHIN: Duration = Duration::from_millis(250);
+/// How many times over, at most, what goes on is watched for while one
+/// gather is held. The gather stays where it is until it is let go, so
+/// whatever waits on it is late in every watch; a stall that is not the
+/// gather's, such as a loaded machine's, is over by the next (DW-1002).
+const WATCHES: usize = 3;
 
 /// One rule at a time: each has its marks in milliseconds.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -90,6 +95,54 @@ fn longest_gap(from: Instant, marks: &[Instant], to: Instant) -> Duration {
         last = *mark;
     }
     longest
+}
+
+/// The longest gaps of one watch.
+#[derive(Debug)]
+struct Watch {
+    /// Between firings of the timer on the runtime.
+    timer: Duration,
+    /// Between renewals of the other tenant's lease.
+    renewal: Duration,
+    /// Between wakings of a thread outside the runtime that sleeps as long
+    /// as the timer does: long too where the machine itself stalled.
+    #[expect(dead_code, reason = "read in a failure's Debug output")]
+    outside: Duration,
+}
+
+/// Watch for [`WATCHED`] how `other`'s lease is renewed and how the timer
+/// that notes its firings in `fired` goes on.
+fn watched(other: &Tenant, fired: &Mutex<Vec<Instant>>) -> Watch {
+    let from = Instant::now();
+    let outside = std::thread::spawn(move || {
+        let mut marks = Vec::new();
+        while from.elapsed() < WATCHED {
+            std::thread::sleep(TIMER);
+            marks.push(Instant::now());
+        }
+        marks
+    });
+    let mut renewed = Vec::new();
+    let mut until_now = other.held_until();
+    while from.elapsed() < WATCHED {
+        let held_until = other.held_until();
+        if held_until != until_now {
+            until_now = held_until;
+            renewed.push(Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let to = Instant::now();
+    let outside = outside.join().unwrap();
+    // The thread outside may have woken once past `to`.
+    let outside_to = outside.last().map_or(to, |last| to.max(*last));
+    let mut fired = fired.lock().unwrap().clone();
+    fired.retain(|mark| (from..=to).contains(mark));
+    Watch {
+        timer: longest_gap(from, &fired, to),
+        renewal: longest_gap(from, &renewed, to),
+        outside: longest_gap(from, &outside, outside_to),
+    }
 }
 
 /// With a tenant's merge held part way through its gather, and a commit and
@@ -172,34 +225,28 @@ fn nothing_waits_on_a_gather_on(workers: usize) {
         }
     });
 
-    let from = Instant::now();
-    let mut renewed = Vec::new();
-    let mut until_now = other.held_until();
-    while from.elapsed() < WATCHED {
-        let held_until = other.held_until();
-        if held_until != until_now {
-            until_now = held_until;
-            renewed.push(Instant::now());
+    let mut late = Vec::new();
+    let went_on = (0..WATCHES).any(|_| {
+        let watch = watched(&other, &fired);
+        let in_time = watch.timer <= FIRES_WITHIN && watch.renewal <= RENEWED_EVERY + FIRES_WITHIN;
+        if !in_time {
+            late.push(watch);
         }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let to = Instant::now();
+        in_time
+    });
     let committed = written.load(Ordering::SeqCst);
     let held = builds.held();
     // Let go before anything is said of it: nothing else ends it, and the
     // runtime is not dropped before it is.
     builds.hold(None);
 
-    let fired = fired.lock().unwrap().clone();
-    let timer = longest_gap(from, &fired, to);
-    let renewal = longest_gap(from, &renewed, to);
     firing.abort();
     reading.abort();
     assert_eq!(held, 1, "the gather was held throughout");
     assert!(
-        timer <= FIRES_WITHIN && renewal <= RENEWED_EVERY + FIRES_WITHIN,
-        "on {workers} workers, a {TIMER:?} timer took {timer:?} to fire, and another \
-         tenant's lease went {renewal:?} unrenewed"
+        went_on,
+        "on {workers} workers, a {TIMER:?} timer or another tenant's lease was late in \
+         each of {WATCHES} watches of one held gather: {late:#?}"
     );
     assert!(committed, "the commit went through, on {workers} workers");
     runtime.block_on(async {
