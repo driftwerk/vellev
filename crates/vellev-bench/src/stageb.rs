@@ -34,6 +34,9 @@ const WRITE_EVERY: Duration = Duration::from_millis(50);
 /// The writer's objects count up from here, clear of the fixture's ids.
 const FIRST_ID: u64 = 1 << 40;
 
+/// The longest the writer is given to put its first batch in.
+const PRIME_WITHIN: Duration = Duration::from_secs(120);
+
 /// A histogram as `(upper edge in seconds, cumulative count)`, the edges
 /// rising and the last `+Inf`.
 pub type Buckets = Vec<(f64, f64)>;
@@ -294,7 +297,6 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
     )
     .await
     .wrap_err("the warm-up bursts")?;
-    let before = histograms(&admin.metrics().await?, "nearest");
     let stop = Arc::new(AtomicBool::new(false));
     let written = Arc::new(AtomicU64::new(0));
     let writer = {
@@ -324,6 +326,20 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
             eyre::Ok(())
         })
     };
+    // The phase begins once the writer has put its first batch in: from
+    // then writes go on under every burst, however short the bursts are.
+    let waiting = std::time::Instant::now();
+    while written.load(Ordering::Relaxed) == 0 && !writer.is_finished() {
+        if waiting.elapsed() > PRIME_WITHIN {
+            stop.store(true, Ordering::Relaxed);
+            let _ = writer.await;
+            eyre::bail!("the writer had put nothing in within {PRIME_WITHIN:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = histograms(&admin.metrics().await?, "nearest");
+    let written_before = written.load(Ordering::Relaxed);
+    let began = std::time::Instant::now();
     let asked: Result<Burst> = burst(
         tenant.as_ref(),
         queries,
@@ -335,6 +351,7 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
     )
     .await;
     let after = admin.metrics().await;
+    let lasted = began.elapsed();
     stop.store(true, Ordering::Relaxed);
     let wrote = writer.await;
     let asked = asked.wrap_err("the bursts")?;
@@ -349,10 +366,14 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
             (stage.clone(), since(buckets, &was))
         })
         .collect();
-    let written = written.load(Ordering::Relaxed);
+    let written = written.load(Ordering::Relaxed) - written_before;
+    // At a tenth of the writer's own pace or better: a phase in which writes
+    // all but stopped is not one with writes going on.
+    let least = (lasted.as_secs_f64() / (WRITE_EVERY.as_secs_f64() * 10.0)).floor() as u64
+        * WRITE_BATCH as u64;
     ensure!(
-        written > 0,
-        "the writer put nothing in while the bursts were asked, so the numbers are not those of a node taking writes"
+        written >= least.max(1),
+        "the writer put {written} objects in while the bursts were asked over {lasted:?}, under a tenth of its pace ({least}): the numbers are not those of a node taking writes"
     );
     let requests = phase.get("request").map_or(0.0, total) as u64;
     ensure!(
