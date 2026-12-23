@@ -15,6 +15,8 @@ pub const COLLECTION: &str = "Passages";
 /// A collection left empty, searched to measure what a query costs that
 /// finds nothing to score: the client's and the engine's fixed cost.
 pub const FLOOR: &str = "Floor";
+/// The collection whose vectors the node makes itself, for F5's recheck.
+pub const MEMORIES: &str = "Memories";
 
 /// A point on an engine's knob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
@@ -227,6 +229,84 @@ impl Vellev {
         self.call(reqwest::Method::PUT, &path, Some(&schema))
             .await?;
         Ok(())
+    }
+
+    /// The collection the node embeds itself, with its own local model
+    /// (the node's default), for F5's recheck: what is put in it costs the
+    /// node's cores what an embedding does.
+    pub async fn create_memories(&self) -> Result<()> {
+        let schema = json!({
+            "name": MEMORIES,
+            "properties": [
+                {"name": "text", "data_type": "text", "searchable": true, "filterable": false},
+            ],
+            "embedding": {
+                "provider": "local",
+                "model": "BAAI/bge-base-en-v1.5",
+                "dimensions": DIMENSIONS,
+                "properties": ["text"],
+            },
+            "distance": "cosine",
+        });
+        let path = format!("/v1/tenants/{}/collections/{MEMORIES}", self.tenant);
+        self.call(reqwest::Method::PUT, &path, Some(&schema))
+            .await?;
+        Ok(())
+    }
+
+    /// Put objects with text and no vector in the collection the node
+    /// embeds: the answer comes when they are written, embedded.
+    pub async fn write_memories(&self, texts: &[(u64, String)]) -> Result<()> {
+        let changes: Vec<Value> = texts
+            .iter()
+            .map(|(id, text)| {
+                json!({
+                    "op": "upsert",
+                    "collection": MEMORIES,
+                    "id": uuid_of(*id),
+                    "properties": {"text": text},
+                })
+            })
+            .collect();
+        let path = format!("/v1/tenants/{}/changes", self.tenant);
+        // Shed writes are tried again, for a minute at most: a node that
+        // keeps shedding is a finding, not something to wait out.
+        let mut waited = Duration::ZERO;
+        loop {
+            let response = self
+                .http
+                .post(format!("{}{path}", self.url))
+                .bearer_auth(&self.key)
+                .json(&json!({ "changes": changes }))
+                .send()
+                .await?;
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            {
+                let wait = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                    .unwrap_or(1);
+                let wait = Duration::from_secs(wait.clamp(1, 30));
+                waited += wait;
+                ensure!(
+                    waited <= Duration::from_secs(60),
+                    "the node kept turning the writes of the collection it embeds away for over a minute"
+                );
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            let written = answered(response, &path).await?;
+            let refused = written["outcomes"]
+                .as_array()
+                .ok_or_else(|| eyre!("no outcomes: {written}"))?
+                .iter()
+                .filter(|outcome| outcome["outcome"] != "applied")
+                .count();
+            ensure!(refused == 0, "{refused} objects not applied: {written}");
+            return Ok(());
+        }
     }
 
     async fn nearest_in(

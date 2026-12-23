@@ -98,6 +98,17 @@ struct Args {
     /// Measure only the first N queries (a smoke run); all by default.
     #[arg(long)]
     queries: Option<usize>,
+    /// F5's recheck (burst plan r2, addendum 2026-10-23): bursts of hybrid
+    /// searches idle and while writers have the node embed, after the
+    /// ordinary run, vellev only. Written to f5.md and results.json.
+    #[arg(long)]
+    f5: bool,
+    /// Burst sizes of the recheck.
+    #[arg(long, value_delimiter = ',', default_value = "16,32")]
+    f5_sizes: Vec<usize>,
+    /// Writers of the recheck's phases; the first, 0, is the idle one.
+    #[arg(long, value_delimiter = ',', default_value = "0,1,2")]
+    f5_writers: Vec<usize>,
 }
 
 fn shell(command: &str) -> String {
@@ -333,6 +344,26 @@ async fn vellev(
                 reopened("warm OS page cache", plan.reps, &warm, &ready_url, &up.vellev, engine.as_ref(), &queries[0]).await?,
             ],
         };
+        let f5 = match args.f5 {
+            true => {
+                sampler.phase("f5");
+                let report = vellev_bench::f5::run(
+                    &engine,
+                    queries,
+                    &args.f5_sizes,
+                    &args.f5_writers,
+                    args.bursts,
+                    plan.reps,
+                )
+                .await?;
+                let table = vellev_bench::f5::markdown(&report);
+                std::fs::write(args.out.join("f5.md"), &table)?;
+                println!("{table}");
+                serde_json::to_value(&report)?
+            }
+            false => Value::Null,
+        };
+        settings["f5"] = f5;
         let memory = memory(at_rest, sampler.stop());
         eyre::Ok(EngineRun {
             settings,
@@ -643,14 +674,22 @@ fn resources(runs: &[(&str, &EngineRun)], matches: &[report::Match]) -> String {
 
 /// The `--vellev-env` settings as pairs.
 fn diagnosis_env(args: &Args) -> Result<Vec<(String, String)>> {
-    args.vellev_env
+    let mut env: Vec<(String, String)> = args
+        .vellev_env
         .iter()
         .map(|pair| {
             pair.split_once('=')
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .ok_or_else(|| eyre::eyre!("--vellev-env {pair:?} is not KEY=VALUE"))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    if args.f5 {
+        // The benchmark's node has no local model (VELLEV_LOCAL_MODEL is
+        // blank); the recheck needs one to embed what its writers put. The
+        // last of a repeated variable is the one the container gets.
+        env.push(("VELLEV_LOCAL_MODEL".into(), "BAAI/bge-base-en-v1.5".into()));
+    }
+    Ok(env)
 }
 
 /// One engine alone, for a timing or a diagnosis: its whole run, written
@@ -805,6 +844,17 @@ async fn main() -> Result<()> {
         memory_mb: args.memory_mb,
     };
     let environment = environment();
+    ensure!(
+        !args.f5 || (!args.gate_only && args.only.as_deref().is_none_or(|only| only == "vellev")),
+        "--f5 is a recheck of vellev's, in an ordinary run: not with --gate-only, and not with --only weaviate"
+    );
+    ensure!(
+        !args.f5
+            || (!args.f5_sizes.is_empty()
+                && args.f5_writers.first() == Some(&0)
+                && args.f5_writers.iter().any(|&writers| writers > 0)),
+        "--f5 needs a burst size, and --f5-writers starting with 0, the idle phase the others are held to, and then a count above 0"
+    );
     if args.gate_only {
         return gate_only(
             &args,
