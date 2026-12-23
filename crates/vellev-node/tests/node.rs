@@ -12707,6 +12707,76 @@ async fn a_tenant_whose_primary_files_are_lost_is_put_back_from_a_backup() {
     opened.write(vec![note(3, "owl", None)]).await.unwrap();
 }
 
+#[tokio::test]
+async fn a_restore_from_a_backup_asked_again_bases_a_run_stopped_by_a_head_lost_below_it() {
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let settings = |shipping: bool| Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        shipping,
+        ..cluster.settings()
+    };
+    let node = cluster.node_from(settings(true));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+    shipped_through(&cluster, &node, &backup, &acme).await;
+    let taken = node.back_up(&acme).await.unwrap();
+    opened.write(vec![note(3, "owl", None)]).await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+    for listed in cluster.store.list("").await.unwrap() {
+        cluster.store.delete(&listed.key).await.unwrap();
+    }
+    // Made by a node that does not ship, as by one that stopped before the
+    // run was based again.
+    let request = RequestId::generate();
+    let node = cluster.node_from(settings(false));
+    let restored = node.restore_backup(&acme, taken.id, request).await.unwrap();
+    node.shutdown().await;
+    let key = acme_key();
+    let before = cluster.coordinator.shipping(&key).await.unwrap();
+    let base = before.base.clone().expect("a run was begun");
+    assert!(base.checkpoint_at < restored.position);
+    let rows = cluster
+        .coordinator
+        .commits_after(&key, restored.incarnation, base.checkpoint_at, 1)
+        .await
+        .unwrap();
+    cluster
+        .coordinator
+        .stall_shipping(
+            &key,
+            restored.incarnation,
+            base.position,
+            before.shipped,
+            before.shipped,
+            &format!(
+                "{} is committed and not in the primary store",
+                rows[0].head.0
+            ),
+        )
+        .await
+        .unwrap();
+    // Asked again by a node that ships: answered as it was, and based.
+    let node = cluster.node_from(settings(true));
+    let again = node.restore_backup(&acme, taken.id, request).await.unwrap();
+    assert_eq!(again, restored);
+    let after = cluster.coordinator.shipping(&key).await.unwrap();
+    assert_eq!(
+        after.base.map(|base| base.checkpoint_at),
+        Some(restored.position)
+    );
+    assert_eq!(after.stalled, None);
+    node.shutdown().await;
+}
+
 /// A primary store that can be killed: from then on every request fails,
 /// as a bucket that is gone, or the machine under it, does.
 #[derive(Debug)]
