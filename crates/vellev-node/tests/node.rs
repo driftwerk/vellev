@@ -19,8 +19,8 @@ use vellev_core::{
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{
     BackupStage, ClaimClock, Freshness, Node, NodeError, Reader, RequestBounds, Served, Settings,
-    Tenant, LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY, RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED,
-    WORST_BACKUPS,
+    ShippedPoint, Tenant, LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY, RELEASES_AT_ONCE, RELEASE_WITHIN,
+    REMEMBERED, WORST_BACKUPS,
 };
 use vellev_storage::backups::{Backup, Backups, DELETED_AT_ONCE};
 use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs};
@@ -5071,6 +5071,169 @@ async fn a_restore_from_a_backup_pruned_since_is_answered_as_it_was() {
             .await,
         Err(NodeError::UnknownBackup(..))
     ));
+}
+
+/// A node with a backup store, and the shipping of its tenant's commits
+/// done by hand: begun and shipped through what is committed.
+async fn shipped_through(
+    cluster: &Cluster,
+    node: &Node,
+    backup: &Arc<dyn Blobs>,
+    tenant: &TenantId,
+) -> vellev_storage::coordinator::LogPosition {
+    use vellev_storage::shipper::{Batch, Begin, Shipper};
+    let key = PartitionKey {
+        tenant: tenant.clone(),
+        partition: vellev_core::Partition(0),
+    };
+    let identity = cluster.coordinator.identity(tenant).await.unwrap().unwrap();
+    let id = cluster.coordinator.cluster().await.unwrap();
+    let shipper = Shipper::new(
+        cluster.store.clone(),
+        backup.clone(),
+        cluster.coordinator.clone(),
+        key.clone(),
+        identity.lineage,
+        id,
+    );
+    let committed = cluster.coordinator.committed(&key).await.unwrap().unwrap();
+    if matches!(
+        shipper.begin(committed.incarnation).await.unwrap(),
+        Begin::NeedsFlush
+    ) {
+        node.tenant(tenant).await.unwrap().flush().await.unwrap();
+        shipper.begin(committed.incarnation).await.unwrap();
+    }
+    let committed = cluster.coordinator.committed(&key).await.unwrap().unwrap();
+    let batch = shipper
+        .ship_batch(committed.incarnation, 1_000)
+        .await
+        .unwrap();
+    assert!(
+        matches!(batch, Batch::Shipped { stalled: None, .. }),
+        "{batch:?}"
+    );
+    committed.log_position
+}
+
+fn shipping_cluster() -> (Cluster, Node, Arc<dyn Blobs>) {
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let node = cluster.node_from(Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        ..cluster.settings()
+    });
+    (cluster, node, backup)
+}
+
+#[tokio::test]
+async fn a_tenant_is_put_back_from_what_was_shipped_to_a_position_or_the_latest() {
+    let (cluster, node, backup) = shipping_cluster();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+    let before = shipped_through(&cluster, &node, &backup, &acme).await;
+    opened.write(vec![note(3, "owl", None)]).await.unwrap();
+    let latest = shipped_through(&cluster, &node, &backup, &acme).await;
+    assert!(latest > before);
+    let present = |opened: &Arc<Tenant>| {
+        opened.read(|state| [1, 2, 3].map(|n| state.get(&notes(), id(n)).is_some()))
+    };
+    assert_eq!(present(&opened), [true, true, true]);
+
+    let restored = node
+        .restore_shipped(&acme, ShippedPoint::Position(before), RequestId::generate())
+        .await
+        .unwrap();
+    assert_eq!(restored.restored.restore.from, before);
+    assert_eq!(restored.newest_shipped, Some(latest));
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(present(&opened), [true, true, false], "as it was then");
+
+    // The latest is the one shipped last, which the restore itself is not.
+    let restored = node
+        .restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+        .await
+        .unwrap();
+    assert_eq!(restored.restored.restore.from, latest);
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(present(&opened), [true, true, true]);
+}
+
+#[tokio::test]
+async fn a_restore_from_shipped_asked_again_is_answered_as_it_was() {
+    let (cluster, node, backup) = shipping_cluster();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    let before = shipped_through(&cluster, &node, &backup, &acme).await;
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+    shipped_through(&cluster, &node, &backup, &acme).await;
+    let request = RequestId::generate();
+    let asked = ShippedPoint::Position(before);
+    let first = node.restore_shipped(&acme, asked, request).await.unwrap();
+    let again = node.restore_shipped(&acme, asked, request).await.unwrap();
+    assert_eq!(again.restored, first.restored, "not made twice");
+    assert_eq!(again.newest_shipped, None, "answered from its record");
+    // The same request for another point is refused, as any is.
+    let other = node
+        .restore_shipped(&acme, ShippedPoint::Latest, request)
+        .await;
+    assert!(other.is_err(), "{other:?}");
+    let other = node
+        .restore_shipped(
+            &acme,
+            ShippedPoint::Position(vellev_storage::coordinator::LogPosition(before.0 + 1)),
+            request,
+        )
+        .await;
+    assert!(other.is_err(), "a point of another position: {other:?}");
+}
+
+#[tokio::test]
+async fn a_restore_from_shipped_of_what_was_not_shipped_is_refused_and_changes_nothing() {
+    let (cluster, node, backup) = shipping_cluster();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    let shipped = shipped_through(&cluster, &node, &backup, &acme).await;
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+    let position = |n: u64| vellev_storage::coordinator::LogPosition(shipped.0 + n);
+    // One committed and not shipped, and one that never was.
+    for asked in [position(1), position(50)] {
+        let refused = node
+            .restore_shipped(&acme, ShippedPoint::Position(asked), RequestId::generate())
+            .await;
+        assert!(refused.is_err(), "{asked:?}: {refused:?}");
+    }
+    let opened = node.tenant(&acme).await.unwrap();
+    assert!(opened.read(|state| state.get(&notes(), id(2)).is_some()));
+}
+
+#[tokio::test]
+async fn nothing_is_restored_from_shipped_where_there_is_no_backup_store() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let refused = node
+        .restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+        .await;
+    assert!(matches!(refused, Err(NodeError::NoBackups)), "{refused:?}");
 }
 
 #[tokio::test]
