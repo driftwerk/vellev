@@ -184,7 +184,10 @@ fn object(properties: Vec<(&str, Value)>) -> Object {
 fn a_text_index_holds_what_it_says() {
     let collection = collection(&[("body", DataType::Text)], true);
     type Word = fn(u64, u64) -> String;
-    let shapes: [(&str, Word); 3] = [
+    let shapes: [(&str, Word); 4] = [
+        ("long", |row, at| {
+            format!("{:x>100}", format!("l{row}y{at}"))
+        }),
         ("unique", |row, at| format!("u{row}x{at}")),
         ("few", |_, at| format!("f{}", at % 20)),
         ("spread", |row, at| {
