@@ -3,16 +3,16 @@
 //! look for a zero that stops at the first value, or one more pass over the
 //! row would pass.
 //!
-//! On the AVX2 way, per row scored, measured: dot 470 instructions, squared
-//! distance 567, cosine 1,112 and cosine over zero rows 1,984. The limits
-//! are about 5% over the ratios between them (cosine 2.37 times dot, zero
-//! rows 1.78 times cosine, squared distance 1.21 times dot) and 20% over the
-//! costs themselves. Planted, and each caught: the dot sum of the AVX2
-//! `dot_and_norm` no longer vectorised, cosine at 12,973; the look for a
-//! zero made value by value, zero rows at 6,483; one more vectorised pass
-//! over the row in `distance`, cosine at 1,807, 3.85 times dot. The portable
-//! way is not held to these, so where the way is not AVX2, as on aarch64, the
-//! test gates nothing, whether valgrind is required or not.
+//! On the AVX2 way, per row scored, measured built by Rust 1.99.1: dot 473
+//! instructions, squared distance 570, cosine 960 and cosine over zero rows
+//! 1,348. The limits are about 5% over the ratios between them (cosine 2.03
+//! times dot, zero rows 1.40 times cosine, squared distance 1.21 times dot)
+//! and 20% over the costs themselves. Planted, and each caught: the dot sum
+//! of the AVX2 `dot_and_norm` no longer vectorised, cosine at 8,966; the look
+//! for a zero made value by value, zero rows at 8,643; one more vectorised
+//! pass over the row by cosine in `distance`, cosine at 1,398, 2.95 times dot. The
+//! portable way is not held to these, so where the way is not AVX2, as on
+//! aarch64, the test gates nothing, whether valgrind is required or not.
 //!
 //! Not seen: the tiny-row path in `f64`, the clustered index's scoring, and
 //! that instructions are not time.
