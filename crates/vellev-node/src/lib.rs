@@ -414,6 +414,11 @@ impl Served {
 }
 
 impl Settings {
+    /// STUB: as it was.
+    pub fn looked_for_every(&self) -> Duration {
+        self.backups_looked_for_every
+    }
+
     pub fn new(node: NodeId) -> Self {
         Self {
             node,
