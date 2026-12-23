@@ -1448,4 +1448,30 @@ mod giving_back {
         drop(holder);
         assert_eq!(builds.turns_free(), 1);
     }
+
+    /// An upload a store held too long, its turn let go for it, stays held
+    /// against the allowance until the last copy of its bytes goes.
+    #[tokio::test]
+    async fn an_abandoned_upload_is_held_against_the_allowance_until_let_go() {
+        let builds = MergeBuilds::new(1);
+        builds.allow(1_000);
+        let key = PartitionKey {
+            tenant: vellev_core::TenantId::new("t").unwrap(),
+            partition: vellev_core::Partition(0),
+        };
+        let build = builds
+            .turn(&key, &Stopping::never(), &|| false, &Mutex::new(None), 40)
+            .await
+            .unwrap()
+            .unwrap();
+        build.reckon(100);
+        let uploading = Uploading::new(Arc::new(build));
+        let kept = uploading.carried_by(&Bytes::from_static(b"held"));
+        uploading.abandon();
+        drop(uploading);
+        assert_eq!(builds.turns_free(), 1);
+        assert_eq!((builds.abandoned(), builds.bytes_taken()), (100, 100));
+        drop(kept);
+        assert_eq!((builds.abandoned(), builds.bytes_taken()), (0, 0));
+    }
 }
