@@ -9,6 +9,7 @@ mod column;
 pub mod coordinator;
 mod draft;
 mod error;
+pub mod exact;
 pub mod failures;
 #[doc(hidden)]
 pub mod format;
@@ -33,6 +34,7 @@ mod work;
 pub use answers::KEPT_FOR as ANSWERS_KEPT_FOR;
 pub use blobs::{Disk, Local, Transfers};
 pub use error::{Capped, Lacking, Over, Refusal, Refused, Result, StorageError};
+pub use exact::ExactScan;
 pub use group::{GroupCommitter, GROUP_MOST};
 pub use hybrid::{
     default_oversample, Fused, Hybrid, DEFAULT_ALPHA, DEFAULT_CANDIDATES, HYBRID_DEFAULT_RESCORE,
