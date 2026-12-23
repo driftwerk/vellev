@@ -2882,6 +2882,13 @@ async fn a_holder_that_cannot_embed_gives_the_tenant_up_to_a_node_that_can() {
         .serve_embedding_keyed(&url, "sk-right-0123456789abcdef")
         .await;
     wrong.with_notes(embedded_by(&url)).await;
+    // Another collection on the same model, which words its texts its own
+    // way.
+    let docs = "/v1/tenants/acme/collections/docs";
+    let mut schema = notes(embedded_by(&url));
+    schema["name"] = json!("docs");
+    schema["embedding"]["document_prefix"] = json!("a ");
+    wrong.ok(Method::PUT, docs, Some(schema)).await;
     let fox = json!({ "properties": { "title": "a red fox" } });
     let named = [(REQUEST, "6f1c2b9e-1d0a-4c55-9a3e-2f6c4d8b7a13")];
     let unusable = |node: &Served| {
@@ -2924,6 +2931,16 @@ async fn a_holder_that_cannot_embed_gives_the_tenant_up_to_a_node_that_can() {
         model_unavailable("setup")
     );
     assert_eq!(self::generation(&cluster).await, generation, "nor later");
+    let doc = format!("{docs}/objects/{}", id(1));
+    assert_eq!(
+        wrong.put(&doc, fox.clone()).await,
+        model_unavailable("setup")
+    );
+    assert_eq!(
+        self::generation(&cluster).await,
+        generation,
+        "nor for another collection on the model"
+    );
     // Nothing of the refusal is kept: the same request is made by a node
     // that can, and from then on the unable one sends writes on to it.
     let (status, body) = write(&right, &named, &fox).await;

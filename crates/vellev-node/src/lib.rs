@@ -668,11 +668,10 @@ async fn restore_window(
 /// move at each write that needs the model.
 const GIVEN_UP_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
-/// A tenant given up for a model: when, the model, and the fault.
+/// A tenant given up for a model: when, and the fault.
 #[derive(Debug)]
 struct GivenUp {
     at: Instant,
-    embedding: Embedding,
     error: EmbedError,
 }
 
@@ -3303,10 +3302,9 @@ impl Node {
                 (embedding.model == *model)
                     .then(|| self.0.embedders.cannot(embedding))
                     .flatten()
-                    .map(|error| (embedding.clone(), error))
             })
         });
-        let Some((embedding, error)) = unable else {
+        let Some(error) = unable else {
             return;
         };
         {
@@ -3332,7 +3330,6 @@ impl Node {
             }
             let given = GivenUp {
                 at: Instant::now(),
-                embedding,
                 error,
             };
             given_up.insert(tenant.id().clone(), given);
@@ -3399,15 +3396,14 @@ impl Node {
 }
 
 impl Inner {
-    /// The fault `tenant` was given up for lately, if `embedding` is what
-    /// it was given up for and the model has not answered since.
+    /// The fault `tenant` was given up for lately, if the model of
+    /// `embedding` met one and has not answered since: whichever of the
+    /// tenant's collections it was given up over.
     fn still_unable(&self, tenant: &TenantId, embedding: &Embedding) -> Option<EmbedError> {
         let given_up = self.unable.lock().expect("unable lock");
         let given = given_up.get(tenant)?;
-        (given.at.elapsed() < GIVEN_UP_AGAIN_AFTER
-            && given.embedding == *embedding
-            && self.embedders.lacking(embedding))
-        .then(|| given.error.clone())
+        (given.at.elapsed() < GIVEN_UP_AGAIN_AFTER && self.embedders.lacking(embedding))
+            .then(|| given.error.clone())
     }
 
     fn opened(&self) -> std::sync::MutexGuard<'_, Open> {
