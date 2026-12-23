@@ -234,6 +234,16 @@ pub struct Observer {
 }
 
 impl Observer {
+    /// An observer of a partition that is not there, as one is once its
+    /// partition is let go. For tests of what holds observers.
+    #[doc(hidden)]
+    pub fn gone(incarnation: Incarnation) -> Self {
+        Self {
+            partition: std::sync::Weak::new(),
+            incarnation,
+        }
+    }
+
     /// The incarnation of the partition as it was registered when this copy
     /// was loaded.
     pub fn incarnation(&self) -> Incarnation {

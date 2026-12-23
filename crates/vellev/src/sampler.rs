@@ -778,3 +778,253 @@ impl Sampler {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u128) -> ObjectId {
+        ObjectId(uuid::Uuid::from_u128(n))
+    }
+
+    fn rows(ids: &[(u128, f32)]) -> Vec<(ObjectId, f32)> {
+        ids.iter().map(|(n, d)| (id(*n), *d)).collect()
+    }
+
+    fn tenant(name: &str) -> TenantId {
+        TenantId::new(name).unwrap()
+    }
+
+    fn collection() -> CollectionName {
+        CollectionName::new("notes").unwrap()
+    }
+
+    #[test]
+    fn recall_is_the_share_of_the_exact_nearest_that_were_returned() {
+        let exact = rows(&[(1, 0.1), (2, 0.2), (3, 0.3), (4, 0.4)]);
+        assert_eq!(recall(&exact, &exact), Some(1.0));
+        let missing_one = rows(&[(1, 0.1), (2, 0.2), (3, 0.3), (9, 0.45)]);
+        assert_eq!(recall(&missing_one, &exact), Some(0.75));
+        assert_eq!(recall(&[], &exact), Some(0.0), "nothing returned");
+        assert_eq!(recall(&exact, &[]), None, "nothing to compare with");
+        // Order is not recall: the same rows returned in another order
+        // are the same rows.
+        let shuffled = rows(&[(4, 0.4), (3, 0.3), (2, 0.2), (1, 0.1)]);
+        assert_eq!(recall(&shuffled, &exact), Some(1.0));
+    }
+
+    #[test]
+    fn a_row_as_near_as_the_last_exact_one_agrees_and_a_nearer_than_it_cannot_be_missing() {
+        // Three rows at one distance, of which the exact scan, by object
+        // id, takes the lowest two: the third is as much the nearest.
+        let exact = rows(&[(1, 0.1), (2, 0.5), (3, 0.5)]);
+        let returned = rows(&[(1, 0.1), (2, 0.5), (7, 0.5)]);
+        assert_eq!(
+            recall(&returned, &exact),
+            Some(1.0),
+            "a tie at the last place"
+        );
+        let farther = rows(&[(1, 0.1), (2, 0.5), (7, 0.5001)]);
+        assert!(
+            recall(&farther, &exact).unwrap() < 1.0,
+            "nearer is not the same"
+        );
+        // Ties short of the last place do not excuse a miss.
+        let exact = rows(&[(1, 0.1), (2, 0.1), (3, 0.9)]);
+        let returned = rows(&[(1, 0.1), (8, 0.7), (3, 0.9)]);
+        assert!((recall(&returned, &exact).unwrap() - 2.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn only_the_first_ten_are_compared() {
+        let exact: Vec<(ObjectId, f32)> = (0..10).map(|n| (id(n), n as f32)).collect();
+        let mut returned = exact.clone();
+        returned.extend((10..100).map(|n| (id(n), n as f32)));
+        assert_eq!(recall(&returned, &exact), Some(1.0));
+        let mut longer = exact.clone();
+        longer.extend((10..20).map(|n| (id(n), n as f32)));
+        assert_eq!(recall(&returned, &longer), Some(1.0), "ten of twenty");
+    }
+
+    #[test]
+    fn the_draw_is_none_at_a_share_of_0_all_at_1_and_about_the_share_between() {
+        let off = Sampler::new(0.0, 1 << 30);
+        assert!(!off.is_on());
+        assert!((0..10_000).all(|_| !off.draws()), "nothing at 0");
+        let all = Sampler::new(1.0, 1 << 30);
+        assert!((0..10_000).all(|_| all.draws()), "everything at 1");
+        let some = Sampler::new(0.1, 1 << 30);
+        let drawn = (0..100_000).filter(|_| some.draws()).count();
+        assert!(
+            (8_000..12_000).contains(&drawn),
+            "{drawn} of 100,000 at 0.1"
+        );
+        assert!((some.share() - 0.1).abs() < 1e-9);
+    }
+
+    fn sample(tenant: &TenantId, queued: Instant) -> Sample {
+        let observer = Observer::gone(vellev_storage::coordinator::Incarnation(1));
+        Sample {
+            tenant: tenant.clone(),
+            collection: collection(),
+            vector: vec![0.0; 8],
+            filter: None,
+            limit: 10,
+            returned: vec![],
+            observer,
+            position: LogPosition(1),
+            generation: 0,
+            queued,
+        }
+    }
+
+    #[test]
+    fn a_tenant_has_a_few_places_and_a_new_sample_takes_one_of_its_own() {
+        let mut queue = Queue::default();
+        let busy = tenant("busy");
+        let now = Instant::now();
+        for _ in 0..QUEUED_PER_TENANT {
+            assert!(queue.push(sample(&busy, now)).is_none());
+        }
+        let dropped = queue.push(sample(&busy, now)).expect("one of its own goes");
+        assert_eq!(dropped.tenant, busy);
+        assert_eq!(queue.queued, QUEUED_PER_TENANT);
+    }
+
+    /// R9: a tenant that fills the queue cannot keep another's sample out.
+    #[test]
+    fn a_noisy_tenant_cannot_fill_the_queue_against_another() {
+        let mut queue = Queue::default();
+        let now = Instant::now();
+        // Sixteen tenants with four each fill the queue.
+        for n in 0..(QUEUED_AT_MOST / QUEUED_PER_TENANT) {
+            let tenant = tenant(&format!("noisy-{n}"));
+            for _ in 0..QUEUED_PER_TENANT {
+                assert!(queue.push(sample(&tenant, now)).is_none());
+            }
+        }
+        assert_eq!(queue.queued, QUEUED_AT_MOST);
+        let quiet = tenant("quiet");
+        let dropped = queue
+            .push(sample(&quiet, now))
+            .expect("one of the fullest goes");
+        assert_ne!(dropped.tenant, quiet);
+        assert_eq!(queue.queued, QUEUED_AT_MOST);
+        assert!(
+            queue.by_tenant.contains_key(&quiet),
+            "the quiet one's is in"
+        );
+        // A second of the quiet one's is let in too, while others have
+        // more, and a fifth is not.
+        assert!(queue
+            .push(sample(&quiet, now))
+            .is_some_and(|d| d.tenant != quiet));
+        assert_eq!(queue.by_tenant[&quiet].len(), 2);
+    }
+
+    #[test]
+    fn the_sample_that_waited_longest_is_scanned_first_whoever_it_is_of() {
+        let mut queue = Queue::default();
+        let start = Instant::now();
+        let (a, b) = (tenant("a"), tenant("b"));
+        queue.push(sample(&a, start + Duration::from_millis(30)));
+        queue.push(sample(&b, start + Duration::from_millis(10)));
+        queue.push(sample(&a, start + Duration::from_millis(20)));
+        let order: Vec<(TenantId, Duration)> = std::iter::from_fn(|| queue.pop())
+            .map(|sample| (sample.tenant, sample.queued - start))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (b, Duration::from_millis(10)),
+                (a.clone(), Duration::from_millis(20)),
+                (a, Duration::from_millis(30)),
+            ]
+        );
+        assert_eq!((queue.queued, queue.bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_pair_reports_a_recall_only_from_enough_recent_samples() {
+        let mut pairs = Pairs::default();
+        let (acme, notes) = (tenant("acme"), collection());
+        let now = Instant::now();
+        for _ in 0..(REPORTED_FROM - 1) {
+            pairs.note(&acme, &notes, Outcome::Compared, Some(0.9), now);
+        }
+        let pair = &pairs.by_pair[&(acme.clone(), notes.clone())];
+        assert_eq!(pair.mean(now), None, "too few");
+        pairs.note(&acme, &notes, Outcome::Compared, Some(1.0), now);
+        let pair = &pairs.by_pair[&(acme.clone(), notes.clone())];
+        let mean = pair.mean(now).unwrap();
+        assert!((mean - (0.9 * 19.0 + 1.0) / 20.0).abs() < 1e-9, "{mean}");
+        // An hour on, they no longer count.
+        assert_eq!(pair.mean(now + COUNTS_FOR + Duration::from_secs(1)), None);
+        // Samples that were not compared are counted by outcome and move
+        // nothing in the recall.
+        pairs.note(&acme, &notes, Outcome::Moved, None, now);
+        let pair = &pairs.by_pair[&(acme, notes)];
+        assert_eq!(pair.outcomes[Outcome::Moved.at()], 1);
+        assert_eq!(pair.outcomes[Outcome::Compared.at()], 20);
+        assert!((pair.mean(now).unwrap() - mean).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_pair_keeps_the_last_thousand_and_the_pairs_kept_are_bounded() {
+        let mut pairs = Pairs::default();
+        let (acme, notes) = (tenant("acme"), collection());
+        let now = Instant::now();
+        for n in 0..(KEPT + 50) {
+            pairs.note(
+                &acme,
+                &notes,
+                Outcome::Compared,
+                Some(n as f64 / 2_000.0),
+                now,
+            );
+        }
+        assert_eq!(pairs.by_pair[&(acme, notes.clone())].ratios.len(), KEPT);
+        for n in 0..(PAIRS_KEPT + 30) {
+            pairs.note(&tenant(&format!("t{n}")), &notes, Outcome::Moved, None, now);
+        }
+        assert!(pairs.by_pair.len() <= PAIRS_KEPT, "{}", pairs.by_pair.len());
+        assert!(pairs.not_tracked >= 30, "what was let go is counted");
+    }
+
+    fn written(sampler: &Sampler) -> String {
+        let mut text = String::new();
+        let mut registry = prometheus_client::registry::Registry::default();
+        registry.register_collector(Box::new(Gathered(sampler.clone())));
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        text
+    }
+
+    #[derive(Debug)]
+    struct Gathered(Sampler);
+
+    impl prometheus_client::collector::Collector for Gathered {
+        fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+            self.0.encode(&mut encoder)
+        }
+    }
+
+    #[test]
+    fn every_outcome_has_a_series_from_the_start_and_the_worker_is_reported() {
+        let sampler = Sampler::new(0.5, 1 << 30);
+        let text = written(&sampler);
+        for outcome in Outcome::ALL {
+            assert!(
+                text.contains(&format!(
+                    "recall_samples_total{{outcome=\"{}\"}} 0",
+                    outcome.name()
+                )),
+                "{}\n{text}",
+                outcome.name()
+            );
+        }
+        assert!(text.contains("recall_worker_up 1"), "{text}");
+        assert!(text.contains("recall_sample_share 0.5"), "{text}");
+        assert!(text.contains("recall_ratio_bucket"), "{text}");
+        assert!(!text.contains("tenant="), "no pair yet: {text}");
+    }
+}
