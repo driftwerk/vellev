@@ -38,6 +38,15 @@ const HEADROOM_PERCENT: u64 = 10;
 /// once, with no walk, rather than walk the folder each.
 const NOTHING_TO_EVICT_FOR: Duration = Duration::from_secs(30);
 
+/// How long a write waits for the first walk of the folder, which a node
+/// restarted over a large cache has not made: past it the copy is skipped,
+/// and the walk goes on without it.
+const FIRST_WALK_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(150)
+} else {
+    Duration::from_secs(2)
+};
+
 /// How long writes skip their copy after the folder's lock was not had in
 /// time: another process is walking, and has not long to go.
 const LOCK_BUSY_FOR: Duration = Duration::from_secs(5);
@@ -418,7 +427,9 @@ impl Budget {
         if self.backed_off(need) {
             return self.skipped();
         }
-        let passing = self.passing.clone().lock_owned().await;
+        let Some(passing) = self.turn().await else {
+            return self.skipped();
+        };
         // Another pass may have made the room while this waited.
         if let Some(reserved) = self.reserve_if_fits(need) {
             return Some(reserved);
@@ -426,13 +437,49 @@ impl Budget {
         if self.backed_off(need) {
             return self.skipped();
         }
-        match self.pass(need, own, passing).await {
+        match self.pass_or_leave_it(need, own, passing).await {
             true => match self.reserve_if_fits(need) {
                 Some(reserved) => Some(reserved),
                 // Others took what was made: this one has none.
                 None => self.skipped(),
             },
             false => self.skipped(),
+        }
+    }
+
+    /// The turn among this process's passes. Before the folder has been
+    /// walked once it is waited for only a moment.
+    async fn turn(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let turn = self.passing.clone().lock_owned();
+        let walked = self
+            .walked_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        match walked {
+            true => Some(turn.await),
+            false => tokio::time::timeout(FIRST_WALK_WAIT, turn).await.ok(),
+        }
+    }
+
+    /// [`Self::pass`], waited for only a moment while there has been no walk
+    /// yet: the pass goes on, with its turn, when this stops waiting.
+    async fn pass_or_leave_it(
+        self: &Arc<Self>,
+        need: u64,
+        own: Option<PathBuf>,
+        passing: tokio::sync::OwnedMutexGuard<()>,
+    ) -> bool {
+        let first = self
+            .walked_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        match first {
+            true => tokio::time::timeout(FIRST_WALK_WAIT, self.pass(need, own, passing))
+                .await
+                .unwrap_or(false),
+            false => self.pass(need, own, passing).await,
         }
     }
 
@@ -448,6 +495,12 @@ impl Budget {
             .nothing_to_evict
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // A longer back-off is not cut short by one that is shorter.
+        if let Some((at, _, lasts)) = *backoff {
+            if lasts.saturating_sub(at.elapsed()) > for_how_long {
+                return;
+            }
+        }
         let from = match *backoff {
             Some((at, before, lasts)) if at.elapsed() < lasts => need.min(before),
             _ => need,
@@ -470,9 +523,11 @@ impl Budget {
         if self.fits(0) || self.backed_off(0) {
             return;
         }
-        let passing = self.passing.clone().lock_owned().await;
+        let Some(passing) = self.turn().await else {
+            return;
+        };
         if !self.fits(0) && !self.backed_off(0) {
-            self.pass(0, None, passing).await;
+            self.pass_or_leave_it(0, None, passing).await;
         }
     }
 
