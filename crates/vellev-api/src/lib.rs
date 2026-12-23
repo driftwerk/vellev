@@ -339,8 +339,10 @@ pub struct Limits {
     pub restore_window_secs: u64,
     pub deleted: u64,
     pub reads_at_once: u64,
-    /// Whether the node answers `vector_format: "base64"`; a node that
-    /// says nothing does not, and refuses the field.
+    /// Whether the node answers `vector_format: "base64"`; `false` is a
+    /// node that says nothing of it (an earlier release, which refuses the
+    /// field on a search and ignores it on a read of one object) or one
+    /// that does not.
     pub vector_base64: bool,
 }
 
@@ -673,11 +675,11 @@ pub enum VectorFormat {
     Base64,
 }
 
-/// What one object is read with.
+/// What one object is read with. A parameter it does not know is ignored, as
+/// it was before this had any.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema, utoipa::IntoParams))]
 #[cfg_attr(feature = "openapi", into_params(parameter_in = Query))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ObjectQuery {
     /// How the object's vector is carried: `json` (the default) or `base64`.
@@ -916,7 +918,7 @@ pub struct Nearest {
     /// How each result carries its vector, if `vectors` asks for one:
     /// `json` (the default) as `vector`, an array of numbers, or `base64`
     /// as `vector_base64`, one string holding the bits as stored. A node
-    /// of 0.2 refuses this field: see [`Limits::vector_base64`].
+    /// of an earlier release refuses this field: see [`Limits::vector_base64`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_format: Option<VectorFormat>,
 }
@@ -940,7 +942,7 @@ pub struct Keyword {
     /// How each result carries its vector, if `vectors` asks for one:
     /// `json` (the default) as `vector`, an array of numbers, or `base64`
     /// as `vector_base64`, one string holding the bits as stored. A node
-    /// of 0.2 refuses this field: see [`Limits::vector_base64`].
+    /// of an earlier release refuses this field: see [`Limits::vector_base64`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_format: Option<VectorFormat>,
 }
@@ -993,7 +995,7 @@ pub struct Hybrid {
     /// How each result carries its vector, if `vectors` asks for one:
     /// `json` (the default) as `vector`, an array of numbers, or `base64`
     /// as `vector_base64`, one string holding the bits as stored. A node
-    /// of 0.2 refuses this field: see [`Limits::vector_base64`].
+    /// of an earlier release refuses this field: see [`Limits::vector_base64`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_format: Option<VectorFormat>,
 }
@@ -1076,7 +1078,7 @@ pub struct Page {
     /// How each result carries its vector, if `vectors` asks for one:
     /// `json` (the default) as `vector`, an array of numbers, or `base64`
     /// as `vector_base64`, one string holding the bits as stored. A node
-    /// of 0.2 refuses this field: see [`Limits::vector_base64`].
+    /// of an earlier release refuses this field: see [`Limits::vector_base64`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_format: Option<VectorFormat>,
 }

@@ -135,6 +135,11 @@ async fn an_unknown_format_is_refused_as_invalid_on_every_route() {
     for (route, body) in routes(json!({ "vector_format": "hex" })) {
         let (status, answer) = served.post(&path(route), body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            json!("invalid"),
+            "{route}: {answer}"
+        );
     }
     let (status, answer) = served
         .get(&format!("{}?vector_format=hex", object(1)))
@@ -170,7 +175,7 @@ async fn one_object_can_be_read_with_its_vector_as_base64_by_a_query_parameter()
 }
 
 /// R7's other half: a client reads the node's `/v1/limits` before it asks
-/// for base64, as a node of 0.2 refuses the unknown field.
+/// for base64, as a node of an earlier release refuses the unknown field.
 #[tokio::test]
 async fn the_node_says_it_can_answer_base64() {
     let served = Served::new().await;
@@ -208,4 +213,28 @@ async fn the_openapi_document_describes_the_format_the_field_and_the_limit() {
         .unwrap_or_else(|| panic!("{get}"));
     assert_eq!(asked["in"], "query");
     assert_eq!(asked["required"], false);
+}
+
+/// R4 for the one route that took no query before: what it does not know it
+/// still ignores, as it did, and the freshness headers keep working beside
+/// the new parameter.
+#[tokio::test]
+async fn a_read_of_one_object_still_ignores_a_query_parameter_it_does_not_know() {
+    let served = stocked().await;
+    let plain = served.ok(Method::GET, &object(3), None).await;
+    let with_extra = served
+        .ok(Method::GET, &format!("{}?_=1699999999", object(3)), None)
+        .await;
+    assert_eq!(with_extra, plain);
+    let both = served
+        .ok(
+            Method::GET,
+            &format!("{}?_=1&vector_format=base64", object(3)),
+            None,
+        )
+        .await;
+    assert!(
+        both.get("vector").is_none() && both["vector_base64"].is_string(),
+        "{both}"
+    );
 }

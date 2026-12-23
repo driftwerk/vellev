@@ -781,8 +781,8 @@ numbers: `"AACAPw=="` is `[1.0]`. Standard alphabet, padding required. A node
 reads a string without parsing a number from text: about five times fewer
 instructions to read the body of a search with a 768-number vector (measured
 on the path the node reads a body by), and a body under a third the size.
-What a node answers is unchanged. A node of the release before refuses the
-string as a bad vector, so send it only to nodes of this release;
+What a node answers is unchanged unless the request asks (below). A node of the
+release before refuses the string as a bad vector, so send it only to nodes of this release;
 `vellev-api` gains `wire::{encode, decode}` and the field attribute
 `wire::vector`, and the field types of the request types are as they were.
 The import format (`vellev import`) still takes arrays only.
@@ -792,7 +792,8 @@ list take `vector_format` (`"json"`, the default, or `"base64"`) and
 `GET .../objects/{id}` takes it as a query parameter; with `vectors: true`
 each object then carries `vector_base64`, one string of the bits as stored,
 **instead of** `vector`. An answer that does not ask is as it was, byte for
-byte. A node of the release before refuses the unknown field, so a client
+byte. A node of the release before refuses the unknown field on a search or list
+(and ignores it on a read of one object, answering the array), so a client
 reads `GET /v1/limits` first: this release adds `vector_base64: true` to
 it, which a node that says nothing of it does not have. In `vellev-api`:
 `VectorFormat`, `ObjectQuery`, the `vector_format` field and setter of
