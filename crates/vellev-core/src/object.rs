@@ -184,13 +184,11 @@ mod vector_bytes {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<f32>>, D::Error> {
         Option::<ByteBuf>::deserialize(d)?
             .map(|bytes| {
-                let chunks = bytes.chunks_exact(4);
-                if !chunks.remainder().is_empty() {
+                let (chunks, rest) = bytes.as_chunks::<4>();
+                if !rest.is_empty() {
                     return Err(D::Error::custom("vector bytes are not a multiple of four"));
                 }
-                Ok(chunks
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect())
+                Ok(chunks.iter().map(|c| f32::from_le_bytes(*c)).collect())
             })
             .transpose()
     }
