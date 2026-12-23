@@ -20,9 +20,9 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Serialize;
 use vellev_api::{
     After, Backup, Backups, Batch, Bounded, Change, Changes, Code, Collections, Content, Counted,
-    Failure, Hybrid, IssuedKey, Keyword, Limit, Limits, Missing, Nearest, Objects, Page, Reason,
-    RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Stored, TenantKey, TenantKeys,
-    Tenants, Written, AFTER, REQUEST, ROOT,
+    Described, Failure, Hybrid, IssuedKey, Keyword, Limit, Limits, Missing, Nearest, Objects, Page,
+    Reason, RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Stored, TenantKey,
+    TenantKeys, Tenants, Written, AFTER, REQUEST, ROOT,
 };
 use vellev_core::{Collection, CollectionName, ObjectId, Property, RequestId, TenantId, Version};
 use vellev_index::filter::Filter;
@@ -852,8 +852,28 @@ impl Tenant {
     }
 
     pub async fn collections(&self) -> Result<Vec<Collection>> {
+        let listed = self.collections_described().await?;
+        Ok(listed
+            .into_iter()
+            .map(|described| described.collection)
+            .collect())
+    }
+
+    /// The collections as the node describes them, each with its identity.
+    pub async fn collections_described(&self) -> Result<Vec<Described>> {
         let listed: Collections = self.read(Method::GET, "/collections", None::<&()>).await?;
         Ok(listed.collections)
+    }
+
+    /// What tells `collection` as it is now from it as it was when its
+    /// identity last read otherwise: it changes whenever what it holds may
+    /// have gone back, as a restore does, and not with writes. Opaque, for
+    /// equality only; `None` of a node from before identities. A copy or a
+    /// cache kept of a collection is good while this is the same.
+    pub async fn collection_identity(&self, collection: &CollectionName) -> Result<Option<String>> {
+        let path = format!("/collections/{collection}");
+        let described: Described = self.read(Method::GET, &path, None::<&()>).await?;
+        Ok(described.identity)
     }
 
     /// Apply `changes` as one atomic step, each seeing those before it.

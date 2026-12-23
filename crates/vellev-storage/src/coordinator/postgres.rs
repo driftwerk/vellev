@@ -12,11 +12,11 @@ use vellev_core::{NodeId, Partition, RequestId, TenantId};
 
 use super::{
     base_decision, checked_hold, checked_note, checked_ship_base, checked_ttl, checked_window,
-    hold_decision, past_shipped, same_incarnation, Acquired, Adoption, Cleaned, ClusterId, Commit,
-    Committed, Coordinator, CoordinatorError, Forgotten, Generation, Identity, Incarnation,
-    KeyHash, Lease, Lineage, LogPosition, ManifestRef, PartitionKey, Point, PurgeClaim, Purges,
-    Removed, Restore, RestorePoint, Restored, Result, Ship, ShipBase, ShipFacts, Shipping,
-    TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
+    hold_decision, past_shipped, same_incarnation, Acquired, Adoption, BackupAges, Cleaned,
+    ClusterId, Commit, Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten, Generation,
+    Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, OlderNode,
+    PartitionKey, Point, PurgeClaim, Purges, Removed, Restore, RestorePoint, Restored, Result,
+    Ship, ShipBase, ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
 };
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -32,6 +32,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (10, include_str!("../../migrations/0010_lineage.sql")),
     (11, include_str!("../../migrations/0011_cleaned.sql")),
     (12, include_str!("../../migrations/0012_shipping.sql")),
+    (13, include_str!("../../migrations/0013_restore_epoch.sql")),
 ];
 
 /// The lock shipping's hold on a partition takes, and `forget_history`
@@ -97,9 +98,21 @@ impl PostgresCoordinator {
         Ok(Self { pool })
     }
 
+    /// Give the coordinator a new era, which nothing it has said carries:
+    /// to be run once the database is restored from a backup of itself,
+    /// before any node serves from it, and every node restarted.
+    pub async fn renew_era(&self) -> Result<Era> {
+        let era: Uuid =
+            sqlx::query_scalar("UPDATE vellev.cluster SET era = gen_random_uuid() RETURNING era")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(Era(era))
+    }
+
     async fn row(&self, key: &PartitionKey) -> Result<Option<Snapshot>> {
         Ok(snapshot(
-            "SELECT generation, incarnation, lease_holder, lease_expires_at, log_position, manifest
+            "SELECT generation, incarnation, lease_holder, lease_expires_at, log_position, manifest, restores,
+                    (SELECT era FROM vellev.cluster) AS era
              FROM vellev.partitions WHERE tenant = $1 AND partition = $2",
             key,
         )
@@ -605,14 +618,17 @@ macro_rules! commit {
                  WHERE tenant = $1 AND partition = $2
              ), done AS (
                  UPDATE vellev.partitions
-                 SET log_position = $4, manifest = $5
+                 SET log_position = $4, manifest = $5,
+                     restores = restores
+                         + CASE WHEN $6::uuid IS NOT NULL AND log_position < $4 THEN 1 ELSE 0 END
                  WHERE tenant = $1 AND partition = $2 AND generation = $3
                    AND ((log_position < $4
                          AND ($10::bigint IS NULL
                               OR (log_position = $10 AND manifest IS NOT DISTINCT FROM $11)))
                         OR (log_position = $4 AND manifest IS NOT DISTINCT FROM $5))",
             $guard,
-            "    RETURNING generation, incarnation, lease_holder, lease_expires_at, log_position, manifest
+            "    RETURNING generation, incarnation, lease_holder, lease_expires_at, log_position, manifest, restores,
+                    (SELECT era FROM vellev.cluster) AS era
              ), noted AS (
                  INSERT INTO vellev.commits (tenant, partition, incarnation, position, head)
                  SELECT $1, $2, incarnation, log_position, manifest FROM done
@@ -654,6 +670,9 @@ struct Snapshot {
     #[sqlx(try_from = "i64")]
     log_position: LogPosition,
     manifest: Option<String>,
+    #[sqlx(try_from = "i64")]
+    restores: u64,
+    era: Uuid,
 }
 
 impl Snapshot {
@@ -663,6 +682,11 @@ impl Snapshot {
             incarnation: self.incarnation,
             log_position: self.log_position,
             manifest: self.manifest.clone().map(ManifestRef),
+            epoch: Epoch {
+                era: Era(self.era),
+                incarnation: self.incarnation,
+                restores: self.restores,
+            },
         }
     }
 
@@ -1021,7 +1045,8 @@ impl Coordinator for PostgresCoordinator {
                      lease_expires_at = now() + make_interval(secs => $4)
                  WHERE tenant = $1 AND partition = $2
                    AND (lease_expires_at IS NULL OR lease_expires_at <= now() OR lease_holder = $3)
-                 RETURNING generation, incarnation, lease_holder, lease_expires_at, log_position, manifest",
+                 RETURNING generation, incarnation, lease_holder, lease_expires_at, log_position, manifest, restores,
+                    (SELECT era FROM vellev.cluster) AS era",
                 key,
             )
             .bind(holder.as_str())
@@ -1106,6 +1131,9 @@ impl Coordinator for PostgresCoordinator {
     }
 
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed> {
+        if commit.adopting.is_some() && commit.restore.is_none() {
+            return Err(CoordinatorError::Unrestored(lease.key.tenant.clone()));
+        }
         // A commit that says it adopts goes straight to the row, held, to
         // be made with what is noted there or refused.
         let done = match commit.adopting {
@@ -1669,6 +1697,26 @@ impl Coordinator for PostgresCoordinator {
         }
     }
 
+    async fn older_node(&self, protocol: u16, seen_within: Duration) -> Result<Option<OlderNode>> {
+        let row: Option<(String, i32, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT node, protocol, seen_at FROM vellev.nodes
+             WHERE protocol < $1 AND seen_at >= now() - make_interval(secs => $2)
+             ORDER BY seen_at DESC, node LIMIT 1",
+        )
+        .bind(i32::from(protocol))
+        .bind(seen_within.as_secs_f64())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(node, protocol, seen_at)| {
+            Ok(OlderNode {
+                node: NodeId::from(node),
+                protocol: version(protocol)?,
+                seen_at,
+            })
+        })
+        .transpose()
+    }
+
     async fn format(&self) -> Result<u16> {
         let format: i32 = sqlx::query_scalar("SELECT format FROM vellev.cluster")
             .fetch_one(&self.pool)
@@ -1996,6 +2044,48 @@ impl Coordinator for PostgresCoordinator {
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected())
+    }
+
+    async fn backup_ages(&self, worst: usize, overdue_over: Duration) -> Result<BackupAges> {
+        // How long each tenant that holds data has gone without a backup,
+        // as of its partition that has gone longest: from its last backup,
+        // or from its first commit still kept if it has had none.
+        const AGES: &str = "WITH tenants AS (
+                SELECT p.tenant,
+                       min(COALESCE(p.backed_up_at,
+                                    (SELECT min(c.committed_at) FROM vellev.commits c
+                                     WHERE c.tenant = p.tenant AND c.partition = p.partition),
+                                    to_timestamp(0))) AS since
+                FROM vellev.partitions p
+                WHERE p.manifest IS NOT NULL
+                GROUP BY p.tenant),
+            ages AS (
+                SELECT tenant, GREATEST(EXTRACT(EPOCH FROM now() - since), 0)::float8 AS age
+                FROM tenants)";
+        let (tenants, overdue): (i64, i64) = sqlx::query_as(&format!(
+            "{AGES} SELECT count(*), count(*) FILTER (WHERE age > $1) FROM ages"
+        ))
+        .bind(overdue_over.as_secs_f64())
+        .fetch_one(&self.pool)
+        .await?;
+        let worst: Vec<(String, f64)> = sqlx::query_as(&format!(
+            "{AGES} SELECT tenant, age FROM ages ORDER BY age DESC, tenant LIMIT $1"
+        ))
+        .bind(i64::try_from(worst).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(BackupAges {
+            tenants: tenants as u64,
+            overdue: overdue as u64,
+            worst: worst
+                .into_iter()
+                .map(|(tenant, age)| {
+                    let tenant =
+                        TenantId::new(tenant).map_err(|error| invariant(error.to_string()))?;
+                    Ok((tenant, Duration::from_secs_f64(age)))
+                })
+                .collect::<Result<_>>()?,
+        })
     }
 
     async fn purges(&self, due: Duration, lately: Duration) -> Result<Purges> {

@@ -32,7 +32,7 @@ use prometheus_client::metrics::gauge::ConstGauge;
 use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
-use vellev_node::Node;
+use vellev_node::{BackupStage, Node};
 use vellev_storage::failures::{CoordinatorFault, CoordinatorOp, Failures, StoreFault, StoreOp};
 use vellev_storage::timings::{CommitKind, Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
 use vellev_storage::Work;
@@ -449,6 +449,74 @@ fn histograms(
     Ok(())
 }
 
+/// How backups are going: how long tenants have gone without one, the pass
+/// that makes them and how they fail. The tenants are counted of every
+/// tenant of the cluster, overdue or not, and named only as the worst are,
+/// so that a tenant's series is there only while it is among them.
+fn backups(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt::Error> {
+    let report = node.backup_report();
+    let seconds = |age: Duration| ConstGauge::new(age.as_secs_f64());
+    if let Some(ages) = &report.ages {
+        gauge_of(ages.tenants).encode(encoder.encode_descriptor(
+            "backup_tenants",
+            "Tenants of the cluster that hold data, and so are to be backed up, as the node last read them",
+            None,
+            MetricType::Gauge,
+        )?)?;
+        gauge_of(ages.overdue).encode(encoder.encode_descriptor(
+            "backups_overdue",
+            "Tenants that hold data and have gone without a backup for over twice the time tenants are backed up at, counted of every tenant, not only those named; a tenant never backed up is counted from its first commit kept. Every node reads the cluster's, so a node's is as good as another's",
+            None,
+            MetricType::Gauge,
+        )?)?;
+        if let Some((_, oldest)) = ages.worst.first() {
+            seconds(*oldest).encode(encoder.encode_descriptor(
+                "backup_oldest_age_seconds",
+                "How long the tenant that has gone longest without a backup has, as the node last read it and aged by the time since",
+                None,
+                MetricType::Gauge,
+            )?)?;
+        }
+        let mut family = encoder.encode_descriptor(
+            "backup_age_seconds",
+            "How long each of the tenants that have gone longest without a backup has, the worst few only: a tenant has a series only while it is among them",
+            None,
+            MetricType::Gauge,
+        )?;
+        for (tenant, age) in &ages.worst {
+            seconds(*age).encode(family.encode_family(&[("tenant", tenant.as_str())])?)?;
+        }
+    }
+    if let Some(took) = report.last_pass {
+        seconds(took).encode(encoder.encode_descriptor(
+            "backup_pass_seconds",
+            "How long the node's last pass over its tenants for those due a backup took: one over half the time tenants are backed up at is warned of",
+            None,
+            MetricType::Gauge,
+        )?)?;
+    }
+    if let Some(took) = report.longest_backup {
+        seconds(took).encode(encoder.encode_descriptor(
+            "backup_longest_seconds",
+            "How long the longest backup of the node's last pass took, from taking its claim to letting it go; not there if the pass made none",
+            None,
+            MetricType::Gauge,
+        )?)?;
+    }
+    let counter = ConstCounter::new(0u64);
+    let mut family = encoder.encode_descriptor(
+        "backup_failures",
+        "Backups that failed since the node started, by where: taking the claim (claim), the backup itself from holding the claim to its files and record made and looked at again (backup), pruning the older ones once one was made (prune), or reading how long tenants have gone without one (ages). A tenant removed meanwhile or with nothing to back up is not a failure",
+        None,
+        counter.metric_type(),
+    )?;
+    for stage in BackupStage::ALL {
+        ConstCounter::new(report.failures(stage))
+            .encode(family.encode_family(&[("stage", stage.name())])?)?;
+    }
+    Ok(())
+}
+
 /// What the node times of its background work (merge note, §9.4).
 fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt::Error> {
     let timings = node.timings();
@@ -535,6 +603,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
         ConstCounter::new(timings.merges_ended(end))
             .encode(family.encode_family(&[("outcome", end.name())])?)?;
     }
+    backups(encoder, node)?;
     let stalls = vellev_storage::shipper::stalls_taken();
     let mut family = encoder.encode_descriptor(
         "shipping_stalls",
@@ -910,6 +979,20 @@ impl Collector for Counted {
         ] {
             ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
         }
+        let leases = node.leases();
+        let mut family = encoder.encode_descriptor(
+            "lease_changes",
+            "Leases on tenants this node took (acquired), lost (its renewal was refused or ran out, or its writer could write no more) and gave back (released), each lease once: a lease lost is not also counted as given back. A node that keeps losing tenants shows here as a rate",
+            None,
+            counter.metric_type(),
+        )?;
+        for (change, count) in [
+            ("acquired", leases.acquired),
+            ("lost", leases.lost),
+            ("released", leases.released),
+        ] {
+            ConstCounter::new(count).encode(family.encode_family(&[("change", change)])?)?;
+        }
         let counter = ConstCounter::new(merges.hard_line_stops);
         counter.encode(encoder.encode_descriptor(
             "hard_line_stops",
@@ -961,6 +1044,27 @@ impl Collector for Counted {
             None,
             gauge.metric_type(),
         )?)?;
+        let timings = node.embed_timings();
+        let mut family = encoder.encode_descriptor(
+            "embed_seconds",
+            "Each call to an embedding model, by who runs it (local, http, bedrock) and what it is for (search: a query; write: documents to store), timed where the model is called: a text answered from a vector kept, from one another call is having made, or blank asks the model nothing and is not counted. A call that fails is counted, as slow as it was",
+            None,
+            MetricType::Histogram,
+        )?;
+        for provider in vellev_embed::ProviderKind::ALL {
+            for path in vellev_embed::EmbedPath::ALL {
+                let seconds = timings.seconds(provider, path);
+                let seconds = Seconds {
+                    count: seconds.count,
+                    sum: seconds.sum,
+                    buckets: seconds.buckets,
+                };
+                ConstSeconds(seconds).encode(
+                    family
+                        .encode_family(&[("provider", provider.name()), ("path", path.name())])?,
+                )?;
+            }
+        }
         let gauge = gauge_of(node.local_models_loaded());
         gauge.encode(encoder.encode_descriptor(
             "local_models_loaded",

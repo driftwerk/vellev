@@ -11,10 +11,10 @@ use serde::Serialize;
 use serde_json::Value as Document;
 use vellev_api::{
     After, Backup, Backups, Batch, Bounded, Change, Changes, Code, Collections, Consistency,
-    Content, Counted, Counting, Failure, Found, Hybrid, IssuedKey, Keyword, Limits, Missing,
-    Nearest, Objects, OnlyIf, Outcome, Page, RestorePoint, RestorePoints, RestoreTo, RestoreWindow,
-    Restored, Results, Stored, TenantKey, TenantKeys, TenantPage, Tenants, Weighted, Written,
-    AFTER, CONSISTENCY, REQUEST,
+    Content, Counted, Counting, Described as CollectionDescribed, Failure, Found, Hybrid,
+    IssuedKey, Keyword, Limits, Missing, Nearest, Objects, OnlyIf, Outcome, Page, RestorePoint,
+    RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Stored, TenantKey, TenantKeys,
+    TenantPage, Tenants, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
 };
 use vellev_core::{
     Collection, CollectionName, Object, ObjectId, Property, RequestId, TenantId, Version,
@@ -773,8 +773,17 @@ pub async fn collections(
     Fresh(fresh): Fresh,
 ) -> Answer<Collections> {
     let tenant = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
-    let collections = tenant.read(|state| state.collections().cloned().collect());
+    let collections = tenant.read(|state| {
+        let with = |schema: &Collection| with_identity(state, schema.clone());
+        state.collections().map(with).collect()
+    });
     Ok(Json(Collections::new(collections)))
+}
+
+/// `schema` as `state` holds it, with its identity.
+fn with_identity(state: &State, schema: Collection) -> CollectionDescribed {
+    let identity = state.identity(&schema.name);
+    CollectionDescribed::new(schema, identity)
 }
 
 fn schema(state: &State, collection: &CollectionName) -> Result<Collection, ApiError> {
@@ -790,7 +799,7 @@ fn schema(state: &State, collection: &CollectionName) -> Result<Collection, ApiE
     get,
     path = "/v1/tenants/{tenant}/collections/{collection}",
     params(ReadHeaders, ("tenant" = TenantId, Path,), ("collection" = CollectionName, Path,)),
-    responses((status = OK, body = Collection), (status = "4XX", body = Failure),
+    responses((status = OK, body = CollectionDescribed), (status = "4XX", body = Failure),
         (status = "5XX", body = Failure)
     )
 )]
@@ -798,9 +807,11 @@ pub async fn collection(
     Shared(app): Shared<App>,
     Named((tenant, collection)): Named<(TenantId, CollectionName)>,
     Fresh(fresh): Fresh,
-) -> Answer<Collection> {
+) -> Answer<CollectionDescribed> {
     let tenant = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
-    Ok(Json(tenant.read(|state| schema(state, &collection))?))
+    let found =
+        tenant.read(|state| schema(state, &collection).map(|schema| with_identity(state, schema)));
+    Ok(Json(found?))
 }
 
 #[utoipa::path(
@@ -816,8 +827,10 @@ pub async fn create_collection(
     Shared(app): Shared<App>,
     Named((tenant, collection)): Named<(TenantId, CollectionName)>,
     Requested(request): Requested,
-    Strict(schema): Strict<Collection>,
+    Strict(sent): Strict<CollectionDescribed>,
 ) -> Answer<Written> {
+    // The identity a collection was read with is no part of what makes one.
+    let schema = sent.collection;
     if schema.name != collection {
         return Err(ApiError::invalid(format!(
             "the schema is named {}, and the path {collection}",
@@ -1210,27 +1223,57 @@ pub async fn hybrid(
             Err(error) => return Err(error.into()),
         },
     };
-    let results = read(&app, &tenant, reader, move |state, work, split| {
-        let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
-        let query = HybridQuery {
-            text: &asked.text,
-            vector: vector.as_deref(),
-            alpha,
-            fusion: asked.fusion,
-            properties: &weights(&asked.properties),
-            limit,
-            candidates,
-            filter: filter.as_ref(),
-            oversample,
-            split,
-        };
-        let found = state.hybrid_counted(&collection, &query, work)?;
-        Ok(found
-            .into_iter()
-            .map(|found| fused(found, asked.vectors))
-            .collect())
-    })
+    let sampling = app.sampler().cloned();
+    let (named, own_oversample) = (collection.clone(), asked.oversample.is_some());
+    let (results, drawn) = read_sighted(
+        &app,
+        &tenant,
+        reader,
+        move |state, work, split, sighting| {
+            let filter = viewer.narrowed(&schema(state, &collection)?, asked.filter);
+            let query = HybridQuery {
+                text: &asked.text,
+                vector: vector.as_deref(),
+                alpha,
+                fusion: asked.fusion,
+                properties: &weights(&asked.properties),
+                limit,
+                candidates,
+                filter: filter.as_ref(),
+                oversample,
+                split,
+            };
+            let (found, leg) = state.hybrid_with_leg(&collection, &query, work)?;
+            let results: Vec<_> = found
+                .into_iter()
+                .map(|found| fused(found, asked.vectors))
+                .collect();
+            // The vector leg is what a sampler measures the recall of, not
+            // the fused answer: the leg's own list, and the pool it offered
+            // for fusing as the limit of the exact scan to compare it to.
+            let drawn = match (&vector, sampling.as_ref()) {
+                (Some(_), Some(sampler)) if !leg.is_empty() && sampler.draws() => {
+                    vector.map(|vector| Drawn {
+                        vector,
+                        filter,
+                        limit: candidates.max(limit),
+                        default_oversample: !own_oversample,
+                        shortlisted: work.shortlisted > 0,
+                        returned: leg,
+                        observer: sighting.observer(),
+                        position: state.position(),
+                        generation: sighting.generation,
+                    })
+                }
+                _ => None,
+            };
+            Ok((results, drawn))
+        },
+    )
     .await?;
+    if let (Some(sampler), Some(drawn)) = (app.sampler(), drawn) {
+        sampler.take(&tenant, &named, drawn);
+    }
     Ok(Json(match degraded_by {
         Some(refused) => Results::by_words(results, refused),
         None => Results::found(results),

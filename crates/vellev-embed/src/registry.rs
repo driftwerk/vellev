@@ -336,6 +336,8 @@ pub struct Embedders {
     bedrock: HashMap<String, Arc<crate::bedrock::Calls>>,
     /// What every endpoint is reached through, made when the first is.
     endpoints: std::sync::OnceLock<reqwest::Client>,
+    /// How long the calls of every embedder made here take.
+    timings: Arc<crate::EmbedTimings>,
     /// How many times that was made: once.
     #[cfg(test)]
     endpoint_clients: std::sync::atomic::AtomicUsize,
@@ -431,6 +433,7 @@ impl Embedders {
             allowed: own.into_iter().chain(others).collect(),
             bedrock: crate::bedrock::Calls::shared_among(&regions),
             endpoints: std::sync::OnceLock::new(),
+            timings: Arc::default(),
             #[cfg(test)]
             endpoint_clients: std::sync::atomic::AtomicUsize::new(0),
             settings,
@@ -470,7 +473,8 @@ impl Embedders {
         Ok(shared?.map(|shared| {
             let embedder = Embedder::sharing(shared, embedding.clone())
                 .standing_for(settings.fault_stands)
-                .answering_within(settings.query_within, settings.documents_within);
+                .answering_within(settings.query_within, settings.documents_within)
+                .timed_by(self.timings.clone());
             Arc::new(embedder)
         }))
     }
@@ -631,6 +635,11 @@ impl Embedders {
 
     /// How many local models are loaded, or loading, each taking memory
     /// of its own: none where local models are not built in.
+    /// How long the calls of the embedders made here have taken.
+    pub fn timings(&self) -> &Arc<crate::EmbedTimings> {
+        &self.timings
+    }
+
     pub fn local_models_loaded(&self) -> usize {
         #[cfg(feature = "local")]
         return self.room.count();

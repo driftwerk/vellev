@@ -51,7 +51,9 @@ pub struct Generation(pub u64);
 /// What a partition is from its registration to its removal: a partition
 /// removed and registered again has a greater one, and its positions start
 /// again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct Incarnation(pub u64);
 
@@ -108,6 +110,34 @@ pub struct Committed {
     pub incarnation: Incarnation,
     pub log_position: LogPosition,
     pub manifest: Option<ManifestRef>,
+    /// What tells this content from an earlier that may have gone backwards
+    /// to it, read in the one row with the head (DW-672).
+    pub epoch: Epoch,
+}
+
+/// Which database a cluster's coordinator is, as of its last renewal: a
+/// random id the database does not get back from a restore of itself once
+/// renewed, so that what a restored coordinator says is told from what it
+/// said before (DW-672).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Era(pub Uuid);
+
+impl fmt::Display for Era {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.simple())
+    }
+}
+
+/// What a partition's content is told from earlier content of the same
+/// name by: the era of the coordinator, and how many restores the
+/// partition has had in its incarnation (DW-672).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Epoch {
+    pub era: Era,
+    /// The incarnation the partition was registered as: a tenant made
+    /// again counts from nothing, under another.
+    pub incarnation: Incarnation,
+    pub restores: u64,
 }
 
 /// Where a shipped timeline begins (DW-668): the position `B` its first
@@ -324,6 +354,11 @@ pub enum CoordinatorError {
          for the lease that makes it"
     )]
     Unadopted(TenantId),
+    #[error(
+        "the commit takes a backup up for tenant {0} and is no restore: a restore is what \
+         counts a collection's content as gone back"
+    )]
+    Unrestored(TenantId),
     #[error(
         "lease on {key} at generation {held:?} is fenced; the current generation is {current:?}"
     )]
@@ -811,6 +846,15 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// the least of any node's; `None` if none is.
     async fn oldest(&self) -> Result<Option<Versions>>;
 
+    /// A node that announced a protocol older than `protocol` within the
+    /// last `seen_within`, the one seen most lately if several: what a
+    /// restore must not be made past, since a node of a release before it
+    /// would go on to change what a collection holds without its identity
+    /// saying so (DW-672). A node not heard from for `seen_within` is taken
+    /// to have stopped, so that one that crashed, whose row stays for a
+    /// day, blocks nothing.
+    async fn older_node(&self, protocol: u16, seen_within: Duration) -> Result<Option<OlderNode>>;
+
     /// The file format the cluster writes.
     async fn format(&self) -> Result<u16>;
 
@@ -899,6 +943,17 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// Let go of `claim`, noting that the tenant was backed up now if
     /// `made`. A claim that ran out and was taken by another is left be.
     async fn release_backup(&self, tenant: &TenantId, claim: Uuid, made: bool) -> Result<()>;
+
+    /// How long tenants that hold data have gone without a backup, for the
+    /// alerts on backups: how many hold data, how many of them have gone
+    /// longer than `overdue_over`, which are counted of every tenant, and
+    /// the `worst` of them, the longest first. A tenant is counted once,
+    /// however many partitions it has, as of the one backed up longest ago.
+    /// How long a tenant has gone is from its last backup, or from its
+    /// first commit the coordinator still keeps if it has had none, so that
+    /// a tenant that was never backed up is overdue in time, and one just
+    /// written is not.
+    async fn backup_ages(&self, worst: usize, overdue_over: Duration) -> Result<BackupAges>;
 
     /// The tenants removed at least `due` ago whose files are still to be
     /// purged, and those purged within `lately`.
@@ -1077,6 +1132,27 @@ pub struct TenantKey {
 }
 
 /// The newest file format and node-to-node protocol a node can read.
+/// How long ago tenants were last backed up, as [`Coordinator::backup_ages`]
+/// reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupAges {
+    /// How many tenants hold data.
+    pub tenants: u64,
+    /// How many of them were last backed up longer ago than asked, or never.
+    pub overdue: u64,
+    /// The worst of them, the longest without a backup first.
+    pub worst: Vec<(TenantId, Duration)>,
+}
+
+/// A node running an older release than the one asking: which, what it
+/// speaks, and when it was last heard from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OlderNode {
+    pub node: NodeId,
+    pub protocol: u16,
+    pub seen_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Versions {
     pub format: u16,

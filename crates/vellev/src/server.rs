@@ -893,6 +893,12 @@ async fn forwarded(
     let Some(address) = holder.address() else {
         return Ok(next.run(request).await);
     };
+    // A restore sent on is made by the holder, which may be a node of the
+    // release before that would not count it: no restore is asked of it
+    // while one runs (DW-672).
+    if matched.is_some_and(|route| route.as_str() == "/v1/tenants/{tenant}/restore") {
+        node.no_older_node_runs().await?;
+    }
     // Only a request that never reached the holder certainly had no effect.
     let unreachable = |error: &reqwest::Error| {
         tracing::warn!(%tenant, %holder, %error, "the node holding the tenant could not be reached");

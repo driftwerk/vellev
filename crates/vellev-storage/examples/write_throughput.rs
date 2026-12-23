@@ -210,6 +210,14 @@ impl Coordinator for SlowCoordinator {
     async fn oldest(&self) -> Result<Option<Versions>, CoordinatorError> {
         self.inner.oldest().await
     }
+
+    async fn older_node(
+        &self,
+        protocol: u16,
+        seen_within: std::time::Duration,
+    ) -> vellev_storage::coordinator::Result<Option<vellev_storage::coordinator::OlderNode>> {
+        self.inner.older_node(protocol, seen_within).await
+    }
     async fn format(&self) -> Result<u16, CoordinatorError> {
         self.inner.format().await
     }
@@ -293,6 +301,14 @@ impl Coordinator for SlowCoordinator {
         tenant: &TenantId,
     ) -> Result<Option<Duration>, CoordinatorError> {
         self.inner.restore_window(tenant).await
+    }
+
+    async fn backup_ages(
+        &self,
+        worst: usize,
+        overdue_over: Duration,
+    ) -> Result<vellev_storage::coordinator::BackupAges, CoordinatorError> {
+        self.inner.backup_ages(worst, overdue_over).await
     }
 
     async fn purges(

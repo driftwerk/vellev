@@ -10,7 +10,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vellev_core::{NodeId, Partition, RequestId, TenantId};
 use vellev_storage::coordinator::{
-    Acquired, Adoption, Bounded, Cleaned, Commit, Committed, Coordinator, CoordinatorError,
+    Acquired, Adoption, Bounded, Cleaned, Commit, Committed, Coordinator, CoordinatorError, Era,
     Generation, Identity, Incarnation, Lease, Lineage, LogPosition, ManifestRef, ManualClock,
     MemoryCoordinator, PartitionKey, Point, PostgresCoordinator, Prior, PurgeClaim, Purges,
     Removed, Restore, RestorePoint, Restored, ShipBase, Shipping, Stale, TenantKey, Unshipped,
@@ -25,6 +25,8 @@ const TTL: Duration = Duration::from_secs(30);
 trait Harness: Send + Sync {
     fn coordinator(&self) -> &dyn Coordinator;
     async fn pass(&self, key: &PartitionKey, duration: Duration);
+    /// Time passes for every partition there is.
+    async fn pass_all(&self, duration: Duration);
 }
 
 struct Memory {
@@ -49,6 +51,9 @@ impl Harness for Memory {
         &self.coordinator
     }
     async fn pass(&self, _: &PartitionKey, duration: Duration) {
+        self.clock.advance(duration);
+    }
+    async fn pass_all(&self, duration: Duration) {
         self.clock.advance(duration);
     }
 }
@@ -142,6 +147,26 @@ impl Harness for Pg {
     fn coordinator(&self) -> &dyn Coordinator {
         &self.coordinator
     }
+    async fn pass_all(&self, duration: Duration) {
+        sqlx::query(
+            "UPDATE vellev.partitions
+             SET lease_expires_at = lease_expires_at - make_interval(secs => $1),
+                 backup_claimed_until = backup_claimed_until - make_interval(secs => $1),
+                 backed_up_at = backed_up_at - make_interval(secs => $1)",
+        )
+        .bind(duration.as_secs_f64())
+        .execute(&self.pool)
+        .await
+        .expect("rewind lease and backups");
+        sqlx::query(
+            "UPDATE vellev.commits SET committed_at = committed_at - make_interval(secs => $1)",
+        )
+        .bind(duration.as_secs_f64())
+        .execute(&self.pool)
+        .await
+        .expect("rewind commits");
+    }
+
     async fn pass(&self, key: &PartitionKey, duration: Duration) {
         sqlx::query(
             "UPDATE vellev.partitions
@@ -191,6 +216,11 @@ impl Harness for Pg {
         .execute(&self.pool)
         .await
         .expect("rewind purges");
+        sqlx::query("UPDATE vellev.nodes SET seen_at = seen_at - make_interval(secs => $1)")
+            .bind(duration.as_secs_f64())
+            .execute(&self.pool)
+            .await
+            .expect("rewind nodes");
     }
 }
 
@@ -249,7 +279,7 @@ fn commit(position: u64, manifest: &str) -> Commit {
 fn adopting_commit(position: u64, manifest: &str, lineage: Lineage) -> Commit {
     Commit {
         adopting: Some(lineage),
-        ..commit(position, manifest)
+        ..restoring_commit(position, manifest)
     }
 }
 
@@ -426,6 +456,7 @@ async fn commits_advance_the_position_and_followers_see_them(h: &dyn Harness) {
             incarnation: leased.incarnation,
             log_position: LogPosition(10),
             manifest: Some(ManifestRef("m10".into())),
+            epoch: leased.epoch,
         }
     );
     c.commit(
@@ -446,7 +477,8 @@ async fn commits_advance_the_position_and_followers_see_them(h: &dyn Harness) {
             generation: lease.generation,
             incarnation: leased.incarnation,
             log_position: LogPosition(11),
-            manifest: None
+            manifest: None,
+            epoch: leased.epoch,
         })
     );
 }
@@ -546,6 +578,7 @@ async fn a_stalled_writer_is_fenced_and_changes_nothing(h: &dyn Harness) {
             incarnation: registered_as,
             log_position: LogPosition(6),
             manifest: Some(ManifestRef("m6".into())),
+            epoch: leased.epoch,
         })
     );
 }
@@ -1318,7 +1351,9 @@ async fn a_commit_is_answered_by_its_lease_then_what_it_follows_then_the_adoptio
                             after,
                             log_position: LogPosition(position),
                             manifest,
-                            restore: None,
+                            restore: (says != "nothing")
+                                .then(|| restoring_commit(1, "r").restore)
+                                .flatten(),
                             adopting: match says {
                                 "nothing" => None,
                                 "the lineage noted" => Some(to_be.lineage),
@@ -1912,6 +1947,102 @@ async fn one_node_at_a_time_backs_a_tenant_up_and_only_when_due(h: &dyn Harness)
         None,
         "no such tenant"
     );
+}
+
+/// Back `key`'s tenant up, as a node that did would.
+async fn backed_up(h: &dyn Harness, key: &PartitionKey) {
+    let claim = claimed(h.coordinator(), &key.tenant, None).await;
+    let claim = claim.expect("not held");
+    h.coordinator()
+        .release_backup(&key.tenant, claim, true)
+        .await
+        .unwrap();
+}
+
+/// A tenant with something committed.
+async fn written(h: &dyn Harness) -> PartitionKey {
+    let key = registered(h).await;
+    let (held, _) = lease(h, &key, &node("writer")).await;
+    h.coordinator()
+        .commit(&held, commit(1, "m1"))
+        .await
+        .unwrap();
+    h.coordinator().release(&held).await.unwrap();
+    key
+}
+
+/// Within a minute above `age`: the clock of a database moves on while a
+/// test runs.
+fn about(age: Duration, expected: Duration) -> bool {
+    age >= expected && age < expected + Duration::from_secs(60)
+}
+
+async fn backup_ages_count_every_tenant_and_name_the_longest_without_first(h: &dyn Harness) {
+    let c = h.coordinator();
+    let empty = registered(h).await;
+    assert_eq!(
+        c.backup_ages(5, HOUR).await.unwrap(),
+        Default::default(),
+        "a tenant that never committed holds nothing to back up"
+    );
+    let (a, b, d) = (written(h).await, written(h).await, written(h).await);
+    h.pass_all(HOUR).await;
+    backed_up(h, &a).await;
+    h.pass_all(HOUR).await;
+    backed_up(h, &d).await;
+    h.pass_all(HOUR / 2).await;
+    // a was backed up 1.5 hours ago, d half an hour ago, and b never, its
+    // first commit being 2.5 hours ago.
+    let ages = c.backup_ages(2, HOUR).await.unwrap();
+    assert_eq!((ages.tenants, ages.overdue), (3, 2), "{ages:?}");
+    let names: Vec<_> = ages.worst.iter().map(|(t, _)| t.clone()).collect();
+    assert_eq!(names, [b.tenant.clone(), a.tenant.clone()], "{ages:?}");
+    assert!(about(ages.worst[0].1, 5 * HOUR / 2), "{ages:?}");
+    assert!(about(ages.worst[1].1, 3 * HOUR / 2), "{ages:?}");
+
+    let all = c.backup_ages(0, HOUR).await.unwrap();
+    assert_eq!((all.tenants, all.overdue, all.worst.len()), (3, 2, 0));
+    let wide = c.backup_ages(9, 2 * HOUR).await.unwrap();
+    assert_eq!((wide.tenants, wide.overdue, wide.worst.len()), (3, 1, 3));
+    assert!(about(wide.worst[2].1, HOUR / 2), "{wide:?}");
+    assert_eq!(c.backup_ages(9, 3 * HOUR).await.unwrap().overdue, 0);
+
+    c.remove(&b).await.unwrap();
+    c.remove(&empty).await.unwrap();
+    let after = c.backup_ages(9, HOUR).await.unwrap();
+    assert_eq!((after.tenants, after.overdue), (2, 1), "{after:?}");
+}
+
+async fn a_tenant_just_written_is_not_overdue_and_one_backed_up_just_now_is_not(h: &dyn Harness) {
+    let c = h.coordinator();
+    let fresh = written(h).await;
+    let ages = c.backup_ages(5, HOUR).await.unwrap();
+    assert_eq!((ages.tenants, ages.overdue), (1, 0), "{ages:?}");
+    h.pass_all(3 * HOUR).await;
+    assert_eq!(c.backup_ages(5, HOUR).await.unwrap().overdue, 1);
+    backed_up(h, &fresh).await;
+    let ages = c.backup_ages(5, HOUR).await.unwrap();
+    assert_eq!((ages.tenants, ages.overdue), (1, 0), "{ages:?}");
+    assert!(ages.worst[0].1 < Duration::from_secs(60), "{ages:?}");
+}
+
+async fn a_tenant_of_many_partitions_is_aged_as_its_least_recently_backed_up(h: &dyn Harness) {
+    let c = h.coordinator();
+    let first = written(h).await;
+    backed_up(h, &first).await;
+    h.pass_all(2 * HOUR).await;
+    // A partition made since, which has never been backed up.
+    let second = beside(&first, 1);
+    c.register(&second).await.unwrap();
+    let (held, _) = lease(h, &second, &node("writer")).await;
+    c.commit(&held, commit(1, "m1")).await.unwrap();
+    let ages = c.backup_ages(5, HOUR).await.unwrap();
+    assert_eq!(
+        (ages.tenants, ages.overdue),
+        (1, 1),
+        "counted once, as its oldest: {ages:?}"
+    );
+    assert!(about(ages.worst[0].1, 2 * HOUR), "{ages:?}");
 }
 
 async fn a_claim_asked_for_again_is_still_held_and_only_its_holder_renews_it(h: &dyn Harness) {
@@ -3441,6 +3572,196 @@ async fn what_forget_history_keeps_for_shipping_lets_the_floor_rise_with_what_is
     assert_eq!(commits_of(h, &key, now, 0, 10).await.unwrap(), [4, 5]);
 }
 
+/// A commit that restores, by a request of its own, at `position`.
+fn restoring_commit(position: u64, manifest: &str) -> Commit {
+    Commit {
+        restore: Some(Restore {
+            request: RequestId::generate(),
+            asked: [3; 32],
+            from: LogPosition(0),
+            from_at: Utc.with_ymd_and_hms(2026, 10, 5, 8, 0, 0).unwrap(),
+        }),
+        ..commit(position, manifest)
+    }
+}
+
+/// DW-672: a partition counts the restores it has had, in the statement
+/// that commits each, once each; no other commit moves the count, nor a
+/// commit repeated.
+async fn a_restore_commit_counts_one_restore_and_no_other_commit_does(h: &dyn Harness) {
+    let key = registered(h).await;
+    let c = h.coordinator();
+    let (held, first) = lease(h, &key, &node("a")).await;
+    assert_eq!(first.epoch.restores, 0);
+    let written = c.commit(&held, commit(1, "head-1")).await.unwrap();
+    assert_eq!(written.epoch.restores, 0, "a write is no restore");
+    let restoring = restoring_commit(2, "head-2");
+    let restored = c.commit(&held, restoring.clone()).await.unwrap();
+    assert_eq!(restored.epoch.restores, 1, "RETURNING says it");
+    let read = c.committed(&key).await.unwrap().unwrap();
+    assert_eq!(read.epoch, restored.epoch, "and so does a read");
+    assert_eq!(
+        c.commit(&held, restoring).await.unwrap().epoch.restores,
+        1,
+        "a commit repeated counts nothing"
+    );
+    let after = c.commit(&held, commit(3, "head-3")).await.unwrap();
+    assert_eq!(after.epoch.restores, 1, "a write after it counts nothing");
+    let again = c
+        .commit(&held, restoring_commit(4, "head-4"))
+        .await
+        .unwrap();
+    assert_eq!(again.epoch.restores, 2, "a second restore is a second");
+    c.release(&held).await.unwrap();
+    let (_, taken) = lease(h, &key, &node("b")).await;
+    assert_eq!(
+        taken.epoch.restores, 2,
+        "a lease taken reads it in the one row"
+    );
+}
+
+/// DW-672: a partition made again counts from nothing, and every partition
+/// of the coordinator has the one era.
+async fn a_partition_made_again_counts_restores_from_nothing_under_one_era(h: &dyn Harness) {
+    let key = registered(h).await;
+    let c = h.coordinator();
+    let (lease, first) = lease(h, &key, &node("a")).await;
+    assert_ne!(first.epoch.era, Era::default(), "an era is given");
+    c.commit(&lease, restoring_commit(1, "head-1"))
+        .await
+        .unwrap();
+    let other = beside(&key, 1);
+    c.register(&other).await.unwrap();
+    let theirs = c.committed(&other).await.unwrap().unwrap();
+    assert_eq!(theirs.epoch.restores, 0, "per partition");
+    assert_eq!(
+        theirs.epoch.era, first.epoch.era,
+        "one era for the coordinator"
+    );
+    c.remove(&key).await.unwrap();
+    c.register(&key).await.unwrap();
+    let remade = c.committed(&key).await.unwrap().unwrap();
+    assert_eq!(remade.epoch.restores, 0);
+    assert!(remade.incarnation > first.incarnation);
+}
+
+const ANNOUNCED_WITHIN: Duration = Duration::from_secs(30);
+
+/// DW-672: what a restore must not be made past: a node of an older
+/// release that is still running.
+async fn a_live_node_of_an_older_protocol_is_found_and_no_other_is(h: &dyn Harness) {
+    let c = h.coordinator();
+    let at = |protocol| Versions {
+        format: 1,
+        protocol,
+    };
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+    let (new, newer, old) = (node("new"), node("newer"), node("old"));
+    c.announce(&new, at(2)).await.unwrap();
+    c.announce(&newer, at(3)).await.unwrap();
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+
+    c.announce(&old, at(1)).await.unwrap();
+    let found = c.older_node(2, ANNOUNCED_WITHIN).await.unwrap().unwrap();
+    assert_eq!(found.node, old);
+    assert_eq!(found.protocol, 1);
+
+    // Gone once it stops.
+    c.depart(&old).await.unwrap();
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+}
+
+async fn a_node_not_heard_from_lately_is_no_older_node_though_its_row_remains(h: &dyn Harness) {
+    let c = h.coordinator();
+    let key = registered(h).await;
+    c.announce(
+        &node("crashed"),
+        Versions {
+            format: 1,
+            protocol: 1,
+        },
+    )
+    .await
+    .unwrap();
+    h.pass(&key, ANNOUNCED_WITHIN * 2).await;
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+    // Its row is still the oldest's, for the format's sake.
+    assert_eq!(c.oldest().await.unwrap().unwrap().protocol, 1);
+    // Heard from again, it counts again.
+    c.announce(
+        &node("crashed"),
+        Versions {
+            format: 1,
+            protocol: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap().is_some());
+}
+
+async fn a_node_rolled_back_to_an_older_release_counts_as_old_again(h: &dyn Harness) {
+    let c = h.coordinator();
+    let at = |protocol| Versions {
+        format: 1,
+        protocol,
+    };
+    let n = node("n");
+    c.announce(&n, at(2)).await.unwrap();
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+    // The same name, announced by the release before.
+    c.announce(&n, at(1)).await.unwrap();
+    let found = c.older_node(2, ANNOUNCED_WITHIN).await.unwrap().unwrap();
+    assert_eq!(found.node, n);
+    // And forward again.
+    c.announce(&n, at(2)).await.unwrap();
+    assert_eq!(c.older_node(2, ANNOUNCED_WITHIN).await.unwrap(), None);
+}
+
+async fn the_older_node_named_is_the_one_seen_most_lately(h: &dyn Harness) {
+    let c = h.coordinator();
+    let key = registered(h).await;
+    let at = Versions {
+        format: 1,
+        protocol: 1,
+    };
+    let (first, second) = (node("first"), node("second"));
+    c.announce(&first, at).await.unwrap();
+    h.pass(&key, Duration::from_secs(10)).await;
+    c.announce(&second, at).await.unwrap();
+    let found = c.older_node(2, ANNOUNCED_WITHIN).await.unwrap().unwrap();
+    assert_eq!(found.node, second);
+}
+
+/// DW-672: a commit that takes a backup up is a restore, and says so, so
+/// that the restores a partition has had are every way its content goes
+/// back.
+async fn a_commit_that_adopts_a_backup_without_being_a_restore_is_refused(h: &dyn Harness) {
+    let key = registered(h).await;
+    let c = h.coordinator();
+    let (held, _) = lease(h, &key, &node("a")).await;
+    let to_be = adoption(2);
+    assert!(c
+        .adopt_on_commit(&key, held.generation, &to_be)
+        .await
+        .unwrap());
+    let bare = Commit {
+        adopting: Some(to_be.lineage),
+        ..commit(2, "m1")
+    };
+    assert!(matches!(
+        c.commit(&held, bare).await,
+        Err(CoordinatorError::Unrestored(_))
+    ));
+    // Nothing was made, and the noted adoption stands for the restore.
+    assert_eq!(
+        c.committed(&key).await.unwrap().unwrap().log_position,
+        LogPosition(0)
+    );
+    let restoring = adopting_commit(2, "m1", to_be.lineage);
+    assert_eq!(c.commit(&held, restoring).await.unwrap().epoch.restores, 1);
+}
+
 async fn ping_succeeds(h: &dyn Harness) {
     h.coordinator().ping().await.unwrap();
 }
@@ -3495,10 +3816,20 @@ conformance! {
     removing_a_partition_forgets_its_history,
     a_partition_made_again_keeps_its_history_while_the_old_is_forgotten,
     a_restore_asked_for_again_after_its_record_lapsed_is_recorded_again,
+    a_restore_commit_counts_one_restore_and_no_other_commit_does,
+    a_commit_that_adopts_a_backup_without_being_a_restore_is_refused,
+    a_live_node_of_an_older_protocol_is_found_and_no_other_is,
+    a_node_not_heard_from_lately_is_no_older_node_though_its_row_remains,
+    a_node_rolled_back_to_an_older_release_counts_as_old_again,
+    the_older_node_named_is_the_one_seen_most_lately,
+    a_partition_made_again_counts_restores_from_nothing_under_one_era,
     a_restore_is_recorded_with_its_commit_for_a_day_and_for_its_incarnation,
     restores_a_day_old_are_forgotten_whether_or_not_their_partition_is_kept_up,
     a_tenant_keeps_its_own_restore_window_until_told_otherwise,
     one_node_at_a_time_backs_a_tenant_up_and_only_when_due,
+    backup_ages_count_every_tenant_and_name_the_longest_without_first,
+    a_tenant_just_written_is_not_overdue_and_one_backed_up_just_now_is_not,
+    a_tenant_of_many_partitions_is_aged_as_its_least_recently_backed_up,
     a_claim_asked_for_again_is_still_held_and_only_its_holder_renews_it,
     a_removed_tenant_is_purged_before_it_is_made_again,
     a_purge_done_is_taken_up_again_only_while_its_tenant_is_not_made_again,
@@ -4141,6 +4472,9 @@ async fn a_bounded_coordinator_answers_what_cleans_record_as_the_one_it_wraps() 
         async fn pass(&self, key: &PartitionKey, duration: Duration) {
             self.memory.pass(key, duration).await;
         }
+        async fn pass_all(&self, duration: Duration) {
+            self.memory.pass_all(duration).await;
+        }
     }
     let memory = Memory::new();
     let inner = Arc::new(MemoryCoordinator::new(memory.clock.clone()));
@@ -4167,7 +4501,10 @@ async fn postgres_the_cleaned_record_rolls_forward_over_the_release_before() {
     // As the release before left it: no record anywhere, nor anything a
     // later release added.
     sqlx::raw_sql(
-        "DROP TABLE vellev.shipping;
+        "ALTER TABLE vellev.partitions DROP COLUMN restores;
+         ALTER TABLE vellev.cluster DROP COLUMN era;
+         DELETE FROM vellev.schema_version WHERE version = 13;
+         DROP TABLE vellev.shipping;
          ALTER TABLE vellev.partitions
              DROP CONSTRAINT ship_held,
              DROP CONSTRAINT ship_base_whole,
@@ -5214,6 +5551,9 @@ async fn a_bounded_coordinator_answers_shipping_as_the_one_it_wraps() {
         async fn pass(&self, key: &PartitionKey, duration: Duration) {
             self.memory.pass(key, duration).await;
         }
+        async fn pass_all(&self, duration: Duration) {
+            self.memory.pass_all(duration).await;
+        }
     }
     let memory = Memory::new();
     let inner = Arc::new(MemoryCoordinator::new(memory.clock.clone()));
@@ -5241,7 +5581,10 @@ async fn postgres_shipping_rolls_forward_over_the_release_before() {
     committed_heads(&pg, &before, &[(1, "l1"), (2, "m2")]).await;
     // As the release before left it: no shipping anywhere.
     sqlx::raw_sql(
-        "DROP TABLE vellev.shipping;
+        "ALTER TABLE vellev.partitions DROP COLUMN restores;
+         ALTER TABLE vellev.cluster DROP COLUMN era;
+         DELETE FROM vellev.schema_version WHERE version = 13;
+         DROP TABLE vellev.shipping;
          ALTER TABLE vellev.partitions
              DROP CONSTRAINT ship_held,
              DROP CONSTRAINT ship_base_whole,
@@ -5425,6 +5768,9 @@ async fn a_bounded_coordinator_answers_what_a_shipper_reads_as_the_one_it_wraps(
         async fn pass(&self, key: &PartitionKey, duration: Duration) {
             self.memory.pass(key, duration).await;
         }
+        async fn pass_all(&self, duration: Duration) {
+            self.memory.pass_all(duration).await;
+        }
     }
     let memory = Memory::new();
     let inner = Arc::new(MemoryCoordinator::new(memory.clock.clone()));
@@ -5456,7 +5802,10 @@ async fn postgres_tenants_there_before_lineages_are_each_given_one() {
     // As the release before left it: no lineage anywhere, nor anything a
     // later release added.
     sqlx::raw_sql(
-        "DROP TABLE vellev.shipping;
+        "ALTER TABLE vellev.partitions DROP COLUMN restores;
+         ALTER TABLE vellev.cluster DROP COLUMN era;
+         DELETE FROM vellev.schema_version WHERE version = 13;
+         DROP TABLE vellev.shipping;
          ALTER TABLE vellev.partitions
              DROP CONSTRAINT ship_held,
              DROP CONSTRAINT ship_base_whole,
@@ -6139,4 +6488,51 @@ async fn the_written_format_rises_only_when_every_node_reads_it_and_never_falls(
     );
     assert_eq!(c.raise_format(1).await.unwrap(), 2, "it never falls");
     assert_eq!(c.format().await.unwrap(), 2);
+}
+
+/// DW-672: renewing the era changes what every partition says it is, and
+/// nothing else: it is what a coordinator restored from a backup of its
+/// database is given, so that no identity it said before is said again.
+#[tokio::test]
+async fn renewing_the_era_changes_every_epoch_and_nothing_else() {
+    let memory = Memory::new();
+    let key = registered(&memory).await;
+    let (held, _) = lease(&memory, &key, &node("a")).await;
+    memory
+        .coordinator
+        .commit(&held, restoring_commit(1, "m1"))
+        .await
+        .unwrap();
+    let before = memory.coordinator.committed(&key).await.unwrap().unwrap();
+    let renewed = memory.coordinator.renew_era();
+    let after = memory.coordinator.committed(&key).await.unwrap().unwrap();
+    assert_ne!(before.epoch.era, renewed);
+    assert_eq!(after.epoch.era, renewed);
+    assert_eq!(after.epoch.restores, before.epoch.restores);
+    assert_eq!(after.log_position, before.log_position);
+    assert_eq!(after.incarnation, before.incarnation);
+}
+
+#[tokio::test]
+async fn renewing_the_era_of_postgres_changes_every_epoch_and_nothing_else() {
+    let Some(pg) = Pg::connect().await else {
+        return;
+    };
+    let key = registered(&pg).await;
+    let (held, _) = lease(&pg, &key, &node("a")).await;
+    pg.coordinator
+        .commit(&held, restoring_commit(1, "m1"))
+        .await
+        .unwrap();
+    let other = beside(&key, 1);
+    pg.coordinator.register(&other).await.unwrap();
+    let before = pg.coordinator.committed(&key).await.unwrap().unwrap();
+    let renewed = pg.coordinator.renew_era().await.unwrap();
+    let after = pg.coordinator.committed(&key).await.unwrap().unwrap();
+    assert_ne!(before.epoch.era, renewed);
+    assert_eq!(after.epoch.era, renewed);
+    assert_eq!(after.epoch.restores, before.epoch.restores);
+    assert_eq!(after.log_position, before.log_position);
+    let theirs = pg.coordinator.committed(&other).await.unwrap().unwrap();
+    assert_eq!(theirs.epoch.era, renewed, "every partition, one era");
 }

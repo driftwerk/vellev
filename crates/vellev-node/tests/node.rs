@@ -18,8 +18,9 @@ use vellev_core::{
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{
-    ClaimClock, Freshness, Node, NodeError, Reader, RequestBounds, Served, Settings, Tenant,
-    LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY, RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED,
+    BackupStage, ClaimClock, Freshness, Node, NodeError, Reader, RequestBounds, Served, Settings,
+    Tenant, LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY, RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED,
+    WORST_BACKUPS,
 };
 use vellev_storage::backups::{Backup, Backups, DELETED_AT_ONCE};
 use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs};
@@ -3002,6 +3003,8 @@ struct Unrenewing {
     /// Whether every claim on a backup is taken and the answer saying so
     /// lost, however often it is asked for.
     claims_unheard: AtomicBool,
+    /// Reading how long tenants have gone without a backup fails.
+    failing_ages: AtomicBool,
     /// Whether letting a claim go, on a backup or to purge, waits, once it
     /// is asked for, which is signalled, until it is let through.
     releases_wait: AtomicBool,
@@ -3095,6 +3098,7 @@ impl Unrenewing {
             adoption_given_up: tokio::sync::Notify::new(),
             purge_releases: AtomicUsize::new(0),
             claims_unheard: AtomicBool::new(false),
+            failing_ages: AtomicBool::new(false),
             releases_wait: AtomicBool::new(false),
             release_asked: tokio::sync::Notify::new(),
             release_let_through: tokio::sync::Notify::new(),
@@ -3368,6 +3372,14 @@ impl Coordinator for Unrenewing {
     async fn oldest(&self) -> Result<Option<Versions>, CoordinatorError> {
         self.inner.oldest().await
     }
+
+    async fn older_node(
+        &self,
+        protocol: u16,
+        seen_within: std::time::Duration,
+    ) -> vellev_storage::coordinator::Result<Option<vellev_storage::coordinator::OlderNode>> {
+        self.inner.older_node(protocol, seen_within).await
+    }
     async fn format(&self) -> Result<u16, CoordinatorError> {
         self.inner.format().await
     }
@@ -3478,6 +3490,17 @@ impl Coordinator for Unrenewing {
         tenant: &TenantId,
     ) -> Result<Option<Duration>, CoordinatorError> {
         self.inner.restore_window(tenant).await
+    }
+
+    async fn backup_ages(
+        &self,
+        worst: usize,
+        overdue_over: Duration,
+    ) -> Result<vellev_storage::coordinator::BackupAges, CoordinatorError> {
+        if self.failing_ages.load(Ordering::SeqCst) {
+            return Err(CoordinatorError::Backend("connection reset".into()));
+        }
+        self.inner.backup_ages(worst, overdue_over).await
     }
 
     async fn purges(
@@ -7557,7 +7580,12 @@ async fn a_look_over_stops_deleting_a_lineage_once_the_tenant_of_its_name_takes_
             after: None,
             log_position: LogPosition(1),
             manifest: Some(vellev_storage::coordinator::ManifestRef("restored".into())),
-            restore: None,
+            restore: Some(vellev_storage::coordinator::Restore {
+                request: RequestId::generate(),
+                asked: [0; 32],
+                from: LogPosition(0),
+                from_at: chrono::Utc::now(),
+            }),
             adopting: Some(lineage),
         };
         coordinator.commit(&lease, restored).await.unwrap();
@@ -8725,7 +8753,12 @@ async fn a_look_over_of_a_tenant_that_took_its_purged_lineage_up_again_lists_not
         after: None,
         log_position: LogPosition(1),
         manifest: Some(vellev_storage::coordinator::ManifestRef("restored".into())),
-        restore: None,
+        restore: Some(vellev_storage::coordinator::Restore {
+            request: RequestId::generate(),
+            asked: [0; 32],
+            from: LogPosition(0),
+            from_at: chrono::Utc::now(),
+        }),
         adopting: Some(old.lineage),
     };
     cluster.coordinator.commit(&lease, restored).await.unwrap();
@@ -11353,6 +11386,96 @@ async fn the_segments_a_node_holds_are_counted_with_their_rows() {
     assert_eq!(rows, 15);
 }
 
+fn older(node: &Node) -> Versions {
+    let ours = node.versions();
+    Versions {
+        protocol: ours.protocol - 1,
+        ..ours
+    }
+}
+
+/// DW-672: no restore is made while a node that does not count restores
+/// runs, since it would change what a collection holds under an identity
+/// that says it did not.
+#[tokio::test(start_paused = true)]
+async fn no_restore_is_made_while_a_node_of_an_older_release_runs() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    let point = Point::Position(restorable(&node, &acme).await.position);
+    let old = NodeId::generate("old");
+    cluster
+        .coordinator
+        .announce(&old, older(&node))
+        .await
+        .unwrap();
+
+    let refused = node.restore(&acme, point, RequestId::generate()).await;
+    match refused {
+        Err(NodeError::OlderNode { node: named, .. }) => assert_eq!(named, old),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        refused_nothing(&node, &acme).await,
+        "nothing was put back by a refused restore"
+    );
+
+    // Gone, it is made.
+    cluster.coordinator.depart(&old).await.unwrap();
+    node.restore(&acme, point, RequestId::generate())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_of_an_older_release_not_heard_from_lately_blocks_no_restore() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    let point = Point::Position(restorable(&node, &acme).await.position);
+    let crashed = NodeId::generate("crashed");
+    cluster
+        .coordinator
+        .announce(&crashed, older(&node))
+        .await
+        .unwrap();
+    // Its row stays a day; a restore does not wait for that.
+    cluster.clock.advance(LEASE * 4);
+    node.restore(&acme, point, RequestId::generate())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_rolled_back_to_an_older_release_blocks_restores_again() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    let point = Point::Position(restorable(&node, &acme).await.position);
+    let rolled = NodeId::generate("rolled");
+    cluster
+        .coordinator
+        .announce(&rolled, node.versions())
+        .await
+        .unwrap();
+    // Same name, the release before announcing.
+    cluster
+        .coordinator
+        .announce(&rolled, older(&node))
+        .await
+        .unwrap();
+    assert!(matches!(
+        node.restore(&acme, point, RequestId::generate()).await,
+        Err(NodeError::OlderNode { .. })
+    ));
+}
+
+/// Whether the tenant still holds what it did before any restore.
+async fn refused_nothing(node: &Node, tenant: &TenantId) -> bool {
+    let opened = node.tenant(tenant).await.unwrap();
+    opened.read(|state| state.epoch().restores) == 0
+}
+
 #[tokio::test]
 async fn backups_are_thinned_by_the_tiers_given_and_by_age_alone_without_them() {
     let hour = Duration::from_secs(60 * 60);
@@ -11385,4 +11508,207 @@ async fn backups_are_thinned_by_the_tiers_given_and_by_age_alone_without_them() 
     }])
     .await;
     assert_eq!(left, [third], "the newest alone is left");
+}
+
+/// A store that refuses the kinds of request it is told to.
+#[derive(Debug)]
+struct Refusing {
+    inner: ObjectBlobs,
+    puts: AtomicBool,
+    deletes: AtomicBool,
+}
+
+impl Refusing {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: ObjectBlobs::new(Arc::new(InMemory::new())),
+            puts: AtomicBool::new(false),
+            deletes: AtomicBool::new(false),
+        })
+    }
+
+    fn refused(key: &str) -> StorageError {
+        StorageError::Blob {
+            key: key.to_string(),
+            source: "connection reset".into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Blobs for Refusing {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if self.puts.load(Ordering::SeqCst) {
+            return Err(Self::refused(key));
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        if self.deletes.load(Ordering::SeqCst) {
+            return Err(Self::refused(key));
+        }
+        self.inner.delete(key).await
+    }
+}
+
+/// A node backing tenants up to `backups` through `coordinator`, and as many
+/// tenants as `names` has, each written to.
+async fn backing_up_tenants(
+    cluster: &Cluster,
+    coordinator: Arc<Unrenewing>,
+    backups: Arc<dyn Blobs>,
+    names: usize,
+) -> Node {
+    let node = Node::new(
+        coordinator,
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            backups: Some(backups),
+            backups_kept: Duration::ZERO,
+            ..cluster.settings()
+        },
+    );
+    for n in 0..names {
+        let name = tenant(&format!("t{n:02}"));
+        node.create_tenant(&name).await.unwrap();
+        let opened = node.tenant(&name).await.unwrap();
+        opened
+            .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+            .await
+            .unwrap();
+    }
+    node
+}
+
+#[tokio::test]
+async fn the_overdue_are_counted_of_every_tenant_and_only_the_worst_are_named() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let tenants = WORST_BACKUPS + 2;
+    let node = backing_up_tenants(&cluster, coordinator, Refusing::new(), tenants).await;
+    assert!(node.backup_report().ages.is_none(), "none read yet");
+    node.back_up_due().await.unwrap();
+    node.read_backup_ages().await.unwrap();
+    let ages = node.backup_report().ages.unwrap();
+    assert_eq!(
+        (ages.tenants, ages.overdue),
+        (tenants as u64, 0),
+        "{ages:?}"
+    );
+    assert_eq!(ages.worst.len(), WORST_BACKUPS);
+
+    // Past twice the day a tenant is to be backed up in.
+    cluster.clock.advance(Duration::from_secs(49 * 60 * 60));
+    node.read_backup_ages().await.unwrap();
+    let ages = node.backup_report().ages.unwrap();
+    assert_eq!(
+        (ages.tenants, ages.overdue),
+        (tenants as u64, tenants as u64),
+        "the two not named among the worst are counted too: {ages:?}"
+    );
+    assert_eq!(ages.worst.len(), WORST_BACKUPS);
+
+    node.back_up(&tenant("t00")).await.unwrap();
+    node.read_backup_ages().await.unwrap();
+    let ages = node.backup_report().ages.unwrap();
+    assert_eq!(ages.overdue, tenants as u64 - 1, "{ages:?}");
+    assert!(
+        ages.worst.iter().all(|(name, _)| *name != tenant("t00")),
+        "{ages:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_read_of_the_ages_is_aged_by_the_time_since() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let node = backing_up_tenants(&cluster, coordinator.clone(), Refusing::new(), 1).await;
+    node.back_up_due().await.unwrap();
+    node.read_backup_ages().await.unwrap();
+    let read = node.backup_report().ages.unwrap().worst[0].1;
+    tokio::time::advance(Duration::from_secs(600)).await;
+    let later = node.backup_report().ages.unwrap().worst[0].1;
+    assert_eq!(later - read, Duration::from_secs(600));
+    coordinator.failing_ages.store(true, Ordering::SeqCst);
+    assert!(node.read_backup_ages().await.is_err());
+    let kept = node.backup_report().ages.unwrap().worst[0].1;
+    assert_eq!(kept, later, "a read that failed leaves what was read");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_reports_how_long_it_took_and_how_long_its_longest_backup_did() {
+    let cluster = Cluster::new();
+    let slowly = Duration::from_secs(2);
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let node = backing_up_through(&cluster, coordinator, Arc::new(SlowStore::new(slowly))).await;
+    assert_eq!(node.backup_report().last_pass, None);
+    node.back_up_due().await.unwrap();
+    let report = node.backup_report();
+    let (pass, longest) = (report.last_pass.unwrap(), report.longest_backup.unwrap());
+    assert!(
+        longest >= 2 * slowly,
+        "a backup writes more than one file: {longest:?}"
+    );
+    assert!(pass >= longest, "{pass:?} {longest:?}");
+
+    // Nothing is due the next time, so the pass is quick and made no backup.
+    node.back_up_due().await.unwrap();
+    let report = node.backup_report();
+    assert!(report.last_pass.unwrap() < slowly, "{report:?}");
+    assert_eq!(report.longest_backup, None, "{report:?}");
+}
+
+#[tokio::test]
+async fn a_failed_claim_backup_and_prune_and_a_failed_read_of_ages_are_each_counted_by_stage() {
+    let cluster = Cluster::new();
+    let failures = |node: &Node| BackupStage::ALL.map(|stage| node.backup_report().failures(stage));
+    let (claim, backup, prune, ages) = (
+        BackupStage::Claim,
+        BackupStage::Backup,
+        BackupStage::Prune,
+        BackupStage::Ages,
+    );
+    let at = |stage: BackupStage| BackupStage::ALL.iter().position(|s| *s == stage).unwrap();
+
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let store = Refusing::new();
+    let node = backing_up_tenants(&cluster, coordinator.clone(), store.clone(), 1).await;
+    assert_eq!(failures(&node), [0; BackupStage::ALL.len()]);
+
+    coordinator.claims_unheard.store(true, Ordering::SeqCst);
+    node.back_up_due().await.unwrap();
+    coordinator.claims_unheard.store(false, Ordering::SeqCst);
+    let counted = failures(&node);
+    assert_eq!(counted[at(claim)], 1, "{counted:?}");
+    assert_eq!(counted.iter().sum::<u64>(), 1, "{counted:?}");
+
+    store.puts.store(true, Ordering::SeqCst);
+    node.back_up_due().await.unwrap();
+    store.puts.store(false, Ordering::SeqCst);
+    let counted = failures(&node);
+    assert_eq!(counted[at(backup)], 1, "{counted:?}");
+    assert_eq!(counted.iter().sum::<u64>(), 2, "{counted:?}");
+
+    node.back_up(&tenant("t00")).await.unwrap();
+    store.deletes.store(true, Ordering::SeqCst);
+    node.back_up(&tenant("t00")).await.unwrap();
+    store.deletes.store(false, Ordering::SeqCst);
+    let counted = failures(&node);
+    assert_eq!(
+        counted[at(prune)],
+        1,
+        "the older backup is not deleted: {counted:?}"
+    );
+    assert_eq!(counted.iter().sum::<u64>(), 3, "{counted:?}");
+
+    coordinator.failing_ages.store(true, Ordering::SeqCst);
+    assert!(node.read_backup_ages().await.is_err());
+    assert_eq!(failures(&node)[at(ages)], 1);
 }

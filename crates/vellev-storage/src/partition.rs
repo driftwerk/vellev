@@ -25,8 +25,9 @@ use crate::blobs::{
 use crate::catalog::Catalog;
 use crate::column::{self, Column, Gathering};
 use crate::coordinator::{
-    Cleaned, Clock, Commit, Committed, Coordinator, CoordinatorError, Generation, Incarnation,
-    Lease, Lineage, LogPosition, ManifestRef, PartitionKey, Prior, Restore, SystemClock,
+    Cleaned, Clock, Commit, Committed, Coordinator, CoordinatorError, Epoch, Generation,
+    Incarnation, Lease, Lineage, LogPosition, ManifestRef, PartitionKey, Prior, Restore,
+    SystemClock,
 };
 use crate::draft::{Draft, Wanted};
 use crate::format::{
@@ -566,6 +567,13 @@ impl Partition {
         }
     }
 
+    /// Say the content is at `epoch`, publishing it if it was not.
+    fn with_epoch(&self, epoch: Epoch) {
+        if self.read(State::epoch) != epoch {
+            self.applying(|state| state.set_epoch(epoch));
+        }
+    }
+
     /// What replaying commits into this copy has done.
     pub fn replayed(&self) -> Replayed {
         *self.replayed.lock().expect("replayed lock")
@@ -872,6 +880,7 @@ impl Partition {
         };
         if committed.log_position == position && target == head.as_deref() {
             *seen = committed.generation;
+            self.with_epoch(committed.epoch);
             return Ok(position);
         }
         if committed.log_position <= position {
@@ -887,6 +896,7 @@ impl Partition {
                 let Loading { held, reloading } = loading;
                 let held = held.unwrap_or_else(|| self.held());
                 let mut state = self.restore(&key, manifest, held, reloading).await?;
+                state.set_epoch(committed.epoch);
                 let together = state.apply_together(&tail.logs)?;
                 self.replayed_together(together);
                 let replaced = self.changing(|now| std::mem::replace(now, state));
@@ -911,6 +921,7 @@ impl Partition {
                         self.applying(|state| state.apply_prepared(key, log, prepared))?;
                     }
                 }
+                self.with_epoch(committed.epoch);
             }
         }
         Ok(committed.log_position)
@@ -2530,7 +2541,15 @@ impl Writer {
         head: Option<&ManifestRef>,
         position: LogPosition,
     ) -> Result<LogPosition> {
-        self.put_back(head, position, None, None).await
+        // A restore is always a recorded one, so that the coordinator
+        // counts it: none goes back with its content's identity unchanged.
+        let restore = Restore {
+            request: vellev_core::RequestId::generate(),
+            asked: [0; 32],
+            from: position,
+            from_at: self.clock.now(),
+        };
+        self.restore_recorded(head, restore, None).await
     }
 
     /// As [`Self::restore`] to `head` at `restore.from`, recording `restore`
@@ -2562,6 +2581,7 @@ impl Writer {
             incarnation: self.partition.incarnation,
             log_position: position,
             manifest: head.cloned(),
+            epoch: Default::default(),
         };
         let loading = Loading {
             held: Some(self.partition.held()),
@@ -2632,7 +2652,9 @@ impl Writer {
                     frame,
                     position: restored,
                 };
-                self.publish(&turn, filed, restore, adopting).await?;
+                let committed = self.publish(&turn, filed, restore, adopting).await?;
+                // What the coordinator counted with this very commit.
+                let state = state.with_epoch(committed.epoch);
                 let replaced = self.partition.changing(|now| std::mem::replace(now, state));
                 self.epoch.fetch_add(1, Ordering::SeqCst);
                 self.lag.put_back(self.partition.read(State::unflushed));
@@ -2698,6 +2720,7 @@ impl Writer {
             incarnation: self.partition.incarnation,
             log_position: restore.from,
             manifest: head.cloned(),
+            epoch: Default::default(),
         };
         self.still(held)?;
         let chain = Partition::empty(key.clone(), source.clone(), self.partition.incarnation);
@@ -4878,7 +4901,7 @@ impl Writer {
         filed: Filed<'_>,
         restore: Option<Restore>,
         adopting: Option<Lineage>,
-    ) -> Result<()> {
+    ) -> Result<Committed> {
         let Filed {
             kind,
             key,
@@ -4919,7 +4942,7 @@ impl Writer {
                     tokio::time::sleep(COMMIT_RETRY_DELAY * tries).await;
                     tries += 1;
                 }
-                outcome => return outcome.map(|_| ()).map_err(Into::into),
+                outcome => return outcome.map_err(Into::into),
             }
         }
     }
@@ -5354,7 +5377,7 @@ impl RestoreFrom<'_> {
         staged.keep();
         let replaced = writer
             .attempt(async {
-                writer
+                let committed = writer
                     .publish(
                         &turn,
                         Filed {
@@ -5367,6 +5390,7 @@ impl RestoreFrom<'_> {
                         adopting,
                     )
                     .await?;
+                let state = state.with_epoch(committed.epoch);
                 let replaced = writer
                     .partition
                     .changing(|now| std::mem::replace(now, state));
