@@ -1270,7 +1270,7 @@ What is set per node, each with its default:
 | `VELLEV_LOCAL_MODELS_ALLOWED` | none | The other local models collections may embed with, by name. |
 | `VELLEV_LOCAL_MODELS` | 2 | How many local models are loaded at once; one of the places is the node's own model's. |
 | `VELLEV_LOCAL_MODEL_IDLE_SECS` | 900 | How long a local model other than the node's own goes unused before it is let go. |
-| `VELLEV_LOCAL_THREADS` | all cores but one | The threads a local model runs on at most; a lower number leaves more cores to searches while the node embeds. Never more than the node has cores. |
+| `VELLEV_LOCAL_THREADS` | all cores but one | The threads a local model runs on at most; a lower number leaves more cores to searches while the node embeds. From 1 to 1024, and never more than the node has cores. |
 | `VELLEV_BEDROCK_REGIONS` | the node's own | The regions collections may embed through Bedrock in, five at the most. Unset, it is `AWS_REGION`, or `AWS_DEFAULT_REGION` if that is unset or blank, read from the environment and nowhere else; with neither, none. Set but blank, in the environment or on the command line, it is none, the node's own included. |
 | `VELLEV_EMBED_QUERY_SECS` | 10 | How long a search waits for its text's vector; 120 at the most. |
 | `VELLEV_EMBED_DOCUMENTS_SECS` | 60 | How long a model may make nothing for anyone before a write waiting on it is given up on. |

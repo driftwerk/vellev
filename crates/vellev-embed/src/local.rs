@@ -671,6 +671,9 @@ mod tests {
         // As it always was, with nothing said.
         assert_eq!(onnx_threads(3, None), 2);
         assert_eq!(onnx_threads(1, None), 1);
+        assert_eq!(onnx_threads(2, None), 1);
+        assert_eq!(onnx_threads(4, None), 3);
+        assert_eq!(onnx_threads(64, None), 63);
         assert_eq!(onnx_threads(16, None), 15);
         // Told to take fewer, it does.
         assert_eq!(onnx_threads(3, Some(1)), 1);

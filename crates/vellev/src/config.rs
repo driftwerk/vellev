@@ -1321,7 +1321,18 @@ pub(crate) mod tests {
                 .local_threads,
             Some(1)
         );
-        // No threads at all is not a way to embed.
+        // No threads at all is not a way to embed, nor are more than a node
+        // could use.
+        assert!(Parsed::try_parse_from([
+            "vellev",
+            "--database-url",
+            "postgres://db",
+            "--store",
+            "memory://",
+            "--local-threads",
+            "1025"
+        ])
+        .is_err());
         assert!(Parsed::try_parse_from([
             "vellev",
             "--database-url",
