@@ -95,8 +95,9 @@ impl<T: DeserializeOwned + Serialize + Default> FromRequest<App> for IfSent<T> {
         if request.body().size_hint().exact() == Some(0) {
             return Ok(IfSent(T::default()));
         }
-        let Strict(read) = Strict::from_request(request, app).await?;
-        Ok(IfSent(read))
+        // `null` is nothing sent too: the route took any body before.
+        let Strict(read) = Strict::<Option<T>>::from_request(request, app).await?;
+        Ok(IfSent(read.unwrap_or_default()))
     }
 }
 
