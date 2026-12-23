@@ -11,7 +11,7 @@ use vellev_storage::backups::Held;
 use vellev_storage::coordinator::{Clock, Restore};
 use vellev_storage::timings::{Holder, MergeEnd, MergePhase, Timed};
 use vellev_storage::{
-    FlushFirst, Holding, MergeBuilds, MergeGate, MergeStage, MergesEnded, Merging,
+    FlushFirst, Holding, MergeBuilds, MergeGate, MergeOutcome, MergeStage, MergesEnded, Merging,
     TURN_IDLE_AT_MOST,
 };
 
@@ -1829,7 +1829,7 @@ async fn one_gave_way(
     assert!(!waiting.is_finished(), "a merge gave way with no flush due");
     due.store(true, Ordering::SeqCst);
     let gave_way = within(5, "a merge never gave way to a due flush", waiting).await;
-    assert_eq!(gave_way.unwrap().unwrap(), None);
+    assert_eq!(gave_way.unwrap().unwrap(), MergeOutcome::Nothing);
     (first, building, second, other)
 }
 
@@ -1878,7 +1878,7 @@ async fn a_merge_that_gives_way_to_a_flush_keeps_its_place_for_a_turn() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     due.store(true, Ordering::SeqCst);
     let gave_way = within(5, "a merge never gave way to a due flush", waiting).await;
-    assert_eq!(gave_way.unwrap().unwrap(), None);
+    assert_eq!(gave_way.unwrap().unwrap(), MergeOutcome::Nothing);
     // The turn comes free.
     builds.let_one_go();
     let built = within(60, "the first merge never ended", building).await;
@@ -1909,11 +1909,71 @@ async fn a_merge_that_gives_way_to_a_flush_keeps_its_place_for_a_turn() {
     .await;
     builds.hold(None);
     let merged = within(60, "the merge that gave way never ended", next).await;
-    assert!(merged.unwrap().unwrap().is_some());
+    assert!(matches!(merged.unwrap().unwrap(), MergeOutcome::Made(_)));
     let merged = within(60, "the merge behind it never ended", queued).await;
     assert!(merged.unwrap().unwrap().is_some());
     assert_eq!(builds.under_way(), 0);
     assert_eq!(builds.turns_free(), 1);
+}
+
+/// A merge stopped while it waits for its turn says it was stopped, not
+/// that there was nothing to merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_stopped_while_it_waits_for_its_turn_says_so() {
+    let builds = MergeBuilds::new(1);
+    builds.hold(Some(Holding::UntilLetGo));
+    let (one, other) = (Cluster::new().await, Cluster::new().await);
+    let first = flushed(&one, &builds, 2).await;
+    let second = flushed(&other, &builds, 2).await;
+    let building = tokio::spawn({
+        let first = first.clone();
+        async move { first.merge().await }
+    });
+    until(60, "the first merge never came to build", || {
+        builds.held() == 1
+    })
+    .await;
+    let waiting = tokio::spawn({
+        let second = second.clone();
+        async move {
+            second
+                .merge_giving_way(&|| false, &|| false, FlushFirst::default())
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    second.stop_merges();
+    let stopped = within(5, "a stopped merge waited on", waiting).await;
+    assert_eq!(stopped.unwrap().unwrap(), MergeOutcome::Stopped);
+    builds.hold(None);
+    within(60, "the first merge never ended", building)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// A merge refused as its tenant is spared, once it has its turn and before
+/// it has planned, says it was stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_refused_at_its_plan_as_spared_says_it_was_stopped() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let gate = writer.hold_merges_at_plan();
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move {
+            writer
+                .merge_giving_way(&|| false, &|| false, FlushFirst::default())
+                .await
+        }
+    });
+    within(60, "the merge never came to plan", gate.reached.notified()).await;
+    writer.spare_merges();
+    gate.release.notify_one();
+    let refused = within(5, "a refused merge went on", merging).await;
+    assert_eq!(refused.unwrap().unwrap(), MergeOutcome::Stopped);
+    assert_eq!(writer.merges_refused(), 1);
 }
 
 /// A turn kept for a merge that gave way to a flush is let go once its
