@@ -3515,11 +3515,12 @@ impl Writer {
         #[cfg(test)]
         let encoding = self.encoding.lock().expect("hook lock").clone();
         blocking(move || {
+            let built = built.into_inner();
             #[cfg(test)]
             if let Some(Hook(encoding)) = encoding {
                 encoding();
             }
-            Self::encoded(meta, built.into_inner(), format)
+            Self::encoded(meta, built, format)
         })
         .await?
     }
