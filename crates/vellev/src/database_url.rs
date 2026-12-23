@@ -78,6 +78,11 @@ const VARIABLES: [&str; 13] = [
     "PGOPTIONS",
 ];
 
+/// Whether sqlx reads the query parameter `name`.
+fn read(name: &str) -> bool {
+    READ.contains(&name) || name.starts_with("options[")
+}
+
 /// `url` as sqlx is to be given it: without the parameters it doesn't read,
 /// each warned of. Unchanged when it has none. What is refused is refused
 /// without repeating any of it.
@@ -95,9 +100,8 @@ pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
     // The same, where the password was cut short by a '?': what follows it,
     // the '@' with it, reads as a parameter nothing takes.
     let cut_short = parsed.query().is_some_and(|query| {
-        query.split('&').any(|part| {
-            let name = part.split('=').next().unwrap_or_default();
-            part.contains('@') && !READ.contains(&name) && !NAMED.contains(&name)
+        url::form_urlencoded::parse(query.as_bytes()).any(|(name, value)| {
+            (name.contains('@') || value.contains('@')) && !read(&name) && !NAMED.contains(&&*name)
         })
     });
     if cut_short {
@@ -125,7 +129,7 @@ pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
                 SSL_MODES.join(", ")
             );
         }
-        if READ.contains(&&*name) || name.starts_with("options[") {
+        if read(&name) {
             kept.push(part);
             continue;
         }
@@ -189,6 +193,8 @@ mod tests {
         for url in [
             "postgres://u:p%40ss@h:5432/db",
             "postgres://u@h/db?password=a@b",
+            "postgres://u@h/db?options[search_path]=a@b",
+            "postgres://u@h/db?options%5Bsearch_path%5D=a@b",
             "postgres://u@h/db?sslmode=Require&options[search_path]=a&options=-c%20x%3D1",
             "postgres:///db?host=/var/run/postgresql&user=u",
         ] {
