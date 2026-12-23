@@ -136,8 +136,9 @@ take, now stops the node starting**, as is an `sslmode` that is not one of
 Postgres's: a `/`, `?` or `#` in a user name or password must be
 percent-encoded. So does one the driver could never connect by, which a node
 used to retry for ever: a port, `hostaddr` or `statement-cache-capacity` that
-can't be read, percent-encoding that isn't UTF-8, or a list of hosts. Check the
-URL a node is given before it takes this release.
+can't be read, port 0, percent-encoding that isn't UTF-8, or a list of hosts.
+Check the URL a node is given before it takes this release. An IPv6 address in
+brackets now also connects over TLS.
 
 ### What a node answers
 
