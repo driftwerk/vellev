@@ -368,6 +368,17 @@ impl Node {
         id: Uuid,
         request: RequestId,
     ) -> Result<Restored> {
+        // On the heap, so that the caller's own future, which a test or a
+        // handler awaits this in, does not carry this one's large state.
+        Box::pin(self.restore_backup_boxed(tenant, id, request)).await
+    }
+
+    async fn restore_backup_boxed(
+        &self,
+        tenant: &TenantId,
+        id: Uuid,
+        request: RequestId,
+    ) -> Result<Restored> {
         let backups = self.0.backups()?;
         let asking = Asking::of(request, Target::Backup(id));
         let known = self.0.known(tenant).await?;
@@ -400,6 +411,17 @@ impl Node {
     /// The request made again is answered as it was, as for
     /// [`Self::restore`].
     pub async fn restore_shipped(
+        &self,
+        tenant: &TenantId,
+        point: ShippedPoint,
+        request: RequestId,
+    ) -> Result<ShippedRestored> {
+        // On the heap, so that the caller's own future, which a test or a
+        // handler awaits this in, does not carry this one's large state.
+        Box::pin(self.restore_shipped_boxed(tenant, point, request)).await
+    }
+
+    async fn restore_shipped_boxed(
         &self,
         tenant: &TenantId,
         point: ShippedPoint,
@@ -471,10 +493,13 @@ impl Node {
     /// and shipping is seen by its own alerts.
     async fn rebase_after(&self, tenant: &TenantId, restored: &Restored, only_if_stalled: bool) {
         let key = key(tenant);
-        let based = self
-            .0
-            .rebase_shipping(&key, restored.position, only_if_stalled)
-            .await;
+        // Boxed: the shipper's futures are large, and a restore's, which
+        // this ends, is awaited in frames that are not to carry them.
+        let based = Box::pin(
+            self.0
+                .rebase_shipping(&key, restored.position, only_if_stalled),
+        )
+        .await;
         if let Err(error) = based {
             tracing::error!(%tenant, position = ?restored.position, %error, "shipping was not based again after a restore; it stays stopped until it is");
         }
@@ -570,6 +595,18 @@ impl Node {
     /// [`Self::restore`]; one that asked for another backup, or for the
     /// keys the other way, is refused.
     pub async fn adopt_backup(
+        &self,
+        tenant: &TenantId,
+        id: Uuid,
+        with_keys: bool,
+        request: RequestId,
+    ) -> Result<Restored> {
+        // On the heap, so that the caller's own future, which a test or a
+        // handler awaits this in, does not carry this one's large state.
+        Box::pin(self.adopt_backup_boxed(tenant, id, with_keys, request)).await
+    }
+
+    async fn adopt_backup_boxed(
         &self,
         tenant: &TenantId,
         id: Uuid,

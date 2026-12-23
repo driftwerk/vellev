@@ -3462,7 +3462,7 @@ impl Node {
                         ) =>
                 {
                     tracing::warn!(%tenant, %error, "the tenant's files are lost: opening it to be put back from another store");
-                    (self.lost_tenant(tenant).await?, true)
+                    (Box::pin(self.lost_tenant(tenant)).await?, true)
                 }
                 Err(error) => return Err(error),
             };
@@ -3475,7 +3475,7 @@ impl Node {
             let guard = lost.then(|| self.guarding(&opened));
             let done = opened.restoring(&self.0.coordinator, asking, made).await;
             if let Some(guard) = guard {
-                guard.done().await;
+                Box::pin(guard.done()).await;
             }
             if let Some(restored) = done? {
                 return Ok((restored, lost));

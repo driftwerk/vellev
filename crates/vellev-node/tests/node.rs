@@ -12968,3 +12968,24 @@ async fn killing_the_primary_store_mid_write_loses_only_what_was_not_shipped() {
     node.ship_due().await.unwrap();
     assert_eq!(node.shipping_report().stalled, 0);
 }
+
+/// A test, or a handler, that awaits a restore holds its future, and in an
+/// unoptimised build one with many awaits runs out of a thread's stack when
+/// each carries tens of kilobytes: the state of a restore is on the heap.
+#[tokio::test]
+async fn a_restore_does_not_carry_its_state_in_the_future_of_its_caller() {
+    const MOST: usize = 1024;
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    let backup = node.restore_backup(&acme, uuid::Uuid::new_v4(), RequestId::generate());
+    let adopt = node.adopt_backup(&acme, uuid::Uuid::new_v4(), true, RequestId::generate());
+    let shipped = node.restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate());
+    for (name, size) in [
+        ("restore_backup", std::mem::size_of_val(&backup)),
+        ("adopt_backup", std::mem::size_of_val(&adopt)),
+        ("restore_shipped", std::mem::size_of_val(&shipped)),
+    ] {
+        assert!(size <= MOST, "{name}: {size} bytes");
+    }
+}
