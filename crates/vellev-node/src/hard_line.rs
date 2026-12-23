@@ -215,11 +215,12 @@ impl Inner {
         self.hard_line.let_go.fetch_add(1, Ordering::Relaxed);
         tracing::info!(tenant = %tenant.id(), "let go of a tenant at the memory line");
         let lease = tenant.work.writer.lease().clone();
+        let counted = !tenant.work.hold.lease_was_lost();
         drop(tenant);
         let inner = self.clone();
         let mut releasing = self.hard_line.releasing.lock().expect("releasing lock");
         while releasing.try_join_next().is_some() {}
-        releasing.spawn(async move { inner.release(&lease).await });
+        releasing.spawn(async move { inner.release(&lease, counted).await });
     }
 
     /// Wait for the leases of tenants let go at the line to be given back,
