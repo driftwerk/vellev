@@ -269,6 +269,9 @@ impl Vellev {
             })
             .collect();
         let path = format!("/v1/tenants/{}/changes", self.tenant);
+        // Shed writes are tried again, for a minute at most: a node that
+        // keeps shedding is a finding, not something to wait out.
+        let mut waited = Duration::ZERO;
         loop {
             let response = self
                 .http
@@ -285,7 +288,13 @@ impl Vellev {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
                     .unwrap_or(1);
-                tokio::time::sleep(Duration::from_secs(wait.clamp(1, 30))).await;
+                let wait = Duration::from_secs(wait.clamp(1, 30));
+                waited += wait;
+                ensure!(
+                    waited <= Duration::from_secs(60),
+                    "the node kept turning the writes of the collection it embeds away for over a minute"
+                );
+                tokio::time::sleep(wait).await;
                 continue;
             }
             let written = answered(response, &path).await?;

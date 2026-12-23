@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use eyre::{ensure, Result};
+use eyre::{ensure, Result, WrapErr};
 use serde::Serialize;
 
 use crate::engine::{Engine, Vellev};
@@ -39,6 +39,10 @@ pub fn exceeds(idle_p99: f64, loaded_p99: f64) -> bool {
 /// Bursts of one size, with `writers` embedding while they were asked.
 #[derive(Debug, Clone, Serialize)]
 pub struct Row {
+    /// `idle`, `1 writer`, `2 writers`, and `idle again`: the last, taken
+    /// after the writers, shows whether the collection they filled moved
+    /// the idle figure.
+    pub label: String,
     pub size: usize,
     pub writers: usize,
     pub bursts: usize,
@@ -63,37 +67,58 @@ pub struct Report {
     pub exceeded: bool,
 }
 
+/// What a phase asks: `count` bursts of `size`, `reps` times.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    size: usize,
+    count: usize,
+    reps: usize,
+}
+
 /// `count` bursts of `size` hybrid searches asked at once, `reps` times,
 /// with `writers` tasks putting text into the embedding collection until
 /// the last burst is answered.
 async fn phase(
     engine: &Arc<Vellev>,
     queries: &[Query],
-    size: usize,
-    count: usize,
-    reps: usize,
+    shape: Shape,
     writers: usize,
+    label: &str,
+    ids: &Arc<AtomicU64>,
 ) -> Result<Row> {
+    let Shape { size, count, reps } = shape;
     let stop = Arc::new(AtomicBool::new(false));
     let written = Arc::new(AtomicU64::new(0));
     let texts: Arc<Vec<String>> =
         Arc::new(queries.iter().map(|query| query.text.clone()).collect());
     let tasks: Vec<_> = (0..writers)
-        .map(|writer| {
-            let (engine, stop, written, texts) =
-                (engine.clone(), stop.clone(), written.clone(), texts.clone());
+        .map(|_| {
+            let (engine, stop, written, texts, ids) = (
+                engine.clone(),
+                stop.clone(),
+                written.clone(),
+                texts.clone(),
+                ids.clone(),
+            );
             tokio::spawn(async move {
-                let mut next = writer * 1_000_003;
                 while !stop.load(Ordering::Relaxed) {
-                    let batch: Vec<(u64, String)> = (0..WRITE_BATCH)
-                        .map(|n| {
-                            let id = (next + n) as u64 + 1;
-                            (id, texts[(next + n) % texts.len()].clone())
+                    // Every object new, and its text its own: an upsert of
+                    // what is stored is answered `unchanged` and embeds
+                    // nothing, which would measure an idle node.
+                    let first = ids.fetch_add(WRITE_BATCH as u64, Ordering::Relaxed);
+                    let batch: Vec<(u64, String)> = (first..first + WRITE_BATCH as u64)
+                        .map(|id| {
+                            let text = &texts[id as usize % texts.len()];
+                            (id + 1, format!("{text} (memory {id})"))
                         })
                         .collect();
-                    next += WRITE_BATCH;
                     engine.write_memories(&batch).await?;
-                    written.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    // Only what was embedded while the bursts were asked
+                    // counts: a batch that came back after the last burst
+                    // loaded nothing that was measured.
+                    if !stop.load(Ordering::Relaxed) {
+                        written.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    }
                 }
                 eyre::Ok(())
             })
@@ -101,16 +126,29 @@ async fn phase(
         .collect();
     let burst = hybrid_burst(engine.as_ref(), queries, size, count, reps).await;
     stop.store(true, Ordering::Relaxed);
+    // Every writer is waited for, whatever happened to the others and to
+    // the bursts, and the bursts' error comes first.
+    let mut writer_errors = Vec::new();
     for task in tasks {
-        task.await??;
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => writer_errors.push(format!("{error:#}")),
+            Err(error) => writer_errors.push(format!("a writer panicked: {error}")),
+        }
     }
-    let (burst, refused, asked) = burst?;
+    let (burst, refused, asked) = burst.wrap_err_with(|| format!("{label}, bursts of {size}"))?;
+    ensure!(
+        writer_errors.is_empty(),
+        "{label}, bursts of {size}: {}",
+        writer_errors.join("; ")
+    );
     let written = written.load(Ordering::Relaxed);
     ensure!(
         writers == 0 || written > 0,
-        "{writers} writers put nothing in the collection the node embeds: it did not embed, and the numbers would be idle ones"
+        "{label}, bursts of {size}: the writers embedded nothing while the bursts were asked, and the numbers would be idle ones"
     );
     Ok(Row {
+        label: label.into(),
         size,
         writers,
         bursts: count,
@@ -181,8 +219,10 @@ async fn hybrid_burst(
     Ok(((p50s, p99s, maxes), refused, asked_all))
 }
 
-/// Every size idle, then with each count of writers, the same queries in
-/// the same order each time.
+/// Every size idle, then with each count of writers, then idle again, the
+/// same queries in the same order each time. The collection the node embeds
+/// is warmed first, outside the measurement: the node fetches and loads its
+/// model at the first write.
 pub async fn run(
     engine: &Arc<Vellev>,
     queries: &[Query],
@@ -191,16 +231,37 @@ pub async fn run(
     count: usize,
     reps: usize,
 ) -> Result<Report> {
+    ensure!(!sizes.is_empty(), "no burst size to measure");
     ensure!(
-        writer_counts.first() == Some(&0),
-        "the idle phase, with no writers, comes first"
+        writer_counts.first() == Some(&0) && writer_counts.iter().any(|&writers| writers > 0),
+        "the idle phase, with no writers, comes first, and then at least one count of writers"
     );
     engine.create_memories().await?;
+    let ids = Arc::new(AtomicU64::new(0));
+    let warm: Vec<(u64, String)> = (0..WRITE_BATCH as u64)
+        .map(|n| (u64::MAX / 2 + n, format!("warming the model {n}")))
+        .collect();
+    engine.write_memories(&warm).await.wrap_err(
+        "the node did not embed a first text: it has no local model, or could not fetch it",
+    )?;
     let mut rows = Vec::new();
     for &size in sizes {
         let mut idle = None;
-        for &writers in writer_counts {
-            let mut row = phase(engine, queries, size, count, reps, writers).await?;
+        let counts = writer_counts.iter().map(|&writers| (writers, writers));
+        let phases: Vec<(usize, String)> = counts
+            .map(|(writers, _)| {
+                let label = match writers {
+                    0 => "idle".to_string(),
+                    1 => "1 writer".to_string(),
+                    many => format!("{many} writers"),
+                };
+                (writers, label)
+            })
+            .chain([(0, "idle again".to_string())])
+            .collect();
+        for (writers, label) in phases {
+            let shape = Shape { size, count, reps };
+            let mut row = phase(engine, queries, shape, writers, &label, &ids).await?;
             let idle_p99 = *idle.get_or_insert(row.p99_ms.median);
             row.p99_over_idle = ratio(idle_p99, row.p99_ms.median);
             row.exceeds_gate = writers > 0 && exceeds(idle_p99, row.p99_ms.median);
@@ -221,12 +282,12 @@ pub async fn run(
 /// The table and the verdict, as markdown.
 pub fn markdown(report: &Report) -> String {
     let mut out = String::from("## F5 recheck: hybrid bursts while the node embeds\n\n");
-    out.push_str("| burst | writers | p50 ms | p99 ms | max ms | p99 / idle | written | refused | over the gate |\n|---|---|---|---|---|---|---|---|---|\n");
+    out.push_str("| burst | phase | p50 ms | p99 ms | max ms | p99 / idle | written | refused | over the gate |\n|---|---|---|---|---|---|---|---|---|\n");
     for row in &report.rows {
         out.push_str(&format!(
             "| {} | {} | {:.1} | {:.1} | {:.1} | {:.2} | {} | {}/{} | {} |\n",
             row.size,
-            row.writers,
+            row.label,
             row.p50_ms.median,
             row.p99_ms.median,
             row.max_ms.median,
@@ -266,6 +327,7 @@ mod tests {
     #[test]
     fn the_markdown_names_the_rows_and_says_which_side_of_the_gate() {
         let row = |writers, p99, exceeds_gate| Row {
+            label: format!("{writers} writers"),
             size: 16,
             writers,
             bursts: 20,
@@ -283,7 +345,7 @@ mod tests {
             rows: vec![row(0, 20.0, false), row(1, 24.0, false)],
             exceeded: false,
         });
-        assert!(within.contains("| 16 | 1 |") && within.contains("**Within the gate.**"));
+        assert!(within.contains("| 16 | 1 writers |") && within.contains("**Within the gate.**"));
         let over = markdown(&Report {
             gate: "g".into(),
             rows: vec![row(0, 20.0, false), row(2, 30.0, true)],

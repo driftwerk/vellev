@@ -321,27 +321,7 @@ async fn vellev(
         sampler.phase("hybrid");
         let reference = run::vellev_reference(&engine, queries, truth).await?;
         let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only).await?;
-        let f5 = match args.f5 {
-            true => {
-                sampler.phase("f5");
-                let report = vellev_bench::f5::run(
-                    &engine,
-                    queries,
-                    &args.f5_sizes,
-                    &args.f5_writers,
-                    args.bursts,
-                    plan.reps,
-                )
-                .await?;
-                let table = vellev_bench::f5::markdown(&report);
-                std::fs::write(args.out.join("f5.md"), &table)?;
-                println!("{table}");
-                serde_json::to_value(&report)?
-            }
-            false => Value::Null,
-        };
         let mut settings = engine.settings().await?;
-        settings["f5"] = f5;
         // The segments once the writes settled, beside those after
         // measuring: the gate holds them to be the same.
         settings["segments_settled"] = settled;
@@ -364,6 +344,26 @@ async fn vellev(
                 reopened("warm OS page cache", plan.reps, &warm, &ready_url, &up.vellev, engine.as_ref(), &queries[0]).await?,
             ],
         };
+        let f5 = match args.f5 {
+            true => {
+                sampler.phase("f5");
+                let report = vellev_bench::f5::run(
+                    &engine,
+                    queries,
+                    &args.f5_sizes,
+                    &args.f5_writers,
+                    args.bursts,
+                    plan.reps,
+                )
+                .await?;
+                let table = vellev_bench::f5::markdown(&report);
+                std::fs::write(args.out.join("f5.md"), &table)?;
+                println!("{table}");
+                serde_json::to_value(&report)?
+            }
+            false => Value::Null,
+        };
+        settings["f5"] = f5;
         let memory = memory(at_rest, sampler.stop());
         eyre::Ok(EngineRun {
             settings,
@@ -674,14 +674,22 @@ fn resources(runs: &[(&str, &EngineRun)], matches: &[report::Match]) -> String {
 
 /// The `--vellev-env` settings as pairs.
 fn diagnosis_env(args: &Args) -> Result<Vec<(String, String)>> {
-    args.vellev_env
+    let mut env: Vec<(String, String)> = args
+        .vellev_env
         .iter()
         .map(|pair| {
             pair.split_once('=')
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .ok_or_else(|| eyre::eyre!("--vellev-env {pair:?} is not KEY=VALUE"))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    if args.f5 {
+        // The benchmark's node has no local model (VELLEV_LOCAL_MODEL is
+        // blank); the recheck needs one to embed what its writers put. The
+        // last of a repeated variable is the one the container gets.
+        env.push(("VELLEV_LOCAL_MODEL".into(), "BAAI/bge-base-en-v1.5".into()));
+    }
+    Ok(env)
 }
 
 /// One engine alone, for a timing or a diagnosis: its whole run, written
@@ -841,8 +849,11 @@ async fn main() -> Result<()> {
         "--f5 is a recheck of vellev's, in an ordinary run: not with --gate-only, and not with --only weaviate"
     );
     ensure!(
-        args.f5_writers.first() == Some(&0),
-        "--f5-writers starts with 0, the idle phase the others are held to"
+        !args.f5
+            || (!args.f5_sizes.is_empty()
+                && args.f5_writers.first() == Some(&0)
+                && args.f5_writers.iter().any(|&writers| writers > 0)),
+        "--f5 needs a burst size, and --f5-writers starting with 0, the idle phase the others are held to, and then a count above 0"
     );
     if args.gate_only {
         return gate_only(
