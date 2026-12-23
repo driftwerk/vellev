@@ -828,7 +828,10 @@ dead connection passes to another node rather than waiting with it:
   for the cache. A share is read again from the disk at the first pass of the cache
   after an hour. The limit needs file locks to tell which files are in
   use, so the node does not start on a file system whose locks do not hold
-  (some FUSE mounts), and says so: put `VELLEV_CACHE_DIR` on a local disk.
+  (some FUSE mounts), and says so: put `VELLEV_CACHE_DIR` on a local disk
+  (ext4, xfs, tmpfs and a container's overlayfs pass). Give the store and
+  the models directories of their own, beside it and not in it, as the
+  image does (`/var/lib/vellev/cache`, `/var/lib/vellev/models`).
   NFS is not supported. One host only: a directory shared between hosts is
   not covered. **The directory is the cache and nothing else**: the limit
   deletes files in it, so the node does not start if `VELLEV_MODEL_DIR` or a
