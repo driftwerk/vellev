@@ -39,6 +39,38 @@ use vellev_storage::Work;
 
 use crate::allocator::Allocator;
 use crate::cache_watch::CacheWatch;
+
+/// What the node reports of its cache's size limit: that of the cache it has
+/// made, or, before it has (it waits for Postgres first), zeros, so that the
+/// counters read 0 from the first scrape and an alert on their absence does
+/// not fire. A node with no cache directory does not use this.
+pub fn node_cache_stats() -> Option<vellev_storage::budget::CacheStats> {
+    Some(vellev_storage::budget::current_stats().unwrap_or_default())
+}
+
+/// Where the cache's size limit says what it has done.
+#[derive(Clone)]
+pub struct CacheStatsSource(
+    Arc<dyn Fn() -> Option<vellev_storage::budget::CacheStats> + Send + Sync>,
+);
+
+impl CacheStatsSource {
+    pub fn new(
+        stats: impl Fn() -> Option<vellev_storage::budget::CacheStats> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(stats))
+    }
+
+    fn read(&self) -> Option<vellev_storage::budget::CacheStats> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for CacheStatsSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CacheStatsSource")
+    }
+}
 use crate::memory::{Memory, MemoryFiles};
 use crate::server::App;
 use crate::turns::Turns;
@@ -148,6 +180,8 @@ pub(crate) struct Sources {
     pub audit_limiter: Arc<crate::audit::Limiter>,
     /// The cache directory's size and disk, if the node has a cache.
     pub cache: Option<Arc<CacheWatch>>,
+    /// What the cache's size limit has done, if there is one.
+    pub cache_stats: Option<CacheStatsSource>,
     /// The sampler of recall, if the node samples any.
     pub recall: Option<crate::sampler::Sampler>,
 }
@@ -162,6 +196,7 @@ impl Default for Sources {
                 1,
             ))),
             cache: None,
+            cache_stats: None,
             recall: None,
         }
     }
@@ -449,6 +484,53 @@ fn histograms(
     Ok(())
 }
 
+/// How continuous backup is going: how far behind the commits it has yet
+/// to ship are, and the runs it cannot ship on. Only on a node that ships.
+fn shipping(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt::Error> {
+    let report = node.shipping_report();
+    let Some(lag) = report.lag else {
+        return Ok(());
+    };
+    ConstGauge::new(lag.as_secs_f64()).encode(encoder.encode_descriptor(
+        "shipping_lag_seconds",
+        "How long the oldest commit not yet shipped to the backup store had waited, of the partitions this node ships, as its last sweep found it: 0 if none waited. A commit is lost if the primary store is lost before it is shipped, so this is the recovery point in time",
+        None,
+        MetricType::Gauge,
+    )?)?;
+    for (name, help, value) in [
+        (
+            "shipping_partitions_behind",
+            "Partitions this node ships that had commits waiting, as its last sweep found them",
+            report.behind,
+        ),
+        (
+            "shipping_partitions_waiting_for_flush",
+            "Partitions waiting to begin shipping until the node that holds their tenant flushes it once",
+            report.waiting_for_flush,
+        ),
+        (
+            "shipping_partitions_stalled",
+            "Partitions whose run of shipping has stalled and waits for an operator, of every partition as the node's last look at them found",
+            report.stalled,
+        ),
+        (
+            "shipping_partitions_stopped",
+            "Partitions this node has stopped shipping for a reason of its own (its store, how it is set up), as its last sweep found them",
+            report.stopped,
+        ),
+    ] {
+        gauge_of(value).encode(encoder.encode_descriptor(name, help, None, MetricType::Gauge)?)?;
+    }
+    let counter = ConstCounter::new(report.failed);
+    counter.encode(encoder.encode_descriptor(
+        "shipping_failures",
+        "Batches of continuous backup that failed, since the node started: the backup store, the primary or the coordinator did not answer",
+        None,
+        counter.metric_type(),
+    )?)?;
+    Ok(())
+}
+
 /// How backups are going: how long tenants have gone without one, the pass
 /// that makes them and how they fail. The tenants are counted of every
 /// tenant of the cluster, overdue or not, and named only as the worst are,
@@ -604,6 +686,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
             .encode(family.encode_family(&[("outcome", end.name())])?)?;
     }
     backups(encoder, node)?;
+    shipping(encoder, node)?;
     let stalls = vellev_storage::shipper::stalls_taken();
     let mut family = encoder.encode_descriptor(
         "shipping_stalls",
@@ -709,6 +792,47 @@ impl Collector for Counted {
         ] {
             let counter = ConstCounter::new(count.load(std::sync::atomic::Ordering::Relaxed));
             counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
+        }
+        if let Some(stats) = self
+            .sources
+            .cache_stats
+            .as_ref()
+            .and_then(|stats| stats.read())
+        {
+            // Not known until the node has made its cache, and then never 0.
+            let budget = (stats.budget_bytes > 0).then_some((
+                "cache_budget_bytes",
+                "The cache's size limit (VELLEV_CACHE_MAX) as resolved: the files in the cache directory, those a merge writes beside them and those lent for want of room count inside it",
+                stats.budget_bytes,
+            ));
+            for (name, help, value) in budget.into_iter().chain([(
+                "cache_held_unnamed_bytes",
+                "Bytes of files this process has mapped whose names are gone from the cache directory (replaced or taken away), which count inside the limit, as of the last pass over the directory (passes run when a write does not fit, so this stays where it was between them)",
+                stats.held_unnamed_bytes,
+            )]) {
+                let gauge = gauge_of(value);
+                gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
+            }
+            for (name, help, value) in [
+                (
+                    "cache_evictions",
+                    "Files taken out of the cache directory to keep to its size limit, since the node started",
+                    stats.evictions,
+                ),
+                (
+                    "cache_evicted_bytes",
+                    "Bytes of the files taken out of the cache directory to keep to its size limit, since the node started",
+                    stats.evicted_bytes,
+                ),
+                (
+                    "cache_writes_skipped",
+                    "Files not copied into the cache directory (read from the store each time instead), since the node started: for want of room under the size limit, or while the directory is being walked (the first walk after a start, or another process's); a figure that climbs for long says the limit is too small for what is read, or the directory is shared and busy",
+                    stats.writes_skipped,
+                ),
+            ] {
+                let counter = ConstCounter::new(value);
+                counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
+            }
         }
         if let Some(seen) = self.sources.cache.as_ref().and_then(|watch| watch.seen()) {
             for (name, help, value) in seen.held.into_iter().flat_map(|held| [

@@ -1,9 +1,11 @@
 //! What the cache directory holds, and how much room its disk has left.
 //!
 //! The cache keeps a copy of every file read or written under its
-//! directory and evicts none, so what an operator must watch is the disk
-//! it fills, not a hit rate: the bytes and entries it holds, and the free
-//! space of the file system under it, which a Prometheus alert fires on.
+//! directory, up to its size limit (DW-986, reported beside these by
+//! `vellev_cache_budget_bytes` and the eviction counters), so what an
+//! operator must watch is the disk it fills, which the limit may leave
+//! little of if it is set too high: the bytes and entries it holds, and the
+//! free space of the file system under it, which a Prometheus alert fires on.
 //!
 //! The directory may be shared by several processes, which write and
 //! delete in it, so the figures are counted by walking it, not kept as

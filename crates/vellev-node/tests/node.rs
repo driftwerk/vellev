@@ -11875,3 +11875,300 @@ async fn a_failed_claim_backup_and_prune_and_a_failed_read_of_ages_are_each_coun
     assert!(node.read_backup_ages().await.is_err());
     assert_eq!(failures(&node)[at(ages)], 1);
 }
+
+// ---- Shipping (DW-668): the node ships what it serves ---------------------
+
+/// A backup store that can be made to fail every write.
+#[derive(Debug)]
+struct Flaky {
+    inner: ObjectBlobs,
+    failing: AtomicBool,
+}
+
+impl Flaky {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: ObjectBlobs::new(Arc::new(InMemory::new())),
+            failing: AtomicBool::new(false),
+        })
+    }
+
+    fn check(&self, key: &str) -> vellev_storage::Result<()> {
+        match self.failing.load(Ordering::SeqCst) {
+            true => Err(StorageError::Blob {
+                key: key.into(),
+                source: "connection reset".into(),
+            }),
+            false => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl Blobs for Flaky {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.check(key)?;
+        self.inner.put(key, bytes).await
+    }
+    async fn put_new(
+        &self,
+        key: &str,
+        bytes: Bytes,
+    ) -> vellev_storage::Result<vellev_storage::blobs::Created> {
+        self.check(key)?;
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.check(key)?;
+        self.inner.put_parts(key, parts).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list_from(prefix, after, limit).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+fn shipping_node(cluster: &Cluster, backup: Arc<Flaky>, on: bool) -> Node {
+    cluster.node_from(Settings {
+        backups: Some(backup),
+        backups_scheduled: false,
+        shipping: on,
+        clock: cluster.clock.clone(),
+        ..cluster.settings()
+    })
+}
+
+async fn written_acme(node: &Node) -> Arc<Tenant> {
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    acme
+}
+
+fn acme_key() -> PartitionKey {
+    PartitionKey {
+        tenant: tenant("acme"),
+        partition: vellev_core::Partition(0),
+    }
+}
+
+#[tokio::test]
+async fn shipping_is_off_unless_set() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = shipping_node(&cluster, backup.clone(), false);
+    written_acme(&node).await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    assert_eq!((shipping.hold_from, shipping.base), (None, None));
+    assert_eq!(backup.list("").await.unwrap(), []);
+    assert_eq!(node.shipping_report().lag, None);
+}
+
+#[tokio::test]
+async fn a_tenant_the_node_holds_is_flushed_begun_and_shipped_up_to_what_is_committed() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = shipping_node(&cluster, backup.clone(), true);
+    let acme = written_acme(&node).await;
+    // Nothing but logs yet: it is to be flushed, by the node that holds it.
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    assert!(shipping.base.is_some(), "{shipping:?}");
+    let committed = cluster
+        .coordinator
+        .committed(&acme_key())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shipping.shipped, Some(committed.log_position));
+    assert!(!backup.list("").await.unwrap().is_empty());
+
+    // More is written and shipped on, and the lag is what it waited.
+    acme.write(vec![note(2, "owl", None)]).await.unwrap();
+    let committed = cluster
+        .coordinator
+        .committed(&acme_key())
+        .await
+        .unwrap()
+        .unwrap();
+    node.ship_due().await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    assert_eq!(shipping.shipped, Some(committed.log_position));
+    let report = node.shipping_report();
+    assert_eq!(
+        (report.lag, report.behind),
+        (Some(Duration::ZERO), 0),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_backup_store_that_fails_leaves_writes_alone_and_shows_as_lag() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = shipping_node(&cluster, backup.clone(), true);
+    let acme = written_acme(&node).await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+
+    backup.failing.store(true, Ordering::SeqCst);
+    acme.write(vec![note(2, "owl", None)]).await.unwrap();
+    cluster.clock.advance(Duration::from_secs(7));
+    acme.write(vec![note(3, "hen", None)])
+        .await
+        .expect("a write is not delayed or failed by shipping");
+    node.ship_due().await.unwrap();
+    let report = node.shipping_report();
+    assert_eq!(report.behind, 1, "{report:?}");
+    assert!(
+        report.lag.is_some_and(|lag| lag >= Duration::from_secs(7)),
+        "{report:?}"
+    );
+    assert!(report.failed >= 1, "{report:?}");
+
+    backup.failing.store(false, Ordering::SeqCst);
+    node.ship_due().await.unwrap();
+    let report = node.shipping_report();
+    assert_eq!(
+        (report.lag, report.behind),
+        (Some(Duration::ZERO), 0),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_ships_while_a_node_of_a_release_before_the_guards_is_registered() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = shipping_node(&cluster, backup.clone(), true);
+    written_acme(&node).await;
+    let old = vellev_core::NodeId::generate("old");
+    cluster
+        .coordinator
+        .announce(
+            &old,
+            Versions {
+                format: 1,
+                protocol: 1,
+            },
+        )
+        .await
+        .unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    assert_eq!((shipping.hold_from, shipping.base), (None, None));
+    cluster.coordinator.depart(&old).await.unwrap();
+    node.begin_shipping().await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    assert!(shipping.base.is_some());
+}
+
+#[tokio::test]
+async fn a_tenant_nobody_holds_is_not_opened_to_be_flushed_and_is_counted_as_waiting() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let writing = shipping_node(&cluster, Flaky::new(), false);
+    written_acme(&writing).await;
+    writing.shutdown().await;
+    let node = shipping_node(&cluster, backup.clone(), true);
+    node.begin_shipping().await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    let flushed = shipping.base.is_some();
+    let report = node.shipping_report();
+    // A tenant let go was flushed on the way out, and bases at once; one not
+    // is left waiting, and never opened by this node.
+    assert!(
+        flushed || report.waiting_for_flush == 1,
+        "{shipping:?} {report:?}"
+    );
+    assert_eq!(node.opens().writers, 0, "never opened to be flushed");
+}
+
+#[tokio::test]
+async fn lag_is_not_told_while_shipping_is_paused_by_an_older_node() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = shipping_node(&cluster, backup.clone(), true);
+    written_acme(&node).await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    assert_eq!(node.shipping_report().lag, Some(Duration::ZERO));
+    let old = vellev_core::NodeId::generate("old");
+    cluster
+        .coordinator
+        .announce(
+            &old,
+            Versions {
+                format: 1,
+                protocol: 1,
+            },
+        )
+        .await
+        .unwrap();
+    node.ship_due().await.unwrap();
+    assert_eq!(
+        node.shipping_report().lag,
+        None,
+        "a paused node says nothing, not what it last said"
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_run_still_counts_in_the_lag() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = shipping_node(&cluster, backup.clone(), true);
+    let acme = written_acme(&node).await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    let base = shipping.base.unwrap().position;
+    acme.write(vec![note(2, "owl", None)]).await.unwrap();
+    cluster.clock.advance(Duration::from_secs(40));
+    cluster
+        .coordinator
+        .stall_shipping(
+            &acme_key(),
+            shipping.incarnation,
+            base,
+            shipping.shipped,
+            shipping.shipped,
+            "fork",
+        )
+        .await
+        .unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let report = node.shipping_report();
+    assert_eq!(report.stalled, 1, "{report:?}");
+    assert!(
+        report.lag.is_some_and(|lag| lag >= Duration::from_secs(40)),
+        "a stalled run's commits wait: {report:?}"
+    );
+}

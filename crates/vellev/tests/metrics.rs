@@ -1437,9 +1437,107 @@ async fn a_node_with_a_cache_reports_its_size_and_the_room_on_its_disk_and_one_w
         "the plant check needs a disk with something on it"
     );
     assert!(sample(&text, "vellev_cache_walk_age_seconds", &[]).unwrap() < 60.0);
+    // Nothing says what a limit has done where none is set: no series.
     assert!(
-        !text.contains("evictions"),
-        "a cache that evicts nothing counts none: {text}"
+        !text.contains("cache_evictions") && !text.contains("cache_budget_bytes"),
+        "{text}"
+    );
+}
+
+/// While the node is still starting (its coordinator unreachable) the cache
+/// has no budget yet, and the counters read 0 from the first scrape, so that
+/// a rate over them misses nothing and an alert on their absence does not
+/// fire; the budget is not known, and is not reported as 0.
+#[tokio::test]
+async fn the_cache_counters_read_zero_before_its_budget_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = vellev::server::Limits {
+        results: MAX_LIMIT,
+        body: MAX_BODY,
+        embedding_urls: Arc::from(Vec::new()),
+        reads: READS,
+        reads_wait: Duration::from_millis(50),
+    };
+    let app = vellev::server::App::new([KEY.to_string()].into(), limits)
+        .watching_cache(dir.path())
+        .counting_cache(|| Some(Default::default()));
+    let text = app.metrics().encoded();
+    for name in [
+        "vellev_cache_evictions_total",
+        "vellev_cache_evicted_bytes_total",
+        "vellev_cache_writes_skipped_total",
+        "vellev_cache_held_unnamed_bytes",
+    ] {
+        assert_eq!(sample(&text, name, &[]), Some(0.0), "{name}: {text}");
+    }
+    assert!(!text.contains("vellev_cache_budget_bytes"), "{text}");
+    // What the node passes is that: no cache has been made in this process,
+    // and it says all zeros, not nothing.
+    assert_eq!(
+        vellev::metrics::node_cache_stats(),
+        Some(vellev_storage::budget::CacheStats::default())
+    );
+    // And a source that says there is no cache says nothing.
+    let none = vellev::server::App::new(
+        [KEY.to_string()].into(),
+        vellev::server::Limits {
+            results: MAX_LIMIT,
+            body: MAX_BODY,
+            embedding_urls: Arc::from(Vec::new()),
+            reads: READS,
+            reads_wait: Duration::from_millis(50),
+        },
+    )
+    .counting_cache(|| None);
+    assert!(!none.metrics().encoded().contains("vellev_cache_evictions"));
+}
+
+/// What the cache's size limit has done is reported (DW-986): the budget as
+/// a gauge, what was taken away and what was not copied as counters.
+#[tokio::test]
+async fn what_the_cache_limit_has_done_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = vellev::server::Limits {
+        results: MAX_LIMIT,
+        body: MAX_BODY,
+        embedding_urls: Arc::from(Vec::new()),
+        reads: READS,
+        reads_wait: Duration::from_millis(50),
+    };
+    let stats = Arc::new(std::sync::Mutex::new(vellev_storage::budget::CacheStats {
+        budget_bytes: 4_000_000,
+        evictions: 3,
+        evicted_bytes: 123_456,
+        writes_skipped: 7,
+        held_unnamed_bytes: 999,
+    }));
+    let read = stats.clone();
+    let app = vellev::server::App::new([KEY.to_string()].into(), limits)
+        .watching_cache(dir.path())
+        .counting_cache(move || Some(*read.lock().unwrap()));
+    let text = app.metrics().encoded();
+    let reported = |name: &str| sample(&text, name, &[]);
+    assert_eq!(
+        reported("vellev_cache_budget_bytes"),
+        Some(4_000_000.0),
+        "{text}"
+    );
+    assert_eq!(
+        reported("vellev_cache_evictions_total"),
+        Some(3.0),
+        "{text}"
+    );
+    assert_eq!(
+        reported("vellev_cache_evicted_bytes_total"),
+        Some(123_456.0)
+    );
+    assert_eq!(reported("vellev_cache_writes_skipped_total"), Some(7.0));
+    assert_eq!(reported("vellev_cache_held_unnamed_bytes"), Some(999.0));
+    stats.lock().unwrap().evictions = 4;
+    let text = app.metrics().encoded();
+    assert_eq!(
+        sample(&text, "vellev_cache_evictions_total", &[]),
+        Some(4.0)
     );
 }
 
@@ -1627,5 +1725,45 @@ async fn a_node_that_backs_up_of_its_own_accord_reads_the_ages_itself() {
         sample(&text, "vellev_backup_age_seconds", &[("tenant", "acme")]).is_some(),
         "{text}"
     );
+    served.stop().await;
+}
+
+/// A node that ships says how far behind it is, and shows nothing at all
+/// where it does not ship.
+#[tokio::test]
+async fn a_node_that_ships_says_how_far_behind_it_is() {
+    let store: Arc<dyn vellev_storage::blobs::Blobs> = Arc::new(
+        vellev_storage::blobs::ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+    );
+    let not = Cluster::new()
+        .serve_started_backing_up_to(store.clone())
+        .await;
+    let text = not.app.metrics().encoded();
+    assert!(!text.contains("vellev_shipping_lag_seconds"), "{text}");
+    not.stop().await;
+
+    let served = Cluster::new().serve_started_shipping_to(store).await;
+    note_in(&served, "acme", 1).await;
+    let mut text = String::new();
+    for _ in 0..200 {
+        text = served.app.metrics().encoded();
+        if sample(&text, "vellev_shipping_lag_seconds", &[]).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        sample(&text, "vellev_shipping_lag_seconds", &[]).is_some(),
+        "{text}"
+    );
+    for name in [
+        "vellev_shipping_partitions_behind",
+        "vellev_shipping_partitions_waiting_for_flush",
+        "vellev_shipping_partitions_stalled",
+        "vellev_shipping_partitions_stopped",
+        "vellev_shipping_failures_total",
+    ] {
+        assert!(sample(&text, name, &[]).is_some(), "{name}: {text}");
+    }
     served.stop().await;
 }

@@ -170,14 +170,32 @@ impl CacheMax {
 }
 
 /// What the budget has done, for the node's metrics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
+    /// None of the figures is known before the budget is made: 0 here is
+    /// "not known", as a budget is never under 1 MiB.
     pub budget_bytes: u64,
     pub evictions: u64,
     pub evicted_bytes: u64,
     pub writes_skipped: u64,
-    /// The files mapped by this process whose names are not in the folder.
+    /// The files mapped by this process whose names are not in the folder,
+    /// as of the last pass.
     pub held_unnamed_bytes: u64,
+}
+
+/// The budget most lately made in this process, which is the node's: a node
+/// has one cache.
+static CURRENT: Mutex<std::sync::Weak<Budget>> = Mutex::new(std::sync::Weak::new());
+
+pub(crate) fn made_current(budget: &Arc<Budget>) {
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(budget);
+}
+
+/// What the cache's budget has done in this process, if a cache with one is
+/// open, for the node's metrics.
+pub fn current_stats() -> Option<CacheStats> {
+    let budget = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+    budget.map(|budget| budget.stats())
 }
 
 /// The budget of one cache directory, in one process.
