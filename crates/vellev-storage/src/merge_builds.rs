@@ -949,10 +949,11 @@ impl MergeBuild {
     }
 
     /// The bytes of the allowance held for what it built, weighed at
-    /// `weighed`: the larger of that and what was reckoned, as the weighing
-    /// reads well short of what rows and indexes take.
+    /// `weighed`: that and what its rows and indexes are reckoned to, as
+    /// the weighing reads well short of them, and only the weighing counts
+    /// the vectors held in memory.
     pub(crate) fn charged_for(&self, weighed: usize) -> usize {
-        weighed.max(self.counted.reckoned.made.load(Ordering::SeqCst))
+        weighed.saturating_add(self.counted.reckoned.made.load(Ordering::SeqCst))
     }
 
     /// The node's merge builds this is one of.

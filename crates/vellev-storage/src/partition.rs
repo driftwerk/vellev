@@ -3661,10 +3661,13 @@ impl Writer {
             let Some(build) = self.merge_turn(&stopping, flush_due, bytes).await? else {
                 // One that had a turn is counted by what ended it.
                 if asked_again {
-                    self.timings.ended(match stopping.is_stopped() {
-                        true => MergeEnd::Stopped,
-                        false => MergeEnd::Nothing,
-                    });
+                    let restoring = self.restoring.load(Ordering::SeqCst);
+                    self.timings
+                        .ended(match (restoring, stopping.is_stopped()) {
+                            (true, _) => MergeEnd::Stale,
+                            (false, true) => MergeEnd::Stopped,
+                            (false, false) => MergeEnd::Nothing,
+                        });
                 }
                 return Ok(None);
             };
