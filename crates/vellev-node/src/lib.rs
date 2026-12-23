@@ -28,7 +28,7 @@ use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
 use vellev_storage::{
     merge_builds_for, Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds,
     MergesEnded, Merging, Mutation, Receipt, State, Stop, StorageError, Transfers, Unembedded,
-    Vectorize, Writer, MERGE_BUILDS, PLANNED_FACTOR,
+    Vectorize, Writer, CLUSTERED_ABOVE, MERGE_BUILDS, MERGE_ROW_BYTES, PLANNED_FACTOR,
 };
 
 mod backing;
@@ -432,6 +432,12 @@ impl Settings {
         self.merge_build_bytes.map_or(usize::MAX, share)
     }
 
+    /// Whether the cap is too small for a merge to come to a clustered
+    /// index's worth of rows twice over.
+    pub fn merge_cap_short(&self) -> bool {
+        self.build_at_most() / MERGE_ROW_BYTES < 2 * CLUSTERED_ABOVE
+    }
+
     /// Why merges could not be built by these settings, if they could not.
     fn merge_builds_problem(&self) -> Option<String> {
         let builds = self.builds_at_once();
@@ -720,6 +726,8 @@ pub struct Tenant {
     limits: Arc<Limits>,
     /// The restore running here, if any.
     running: Mutex<Option<Running>>,
+    /// Set once its full segments with no clustered index have been logged.
+    said_unclustered: AtomicBool,
 }
 
 /// What a tenant's tasks work on. Its flush task and its maintenance each
@@ -2255,6 +2263,9 @@ pub struct Segments {
     pub unmerged_rows: u64,
     /// Where the clustered indexes' probes come from.
     pub probes: Probes,
+    /// Segments left as full, to be merged with no other, that have vectors
+    /// with no clustered index.
+    pub full_unclustered: usize,
 }
 
 pub use vellev_storage::Probes;
@@ -2268,6 +2279,7 @@ impl Segments {
         self.unmerged += figures.unmerged;
         self.unmerged_rows += figures.unmerged_rows;
         self.probes += figures.probes;
+        self.full_unclustered += figures.full_unclustered;
     }
 }
 
@@ -2485,6 +2497,12 @@ impl Node {
         embedders: Arc<Embedders>,
         settings: Settings,
     ) -> Self {
+        if settings.merge_cap_short() {
+            tracing::warn!(
+                cap_rows = settings.build_at_most() / MERGE_ROW_BYTES,
+                "a merge build's share of the allowance holds too few rows for a clustered index"
+            );
+        }
         Self(Arc::new(Inner {
             coordinator,
             blobs,
@@ -2716,6 +2734,11 @@ impl Node {
         self.0.settings.memory
     }
 
+    /// As [`Settings::merge_cap_short`].
+    pub fn merge_cap_short(&self) -> bool {
+        self.0.settings.merge_cap_short()
+    }
+
     /// The merges this node builds, as memory goes.
     pub fn merges(&self) -> Merges {
         let builds = &self.0.merge_builds;
@@ -2884,7 +2907,19 @@ impl Node {
     /// have a clustered index, as they are now.
     pub fn segments(&self) -> Segments {
         let mut segments = Segments::default();
-        self.0.each_writer(|tenant| segments.add(&tenant.figures()));
+        self.0.each_writer(|tenant| {
+            let figures = tenant.figures();
+            if figures.full_unclustered > 0
+                && !tenant.said_unclustered.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    tenant = %tenant.id(),
+                    segments = figures.full_unclustered,
+                    "segments are full with no clustered index"
+                );
+            }
+            segments.add(&figures);
+        });
         segments
     }
 
@@ -3644,6 +3679,7 @@ impl Inner {
             used: Mutex::new(Instant::now()),
             limits: self.limits.clone(),
             running: Mutex::default(),
+            said_unclustered: AtomicBool::new(false),
         }))
     }
 
@@ -3936,6 +3972,7 @@ mod segment_tests {
             first.count(&meta(rows, clustered, merged));
         }
         vellev_storage::Figures::count(&mut second, &meta(50_000, false, false));
+        (first.full_unclustered, second.full_unclustered) = (2, 1);
         let mut segments = Segments::default();
         segments.add(&first);
         segments.add(&second);
@@ -3949,6 +3986,7 @@ mod segment_tests {
                 unmerged: 2,
                 unmerged_rows: 250_000,
                 probes: Probes::default(),
+                full_unclustered: 3,
             }
         );
     }
@@ -3982,6 +4020,15 @@ mod merge_settings {
         let derived = set(Some(1_000_000_000), None);
         assert_eq!(derived.builds_at_once(), 1);
         assert_eq!(derived.build_at_most(), 500_000_000);
+    }
+
+    #[test]
+    fn a_cap_under_two_clustered_merges_is_short() {
+        let room = 4 * CLUSTERED_ABOVE * MERGE_ROW_BYTES;
+        assert!(!set(None, None).merge_cap_short());
+        assert!(!set(Some(room), Some(1)).merge_cap_short());
+        assert!(set(Some(room - 2 * MERGE_ROW_BYTES), Some(1)).merge_cap_short());
+        assert!(set(Some(room), Some(2)).merge_cap_short());
     }
 
     #[test]

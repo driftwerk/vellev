@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
-use crate::state::{Discarded, Figures, State};
+use crate::state::{Discarded, Figures, Merging, State};
 
 /// The longest a free waits where a test holds it, were the test never to
 /// let it go.
@@ -58,6 +58,8 @@ pub(crate) struct Published {
     /// reader sees of it belongs to the state it sees.
     layers: AtomicU64,
     figures: Mutex<Figures>,
+    /// How the partition's writer merges, once one has said.
+    merging: Mutex<Option<Merging>>,
     /// What a checkpoint took out of the state still holds, until it is
     /// freed: see [`Self::freeing`].
     freeing: Arc<AtomicUsize>,
@@ -111,8 +113,24 @@ impl Published {
         let mut state = self.state.write().expect("partition lock");
         let changed = f(&mut state);
         self.layers.fetch_add(1, Ordering::Relaxed);
-        *self.figures.lock().expect("figures lock") = state.figures();
+        self.publish(&state);
         changed
+    }
+
+    /// Publish what `state` comes to.
+    fn publish(&self, state: &State) {
+        let mut figures = state.figures();
+        if let Some(merging) = &*self.merging.lock().expect("merging lock") {
+            figures.full_unclustered = state.full_unclustered(merging);
+        }
+        *self.figures.lock().expect("figures lock") = figures;
+    }
+
+    /// Count full segments as `merging` has them from now on.
+    pub(crate) fn merging_as(&self, merging: Merging) {
+        let state = self.state.write().expect("partition lock");
+        *self.merging.lock().expect("merging lock") = Some(merging);
+        self.publish(&state);
     }
 
     /// As [`Self::changing`], for adopting a checkpoint: what `f` takes out

@@ -471,7 +471,11 @@ nothing to let go.
 merge is planned to come to no more than its build's share of it, halved, so
 a segment too large for that is left as it is. `VELLEV_MERGE_BUILDS` is how
 many are built at once: unset, one for each 1.68 GB of the allowance and at
-least one, or two with no allowance. Unset, merges have no such limit.
+least one, or two with no allowance. Unset, merges have no such limit. An
+allowance whose share holds under 400,000 rows of 768 dimensions is warned
+of at start and in `vellev_merge_cap_short`, and
+`vellev_segments_full_unclustered` counts the segments too large to merge
+that are searched by a scan.
 
 Merges are also held to what the node is measured to hold. While its
 anonymous memory is at or past `VELLEV_MEMORY_HARD_LINE_PERCENT` (85) of the

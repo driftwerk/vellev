@@ -490,6 +490,11 @@ impl Partition {
         self.state.freeing()
     }
 
+    /// Count full segments in [`Self::figures`] as `merging` has them.
+    fn merging_as(&self, merging: Merging) {
+        self.state.merging_as(merging);
+    }
+
     /// Hold the free of what a merge's commit takes out from now on, at the
     /// hold given back, until it lets go. For tests that make things happen
     /// meanwhile.
@@ -1741,6 +1746,7 @@ impl Writer {
 
     /// Merge and index segments as `merging` says, instead of as by default.
     pub fn merging_with(self, merging: Merging) -> Self {
+        self.partition.merging_as(merging);
         Self { merging, ..self }
     }
 

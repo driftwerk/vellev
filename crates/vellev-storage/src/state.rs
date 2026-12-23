@@ -91,6 +91,13 @@ fn balanced(run: &[(usize, usize)], merging: &Merging) -> bool {
     most <= all - most
 }
 
+/// Whether a segment of `live` rows, a merge of it alone reckoned to hold
+/// `reckoned`, is full: under half a merge's worth of rows and under half
+/// the cap is what is not.
+fn full(live: usize, reckoned: usize, merging: &Merging) -> bool {
+    live >= merging.rows / 2 || reckoned >= merging.build_at_most.div_ceil(2)
+}
+
 /// What a plan comes to: the run of segments to merge next, if any is due.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Planned {
@@ -129,7 +136,7 @@ fn planned_run(
     let small: Vec<bool> = segments
         .iter()
         .enumerate()
-        .map(|(at, &(_, live))| live < merging.rows / 2 && reckoned(at..at + 1) < cap.div_ceil(2))
+        .map(|(at, &(_, live))| !full(live, reckoned(at..at + 1), merging))
         .collect();
     // A run of small ones is merged once it is `fanout` long, or once it is
     // as large as it can grow, the next being too many to add: flushes take
@@ -2328,8 +2335,31 @@ impl State {
     /// How many segments `merging` leaves as full, to be merged with no
     /// other, that still have vectors with no clustered index.
     pub fn full_unclustered(&self, merging: &Merging) -> usize {
-        let _ = merging;
-        0
+        let scanned = |segment: &&Segment| {
+            let mut indexes = segment.indexes.values();
+            indexes.any(|index| matches!(index.vectors, Some(Vectors::Binary(_))))
+        };
+        let is_full = |(at, segment): &(usize, &Segment)| {
+            let live = segment.dead.rows() - segment.dead.count();
+            full(live, self.reckoned_alone(*at, merging), merging)
+        };
+        let segments = self.segments.iter().enumerate();
+        let segments = segments.filter(|(_, segment)| scanned(segment));
+        segments.filter(is_full).count()
+    }
+
+    /// What a merge of the segment at `at` alone is reckoned to hold:
+    /// nothing with no cap to hold it to.
+    fn reckoned_alone(&self, at: usize, merging: &Merging) -> usize {
+        if merging.build_at_most == usize::MAX {
+            return 0;
+        }
+        let merge = Merge {
+            run: at..at + 1,
+            keys: Vec::new(),
+        };
+        self.merge_reckoning(&merge, merging.clustered_above, None)
+            .peak()
     }
 }
 
