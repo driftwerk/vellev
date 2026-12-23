@@ -454,6 +454,11 @@ impl MergeBuilds {
         self.turns.allow(allowance);
     }
 
+    /// Whether an allowance holds grants back.
+    pub(crate) fn limited(&self) -> bool {
+        self.turns.limited()
+    }
+
     /// The bytes granted to builds and charged. For tests.
     #[doc(hidden)]
     pub fn bytes_taken(&self) -> usize {

@@ -89,6 +89,11 @@ impl Gate {
         }
     }
 
+    /// Whether an allowance holds grants back.
+    pub(crate) fn limited(&self) -> bool {
+        self.state().allowance != usize::MAX
+    }
+
     /// How many turns are free.
     pub(crate) fn free(&self) -> usize {
         self.state().free

@@ -130,6 +130,22 @@ const STORE_ANSWERED: Duration = Duration::from_secs(30);
 /// The most merge builds a node may be set to run at once.
 const MOST_MERGE_BUILDS: usize = 1_024;
 
+/// The merge builds of a node set as `settings` say.
+fn merge_builds(settings: &Settings) -> Arc<MergeBuilds> {
+    let at_once = settings.builds_at_once();
+    let builds = match settings.merge_pool {
+        MergePool::Global => MergeBuilds::new(at_once),
+        MergePool::Own { threads, nice } => {
+            let slots = vellev_storage::merge_slots(at_once, threads, nice);
+            MergeBuilds::building_on(slots.into_iter().map(Arc::new).collect())
+        }
+    };
+    if let Some(allowance) = settings.merge_build_bytes {
+        builds.allow(allowance);
+    }
+    builds
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub node: NodeId,
@@ -2517,15 +2533,7 @@ impl Node {
             writes_format: Arc::new(AtomicU16::new(0)),
             flushing: Arc::default(),
             warm: warm::Warm::default(),
-            merge_builds: match settings.merge_pool {
-                MergePool::Global => MergeBuilds::new(settings.builds_at_once()),
-                MergePool::Own { threads, nice } => MergeBuilds::building_on(
-                    vellev_storage::merge_slots(settings.builds_at_once(), threads, nice)
-                        .into_iter()
-                        .map(Arc::new)
-                        .collect(),
-                ),
-            },
+            merge_builds: merge_builds(&settings),
             census: Mutex::default(),
             sweeping: Arc::new(tokio::sync::Mutex::new(())),
             sweep_again: AtomicBool::new(false),

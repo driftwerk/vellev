@@ -43,7 +43,7 @@ use crate::mutation::{Batch, Mutation, Receipt, Unembedded, Vectorize, Weight};
 use crate::published::{FreesHeld, Published};
 use crate::state::{
     self, Discarded, Figures, Fit, Indexes, Loaded, Merge, Merging, Names, Reckoning, Run, Shape,
-    Snapshot, State, Stored,
+    Snapshot, State, Stored, PLANNED_FACTOR,
 };
 use crate::stopping::{MergeStage, Stopping};
 use crate::timings::{
@@ -1529,6 +1529,9 @@ enum Ended {
     /// Dropped having flushed first, at the position: a checkpoint was
     /// made, and whatever it makes due has yet to be looked at.
     DroppedFlushed(MergeEnd, LogPosition),
+    /// Its plan came to more than its turn took of the allowance, with no
+    /// room for the rest: nothing built, and to be asked for again.
+    Short,
 }
 
 /// What whoever merges is asked and told of the flush a merge makes before
@@ -3572,36 +3575,50 @@ impl Writer {
             // Stopped while it waited its turn: the stop is looked for once
             // this merge's own is where a stop finds it, so none is missed.
             if self.merges_stopped.load(Ordering::SeqCst) != asked {
-                return Ok(false);
+                return Ok(None);
             }
             if stopping.stopped(MergeStage::Planning) {
-                return Ok(false);
+                return Ok(None);
             }
             // A lease another writer holds now: the merge could never
             // commit, and is not built for nothing.
             if !self.still_leased().await? {
                 tracing::warn!("a merge is not made on a lease another writer has taken");
-                return Ok(false);
+                return Ok(None);
             }
             // A merge with nothing to do waits for no turn among the node's
             // merge builds. One that finds work plans it again, with its turn and no
             // lock, as the partition may have changed meanwhile.
             let spills = self.partition.blobs.spills();
             let spilled = spills.as_ref().map(Spills::held_going_up);
-            let (merge, over_cap) = self
-                .partition
-                .read(|state| state.merge_within(&self.merging, spilled));
+            // And what its turn takes of the allowance, if there is one.
+            let limited = self.merge_builds.limited();
+            let (bytes, over_cap) = self.partition.read(|state| {
+                let (merge, over_cap) = state.merge_within(&self.merging, spilled);
+                let bytes = merge.map(|merge| match limited {
+                    true => {
+                        let above = self.merging.clustered_above;
+                        let reckoning = state.merge_reckoning(&merge, above, spilled);
+                        reckoning.peak().saturating_mul(PLANNED_FACTOR)
+                    }
+                    false => 0,
+                });
+                (bytes, over_cap)
+            });
             self.note_over_cap(over_cap);
-            Ok::<_, StorageError>(merge.is_some())
+            Ok::<_, StorageError>(bytes)
         };
         // Ended before it asks for its turn, however it ends: the place
         // kept for this writer's merges, and a turn kept there, are given
         // up, not left idle until they are let go.
         let may_merge = may_merge.await;
-        if !matches!(may_merge, Ok(true)) {
-            lock(&self.merge_place).take();
-            return may_merge.map(|_| None);
-        }
+        let mut bytes = match may_merge {
+            Ok(Some(bytes)) => bytes,
+            nothing => {
+                lock(&self.merge_place).take();
+                return nothing.map(|_| None);
+            }
+        };
         // Its turn among the node's merge builds, with which it plans, with
         // no lock, in one read; gathered, built, uploaded and loaded
         // without the lock, so that flushes go on meanwhile;
@@ -3610,23 +3627,33 @@ impl Writer {
         // held, with what the build is reckoned to hold, by every piece of
         // work that holds what the merge gathers or builds, and let go with
         // the last of them, not when the merge is dropped (§7.7).
-        let Some(build) = self.merge_turn(&stopping, flush_due, 0).await? else {
-            return Ok(None);
-        };
         // Counted by what ended it, once it has its turn: a stop too late
         // to end it, as one past loading back, hides nothing of what did.
-        let ended = self
-            .merged_in_turn(build, planned, &stopping, flush_first)
-            .await;
+        let ended = loop {
+            let Some(build) = self.merge_turn(&stopping, flush_due, bytes).await? else {
+                return Ok(None);
+            };
+            let ended = self.merged_in_turn(build, planned, &stopping, flush_first);
+            match ended.await {
+                // Its plan grew past what it asked, with no room for the
+                // rest: asked again for what the cap lets any plan come to,
+                // which its next plan is within.
+                Ok(Ended::Short) => {
+                    bytes = self.merging.build_at_most.saturating_mul(PLANNED_FACTOR);
+                }
+                ended => break ended,
+            }
+        };
         let end = match &ended {
             Ok(Ended::Committed(_)) => MergeEnd::Committed,
             Ok(Ended::Dropped(end) | Ended::DroppedFlushed(end, _)) => *end,
+            Ok(Ended::Short) => MergeEnd::Nothing,
             Err(_) => MergeEnd::Failed,
         };
         self.timings.ended(end);
         ended.map(|ended| match ended {
             Ended::Committed(position) => Some(position),
-            Ended::Dropped(_) => None,
+            Ended::Dropped(_) | Ended::Short => None,
             Ended::DroppedFlushed(_, position) => Some(position),
         })
     }
@@ -3689,6 +3716,12 @@ impl Writer {
         // One that begins after this is the gather's to see, and the commit's.
         if self.restoring.load(Ordering::SeqCst) || self.stale(planned) {
             return Ok(Ended::Dropped(MergeEnd::Stale));
+        }
+        // Its bytes go by this plan, before it is marked planned, so that one
+        // that goes back to the queue never reads as planned.
+        let bytes = plan.reckoning.peak().saturating_mul(PLANNED_FACTOR);
+        if self.merge_builds.limited() && !build.resize(bytes) {
+            return Ok(Ended::Short);
         }
         // Marked planned, under the lock a stop is asked under, and the stop
         // looked at first, so that a merge a sweep stopped before this is
