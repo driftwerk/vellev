@@ -767,6 +767,21 @@ New:
   version an object is at, when a write conditional on it was refused.
   `Stored::version` on everything read.
 
+### Vectors as base64
+
+A vector in a request (`vector` of an object, a change, a batch's `upsert`,
+`insert` and `patch`, `nearest` and `hybrid`) may be a string of base64
+holding its little-endian `f32`s, four bytes each, instead of an array of
+numbers: `"AACAPw=="` is `[1.0]`. Standard alphabet, padding required. A node
+reads a string without parsing a number from text: about five times fewer
+instructions to read the body of a search with a 768-number vector (measured
+on the path the node reads a body by), and a body under a third the size.
+What a node answers is unchanged. A node of the release before refuses the
+string as a bad vector, so send it only to nodes of this release;
+`vellev-api` gains `wire::{encode, decode}` and the field attribute
+`wire::vector`, and the field types of the request types are as they were.
+The import format (`vellev import`) still takes arrays only.
+
 ### vellev-api
 
 Breaking:

@@ -1351,3 +1351,17 @@ async fn a_cache_directory_that_cannot_be_read_is_not_reported_as_an_empty_one()
     assert!(!text.contains("vellev_cache_bytes"), "{text}");
     assert!(!text.contains("vellev_cache_entries"), "{text}");
 }
+
+/// DW-692: a run of continuous backup that stalls is counted, by why, so
+/// that a corrupt checkpoint file is seen without reading logs.
+#[tokio::test]
+async fn the_stalls_of_continuous_backup_are_reported_by_reason() {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    for reason in vellev_storage::shipper::STALL_REASONS {
+        assert!(
+            sample(&text, "vellev_shipping_stalls_total", &[("reason", reason)]).is_some(),
+            "{reason}: {text}"
+        );
+    }
+}

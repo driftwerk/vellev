@@ -134,7 +134,56 @@ pub enum Stall {
     NotListed { why: String },
 }
 
+/// Every [`Stall::reason`], in the order [`stalls_taken`] counts them.
+pub const STALL_REASONS: [&str; 11] = [
+    "fork",
+    "base_row_missing",
+    "not_created",
+    "primary_missing",
+    "corrupt",
+    "not_the_rows_head",
+    "time_went_back",
+    "link_missing",
+    "newer_version",
+    "store_ahead",
+    "not_listed",
+];
+
+static STALLS: [std::sync::atomic::AtomicU64; STALL_REASONS.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; STALL_REASONS.len()];
+
+/// How many stalls the shippers of this process have taken, by
+/// [`Stall::reason`], in the order of [`STALL_REASONS`].
+pub fn stalls_taken() -> [u64; STALL_REASONS.len()] {
+    std::array::from_fn(|at| STALLS[at].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl Stall {
+    /// What kind of stall this is, as a label.
+    pub fn reason(&self) -> &'static str {
+        STALL_REASONS[match self {
+            Stall::Fork { .. } => 0,
+            Stall::BaseRowMissing { .. } => 1,
+            Stall::NotCreated { .. } => 2,
+            Stall::PrimaryMissing { .. } => 3,
+            Stall::Corrupt { .. } => 4,
+            Stall::NotTheRowsHead { .. } => 5,
+            Stall::TimeWentBack { .. } => 6,
+            Stall::LinkMissing { .. } => 7,
+            Stall::NewerVersion { .. } => 8,
+            Stall::StoreAhead { .. } => 9,
+            Stall::NotListed { .. } => 10,
+        }]
+    }
+
+    fn counted(&self) {
+        let at = STALL_REASONS
+            .iter()
+            .position(|reason| *reason == self.reason())
+            .expect("every reason is listed");
+        STALLS[at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Whether this is a verdict of the node's own, on its own backup
     /// store or how it is set up, and not on what the run holds: the
     /// largest file its store creates, which follows its part size, or
@@ -498,6 +547,7 @@ impl Shipper {
         through: Option<LogPosition>,
         stall: Stall,
     ) -> Result<Batch> {
+        stall.counted();
         if stall.is_local() {
             // This node's verdict, not the run's: what it shipped noted,
             // and the run left for a node that can ship it.
@@ -697,7 +747,7 @@ impl Shipper {
         // with its files' sizes at their smallest is not linked, and none
         // of its files is copied for nothing: its run stalls here.
         let keys = manifest.map(checkpoint_files).unwrap_or_default();
-        let least = keys.iter().map(|key| Needed {
+        let least = keys.iter().map(|(key, _)| Needed {
             key: key.to_string(),
             size: 0,
             sum: Sum("0".repeat(64)),
@@ -714,15 +764,15 @@ impl Shipper {
             return Ok(Err(not_linkable(position, unlinkable, "at least ")));
         }
         let mut files = Vec::new();
-        for file in &keys {
-            match self.copy(timeline, file).await? {
+        for (file, kind) in &keys {
+            match self.copy(timeline, file, *kind).await? {
                 Ok(needed) => files.push(needed),
                 Err(stall) => return Ok(Err(stall)),
             }
         }
         if manifest.is_some() {
             let held: std::collections::HashSet<_> =
-                keys.iter().map(|key| timeline.file(key)).collect();
+                keys.iter().map(|(key, _)| timeline.file(key)).collect();
             self.copied
                 .lock()
                 .expect("the copied files are never held across a panic")
@@ -901,12 +951,16 @@ impl Shipper {
         })
     }
 
-    /// Copy the checkpoint file under `key` from the primary to the backup
-    /// store, a part at a time, summing it on the way.
+    /// Copy the checkpoint file under `key`, of `kind`, from the primary to
+    /// the backup store, a part at a time, summing it on the way and reading
+    /// it as a frame: one that is not a whole frame of its kind ends the
+    /// stream in a failure, so the upload is aborted and nothing of it
+    /// lands, and is the run's stall.
     async fn copy(
         &self,
         timeline: &Timeline,
         key: &str,
+        kind: Kind,
     ) -> Result<std::result::Result<Needed, Stall>> {
         let there = timeline.file(key);
         if let Some(copied) = self
@@ -919,22 +973,37 @@ impl Shipper {
         }
         let summed = Arc::new(Mutex::new(Summed::default()));
         let parts = {
-            let summed = summed.clone();
-            self.primary
-                .parts(key)
-                .map(move |part| {
-                    let mut summed = summed.lock().expect("summing never panics");
-                    match &part {
-                        Ok(bytes) => {
-                            summed.hasher.update(bytes);
-                            summed.size += bytes.len() as u64;
-                        }
-                        Err(StorageError::Missing { .. }) => summed.missing = true,
-                        Err(_) => {}
+            let (summing, finishing) = (summed.clone(), summed.clone());
+            let named = key.to_string();
+            let going = self.primary.parts(key).map(move |part| {
+                let mut summed = summing.lock().expect("summing never panics");
+                match &part {
+                    Ok(bytes) => {
+                        summed.hasher.update(bytes);
+                        summed.framed.update(bytes);
+                        summed.size += bytes.len() as u64;
                     }
-                    part
-                })
-                .boxed()
+                    Err(StorageError::Missing { .. }) => summed.missing = true,
+                    Err(_) => {}
+                }
+                part
+            });
+            // Once every part has gone by, whether they were one frame: a
+            // failure here is the last thing the upload is given.
+            let checked = stream::once(async move {
+                let mut summed = finishing.lock().expect("summing never panics");
+                let framed = std::mem::take(&mut summed.framed);
+                match framed.came(&named, kind) {
+                    Ok(_) => None,
+                    Err(error) => {
+                        let stopped = StorageError::corrupt(&named, "not a whole frame");
+                        summed.corrupt = Some(unreadable(named, error));
+                        Some(Err(stopped))
+                    }
+                }
+            })
+            .filter_map(|ended| async move { ended });
+            going.chain(checked).boxed()
         };
         let put = self.backup.put_parts(&timeline.file(key), parts).await;
         let summed = std::mem::take(&mut *summed.lock().expect("summing never panics"));
@@ -954,6 +1023,15 @@ impl Shipper {
             Err(_) if summed.missing => Ok(Err(Stall::PrimaryMissing {
                 key: key.to_string(),
             })),
+            Err(_) if summed.corrupt.is_some() => {
+                let stall = summed.corrupt.expect("just checked");
+                tracing::error!(
+                    partition = %self.key,
+                    %stall,
+                    "a checkpoint file is not a whole frame: nothing is linked over it"
+                );
+                Ok(Err(stall))
+            }
             Err(error) => Err(error),
         }
     }
@@ -983,25 +1061,28 @@ impl Made {
 #[derive(Default)]
 struct Summed {
     hasher: Sha256,
+    framed: Framed,
     size: u64,
     missing: bool,
+    /// Why the file is not one whole frame of its kind, once it has gone by.
+    corrupt: Option<Stall>,
 }
 
 /// Every checkpoint file `manifest` names: each segment, its index and its
 /// vectors file, as [`crate::chain::needed`] requires its link to list.
-fn checkpoint_files(manifest: &Manifest) -> Vec<&str> {
+fn checkpoint_files(manifest: &Manifest) -> Vec<(&str, Kind)> {
     manifest
         .segments
         .iter()
         .flat_map(|segment| {
             [
-                Some(&segment.key),
-                segment.index.as_ref(),
-                segment.vectors.as_ref(),
+                Some((&segment.key, Kind::Segment)),
+                segment.index.as_ref().map(|key| (key, Kind::Index)),
+                segment.vectors.as_ref().map(|key| (key, Kind::Vectors)),
             ]
         })
         .flatten()
-        .map(String::as_str)
+        .map(|(key, kind)| (key.as_str(), kind))
         .collect()
 }
 
