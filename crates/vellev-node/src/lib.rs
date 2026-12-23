@@ -2539,8 +2539,10 @@ impl Node {
     /// must: it would not count a restore it made, and a collection would
     /// go back under an identity that says it did not. A node not heard
     /// from for that long has stopped, though its row stays a day: it
-    /// blocks nothing.
-    async fn no_older_node_runs(&self) -> Result<()> {
+    /// blocks nothing. A restore asked of a node that does not hold the
+    /// tenant is asked here too, before it is sent on: the holder may be
+    /// the node of the release before, which would make it uncounted.
+    pub async fn no_older_node_runs(&self) -> Result<()> {
         let heard_within = self.0.settings.lease.max(Duration::from_secs(10));
         match self
             .0

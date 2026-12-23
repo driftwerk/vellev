@@ -192,7 +192,9 @@ collection's id, which a restore keeps.
   when it was last heard from, while a node that announced the protocol
   before this release's is heard from within a lease. A node that crashed
   stops blocking restores a lease after it was last heard from, though its
-  row stays a day; one rolled back to the release before announces the
+  row stays a day (the asking node's lease sets that window, and a node
+  announces every third of its own: keep `VELLEV_LEASE_SECS` the same on
+  every node); one rolled back to the release before announces the
   older protocol again, and blocks them again. Such a node's own restore
   cannot be stopped from here: **ask for no restore while a deploy runs**,
   or a rollback, and until every node is on this release.

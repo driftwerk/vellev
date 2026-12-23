@@ -194,3 +194,39 @@ async fn a_collection_is_described_with_an_identity_that_a_restore_changes() {
         .ok(Method::PUT, &format!("{COLLECTIONS}/copy"), Some(body))
         .await;
 }
+
+/// DW-672: a restore asked of a node that does not hold the tenant is not
+/// sent on to the holder while a node of the release before runs: the
+/// holder may be it.
+#[tokio::test]
+async fn a_restore_is_not_sent_on_while_a_node_of_the_release_before_runs() {
+    let cluster = Cluster::new();
+    let (holding, other) = (cluster.serve().await, cluster.serve().await);
+    holding.with_notes(supplied()).await;
+    holding.put(&object(1), titled(1)).await;
+    let kept = holding.ok(Method::GET, POINTS, None).await["latest"].clone();
+    holding.put(&object(2), titled(2)).await;
+    let old = vellev_core::NodeId::generate("old");
+    let before = vellev_storage::coordinator::Versions {
+        format: 1,
+        protocol: vellev_node::PROTOCOL - 1,
+    };
+    cluster.coordinator().announce(&old, before).await.unwrap();
+
+    let (status, body) = other
+        .post(RESTORE, json!({ "position": kept["position"] }))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.to_string().contains("old-"), "names the node: {body}");
+    assert_eq!(titles(&holding).await, ["note 1", "note 2"]);
+
+    cluster.coordinator().depart(&old).await.unwrap();
+    other
+        .ok(
+            Method::POST,
+            RESTORE,
+            Some(json!({ "position": kept["position"] })),
+        )
+        .await;
+    assert_eq!(titles(&holding).await, ["note 1"]);
+}
