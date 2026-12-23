@@ -1461,6 +1461,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_settings_a_backup_every_fifteen_minutes_is_run_at_are_accepted() {
+        let settings = config(&[
+            "--backup-every-secs",
+            "900",
+            "--backup-claim-secs",
+            "660",
+            "--backup-tiers",
+            "86400:0,604800:3600,3024000:86400",
+        ])
+        .settings(NodeId::generate("node"), None)
+        .unwrap();
+        assert_eq!(settings.backup_tiers.len(), 3);
+        assert_eq!(settings.backup_claim, Duration::from_secs(660));
+    }
+
+    #[test]
     fn a_node_backs_up_of_its_own_accord_unless_told_not_to() {
         let scheduled = |args: &[&str]| {
             let config = config(args);
