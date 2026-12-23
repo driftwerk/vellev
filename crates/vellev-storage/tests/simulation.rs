@@ -830,6 +830,9 @@ impl Coordinator for StaleView {
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed, CoordinatorError> {
         self.inner.commit(lease, commit).await
     }
+    async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>, CoordinatorError> {
+        self.inner.holder(key).await
+    }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
         self.inner.committed(key).await
     }
@@ -1312,6 +1315,9 @@ impl Coordinator for SimCoordinator {
             Some(CommitFault::LoseResponse) => Err(reset()),
             _ => outcome,
         }
+    }
+    async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>, CoordinatorError> {
+        self.clean.holder(key).await
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
         self.clean.committed(key).await

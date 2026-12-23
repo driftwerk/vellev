@@ -321,6 +321,24 @@ async fn the_first_lease_starts_a_fresh_generation_at_position_zero(h: &dyn Harn
     assert_eq!(committed.manifest, None);
 }
 
+async fn the_holder_is_named_without_the_lease_being_touched(h: &dyn Harness) {
+    let c = h.coordinator();
+    let key = registered(h).await;
+    assert_eq!(c.holder(&key).await.unwrap(), None, "nobody has taken it");
+    let (held, _) = lease(h, &key, &node("a")).await;
+    let before = generation(h, &key).await;
+    assert_eq!(c.holder(&key).await.unwrap(), Some(held.holder.clone()));
+    assert_eq!(generation(h, &key).await, before, "asking takes nothing");
+    c.renew(&held, TTL).await.unwrap();
+
+    h.pass(&key, TTL).await;
+    assert_eq!(c.holder(&key).await.unwrap(), None, "run out");
+
+    let (second, _) = lease(h, &key, &node("b")).await;
+    c.release(&second).await.unwrap();
+    assert_eq!(c.holder(&key).await.unwrap(), None, "given up");
+}
+
 async fn a_held_lease_is_reported_until_it_expires(h: &dyn Harness) {
     let c = h.coordinator();
     let key = registered(h).await;
@@ -3792,6 +3810,7 @@ macro_rules! conformance {
 conformance! {
     registering_is_idempotent_and_unregistered_partitions_are_unknown,
     the_first_lease_starts_a_fresh_generation_at_position_zero,
+    the_holder_is_named_without_the_lease_being_touched,
     a_held_lease_is_reported_until_it_expires,
     the_holder_can_take_its_own_lease_again_and_the_old_one_is_fenced,
     a_zero_ttl_lease_is_expired_at_once,
