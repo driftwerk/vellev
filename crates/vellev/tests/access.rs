@@ -362,3 +362,66 @@ async fn an_object_the_rule_hides_is_missing_just_as_one_never_stored() {
     assert_eq!(get(2).await, absent(2), "bob's own, hidden from ada");
     assert_eq!(get(9).await, absent(9), "never stored");
 }
+
+/// `filter` under `nots` negations, which is `filter` again for an even
+/// number of them.
+fn under(nots: usize, filter: Value) -> Value {
+    (0..nots).fold(filter, |filter, _| json!({ "not": filter }))
+}
+
+#[tokio::test]
+async fn a_filter_at_the_depth_limit_is_still_narrowed_for_a_person() {
+    let signer = Signer::new("hub-1");
+    let (served, key) = ruled(std::slice::from_ref(&signer.trusted)).await;
+    let ada = signer.token("acme", "ada", &[], 300);
+    // Everyone's notes: what comes back is what the rule lets through.
+    let all = json!({ "not": { "eq": { "property": "owner", "value": "nobody" } } });
+    // 32 deep, the most a caller may send.
+    let deepest = under(30, all.clone());
+    let too_deep = json!({ "not": under(30, all) });
+    let reads = [
+        ("list", json!({ "limit": 10 }), "objects"),
+        ("count", json!({}), "count"),
+        (
+            "nearest",
+            json!({ "vector": [1.0, 2.0], "limit": 10 }),
+            "results",
+        ),
+        ("keyword", json!({ "text": "note", "limit": 10 }), "results"),
+        (
+            "hybrid",
+            json!({ "text": "note", "vector": [1.0, 2.0], "limit": 10 }),
+            "results",
+        ),
+    ];
+    for (read, body, field) in reads {
+        let path = format!("{MEMORIES}/{read}");
+        let ask = |filter: &Value| {
+            let mut body = body.clone();
+            body["filter"] = filter.clone();
+            let (served, key, path, ada) = (&served, &key, &path, &ada);
+            async move {
+                served
+                    .call_headed(
+                        Some(key),
+                        Method::POST,
+                        path,
+                        Some(body),
+                        &[(IDENTITY, ada)],
+                    )
+                    .await
+            }
+        };
+        let (status, found) = ask(&deepest).await;
+        assert_eq!(status, StatusCode::OK, "{read}: {found}");
+        if field == "count" {
+            assert_eq!(found[field], 1, "{read}");
+        } else {
+            let found = found[field].as_array().unwrap();
+            assert_eq!(found.len(), 1, "{read}");
+            assert_eq!(found[0]["properties"]["owner"], "ada", "{read}");
+        }
+        let (status, refused) = ask(&too_deep).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{read}: {refused}");
+    }
+}
