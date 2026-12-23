@@ -88,7 +88,21 @@ pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
     if parsed.fragment().is_some() || parsed.path().contains('@') {
         bail!(
             "VELLEV_DATABASE_URL has a '#', or an '@' after the host: \
-             a '/', '?', '#' or '@' in a user name or password must be percent-encoded"
+             a '/', '?' or '#' in a user name or password must be percent-encoded"
+        );
+    }
+    // The same, where the password was cut short by a '?': what follows it,
+    // the '@' with it, reads as a parameter nothing takes.
+    let cut_short = parsed.query().is_some_and(|query| {
+        query.split('&').any(|part| {
+            let name = part.split('=').next().unwrap_or_default();
+            part.contains('@') && !READ.contains(&name) && !NAMED.contains(&name)
+        })
+    });
+    if cut_short {
+        bail!(
+            "VELLEV_DATABASE_URL has an '@' in a parameter the node doesn't read: \
+             a '/', '?' or '#' in a user name or password must be percent-encoded"
         );
     }
     let Some(query) = parsed.query() else {
@@ -162,6 +176,7 @@ mod tests {
     fn a_url_of_parameters_sqlx_reads_is_left_as_it_is() {
         for url in [
             "postgres://u:p%40ss@h:5432/db",
+            "postgres://u@h/db?password=a@b",
             "postgres://u@h/db?sslmode=Require&options[search_path]=a&options=-c%20x%3D1",
             "postgres:///db?host=/var/run/postgresql&user=u",
         ] {
@@ -189,6 +204,8 @@ mod tests {
             "postgres://u:pw-fixture@h:x/db",
             "postgres://u:1/pw-fixture@h/db",
             "postgres://u:1#pw-fixture@h/db",
+            "postgres://h:5432/pw-fixture?rest@db/x",
+            "postgres://u:?pw-fixture@db/x",
             "postgres://u@h/db?ssl%6dode=pw-fixture",
         ] {
             let refused = format!("{:#}", for_driver(url).unwrap_err());

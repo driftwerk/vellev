@@ -433,7 +433,7 @@ keys, only commas and whitespace) are refused, and the node gives up after
 10 seconds (about 15 at most). Each start, a retry included, needs a pipe of
 its own.
 
-With the flag, the URL is also the whole of how Postgres is reached: the node
+With the flag, the node takes nothing about Postgres from the environment: it
 does not start while a `PG*` variable the driver reads (`PGHOST`,
 `PGPASSWORD`, `PGSSLMODE` and the rest) is set, and a URL without a password
 takes none from `~/.pgpass`.

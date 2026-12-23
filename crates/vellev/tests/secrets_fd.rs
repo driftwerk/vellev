@@ -334,6 +334,7 @@ fn until_not_ready(payload: &[u8], env: &[(&str, &str)]) -> (String, String) {
     let err = lines(node.0.stderr.take().unwrap());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut said = Vec::new();
+    let mut ended = false;
     loop {
         match out.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
             Ok(Said::Line(line)) => {
@@ -343,15 +344,18 @@ fn until_not_ready(payload: &[u8], env: &[(&str, &str)]) -> (String, String) {
                     break;
                 }
             }
-            Ok(Said::End(_)) => break,
+            Ok(Said::End(_)) => {
+                ended = true;
+                break;
+            }
             Err(e) => panic!("the node neither warned nor stopped ({e}): {said:?}"),
         }
     }
     let _ = node.0.kill();
     let _ = node.0.wait();
-    let said = rest(&out, said);
+    let said = if ended { Ok(said) } else { rest(&out, said) };
     let err = rest(&err, Vec::new());
-    outputs(said, err, "killed after its warning")
+    outputs(said, err, "after its warning or its end")
 }
 
 /// No value from the database URL is logged: not an unknown parameter's,
@@ -381,12 +385,13 @@ fn a_password_read_as_something_else_is_refused_unrepeated() {
     for url in [
         "postgres://u:12/34pw-fixture@127.0.0.1:1/db",
         "postgres://u:12#34pw-fixture@127.0.0.1:1/db",
+        "postgres://127.0.0.1:1/pw-fixture?rest@127.0.0.1/db",
     ] {
         let payload = format!(r#"{{"VELLEV_DATABASE_URL":"{url}","VELLEV_API_KEYS":"k-fixture"}}"#);
         let (out, err) = until_not_ready(payload.as_bytes(), &[]);
         assert!(!out.contains("pw-fixture"), "stdout: {out}");
         assert!(!err.contains("pw-fixture"), "stderr: {err}");
-        assert!(out.contains("percent-encoded"), "{out}\n{err}");
+        assert!(err.contains("percent-encoded"), "{out}\n{err}");
     }
 }
 
@@ -460,4 +465,40 @@ fn a_password_comes_only_from_the_url() {
             .unwrap();
         assert_eq!(got, sent, "{userinfo}");
     }
+}
+
+/// A URL the node refuses fails the start, rather than leaving a node that
+/// answers as live and never becomes ready.
+#[test]
+fn a_refused_url_fails_the_start() {
+    let output = serve(
+        br#"{"VELLEV_DATABASE_URL":"postgres://u:x@127.0.0.1:1/db?sslmode=pw-fixture","VELLEV_API_KEYS":"k-fixture"}"#,
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("pw-fixture"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// `coordinator renew-era` repeats nothing of a URL either.
+#[test]
+fn renew_era_repeats_nothing_of_the_url() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vellev"))
+        .args(["coordinator", "renew-era"])
+        .env_clear()
+        .env(
+            "VELLEV_DATABASE_URL",
+            "postgres://u:x@127.0.0.1:1/db?sslmode=pw-fixture",
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("pw-fixture"),
+        "{}",
+        stderr(&output)
+    );
 }

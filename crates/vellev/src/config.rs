@@ -650,6 +650,8 @@ impl Config {
         if self.database_url.trim().is_empty() {
             bail!("no database is configured; set VELLEV_DATABASE_URL");
         }
+        // Here, so that a URL refused fails the start.
+        database_url::for_driver(&self.database_url)?;
         let keyed = self.embedding_keys()?;
         self.embedding()?;
         let embedding_urls = self
