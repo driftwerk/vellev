@@ -1952,6 +1952,30 @@ async fn a_merge_stopped_while_it_waits_for_its_turn_says_so() {
         .unwrap();
 }
 
+/// A merge refused as its tenant is spared, once it has its turn and before
+/// it has planned, says it was stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_refused_at_its_plan_as_spared_says_it_was_stopped() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let gate = writer.hold_merges_at_plan();
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move {
+            writer
+                .merge_giving_way(&|| false, &|| false, FlushFirst::default())
+                .await
+        }
+    });
+    within(60, "the merge never came to plan", gate.reached.notified()).await;
+    writer.spare_merges();
+    gate.release.notify_one();
+    let refused = within(5, "a refused merge went on", merging).await;
+    assert_eq!(refused.unwrap().unwrap(), MergeOutcome::Stopped);
+    assert_eq!(writer.merges_refused(), 1);
+}
+
 /// A turn kept for a merge that gave way to a flush is let go once its
 /// writer's merges are stopped, as letting the tenant go stops them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

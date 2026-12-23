@@ -485,11 +485,34 @@ async fn a_merge_a_request_makes_is_stopped_and_its_tenant_kept() {
 }
 
 /// A round whose merge the line stops, its tenant kept, does not count as
-/// made: the tenant has a merge due still.
+/// made: the tenant has a merge due still. Cleaned up lately, it runs no
+/// clean or rows pass, as the stop may be for memory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_round_whose_merge_the_line_stops_leaves_its_tenant_unsettled() {
+    let (listed, rows_passes) = a_round_stopped_at_the_line(Duration::from_secs(60 * 60)).await;
+    assert_eq!((listed, rows_passes), (0, 0), "cleaned up all the same");
+}
+
+/// One not cleaned up for [`Settings::clean_at_least_every`] is, though its
+/// merge was stopped, or a tenant whose merges are all stopped never would be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_whose_merge_the_line_stops_cleans_up_if_overdue() {
+    let (listed, rows_passes) = a_round_stopped_at_the_line(Duration::ZERO).await;
+    assert!(listed > 0, "never cleaned up");
+    assert!(rows_passes > 0, "no rows pass");
+}
+
+/// The listings and rows passes of a round from the line's stop of its
+/// merge on, the tenant held, on a node that cleans at least every `every`.
+async fn a_round_stopped_at_the_line(every: Duration) -> (u64, u64) {
     let measure = Arc::new(Measure::default());
-    let node = node_with(HeldPuts::new(), &measure, Duration::from_secs(60), |_| {});
+    let store = HeldPuts::new();
+    let node = node_with(
+        store.clone(),
+        &measure,
+        Duration::from_secs(60),
+        |settings| settings.clean_at_least_every = every,
+    );
     node.merge_builds().hold(Some(Holding::UntilStopped));
     four_flushes(&node, "busy").await;
     until(30, "the merge never came to build", || {
@@ -498,6 +521,9 @@ async fn a_round_whose_merge_the_line_stops_leaves_its_tenant_unsettled() {
     .await;
     // Held, so that it is kept.
     let kept = node.tenant(&tenant("busy")).await.unwrap();
+    // Cleaning beside the merge is at most once a second: not yet.
+    let listed = store.listings.load(Ordering::SeqCst);
+    let rows_passes = kept.rows_passes();
     measure.says(OVER);
     assert!(node.check_hard_line());
     measure.says(0);
@@ -509,6 +535,10 @@ async fn a_round_whose_merge_the_line_stops_leaves_its_tenant_unsettled() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(segments(&kept) > 1, "merged after all");
     assert_eq!(node.unsettled(), 1, "counted as having no merge due");
+    (
+        store.listings.load(Ordering::SeqCst) - listed,
+        kept.rows_passes() - rows_passes,
+    )
 }
 
 /// H5: a merge past loading is never stopped, nor asked to.

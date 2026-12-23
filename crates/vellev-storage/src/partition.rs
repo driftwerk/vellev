@@ -1780,6 +1780,9 @@ enum Ended {
     /// Its plan came to more than its turn took of the allowance, with no
     /// room for the rest: nothing built, and to be asked for again.
     Short,
+    /// Refused before it planned, as its tenant is spared: counted as
+    /// finding nothing, and told as stopped.
+    Refused,
 }
 
 /// What whoever merges is asked and told of the flush a merge makes before
@@ -3972,15 +3975,15 @@ impl Writer {
         let end = match &ended {
             Ok(Ended::Committed(_)) => MergeEnd::Committed,
             Ok(Ended::Dropped(end) | Ended::DroppedFlushed(end, _)) => *end,
-            Ok(Ended::Short) => MergeEnd::Nothing,
+            Ok(Ended::Short | Ended::Refused) => MergeEnd::Nothing,
             Err(_) => MergeEnd::Failed,
         };
         self.timings.ended(end);
         ended.map(|ended| match ended {
             Ended::Committed(position) => MergeOutcome::Made(position),
-            Ended::Dropped(MergeEnd::Stopped) | Ended::DroppedFlushed(MergeEnd::Stopped, _) => {
-                MergeOutcome::Stopped
-            }
+            Ended::Refused
+            | Ended::Dropped(MergeEnd::Stopped)
+            | Ended::DroppedFlushed(MergeEnd::Stopped, _) => MergeOutcome::Stopped,
             Ended::Dropped(_) | Ended::Short => MergeOutcome::Nothing,
             Ended::DroppedFlushed(_, position) => MergeOutcome::Made(position),
         })
@@ -4112,7 +4115,7 @@ impl Writer {
         match self.marked_planned(stopping) {
             Marking::Planned => {}
             Marking::Stopped => return Ok(self.given_up(planned)),
-            Marking::Spared => return Ok(Ended::Dropped(MergeEnd::Nothing)),
+            Marking::Spared => return Ok(Ended::Refused),
         }
         let MergePlanned {
             merge,

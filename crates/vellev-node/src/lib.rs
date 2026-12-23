@@ -2005,11 +2005,8 @@ impl TenantWork {
         // round's once it has. One that was skipped for want of room found
         // nothing to fail on, and comes here as any other.
         // A round whose merge was stopped does not count as made, with a
-        // merge due still, and ends with no clean or rows pass, as the stop
-        // may be for memory.
-        if matches!(merged, Err(NodeError::MergeStopped(_))) {
-            return Ok(None);
-        }
+        // merge due still.
+        let stopped = matches!(merged, Err(NodeError::MergeStopped(_)));
         if self.writer.is_closed() {
             merged?;
             return Ok(Some(0));
@@ -2018,9 +2015,20 @@ impl TenantWork {
         // pass to keep the tenant past it, and does not count as made; so
         // does one whose merge was refused. A merge that failed is cleaned
         // up after all the same, as that may free the disk it failed on.
-        let spared = merged.is_ok() && self.writer.merges_spared();
+        let spared = (merged.is_ok() || stopped) && self.writer.merges_spared();
         if spared || self.writer.merges_refused() != refused {
-            merged?;
+            if !stopped {
+                merged?;
+            }
+            return Ok(None);
+        }
+        // A stopped one cleans up and passes over the rows only if overdue,
+        // as the stop may be for memory; never doing so would leave a tenant
+        // whose merges are all stopped uncleaned for good.
+        if stopped {
+            if self.cleaned_unless(grace, &|| true).await?.is_some() {
+                self.rows_passed().await;
+            }
             return Ok(None);
         }
         // The round ends here if cleaning up was left for a later round:
