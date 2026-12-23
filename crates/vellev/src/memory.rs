@@ -9,6 +9,10 @@
 //! file is not there (macOS, or no cgroup v2) is not reported at all.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use vellev_node::{AnonBytes, HardLine};
 
 /// Where the process's and its cgroup's memory are read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +47,42 @@ pub struct Memory {
     pub events: Vec<(&'static str, u64)>,
     /// Its anonymous and file-backed memory (`memory.stat`), in bytes.
     pub stat: Vec<(&'static str, u64)>,
+}
+
+/// A climb since the last stop, as a share of the limit, that has the line act
+/// again without waiting.
+const HARD_LINE_RISE: u64 = 2;
+/// How often the node looks at its memory.
+const HARD_LINE_LOOKS_EVERY: Duration = Duration::from_secs(1);
+/// How long after a stop before the next: jemalloc's default decay, in which
+/// what was freed leaves the anonymous memory.
+const HARD_LINE_SETTLES_FOR: Duration = Duration::from_secs(10);
+
+impl MemoryFiles {
+    /// The hard line on anonymous memory at `percent` of the cgroup's limit:
+    /// none at 0, or where the cgroup has no limit of its own.
+    pub fn hard_line(self, percent: u8) -> Option<HardLine> {
+        let max = self.read().max.filter(|_| percent > 0)?;
+        let share = |percent: u64| max / 100 * percent + max % 100 * percent / 100;
+        let at = share(u64::from(percent));
+        Some(HardLine {
+            at,
+            rise: share(HARD_LINE_RISE),
+            every: HARD_LINE_LOOKS_EVERY,
+            settle: HARD_LINE_SETTLES_FOR,
+            anon: Arc::new(self),
+        })
+    }
+}
+
+/// The cgroup's anonymous memory, which is what its limit is held against,
+/// or this process's where the cgroup does not say.
+impl AnonBytes for MemoryFiles {
+    fn anon(&self) -> Option<u64> {
+        let memory = self.read();
+        let cgroup = memory.stat.iter().find(|(kind, _)| *kind == "anon");
+        cgroup.map(|(_, bytes)| *bytes).or(memory.anon)
+    }
 }
 
 /// The events of `memory.events` reported.
@@ -206,6 +246,40 @@ mod tests {
         assert_eq!(status_kib(status, "RssAnon:"), Some(2000));
         assert_eq!(status_kib(status, "RssFile:"), Some(900));
         assert_eq!(status_kib(status, "RssShmem:"), None);
+    }
+
+    /// A process's status and cgroup as these files say, `max` the cgroup's
+    /// limit and `stat` its `memory.stat`, if it has one.
+    fn files(max: &str, stat: Option<&str>) -> (tempfile::TempDir, MemoryFiles) {
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("status");
+        std::fs::write(&status, "RssAnon:\t 2000 kB\n").unwrap();
+        std::fs::write(dir.path().join("memory.max"), max).unwrap();
+        if let Some(stat) = stat {
+            std::fs::write(dir.path().join("memory.stat"), stat).unwrap();
+        }
+        let files = MemoryFiles::at(status, Some(dir.path().to_path_buf()));
+        (dir, files)
+    }
+
+    /// The hard line is the share asked of the cgroup's limit, acting again
+    /// at once on a climb of a fiftieth of the limit, and measured by the cgroup's
+    /// anonymous memory, or the process's where it says none.
+    #[test]
+    fn the_hard_line_is_a_share_of_the_cgroups_limit() {
+        let (_dir, limited) = files("1000000\n", Some("anon 4096\nfile 9\n"));
+        let line = limited.clone().hard_line(85).unwrap();
+        assert_eq!((line.at, line.rise), (850_000, 20_000));
+        assert_eq!(line.every, Duration::from_secs(1));
+        assert_eq!(line.settle, Duration::from_secs(10));
+        assert_eq!(line.anon.anon(), Some(4096));
+        assert!(limited.hard_line(0).is_none(), "0 is off");
+
+        let (_dir, unsaid) = files("1000000\n", None);
+        assert_eq!(unsaid.hard_line(85).unwrap().anon.anon(), Some(2000 * 1024));
+
+        let (_dir, unbounded) = files("max\n", None);
+        assert!(unbounded.hard_line(85).is_none(), "no limit, no line");
     }
 
     #[test]
