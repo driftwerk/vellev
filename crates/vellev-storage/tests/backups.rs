@@ -2316,7 +2316,7 @@ async fn a_late_delete_of_an_index_a_backup_lists_leaves_the_partition_restored_
 /// DW-667: what a backup costs the backup store. A whole pass of one
 /// tenant's backup (copy, complete, make sure of it, prune) lists the
 /// prefix its files are kept under, which holds every file of every backup
-/// kept, no more than three times: to see what is to be copied; to see that
+/// kept, three times: to see what is to be copied; to see that
 /// none was lost as they were; and, after the record is complete, once for
 /// both the check that none was lost since and the sweep of what no backup
 /// lists. It was four: the check and the sweep each listed.
@@ -2359,8 +2359,5 @@ async fn a_backup_pass_lists_the_files_it_keeps_no_more_than_three_times() {
         .into_iter()
         .filter(|(asked, key)| *asked == "list" && *key == files)
         .count();
-    assert!(
-        (1..=3).contains(&listed),
-        "listed the files {listed} times in one pass"
-    );
+    assert!(listed == 3, "listed the files {listed} times in one pass");
 }

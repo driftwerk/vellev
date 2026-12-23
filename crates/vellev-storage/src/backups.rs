@@ -469,6 +469,8 @@ impl Backups {
         backup: &Backup,
         held: &dyn Held,
     ) -> Result<Vec<String>> {
+        // None left from an earlier pass serves the sweep if this listing fails.
+        *self.listed.lock().expect("listing lock") = None;
         let prefix = backup.home().files();
         let present = self.keys(&prefix).await?;
         let lacking = lacking(backup, &prefix, &present);
