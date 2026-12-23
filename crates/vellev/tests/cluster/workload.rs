@@ -519,10 +519,7 @@ impl Writer {
                     self.acknowledged(COUNTER);
                 }
                 // Refused for the version it was read at: not made.
-                Err(Error::Api {
-                    code: Code::Conflict,
-                    ..
-                }) => {}
+                Err(error) if error.code() == Some(Code::Conflict) => {}
                 Err(error) => self.failed("counter write", &error),
             }
         }

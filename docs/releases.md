@@ -806,6 +806,15 @@ Breaking:
   does at once: every other address is asked first, and the wait before
   any is asked a second time is no shorter than the one given.
 
+- **A change given up after a try that may have made it says so.** Where
+  its last try failed in a way that had no effect (`unavailable`, turned
+  away, a conflict), the error is the new `Error::Unsettled`, holding that
+  failure, and `Error::is_unknown_outcome()` is true, where it was false.
+  `Error::code()`, `limit()`, `missing()`, `reason()` and `version()` answer
+  as they did; a `match` on the variant has to look inside it. So
+  `Tenant::drop` and `revoke_key` fail this way, where they answered
+  `Ok(false)`, when a later try finds nothing to remove.
+
 New:
 
 - `Client::limits()`: `Ok(None)` from a node of 0.1, which has no such
