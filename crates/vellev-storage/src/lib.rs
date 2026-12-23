@@ -8,6 +8,9 @@ mod catalog;
 pub mod chain;
 mod column;
 pub mod coordinator;
+mod decodes;
+#[doc(hidden)]
+pub use decodes::Decodes;
 mod draft;
 mod error;
 pub mod exact;
