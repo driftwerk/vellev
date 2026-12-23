@@ -445,8 +445,9 @@ from when the supervisor makes it until the node has read it, and so copy the
 payload or replace it whole undetected: the pipe shortens the exposure rather
 than closing it. Once read, the two secrets, like the node's other settings,
 are held in its memory as plain text, so a process of the same user that can
-debug the node or read a core dump of it can still get them: the node neither
-wipes them nor marks itself non-dumpable.
+debug the node or read a core dump of it can still get them: the node wipes
+the buffers it read them from the pipe into, but not the copies it goes on
+using, and it does not mark itself non-dumpable.
 
 `VELLEV_API_KEYS` are admin keys: they reach every tenant, and only they
 create, drop and list tenants. Give each tenant's caller a key of its own,
