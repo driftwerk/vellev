@@ -117,6 +117,9 @@ A node of an earlier release does not know the flag and exits with status
 
 ### What a node answers
 
+- **An identity token is refused before its `nbf`**, where it used to be
+  taken: with a minute's leeway, as `exp` has, and also when `nbf` is not
+  a number.
 - **A tenant's vector indexes now count in what it is reckoned to take
   in memory**, where they were left out: a clustered index about 160 MB
   a million 768-dimension rows, and more in a segment that mixes

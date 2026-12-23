@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use common::signer::*;
 use common::*;
 use reqwest::{Method, StatusCode};
@@ -361,4 +363,33 @@ async fn an_object_the_rule_hides_is_missing_just_as_one_never_stored() {
     assert_eq!(get(1).await.0, StatusCode::OK, "ada's own");
     assert_eq!(get(2).await, absent(2), "bob's own, hidden from ada");
     assert_eq!(get(9).await, absent(9), "never stored");
+}
+
+#[tokio::test]
+async fn a_token_is_not_taken_before_its_not_before_time() {
+    let signer = Signer::new("hub-1");
+    let (served, key) = ruled(std::slice::from_ref(&signer.trusted)).await;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let from = |nbf: Value| {
+        let mut claims = claims("acme", "ada", &[], 600);
+        claims["nbf"] = nbf;
+        signer.signed(&claims)
+    };
+    // Past the clock leeway that expiry is given, within it, and past.
+    for (why, nbf, expected) in [
+        (
+            "from the future",
+            json!(now + 120),
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("within the leeway", json!(now + 30), StatusCode::OK),
+        ("in the past", json!(now - 120), StatusCode::OK),
+        ("not a time", json!("tomorrow"), StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, body) = count(&served, &key, "memories", &from(nbf)).await;
+        assert_eq!(status, expected, "{why}: {body}");
+    }
 }

@@ -80,7 +80,7 @@ impl IdentityKeys {
     }
 
     /// The person `token` names, if it is signed by a trusted key, has not
-    /// expired, and is for `tenant`.
+    /// expired, is past its `nbf` if it has one, and is for `tenant`.
     fn verify(&self, token: &str, tenant: &TenantId) -> std::result::Result<Identity, ApiError> {
         let invalid = |why: &str| {
             ApiError::new(
@@ -100,6 +100,8 @@ impl IdentityKeys {
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.set_required_spec_claims(&["exp", "aud"]);
         validation.set_audience(&[AUDIENCE]);
+        // Off unless asked for. It is given the same leeway as expiry.
+        validation.validate_nbf = true;
         let claims = jsonwebtoken::decode::<Claims>(token, key, &validation)
             .map_err(|error| invalid(&error.to_string()))?
             .claims;
@@ -125,6 +127,10 @@ struct Claims {
     identity_id: String,
     #[serde(default)]
     teams: Vec<String>,
+    /// Read only so that one which is not a number is refused: the check
+    /// of the time passes over what it cannot read.
+    #[serde(default, rename = "nbf")]
+    _not_before: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

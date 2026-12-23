@@ -525,7 +525,8 @@ A collection with an `access_rule` is read with a tenant's key only on
 behalf of a person: the caller sends an identity token in
 `x-vellev-identity`, a JWT signed with Ed25519 under a key id, for the
 audience `vellev`, naming the tenant, the person's `identity_id` and
-`teams`, and `exp`. Every read is then narrowed to the rows the person owns
+`teams`, and `exp`; a token with an `nbf` is refused before then. Both times
+are given a minute's leeway. Every read is then narrowed to the rows the person owns
 or that name one of their teams, whatever filter the caller adds; with no
 token nothing of the collection is read. Admin keys read everything. Writes
 are not narrowed: a tenant's key is trusted with every write, as an indexer
