@@ -1887,9 +1887,9 @@ impl Claim {
     /// than let go: a claim to purge under which a delete was sent, or (from
     /// DW-668, once clearing old log uses it) a claim to back up under which
     /// a delete was sent through `pruning_through` that was not answered as
-    /// done. The
-    /// purge it was dropped from did not end well, or it would have been
-    /// let go or ended, so the fate of its last deletes is not known: one
+    /// done. The work it was dropped from did not end well, or it would
+    /// have been let go or ended, so the fate of its last deletes is not
+    /// known: one
     /// given up unanswered, or cut short with the work, may yet land. It
     /// lands within what a request to the store may take, and was sent
     /// while the claim was taken for held, a third of a hold before it
