@@ -829,6 +829,33 @@ mod tests {
         assert!(Column::map("k", &path).is_ok());
     }
 
+    /// A spill the cache takes as an entry is held, as it was, against an
+    /// evictor while the spill lives, and a column may map it meanwhile, as
+    /// the merge that gathered it loads it back: the spill's exclusive lock
+    /// is let down to a shared one as it is renamed (DW-986). Held as a
+    /// spill, it would refuse the column.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spill_taken_up_as_an_entry_may_be_mapped_while_it_is_held_against_an_evictor() {
+        let dir = tempfile::tempdir().unwrap();
+        let column = spilled_in(dir.path(), vec![Some(vec![1.0, 2.0]), Some(vec![3.0])]).await;
+        let Values::Spilled(spill, _) = &column.values else {
+            panic!("a spilled column");
+        };
+        let entry = dir.path().join("entry.vectors");
+        spill.renamed_to(&entry).unwrap();
+        let evictor = || File::options().read(true).write(true).open(&entry).unwrap();
+        assert!(matches!(
+            evictor().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let mapped = Column::map("k", &entry).expect("mapped though the spill is held");
+        drop(mapped);
+        assert!(matches!(
+            evictor().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+    }
+
     /// The `Seen` of the file at `path`, as summing remembers it.
     fn file_seen(path: &Path) -> Seen {
         seen(path).unwrap()

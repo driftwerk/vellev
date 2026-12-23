@@ -458,6 +458,19 @@ impl Spill {
         let was = seen(from)?;
         std::fs::rename(from, path)?;
         name.given_up();
+        // No spill any more, but an entry the spill still holds, and a
+        // column may map it as the merge loads it back: its exclusive lock,
+        // that told the cache's sweep it was held, is let down to a shared
+        // one, which a column's lock can stand beside and an evictor's
+        // cannot (DW-986). Lowered, as `flock` does it, by taking the one
+        // lock for the other, which is not one step: an evictor that is
+        // asking for it at that moment is given it, and the shared lock
+        // is then not had and the lock is gone. The entry is then an
+        // entry any evictor may take away, as any is that nobody maps,
+        // and what needs it again reads it from the store.
+        if let Some(file) = &self.file {
+            let _ = file.try_lock_shared();
+        }
         Ok(was)
     }
 }
