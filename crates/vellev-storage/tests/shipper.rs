@@ -2558,3 +2558,66 @@ async fn a_partition_of_another_incarnation_is_left_alone() {
     let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
     assert_eq!(shipping.hold_from, None, "nothing taken");
 }
+
+/// A store that serves each file once and refuses it after, for the keys
+/// containing `of`.
+struct ReadOnce {
+    inner: Arc<dyn Blobs>,
+    of: &'static str,
+    read: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+#[async_trait]
+impl Blobs for ReadOnce {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if key.contains(self.of) && !self.read.lock().unwrap().insert(key.to_string()) {
+            return Err(StorageError::Blob {
+                key: key.into(),
+                source: "the store could not be reached".into(),
+            });
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn the_hold_is_taken_at_the_newest_checkpoint_before_a_base_is_chosen() {
+    let (cluster, _writer) = written().await;
+    let (at, _) = newest_checkpoint(&cluster).await;
+    let primary: Arc<dyn Blobs> = Arc::new(ReadOnce {
+        inner: cluster.blobs.clone(),
+        of: "/manifest/",
+        read: Default::default(),
+    });
+    let shipper = Shipper::new(
+        primary,
+        a_backup(),
+        cluster.coordinator.clone(),
+        cluster.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    let now = cluster.committed().await.incarnation;
+    let failed = shipper.begin(now).await;
+    assert!(
+        matches!(failed, Err(StorageError::Blob { .. })),
+        "{failed:?}"
+    );
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(shipping.base, None);
+    assert_eq!(
+        shipping.cap,
+        Some(at),
+        "held where the head's walk found it"
+    );
+    assert!(shipping.hold_from.is_some());
+}
