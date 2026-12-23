@@ -4451,7 +4451,7 @@ impl Inner {
                 true => Writer::open_lost(blobs, coordinator, lease.clone(), &committed).await,
             }
         };
-        let opened = self.loads.of(Box::pin(opening)).await;
+        let opened = self.loads.of(|| Box::pin(opening)).await;
         let still_held =
             !hold.is_lost() && Instant::now() < *deadline.lock().expect("deadline lock");
         let writer = match opened {

@@ -459,6 +459,16 @@ struct Loading<'a> {
     reloading: Option<&'a dyn Held>,
 }
 
+impl Loading<'_> {
+    /// What was made outside the load it is handed to, as that load's own.
+    fn taken(self) -> Self {
+        Self {
+            held: self.held.map(account::taken),
+            ..self
+        }
+    }
+}
+
 impl Partition {
     /// The texts `mutations` would leave to be embedded were they committed
     /// to this state, written in `format`, with how each is embedded: for a
@@ -1021,10 +1031,13 @@ impl Partition {
     /// `load`, counted, unless it is already part of a load that is.
     /// Boxed by its caller: a load's future is large, and passed by value
     /// it overflows a thread's stack in a debug build.
-    async fn counted<F: std::future::Future>(&self, load: std::pin::Pin<Box<F>>) -> F::Output {
+    async fn counted<F: std::future::Future>(
+        &self,
+        load: impl FnOnce() -> std::pin::Pin<Box<F>>,
+    ) -> F::Output {
         match self.loads.get() {
             Some(loads) if account::current().is_none() => loads.of(load).await,
-            _ => load.await,
+            _ => load().await,
         }
     }
 
@@ -1073,6 +1086,9 @@ impl Partition {
         if committed.log_position <= position {
             return Err(lost());
         }
+        // Whether what is read here is read for a load already counted, as a
+        // first load is: a copy following along is not yet known to load.
+        let ours = account::booking();
         let tail = self
             .tail(committed, position, head.as_deref())
             .await?
@@ -1080,22 +1096,28 @@ impl Partition {
         *seen = committed.generation;
         match tail.checkpoint {
             Some((key, manifest)) => {
-                self.counted(Box::pin(async {
-                    let Loading { held, reloading } = loading;
-                    let held = held.unwrap_or_else(|| self.held());
-                    let mut state = self.restore(&key, manifest, held, reloading).await?;
-                    state.set_epoch(committed.epoch);
-                    let threads =
-                        account::Threads::of_the_current_account(Decodes::shared().slots());
-                    let threads = threads.map_err(StorageError::Background)?;
-                    let together = threads.run(|| state.apply_together(&tail.logs))?;
-                    self.replayed_together(together);
-                    let replaced = self.changing(|now| std::mem::replace(now, state));
-                    // What is replaced was not this load's to hold, and its
-                    // going is not booked to it.
-                    account::unbooked(|| off_the_async_threads(move || drop(replaced)));
-                    Ok::<_, StorageError>(())
-                }))
+                self.counted(|| {
+                    Box::pin(async {
+                        let Loading { held, reloading } = loading;
+                        let held = held.unwrap_or_else(|| self.held());
+                        let manifest = match ours {
+                            true => manifest,
+                            false => account::taken(manifest),
+                        };
+                        let mut state = self.restore(&key, manifest, held, reloading).await?;
+                        state.set_epoch(committed.epoch);
+                        let threads =
+                            account::Threads::of_the_current_account(Decodes::shared().slots());
+                        let threads = threads.map_err(StorageError::Background)?;
+                        let together = threads.run(|| state.apply_together(&tail.logs))?;
+                        self.replayed_together(together);
+                        let replaced = self.changing(|now| std::mem::replace(now, state));
+                        // What is replaced was not this load's to hold, and its
+                        // going is not booked to it.
+                        account::unbooked(|| off_the_async_threads(move || drop(replaced)));
+                        Ok::<_, StorageError>(())
+                    })
+                })
                 .await?;
             }
             None => {
@@ -2935,13 +2957,16 @@ impl Writer {
             held: Some(self.partition.held()),
             reloading: None,
         };
-        let target = Partition::load_reusing(
-            self.lease.key.clone(),
-            self.partition.blobs.clone(),
-            &at,
-            loading,
-        )
-        .await?;
+        // Not yet a copy of anyone's, so counted by the one it is for.
+        let key = self.lease.key.clone();
+        let blobs = self.partition.blobs.clone();
+        let target = self
+            .partition
+            .counted(|| {
+                let loading = loading.taken();
+                Box::pin(Partition::load_reusing(key, blobs, &at, loading))
+            })
+            .await?;
         let mut held = target.held();
         let mut staged = self.staging();
         // With writes refused and the building lock held nothing commits,
@@ -2983,7 +3008,10 @@ impl Writer {
         let frame = self.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
         let state = self
             .partition
-            .counted(Box::pin(target.restore(&key, manifest, held, None)))
+            .counted(|| {
+                let (manifest, held) = (account::taken(manifest), account::taken(held));
+                Box::pin(target.restore(&key, manifest, held, None))
+            })
             .await?;
         let turn = self.turn().await?;
         // Were the partition anywhere else, what was made above would put
@@ -3168,7 +3196,13 @@ impl Writer {
             held: Some(reused),
             reloading: Some(held),
         };
-        let target = Partition::load_reusing(key, Arc::new(overlay), &at, loading).await?;
+        let target = self
+            .partition
+            .counted(|| {
+                let (blobs, loading) = (Arc::new(overlay), loading.taken());
+                Box::pin(Partition::load_reusing(key, blobs, &at, loading))
+            })
+            .await?;
         Ok(RestoreFrom {
             writer: self,
             _restoring: restoring,
@@ -5886,7 +5920,10 @@ impl RestoreFrom<'_> {
         let frame = writer.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
         let state = writer
             .partition
-            .counted(Box::pin(target.restore(&key, manifest, held, None)))
+            .counted(|| {
+                let (manifest, held) = (account::taken(manifest), account::taken(held));
+                Box::pin(target.restore(&key, manifest, held, None))
+            })
             .await?;
         let turn = writer.turn().await?;
         // Nothing moves the partition while the building lock is held and

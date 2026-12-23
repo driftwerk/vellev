@@ -39,46 +39,37 @@ fn about(account: &Account, of: usize) {
 fn what_a_thread_holds_is_booked_while_it_works_for_the_account() {
     let account = Account::new();
     let before = vec![0u8; BIG];
-    let held = {
-        let _entered = account.enter();
-        vec![0u8; 2 * BIG]
-    };
+    let held = account.during(|| vec![0u8; 2 * BIG]);
     let after = vec![0u8; BIG];
     about(&account, 2 * BIG);
     drop((before, after));
     about(&account, 2 * BIG);
-    let entered = account.enter();
-    drop(held);
-    drop(entered);
+    account.during(|| drop(held));
     about(&account, 0);
 }
 
 #[test]
 fn accounts_nest_and_are_put_back() {
     let (outer, inner) = (Account::new(), Account::new());
-    let _outer = outer.enter();
-    let held = {
-        let _inner = inner.enter();
-        vec![0u8; BIG]
-    };
-    let more = vec![0u8; 2 * BIG];
-    about(&inner, BIG);
-    about(&outer, 2 * BIG);
-    drop((held, more));
+    outer.during(|| {
+        let held = inner.during(|| vec![0u8; BIG]);
+        let more = vec![0u8; 2 * BIG];
+        about(&inner, BIG);
+        about(&outer, 2 * BIG);
+        drop((held, more));
+    });
 }
 
 #[test]
 fn another_thread_books_what_it_is_handed() {
     let account = Account::new();
-    let _entered = account.enter();
-    let handed = current().expect("an account");
-    assert!(Arc::ptr_eq(&handed, &account));
-    let held = std::thread::spawn(move || {
-        let _entered = handed.enter();
-        vec![0u8; BIG]
-    })
-    .join()
-    .unwrap();
+    let held = account.during(|| {
+        let handed = current().expect("an account");
+        assert!(Arc::ptr_eq(&handed, &account));
+        std::thread::spawn(move || handed.during(|| vec![0u8; BIG]))
+            .join()
+            .unwrap()
+    });
     about(&account, BIG);
     drop(held);
 }
@@ -87,11 +78,12 @@ fn another_thread_books_what_it_is_handed() {
 fn what_is_done_unbooked_is_not_booked() {
     let account = Account::new();
     let made_elsewhere = vec![0u8; BIG];
-    let _entered = account.enter();
-    unbooked(|| drop(made_elsewhere));
-    let kept = unbooked(|| vec![0u8; BIG]);
-    about(&account, 0);
-    unbooked(|| drop(kept));
+    account.during(|| {
+        unbooked(|| drop(made_elsewhere));
+        let kept = unbooked(|| vec![0u8; BIG]);
+        about(&account, 0);
+        unbooked(|| drop(kept));
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -130,7 +122,7 @@ fn loading(loads: &Loads, accounts: u64, of: usize) {
 async fn a_load_is_counted_while_it_runs_and_while_work_of_it_does() {
     let loads = Loads::default();
     let (go, gone) = tokio::sync::oneshot::channel::<()>();
-    let mut load = Box::pin(loads.of(async {
+    let mut load = Box::pin(loads.of(|| async {
         let held = vec![0u8; BIG];
         gone.await.unwrap();
         held
@@ -144,7 +136,7 @@ async fn a_load_is_counted_while_it_runs_and_while_work_of_it_does() {
     drop(held);
 
     let mut work = None;
-    let mut load = Box::pin(loads.of(async {
+    let mut load = Box::pin(loads.of(|| async {
         work = current();
         std::future::pending::<()>().await;
     }));

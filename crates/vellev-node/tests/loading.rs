@@ -16,7 +16,7 @@ use vellev_core::{
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{Freshness, Node, Settings};
-use vellev_storage::account::note;
+use vellev_storage::account::{note, FLOOR};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, SystemClock};
 use vellev_storage::Mutation;
@@ -130,13 +130,13 @@ async fn a_writer_and_a_copy_are_counted_while_they_load() {
     let reading = node();
     blobs.watch(&reading);
     reading.reader(&tenant, Freshness::Eventual).await.unwrap();
-    assert!(blobs.most.load(Ordering::SeqCst) > 0, "a copy");
+    assert!(blobs.most.load(Ordering::SeqCst) > FLOOR, "a copy");
     assert_eq!(reading.loading(), Some(0));
 
     first.shutdown().await;
     let writing = node();
     blobs.watch(&writing);
     writing.tenant(&tenant).await.unwrap();
-    assert!(blobs.most.load(Ordering::SeqCst) > 0, "a writer");
+    assert!(blobs.most.load(Ordering::SeqCst) > FLOOR, "a writer");
     assert_eq!(writing.loading(), Some(0));
 }

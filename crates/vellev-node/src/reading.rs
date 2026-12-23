@@ -444,12 +444,14 @@ impl Inner {
             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
         let follower = self
             .loads
-            .of(Box::pin(Follower::open_through(
-                key(tenant),
-                self.blobs.clone(),
-                self.coordinator.clone(),
-                &committed,
-            )))
+            .of(|| {
+                Box::pin(Follower::open_through(
+                    key(tenant),
+                    self.blobs.clone(),
+                    self.coordinator.clone(),
+                    &committed,
+                ))
+            })
             .await?;
         follower.loading_into(self.loads.clone());
         self.copies_opened.fetch_add(1, Ordering::Relaxed);

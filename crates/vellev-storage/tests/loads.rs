@@ -6,7 +6,6 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::AtomicU64;
 
-
 use common::*;
 use vellev_storage::account::{note, Account, Loads, FLOOR};
 use vellev_storage::{Batch, Embedded, Follower, Writer};
@@ -144,7 +143,7 @@ async fn a_copy_loading_a_checkpoint_again_is_counted_and_one_replaying_logs_is_
     writer.flush().await.unwrap();
     *blobs.of.lock().unwrap() = ".segment";
     follower.catch_up(&cluster.committed().await).await.unwrap();
-    assert!(blobs.most.load(Ordering::SeqCst) > 0);
+    assert!(blobs.most.load(Ordering::SeqCst) > FLOOR);
     assert_eq!(loads.loading(), Some(0));
 }
 
@@ -179,5 +178,5 @@ async fn what_a_restore_loads_to_go_back_to_is_counted() {
     blobs.most.store(0, Ordering::SeqCst);
     let restored = writer.restore(then.manifest.as_ref(), then.log_position);
     restored.await.unwrap();
-    assert!(blobs.most.load(Ordering::SeqCst) >= FLOOR);
+    assert!(blobs.most.load(Ordering::SeqCst) > FLOOR);
 }

@@ -69,8 +69,17 @@ impl Account {
         self.pending.load(Ordering::Relaxed)
     }
 
+    /// Run `f` with this thread working for the account.
+    pub fn during<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
+        let _entered = self.enter();
+        f()
+    }
+
     /// Have this thread work for the account until what is given back goes.
-    pub fn enter(self: &Arc<Self>) -> Entered {
+    /// Only here: what is given back must go in the reverse order of its
+    /// making, as a block's locals do, or the thread is left naming an
+    /// account that is gone.
+    fn enter(self: &Arc<Self>) -> Entered {
         Entered::of(Some(self.clone()))
     }
 
@@ -139,6 +148,18 @@ impl Drop for Pending {
     }
 }
 
+/// `theirs`, made where nothing was booked, as the current account's own: a
+/// copy of it, so that its going takes off no more than was added. As it
+/// came where there is no account.
+pub(crate) fn taken<T: Clone>(theirs: T) -> T {
+    if !booking() {
+        return theirs;
+    }
+    let ours = theirs.clone();
+    unbooked(|| drop(theirs));
+    ours
+}
+
 /// Run `f` booking nothing.
 pub fn unbooked<T>(f: impl FnOnce() -> T) -> T {
     let _nothing = Entered::of(None);
@@ -149,9 +170,9 @@ pub fn unbooked<T>(f: impl FnOnce() -> T) -> T {
 /// captures is let go within that.
 pub(crate) fn carried<T>(work: impl FnOnce() -> T + Send + 'static) -> impl FnOnce() -> T + Send {
     let account = current();
-    move || {
-        let _entered = account.as_ref().map(Account::enter);
-        work()
+    move || match &account {
+        Some(account) => account.during(work),
+        None => work(),
     }
 }
 
@@ -247,7 +268,7 @@ impl Drop for Threads {
 /// While held, its thread works for an account, or for none; and then for
 /// whichever it worked for before. Kept to the thread that made it.
 #[must_use]
-pub struct Entered {
+struct Entered {
     _account: Option<Arc<Account>>,
     before: *const Account,
 }
@@ -322,8 +343,10 @@ impl Loads {
         *self.watch.lock().expect("watch lock") = Some(Box::new(told));
     }
 
-    /// `load`, booked to an account of its own among these.
-    pub fn of<F: Future>(&self, load: F) -> Accounted<F> {
+    /// The load `make` makes, booked to an account of its own among these.
+    /// Made within it, so that what the load itself takes on the heap is its
+    /// own as much as its going is.
+    pub fn of<F: Future>(&self, make: impl FnOnce() -> F) -> Accounted<F> {
         let account = Account::new();
         unbooked(|| {
             let mut accounts = self.accounts.lock().expect("accounts lock");
@@ -333,6 +356,7 @@ impl Loads {
                 told(account.clone());
             }
         });
+        let load = account.during(make);
         account.of(load)
     }
 
