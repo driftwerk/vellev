@@ -328,8 +328,11 @@ under a key of its own; it needs the backup store and refuses without one.
     and a run stopped for a file of a position below the restore's is
     based at the restore's checkpoint. A run stopped for any other reason,
     or not stopped, is left as it is: that stop is to be looked at.
-  - One restore of a lost tenant runs at a time; another is told a restore
-    is running.
+  - One restore of a lost tenant runs at a time; another request for the
+    tenant, a read included, is told a restore is running until it ends.
+    If the caller of the restore goes away (a client that hung up, a
+    timeout), the restore is stopped and the tenant is let go of: ask it
+    again, with the same request id.
 
 ### The recovery point (DW-668)
 
