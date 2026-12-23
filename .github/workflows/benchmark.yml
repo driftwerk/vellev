@@ -28,15 +28,15 @@ on:
         default: false
       only:
         description: One engine alone, for a timing or a diagnosis (vellev or weaviate); both by default
-        type: number
+        type: string
+        default: ''
       f5:
         description: F5's recheck after the run (vellev alone, hybrid bursts idle and while the node embeds; the gate is in crates/vellev-bench/src/f5.rs)
         type: boolean
         default: false
       local_threads:
-        description: Diagnosis, for F5's A/B, never a published run - the threads the node's local model runs on at most (VELLEV_LOCAL_THREADS); blank for the node's default
-        type: string
-        default: ''
+        description: Diagnosis, for F5's A/B, never a published run - the threads the node's local model runs on at most (VELLEV_LOCAL_THREADS); the node's default when blank
+        type: number
 
   pull_request:
     paths:
