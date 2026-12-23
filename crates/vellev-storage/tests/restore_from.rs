@@ -2184,6 +2184,7 @@ async fn a_restore_of_an_unstored_property_into_format_1_is_refused() {
         distance: Distance::Cosine,
         bm25: Bm25::default(),
         access_rule: None,
+        backup: true,
     };
     schema.validate().unwrap();
     writer

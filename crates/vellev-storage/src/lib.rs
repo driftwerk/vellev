@@ -18,6 +18,7 @@ mod freed;
 mod group;
 mod hybrid;
 mod keyword;
+mod lean;
 pub mod link;
 mod merge_builds;
 mod mutation;

@@ -29,6 +29,13 @@
 //! own files could lie under `_backups/`, so that even a store given as
 //! both deletes none of them.
 //!
+//! A collection made with `backup` false is left out (DW-666): the files of
+//! a partition that has one are kept as copies without it, which the
+//! `lean` module makes, and a restore from them does not have the
+//! collection at all. The record names it, and says for each partition
+//! which ids were left out, so that a lost file is copied the same way
+//! again.
+//!
 //! A record is trusted only so far: one naming another tenant, lineage or
 //! cluster than where it lies, or a file outside the partition it names,
 //! is not restored from. Nor is one that cannot be read, or that says no
@@ -55,13 +62,15 @@ use chrono::{DateTime, SubsecRound, Utc};
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use vellev_core::{Partition as PartitionNumber, TenantId};
+use vellev_core::{CollectionName, Partition as PartitionNumber, TenantId};
 
 use crate::blobs::{is_plain, Blobs, Layout, Listed};
 use crate::coordinator::{
     Clock, ClusterId, Coordinator, Identity, Incarnation, Lineage, LogPosition, PartitionKey,
     SystemClock, TenantKey,
 };
+use crate::format::CollectionId;
+use crate::lean::{self, Lean};
 use crate::partition::Partition;
 use crate::{Result, StorageError};
 
@@ -141,7 +150,9 @@ impl Owner {
 /// written before it still read, and releases before it read the record
 /// as they did; a change those releases would misread, such as one to
 /// where files are kept or what a list of them means, raises it.
-pub const RECORD_VERSION: u32 = 1;
+/// Version 2 is that of a record that leaves something out, whose files are
+/// kept under other keys than they had; any other is written as version 1.
+pub const RECORD_VERSION: u32 = 2;
 
 /// A tenant as it was when copied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -158,6 +169,9 @@ pub struct Backup {
     pub cluster: ClusterId,
     pub taken_at: DateTime<Utc>,
     pub partitions: Vec<Taken>,
+    /// The collections it left out: a restore from it does not have them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<CollectionName>,
     /// The tenant's keys, by the hashes of their secrets.
     #[serde(default)]
     pub keys: Vec<TenantKey>,
@@ -230,8 +244,12 @@ pub struct Taken {
     pub incarnation: Incarnation,
     pub position: LogPosition,
     pub head: Option<String>,
-    /// The files it is loaded from, by their keys in the tenant's store.
+    /// The files it is loaded from, by their keys in the tenant's store,
+    /// or, for a copy that leaves something out, by those keys marked so.
     pub files: Vec<String>,
+    /// The collections whose rows its files were copied without.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<CollectionId>,
 }
 
 impl Taken {
@@ -436,10 +454,31 @@ impl Backups {
         present: &HashSet<String>,
     ) -> Result<Vec<String>> {
         let prefix = &backup.home().files();
-        let copies = lacking(backup, prefix, present).into_iter().map(|copied| {
-            let key = copied[prefix.len()..].to_string();
+        let lacking: HashSet<String> = lacking(backup, prefix, present).into_iter().collect();
+        let mut wanted = Vec::with_capacity(lacking.len());
+        for taken in &backup.partitions {
+            let missing: Vec<&String> = taken
+                .files
+                .iter()
+                .filter(|key| lacking.contains(&format!("{prefix}{key}")))
+                .collect();
+            let lean = match missing.is_empty() || taken.left_out.is_empty() {
+                true => None,
+                false => {
+                    let lean = Lean::new(primary.clone(), &taken.left_out, &taken.files);
+                    Some(Arc::new(lean.await?))
+                }
+            };
+            wanted.extend(missing.into_iter().map(|key| (key.clone(), lean.clone())));
+        }
+        let copies = wanted.into_iter().map(|(kept, lean)| {
+            let copied = format!("{prefix}{kept}");
             async move {
-                let bytes = match primary.get(&key).await {
+                let read: Result<Bytes> = match &lean {
+                    Some(lean) => lean.copy_of(lean::original(&kept)).await,
+                    None => primary.get(&kept).await,
+                };
+                let bytes = match read {
                     Err(StorageError::Missing { .. }) => {
                         return Ok::<_, StorageError>(Some(copied))
                     }
@@ -672,7 +711,7 @@ impl Backups {
             backup: backup.id,
             kept: backup
                 .files()
-                .map(|key| (key.clone(), format!("{prefix}{key}")))
+                .map(|key| (lean::original(key).to_string(), format!("{prefix}{key}")))
                 .collect(),
         })
     }
@@ -961,30 +1000,45 @@ async fn taken(
     now: DateTime<Utc>,
 ) -> Result<Option<Backup>> {
     let mut taken = Vec::with_capacity(partitions.len());
+    let mut left_out = Vec::new();
     for key in partitions {
         let committed = coordinator
             .committed(key)
             .await?
             .ok_or_else(|| crate::coordinator::CoordinatorError::UnknownPartition(key.clone()))?;
+        let contents = Partition::contents(key.clone(), primary.clone(), &committed).await?;
+        let files = match contents.left_out.is_empty() {
+            true => contents.files,
+            false => contents.files.iter().map(|key| lean::marked(key)).collect(),
+        };
+        left_out.extend(contents.left_out_names);
         taken.push(Taken {
             partition: key.partition,
             incarnation: committed.incarnation,
             position: committed.log_position,
             head: committed.manifest.as_ref().map(|head| head.0.clone()),
-            files: Partition::files(key.clone(), primary.clone(), &committed).await?,
+            files,
+            left_out: contents.left_out,
         });
     }
     if !taken.iter().any(|taken| taken.head.is_some()) {
         return Ok(None);
     }
+    left_out.sort();
+    left_out.dedup();
+    let version = match taken.iter().all(|taken| taken.left_out.is_empty()) {
+        true => first_version(),
+        false => RECORD_VERSION,
+    };
     Ok(Some(Backup {
-        version: RECORD_VERSION,
+        version,
         id: Uuid::new_v4(),
         tenant: owner.tenant.clone(),
         lineage: owner.lineage,
         cluster: owner.cluster,
         taken_at: taken_at(now),
         partitions: taken,
+        left_out,
         keys: coordinator.keys(&owner.tenant).await?,
         restore_window: coordinator.restore_window(&owner.tenant).await?,
     }))

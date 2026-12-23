@@ -81,6 +81,7 @@ The formats so far:
 | --- | --- | --- |
 | 1 | first | logs (with the requests each answered), manifests (naming the checkpoint before, the logs committed while a flush or a merge built to replay over its segments from the position those segments hold, and the requests answered in the last fifteen minutes), segments, vectors files, clustered index files |
 | 2 | 0.2.0 | a property embedded but not stored (`"stored": false`), in the schemas logs and manifests carry. A node of format 1 would read such a property as stored and write the text of what it is given. Nothing else differs: a file of format 2 without one is as format 1 writes it but for its stamp |
+| 3 | 0.2.0 | a collection left out of backups (`"backup": false`), in the schemas logs and manifests carry. A node of an older format would drop the field as it wrote the schema again, and back the collection up. A file of format 3 without one is as format 2 writes it but for its stamp |
 
 A release may, without a new format:
 
@@ -564,6 +565,15 @@ written in format 2 fails, plainly, rather than leave files the release
 before cannot read: one of a state that holds an unstored property, and
 one that copies any file stamped as format 2, though it holds no such
 property. Raise the cluster's format first.
+
+### Format 3 (0.2.0): collections left out of backups
+
+0.2.0 reads formats 1 to 3 and still writes format 1 by default. A
+collection with `"backup": false` is refused until the cluster writes
+format 3: run 0.2.0 on every node, then set `VELLEV_MAX_FORMAT=3` on them,
+as for format 2. A backup that leaves something out is written as a record
+of version 2, which a build from before this cannot use; it can only be
+there once no such build can run.
 
 ## What rollback covers
 

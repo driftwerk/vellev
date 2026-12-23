@@ -878,10 +878,18 @@ published.
 `OnlyIf::new` and `Weighted::new` are there for whoever would rather not
 write the two out.
 
+A collection made with `"backup": false` is left out of backups, and a
+restore from one does not have it (see the runbook, "Collections left out
+of backups"). It is new in file format 3, which the cluster writes only
+once a node is set to `VELLEV_MAX_FORMAT=3`; until then such a collection
+is refused.
+
 ### vellev-core
 
 Breaking:
 
+- `Collection` gains a public field, `backup`, so a struct literal of it
+  must set it: `backup: true` for what it did before.
 - `ObjectError` is `#[non_exhaustive]`.
 - `SchemaError` is `#[non_exhaustive]`: a `match` on it needs a wildcard
   arm. It gains `UnstoredNotEmbedded` and `UnstoredIndexed`, and later
