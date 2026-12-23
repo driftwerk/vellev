@@ -192,6 +192,43 @@ impl Inner {
         Ok(shipper)
     }
 
+    /// Start the run of shipping `key` over at the restore's checkpoint,
+    /// after the partition was put back from the shipped log where its
+    /// primary files were lost (DW-668): the commits between what was
+    /// shipped and that checkpoint are lost with the store, and no run can
+    /// ship them. With `only_if_stalled`, as for a restore asked again, it
+    /// does so only for a run that is stopped, which a lost commit's file
+    /// stops. Nothing is done where shipping is off, or for a partition
+    /// not shipped. Returns whether the run was based again.
+    pub(crate) async fn rebase_shipping(
+        &self,
+        key: &PartitionKey,
+        only_if_stalled: bool,
+    ) -> Result<bool> {
+        if self.settings.backups.is_none() || !self.settings.shipping {
+            return Ok(false);
+        }
+        let Some(committed) = self.coordinator.committed(key).await? else {
+            return Ok(false);
+        };
+        let shipping = self.coordinator.shipping(key).await?;
+        if shipping.base.is_none() || (only_if_stalled && shipping.stalled.is_none()) {
+            return Ok(false);
+        }
+        let shipper = self.shipper(key, committed.incarnation).await?;
+        let based = matches!(
+            shipper.rebase(committed.incarnation).await?,
+            Begin::Based(_)
+        );
+        if based {
+            tracing::warn!(
+                partition = %key,
+                "shipping starts over at the restore's checkpoint; the commits between what was shipped and it are lost"
+            );
+        }
+        Ok(based)
+    }
+
     async fn ship_due(&self) -> Result<()> {
         if !self.may_ship().await? {
             // Paused: the lag it last had is not what it is now.

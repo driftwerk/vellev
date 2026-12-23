@@ -404,14 +404,19 @@ impl Node {
         let (_, owner) = known.ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
         let coordinator = self.0.coordinator.as_ref();
         if let Some(recorded) = asking.recorded(coordinator, tenant).await? {
+            // A restore made where the primary's files were lost, whose
+            // node stopped before the run of shipping was based again, left
+            // the run stopped: asked again, it is based now. A run that is
+            // not stopped is left as it is.
+            self.rebase_after(tenant, &recorded, true).await;
             return Ok(ShippedRestored {
                 restored: recorded,
                 newest_shipped: None,
             });
         }
         let newest = Arc::new(std::sync::Mutex::new(None));
-        let restored = self
-            .restoring(tenant, asking, |node, opened| {
+        let (restored, lost) = self
+            .restoring_from_elsewhere(tenant, asking, |node, opened| {
                 let (store, asked, newest) = (store.clone(), owner.clone(), newest.clone());
                 async move {
                     let tenant = opened.id();
@@ -436,11 +441,26 @@ impl Node {
                 }
             })
             .await?;
+        if lost {
+            self.rebase_after(tenant, &restored, false).await;
+        }
         let newest_shipped = *newest.lock().expect("newest lock");
         Ok(ShippedRestored {
             restored,
             newest_shipped,
         })
+    }
+
+    /// Start the run of shipping `tenant` over at the checkpoint `restored`
+    /// made, if the partition was put back where its files were lost
+    /// (`only_if_stalled`: only a run that is stopped). Said, not failed:
+    /// the restore is made, and shipping is seen by its own alerts.
+    async fn rebase_after(&self, tenant: &TenantId, restored: &Restored, only_if_stalled: bool) {
+        let key = key(tenant);
+        let based = self.0.rebase_shipping(&key, only_if_stalled).await;
+        if let Err(error) = based {
+            tracing::error!(%tenant, position = ?restored.position, %error, "shipping was not based again after a restore; it stays stopped until it is");
+        }
     }
 
     /// The restore of [`Self::restore_shipped`] into `opened`, under `claim`.
@@ -562,28 +582,33 @@ impl Node {
         asking: Asking,
     ) -> Result<Restored> {
         let tenant = backup.tenant.clone();
-        self.restoring(&tenant, asking, move |node, opened| {
-            let (backups, backup) = (backups.clone(), backup.clone());
-            async move {
-                let tenant = opened.id();
-                let claim = node.0.claim(tenant, None).await?;
-                let claim = claim.ok_or_else(|| NodeError::BackingUp(tenant.clone()))?;
-                let restored = node
-                    .restored_from(&backups, &opened, &backup, asked, asking, &claim)
-                    .await;
-                if restored.is_err() {
-                    let generation = opened.generation();
-                    node.0.adopting_no_more(tenant, asked, generation).await;
+        let (restored, lost) = self
+            .restoring_from_elsewhere(&tenant, asking, move |node, opened| {
+                let (backups, backup) = (backups.clone(), backup.clone());
+                async move {
+                    let tenant = opened.id();
+                    let claim = node.0.claim(tenant, None).await?;
+                    let claim = claim.ok_or_else(|| NodeError::BackingUp(tenant.clone()))?;
+                    let restored = node
+                        .restored_from(&backups, &opened, &backup, asked, asking, &claim)
+                        .await;
+                    if restored.is_err() {
+                        let generation = opened.generation();
+                        node.0.adopting_no_more(tenant, asked, generation).await;
+                    }
+                    // A restore is no backup: a tenant put back as a backup
+                    // took it, its own or one it has taken up, is as due one
+                    // of its own as before, and one whose restore failed is
+                    // too. If it was left empty, none is taken.
+                    claim.let_go(false).await;
+                    restored
                 }
-                // A restore is no backup: a tenant put back as a backup
-                // took it, its own or one it has taken up, is as due one
-                // of its own as before, and one whose restore failed is
-                // too. If it was left empty, none is taken.
-                claim.let_go(false).await;
-                restored
-            }
-        })
-        .await
+            })
+            .await?;
+        if lost {
+            self.rebase_after(&tenant, &restored, false).await;
+        }
+        Ok(restored)
     }
 
     /// The restore of [`Self::restored`] into `opened`, under `claim`,
