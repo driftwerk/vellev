@@ -531,10 +531,10 @@ A node of an earlier release does not know the flag and exits with status
   `vellev_merges_stopped_total{reason}` is new: merges stopped or cut off
   as a hold on a tenant is lost, each once, by why.
 - **A large segment is no longer merged with a few small ones.** Segments
-  are merged only where the largest of them holds no more live rows than the
+  are merged together only where the largest of them holds no more live rows than the
   rest together, one of fewer rows than `flush_rows` counting as that many.
   A large tenant has merges write far less, and can have more segments for a
-  search to visit.
+  search to visit. A segment half dead is still rewritten on its own.
 - **A tenant's flushes no longer wait behind its merges.** They run on a
   task of their own, so a flush due while the tenant's merge builds
   commits in a flush's own time, where it waited for the build. A merge

@@ -49,8 +49,9 @@ pub struct Merging {
     /// A segment with at least this share of its rows dead is rewritten on
     /// its own, to give the space back.
     pub stale: f64,
-    /// How many adjacent small segments are merged into one. Fewer than two
-    /// is taken as two.
+    /// How long a run of adjacent small segments is when it is merged; one
+    /// that can grow no further is merged at two. Fewer than two is taken as
+    /// two.
     pub fanout: usize,
     /// The most live rows a merge produces; a segment holding under half
     /// of it counts as small.
@@ -78,7 +79,10 @@ impl Default for Merging {
 /// Whether the largest of `run`, as `(rows, live rows)`, holds no more live
 /// rows than the others together, each counted as a flush's at least.
 fn balanced(run: &[(usize, usize)], merging: &Merging) -> bool {
-    let counted = run.iter().map(|&(_, live)| live.max(merging.flush_rows));
+    // A floor past a merge's rows would count no differently, and could not
+    // be summed.
+    let floor = merging.flush_rows.min(merging.rows);
+    let counted = run.iter().map(|&(_, live)| live.max(floor));
     let (all, most) = counted.fold((0, 0), |(all, most), live| (all + live, most.max(live)));
     most <= all - most
 }

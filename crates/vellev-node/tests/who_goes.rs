@@ -373,4 +373,21 @@ async fn a_nodes_merges_count_a_small_segment_as_its_own_flush() {
     }
     held.compact(Duration::from_secs(60 * 60)).await.unwrap();
     assert_eq!(held.read(|state| state.segments().count()), 4);
+    // Three flushes of a row count as whole ones beside a whole one.
+    node.create_tenant(&tenant("u")).await.unwrap();
+    let held = node.tenant(&tenant("u")).await.unwrap();
+    held.write(vec![notes()]).await.unwrap();
+    held.write((0..NOTES).map(note).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    until(30, "the node never flushed the tenant", || {
+        held.read(State::unflushed) == 0
+    })
+    .await;
+    for row in NOTES..NOTES + 3 {
+        held.write(vec![note(row)]).await.unwrap();
+        held.flush().await.unwrap();
+    }
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    assert_eq!(held.read(|state| state.segments().count()), 1);
 }
