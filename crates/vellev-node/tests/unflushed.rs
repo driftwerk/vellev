@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, HttpApi,
     NodeId, ObjectId, Property, TenantId,
@@ -611,4 +612,141 @@ async fn at_the_hard_line_nothing_is_taken() {
     measure.0.store(2_000_000, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!offered(&acme, 10..20).await, "taken at the hard line");
+}
+
+/// An endpoint that takes connections and answers each with `answer`, or with
+/// nothing at all, and how many it has taken.
+async fn endpoint(answer: Option<&'static str>) -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    tokio::spawn(async move {
+        let mut kept = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            if let Some(answer) = answer {
+                let mut read = [0; 65536];
+                let _ = socket.read(&mut read).await;
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+            kept.push(socket);
+        }
+    });
+    (url, asked)
+}
+
+/// A tenant whose notes are embedded by the endpoint at `url`.
+async fn embedding_tenant(node: &Node, name: &str, url: &str) -> Arc<Tenant> {
+    let id = TenantId::new(name).unwrap();
+    node.create_tenant(&id).await.unwrap();
+    let tenant = node.tenant(&id).await.unwrap();
+    let Mutation::CreateCollection(mut collection) = notes() else {
+        unreachable!()
+    };
+    collection.embedding.provider = EmbeddingProvider::Http {
+        url: url.to_owned(),
+        api: HttpApi::Tei,
+    };
+    tenant
+        .write(vec![Mutation::CreateCollection(collection)])
+        .await
+        .unwrap();
+    tenant
+}
+
+/// Rows whose vectors are to be made.
+fn unembedded(rows: std::ops::Range<u128>) -> Vec<Mutation> {
+    rows.map(|n| match note(n) {
+        Mutation::Upsert {
+            collection,
+            id,
+            properties,
+            ..
+        } => Mutation::Upsert {
+            collection,
+            id,
+            properties,
+            vector: None,
+            only_if_version: None,
+        },
+        _ => unreachable!(),
+    })
+    .collect()
+}
+
+/// A write to an embedder with nothing else waiting on it is taken, however
+/// much waits on others.
+#[tokio::test]
+async fn a_full_wait_for_one_embedder_does_not_stop_another() {
+    let (slow, asked) = endpoint(None).await;
+    // Answers, though with no vectors: the write fails for that alone.
+    let (answering, _) = endpoint(Some(
+        "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    ))
+    .await;
+    let node = node_with(|settings| settings.unflushed_bytes = Some(200 * 1024));
+    let mut waiting = Vec::new();
+    for name in ["sa", "sb"] {
+        let tenant = embedding_tenant(&node, name, &slow).await;
+        waiting.push(tokio::spawn(async move {
+            tenant.write(unembedded(0..80)).await
+        }));
+    }
+    until("the slow embedder was never asked", || {
+        asked.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let healthy = embedding_tenant(&node, "healthy", &answering).await;
+    let taken = healthy.write(unembedded(0..10)).await;
+    assert!(
+        !matches!(taken, Err(NodeError::Full { .. })),
+        "refused for another's wait: {taken:?}"
+    );
+    for write in waiting {
+        write.abort();
+    }
+}
+
+/// What waits is given up with a write that fails to be embedded.
+#[tokio::test]
+async fn a_write_that_fails_to_be_embedded_waits_no_more() {
+    let (failing, _) = endpoint(Some(
+        "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    ))
+    .await;
+    let node = node_with(|settings| settings.unflushed_bytes = Some(200 * 1024));
+    let acme = embedding_tenant(&node, "acme", &failing).await;
+    // Past the whole of what may wait: kept, it would refuse the next.
+    for from in [0, 1000] {
+        let failed = acme.write(unembedded(from..from + 160)).await;
+        assert!(
+            failed.is_err() && !matches!(failed, Err(NodeError::Full { .. })),
+            "{failed:?}"
+        );
+    }
+}
+
+/// What waits is given up with a caller that stops waiting.
+#[tokio::test]
+async fn a_write_whose_caller_has_gone_waits_no_more() {
+    let (slow, asked) = endpoint(None).await;
+    let node = node_with(|settings| settings.unflushed_bytes = Some(200 * 1024));
+    let acme = embedding_tenant(&node, "acme", &slow).await;
+    let gone = tokio::spawn({
+        let acme = acme.clone();
+        async move { acme.write(unembedded(0..160)).await }
+    });
+    until("the embedder was never asked", || {
+        asked.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    gone.abort();
+    let _ = gone.await;
+    // Waits in its turn, and is not refused.
+    let next =
+        tokio::time::timeout(Duration::from_secs(1), acme.write(unembedded(1000..1160))).await;
+    assert!(next.is_err(), "{next:?}");
 }
