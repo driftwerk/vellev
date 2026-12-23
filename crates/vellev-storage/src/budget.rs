@@ -209,10 +209,8 @@ struct Walked {
 #[derive(Debug)]
 struct Found {
     path: PathBuf,
-    len: u64,
     modified: SystemTime,
     inode: (u64, u64),
-    links: u64,
 }
 
 #[cfg(unix)]
@@ -258,10 +256,8 @@ fn walk(dir: &Path, skip: Option<&Path>) -> Walked {
             if is_cache_entry(&path) && !kept {
                 walked.entries.push(Found {
                     path,
-                    len: meta.len(),
                     modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                     inode,
-                    links,
                 });
             }
         }
@@ -633,7 +629,9 @@ pub(crate) fn locks_work_in(dir: &Path) -> std::result::Result<(), String> {
             Ok(()) => return Err("locks are given and do not hold".to_string()),
             Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
         }
-        drop(one);
+        // Unlocked, not closed: a process forked meanwhile holds a copy of
+        // the descriptor, and the lock with it, until it execs.
+        one.unlock().map_err(|e| e.to_string())?;
         other
             .try_lock_shared()
             .map_err(|e| format!("a shared lock is refused: {e}"))?;

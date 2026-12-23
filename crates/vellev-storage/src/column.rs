@@ -66,20 +66,15 @@ pub(crate) struct Hold {
 /// its disk until the last column goes.
 static HELD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// How many bytes of files mapped as columns are held in this process.
-#[cfg(test)]
-pub(crate) fn held_bytes() -> u64 {
-    HELD_BYTES.load(Ordering::SeqCst)
-}
-
 /// The files mapped as columns in this process, each once however many
 /// columns are on it or names it has: its device and inode, and its length.
 /// The cache's budget counts those whose names are no longer in its folder
 /// (a file replaced or evicted while mapped still takes its disk), where
 /// the folder's walk cannot see them (DW-986).
-static HELD_INODES: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<(u64, u64), (u64, usize, PathBuf)>>,
-> = std::sync::LazyLock::new(Default::default);
+type Held = HashMap<(u64, u64), (u64, usize, PathBuf)>;
+
+static HELD_INODES: std::sync::LazyLock<std::sync::Mutex<Held>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Those of them mapped under `dir`, with the names they were mapped by.
 pub(crate) fn held_inodes_under(dir: &Path) -> Vec<((u64, u64), u64)> {
