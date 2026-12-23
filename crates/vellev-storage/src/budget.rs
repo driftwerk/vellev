@@ -1297,19 +1297,33 @@ mod tests {
     }
 
     /// Entries read through `get` are read as much as those read by `local`.
+    /// (Whole files, as a hit is a checked one: bytes that are no frame are
+    /// dropped as damaged by a `get` and put again.)
     #[tokio::test]
     async fn an_entry_read_by_get_is_read_as_much_as_one_read_by_local() {
         let dir = tempfile::tempdir().unwrap();
-        let cached = cached_in(dir.path(), 5_000);
+        let size = frame(40).len() as u64;
+        let cached = cached_in(dir.path(), size * 5 + 10);
         for key in ["a", "b", "c", "d"] {
-            cached.put(key, file_of(1_000)).await.unwrap();
+            cached
+                .put(&format!("{key}.vectors"), frame(40))
+                .await
+                .unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(cached.get("a").await.unwrap().len(), 1_000);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cached.get("a.vectors").await.unwrap();
+        assert_eq!(cached.cache_stats().unwrap().writes_skipped, 0);
         for key in ["e", "f"] {
-            cached.put(key, file_of(1_000)).await.unwrap();
+            cached
+                .put(&format!("{key}.vectors"), frame(40))
+                .await
+                .unwrap();
         }
-        assert!(there(dir.path(), "a"), "read by get last, evicted first");
+        assert!(
+            there(dir.path(), "a.vectors"),
+            "read by get last, evicted first"
+        );
+        assert!(!there(dir.path(), "b.vectors") && !there(dir.path(), "c.vectors"));
     }
 
     #[test]
