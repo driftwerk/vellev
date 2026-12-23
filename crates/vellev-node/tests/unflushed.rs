@@ -500,6 +500,8 @@ async fn at_the_line_a_failing_tenant_holding_all_that_is_held_stops_only_itself
     let (broken, other) = (tenant(&node, "broken").await, tenant(&node, "other").await);
     store.fail(&["broken"]);
     measure.0.store(1_500_000, Ordering::SeqCst);
+    // A reading is taken as current for a little while.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     written(&broken, 0..10).await;
     until("no flush ever failed", || node.flushing().failed > 0).await;
     assert!(!offered(&broken, 10..20).await);
