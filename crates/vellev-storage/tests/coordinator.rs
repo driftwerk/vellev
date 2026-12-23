@@ -6486,6 +6486,36 @@ async fn a_commit_answered_after_a_call_given_up_as_it_began_is_committed() {
     assert_eq!(read, Some(made), "answered as committed, and not");
 }
 
+/// sqlx itself must leave no transaction open behind a `BEGIN` it was
+/// dropped waiting on (0.9.1 on, launchbadge/sqlx#4394): so here on a pool
+/// with no check on release, which would hide it by closing the connection.
+#[tokio::test]
+async fn a_begin_given_up_while_unanswered_is_rolled_back() {
+    let Some(pg) = Pg::connect_beside(1).await else {
+        return;
+    };
+    let (options, hold, caught) = holding_begin(pg.options()).await;
+    let one = pool(options, 1).await;
+    let backend = "SELECT pg_backend_pid()";
+    let before: i32 = sqlx::query_scalar(backend).fetch_one(&one).await.unwrap();
+
+    hold.send_replace(true);
+    let given_up = tokio::time::timeout(Duration::from_secs(2), one.begin()).await;
+    assert!(given_up.is_err(), "begun though held: {given_up:?}");
+    assert!(caught.load(Ordering::SeqCst), "given up before it began");
+    hold.send_replace(false);
+
+    // A statement sent alone starts its own transaction as it starts, so
+    // the two times differ only inside one begun before.
+    let (after, alone): (i32, bool) =
+        sqlx::query_as("SELECT pg_backend_pid(), now() = statement_timestamp()")
+            .fetch_one(&one)
+            .await
+            .unwrap();
+    assert_eq!(after, before, "another connection, which shows nothing");
+    assert!(alone, "handed out inside the transaction given up");
+}
+
 /// Whatever leaves a connection inside a transaction, the pool must not
 /// hand it out again. Here by a `BEGIN` sqlx does not count, as it does not
 /// count one it was dropped waiting on.
