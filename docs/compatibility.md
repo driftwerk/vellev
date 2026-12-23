@@ -340,6 +340,46 @@ carry, unless what the new field says can be told for the older link
 too. A test pins the encoding of link version 1 byte for byte, so a
 field added without a new version fails it.
 
+### Link version 2 (DW-1031): a gap
+
+A link of version 2 declares a **gap**: `gap: {after}`, in its header,
+says that the positions after `after` and before the link's own were
+committed and lost. It is written for the link that starts a run of
+shipping again after a partition was put back from what was shipped
+where its primary files were lost (the commits between the last one
+shipped and the restore's checkpoint have no files left to ship), and for
+no other. It is the version-2 header's one added field.
+
+- **Version 1 is untouched.** A link that declares no gap is written as
+  version 1, byte for byte as before: the field is left out of the
+  header, and the version bytes are 1. Nothing already stored is
+  rewritten, and the fixtures of version 1 are read and written back by
+  this release as they were. A release that reads only version 1 reads
+  every link written but those that declare a gap, and refuses one of
+  version 2 as `UnsupportedVersion`: it is not read as damage, and nothing
+  is restored across it.
+- **A version says what the header holds.** A link of version 2 with no
+  gap, and a link of version 1 that carries one, are corrupt. A gap is
+  declared only by a link with no commit before it (`before` none), over
+  at least one position (`after` at least two below the link's own
+  position); anything else is corrupt.
+- **Nothing is replayed across a gap.** A restore walks down from its
+  target by `before`, and stops at the start it needs. A link that
+  declares a gap has nothing before it, so a walk that would go on below
+  it is refused (`chain::Broken::CrossesGap`), and a restore to such a
+  point is refused as `NotShipped`, saying which positions were lost. A
+  point at or after the link's checkpoint, and every point before the
+  gap, are restored as they were.
+- **Comparing two links of one commit.** A gap is a difference between
+  two links at one position only where both say one: a commit shipped
+  without one by a node that read version 1 and shipped again with one by
+  a node that took the tenant over is one commit, and two links that
+  declare other gaps are a fork.
+- **Rollout.** Written only while every node registered speaks protocol 3
+  (see "Between nodes"). A release that reads only version 1 refuses a
+  link of version 2 wherever it meets one, as an error and never as a
+  restore across it.
+
 Its tests carry fixtures of every link version under
 `crates/vellev-storage/tests/fixtures/link-N`, which a test reads and
 writes back byte for byte. The fixtures of a released version are never
@@ -493,6 +533,14 @@ registers the protocol it speaks.
 A release whose requests may hold something the previous one does not
 understand raises the protocol and sends such a request on only once
 every node registered speaks it.
+
+Protocol 3 (DW-1031): a node reads links of version 2 (see "Links"), and
+writes one only for a run of shipping that starts again after commits that
+were lost, which it does only while every node registered speaks 3: while
+one that speaks less is registered, shipping is paused, as it is for 2.
+Nothing else changes with it, but that a restore is not made while a node
+of a lower protocol has been heard from within a lease, as for 2: finish a
+deploy that adds 3 before asking for a restore.
 
 Protocol 2 (DW-672): a restore is counted by the coordinator, in the
 commit that makes it, so that a collection's identity changes with it. A

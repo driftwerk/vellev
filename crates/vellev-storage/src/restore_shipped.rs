@@ -269,10 +269,33 @@ async fn assembled(
         .map(|(position, link)| (*position, link.header.clone()))
         .collect();
     let needed = chain::needed(&headers, target, manifest.as_ref()).map_err(|broken| {
-        StorageError::corrupt(
-            &timeline.link(target),
-            format!("its history is broken: {broken:?}"),
-        )
+        match broken {
+            // Not damage: the positions below it were committed, and are in
+            // no link, and nothing is replayed across them.
+            chain::Broken::CrossesGap { position, after } => {
+                let lost = headers
+                    .get(&position)
+                    .and_then(|header| header.gap)
+                    .and_then(|gap| gap.lost(position));
+                StorageError::NotShipped {
+                    reason: format!(
+                        "position {} cannot be restored from the history shipped: it rests on \
+                         what came before position {}, after {}, and {} was committed and lost",
+                        target.0,
+                        position.0,
+                        after.0,
+                        lost.map_or("what lies between".to_string(), |(first, last)| format!(
+                            "positions {} to {}",
+                            first.0, last.0
+                        ))
+                    ),
+                }
+            }
+            broken => StorageError::corrupt(
+                &timeline.link(target),
+                format!("its history is broken: {broken:?}"),
+            ),
+        }
     })?;
 
     let mut kept: HashMap<String, Kept> = HashMap::new();

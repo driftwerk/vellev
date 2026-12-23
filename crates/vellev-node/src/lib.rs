@@ -66,7 +66,13 @@ pub use reading::{Freshness, Reader, Sighting};
 /// made while one runs (see `NodeError::OlderNode`); the protocol is what
 /// a node announces anew each time it does, which a rollback to the
 /// release before restores to 1 as at the first.
-pub const PROTOCOL: u16 = 2;
+///
+/// 3: a node reads links of version 2, which declare commits that were
+/// lost (DW-1031), and writes them. Shipping is paused while a node that
+/// speaks less is registered, so that no link is written that a node
+/// registered cannot read. The restore that needs it is asked for no
+/// sooner than before: a node of 2 counts its restores as one of 3 does.
+pub const PROTOCOL: u16 = 3;
 
 /// A key nothing is kept under, asked for to tell that object storage
 /// answers: that it is missing is the answer.

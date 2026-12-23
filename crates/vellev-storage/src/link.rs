@@ -45,8 +45,16 @@ use crate::blobs::Layout;
 use crate::coordinator::{ClusterId, Generation, Incarnation, Lineage, LogPosition, PartitionKey};
 use crate::{Result, StorageError};
 
-/// The newest form of link this release reads and writes.
-pub const LINK_VERSION: u16 = 1;
+/// The newest form of link this release reads.
+///
+/// Version 1 is every link before a gap could be declared; version 2 adds
+/// [`Header::gap`], and is written only for a link that declares one
+/// (DW-1031): a link that declares none is written as version 1, byte for
+/// byte as it always was. See docs/compatibility.md, "Links".
+pub const LINK_VERSION: u16 = 2;
+
+/// The first link version, and the one written for a link with no gap.
+const FIRST_VERSION: u16 = 1;
 
 /// The most a link with its frame inline may be, whatever its store
 /// creates.
@@ -94,6 +102,30 @@ pub struct Before {
     pub sum: Sum,
 }
 
+/// Commits that were made and lost, declared by the link that starts a run
+/// again after them (DW-1031): the partition's files were lost with its
+/// store, and it was put back from what was shipped, which reached only
+/// as far as `after`. The positions after `after`, up to the one before the
+/// link's own, were committed and are in no link; they are not a point to
+/// restore to, and nothing is replayed across them.
+///
+/// Only a base link, which has no commit before it, may declare one, and
+/// only over at least one position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gap {
+    /// The newest position shipped before the gap.
+    pub after: LogPosition,
+}
+
+impl Gap {
+    /// The positions lost before a link at `position` that declares it:
+    /// the first and the last, none if there are none.
+    pub fn lost(&self, position: LogPosition) -> Option<(LogPosition, LogPosition)> {
+        let (first, last) = (self.after.0.checked_add(1)?, position.0.checked_sub(1)?);
+        (first <= last).then_some((LogPosition(first), LogPosition(last)))
+    }
+}
+
 /// A checkpoint file a manifest needs: a segment, its index or its
 /// vectors file, by its key in the primary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +167,11 @@ pub struct Header {
     /// A manifest's checkpoint files; none for a log.
     pub files: Vec<Needed>,
     pub body: Body,
+    /// The commits lost before this one, if it declares any: a link of
+    /// version 2. Left out of the encoding when none, so that a link
+    /// without one is the bytes it was before there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<Gap>,
 }
 
 impl Header {
@@ -160,6 +197,7 @@ impl Header {
             before,
             files,
             body: _,
+            gap,
         } = self;
         [
             ("tenant", *tenant == other.tenant),
@@ -176,6 +214,14 @@ impl Header {
             ("size", *size == other.size),
             ("before", *before == other.before),
             ("files", *files == other.files),
+            // A link of version 1 cannot say what a link of version 2
+            // does of the same commit, which a node that took the tenant
+            // over may have shipped again: the gap is a difference only
+            // where both say one.
+            (
+                "gap",
+                gap.is_none() || other.gap.is_none() || *gap == other.gap,
+            ),
         ]
         .into_iter()
         .filter(|(_, same)| !same)
@@ -185,6 +231,15 @@ impl Header {
 
     fn encoded(&self) -> Vec<u8> {
         rmp_serde::to_vec_named(self).expect("a header is strings, numbers and lists of them")
+    }
+
+    /// The version of link this header is written as: the first, unless it
+    /// declares a gap, which only the second can say.
+    pub fn version(&self) -> u16 {
+        match self.gap {
+            Some(_) => 2,
+            None => FIRST_VERSION,
+        }
     }
 }
 
@@ -323,7 +378,7 @@ pub fn encode(header: &Header, frame: Option<&[u8]>) -> Result<Bytes> {
     let length = u32::try_from(encoded.len()).map_err(|_| refused("its header is too large"))?;
     let mut link = Vec::with_capacity(PREAMBLE + encoded.len() + frame.len());
     link.extend_from_slice(&MAGIC);
-    link.extend_from_slice(&LINK_VERSION.to_le_bytes());
+    link.extend_from_slice(&header.version().to_le_bytes());
     link.extend_from_slice(&length.to_le_bytes());
     let mut crc = crc32fast::Hasher::new();
     crc.update(&link[MAGIC.len()..]);
@@ -345,6 +400,12 @@ pub fn encode(header: &Header, frame: Option<&[u8]>) -> Result<Bytes> {
 /// into a later version is refused as `UnsupportedVersion`, one this
 /// release does not read, rather than as corrupt.
 pub fn decode(key: &str, bytes: &[u8]) -> Result<Link> {
+    decode_as(LINK_VERSION, key, bytes)
+}
+
+/// As [`decode`], by a release that reads links up to version `reads`: how
+/// a node of the release before reads what this one wrote.
+pub fn decode_as(reads: u16, key: &str, bytes: &[u8]) -> Result<Link> {
     let corrupt = |reason: String| StorageError::corrupt(key, reason);
     let Some(preamble) = bytes.get(..PREAMBLE) else {
         return Err(corrupt("shorter than a link's preamble".into()));
@@ -356,11 +417,11 @@ pub fn decode(key: &str, bytes: &[u8]) -> Result<Link> {
     if version == 0 {
         return Err(corrupt("link version zero".into()));
     }
-    if version > LINK_VERSION {
+    if version > reads {
         return Err(StorageError::UnsupportedVersion {
             key: key.to_string(),
             found: version,
-            supported: LINK_VERSION,
+            supported: reads,
         });
     }
     let length = u32::from_le_bytes(preamble[6..10].try_into().expect("four bytes")) as usize;
@@ -382,6 +443,14 @@ pub fn decode(key: &str, bytes: &[u8]) -> Result<Link> {
         Body::Spilled if rest.is_empty() => None,
         Body::Spilled => return Err(corrupt("bytes follow a spilled link's header".into())),
     };
+    // What a version says is what the header holds: a gap is declared by a
+    // version 2 link and by no other.
+    if header.version() != version {
+        return Err(corrupt(format!(
+            "it is a version {version} link, and its header is of version {}",
+            header.version()
+        )));
+    }
     trusted(&header).map_err(corrupt)?;
     if Timeline::of(&header).link(header.position) != key {
         return Err(corrupt(format!(
@@ -423,6 +492,17 @@ fn trusted(header: &Header) -> std::result::Result<(), String> {
             return Err(format!(
                 "it says the commit before it is at position {}",
                 before.position.0
+            ));
+        }
+    }
+    if let Some(gap) = &header.gap {
+        if header.before.is_some() {
+            return Err("it declares a gap, and names a commit before it".into());
+        }
+        if gap.lost(header.position).is_none() {
+            return Err(format!(
+                "it declares a gap after position {}, which loses none before {}",
+                gap.after.0, header.position.0
             ));
         }
     }
@@ -486,6 +566,7 @@ mod tests {
             }),
             files: Vec::new(),
             body: Body::Inline,
+            gap: None,
         }
     }
 
@@ -761,10 +842,15 @@ mod tests {
     /// The link of `header` with its preamble's CRC made right again, so
     /// that only what was changed in it is wrong.
     fn framed(header: &Header, frame: Option<&[u8]>) -> Vec<u8> {
+        framed_as(header.version(), header, frame)
+    }
+
+    /// As [`framed`], saying it is of `version` whatever the header holds.
+    fn framed_as(version: u16, header: &Header, frame: Option<&[u8]>) -> Vec<u8> {
         let body = rmp_serde::to_vec_named(header).unwrap();
         let mut link = Vec::new();
         link.extend_from_slice(&MAGIC);
-        link.extend_from_slice(&LINK_VERSION.to_le_bytes());
+        link.extend_from_slice(&version.to_le_bytes());
         link.extend_from_slice(&(body.len() as u32).to_le_bytes());
         let mut crc = crc32fast::Hasher::new();
         crc.update(&link[4..10]);
@@ -839,6 +925,161 @@ mod tests {
             "{:?}",
             read(&newer)
         );
+    }
+
+    /// A base link at position 9, spilled, that declares positions 5 to 8
+    /// lost: nothing was shipped after 4.
+    fn gapped() -> Header {
+        Header {
+            position: LogPosition(7),
+            before: None,
+            gap: Some(Gap {
+                after: LogPosition(3),
+            }),
+            ..header(&frame(7))
+        }
+    }
+
+    #[test]
+    fn a_link_that_declares_no_gap_is_version_1_byte_for_byte_and_one_that_does_is_version_2() {
+        let frame = frame(7);
+        let plain = header(&frame);
+        assert_eq!(plain.version(), 1);
+        let link = encode(&plain, Some(&frame)).unwrap();
+        assert_eq!(link[4..6], 1u16.to_le_bytes());
+        // The header has no field for it: what is stored is what it was.
+        let encoded = rmp_serde::to_vec_named(&plain).unwrap();
+        assert!(!encoded.windows(3).any(|window| window == b"gap"));
+
+        let gapped = Header {
+            sum: Sum::of(&frame),
+            size: frame.len() as u64,
+            ..gapped()
+        };
+        assert_eq!(gapped.version(), 2);
+        let link = encode(&gapped, Some(&frame)).unwrap();
+        assert_eq!(link[4..6], 2u16.to_le_bytes());
+        assert_eq!(read(&link).unwrap().header, gapped);
+    }
+
+    #[test]
+    fn a_release_that_reads_up_to_version_1_reads_version_1_and_refuses_version_2() {
+        let frame = frame(7);
+        let key = Timeline::of(&header(&frame)).link(LogPosition(7));
+        let plain = encode(&header(&frame), Some(&frame)).unwrap();
+        let gapped = Header {
+            sum: Sum::of(&frame),
+            size: frame.len() as u64,
+            ..gapped()
+        };
+        let newer = encode(&gapped, Some(&frame)).unwrap();
+        // The release before reads what it always read.
+        assert_eq!(
+            decode_as(1, &key, &plain).unwrap(),
+            decode(&key, &plain).unwrap()
+        );
+        // And refuses what it does not read, as one it does not read, not
+        // as one that is damaged.
+        let refused = decode_as(1, &key, &newer);
+        assert!(
+            matches!(
+                refused,
+                Err(StorageError::UnsupportedVersion {
+                    found: 2,
+                    supported: 1,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        // This release reads both.
+        assert!(decode(&key, &plain).is_ok() && decode(&key, &newer).is_ok());
+    }
+
+    #[test]
+    fn a_gap_is_declared_by_a_version_2_link_and_by_no_other() {
+        let frame = frame(7);
+        let gapped = Header {
+            sum: Sum::of(&frame),
+            size: frame.len() as u64,
+            ..gapped()
+        };
+        assert!(read(&framed(&gapped, Some(&frame))).is_ok());
+        corrupt(
+            read(&framed_as(1, &gapped, Some(&frame))),
+            "a gap in a link of version 1",
+        );
+        corrupt(
+            read(&framed_as(2, &header(&frame), Some(&frame))),
+            "a link of version 2 that declares none",
+        );
+    }
+
+    #[test]
+    fn a_gap_is_declared_only_by_a_base_and_only_over_positions_that_are_lost() {
+        let frame = frame(7);
+        let base = |gap: Gap, before: Option<Before>| Header {
+            sum: Sum::of(&frame),
+            size: frame.len() as u64,
+            before,
+            gap: Some(gap),
+            ..gapped()
+        };
+        let after = |position| Gap {
+            after: LogPosition(position),
+        };
+        // Positions 4 to 6 are lost before 7: the link is read, and says so.
+        let read_back = read(&framed(&base(after(3), None), Some(&frame))).unwrap();
+        let lost = read_back.header.gap.unwrap().lost(LogPosition(7));
+        assert_eq!(lost, Some((LogPosition(4), LogPosition(6))));
+        // One position, and none: nothing is lost where the commit before
+        // is the one just before, and a gap cannot go the wrong way.
+        assert_eq!(
+            read(&framed(&base(after(5), None), Some(&frame)))
+                .unwrap()
+                .header
+                .gap
+                .unwrap()
+                .lost(LogPosition(7)),
+            Some((LogPosition(6), LogPosition(6)))
+        );
+        for none in [6, 7, 100, u64::MAX] {
+            corrupt(
+                read(&framed(&base(after(none), None), Some(&frame))),
+                "a gap that loses nothing",
+            );
+        }
+        // A link that follows a commit has no gap before it.
+        let before = Some(Before {
+            position: LogPosition(6),
+            sum: Sum::of(b"the frame at six"),
+        });
+        corrupt(
+            read(&framed(&base(after(3), before), Some(&frame))),
+            "a gap, and a commit before",
+        );
+    }
+
+    #[test]
+    fn a_gap_is_a_difference_between_two_links_only_where_both_say_one() {
+        let frame = frame(7);
+        let none = Header {
+            before: None,
+            ..header(&frame)
+        };
+        let gap = |after| Header {
+            gap: Some(Gap {
+                after: LogPosition(after),
+            }),
+            ..none.clone()
+        };
+        // A commit shipped at version 1 and shipped again at version 2, by
+        // a node that took the tenant over, is one commit.
+        assert!(none.differs(&gap(3)).is_empty());
+        assert!(gap(3).differs(&none).is_empty());
+        assert!(gap(3).differs(&gap(3)).is_empty());
+        // Two that say where the gap is, and say another, are a fork.
+        assert_eq!(gap(3).differs(&gap(4)), ["gap"]);
     }
 
     #[test]

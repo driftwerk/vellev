@@ -32,6 +32,11 @@
 //! end above it, nor miss the checkpoint; and the logs it walks below the
 //! checkpoint must be the ones the checkpoint replays, key by key.
 //!
+//! A link that declares a gap (`gap`) has nothing before it because the
+//! positions between what was shipped and it were committed and lost. The
+//! walk never goes below it, to a start or to the first commit: that would
+//! replay across what is not there, and is refused as [`Broken::CrossesGap`].
+//!
 //! `before: None` is a commit with nothing before it in its incarnation.
 //! The walk takes it as an end only where it may be one: at the start,
 //! or, with no checkpoint, as a log at position 1. Whether a chain's
@@ -81,6 +86,14 @@ pub enum Broken {
     /// just before: a log is committed at the position after the head it
     /// was made on, and is loaded only so. Only a checkpoint may skip.
     LogSkips { position: LogPosition },
+    /// The walk would go on below the link at `position`, which has no
+    /// commit before it because positions before it were lost: it declares
+    /// that nothing was shipped after `after` (DW-1031). Nothing is
+    /// replayed across a gap.
+    CrossesGap {
+        position: LogPosition,
+        after: LogPosition,
+    },
     /// The checkpoint's link lists other files than its manifest names.
     OtherFiles { checkpoint: LogPosition },
     /// The walk passed below `start` from the link at `position`.
@@ -201,6 +214,12 @@ fn walk(
             break;
         }
         let Some(before) = &header.before else {
+            if let Some(gap) = &header.gap {
+                return Err(Broken::CrossesGap {
+                    position,
+                    after: gap.after,
+                });
+            }
             return Err(match start {
                 Some(start) => Broken::BeginsAbove { position, start },
                 // With no checkpoint at or below the target, every link
@@ -360,6 +379,7 @@ mod tests {
                 Head::Manifest => files(position),
             },
             body: Body::Inline,
+            gap: None,
         }
     }
 
@@ -541,6 +561,84 @@ mod tests {
         let links = chain([log(4, Some(3)), checkpoint(5, Some(4)), log(6, Some(5))]);
         let got = needed(&links, LogPosition(6), Some(&manifest(5, &[4]))).unwrap();
         assert_eq!(got, restorable(Some(5), &[4, 5, 6]));
+    }
+
+    /// `header`, which has nothing before it, declaring that nothing was
+    /// shipped after `after`.
+    fn after_a_gap(header: Header, after: u64) -> Header {
+        Header {
+            before: None,
+            gap: Some(crate::link::Gap {
+                after: LogPosition(after),
+            }),
+            ..header
+        }
+    }
+
+    #[test]
+    fn a_restore_from_a_base_that_declares_a_gap_starts_there_and_the_history_before_it_is_as_it_was(
+    ) {
+        // A run shipped to 5; positions 6 to 8 were lost; the restore's
+        // checkpoint at 9 started another.
+        let mut links = logs(2);
+        links.extend([checkpoint(3, Some(2)), log(4, Some(3)), log(5, Some(4))]);
+        links.extend([
+            after_a_gap(checkpoint(9, None), 5),
+            log(10, Some(9)),
+            log(11, Some(10)),
+        ]);
+        let links = chain(links);
+        assert_eq!(
+            needed(&links, LogPosition(11), Some(&manifest(9, &[]))),
+            Ok(restorable(Some(9), &[9, 10, 11]))
+        );
+        assert_eq!(
+            needed(&links, LogPosition(9), Some(&manifest(9, &[]))),
+            Ok(restorable(Some(9), &[9]))
+        );
+        assert_eq!(
+            needed(&links, LogPosition(5), Some(&manifest(3, &[]))),
+            Ok(restorable(Some(3), &[3, 4, 5]))
+        );
+    }
+
+    #[test]
+    fn nothing_is_replayed_across_a_gap() {
+        // The second run began at a log, 8, and 6 and 7 were lost: its
+        // checkpoint at 10 replays 8 and 9.
+        let mut links = logs(2);
+        links.extend([checkpoint(3, Some(2)), log(4, Some(3)), log(5, Some(4))]);
+        links.extend([
+            after_a_gap(log(8, None), 5),
+            log(9, Some(8)),
+            checkpoint(10, Some(9)),
+        ]);
+        let links = chain(links);
+        assert_eq!(
+            needed(&links, LogPosition(10), Some(&manifest(10, &[8, 9]))),
+            Ok(restorable(Some(10), &[8, 9, 10]))
+        );
+        // 8 and 9 rest on the checkpoint at 3, and what lay between is
+        // lost: the walk would pass over it.
+        for target in [8, 9] {
+            assert_eq!(
+                needed(&links, LogPosition(target), Some(&manifest(3, &[]))),
+                Err(Broken::CrossesGap {
+                    position: LogPosition(8),
+                    after: LogPosition(5)
+                }),
+                "target {target}"
+            );
+        }
+        // And with no checkpoint, the first commit is not reached across it.
+        let links = chain([log(1, None), after_a_gap(log(4, None), 1), log(5, Some(4))]);
+        assert_eq!(
+            needed(&links, LogPosition(5), None),
+            Err(Broken::CrossesGap {
+                position: LogPosition(4),
+                after: LogPosition(1)
+            })
+        );
     }
 
     #[test]
