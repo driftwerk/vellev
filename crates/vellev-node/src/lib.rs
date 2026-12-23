@@ -2148,6 +2148,11 @@ pub(crate) struct WriterOpening {
     /// Told by the task that announced the opening as it ends, and closed
     /// should that task end with nothing said, which reads as failed.
     outcome: Mutex<Option<watch::Receiver<Outcome>>>,
+    /// How many callers are asking for the writer now, counted and
+    /// uncounted under the node's lock: the entry of an opening that failed
+    /// goes with the last of them, so that none tries again on an entry the
+    /// node no longer lists.
+    asking: std::sync::atomic::AtomicUsize,
 }
 
 impl std::ops::Deref for WriterOpening {
@@ -3531,6 +3536,7 @@ impl Node {
             }
             let opening = open.tenants.entry(tenant.clone()).or_default().clone();
             let tell = opening.announce();
+            opening.asking.fetch_add(1, Ordering::Relaxed);
             (opening, tell)
         };
         let (inner, id, shared) = (self.0.clone(), tenant.clone(), opening.clone());
@@ -3539,7 +3545,24 @@ impl Node {
             let held = held_by_test.wait_for(|held| *held != OpeningHeld::Waiting);
             let dies = held.await.is_ok_and(|held| *held == OpeningHeld::Dies);
             assert!(!dies, "an opening's task ends, as a test asks");
-            let opened = shared.get_or_try_init(|| inner.opening(&id)).await;
+            let mut tell = tell;
+            let opened = shared
+                .get_or_try_init(|| async {
+                    // A try made after another failed is announced afresh,
+                    // so that reads wait for it too.
+                    let telling = tell.take().or_else(|| shared.announce());
+                    let opened = inner.opening(&id).await;
+                    match (&opened, telling) {
+                        // Told as this try fails, before the next begins.
+                        (Err(_), Some(telling)) => {
+                            telling.send_replace(Outcome::Failed);
+                        }
+                        // Told once the tenant is there to be read.
+                        (_, telling) => tell = telling,
+                    }
+                    opened
+                })
+                .await;
             if opened.is_ok() {
                 inner.opened().followers.remove(&id);
             }
@@ -3549,6 +3572,8 @@ impl Node {
                     Err(_) => Outcome::Failed,
                 });
             }
+            // Here, on the task that runs to its end whoever stops waiting.
+            inner.asked_for_writer(&id, &shared);
             opened.cloned()
         })
         .await
@@ -3559,16 +3584,6 @@ impl Node {
         if let Ok(tenant) = &opened {
             tenant.touch();
             self.bound();
-        }
-        if opened.is_err() {
-            let mut open = self.0.opened();
-            let unopened = open
-                .tenants
-                .get(tenant)
-                .is_some_and(|held| Arc::ptr_eq(held, &opening) && held.get().is_none());
-            if unopened {
-                open.tenants.remove(tenant);
-            }
         }
         opened
     }
@@ -3799,6 +3814,21 @@ impl Inner {
         let given = given_up.get(tenant)?;
         (given.at.elapsed() < GIVEN_UP_AGAIN_AFTER && self.embedders.lacking(embedding))
             .then(|| given.error.clone())
+    }
+
+    /// Count one caller as no longer asking for the writer of `tenant`
+    /// that `opening` is or was to be, and let go of the entry if it never
+    /// opened and no other caller is asking.
+    fn asked_for_writer(&self, tenant: &TenantId, opening: &Opening) {
+        let mut open = self.opened();
+        let last = opening.asking.fetch_sub(1, Ordering::Relaxed) == 1;
+        let unopened = open
+            .tenants
+            .get(tenant)
+            .is_some_and(|held| Arc::ptr_eq(held, opening) && held.get().is_none());
+        if last && unopened {
+            open.tenants.remove(tenant);
+        }
     }
 
     fn opened(&self) -> std::sync::MutexGuard<'_, Open> {
