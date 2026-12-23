@@ -6,12 +6,12 @@
 //! gives, and a future while it is [`Account::of`]'s. Buffers other threads
 //! make, which this one only frees, are dropped [`unbooked`].
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 /// How many counts an account is split among, a thread to one, so that the
@@ -26,6 +26,8 @@ struct Count(AtomicIsize);
 #[derive(Debug)]
 pub struct Account {
     counts: [Count; COUNTS],
+    /// What other threads are making for it, not yet in hand.
+    pending: AtomicIsize,
 }
 
 thread_local! {
@@ -49,6 +51,7 @@ impl Account {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             counts: std::array::from_fn(|_| Count::default()),
+            pending: AtomicIsize::new(0),
         })
     }
 
@@ -59,6 +62,13 @@ impl Account {
         counts.map(|count| count.0.load(Ordering::Relaxed)).sum()
     }
 
+    /// The bytes another thread is filling a buffer with for this account,
+    /// not yet part of [`Self::held`]: no more than the rule of what it
+    /// holds has any use for.
+    pub fn pending(&self) -> isize {
+        self.pending.load(Ordering::Relaxed)
+    }
+
     /// Have this thread work for the account until what is given back goes.
     pub fn enter(self: &Arc<Self>) -> Entered {
         Entered::of(Some(self.clone()))
@@ -66,8 +76,13 @@ impl Account {
 
     /// `future`, every poll and its drop booked to the account.
     pub fn of<F: Future>(self: &Arc<Self>, future: F) -> Accounted<F> {
+        // Its own place on the heap is the account's too: an open's is large.
+        let future = {
+            let _entered = self.enter();
+            Box::pin(future)
+        };
         Accounted {
-            future: ManuallyDrop::new(Box::pin(future)),
+            future: ManuallyDrop::new(future),
             account: self.clone(),
         }
     }
@@ -103,10 +118,126 @@ pub fn booking() -> bool {
     !CURRENT.with(Cell::get).is_null()
 }
 
+/// Have `bytes` pending on the account this thread works for while `filled`.
+pub(crate) async fn pending<T>(bytes: usize, filled: impl Future<Output = T>) -> T {
+    struct Pending(Option<Arc<Account>>, isize);
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            if let Some(account) = &self.0 {
+                account.pending.fetch_sub(self.1, Ordering::Relaxed);
+            }
+        }
+    }
+    let pending = Pending(current(), bytes as isize);
+    if let Some(account) = &pending.0 {
+        account.pending.fetch_add(pending.1, Ordering::Relaxed);
+    }
+    filled.await
+}
+
 /// Run `f` booking nothing.
 pub fn unbooked<T>(f: impl FnOnce() -> T) -> T {
     let _nothing = Entered::of(None);
     f()
+}
+
+/// `work`, booked on whichever thread runs it as this one books now: what it
+/// captures is let go within that.
+pub(crate) fn carried<T>(work: impl FnOnce() -> T + Send + 'static) -> impl FnOnce() -> T + Send {
+    let account = current();
+    move || {
+        let _entered = account.as_ref().map(Account::enter);
+        work()
+    }
+}
+
+/// How many pools are kept for the next opens once their own have ended.
+const POOLS_KEPT: usize = 4;
+
+/// How many pools there are to keep, lent or not.
+static KEPT: AtomicUsize = AtomicUsize::new(0);
+
+/// Pools no open holds.
+static POOLS: Mutex<Vec<rayon::ThreadPool>> = Mutex::new(Vec::new());
+
+thread_local! {
+    // What a lent pool's thread has entered, for as long as it is lent.
+    static LENT_TO: RefCell<Option<Entered>> = const { RefCell::new(None) };
+}
+
+/// The threads an open's parallel work runs on: its alone while it holds
+/// them, where it has an account, so that no thread takes up another open's
+/// work and books it wrong; otherwise those the caller is on.
+///
+/// A pool is lent rather than made and ended for each open: a thread that
+/// exits leaves memory behind it (an epoch's garbage, a couple of KiB),
+/// which no account can be told of.
+pub(crate) struct Threads(Option<Lent>);
+
+struct Lent {
+    pool: rayon::ThreadPool,
+    /// Whether it outlasts the open it is lent to.
+    kept: bool,
+}
+
+impl Threads {
+    pub(crate) fn of_the_current_account(threads: usize) -> Result<Self, String> {
+        let Some(account) = current() else {
+            return Ok(Self(None));
+        };
+        let kept = unbooked(|| {
+            let mut pools = POOLS.lock().expect("kept pools lock");
+            let at = pools
+                .iter()
+                .position(|pool| pool.current_num_threads() == threads);
+            at.map(|at| pools.swap_remove(at))
+        });
+        let lent = match kept {
+            Some(pool) => Lent { pool, kept: true },
+            None => {
+                let make = || {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .thread_name(|_| "vellev-open".to_string())
+                        .build()
+                        .map_err(|error| error.to_string())
+                };
+                let kept = KEPT
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |kept| {
+                        (kept < POOLS_KEPT).then_some(kept + 1)
+                    })
+                    .is_ok();
+                // One that outlasts the open is no open's to hold; one that
+                // ends with it is that open's.
+                let pool = if kept { unbooked(make) } else { make() };
+                if pool.is_err() && kept {
+                    KEPT.fetch_sub(1, Ordering::Relaxed);
+                }
+                Lent { pool: pool?, kept }
+            }
+        };
+        lent.pool.broadcast(|_| LENT_TO.set(Some(account.enter())));
+        Ok(Self(Some(lent)))
+    }
+
+    pub(crate) fn run<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        match &self.0 {
+            Some(lent) => lent.pool.install(work),
+            None => work(),
+        }
+    }
+}
+
+impl Drop for Threads {
+    fn drop(&mut self) {
+        let Some(Lent { pool, kept }) = self.0.take() else {
+            return;
+        };
+        pool.broadcast(|_| LENT_TO.set(None));
+        if kept {
+            unbooked(|| POOLS.lock().expect("kept pools lock").push(pool));
+        }
+    }
 }
 
 /// While held, its thread works for an account, or for none; and then for

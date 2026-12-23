@@ -1038,10 +1038,10 @@ impl Disk {
             .name("vellev-disk".into())
             .spawn({
                 let progress = progress.clone();
-                move || {
+                crate::account::carried(move || {
                     let _thread = thread;
                     let _ = done.send(step(&progress));
-                }
+                })
             })?;
         // What it must have done by each time it is looked at, to be no
         // slower than a quarter of what the disk gives, shared between as
@@ -1114,10 +1114,10 @@ impl Disk {
         });
         let spawned = std::thread::Builder::new()
             .name("vellev-disk".into())
-            .spawn(move || {
+            .spawn(crate::account::carried(move || {
                 let _stepping = stepping;
                 step();
-            });
+            }));
         if let Err(error) = spawned {
             tracing::warn!(%error, "a step on local disk is left undone");
         }
@@ -1135,10 +1135,10 @@ impl Disk {
         let (done, waited) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("vellev-disk".into())
-            .spawn(move || {
+            .spawn(crate::account::carried(move || {
                 let _thread = thread;
                 let _ = done.send(step());
-            })?;
+            }))?;
         match tokio::time::timeout(within, waited).await {
             Ok(stepped) => stepped.map_err(std::io::Error::other)?,
             Err(_) => Err(std::io::Error::new(
@@ -1417,12 +1417,24 @@ impl Reading {
             }
         }
         // A file on local disk is read in one go; any other as it arrives.
-        let mut arriving = match &found.payload {
-            GetResultPayload::Stream(_) => found.into_stream(),
-            _ => futures::stream::once(found.bytes()).boxed(),
+        let (mut arriving, filling) = match &found.payload {
+            GetResultPayload::Stream(_) => (found.into_stream(), 0),
+            _ => {
+                let asked = found.range.end - found.range.start;
+                let asked = usize::try_from(asked).unwrap_or(usize::MAX);
+                (futures::stream::once(found.bytes()).boxed(), asked)
+            }
         };
-        while let Some(piece) = arriving.try_next().await? {
+        let mut arrive = async || crate::account::pending(filling, arriving.try_next()).await;
+        while let Some(piece) = arrive().await? {
+            // Made by another thread: an open's to hold while it is here,
+            // and neither its allocation nor its free the open's to book.
+            let held = piece.len() as isize;
+            crate::account::note(held);
             self.received.extend_from_slice(&piece);
+            // Off the books first, so as never to be counted once freed.
+            crate::account::note(-held);
+            crate::account::unbooked(|| drop(piece));
         }
         Ok(())
     }

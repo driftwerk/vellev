@@ -18,6 +18,7 @@ use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use tokio::time::Instant;
 use vellev_core::{Collection, CollectionName, Embedding, ModelFault, ObjectError};
 
+use crate::account;
 use crate::backups::{Choices, Held};
 use crate::blobs::{
     is_plain, Author, Blobs, Disk, Layout, Linked, Listed, Local, Spills, Transfers,
@@ -392,9 +393,11 @@ impl Ahead {
                 let head = match partition.fetch(&key).await {
                     Ok(bytes) => {
                         let decoding = key.clone();
-                        tokio::task::spawn_blocking(move || decode_head(&decoding, &bytes))
-                            .await
-                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
+                        tokio::task::spawn_blocking(account::carried(move || {
+                            decode_head(&decoding, &bytes)
+                        }))
+                        .await
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
                     }
                     Err(error) => Err(error),
                 };
@@ -1063,7 +1066,9 @@ impl Partition {
                 let held = held.unwrap_or_else(|| self.held());
                 let mut state = self.restore(&key, manifest, held, reloading).await?;
                 state.set_epoch(committed.epoch);
-                let together = state.apply_together(&tail.logs)?;
+                let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
+                let threads = threads.map_err(StorageError::Background)?;
+                let together = threads.run(|| state.apply_together(&tail.logs))?;
                 self.replayed_together(together);
                 let replaced = self.changing(|now| std::mem::replace(now, state));
                 off_the_async_threads(move || drop(replaced));
@@ -1074,9 +1079,11 @@ impl Partition {
                 // only stored under the lock, a log at a time. A run is
                 // coded as the state is when it begins: a collection coded
                 // during it codes its rows as they are applied.
+                let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
+                let threads = threads.map_err(StorageError::Background)?;
                 for run in tail.logs.chunks(REPLAYED_TOGETHER) {
                     let prepared: Vec<state::Prepared> = self.read(|state| {
-                        let (prepared, most) = state.prepared_together(run);
+                        let (prepared, most) = threads.run(|| state.prepared_together(run));
                         self.replayed_together(state::Together {
                             tokenized_on: most,
                             coded_on: if state.coding_anything() { most } else { 0 },
@@ -1167,59 +1174,65 @@ impl Partition {
         // one of the open's own two leaves or one of the node's spare, one
         // for each slot, held until it is decoded (M6a).
         let decodes = Decodes::shared();
+        let threads = account::Threads::of_the_current_account(decodes.slots());
+        let threads = Arc::new(threads.map_err(StorageError::Background)?);
         let open = decodes.open();
         let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
-        let segment =
-            |meta: &SegmentMeta| {
-                let (decodes, own) = (decodes.clone(), &own);
-                let held = held.get(&meta.key).cloned();
-                let catalog = catalog.clone();
-                let meta = meta.clone();
-                async move {
-                    if let Some(loaded) = held {
-                        return Ok::<_, StorageError>(loaded);
+        let segment = |meta: &SegmentMeta| {
+            let (decodes, own) = (decodes.clone(), &own);
+            let held = held.get(&meta.key).cloned();
+            let catalog = catalog.clone();
+            let meta = meta.clone();
+            let threads = threads.clone();
+            async move {
+                if let Some(loaded) = held {
+                    return Ok::<_, StorageError>(loaded);
+                }
+                // Every segment's vectors are loaded at once, outside the
+                // bound on fetching ahead: a node maps them from its disk
+                // cache, and where a load fails on a slow disk, the checks
+                // under way run on and are remembered.
+                let vectors = async {
+                    match &meta.vectors {
+                        Some(key) => self.column_reloaded(key, reloading).await.map(Some),
+                        None => Ok(None),
                     }
-                    // Every segment's vectors are loaded at once, outside the
-                    // bound on fetching ahead: a node maps them from its disk
-                    // cache, and where a load fails on a slow disk, the checks
-                    // under way run on and are remembered.
-                    let vectors = async {
-                        match &meta.vectors {
-                            Some(key) => self.column_reloaded(key, reloading).await.map(Some),
-                            None => Ok(None),
-                        }
+                };
+                let files = async {
+                    let fetching = decodes
+                        .fetching(own)
+                        .await
+                        .ok_or_else(|| StorageError::Background("no leave to fetch".to_string()))?;
+                    let bytes = self.fetch(&meta.key).await?;
+                    let stored = match &meta.index {
+                        Some(index) => self.stored(index, &meta.key).await,
+                        None => Stored::default(),
                     };
-                    let files = async {
-                        let fetching = decodes.fetching(own).await.ok_or_else(|| {
-                            StorageError::Background("no leave to fetch".to_string())
-                        })?;
-                        let bytes = self.fetch(&meta.key).await?;
-                        let stored = match &meta.index {
-                            Some(index) => self.stored(index, &meta.key).await,
-                            None => Stored::default(),
-                        };
-                        Ok::<_, StorageError>((fetching, bytes, stored))
-                    };
-                    let (vectors, (fetching, bytes, stored)) = futures::try_join!(vectors, files)?;
-                    let key = meta.key.clone();
-                    let slot = decodes.slot(open).await.ok_or_else(|| {
-                        StorageError::Background("no slot to decode in".to_string())
-                    })?;
-                    let working = decodes.clone();
-                    let loaded = blocking(move || {
-                        // Held until the work ends, whoever stops waiting for it.
-                        let _slot = slot;
-                        working.held_here();
+                    Ok::<_, StorageError>((fetching, bytes, stored))
+                };
+                let (vectors, (fetching, bytes, stored)) = futures::try_join!(vectors, files)?;
+                let key = meta.key.clone();
+                let slot = decodes
+                    .slot(open)
+                    .await
+                    .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
+                let working = decodes.clone();
+                let loaded = blocking(move || {
+                    // Held until the work ends, whoever stops waiting for it.
+                    let _slot = slot;
+                    working.held_here();
+                    threads.run(move || {
                         let mut file: SegmentFile = decode(&key, Kind::Segment, &bytes)?;
                         let vectors = vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
                         Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
                     })
-                    .await?;
-                    // Held until it is decoded, unless the open ends first.
-                    drop(fetching);
-                    loaded
-                }
-            };
+                })
+                .await?;
+                // Held until it is decoded, unless the open ends first.
+                drop(fetching);
+                loaded
+            }
+        };
         let segments = match reloading {
             None => try_join_all(manifest.segments.iter().map(segment)).await?,
             Some(_) => {
@@ -1252,7 +1265,10 @@ impl Partition {
         let key = key.to_string();
         let (state, together) = blocking(move || {
             let (position, after) = (manifest.position, manifest.replay_after);
-            State::from_manifest(&key, manifest, segments)?.replayed(&key, position, after, &replay)
+            threads.run(move || {
+                State::from_manifest(&key, manifest, segments)?
+                    .replayed(&key, position, after, &replay)
+            })
         })
         .await??;
         self.replayed_together(together);
@@ -1340,7 +1356,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 /// a commit does with its writer held, which must not wait behind
 /// whatever else is being loaded or built.
 async fn at_once<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(work)
+    tokio::task::spawn_blocking(account::carried(work))
         .await
         .map_err(|error| StorageError::Background(error.to_string()))
 }

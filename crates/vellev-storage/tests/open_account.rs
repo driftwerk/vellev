@@ -45,7 +45,7 @@ fn counted(by: isize, make: impl FnOnce()) {
     // SAFETY: the watch is taken down before the account it names goes.
     if let Some(account) = unsafe { WATCHED.load(Ordering::Relaxed).as_ref() } {
         let said = account.held() + FLOOR;
-        UNDER.fetch_max(actual - said, Ordering::Relaxed);
+        UNDER.fetch_max(actual - said - account.pending(), Ordering::Relaxed);
         OVER.fetch_max(said - actual * 13 / 10 - FLOOR, Ordering::Relaxed);
         MOST.fetch_max(actual, Ordering::Relaxed);
     }
@@ -56,7 +56,9 @@ fn counted(by: isize, make: impl FnOnce()) {
 unsafe impl GlobalAlloc for Watching {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let mut at = std::ptr::null_mut();
-        counted(layout.size() as isize, || at = unsafe { System.alloc(layout) });
+        counted(layout.size() as isize, || {
+            at = unsafe { System.alloc(layout) }
+        });
         at
     }
 
@@ -117,9 +119,15 @@ async fn an_opens_account_says_what_it_holds_at_every_allocation() {
         // What earlier work sent off to be freed, freed.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
+        // What the process makes once and keeps, such as the threads an open
+        // is lent, made: it is no one open's to hold.
+        let open = Follower::open(cluster.key.clone(), cluster.blobs.clone(), &committed);
+        drop(Account::new().of(open).await.unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
         let account = Account::new();
         BEFORE.store(ACTUAL.load(Ordering::Relaxed), Ordering::Relaxed);
-        [&UNDER, &OVER, &MOST].map(|worst| worst.store(0, Ordering::Relaxed));
+        let _ = [&UNDER, &OVER, &MOST].map(|worst| worst.store(0, Ordering::Relaxed));
         WATCHED.store(Arc::as_ptr(&account).cast_mut(), Ordering::Relaxed);
         let open = Follower::open(cluster.key.clone(), cluster.blobs.clone(), &committed);
         let follower = account.of(open).await.unwrap();
