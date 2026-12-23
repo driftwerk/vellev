@@ -930,6 +930,21 @@ fn segment_bytes(rows: &[Row], vectors: &Column) -> usize {
     rows.iter().map(row_bytes).sum::<usize>() + vectors.resident()
 }
 
+/// How many times its plan a merge build may hold at its peak, as the
+/// reckoning's bounds have it: a cap is its allowance over this.
+pub const PLANNED_FACTOR: usize = 2;
+
+/// About what a merge is reckoned to hold for each row of 768 dimensions and
+/// a short text, gathered on disk: what a cap is told in rows by.
+pub const MERGE_ROW_BYTES: usize = 1;
+
+/// How many merge builds an `allowance` of bytes is shared among, where none
+/// is set.
+pub fn merge_builds_for(allowance: usize) -> usize {
+    let _ = allowance;
+    2
+}
+
 /// What a merge holds at its peak, reckoned by stage (node memory note,
 /// §2.1, and merge note, §7.7): what it gathers, and on top of that the
 /// most of what each stage of its build holds. Each is what the live rows of
@@ -5215,6 +5230,71 @@ mod tests {
         held(&built);
         let dead: usize = built.state.segments.iter().map(|s| s.dead.count()).sum();
         assert!(dead > 500, "{dead} rows died");
+    }
+
+    /// M3-R2: the row a node's cap is counted in comes to what a merge of
+    /// real ones is reckoned at, gathered on disk: 768 dimensions and a short
+    /// text.
+    #[test]
+    fn the_reference_row_is_what_a_merge_of_short_text_reckons_a_row() {
+        const ROWS: u128 = 20_000;
+        let mut built = Built::new(&[]);
+        let mut schema = schema("docs");
+        schema.properties = vec![Property::new("text", DataType::Text).searchable()];
+        schema.embedding.dimensions = 768;
+        built.commit(vec![Op::CreateCollection {
+            id: CollectionId(0),
+            schema: Box::new(schema),
+        }]);
+        for quarter in 0..4 {
+            let rows = (0..ROWS / 4).map(|n| {
+                let n = quarter * (ROWS / 4) + n;
+                let words: Vec<String> =
+                    (0..12).map(|at| format!("w{}", (n + at) % 2_000)).collect();
+                Op::Upsert {
+                    collection: CollectionId(0),
+                    object: Object {
+                        id: oid(n),
+                        properties: BTreeMap::from([(
+                            "text".to_string(),
+                            Value::Text(words.join(" ")),
+                        )]),
+                        vector: Some(vec![1.0; 768]),
+                    },
+                }
+            });
+            built.commit(rows.collect());
+            built.flush();
+        }
+        let whole = Merge {
+            run: 0..4,
+            keys: Vec::new(),
+        };
+        let reckoning = built
+            .state
+            .merge_reckoning(&whole, CLUSTERED_ABOVE, Some(0));
+        let row = reckoning.peak() as f64 / ROWS as f64;
+        let off = MERGE_ROW_BYTES as f64 / row - 1.0;
+        assert!(off.abs() <= 0.3, "{MERGE_ROW_BYTES} a row, reckoned {row}");
+    }
+
+    /// M3-R2: unset, the count of merge builds is the largest whose cap holds
+    /// twice `CLUSTERED_ABOVE` reference rows, and at least one.
+    #[test]
+    fn an_allowance_derives_as_many_builds_as_each_hold_a_clustered_merge() {
+        // What one build's allowance must be: its rows, twice over, as the
+        // plan's factor has it.
+        let one = 2 * CLUSTERED_ABOVE * MERGE_ROW_BYTES * PLANNED_FACTOR;
+        for (allowance, builds) in [
+            (0, 1),
+            (one - 1, 1),
+            (one, 1),
+            (2 * one - 1, 1),
+            (2 * one, 2),
+            (7 * one + 1, 7),
+        ] {
+            assert_eq!(merge_builds_for(allowance), builds, "{allowance}");
+        }
     }
 
     /// A run of tombstones alone is what they take, when anything older is
