@@ -2561,6 +2561,7 @@ async fn a_partition_of_another_incarnation_is_left_alone() {
 
 /// A store that serves each file once and refuses it after, for the keys
 /// containing `of`.
+#[derive(Debug)]
 struct ReadOnce {
     inner: Arc<dyn Blobs>,
     of: &'static str,
