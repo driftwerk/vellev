@@ -150,7 +150,9 @@ impl Published {
     /// As [`Self::changing`], for applying a commit, which changes the
     /// memtable and which rows are live, never the segments: what it holds
     /// and what waits for a flush are worked out afresh, and the segments'
-    /// counts and probes kept as they were.
+    /// counts and probes kept as they were. So is the count of full
+    /// segments, which deaths can lower: it is as of the last change of
+    /// segments, as weighing each at every commit would be too dear.
     pub(crate) fn applying<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state.write().expect("partition lock");
         let changed = f(&mut state);
@@ -163,7 +165,10 @@ impl Published {
         };
         debug_assert_eq!(
             *figures,
-            state.figures(),
+            Figures {
+                full_unclustered: figures.full_unclustered,
+                ..state.figures()
+            },
             "applying a commit changed what only a change of segments may"
         );
         changed
