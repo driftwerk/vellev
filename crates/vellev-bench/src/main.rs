@@ -115,6 +115,10 @@ struct Args {
     /// results.json.
     #[arg(long)]
     stage_b: bool,
+    /// Writers going while stage B's bursts are asked; 0 is the other half
+    /// of the A/B, the same bursts with no writes.
+    #[arg(long, default_value_t = 1)]
+    stage_b_writers: usize,
 }
 
 fn shell(command: &str) -> String {
@@ -374,7 +378,14 @@ async fn vellev(
             true => {
                 sampler.phase("stage_b");
                 let report =
-                    vellev_bench::stageb::run(&engine, queries, args.bursts, plan.reps).await?;
+                    vellev_bench::stageb::run(
+                    &engine,
+                    queries,
+                    args.bursts,
+                    plan.reps,
+                    args.stage_b_writers,
+                )
+                .await?;
                 let table = vellev_bench::stageb::markdown(&report);
                 std::fs::write(args.out.join("stageb.md"), &table)?;
                 println!("{table}");

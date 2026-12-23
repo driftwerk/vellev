@@ -45,19 +45,27 @@ const PRIME_WITHIN: Duration = Duration::from_secs(120);
 /// scrape, a failed burst or a timeout must not leave it writing.
 struct Writing {
     stop: Arc<AtomicBool>,
-    abort: tokio::task::AbortHandle,
+    aborts: Vec<tokio::task::AbortHandle>,
 }
 
 impl Drop for Writing {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.abort.abort();
+        self.aborts.iter().for_each(|abort| abort.abort());
     }
 }
 
 /// How long the writer is given to finish once told to stop: a write the
 /// node turns away is tried again after up to 30 s, so longer than that.
 const STOP_WITHIN: Duration = Duration::from_secs(90);
+
+/// The least the writers must have put in over a phase that lasted
+/// `lasted`: a tenth of their own pace, or better. A phase in which writes
+/// all but stopped is not one with writes going on. With no writer, none.
+pub fn writes_floor(lasted: Duration, writers: usize) -> u64 {
+    let batches = (lasted.as_secs_f64() / (WRITE_EVERY.as_secs_f64() * 10.0)).floor() as u64;
+    batches * WRITE_BATCH as u64 * writers as u64
+}
 
 /// A histogram as `(upper edge in seconds, cumulative count)`, the edges
 /// rising and the last `+Inf`.
@@ -215,8 +223,10 @@ pub struct Report {
     pub rows: Vec<StageRow>,
     /// Requests the node counted in the phase.
     pub requests: u64,
-    /// Objects the writer put during the phase.
+    /// Objects the writers put during the phase.
     pub written: u64,
+    /// How many writers there were: none is the other half of the A/B.
+    pub writers: usize,
     /// The burst's own p99 at the client, with the harness in it, beside.
     pub client_p99_ms: crate::run::Repeated,
     pub refused: u64,
@@ -309,11 +319,20 @@ pub fn table(phase: &BTreeMap<String, Buckets>, refused: u64) -> Vec<StageRow> {
 
 pub fn markdown(report: &Report) -> String {
     let mut out = String::from("## Stage B: the stages' p99 at the target's conditions\n\n");
+    let writing = match report.writers {
+        0 => "no writer".to_string(),
+        1 => format!(
+            "1 writer putting {WRITE_BATCH} objects every {} ms",
+            WRITE_EVERY.as_millis()
+        ),
+        many => format!(
+            "{many} writers putting {WRITE_BATCH} objects every {} ms",
+            WRITE_EVERY.as_millis()
+        ),
+    };
     out.push_str(&format!(
-        "Bursts of {BURST}, a broad filter, a tenant key, a writer putting {WRITE_BATCH} objects every {} ms; {} requests counted, {} objects written meanwhile. A p99 is the bucket it falls in: held only if all of it is at or under the target, over only if all of it is at or over, otherwise unresolved.\n\n",
-        WRITE_EVERY.as_millis(),
-        report.requests,
-        report.written,
+        "Bursts of {BURST}, a broad filter, a tenant key, {writing}; {} requests counted, {} objects written meanwhile. A p99 is the bucket it falls in: held only if all of it is at or under the target, over only if all of it is at or over, otherwise unresolved.\n\n",
+        report.requests, report.written,
     ));
     out.push_str("| stage | target ms | p99 falls in (ms) | | n |\n|---|---|---|---|---|\n");
     for row in &report.rows {
@@ -347,7 +366,13 @@ pub fn markdown(report: &Report) -> String {
 
 /// Asks the bursts with a tenant's key while one writer puts objects in,
 /// and reports the stages of just those.
-pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -> Result<Report> {
+pub async fn run(
+    admin: &Vellev,
+    queries: &[Query],
+    count: usize,
+    reps: usize,
+    writers: usize,
+) -> Result<Report> {
     ensure!(
         !queries.is_empty() && count > 0 && reps > 0,
         "nothing to ask"
@@ -367,45 +392,52 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
     .wrap_err("the warm-up bursts")?;
     let stop = Arc::new(AtomicBool::new(false));
     let written = Arc::new(AtomicU64::new(0));
-    let writer = {
-        let (tenant, stop, written) = (tenant.clone(), stop.clone(), written.clone());
-        let queries = queries.to_vec();
-        tokio::spawn(async move {
-            let mut next = 0u64;
-            while !stop.load(Ordering::Relaxed) {
-                let rows: Vec<Row> = (0..WRITE_BATCH as u64)
-                    .map(|n| {
-                        let query = &queries[((next + n) as usize) % queries.len()];
-                        Row {
-                            id: FIRST_ID + next + n,
-                            text: query.text.clone(),
-                            bucket: 0,
-                            owner: query.owner,
-                            deleted: false,
-                            vector: query.vector.clone(),
-                        }
-                    })
-                    .collect();
-                crate::engine::Engine::load(tenant.as_ref(), &rows).await?;
-                next += WRITE_BATCH as u64;
-                written.fetch_add(WRITE_BATCH as u64, Ordering::Relaxed);
-                tokio::time::sleep(WRITE_EVERY).await;
-            }
-            eyre::Ok(())
+    let writers_spawned: Vec<_> = (0..writers as u64)
+        .map(|which| {
+            let (tenant, stop, written) = (tenant.clone(), stop.clone(), written.clone());
+            let queries = queries.to_vec();
+            tokio::spawn(async move {
+                let mut next = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let rows: Vec<Row> = (0..WRITE_BATCH as u64)
+                        .map(|n| {
+                            let query = &queries[((next + n) as usize) % queries.len()];
+                            Row {
+                                // Each writer's ids are its own.
+                                id: FIRST_ID + (which << 32) + next + n,
+                                text: query.text.clone(),
+                                bucket: 0,
+                                owner: query.owner,
+                                deleted: false,
+                                vector: query.vector.clone(),
+                            }
+                        })
+                        .collect();
+                    crate::engine::Engine::load(tenant.as_ref(), &rows).await?;
+                    next += WRITE_BATCH as u64;
+                    written.fetch_add(WRITE_BATCH as u64, Ordering::Relaxed);
+                    tokio::time::sleep(WRITE_EVERY).await;
+                }
+                eyre::Ok(())
+            })
         })
-    };
+        .collect();
     // Whatever way this ends from here on, the writer is stopped.
     let _writing = Writing {
         stop: stop.clone(),
-        abort: writer.abort_handle(),
+        aborts: writers_spawned.iter().map(|w| w.abort_handle()).collect(),
     };
-    // The phase begins once the writer has put its first batch in: from
-    // then writes go on under every burst, however short the bursts are.
+    // The phase begins once every writer has put a batch in (the first
+    // batch of all of them is `writers` batches): from then writes go on
+    // under every burst, however short the bursts are.
+    let first = (writers * WRITE_BATCH) as u64;
     let waiting = std::time::Instant::now();
-    while written.load(Ordering::Relaxed) == 0 && !writer.is_finished() {
+    while written.load(Ordering::Relaxed) < first
+        && !writers_spawned.iter().any(|w| w.is_finished())
+    {
         ensure!(
             waiting.elapsed() <= PRIME_WITHIN,
-            "the writer had put nothing in within {PRIME_WITHIN:?}"
+            "the writers had put nothing in within {PRIME_WITHIN:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -428,14 +460,17 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
     // finishes putting in after.
     let written_by_end = written.load(Ordering::Relaxed);
     stop.store(true, Ordering::Relaxed);
-    let wrote = match tokio::time::timeout(STOP_WITHIN, writer).await {
-        Ok(joined) => joined
-            .wrap_err("the writer panicked")
-            .and_then(|done| done.wrap_err("the writer")),
-        Err(_) => Err(eyre::eyre!(
-            "the writer did not stop within {STOP_WITHIN:?} of being told to"
-        )),
-    };
+    let wrote =
+        match tokio::time::timeout(STOP_WITHIN, futures::future::join_all(writers_spawned)).await {
+            Ok(joined) => joined.into_iter().try_for_each(|joined| {
+                joined
+                    .wrap_err("a writer panicked")
+                    .and_then(|done| done.wrap_err("a writer"))
+            }),
+            Err(_) => Err(eyre::eyre!(
+                "the writers did not stop within {STOP_WITHIN:?} of being told to"
+            )),
+        };
     // The bursts' error first, and the writer's beside it.
     let asked = match (asked, wrote) {
         (Ok(asked), Ok(())) => asked,
@@ -454,13 +489,10 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
         })
         .collect();
     let written = written_by_end - written_before;
-    // At a tenth of the writer's own pace or better: a phase in which writes
-    // all but stopped is not one with writes going on.
-    let least = (lasted.as_secs_f64() / (WRITE_EVERY.as_secs_f64() * 10.0)).floor() as u64
-        * WRITE_BATCH as u64;
+    let least = writes_floor(lasted, writers);
     ensure!(
-        written >= least.max(1),
-        "the writer put {written} objects in while the bursts were asked over {lasted:?}, under a tenth of its pace ({least}): the numbers are not those of a node taking writes"
+        written >= least && (writers == 0 || written > 0),
+        "the writers put {written} objects in while the bursts were asked over {lasted:?}, under a tenth of their pace ({least}): the numbers are not those of a node taking writes"
     );
     let requests = phase.get("request").map_or(0.0, total) as u64;
     ensure!(
@@ -472,6 +504,7 @@ pub async fn run(admin: &Vellev, queries: &[Query], count: usize, reps: usize) -
         rows: table(&phase, asked.refused),
         requests,
         written,
+        writers,
         client_p99_ms: asked.p99_ms,
         refused: asked.refused,
     })
@@ -684,6 +717,37 @@ mod tests {
     }
 
     #[test]
+    fn the_least_a_phase_must_have_written_is_a_tenth_of_the_writers_pace_and_nothing_with_none() {
+        // A writer puts 8 objects every 50 ms (and the request's time): a
+        // tenth of that is 8 objects a 0.5 s.
+        assert_eq!(writes_floor(Duration::from_secs(1), 1), 16);
+        assert_eq!(writes_floor(Duration::from_millis(499), 1), 0);
+        assert_eq!(writes_floor(Duration::from_secs(1), 2), 32);
+        // No writer, no writes to ask for: the run without writes is the
+        // other half of the A/B.
+        assert_eq!(writes_floor(Duration::from_secs(60), 0), 0);
+    }
+
+    #[test]
+    fn the_table_says_how_many_writers_there_were() {
+        let report = |writers| Report {
+            rows: vec![],
+            requests: 10,
+            written: 0,
+            writers,
+            client_p99_ms: crate::run::Repeated::of(&[1.0]),
+            refused: 0,
+        };
+        assert!(markdown(&report(1)).contains("1 writer putting 8 objects every 50 ms"));
+        assert!(markdown(&report(2)).contains("2 writers putting 8 objects every 50 ms"));
+        assert!(
+            markdown(&report(0)).contains("no writer"),
+            "{}",
+            markdown(&report(0))
+        );
+    }
+
+    #[test]
     fn the_table_says_what_each_row_is() {
         let report = Report {
             rows: vec![
@@ -706,6 +770,7 @@ mod tests {
             ],
             requests: 1000,
             written: 640,
+            writers: 1,
             client_p99_ms: crate::run::Repeated::of(&[30.0]),
             refused: 0,
         };

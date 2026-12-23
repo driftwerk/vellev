@@ -38,6 +38,10 @@ on:
         description: Section 6's stage B, on a synthetic 14,000 x 768 fixture after vellev's ordinary run (the target's conditions; no published fixture, no Weaviate, the 1M benchmark skipped)
         type: boolean
         default: false
+      stage_b_writers:
+        description: Writers going while stage B's bursts are asked (1 by default; 0 is the same bursts with no writes, the other half of the A/B)
+        type: number
+        default: 1
       local_threads:
         description: Diagnosis, for F5's A/B, never a published run - the threads the node's local model runs on at most (VELLEV_LOCAL_THREADS); the node's default when blank
         type: number
@@ -176,7 +180,7 @@ jobs:
             --fixture "$RUNNER_TEMP/fixture" --truth "$RUNNER_TEMP/fixture/truth/truth.jsonl" \
             --rows 14000 --out "$RUNNER_TEMP/results" --data "$RUNNER_TEMP/engines" \
             --vellev-image vellev:bench --weaviate-image "$WEAVIATE_IMAGE" --postgres-image "$POSTGRES_IMAGE" \
-            --reps 3 --only vellev --stage-b --bursts 50 2>&1 | tee "$RUNNER_TEMP/run.log"
+            --reps 3 --only vellev --stage-b --stage-b-writers "${{ inputs.stage_b_writers }}" --bursts 50 2>&1 | tee "$RUNNER_TEMP/run.log"
       - if: always()
         run: cat "$RUNNER_TEMP/results/stageb.md" >> "$GITHUB_STEP_SUMMARY" || true
       - if: always()
