@@ -1517,6 +1517,16 @@ port never serves metrics. Unset, no metrics are served.
   turn, and waiting for one, now.
 - `vellev_unauthenticated_requests_total`, `vellev_unknown_key_requests_total`:
   requests with no key, and with a key that is nobody's (see the audit log).
+- `vellev_store_errors_total{operation,kind}`: requests to the object store
+  that failed, each try of one counted. `operation` is `get`, `put`,
+  `head`, `list`, `delete` or `abort`; `kind` is `timeout` (no answer in
+  time), `missing` (the file was not there, often an expected answer) or
+  `other`. Alert on `timeout` and `other`.
+- `vellev_coordinator_errors_total{operation,kind}`: requests to the
+  coordinator's database that failed in the database or the connection
+  (a fenced lease or a refused commit is an answer, and is not counted).
+  `operation` is `acquire`, `renew`, `release`, `commit`, `read` or
+  `other`, which is every other call; `kind` is `timeout` or `other`.
 - `vellev_cache_bytes`, `vellev_cache_entries`: the finished files in the
   cache directory (`VELLEV_CACHE_DIR`), not those part written nor a
   merge's spills, a file with two names once, found by walking it every

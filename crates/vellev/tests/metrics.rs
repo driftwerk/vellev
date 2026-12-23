@@ -1352,6 +1352,42 @@ async fn a_cache_directory_that_cannot_be_read_is_not_reported_as_an_empty_one()
     assert!(!text.contains("vellev_cache_entries"), "{text}");
 }
 
+#[tokio::test]
+async fn every_way_the_store_and_the_coordinator_can_fail_has_a_series_from_the_start() {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    let series = |family: &str| {
+        text.lines()
+            .filter(|line| line.starts_with(&format!("{family}{{")))
+            .count()
+    };
+    // Six operations, three and two ways of failing: no more, whatever the
+    // node has done, so that the family's size does not grow with its use.
+    assert_eq!(series("vellev_store_errors_total"), 6 * 3, "{text}");
+    assert_eq!(series("vellev_coordinator_errors_total"), 6 * 2, "{text}");
+    for (operation, kind) in [("get", "timeout"), ("put", "missing"), ("delete", "other")] {
+        assert!(
+            sample(
+                &text,
+                "vellev_store_errors_total",
+                &[("operation", operation), ("kind", kind)]
+            )
+            .is_some(),
+            "{text}"
+        );
+    }
+    assert!(
+        sample(
+            &text,
+            "vellev_coordinator_errors_total",
+            &[("operation", "commit"), ("kind", "timeout")]
+        )
+        .is_some(),
+        "{text}"
+    );
+    served.stop().await;
+}
+
 /// DW-692: a run of continuous backup that stalls is counted, by why, so
 /// that a corrupt checkpoint file is seen without reading logs.
 #[tokio::test]
