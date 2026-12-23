@@ -995,6 +995,39 @@ async fn a_merge_keeps_its_tenant_from_its_plan_at_every_stage_of_its_build() {
     }
 }
 
+/// A hold lost between a request's look at it and its merge registering
+/// where a stop finds it, the lease still this node's: the merge is not made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_is_not_made_on_a_hold_lost_as_it_is_asked_for() {
+    let node = node(|settings| {
+        // Flushed only as the test asks.
+        settings.flush_rows = 1_000;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    node.create_tenant(&tenant("lost")).await.unwrap();
+    let held = node.tenant(&tenant("lost")).await.unwrap();
+    held.write(vec![notes()]).await.unwrap();
+    for flush in 0..4 {
+        let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+        held.write(batch).await.unwrap();
+        held.flush().await.unwrap();
+    }
+    let segments = || held.read(|state| state.segments().count());
+    let before = segments();
+    assert!(before > 1, "nothing to merge");
+    let gate = held.hold_merges_as_asked();
+    let request = tokio::spawn({
+        let held = held.clone();
+        async move { held.compact(Duration::from_secs(60 * 60)).await }
+    });
+    within(30, "the merge was never asked for", gate.reached.notified()).await;
+    held.lose_hold();
+    gate.release.notify_one();
+    let answered = within(30, "the request never ended", request).await;
+    assert_eq!(segments(), before, "merged on a lost hold");
+    assert!(answered.unwrap().is_err(), "a lost hold was not told");
+}
+
 /// Tenant `name`, its maintenance merging it, that merge held past loading
 /// back what it built, where a stop no longer ends it. The tenant is not
 /// held after.
