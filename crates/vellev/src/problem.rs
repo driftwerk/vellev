@@ -291,6 +291,7 @@ impl From<NodeError> for ApiError {
             | NodeError::Stopped
             | NodeError::Busy
             | NodeError::Lost(_)
+            | NodeError::MergeStopped(_)
             | NodeError::ClaimLost(_)
             | NodeError::Behind(_) => Self::unavailable(error.to_string()),
             NodeError::Settings(_) => Self::new(Code::Internal, error.to_string()),

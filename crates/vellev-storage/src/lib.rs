@@ -56,8 +56,8 @@ pub use mutation::{
     Batch, Condition, Mutation, Outcome, Receipt, Unembedded, Vectorize, Weight, DELETED_AT_MOST,
 };
 pub use partition::{
-    BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergesEnded, Observer, Partition,
-    RestoreFrom, StoppedPlanned, Writer, GATHERED_AT_ONCE,
+    BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergeOutcome, MergesEnded, Observer,
+    Partition, RestoreFrom, StoppedPlanned, Writer, GATHERED_AT_ONCE,
 };
 pub use published::{off_the_runtime, FreesHeld};
 pub use search::{Hit, Query, DEFAULT_OVERSAMPLE};

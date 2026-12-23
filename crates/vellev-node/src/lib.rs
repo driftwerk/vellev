@@ -27,8 +27,8 @@ use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION, LEFT_OUT_FORMAT
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
 use vellev_storage::{
     merge_builds_for, Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds,
-    MergesEnded, Merging, Mutation, Receipt, State, Stop, StorageError, Transfers, Unembedded,
-    Vectorize, Writer, CLUSTERED_ABOVE, MERGE_BUILDS, MERGE_ROW_BYTES, PLANNED_FACTOR,
+    MergeOutcome, MergesEnded, Merging, Mutation, Receipt, State, Stop, StorageError, Transfers,
+    Unembedded, Vectorize, Writer, CLUSTERED_ABOVE, MERGE_BUILDS, MERGE_ROW_BYTES, PLANNED_FACTOR,
 };
 
 mod backing;
@@ -312,9 +312,11 @@ pub struct Settings {
     /// nothing needs any more is cleaned up. The machine's, unless told
     /// otherwise.
     pub clock: Arc<dyn Clock>,
-    /// How often the node looks for tenants due a backup, the first time
-    /// at a moment of its own within as long, so that nodes started
-    /// together look at different times.
+    /// The most that goes between looks for tenants due a backup. It looks
+    /// more often where tenants are backed up more often: see
+    /// [`Settings::looked_for_every`], which is what the node goes by. The
+    /// first look is at a moment of its own within as long, so that nodes
+    /// started together look at different times.
     pub backups_looked_for_every: Duration,
     /// How often the node looks for removed tenants to purge, and for
     /// those purged lately to look over again.
@@ -422,7 +424,23 @@ impl Served {
     }
 }
 
+/// The least that goes between looks for tenants due a backup, however
+/// often tenants are backed up.
+const LOOKED_FOR_AT_LEAST: Duration = Duration::from_secs(30);
+
 impl Settings {
+    /// How often the node looks for tenants due a backup: a tenth of how
+    /// often tenants are backed up, so that one is made no more than about
+    /// a tenth late; at least 30 seconds, and at most
+    /// [`Settings::backups_looked_for_every`], 10 minutes unless set. A
+    /// backup every 15 minutes is looked for every 90 seconds, and one a
+    /// day as it always was, every 10 minutes.
+    pub fn looked_for_every(&self) -> Duration {
+        (self.backup_every / 10)
+            .max(LOOKED_FOR_AT_LEAST)
+            .min(self.backups_looked_for_every)
+    }
+
     pub fn new(node: NodeId) -> Self {
         Self {
             node,
@@ -665,6 +683,10 @@ pub enum NodeError {
     Full { tenant: TenantId, wait: Duration },
     #[error("this node's hold on tenant {0} was lost; ask again")]
     Lost(TenantId),
+    /// A merge asked for was stopped before it was made, as at the
+    /// memory line, with the tenant still held: nothing was merged by it.
+    #[error("a merge of tenant {0} was stopped before it was made; ask again")]
+    MergeStopped(TenantId),
     #[error("this node has not caught up with tenant {0} as far as asked")]
     Behind(TenantId),
     #[error("the point asked for is past anything committed to tenant {0}")]
@@ -1555,7 +1577,8 @@ impl Tenant {
     /// the files nothing needs any more, as [`Writer::clean`] with `grace`,
     /// which deletes so many at once, until one finds fewer than that.
     /// Refused with [`StorageError::Closed`] once the hold on the tenant is
-    /// lost.
+    /// lost, and with [`NodeError::MergeStopped`], with nothing cleaned up,
+    /// if a merge is stopped before it is made, as at the memory line.
     ///
     /// `grace` is taken as it is given, and nothing here checks it. A node
     /// looking after its tenants gives the tenant's restore window and
@@ -1909,7 +1932,9 @@ impl TenantWork {
         }
     }
 
-    /// Merge segments until a merge finds nothing to do. Nothing waits for
+    /// Merge segments until a merge finds nothing to do. Refused with
+    /// [`NodeError::MergeStopped`] if one is stopped, or with
+    /// [`StorageError::Closed`] if the hold is lost. Nothing waits for
     /// a merge, so none gives way, flushes being on a task of their own and
     /// what is left of a round going on beside it: giving way is left for
     /// the bench to show it is not missed (node memory note, D7).
@@ -1937,8 +1962,13 @@ impl TenantWork {
                 .merge_giving_way(&|| self.hold.is_lost(), &|| false, flush_first)
                 .await
                 .map_err(|error| self.failed(error))?;
-            if merged.is_none() {
-                return self.not_lost();
+            match merged {
+                MergeOutcome::Made(_) => {}
+                MergeOutcome::Nothing => return self.not_lost(),
+                MergeOutcome::Stopped => {
+                    self.not_lost()?;
+                    return Err(NodeError::MergeStopped(self.id.clone()));
+                }
             }
         }
     }
@@ -2082,7 +2112,14 @@ impl TenantWork {
         // that disk: so it comes all the same, and the failure is the
         // round's once it has. One that was skipped for want of room found
         // nothing to fail on, and comes here as any other.
+        // A round whose merge was stopped does not count as made, with a
+        // merge due still.
+        let stopped = matches!(merged, Err(NodeError::MergeStopped(_)));
         if self.writer.is_closed() {
+            // Not made, and no failure to warn of.
+            if stopped {
+                return Ok(None);
+            }
             merged?;
             return Ok(Some(0));
         }
@@ -2090,9 +2127,20 @@ impl TenantWork {
         // pass to keep the tenant past it, and does not count as made; so
         // does one whose merge was refused. A merge that failed is cleaned
         // up after all the same, as that may free the disk it failed on.
-        let spared = merged.is_ok() && self.writer.merges_spared();
+        let spared = (merged.is_ok() || stopped) && self.writer.merges_spared();
         if spared || self.writer.merges_refused() != refused {
-            merged?;
+            if !stopped {
+                merged?;
+            }
+            return Ok(None);
+        }
+        // A stopped one cleans up and passes over the rows only if overdue,
+        // as the stop may be for memory; never doing so would leave a tenant
+        // whose merges are all stopped uncleaned for good.
+        if stopped {
+            if self.cleaned_unless(grace, &|| true).await?.is_some() {
+                self.rows_passed().await;
+            }
             return Ok(None);
         }
         // The round ends here if cleaning up was left for a later round:

@@ -8,16 +8,18 @@ use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use futures::future::join_all;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use vellev_core::{NodeId, Partition, RequestId, TenantId};
 use vellev_storage::coordinator::{
-    Acquired, Adoption, Bounded, Cleaned, Commit, Committed, Coordinator, CoordinatorError, Era,
-    Generation, Identity, Incarnation, Lease, Lineage, LogPosition, ManifestRef, ManualClock,
-    MemoryCoordinator, PartitionKey, Point, PostgresCoordinator, Prior, PurgeClaim, Purges,
-    Removed, Restore, RestorePoint, Restored, ShipBase, Shipping, Stale, TenantKey, Unshipped,
-    Versions, MAX_BACKUP_HOLD, MAX_RESTORE_WINDOW, MAX_TTL, RESTORES_KEPT_FOR,
+    reread_tls_files, Acquired, Adoption, Bounded, Cleaned, Commit, Committed, Coordinator,
+    CoordinatorError, Era, Generation, Identity, Incarnation, Lease, Lineage, LogPosition,
+    ManifestRef, ManualClock, MemoryCoordinator, PartitionKey, Point, PostgresCoordinator, Prior,
+    PurgeClaim, Purges, Removed, Restore, RestorePoint, Restored, ShipBase, Shipping, Stale,
+    TenantKey, Unshipped, Versions, MAX_BACKUP_HOLD, MAX_RESTORE_WINDOW, MAX_TTL,
+    RESTORES_KEPT_FOR,
 };
 
 const TTL: Duration = Duration::from_secs(30);
@@ -4185,7 +4187,7 @@ async fn sweep_scratch_databases(admin: &sqlx::PgPool) {
         for name in scratch_databases_left_behind(admin).await {
             // Not forced: one in use after all is left to whoever uses it.
             let drop = format!("DROP DATABASE IF EXISTS {name}");
-            if let Err(error) = sqlx::query(&drop).execute(admin).await {
+            if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(drop)).execute(admin).await {
                 eprintln!("could not drop the scratch database {name}: {error}");
             }
         }
@@ -4226,7 +4228,7 @@ impl ScratchDatabase {
         let name = format!("{SCRATCH_NAMED}{made}_{}", uuid::Uuid::new_v4().simple());
         let creating = pool(admin.clone(), 1).await;
         sweep_scratch_databases(&creating).await;
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&creating)
             .await
             .unwrap();
@@ -4251,10 +4253,12 @@ impl Drop for ScratchDatabase {
                 .expect("a runtime to drop the database with");
             runtime.block_on(async {
                 let admin = sqlx::PgPool::connect_with(admin).await?;
-                sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-                    .execute(&admin)
-                    .await
-                    .map(|_| ())
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                )))
+                .execute(&admin)
+                .await
+                .map(|_| ())
             })
         })
         .join();
@@ -5224,7 +5228,7 @@ fn a_shipping_write_changed_under_it_too_often_may_be_asked_again() {
 async fn row_held(
     pool: &sqlx::PgPool,
     key: &PartitionKey,
-    sql: &str,
+    sql: impl sqlx::SqlSafeStr,
 ) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut held = pool.begin().await.unwrap();
     sqlx::query(sql)
@@ -5292,10 +5296,10 @@ async fn committing(
     let mut open = row_held(
         pool,
         key,
-        &format!(
+        sqlx::AssertSqlSafe(format!(
             "UPDATE vellev.partitions SET log_position = {position}, manifest = '{head}'
              WHERE tenant = $1 AND partition = $2"
-        ),
+        )),
     )
     .await;
     sqlx::query(
@@ -5654,11 +5658,13 @@ async fn postgres_shipping_rolls_forward_over_the_release_before() {
             "UPDATE vellev.partitions SET ship_cap = NULL",
         ),
     ] {
-        let refused = sqlx::query(&format!("{sql} WHERE tenant = $1 AND partition = $2"))
-            .bind(before.tenant.as_str())
-            .bind(i64::from(before.partition.0))
-            .execute(&pg.pool)
-            .await;
+        let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{sql} WHERE tenant = $1 AND partition = $2"
+        )))
+        .bind(before.tenant.as_str())
+        .bind(i64::from(before.partition.0))
+        .execute(&pg.pool)
+        .await;
         assert!(refused.is_err(), "{wrong} is refused: {refused:?}");
     }
     let below =
@@ -5946,7 +5952,10 @@ async fn postgres_a_scratch_database_left_behind_is_dropped_and_one_in_use_is_no
     let (left, used) = (named("left"), named("used"));
     for name in [&left, &used] {
         let make = format!("CREATE DATABASE {name}");
-        sqlx::query(&make).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(make))
+            .execute(&admin)
+            .await
+            .unwrap();
     }
     let using = pool(options.clone().database(&used), 1).await;
     sqlx::query("SELECT 1").execute(&using).await.unwrap();
@@ -5958,7 +5967,10 @@ async fn postgres_a_scratch_database_left_behind_is_dropped_and_one_in_use_is_no
     using.close().await;
     for name in [&left, &used] {
         let drop = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
-        sqlx::query(&drop).execute(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(drop))
+            .execute(&admin)
+            .await
+            .unwrap();
     }
 }
 
@@ -6486,9 +6498,40 @@ async fn a_commit_answered_after_a_call_given_up_as_it_began_is_committed() {
     assert_eq!(read, Some(made), "answered as committed, and not");
 }
 
+/// sqlx itself must leave no transaction open behind a `BEGIN` it was
+/// dropped waiting on (0.9.1 on, launchbadge/sqlx#4394): so here on a pool
+/// with no check on release, which would hide it by closing the connection.
+#[tokio::test]
+async fn a_begin_given_up_while_unanswered_is_rolled_back() {
+    let Some(pg) = Pg::connect_beside(1).await else {
+        return;
+    };
+    let (options, hold, caught) = holding_begin(pg.options()).await;
+    let one = pool(options, 1).await;
+    let backend = "SELECT pg_backend_pid()";
+    let before: i32 = sqlx::query_scalar(backend).fetch_one(&one).await.unwrap();
+
+    hold.send_replace(true);
+    let given_up = tokio::time::timeout(Duration::from_secs(2), one.begin()).await;
+    assert!(given_up.is_err(), "begun though held: {given_up:?}");
+    assert!(caught.load(Ordering::SeqCst), "given up before it began");
+    hold.send_replace(false);
+
+    // A statement sent alone by the simple protocol starts its own
+    // transaction as it starts, so the two times differ only inside one begun
+    // before.
+    let row = sqlx::raw_sql("SELECT pg_backend_pid(), now() = statement_timestamp()")
+        .fetch_one(&one)
+        .await
+        .unwrap();
+    let (after, alone): (i32, bool) = (row.get(0), row.get(1));
+    assert_eq!(after, before, "another connection, which shows nothing");
+    assert!(alone, "handed out inside the transaction given up");
+}
+
 /// Whatever leaves a connection inside a transaction, the pool must not
-/// hand it out again. Here by a `BEGIN` sqlx does not count, as it does not
-/// count one it was dropped waiting on.
+/// hand it out again. Here by a `BEGIN` sent as SQL, which sqlx does not
+/// count.
 #[tokio::test]
 async fn a_connection_let_go_inside_a_transaction_is_not_handed_out_again() {
     let Some(pg) = Pg::connect_beside(1).await else {
@@ -6527,6 +6570,87 @@ async fn a_connection_let_go_inside_a_transaction_is_not_handed_out_again() {
         let after: i32 = sqlx::query_scalar(backend).fetch_one(&one).await.unwrap();
         assert_ne!(after, before, "handed out again (failed: {failed})");
     }
+}
+
+/// sqlx (0.9) reads the TLS files its options name for the first connection
+/// and keeps what it made of them: a certificate renewed on disk must still
+/// be read. Here the root certificate's file is taken away, which only a
+/// connection that reads it again can see.
+#[tokio::test]
+async fn a_tls_file_changed_on_disk_is_read_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (greeted, mut greetings) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            // Asked for TLS, say yes, and see whether a handshake follows.
+            let mut asked = [0; 8];
+            near.read_exact(&mut asked).await.unwrap();
+            near.write_all(b"S").await.unwrap();
+            let mut first = [0; 1];
+            let read = near.read(&mut first).await.unwrap_or(0);
+            greeted.send(read == 1).unwrap();
+        }
+    });
+    let root = tempfile::NamedTempFile::new().unwrap();
+    let options = PgConnectOptions::new()
+        .host("127.0.0.1")
+        .port(port)
+        .ssl_mode(PgSslMode::VerifyCa)
+        .ssl_root_cert(root.path());
+    let pool = PostgresCoordinator::pool_options()
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_lazy_with(options);
+
+    assert!(pool.acquire().await.is_err());
+    assert_eq!(greetings.recv().await, Some(true), "no handshake begun");
+    root.close().unwrap();
+    reread_tls_files(&pool);
+    assert!(pool.acquire().await.is_err());
+    assert_eq!(greetings.recv().await, Some(false), "not read again");
+}
+
+/// sqlx (0.9) refuses, under SCRAM, a password SASLprep does not allow, and
+/// its error names the character it stopped at: what the node says must
+/// repeat none of it.
+#[tokio::test]
+async fn a_password_sqlx_cannot_prepare_is_refused_without_repeating_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            let mut read = vec![0; 1024];
+            // The startup message; ask for SCRAM.
+            assert!(near.read(&mut read).await.unwrap() > 0);
+            let mut ask = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0".to_vec();
+            near.write_all(&ask).await.unwrap();
+            // The client's first message, which ends with its nonce.
+            let length = near.read(&mut read).await.unwrap();
+            let first = String::from_utf8_lossy(&read[..length]).into_owned();
+            let nonce = first.rsplit_once("r=").unwrap().1;
+            let challenge = format!("r={nonce}server,s=c2FsdA==,i=4096");
+            ask = b"R".to_vec();
+            ask.extend((8 + challenge.len() as u32).to_be_bytes());
+            ask.extend(11u32.to_be_bytes());
+            ask.extend(challenge.as_bytes());
+            near.write_all(&ask).await.unwrap();
+        }
+    });
+    let url = format!("postgres://u:pw%F0%9F%94%91@127.0.0.1:{port}/db?sslmode=disable");
+    let refused = PostgresCoordinator::connect(&url, 1, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    let mut said = format!("{refused} {refused:?}");
+    let mut source = std::error::Error::source(&refused);
+    while let Some(error) = source {
+        said += &format!(" {error} {error:?}");
+        source = error.source();
+    }
+    assert!(said.contains("SASLprep"), "{said}");
+    assert!(said.contains("VELLEV_DATABASE_URL"), "{said}");
+    assert!(!said.contains('\u{1F511}'), "{said}");
 }
 
 #[tokio::test]

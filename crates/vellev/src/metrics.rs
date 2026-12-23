@@ -590,6 +590,14 @@ fn backups(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt:
             MetricType::Gauge,
         )?)?;
     }
+    if let Some(took) = report.longest_recent_pass {
+        seconds(took).encode(encoder.encode_descriptor(
+            "backup_pass_longest_recent_seconds",
+            "How long the longest pass of the node over its tenants for those due a backup took, of those in the last ten minutes: the node looks as often as every 30 seconds where tenants are backed up often, and a pass that finds nothing due takes next to no time, so this is the one to alert on being over half the time tenants are backed up at",
+            None,
+            MetricType::Gauge,
+        )?)?;
+    }
     if let Some(took) = report.longest_backup {
         seconds(took).encode(encoder.encode_descriptor(
             "backup_longest_seconds",
