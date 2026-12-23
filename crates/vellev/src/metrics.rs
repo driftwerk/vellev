@@ -519,17 +519,21 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     let let_go = node.let_go();
     let mut family = encoder.encode_descriptor(
         "tenants_let_go",
-        "Tenants, written for or copied, that sweeps let go: idle for longer than a tenant is kept unused, or for the memory budget",
+        "Tenants, written for or copied, that were let go: idle for longer than a tenant is kept unused, or for the memory budget, by a sweep; or at the hard line on measured memory",
         None,
         counter.metric_type(),
     )?;
-    for (reason, count) in [("idle", let_go.idle), ("budget", let_go.for_budget)] {
+    for (reason, count) in [
+        ("idle", let_go.idle),
+        ("budget", let_go.for_budget),
+        ("hard_line", let_go.for_hard_line),
+    ] {
         ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
     }
     let counter = ConstCounter::new(let_go.flushes_skipped);
     counter.encode(encoder.encode_descriptor(
         "let_go_flushes_skipped",
-        "Let-go flushes not made or not known to have landed: cut or not reached by the sweep's deadline, cut in the commit, or with the writer already closed. Their rows replay unless that commit landed",
+        "Let-go flushes not made or not known to have landed: cut or not reached by the sweep's deadline, cut in the commit, or with the writer already closed; and every flush not made as the hard line let a tenant go. Their rows replay unless that commit landed",
         None,
         counter.metric_type(),
     )?)?;
@@ -806,7 +810,7 @@ impl Collector for Counted {
         )?)?;
         let mut family = encoder.encode_descriptor(
             "merges_stopped",
-            "Merges stopped, or cut off with their task past where a stop ends them, each counted once, by what first stopped it: a sweep letting its tenant go (one whose merge had not planned, which includes an attempt yet to find it had nothing to do), its lease lost or its writer unable to write, its tenant dropped, or the node shutting down. Those stopped for the memory budget are counted apart, in merges_stopped_for_budget",
+            "Merges stopped, or cut off with their task past where a stop ends them, each counted once, by what first stopped it: a sweep letting its tenant go (one whose merge had not planned, which includes an attempt yet to find it had nothing to do) or the hard line on measured memory (counted as let_go, though a tenant something holds is kept), its lease lost or its writer unable to write, its tenant dropped, or the node shutting down. Those stopped for the memory budget are counted apart, in merges_stopped_for_budget",
             None,
             counter.metric_type(),
         )?;
@@ -818,6 +822,13 @@ impl Collector for Counted {
         ] {
             ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
         }
+        let counter = ConstCounter::new(merges.hard_line_stops);
+        counter.encode(encoder.encode_descriptor(
+            "hard_line_stops",
+            "Merges stopped because the measured anonymous memory was at the hard line, each once: among merges_stopped as let_go too",
+            None,
+            counter.metric_type(),
+        )?)?;
         let spills = node.spills();
         let gauge = gauge_of(spills.bytes);
         gauge.encode(encoder.encode_descriptor(

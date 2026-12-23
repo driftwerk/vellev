@@ -45,7 +45,7 @@ pub use mutation::{
 };
 pub use partition::{
     BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergesEnded, Partition, RestoreFrom,
-    Writer, GATHERED_AT_ONCE,
+    StoppedPlanned, Writer, GATHERED_AT_ONCE,
 };
 pub use published::FreesHeld;
 pub use search::{Hit, Query, DEFAULT_OVERSAMPLE};

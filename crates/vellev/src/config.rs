@@ -14,6 +14,7 @@ use vellev_core::{NodeId, TenantId};
 use vellev_embed::Embedders;
 use vellev_node::{Node, RequestBounds, Served, Settings};
 
+use crate::memory::MemoryFiles;
 use crate::server::Limits;
 use object_store::aws::AmazonS3ConfigKey;
 use object_store::{BackoffConfig, ClientConfigKey, RetryConfig};
@@ -280,6 +281,13 @@ pub struct Config {
     /// do not count, being the operating system's to page out.
     #[arg(long, env = "VELLEV_MEMORY_MB")]
     pub memory_mb: Option<usize>,
+    /// The hard memory line, as a percentage of the cgroup's `memory.max`:
+    /// while the node's anonymous memory is at or past it, merges are
+    /// stopped, the one planned last first, and its tenant is let go if
+    /// nothing is using it. 50 to 99, or 0 for no line; none either where the
+    /// cgroup has no limit.
+    #[arg(long, env = "VELLEV_MEMORY_HARD_LINE_PERCENT", default_value_t = 85, value_parser = hard_line_percent)]
+    pub memory_hard_line_percent: u8,
     /// The tenants this node serves, by id, comma separated; `*`, the
     /// default, for every one. A request for any other is refused with
     /// `not_served_here` (421), read or write, and is sent on to no other
@@ -636,11 +644,16 @@ impl Config {
             .wrap_err("opening the backup store")?
             .map(|store| Arc::new(store) as Arc<dyn Blobs>);
         let node = NodeId::reachable_at(address.trim_end_matches('/'), &host);
+        let settings = self.settings(node, backups)?;
+        match &settings.hard_line {
+            Some(line) => tracing::info!(bytes = line.at, "the hard memory line is set"),
+            None => tracing::info!("no hard memory line: it is off, or there is no memory.max"),
+        }
         Ok(Node::new(
             Arc::new(Bounded::new(Arc::new(coordinator), within)),
             blobs,
             Arc::new(embedders),
-            self.settings(node, backups)?,
+            settings,
         ))
     }
 
@@ -671,6 +684,16 @@ impl Config {
     /// How `node` is to run, backing tenants up to `backups` if anywhere:
     /// refused if a node could not run so.
     fn settings(&self, node: NodeId, backups: Option<Arc<dyn Blobs>>) -> Result<Settings> {
+        self.settings_reading(node, backups, MemoryFiles::of_this_process())
+    }
+
+    /// As [`Self::settings`], the node's memory read from `memory`.
+    fn settings_reading(
+        &self,
+        node: NodeId,
+        backups: Option<Arc<dyn Blobs>>,
+        memory: MemoryFiles,
+    ) -> Result<Settings> {
         let settings = Settings {
             lease: Duration::from_secs(self.lease_secs),
             flush_rows: self.flush_rows,
@@ -703,6 +726,7 @@ impl Config {
                 .memory_mb
                 .map(|megabytes| megabytes.saturating_mul(1024 * 1024)),
             served: self.served()?,
+            hard_line: memory.hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };
         if let Some(problem) = settings.request_bounds.grace_problem(settings.grace) {
@@ -719,6 +743,14 @@ impl Config {
             .check()
             .wrap_err("the node's settings cannot be as they are set")?;
         Ok(settings)
+    }
+}
+
+/// A share of the memory limit for the hard line: 0, or 50 to 99.
+fn hard_line_percent(given: &str) -> Result<u8, String> {
+    match given.parse() {
+        Ok(percent @ (0 | 50..=99)) => Ok(percent),
+        _ => Err("give 50 to 99, or 0 for no line".into()),
     }
 }
 
@@ -1201,6 +1233,40 @@ pub(crate) mod tests {
             let conditional = builder.get_config_value(&AmazonS3ConfigKey::ConditionalPut);
             assert_eq!(conditional.as_deref(), Some("etag"), "{given}");
         }
+    }
+
+    /// The hard line is at 85% unless told otherwise, 0 is off, and a share
+    /// that would be met at once or never is refused.
+    #[test]
+    fn the_hard_line_is_at_85_percent_unless_told_otherwise() {
+        assert_eq!(config(&[]).memory_hard_line_percent, 85);
+        let required = ["vellev", "--database-url", "x", "--store", "memory://"];
+        let asked = |percent| {
+            let line = ["--memory-hard-line-percent", percent];
+            Parsed::try_parse_from(required.into_iter().chain(line))
+        };
+        for percent in ["0", "50", "99"] {
+            assert!(asked(percent).is_ok(), "{percent}");
+        }
+        for percent in ["1", "49", "100"] {
+            assert!(asked(percent).is_err(), "{percent}");
+        }
+    }
+
+    /// A node is set up with the line its memory files and settings give.
+    #[test]
+    fn a_node_is_set_up_with_its_hard_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.max"), "1000000\n").unwrap();
+        let files = MemoryFiles::at(dir.path().join("status"), Some(dir.path().into()));
+        let line = |args: &[&str]| {
+            let node = NodeId::generate("node");
+            let settings = config(args).settings_reading(node, None, files.clone());
+            settings.unwrap().hard_line.map(|line| line.at)
+        };
+        assert_eq!(line(&[]), Some(850_000));
+        assert_eq!(line(&["--memory-hard-line-percent", "60"]), Some(600_000));
+        assert_eq!(line(&["--memory-hard-line-percent", "0"]), None);
     }
 
     #[test]
