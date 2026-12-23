@@ -3,6 +3,7 @@
 mod answers;
 pub mod backups;
 pub mod blobs;
+pub mod budget;
 mod catalog;
 pub mod chain;
 mod column;
