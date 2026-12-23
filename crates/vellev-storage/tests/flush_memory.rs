@@ -1408,9 +1408,9 @@ async fn a_flush_and_an_open_hold_a_chunk_of_tokens_at_once_and_an_open_saves_th
 }
 
 /// Rows in memory to flush: how many, of how many dimensions, what they
-/// hold, how many collections they go to, and whether one in four rewrites
-/// a row written before it, which dies in memory.
-type Unflushed = (usize, usize, Text, usize, bool);
+/// hold, how many collections they go to, and how many of the first written
+/// are then deleted, dead in memory.
+type Unflushed = (usize, usize, Text, usize, usize);
 
 /// The rows at a tenant's backlog, four flushes' worth, as a node's default
 /// settings have it.
@@ -1418,33 +1418,35 @@ const BACKLOG: usize = 200_000;
 
 /// The flushes the reckoning is held to: of the shapes the merges are (M3's
 /// R9), each held in memory whole, and one at the backlog.
-const FLUSHED: [Unflushed; 20] = [
-    (FEWER, WIDE, Text::Short, 1, false),
-    (MORE, WIDE, Text::Short, 1, false),
-    (FEWER, NARROW, Text::Short, 1, false),
-    (MORE, NARROW, Text::Short, 1, false),
-    (TEXTS, NARROW, Text::Unique, 1, false),
-    (TEXTS, WIDE, Text::Unique, 1, false),
-    (TEXTS, NARROW, Text::LongUnique, 1, false),
-    (TEXTS, NARROW, Text::Wide, 1, false),
-    (TEXTS, NARROW, Text::Few, 1, false),
-    (FEWER, NARROW, Text::Short, 1, true),
-    (CHUNKED, NARROW, Text::Passage, 1, false),
-    (CHUNKED, WIDE, Text::Passage, 1, false),
-    (CHUNKED, NARROW, Text::Even, 1, false),
-    (TEXTS, NARROW, Text::Bodied, 1, false),
-    (15_000, WIDE, Text::Short, 3, false),
-    (40_000, WIDE, Text::Short, 8, false),
-    (FEWER, NARROW, Text::Properties(WIDEST_SCHEMA), 1, false),
-    (FEWER, NARROW, Text::Properties(12), 1, false),
-    (FEWER, NARROW, Text::Tags(12), 1, false),
-    (BACKLOG, WIDE, Text::Short, 1, false),
+const FLUSHED: [Unflushed; 21] = [
+    (FEWER, WIDE, Text::Short, 1, 0),
+    (MORE, WIDE, Text::Short, 1, 0),
+    (FEWER, NARROW, Text::Short, 1, 0),
+    (MORE, NARROW, Text::Short, 1, 0),
+    (TEXTS, NARROW, Text::Unique, 1, 0),
+    (TEXTS, WIDE, Text::Unique, 1, 0),
+    (TEXTS, NARROW, Text::LongUnique, 1, 0),
+    (TEXTS, NARROW, Text::Wide, 1, 0),
+    (TEXTS, NARROW, Text::Few, 1, 0),
+    (FEWER, NARROW, Text::Short, 1, FEWER / 2),
+    // Few tokens in the dictionary, and many in the rows.
+    (CHUNKED, NARROW, Text::Few, 1, 0),
+    (CHUNKED, NARROW, Text::Passage, 1, 0),
+    (CHUNKED, WIDE, Text::Passage, 1, 0),
+    (CHUNKED, NARROW, Text::Even, 1, 0),
+    (TEXTS, NARROW, Text::Bodied, 1, 0),
+    (15_000, WIDE, Text::Short, 3, 0),
+    (40_000, WIDE, Text::Short, 8, 0),
+    (FEWER, NARROW, Text::Properties(WIDEST_SCHEMA), 1, 0),
+    (FEWER, NARROW, Text::Properties(12), 1, 0),
+    (FEWER, NARROW, Text::Tags(12), 1, 0),
+    (BACKLOG, WIDE, Text::Short, 1, 0),
 ];
 
 /// What a flush of `of` holds at its peak beyond the rows in memory it
 /// writes, and what it was reckoned to hold.
 async fn flush_reckoned(of: Unflushed) -> (usize, usize) {
-    let (rows, dimensions, text, collections, rewriting) = of;
+    let (rows, dimensions, text, collections, dying) = of;
     let dir = tempfile::tempdir().unwrap();
     let opened = within(WRITTEN_WITHIN, "the writer opened", on_disk(dir.path()));
     let (_cluster, writer) = opened.await;
@@ -1457,13 +1459,23 @@ async fn flush_reckoned(of: Unflushed) -> (usize, usize) {
         first: 0,
         place: 0,
         text,
-        rewriting: rewriting.then_some(100),
+        rewriting: None,
         collections,
     };
     let written = async {
         let create = (0..collections).map(|of| collection(of, dimensions));
         writer.commit(create.collect()).await.unwrap();
         committed(&writer, &mut random, writes).await;
+        let dead: Vec<Mutation> = (0..dying)
+            .map(|n| Mutation::Delete {
+                collection: docs(n % collections),
+                id: writes.id(n),
+                only_if_version: None,
+            })
+            .collect();
+        for dead in dead.chunks(500) {
+            writer.commit(dead.to_vec()).await.unwrap();
+        }
     };
     within(WRITTEN_WITHIN, "the rows written", written).await;
     count_settled().await;

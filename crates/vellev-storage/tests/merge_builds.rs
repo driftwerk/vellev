@@ -2355,20 +2355,34 @@ async fn a_merge_at_its_plan_leaves_the_building_lock_free_to_a_take() {
     assert_eq!(writer.timings().merges_ended(MergeEnd::Stopped), 1);
 }
 
-/// A store that, once armed, holds the upload of a flushed segment, not a
-/// merged one, until let go.
+/// A store that, once armed, holds the next upload of one kind of file,
+/// a merged segment's apart, until let go.
 #[derive(Debug)]
 struct HeldFlushes {
     inner: Arc<dyn Blobs>,
+    kind: fn(&str) -> bool,
     armed: AtomicBool,
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 
 impl HeldFlushes {
+    /// Holding a flushed segment's upload.
     fn over(cluster: &mut Cluster) -> Arc<Self> {
+        Self::of(cluster, |key| {
+            key.ends_with(".segment") && !key.contains("-merged")
+        })
+    }
+
+    /// Holding a checkpoint's, which names what was uploaded before it.
+    fn over_the_checkpoint(cluster: &mut Cluster) -> Arc<Self> {
+        Self::of(cluster, |key| key.contains("/manifest/"))
+    }
+
+    fn of(cluster: &mut Cluster, kind: fn(&str) -> bool) -> Arc<Self> {
         let held = Arc::new(Self {
             inner: cluster.blobs.clone(),
+            kind,
             armed: AtomicBool::new(false),
             reached: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
@@ -2381,10 +2395,7 @@ impl HeldFlushes {
 #[async_trait]
 impl Blobs for HeldFlushes {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
-        if key.ends_with(".segment")
-            && !key.contains("-merged")
-            && self.armed.swap(false, Ordering::SeqCst)
-        {
+        if (self.kind)(key) && self.armed.swap(false, Ordering::SeqCst) {
             self.reached.notify_one();
             self.release.notified().await;
         }
@@ -2511,5 +2522,31 @@ async fn a_flush_along_with_a_merge_is_counted_while_under_way() {
     held.release.notify_one();
     let merged = within(60, "the merge never ended", merging).await;
     assert!(merged.unwrap().unwrap().is_some());
+    assert_eq!(builds.flush_build_bytes(), 0);
+}
+
+/// M9-R2. A flush is counted past its upload, until its segment is adopted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_is_counted_until_its_segment_is_adopted() {
+    let builds = MergeBuilds::new(1);
+    let mut cluster = Cluster::new().await;
+    let held = HeldFlushes::over_the_checkpoint(&mut cluster);
+    let writer = flushed(&cluster, &builds, 0).await;
+    more_notes(&writer, 0, 1_000).await;
+    held.armed.store(true, Ordering::SeqCst);
+    let flushing = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.flush().await }
+    });
+    within(60, "the flush never committed", held.reached.notified()).await;
+    assert!(
+        builds.flush_build_bytes() > 0,
+        "uploaded, and counted no more"
+    );
+    held.release.notify_one();
+    within(60, "the flush never ended", flushing)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(builds.flush_build_bytes(), 0);
 }
