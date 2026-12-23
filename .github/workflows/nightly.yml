@@ -88,17 +88,6 @@ jobs:
           --health-interval 2s
           --health-timeout 2s
           --health-retries 30
-      s3:
-        image: adobe/s3mock@sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92
-        env:
-          COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: vellev-cluster
-        ports:
-          - 9090:9090
-        options: >-
-          --health-cmd "wget -q -O /dev/null http://127.0.0.1:9090/vellev-cluster"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 30
     env:
       VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
       VELLEV_TEST_S3_ENDPOINT: http://127.0.0.1:9090
@@ -106,14 +95,23 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
+      # A store for each seed: one shared by all ten holds what each left
+      # behind and slows until it misses the test's two seconds.
       - name: Ten seeded schedules
+        env:
+          S3MOCK: adobe/s3mock@sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92
         run: |
           set -euo pipefail
           for n in $(seq 0 9); do
+            docker run -d --name s3 -p 9090:9090 \
+              -e COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS="$VELLEV_TEST_S3_BUCKET" \
+              "$S3MOCK"
+            timeout 60 bash -c 'until curl -sf -o /dev/null "$VELLEV_TEST_S3_ENDPOINT/$VELLEV_TEST_S3_BUCKET"; do sleep 1; done'
             VELLEV_FAULT_SEED=$((GITHUB_RUN_NUMBER * 100 + n)) \
               cargo test --release --locked -p vellev --test faults -- \
                 --ignored --nocapture | tee faults.log
             grep -q "test result: ok. 1 passed" faults.log
+            docker rm -f -v s3
           done
 
   advisories:
