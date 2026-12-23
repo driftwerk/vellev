@@ -85,43 +85,51 @@ impl Deployment {
     /// Put the object of [`REPLAYED`] as the request `request`, and answer
     /// with what the cluster said.
     async fn write_named(&self, request: &str) -> Value {
-        let url = format!("{}{REPLAYED}/objects/{}", self.balancer.url, Uuid::nil());
+        let path = format!("{REPLAYED}/objects/{}", Uuid::nil());
         let content = json!({ "properties": { "title": request } });
-        let answer = reqwest::Client::new()
-            .put(url)
-            .bearer_auth(KEY)
-            .header(REQUEST, request)
-            .timeout(Duration::from_secs(30))
-            .json(&content)
-            .send()
+        self.asked(&path, Some(&content), &[(REQUEST, request)])
             .await
-            .unwrap();
-        assert!(answer.status().is_success(), "{}", answer.status());
-        answer.json().await.unwrap()
     }
 
-    async fn put(&self, path: &str, body: Option<Value>) {
-        let mut request = reqwest::Client::new()
-            .put(format!("{}{path}", self.balancer.url))
-            .bearer_auth(KEY)
-            .timeout(Duration::from_secs(30));
-        if let Some(body) = body {
-            request = request.json(&body);
+    /// A `PUT` through the balancer, tried as often as a client tries one.
+    async fn asked(&self, path: &str, body: Option<&Value>, headers: &[(&str, &str)]) -> Value {
+        let attempts = Options::default().attempts;
+        for attempt in 1.. {
+            let mut request = reqwest::Client::new()
+                .put(format!("{}{path}", self.balancer.url))
+                .bearer_auth(KEY)
+                .timeout(Duration::from_secs(30));
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            let answered = request.send().await;
+            match answered {
+                Ok(answer) if answer.status().is_success() => {
+                    let text = answer.text().await.unwrap();
+                    return serde_json::from_str(&text).unwrap_or(Value::Null);
+                }
+                Ok(answer) if answer.status().is_server_error() && attempt < attempts => {}
+                Err(_) if attempt < attempts => {}
+                other => panic!("{path} failed on try {attempt}: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        let answer = request.send().await.unwrap();
-        assert!(answer.status().is_success(), "{path}: {}", answer.status());
+        unreachable!("the tries run out")
     }
 
     /// The tenant and collection [`Self::write_named`] writes to.
     async fn make_replayed(&self) {
-        self.put("/v1/tenants/replayed", None).await;
+        self.asked("/v1/tenants/replayed", None, &[]).await;
         let schema = json!({
             "name": "notes",
             "properties": [{ "name": "title", "data_type": "text" }],
             "embedding": { "provider": "none", "model": "client", "dimensions": 2 },
             "distance": "cosine",
         });
-        self.put(REPLAYED, Some(schema)).await;
+        self.asked(REPLAYED, Some(&schema), &[]).await;
     }
 
     /// While both builds run: each reads, strongly and directly, all that
@@ -140,7 +148,7 @@ impl Deployment {
         }
         // A tenant is made while both run.
         let made = format!("mixed-{}", Uuid::new_v4().simple());
-        self.put(&format!("/v1/tenants/{made}"), None).await;
+        self.asked(&format!("/v1/tenants/{made}"), None, &[]).await;
         for build in [Build::Before, Build::This] {
             let member = self.members.iter().find(|m| m.build == build);
             workload.verdict(&member.expect("both run").node.url).await;
