@@ -463,7 +463,9 @@ answered 403.
 A node lets go of a tenant nobody has used for `VELLEV_TENANT_IDLE_SECS`
 (15 minutes), flushing it first, so any node can take it. `VELLEV_MEMORY_MB`
 bounds what the tenants a node holds may take in memory together; past it
-the least recently used are let go. It counts what the tenants hold at rest,
+the least recently used are let go. A tenant whose merge has planned is
+kept until the merge ends, and at most 15 minutes, so the node can hold more
+than that meanwhile. It counts what the tenants hold at rest,
 not what a flush or merge copies while it runs, and with one tenant there is
 nothing to let go.
 
@@ -525,7 +527,8 @@ A collection with an `access_rule` is read with a tenant's key only on
 behalf of a person: the caller sends an identity token in
 `x-vellev-identity`, a JWT signed with Ed25519 under a key id, for the
 audience `vellev`, naming the tenant, the person's `identity_id` and
-`teams`, and `exp`. Every read is then narrowed to the rows the person owns
+`teams`, and `exp`; a token with an `nbf` is refused before then. Both times
+are given a minute's leeway. Every read is then narrowed to the rows the person owns
 or that name one of their teams, whatever filter the caller adds; with no
 token nothing of the collection is read. Admin keys read everything. Writes
 are not narrowed: a tenant's key is trusted with every write, as an indexer
@@ -656,7 +659,7 @@ has now, so that a key revoked since stays revoked:
 
 ```sh
 call -X POST "http://127.0.0.1:8080/v1/tenants/acme/backups"              # back up now
-call "http://127.0.0.1:8080/v1/tenants/acme/backups"                      # list them
+call "http://127.0.0.1:8080/v1/tenants/acme/backups"                      # list them, with what each left out
 call -X POST "http://127.0.0.1:8080/v1/tenants/acme/restore" -d '{"backup":"<id>"}'
 ```
 

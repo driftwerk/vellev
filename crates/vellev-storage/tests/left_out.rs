@@ -7,7 +7,7 @@ mod common;
 use std::sync::atomic::AtomicU16;
 
 use common::*;
-use vellev_storage::backups::{Backup, Backups, Held, Owner};
+use vellev_storage::backups::{Backup, Backups, Held, Owner, Retention, Tier};
 use vellev_storage::coordinator::{Clock, Restore};
 use vellev_storage::{Batch, Embedded, Merging};
 
@@ -430,6 +430,87 @@ async fn an_index_that_cannot_be_read_does_not_fail_the_backup() {
     });
 }
 
+async fn choosing(
+    backups: &Backups,
+    cluster: &Cluster,
+    choices: &[(&str, bool)],
+) -> vellev_storage::Result<Backup> {
+    let choices = choices.iter().map(|(c, held)| (name(c), *held)).collect();
+    let copied = backups
+        .copy_choosing(
+            &cluster.blobs,
+            cluster.coordinator.as_ref(),
+            &owner(cluster).await,
+            std::slice::from_ref(&cluster.key),
+            &choices,
+            &Holding,
+        )
+        .await?
+        .expect("a partition that committed is backed up");
+    backups.complete(copied, &Holding).await
+}
+
+#[tokio::test]
+async fn a_backup_may_hold_what_is_left_out_without_disturbing_the_others() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let lean = take(&backups, &cluster).await;
+    let whole = choosing(&backups, &cluster, &[("code", true)])
+        .await
+        .unwrap();
+    assert!(whole.left_out.is_empty());
+    assert_eq!(whole.version, 1);
+    restore(&backups, &whole, &cluster, &writer).await;
+    cluster.open().await.partition().read(|state| {
+        assert_eq!(n_of(state, "code", 2), Some(2));
+        assert_eq!(n_of(state, "code", 3), Some(3));
+    });
+    restore(&backups, &lean, &cluster, &writer).await;
+    assert_restored(&cluster).await;
+}
+
+#[tokio::test]
+async fn a_backup_may_leave_out_what_is_otherwise_held() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let without = choosing(&backups, &cluster, &[("notes", false)])
+        .await
+        .unwrap();
+    assert_eq!(without.left_out, [name("code"), name("notes")]);
+    assert_holds_nothing_left_out(&kept(&store).await);
+    // The next, taken as the settings say, holds them: its copies are not
+    // taken for those.
+    let after = take(&backups, &cluster).await;
+    assert_eq!(after.left_out, [name("code")]);
+    restore(&backups, &after, &cluster, &writer).await;
+    assert_restored(&cluster).await;
+    restore(&backups, &without, &cluster, &writer).await;
+    cluster.open().await.partition().read(|state| {
+        assert!(state.collection(&name("notes")).is_none());
+        assert!(state.collection(&name("code")).is_none());
+    });
+}
+
+#[tokio::test]
+async fn a_choice_of_a_collection_there_is_not_copies_nothing() {
+    let cluster = Cluster::new().await;
+    let _writer = written(&cluster).await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let refused = choosing(&backups, &cluster, &[("nodes", false)])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, StorageError::UnknownCollection(_)),
+        "{refused}"
+    );
+    assert!(store.list("").await.unwrap().is_empty());
+}
+
 /// What a request was answered is kept for a try of it again, and an
 /// increment's answer is the value it came to.
 #[tokio::test]
@@ -461,4 +542,47 @@ async fn an_answer_to_a_write_of_what_is_left_out_is_not_kept() {
             assert!(!holds(&bytes, &value.to_be_bytes()), "{key} holds {value}");
         }
     }
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A backup asked to leave out what the settings hold is not one the tenant
+/// can be got back from whole: it stands in for none.
+#[tokio::test]
+async fn a_partial_backup_does_not_have_the_last_whole_one_pruned() {
+    let cluster = Cluster::new().await;
+    let _writer = written(&cluster).await;
+    let backups = Backups::new(memory()).timed_by(cluster.clock.clone());
+    let whole = take(&backups, &cluster).await;
+    cluster.clock.advance(40 * DAY);
+    choosing(&backups, &cluster, &[("notes", false)])
+        .await
+        .unwrap();
+    let owner = owner(&cluster).await;
+    backups.prune(&owner, 35 * DAY, &Holding).await.unwrap();
+    let listed = backups.list(&owner).await.unwrap();
+    assert!(listed.iter().any(|b| b.id == whole.id), "{listed:?}");
+}
+
+#[tokio::test]
+async fn a_partial_backup_takes_no_whole_ones_place_in_a_tier() {
+    let cluster = Cluster::new().await;
+    let _writer = written(&cluster).await;
+    let backups = Backups::new(memory()).timed_by(cluster.clock.clone());
+    choosing(&backups, &cluster, &[("notes", false)])
+        .await
+        .unwrap();
+    let mut taken = Vec::new();
+    for _ in 0..2 {
+        cluster.clock.advance(Duration::from_secs(60));
+        taken.push(take(&backups, &cluster).await);
+    }
+    let tiers = Retention::Tiers(vec![Tier {
+        until: 10 * DAY,
+        every: DAY,
+    }]);
+    let owner = owner(&cluster).await;
+    backups.prune(&owner, tiers, &Holding).await.unwrap();
+    let listed = backups.list(&owner).await.unwrap();
+    assert!(listed.iter().any(|b| b.id == taken[0].id), "{listed:?}");
 }

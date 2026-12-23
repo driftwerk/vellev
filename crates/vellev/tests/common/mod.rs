@@ -176,6 +176,21 @@ impl Cluster {
         served
     }
 
+    /// As [`Self::serve_backing_up_to`], started, and let raise the
+    /// cluster's file format to `format`.
+    pub async fn serve_backing_up_in_format(&self, store: Arc<dyn Blobs>, format: u16) -> Served {
+        let served = self
+            .unstarted_with(&[], None, &[], |settings| Settings {
+                backups: Some(store),
+                backups_scheduled: false,
+                max_format: format,
+                ..settings
+            })
+            .await;
+        served.app.start(served.node.clone());
+        served
+    }
+
     /// A node started as one is run, that backs tenants up to `store` and
     /// purges those removed of its own accord, looking for either every
     /// few milliseconds.
