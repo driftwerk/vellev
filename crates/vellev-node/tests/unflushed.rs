@@ -178,6 +178,14 @@ async fn writes_are_refused_while_the_memory_is_at_their_line() {
         matches!(refused, Err(NodeError::Full { .. })),
         "{refused:?}"
     );
+    // A delete is taken all the same: it is how room is made.
+    acme.write(vec![Mutation::Delete {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(0)),
+        only_if_version: None,
+    }])
+    .await
+    .unwrap();
     until("what was held was never flushed", || {
         acme.read(State::unflushed) == 0
     })
