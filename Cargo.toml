@@ -71,7 +71,8 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 # on, and they stay on: this changes only how fast the index's arithmetic
 # runs. Clustering 3,000 vectors of 768 numbers (k-means, scores, the
 # curve) at opt-level 0 was most of what the unoptimised tests took in CI
-# (DW-993). Nothing else is optimised here, so a test of the other crates
-# still runs as it did.
+# (DW-993). Only this crate is optimised: the other crates' own code, and
+# their tests, are built as before, though what they call in the index now
+# runs fast (with its assertions on), in a dev build as in a test.
 [profile.dev.package.vellev-index]
 opt-level = 3
