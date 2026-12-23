@@ -305,7 +305,7 @@ deletes nothing, begins no run, and does not turn shipping on or off.
 | `behind` | A commit has waited three sweeps or more. | A few under write load are normal. If it stays, look at `vellev_shipping_failures_total` and the backup store. |
 | `stalled` | The run stopped and `stalled` says why. It never skips a commit, and ships nothing more until it is looked into. | Page. See the reason; do not clear it by restoring over the tenant. |
 | `bootstrapping` | Committed, and the run has yet to begin: it begins at a checkpoint, and waits for the tenant to be flushed. | If it stays for an hour, no node holds the tenant: it begins when one does. |
-| `paused` | A node of a release before protocol 3 is registered, and nothing is shipped while one is. What was shipped stays. | Finish the roll. |
+| `paused` | A node of a release before protocol 4 is registered (a node stays registered for a day after it is gone), and nothing is shipped while one is. What was shipped stays. | Finish the roll. |
 | `off` | The node asked does not ship: shipping is not on, or there is no backup store. | Nothing, unless it is meant to ship. |
 
 `committed` is the position of the tenant's last commit, `shipped` the

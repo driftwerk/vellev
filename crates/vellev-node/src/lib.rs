@@ -73,7 +73,16 @@ pub use reading::{Freshness, Reader, Sighting};
 /// node registered reads it. A restore is made while no node of a lower
 /// protocol has been heard from within a lease, as for 2: a deploy that
 /// adds 3 is finished before one is asked for.
-pub const PROTOCOL: u16 = 3;
+///
+/// 4: a shipper puts a marker for each checkpoint link, and declares a
+/// timeline it begins, beside the links (DW-668 retention). A release that
+/// speaks less ships its checkpoints without a marker, so shipping is
+/// paused while a node that speaks less is registered, as for 3. A release
+/// that speaks less does not stop at a timeline with markers: it ships into
+/// it, and what is left unmarked is for whoever clears the log to find, so a
+/// node is not rolled back with shipping on (docs/compatibility.md, Link
+/// markers).
+pub const PROTOCOL: u16 = 4;
 
 /// A key nothing is kept under, asked for to tell that object storage
 /// answers: that it is missing is the answer.
