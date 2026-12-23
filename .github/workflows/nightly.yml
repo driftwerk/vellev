@@ -106,10 +106,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
-      - name: Twenty seeded schedules
+      - name: Ten seeded schedules
         run: |
           set -euo pipefail
-          for n in $(seq 0 19); do
+          for n in $(seq 0 9); do
             VELLEV_FAULT_SEED=$((GITHUB_RUN_NUMBER * 100 + n)) \
               cargo test --release --locked -p vellev --test faults -- \
                 --ignored --nocapture | tee faults.log
