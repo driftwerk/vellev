@@ -299,13 +299,10 @@ jobs:
       # Whether the hard gate held, failed, or was never reached.
       - id: gate
         if: always()
+        # not-reached too if the script cannot run (no checkout).
         run: |
-          r="$RUNNER_TEMP/results/results.json"
-          if [ -f "$r" ]; then
-            echo "gate=$(jq -r 'if .gate.passed then "passed" else "failed" end' "$r")" >> "$GITHUB_OUTPUT"
-          else
-            echo "gate=not-reached" >> "$GITHUB_OUTPUT"
-          fi
+          python3 scripts/bench-fixture/gate.py "$RUNNER_TEMP/results/results.json" >> "$GITHUB_OUTPUT" ||
+            { echo "gate=not-reached" >> "$GITHUB_OUTPUT"; exit 1; }
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -321,7 +318,8 @@ jobs:
   history:
     name: History
     needs: benchmark
-    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.stage_b && needs.benchmark.outputs.gate != 'not-reached'
+    # A gate-only run has a gate and no comparison: nothing for the history.
+    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.stage_b && !inputs.gate_only && needs.benchmark.outputs.gate != 'not-reached'
     runs-on: ubuntu-latest
     permissions:
       contents: write
