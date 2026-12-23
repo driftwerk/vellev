@@ -127,12 +127,25 @@ pub fn booking() -> bool {
     !CURRENT.with(Cell::get).is_null()
 }
 
+/// What the node's allocator, jemalloc, gives out for `bytes`: its size
+/// classes, 8, then every 16 to 128, then four to each doubling. For a
+/// buffer another thread made, which the hook did not see given out.
+pub(crate) fn given(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        1..=8 => 8,
+        9..=128 => bytes.next_multiple_of(16),
+        _ => bytes.next_multiple_of(1 << ((bytes - 1).ilog2() - 2)),
+    }
+}
+
 /// Bytes pending on the account this thread works for, while this is held.
 pub(crate) struct Pending(Option<Arc<Account>>, isize);
 
 impl Pending {
+    /// Of a buffer of `bytes`, at the size it is given out.
     pub(crate) fn of(bytes: usize) -> Self {
-        let pending = Self(current(), bytes as isize);
+        let pending = Self(current(), given(bytes) as isize);
         if let Some(account) = &pending.0 {
             account.pending.fetch_add(pending.1, Ordering::Relaxed);
         }
@@ -403,4 +416,31 @@ fn counting() -> bool {
     let counting = account.held() > 0;
     drop(asked);
     counting
+}
+
+#[cfg(test)]
+mod tests {
+    use super::given;
+    use std::alloc::{GlobalAlloc, Layout};
+
+    #[test]
+    fn what_is_given_is_what_jemalloc_gives() {
+        let mut sizes: Vec<usize> = (1..=20_000).collect();
+        for power in 14..=25 {
+            let at = 1 << power;
+            sizes.extend([at - 1, at, at + 1, at + at / 3]);
+        }
+        for bytes in sizes {
+            let layout = Layout::from_size_align(bytes, 1).unwrap();
+            // SAFETY: a size above zero, freed as it was asked for.
+            let got = unsafe {
+                let at = tikv_jemallocator::Jemalloc.alloc(layout);
+                assert!(!at.is_null());
+                let got = tikv_jemallocator::usable_size(at);
+                tikv_jemallocator::Jemalloc.dealloc(at, layout);
+                got
+            };
+            assert_eq!(given(bytes), got, "{bytes}");
+        }
+    }
 }

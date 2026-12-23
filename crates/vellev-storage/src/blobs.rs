@@ -1449,12 +1449,12 @@ impl Reading {
             let _filled = crate::account::Pending::of(filling);
             let piece = crate::account::unaccounted(|| arriving.try_next()).await;
             if let Ok(Some(piece)) = &piece {
-                crate::account::note(piece.len() as isize);
+                crate::account::note(crate::account::given(piece.len()) as isize);
             }
             piece
         };
         while let Some(piece) = arrive().await? {
-            let held = piece.len() as isize;
+            let held = crate::account::given(piece.len()) as isize;
             self.received.extend_from_slice(&piece);
             // Off the books first, so as never to be counted once freed, and
             // pending until it is, so as not to be missed while still there.

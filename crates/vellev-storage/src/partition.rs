@@ -354,9 +354,9 @@ impl Ahead {
         }
         let (below, window) = next_window(self.from, self.window, position);
         let limit = (self.from - below) as usize;
-        let (key, incarnation) = (&partition.key, self.incarnation);
+        let (of, incarnation) = (&partition.key, self.incarnation);
         let asked = account::unaccounted(|| {
-            commits.commits_after(key, incarnation, LogPosition(below), limit)
+            commits.commits_after(of, incarnation, LogPosition(below), limit)
         })
         .await;
         let points = match asked {
