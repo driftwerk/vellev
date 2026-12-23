@@ -75,6 +75,14 @@ impl Default for Merging {
     }
 }
 
+/// Whether the largest of `run`, as `(rows, live rows)`, holds no more live
+/// rows than the others together, each counted as a flush's at least.
+fn balanced(run: &[(usize, usize)], merging: &Merging) -> bool {
+    let counted = run.iter().map(|&(_, live)| live.max(merging.flush_rows));
+    let (all, most) = counted.fold((0, 0), |(all, most), live| (all + live, most.max(live)));
+    most <= all - most
+}
+
 /// The run of segments to merge next, of segments oldest first as
 /// `(rows, live rows)`, if any is due.
 fn planned_run(segments: &[(usize, usize)], merging: &Merging) -> Option<std::ops::Range<usize>> {
@@ -104,10 +112,17 @@ fn planned_run(segments: &[(usize, usize)], merging: &Merging) -> Option<std::op
             end += 1;
         }
         let full = end < segments.len() && small(segments[end].1) || rows >= merging.rows / 2;
-        if end - start >= fanout || end - start >= 2 && full {
-            return Some(start..end);
+        // The longest of it whose largest segment holds no more than the
+        // rest: a merge at least doubles the segment each row is in, past a
+        // flush's rows, so no row is written many times over.
+        let mut held = end;
+        while held > start + 1 && !balanced(&segments[start..held], merging) {
+            held -= 1;
         }
-        start = end.max(start + 1);
+        if held - start >= fanout || held - start >= 2 && held == end && full {
+            return Some(start..held);
+        }
+        start += 1;
     }
     None
 }
