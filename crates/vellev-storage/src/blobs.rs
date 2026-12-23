@@ -2247,7 +2247,12 @@ impl CachedBlobs {
             }
         };
         match verify(key, &bytes) {
-            Ok(()) => Some(bytes),
+            Ok(()) => {
+                if let Some(budget) = &self.budget {
+                    budget.read(path);
+                }
+                Some(bytes)
+            }
             Err(error) => {
                 tracing::warn!(key, %error, "dropping a damaged cache entry");
                 let path = path.to_path_buf();
@@ -2897,6 +2902,7 @@ impl Blobs for CachedBlobs {
         let (kept, reserved) = fetched.await?;
         if let (Some(budget), Some(reserved)) = (&self.budget, reserved) {
             reserved.installed();
+            budget.read(&path);
             budget.settle(&self.disk).await;
         }
         let disk = self.disk.clone();

@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::blobs::{is_cache_entry, Disk};
@@ -177,10 +177,12 @@ pub(crate) struct Budget {
     walked_at: Mutex<Option<Instant>>,
     /// Looking at the room and keeping it are one step.
     admitting: Mutex<()>,
+    /// How long a walk is taken to be right.
+    good_for: Duration,
     /// One pass at a time in this process.
     passing: tokio::sync::Mutex<()>,
     /// When a pass that freed nothing was last made.
-    nothing_to_evict: Mutex<Option<Instant>>,
+    nothing_to_evict: Mutex<Option<(Instant, u64)>>,
     /// When each entry was last read here, as a time of the file system's
     /// kind, to be set against the time it was written.
     reads: Mutex<HashMap<PathBuf, SystemTime>>,
@@ -299,6 +301,7 @@ impl Budget {
             landed_total: AtomicU64::new(0),
             walked_at: Mutex::new(None),
             admitting: Mutex::new(()),
+            good_for: WALK_GOOD_FOR,
             passing: tokio::sync::Mutex::new(()),
             nothing_to_evict: Mutex::new(None),
             reads: Mutex::default(),
@@ -363,13 +366,15 @@ impl Budget {
     /// been made when the node starts, whatever the folder holds, and the
     /// others on the folder write meanwhile.
     fn fits(&self, need: u64) -> bool {
-        let walked = self
-            .walked_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|at| at.elapsed() < WALK_GOOD_FOR);
         let taken = self.estimate.load(Ordering::SeqCst) + self.reserved.load(Ordering::SeqCst);
-        walked && taken.saturating_add(need) <= self.max()
+        let walked_at = *self.walked_at.lock().unwrap_or_else(|e| e.into_inner());
+        // An old walk is good enough while the folder is far from full: a
+        // walk is the cost of the whole folder, and is not made for a cache
+        // that has room.
+        let known = walked_at.is_some_and(|at| {
+            at.elapsed() < self.good_for || taken.saturating_mul(10) < self.max().saturating_mul(7)
+        });
+        known && taken.saturating_add(need) <= self.max()
     }
 
     /// Room for `need`, if there is, kept for the writer in the same step.
@@ -388,7 +393,7 @@ impl Budget {
     /// none, when it cannot be made: the copy is then not made. `own` is the
     /// file the write is writing already, which is not among what is there.
     pub(crate) async fn room_for(
-        &self,
+        self: &Arc<Self>,
         disk: &Disk,
         need: u64,
         own: Option<PathBuf>,
@@ -399,7 +404,7 @@ impl Budget {
         if let Some(reserved) = self.reserve_if_fits(need) {
             return Some(reserved);
         }
-        if self.backed_off() {
+        if self.backed_off(need) {
             return self.skipped();
         }
         let _passing = self.passing.lock().await;
@@ -407,7 +412,7 @@ impl Budget {
         if let Some(reserved) = self.reserve_if_fits(need) {
             return Some(reserved);
         }
-        if self.backed_off() {
+        if self.backed_off(need) {
             return self.skipped();
         }
         match self.pass(disk, need, own).await {
@@ -420,29 +425,37 @@ impl Budget {
         }
     }
 
-    fn back_off(&self) {
-        *self
+    /// Writes of `need` bytes or more skip their copy for a while: those of
+    /// fewer may yet be made room for.
+    fn back_off(&self, need: u64) {
+        let mut backoff = self
             .nothing_to_evict
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            .unwrap_or_else(|e| e.into_inner());
+        let need = match *backoff {
+            Some((at, before)) if at.elapsed() < NOTHING_TO_EVICT_FOR => need.min(before),
+            _ => need,
+        };
+        *backoff = Some((Instant::now(), need));
     }
 
-    fn backed_off(&self) -> bool {
-        self.nothing_to_evict
+    fn backed_off(&self, need: u64) -> bool {
+        let backoff = self
+            .nothing_to_evict
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|at| at.elapsed() < NOTHING_TO_EVICT_FOR)
+            .unwrap_or_else(|e| e.into_inner());
+        backoff.is_some_and(|(at, from)| at.elapsed() < NOTHING_TO_EVICT_FOR && need >= from)
     }
 
     /// After a write or a fetch that landed: if the folder is over its
     /// budget (what was held then could not be taken away, or another
     /// process wrote meanwhile), bring it back under.
-    pub(crate) async fn settle(&self, disk: &Disk) {
-        if self.fits(0) || self.backed_off() {
+    pub(crate) async fn settle(self: &Arc<Self>, disk: &Disk) {
+        if self.fits(0) || self.backed_off(0) {
             return;
         }
         let _passing = self.passing.lock().await;
-        if !self.fits(0) && !self.backed_off() {
+        if !self.fits(0) && !self.backed_off(0) {
             self.pass(disk, 0, None).await;
         }
     }
@@ -451,12 +464,23 @@ impl Budget {
     /// it over its budget, take away entries, those read least recently
     /// first, until it is under by [`HEADROOM_PERCENT`] or, if that is more
     /// than the budget leaves `need`, just fits. True if `need` fits.
-    async fn pass(&self, disk: &Disk, need: u64, own: Option<PathBuf>) -> bool {
+    async fn pass(self: &Arc<Self>, disk: &Disk, need: u64, own: Option<PathBuf>) -> bool {
+        // On a task of its own, so that it ends, and says what it found,
+        // whoever stops waiting for it: a walk of a large cache may take
+        // longer than anyone will wait, and one given up is not walked
+        // again from the start while it is still going (it holds the
+        // folder's lock until it ends).
+        let (this, disk) = (self.clone(), disk.clone());
+        let task = tokio::spawn(async move { this.pass_to_its_end(&disk, need, own).await });
+        task.await.unwrap_or(false)
+    }
+
+    async fn pass_to_its_end(&self, disk: &Disk, need: u64, own: Option<PathBuf>) -> bool {
         self.read_share();
         let Some(_locked) = self.other_processes_pass_ended(disk).await else {
             // Another process has gone on passing for as long as this waits:
             // writes do not queue behind it each for as long.
-            self.back_off();
+            self.back_off(0);
             return false;
         };
         let landed_before = self.landed_total();
@@ -465,17 +489,13 @@ impl Budget {
             self.dir.clone(),
             self.reads.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         );
-        let made = disk.run(0, move || {
-            Ok(make_room(&dir, max, need, own.as_deref(), &reads))
-        });
+        let made =
+            tokio::task::spawn_blocking(move || make_room(&dir, max, need, own.as_deref(), &reads));
         let made = match made.await {
             Ok(made) => made,
             Err(error) => {
                 tracing::warn!(%error, "the cache's folder was not walked to make room in it");
-                // The thread may yet end its walk: what is estimated stays
-                // as it was, and writes skip their copy until it is tried
-                // again.
-                self.back_off();
+                self.back_off(0);
                 return false;
             }
         };
@@ -486,7 +506,7 @@ impl Budget {
             .fetch_add(made.evicted_bytes, Ordering::SeqCst);
         match made.fits {
             false => {
-                self.back_off();
+                self.back_off(need);
                 tracing::warn!(
                     budget = max,
                     held = made.total,
@@ -607,7 +627,16 @@ fn make_room(
     // What cannot be taken away, and what is held that is not an entry: if
     // that and the write do not fit, taking every entry away would still
     // leave no room, and would only empty the cache.
-    let evictable: u64 = walked.entries.iter().map(|found| found.len).sum();
+    let held: HashSet<(u64, u64)> = crate::column::held_inodes_under(dir)
+        .into_iter()
+        .map(|(inode, _)| inode)
+        .collect();
+    let evictable: u64 = walked
+        .entries
+        .iter()
+        .filter(|found| !held.contains(&found.inode))
+        .map(|found| found.len)
+        .sum();
     if total.saturating_sub(evictable).saturating_add(need) > max {
         return made;
     }
@@ -624,6 +653,9 @@ fn make_room(
     for found in entries {
         if total.saturating_add(need) <= ceiling {
             break;
+        }
+        if held.contains(&found.inode) {
+            continue;
         }
         if let Some(freed) = evict(&found) {
             total = total.saturating_sub(freed);
@@ -1195,6 +1227,89 @@ mod tests {
             assert!(error.contains("1 MiB"), "{slip}: {error}");
         }
         assert!(CacheMax::parse("1MiB").is_ok());
+    }
+
+    /// What a mapping holds is not taken for room that can be made: with
+    /// the rest of the folder held, the entries not held are left be for a
+    /// write that could not fit whatever they were.
+    #[tokio::test]
+    async fn entries_are_not_evicted_for_a_write_that_what_is_held_leaves_no_room_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = frame(40).len() as u64;
+        let cached = cached_in(dir.path(), size * 6);
+        let mut held = Vec::new();
+        for i in 0..4 {
+            let key = format!("held-{i}.vectors");
+            cached.put(&key, frame(40)).await.unwrap();
+            let path = cached.local(&key).await.unwrap().unwrap().path;
+            held.push(Column::map(&key, &path).unwrap());
+        }
+        cached.put("loose", file_of(size as usize)).await.unwrap();
+        cached.put("big", file_of(size as usize * 3)).await.unwrap();
+        assert!(!there(dir.path(), "big"));
+        assert!(there(dir.path(), "loose"), "evicted for nothing");
+        assert_eq!(cached.cache_stats().unwrap().evictions, 0);
+    }
+
+    /// A write that cannot be made room for does not stop those that can.
+    #[tokio::test]
+    async fn a_write_that_cannot_fit_does_not_stop_a_small_one_that_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = frame(40).len() as u64;
+        let cached = cached_in(dir.path(), size * 10);
+        let mut held = Vec::new();
+        for i in 0..4 {
+            let key = format!("held-{i}.vectors");
+            cached.put(&key, frame(40)).await.unwrap();
+            let path = cached.local(&key).await.unwrap().unwrap().path;
+            held.push(Column::map(&key, &path).unwrap());
+        }
+        for i in 0..5 {
+            cached
+                .put(&format!("loose-{i}"), file_of(size as usize))
+                .await
+                .unwrap();
+        }
+        cached.put("big", file_of(size as usize * 7)).await.unwrap();
+        assert!(!there(dir.path(), "big"));
+        cached
+            .put("small", file_of(size as usize * 2))
+            .await
+            .unwrap();
+        assert!(
+            there(dir.path(), "small"),
+            "skipped for the back-off of another's"
+        );
+    }
+
+    /// A walk that is old is made again only when the folder is nearly full:
+    /// an almost empty cache does not stop its writers for a walk.
+    #[test]
+    fn an_old_walk_is_made_again_only_where_the_folder_is_nearly_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut budget = Budget::new(dir.path().to_path_buf(), CacheMax::Bytes(100), 100);
+        assert!(!budget.fits(1), "no walk yet");
+        budget.good_for = Duration::ZERO;
+        budget.walked(10, budget.landed_total());
+        assert!(budget.fits(1), "an old walk of a nearly empty folder");
+        budget.walked(80, budget.landed_total());
+        assert!(!budget.fits(1), "an old walk of a nearly full one");
+    }
+
+    /// Entries read through `get` are read as much as those read by `local`.
+    #[tokio::test]
+    async fn an_entry_read_by_get_is_read_as_much_as_one_read_by_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = cached_in(dir.path(), 5_000);
+        for key in ["a", "b", "c", "d"] {
+            cached.put(key, file_of(1_000)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(cached.get("a").await.unwrap().len(), 1_000);
+        for key in ["e", "f"] {
+            cached.put(key, file_of(1_000)).await.unwrap();
+        }
+        assert!(there(dir.path(), "a"), "read by get last, evicted first");
     }
 
     #[test]
