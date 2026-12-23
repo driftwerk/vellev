@@ -2350,7 +2350,10 @@ async fn a_checkpoint_file_that_is_not_a_whole_frame_is_never_linked_over() {
 
         let backup = a_backup();
         let shipper = shipper_of(&cluster, &backup);
+        let corrupt = || vellev_storage::shipper::stalls_taken()[4];
+        let counted = corrupt();
         let batch = ship(&shipper, &cluster, 100).await;
+        assert!(corrupt() > counted, "{damage}: the stall is counted");
         match &batch {
             Batch::Shipped {
                 stalled: Some(Stall::Corrupt { key: named, .. }),
