@@ -14,11 +14,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use vellev_core::{NodeId, Partition, RequestId, TenantId};
 use vellev_storage::coordinator::{
-    Acquired, Adoption, Bounded, Cleaned, Commit, Committed, Coordinator, CoordinatorError, Era,
-    Generation, Identity, Incarnation, Lease, Lineage, LogPosition, ManifestRef, ManualClock,
-    MemoryCoordinator, PartitionKey, Point, PostgresCoordinator, Prior, PurgeClaim, Purges,
-    Removed, Restore, RestorePoint, Restored, ShipBase, Shipping, Stale, TenantKey, Unshipped,
-    Versions, MAX_BACKUP_HOLD, MAX_RESTORE_WINDOW, MAX_TTL, RESTORES_KEPT_FOR,
+    reread_tls_files, Acquired, Adoption, Bounded, Cleaned, Commit, Committed, Coordinator,
+    CoordinatorError, Era, Generation, Identity, Incarnation, Lease, Lineage, LogPosition,
+    ManifestRef, ManualClock, MemoryCoordinator, PartitionKey, Point, PostgresCoordinator, Prior,
+    PurgeClaim, Purges, Removed, Restore, RestorePoint, Restored, ShipBase, Shipping, Stale,
+    TenantKey, Unshipped, Versions, MAX_BACKUP_HOLD, MAX_RESTORE_WINDOW, MAX_TTL,
+    RESTORES_KEPT_FOR,
 };
 
 const TTL: Duration = Duration::from_secs(30);
@@ -6569,6 +6570,45 @@ async fn a_connection_let_go_inside_a_transaction_is_not_handed_out_again() {
         let after: i32 = sqlx::query_scalar(backend).fetch_one(&one).await.unwrap();
         assert_ne!(after, before, "handed out again (failed: {failed})");
     }
+}
+
+/// sqlx (0.9) reads the TLS files its options name for the first connection
+/// and keeps what it made of them: a certificate renewed on disk must still
+/// be read. Here the root certificate's file is taken away, which only a
+/// connection that reads it again can see.
+#[tokio::test]
+async fn a_tls_file_changed_on_disk_is_read_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (greeted, mut greetings) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            // Asked for TLS, say yes, and see whether a handshake follows.
+            let mut asked = [0; 8];
+            near.read_exact(&mut asked).await.unwrap();
+            near.write_all(b"S").await.unwrap();
+            let mut first = [0; 1];
+            let read = near.read(&mut first).await.unwrap_or(0);
+            greeted.send(read == 1).unwrap();
+        }
+    });
+    let root = tempfile::NamedTempFile::new().unwrap();
+    let options = PgConnectOptions::new()
+        .host("127.0.0.1")
+        .port(port)
+        .ssl_mode(PgSslMode::VerifyCa)
+        .ssl_root_cert(root.path());
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_lazy_with(options);
+
+    assert!(pool.acquire().await.is_err());
+    assert_eq!(greetings.recv().await, Some(true), "no handshake begun");
+    root.close().unwrap();
+    reread_tls_files(&pool);
+    assert!(pool.acquire().await.is_err());
+    assert_eq!(greetings.recv().await, Some(false), "not read again");
 }
 
 #[tokio::test]

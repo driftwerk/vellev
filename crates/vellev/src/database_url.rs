@@ -7,6 +7,7 @@
 //! from the `PG*` variables and `~/.pgpass`, and lets the URL override them.
 
 use std::borrow::Cow;
+use std::net::IpAddr;
 
 use eyre::{bail, eyre, Result};
 use url::Url;
@@ -83,6 +84,32 @@ fn read(name: &str) -> bool {
     READ.contains(&name) || name.starts_with("options[")
 }
 
+/// Refuses an address to connect to, `url`'s `hostaddr` or `PGHOSTADDR`
+/// (read by `var`), that sqlx (0.9) would not go by: with no host named its
+/// default host may be a local socket, which it takes before the address,
+/// and a `PGHOSTADDR` that is no IP address it drops. Either way the node
+/// could reach another database than the one meant.
+fn address_named(url: &str, var: impl Fn(&str) -> Option<String>) -> Result<()> {
+    let parsed = Url::parse(url).map_err(|e| eyre!("VELLEV_DATABASE_URL isn't a URL: {e}"))?;
+    let has = |wanted: &str| parsed.query_pairs().any(|(name, _)| name == wanted);
+    let from_environment = var("PGHOSTADDR");
+    if from_environment
+        .as_ref()
+        .is_some_and(|address| address.parse::<IpAddr>().is_err())
+    {
+        bail!("PGHOSTADDR isn't an IP address; a host name goes in PGHOST or the URL");
+    }
+    let addressed = from_environment.is_some() || has("hostaddr");
+    let named = parsed.host_str().is_some() || has("host") || var("PGHOST").is_some();
+    if addressed && !named {
+        bail!(
+            "hostaddr or PGHOSTADDR is set and no host is named: name the host too, \
+             or a local Postgres may be reached instead"
+        );
+    }
+    Ok(())
+}
+
 /// `url` as sqlx is to be given it: without the parameters it doesn't read,
 /// each warned of. Unchanged when it has none. What is refused is refused
 /// without repeating any of it.
@@ -110,6 +137,7 @@ pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
              a '/', '?' or '#' in a user name or password must be percent-encoded"
         );
     }
+    address_named(url, |name| std::env::var(name).ok())?;
     let Some(query) = parsed.query() else {
         return Ok(Cow::Borrowed(url));
     };
@@ -229,6 +257,26 @@ mod tests {
             let refused = format!("{:#}", for_driver(url).unwrap_err());
             assert!(!refused.contains("pw-fixture"), "{refused}");
         }
+    }
+
+    #[test]
+    fn an_address_without_a_host_named_is_refused() {
+        let none = |_: &str| None;
+        let ip = |name: &str| (name == "PGHOSTADDR").then(|| "10.0.0.5".to_owned());
+        let named = |name: &str| (name == "PGHOSTADDR").then(|| "db.internal".to_owned());
+        let both = |name: &str| match name {
+            "PGHOSTADDR" => Some("10.0.0.5".to_owned()),
+            "PGHOST" => Some("db".to_owned()),
+            _ => None,
+        };
+        assert!(address_named("postgres:///db?hostaddr=10.0.0.5", none).is_err());
+        assert!(address_named("postgres:///db", ip).is_err());
+        assert!(address_named("postgres://db/x", named).is_err());
+        assert!(address_named("postgres:///db", none).is_ok());
+        assert!(address_named("postgres://db/x?hostaddr=10.0.0.5", none).is_ok());
+        assert!(address_named("postgres:///db?host=db&hostaddr=10.0.0.5", none).is_ok());
+        assert!(address_named("postgres:///db", both).is_ok());
+        assert!(address_named("postgres://db/x", ip).is_ok());
     }
 
     fn made_alone(url: &str) -> String {

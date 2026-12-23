@@ -139,19 +139,28 @@ percent-encoded. Check the URL a node is given before it takes this release.
 ### The database driver
 
 The node reaches Postgres with sqlx 0.9.1 (0.8.6 before), which itself rolls
-back a transaction given up while it was beginning. Three things it reads
+back a transaction given up while it was beginning. What it reads or checks
 differently:
 
 - `hostaddr` in `VELLEV_DATABASE_URL`, and `PGHOSTADDR`, give the address to
   connect to and no longer replace the host name. With `sslmode=verify-full`
-  the certificate is now checked against the host name, not the address.
-  Where neither the URL nor `PGHOST` names a host, the name is the default
-  one, so set it.
+  the certificate is now checked against the host name, not the address, and a
+  `~/.pgpass` entry is matched by the host name too. **`PGHOSTADDR` now
+  overrides the address of a host the URL names**, where the URL won before.
+  **A node given either with no host named (in the URL or `PGHOST`), or a
+  `PGHOSTADDR` that is not an IP address, does not start**: the driver could
+  reach a local Postgres instead.
+- With `sslmode=verify-ca` the server certificate's name is no longer checked,
+  as other Postgres clients do not; use `verify-full` to have it checked.
 - A value given as `options[name]=value` has its spaces and backslashes
   escaped by the driver. Remove any escaping done by hand, or it is doubled.
 - Backslash escapes in a `~/.pgpass` password are now undone, as other
   Postgres clients do. A password written there unescaped that holds a `\`
   is now read without it.
+
+The driver keeps what it read of the TLS files (`sslrootcert`, `sslcert`,
+`sslkey`), so a node has it read them again every minute: a certificate or key
+renewed on disk is used by connections opened after that.
 
 ### What a node answers
 

@@ -1,10 +1,12 @@
+use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::postgres::{PgArguments, PgConnection, PgPool, PgPoolOptions};
+use sqlx::postgres::{PgArguments, PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use sqlx::query::{Query, QueryAs};
 use sqlx::{AssertSqlSafe, Executor, FromRow, Postgres, Row};
 use uuid::Uuid;
@@ -65,12 +67,41 @@ const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// giving up; each retry needs a release to land between its two statements.
 const ACQUIRE_ATTEMPTS: usize = 3;
 
+/// How often a pool [`PostgresCoordinator::connect`] made is told to read its
+/// TLS files again.
+const TLS_REREAD: Duration = Duration::from_secs(60);
+
+/// Have `pool`'s next connections read the TLS files its options name anew.
+/// sqlx (0.9) reads them for the first and keeps what it made of them until
+/// the mode or a file is set again, so a certificate renewed on disk would
+/// never be seen.
+pub fn reread_tls_files(pool: &PgPool) {
+    let options = PgConnectOptions::clone(&pool.connect_options());
+    let mode = options.get_ssl_mode();
+    pool.set_connect_options(options.ssl_mode(mode));
+}
+
+/// [`reread_tls_files`] every [`TLS_REREAD`], until what is returned is
+/// dropped.
+fn rereading(pool: PgPool) -> JoinSet<()> {
+    let mut task = JoinSet::new();
+    task.spawn(async move {
+        loop {
+            tokio::time::sleep(TLS_REREAD).await;
+            reread_tls_files(&pool);
+        }
+    });
+    task
+}
+
 /// The coordinator on Postgres. Every state change is one statement whose
 /// predicate carries the fence, and a change that did not happen is explained
 /// by a follow-up read. Expiry is compared in the database's clock.
 #[derive(Debug, Clone)]
 pub struct PostgresCoordinator {
     pool: PgPool,
+    /// What has a pool made by [`Self::connect`] read its TLS files again.
+    rereading: Option<Arc<JoinSet<()>>>,
 }
 
 impl PostgresCoordinator {
@@ -90,7 +121,9 @@ impl PostgresCoordinator {
             .acquire_timeout(acquire_within)
             .connect(url)
             .await?;
-        Self::with_pool(pool).await
+        let mut made = Self::with_pool(pool).await?;
+        made.rereading = Some(Arc::new(rereading(made.pool.clone())));
+        Ok(made)
     }
 
     /// The options [`Self::connect`] makes its pool by: a connection let go
@@ -104,7 +137,10 @@ impl PostgresCoordinator {
     /// Over `pool`, which is best made by [`Self::pool_options`].
     pub async fn with_pool(pool: PgPool) -> Result<Self> {
         migrate(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            rereading: None,
+        })
     }
 
     /// Give the coordinator a new era, which nothing it has said carries:
@@ -2399,7 +2435,27 @@ impl Coordinator for PostgresCoordinator {
 
 #[cfg(test)]
 mod tests {
-    use super::{pending, MIGRATIONS};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use sqlx::postgres::PgPoolOptions;
+
+    use super::{pending, rereading, MIGRATIONS, TLS_REREAD};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_is_told_to_read_its_tls_files_again_until_let_go() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://u@127.0.0.1:1/db")
+            .unwrap();
+        let first = pool.connect_options();
+        let task = rereading(pool.clone());
+        tokio::time::sleep(TLS_REREAD + Duration::from_secs(1)).await;
+        let second = pool.connect_options();
+        assert!(!Arc::ptr_eq(&first, &second));
+        drop(task);
+        tokio::time::sleep(TLS_REREAD * 2).await;
+        assert!(Arc::ptr_eq(&second, &pool.connect_options()));
+    }
 
     #[test]
     fn migrations_newer_than_known_are_left_alone_and_none_is_skipped() {
