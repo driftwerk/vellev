@@ -1535,3 +1535,32 @@ async fn how_long_tenants_have_gone_without_a_backup_and_how_backups_fail_are_re
     );
     served.stop().await;
 }
+
+/// A node that runs as it is deployed reads the ages itself, once a pass
+/// has looked for tenants to back up.
+#[tokio::test]
+async fn a_node_that_backs_up_of_its_own_accord_reads_the_ages_itself() {
+    let store: Arc<dyn vellev_storage::blobs::Blobs> = Arc::new(
+        vellev_storage::blobs::ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+    );
+    let served = Cluster::new().serve_started_backing_up_to(store).await;
+    note_in(&served, "acme", 1).await;
+    let mut text = String::new();
+    for _ in 0..200 {
+        text = served.app.metrics().encoded();
+        if sample(&text, "vellev_backup_age_seconds", &[("tenant", "acme")]).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        sample(&text, "vellev_backup_tenants", &[]),
+        Some(1.0),
+        "{text}"
+    );
+    assert!(
+        sample(&text, "vellev_backup_age_seconds", &[("tenant", "acme")]).is_some(),
+        "{text}"
+    );
+    served.stop().await;
+}
