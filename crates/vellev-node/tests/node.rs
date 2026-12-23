@@ -8995,7 +8995,7 @@ impl ScratchDatabase {
             uuid::Uuid::new_v4().simple()
         );
         let making = sqlx::PgPool::connect(admin).await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&making)
             .await
             .unwrap();
@@ -9022,10 +9022,12 @@ impl Drop for ScratchDatabase {
                 .expect("a runtime to drop the database with");
             runtime.block_on(async {
                 let admin = sqlx::PgPool::connect(&admin).await?;
-                sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-                    .execute(&admin)
-                    .await
-                    .map(|_| ())
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                )))
+                .execute(&admin)
+                .await
+                .map(|_| ())
             })
         })
         .join();
@@ -12988,4 +12990,369 @@ async fn a_restore_does_not_carry_its_state_in_the_future_of_its_caller() {
     ] {
         assert!(size <= MOST, "{name}: {size} bytes");
     }
+}
+
+/// A node that ships, every ten seconds: a commit not shipped for three
+/// sweeps is behind.
+fn shipping_every_ten_seconds(cluster: &Cluster, backup: &Arc<dyn Blobs>, shipping: bool) -> Node {
+    cluster.node_from(Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        shipping,
+        ship_every: Duration::from_secs(10),
+        clock: cluster.clock.clone(),
+        ..cluster.settings()
+    })
+}
+
+#[tokio::test]
+async fn what_shipping_a_tenant_is_doing_is_told_as_it_goes() {
+    use vellev_node::ShippingState::{Behind, Bootstrapping, Ok as Fine};
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let node = shipping_every_ten_seconds(&cluster, &backup, true);
+    let acme = tenant("acme");
+    let unknown = node.shipping_status(&acme).await;
+    assert!(
+        matches!(unknown, Err(NodeError::UnknownTenant(_))),
+        "{unknown:?}"
+    );
+
+    // Nothing committed: nothing to ship.
+    node.create_tenant(&acme).await.unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Fine);
+    assert_eq!(
+        (status.committed, status.shipped, status.lag),
+        (None, None, None)
+    );
+
+    // Committed, and shipping not begun.
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Bootstrapping);
+    assert!(status.committed.is_some());
+    assert_eq!(
+        (status.shipped, status.begins, status.lag),
+        (None, None, None)
+    );
+
+    // Begun and shipped: nothing waits.
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Fine);
+    assert_eq!(status.shipped, status.committed);
+    assert_eq!(status.lag, Some(Duration::ZERO));
+    assert!(status.begins.is_some());
+    let shipped_at = status.shipped_at.expect("when the shipped commit was made");
+
+    // A commit waits: how long it has, and the shipped one is as it was.
+    cluster.clock.advance(Duration::from_secs(1));
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+    cluster.clock.advance(Duration::from_secs(5));
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Fine, "within a few sweeps");
+    assert!(status.committed > status.shipped);
+    assert_eq!(status.lag, Some(Duration::from_secs(5)));
+    assert_eq!(status.shipped_at, Some(shipped_at));
+
+    // Three sweeps and more: behind.
+    cluster.clock.advance(Duration::from_secs(25));
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Behind);
+    assert_eq!(status.lag, Some(Duration::from_secs(30)));
+
+    // Caught up.
+    node.ship_due().await.unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Fine);
+    assert_eq!(status.shipped, status.committed);
+    assert_eq!(status.lag, Some(Duration::ZERO));
+    assert!(status.shipped_at > Some(shipped_at));
+}
+
+#[tokio::test]
+async fn a_stalled_run_is_told_with_its_reason_and_how_long_its_commits_have_waited() {
+    use vellev_node::ShippingState::Stalled;
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let node = shipping_every_ten_seconds(&cluster, &backup, true);
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+    cluster.clock.advance(Duration::from_secs(7));
+    let before = node.shipping_status(&acme).await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    let base = shipping.base.expect("begun");
+    cluster
+        .coordinator
+        .stall_shipping(
+            &acme_key(),
+            shipping.incarnation,
+            base.position,
+            shipping.shipped,
+            shipping.shipped,
+            "fork: the link at position 3 is of another commit",
+        )
+        .await
+        .unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Stalled);
+    assert_eq!(
+        status.stalled.as_deref(),
+        Some("fork: the link at position 3 is of another commit")
+    );
+    assert_eq!(status.shipped, before.shipped);
+    assert_eq!(status.lag, Some(Duration::from_secs(7)));
+}
+
+#[tokio::test]
+async fn a_tenant_made_anew_is_not_told_as_shipped_or_stalled_by_what_its_name_was_before() {
+    use vellev_node::ShippingState::{Bootstrapping, Stalled};
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let node = shipping_every_ten_seconds(&cluster, &backup, true);
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    let base = shipping.base.expect("begun");
+    cluster
+        .coordinator
+        .stall_shipping(
+            &acme_key(),
+            shipping.incarnation,
+            base.position,
+            shipping.shipped,
+            shipping.shipped,
+            "fork: of the one before",
+        )
+        .await
+        .unwrap();
+    assert_eq!(node.shipping_status(&acme).await.unwrap().state, Stalled);
+
+    node.drop_tenant(&acme).await.unwrap();
+    cluster.clock.advance(hold());
+    node.purge_due().await.unwrap();
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(9, "hen", None)])
+        .await
+        .unwrap();
+    let status = node.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Bootstrapping, "{status:?}");
+    assert_eq!(
+        (status.shipped, status.stalled.as_deref(), status.begins),
+        (None, None, None),
+        "{status:?}"
+    );
+}
+
+#[tokio::test]
+async fn shipping_is_told_as_off_where_the_node_does_not_ship_and_as_paused_while_an_older_node_runs(
+) {
+    use vellev_node::ShippingState::{Off, Paused};
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let acme = tenant("acme");
+    let shipping = shipping_every_ten_seconds(&cluster, &backup, true);
+    shipping.create_tenant(&acme).await.unwrap();
+    let opened = shipping.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    shipping.begin_shipping().await.unwrap();
+    shipping.ship_due().await.unwrap();
+
+    // An older node registered: no shipping, as no link is written it cannot read.
+    let old = NodeId::generate("old");
+    cluster
+        .coordinator
+        .announce(&old, older(&shipping))
+        .await
+        .unwrap();
+    let status = shipping.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Paused);
+    assert!(status.shipped.is_some(), "what was shipped is still told");
+    cluster.coordinator.depart(&old).await.unwrap();
+
+    // A node that does not ship says so, with what is committed.
+    let not = shipping_every_ten_seconds(&cluster, &backup, false);
+    let status = not.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, Off);
+    assert!(status.committed.is_some());
+
+    // But a stall is for an operator whichever node is asked, and a node
+    // that does not ship tells it.
+    let run = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    cluster
+        .coordinator
+        .stall_shipping(
+            &acme_key(),
+            run.incarnation,
+            run.base.expect("begun").position,
+            run.shipped,
+            run.shipped,
+            "fork: of another",
+        )
+        .await
+        .unwrap();
+    let status = not.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, vellev_node::ShippingState::Stalled);
+    assert_eq!(status.stalled.as_deref(), Some("fork: of another"));
+    // Paused while stalled is still stalled.
+    cluster
+        .coordinator
+        .announce(&old, older(&shipping))
+        .await
+        .unwrap();
+    let status = shipping.shipping_status(&acme).await.unwrap();
+    assert_eq!(status.state, vellev_node::ShippingState::Stalled);
+}
+
+/// DW-1085: a node looks for tenants due a backup often enough for the
+/// interval, by that and not by a setting of its own.
+#[test]
+fn a_node_looks_for_backups_a_tenth_of_the_interval_but_never_less_often_than_before_nor_under_thirty_seconds(
+) {
+    let looking = |backup_every: Duration| {
+        Settings {
+            backup_every,
+            ..Settings::new(NodeId::generate("node"))
+        }
+        .looked_for_every()
+    };
+    let secs = Duration::from_secs;
+    assert_eq!(looking(secs(900)), secs(90));
+    // Daily, and a week: as before, every ten minutes.
+    assert_eq!(looking(secs(24 * 60 * 60)), secs(600));
+    assert_eq!(looking(secs(7 * 24 * 60 * 60)), secs(600));
+    // The longest a tenth is of: the ten minutes there were.
+    assert_eq!(looking(secs(6_000)), secs(600));
+    assert_eq!(looking(secs(6_001)), secs(600));
+    // Not under thirty seconds, however short the interval.
+    assert_eq!(looking(secs(120)), secs(30));
+    assert_eq!(looking(secs(5)), secs(30));
+    // What a test or an operator sets, if less, goes.
+    let set = Settings {
+        backup_every: secs(900),
+        backups_looked_for_every: Duration::from_millis(20),
+        ..Settings::new(NodeId::generate("node"))
+    };
+    assert_eq!(set.looked_for_every(), Duration::from_millis(20));
+}
+
+/// DW-1085: tenants backed up every 15 minutes are, to within what a look
+/// adds, not every 20 as a look every 10 minutes made them.
+#[tokio::test(start_paused = true)]
+async fn tenants_backed_up_every_fifteen_minutes_are_backed_up_about_every_fifteen_minutes() {
+    let cluster = Cluster::new();
+    let every = Duration::from_secs(900);
+    let node = cluster.node_from(Settings {
+        backups: Some(backup_store()),
+        backup_every: every,
+        backup_claim: Duration::from_secs(660),
+        backups_scheduled: true,
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    noted(&node, 1, "fox").await;
+    node.backing_up();
+
+    // Time goes by a second at a time, the cluster's clock with the node's.
+    let step = Duration::from_secs(1);
+    let began = cluster.clock.now();
+    let mut seen = 0;
+    let mut made = Vec::new();
+    for _ in 0..4_000 {
+        tokio::time::sleep(step).await;
+        cluster.clock.advance(step);
+        let now = node.backups(&tenant("acme")).await.unwrap().len();
+        if now > seen {
+            seen = now;
+            made.push((cluster.clock.now() - began).to_std().unwrap());
+        }
+        if made.len() == 3 {
+            break;
+        }
+    }
+    node.shutdown().await;
+    assert_eq!(made.len(), 3, "backups made at {made:?}");
+    for pair in made.windows(2) {
+        let gap = pair[1] - pair[0];
+        // Never before due; and no later than a look and a second or two.
+        assert!(gap >= every - Duration::from_secs(2), "{gap:?} in {made:?}");
+        assert!(
+            gap <= every + Duration::from_secs(90 + 5),
+            "{gap:?} in {made:?}: a look every ten minutes makes it twenty"
+        );
+    }
+}
+
+/// DW-1085: a pass over the tenants that made a backup is not forgotten by
+/// the passes that follow it, which find nothing due and take no time: an
+/// alert on how long a pass takes has the ten minutes it had when the node
+/// looked every ten, whatever the interval. The last pass is as it was.
+#[tokio::test(start_paused = true)]
+async fn how_long_a_pass_that_made_a_backup_took_is_told_for_ten_minutes_though_passes_that_follow_it_take_none(
+) {
+    let cluster = Cluster::new();
+    let store = Arc::new(SlowStore::new(Duration::from_secs(20)));
+    let node = cluster.node_from(Settings {
+        backups: Some(store),
+        backup_every: Duration::from_secs(900),
+        backup_claim: Duration::from_secs(660),
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    noted(&node, 1, "fox").await;
+    assert_eq!(node.backup_report().longest_recent_pass, None);
+
+    node.back_up_due().await.unwrap();
+    let busy = node.backup_report();
+    let took = busy.last_pass.unwrap();
+    assert!(took >= Duration::from_secs(20), "{busy:?}");
+    assert_eq!(busy.longest_recent_pass, Some(took), "{busy:?}");
+
+    // Passes after it, a look at a time, find nothing due.
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        node.back_up_due().await.unwrap();
+        let report = node.backup_report();
+        assert!(
+            report.last_pass < Some(Duration::from_secs(1)),
+            "{report:?}"
+        );
+        assert_eq!(report.longest_backup, None, "as it was: {report:?}");
+        assert_eq!(report.longest_recent_pass, Some(took), "within ten minutes");
+    }
+
+    // Past ten minutes it is forgotten.
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    node.back_up_due().await.unwrap();
+    let later = node.backup_report();
+    assert!(
+        later.longest_recent_pass < Some(Duration::from_secs(1)),
+        "{later:?}"
+    );
 }

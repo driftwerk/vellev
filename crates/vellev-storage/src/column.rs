@@ -442,6 +442,12 @@ impl Column {
         self.values().len() * 4
     }
 
+    /// Whether reading a vector may wait on the disk: they lie in a file
+    /// mapped into memory.
+    pub fn may_read_disk(&self) -> bool {
+        matches!(self.values, Values::Mapped(..) | Values::Spilled(..))
+    }
+
     /// The spill its frame lies in, if it was gathered in one.
     pub fn spill(&self) -> Option<std::sync::Arc<Spill>> {
         match &self.values {

@@ -2679,6 +2679,16 @@ impl State {
         self.row(self.catalog.get(collection)?.0, id)
     }
 
+    /// Whether reading the vector of the object [`Self::get`] would find
+    /// may wait on the disk.
+    pub fn vector_may_read_disk(&self, collection: &CollectionName, id: ObjectId) -> bool {
+        let found = self.catalog.get(collection);
+        match found.and_then(|(collection, _)| self.live.get(&(collection, id))) {
+            Some(Location::Segment(segment, _)) => self.segments[*segment].vectors.may_read_disk(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn row(&self, collection: CollectionId, id: ObjectId) -> Option<Live<'_>> {
         self.live
             .get(&(collection, id))

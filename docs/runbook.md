@@ -220,13 +220,38 @@ the infra repo, which owns the alerts, and the numbers they stand on:
 - **Failing.** `increase(vellev_backup_failures_total[1h]) > 0` is a
   warning, not a page: `claim` is the coordinator, `backup` is the backup
   store or a tenant's own, `prune` leaves old backups and costs only space.
-- **Slow.** `vellev_backup_pass_seconds` over half of
+- **Slow.** `vellev_backup_pass_longest_recent_seconds` over half of
   `VELLEV_BACKUP_EVERY_SECS` means tenants are no longer backed up as often
   as that: the pass is behind, and backups it makes late are made later
-  still. `vellev_backup_longest_seconds` says whether it is one tenant. A
+  still. Alert on it, not on `vellev_backup_pass_seconds`, which is the last
+  pass only: a node looks as often as every 30 seconds where tenants are
+  backed up often (below), and a pass that finds nothing due takes next to
+  no time and overwrites it. The one named is the longest of the last ten
+  minutes. `vellev_backup_longest_seconds` says whether it is one tenant. A
   backup claim is held for `VELLEV_BACKUP_CLAIM_SECS`, which must be less
   than the interval (`VELLEV_BACKUP_CLAIM_SECS=660` is to ship in the same
   deploy as `VELLEV_BACKUP_EVERY_SECS=900`).
+
+How often a node looks for tenants due a backup (DW-1085) is not a setting:
+it is a tenth of `VELLEV_BACKUP_EVERY_SECS`, no more than 10 minutes and no
+less than 30 seconds. A backup is made, once due, within that of being due:
+at 15 minutes (`VELLEV_BACKUP_EVERY_SECS=900`) a look is every 90 seconds, and
+a backup is made 15 minutes after the last was finished, plus up to a look
+(90 seconds) and the time the backup takes; a look every 10 minutes made it
+20 minutes. A day is as it was, a look every 10 minutes. A look that finds
+nothing due reads each tenant's committed position and takes, and finds it
+does not hold, its backup claim, one statement under the tenant's lock, and
+once the age of the worst backups: at 90 seconds that is about 7 times as
+many as at 10 minutes, so with many tenants watch the coordinator's load
+when the interval is set that short. A backup that fails (the backup store
+down, say) leaves the tenant due, so it is tried again at the next look: at 90
+seconds that is every 90 seconds for each tenant, with a warning in the log and
+a count in `vellev_backup_failures_total{stage="backup"}` each time, about 7
+times as often as at 10 minutes; an outage of the backup store is that for
+every tenant. Looks of nodes are one pass at a time
+each, and a tenant's backup claim keeps two nodes from backing it up at
+once, as before; a backup not made before the next is due is not made again
+beside it.
 
 ## Alerting on continuous backup (DW-668)
 
@@ -261,6 +286,41 @@ writes go on.
 - **Gone quiet.** `absent(vellev_shipping_lag_seconds)` for 10 minutes on a
   cluster that ships: no node is running the loop, or it is off, or no
   node can read the coordinator.
+
+### Asking what shipping a tenant is doing (DW-668)
+
+The metrics above say how the nodes are doing; this says how one tenant is.
+With an admin key:
+
+    vellev backup --node <url> --key <admin key> --tenant acme status
+    GET /v1/tenants/acme/backups/status
+
+It is read from the coordinator, so it is the same whichever node answers
+and whether or not a node holds the tenant. Asking changes nothing: it
+deletes nothing, begins no run, and does not turn shipping on or off.
+
+| `state` | Means | What to do |
+| --- | --- | --- |
+| `ok` | Shipped, or nothing waits, or what waits has waited under three sweeps (6 seconds at the default `ship_every` of 2). | Nothing. |
+| `behind` | A commit has waited three sweeps or more. | A few under write load are normal. If it stays, look at `vellev_shipping_failures_total` and the backup store. |
+| `stalled` | The run stopped and `stalled` says why. It never skips a commit, and ships nothing more until it is looked into. | Page. See the reason; do not clear it by restoring over the tenant. |
+| `bootstrapping` | Committed, and the run has yet to begin: it begins at a checkpoint, and waits for the tenant to be flushed. | If it stays for an hour, no node holds the tenant: it begins when one does. |
+| `paused` | A node of a release before protocol 3 is registered, and nothing is shipped while one is. What was shipped stays. | Finish the roll. |
+| `off` | The node asked does not ship: shipping is not on, or there is no backup store. | Nothing, unless it is meant to ship. |
+
+`committed` is the position of the tenant's last commit, `shipped` the
+position its run has shipped up to and `shipped_at` when that commit was
+made. `lag_seconds` is how long the first commit not yet shipped has
+waited, 0 if none waits (it is the node's clock against the database's, as
+the metric is). `begins` is the position the run starts at: nothing before
+it is in this run. `state` is told by the node asked, so `behind` goes by
+its `ship_every`.
+
+A stall shows as `stalled` whichever node is asked, one that does not ship
+included, and over `paused` and `off`: it is what an operator is to look at.
+
+`shipped` is what has been written to the backup store, not what a restore
+can be made from: for that, see the restore section below.
 
 The recovery point is stated under "Restoring from the shipped log" below.
 
@@ -405,7 +465,7 @@ whole of it); with `86400:0,604800:3600,3024000:86400`, about 300 (about
 600 in the whole of it). These are at 30 ms a store call. The store in
 these runs was in memory with the delay simulated, so real object storage,
 Postgres and production will differ: read the numbers as how the cost
-grows, and check `vellev_backup_pass_seconds` once it runs.
+grows, and check `vellev_backup_pass_longest_recent_seconds` once it runs.
 
 What this means for the settings: with every backup kept 35 days and one
 made every 15 minutes, a tenant has 3,360 backups, and a node cannot
@@ -413,7 +473,7 @@ back up more than about 30 tenants in a pass well inside the interval.
 `VELLEV_BACKUP_TIERS` is the lever: `86400:0,604800:3600,3024000:86400`
 (every backup for a day, hourly to a week, daily to 35 days) keeps about
 270, so about 300 tenants a node, and thins what is read on every pass,
-not only what is stored. Watch `vellev_backup_pass_seconds` against the
+not only what is stored. Watch `vellev_backup_pass_longest_recent_seconds` against the
 interval, and see "Alerting on backups".
 
 Not in these numbers: the coordinator's calls for each tenant (a claim, a

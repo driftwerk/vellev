@@ -513,6 +513,13 @@ impl Partition {
         }
     }
 
+    /// Wait, holding no thread, until [`Self::read`] would not have to for
+    /// a change of the partition: a request does before it reads on an
+    /// async thread.
+    pub async fn readable(&self) {
+        self.state.readable().await;
+    }
+
     /// Run `f` against a consistent view of the partition. The lock is a
     /// blocking one and is never held across an await.
     pub fn read<T>(&self, f: impl FnOnce(&State) -> T) -> T {
@@ -1887,6 +1894,18 @@ enum Marking {
     Spared,
 }
 
+/// What [`Writer::merge_giving_way`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// A checkpoint was made, at this position: ask again.
+    Made(LogPosition),
+    /// There was nothing to merge, or the merge was dropped with no
+    /// checkpoint made for another reason than a stop, as a flush due.
+    Nothing,
+    /// It was stopped, or refused, before it was made.
+    Stopped,
+}
+
 /// How a merge that had its turn ended.
 enum Ended {
     Committed(LogPosition),
@@ -1897,6 +1916,9 @@ enum Ended {
     /// Its plan came to more than its turn took of the allowance, with no
     /// room for the rest: nothing built, and to be asked for again.
     Short,
+    /// Refused before it planned, as its tenant is spared: counted as
+    /// finding nothing, and told as stopped.
+    Refused,
 }
 
 /// What whoever merges is asked and told of the flush a merge makes before
@@ -4005,9 +4027,12 @@ impl Writer {
     /// writer is due, so that the flush is not held behind other tenants'
     /// merges. Planned afresh when next asked. Once its turn has come it
     /// goes on, as [`Self::merge`] does. `flush_first` is asked of the flush
-    /// it makes before its commit, and told how it went. Also returns a
-    /// position, as a checkpoint was made, for a merge dropped once it had
-    /// flushed first: what that made due is for the next to look at.
+    /// it makes before its commit, and told how it went. A merge dropped
+    /// once it had flushed first is [`MergeOutcome::Made`], as a checkpoint was:
+    /// what that made due is for the next to look at. One that was stopped,
+    /// or refused as its writer's tenant is spared or let go, is
+    /// [`MergeOutcome::Stopped`], whatever it had flushed: there may be a merge
+    /// due still.
     ///
     /// `given_up` says whether the caller wants no merge made any more, as
     /// once its hold on the tenant is lost. It is asked once this merge is
@@ -4018,7 +4043,7 @@ impl Writer {
         given_up: &(dyn Fn() -> bool + Sync),
         flush_due: &(dyn Fn() -> bool + Sync),
         flush_first: FlushFirst<'_>,
-    ) -> Result<Option<LogPosition>> {
+    ) -> Result<MergeOutcome> {
         self.merging(None, given_up, flush_due, flush_first).await
     }
 
@@ -4062,8 +4087,13 @@ impl Writer {
     /// merge planned at another epoch commits nothing. Not for use.
     #[doc(hidden)]
     pub async fn merge_planned_at(&self, planned: Option<u64>) -> Result<Option<LogPosition>> {
-        self.merging(planned, &|| false, &|| false, FlushFirst::default())
-            .await
+        let merged = self
+            .merging(planned, &|| false, &|| false, FlushFirst::default())
+            .await?;
+        Ok(match merged {
+            MergeOutcome::Made(position) => Some(position),
+            MergeOutcome::Nothing | MergeOutcome::Stopped => None,
+        })
     }
 
     /// As [`Self::merge_planned_at`], giving way to a flush and asking of
@@ -4074,7 +4104,7 @@ impl Writer {
         given_up: &(dyn Fn() -> bool + Sync),
         flush_due: &(dyn Fn() -> bool + Sync),
         flush_first: FlushFirst<'_>,
-    ) -> Result<Option<LogPosition>> {
+    ) -> Result<MergeOutcome> {
         self.not_lost()?;
         let gate = self.asked_gate.lock().expect("gate lock").clone();
         if let Some(gate) = gate {
@@ -4093,11 +4123,11 @@ impl Writer {
             // None begins on a writer being let go: before a stop is in
             // place, so that none is left for a sweep to find.
             if self.merges_closed.load(Ordering::SeqCst) {
-                return Ok(None);
+                return Ok(MergeOutcome::Stopped);
             }
             if self.merges_spared.load(Ordering::SeqCst) {
                 self.refuse_merge();
-                return Ok(None);
+                return Ok(MergeOutcome::Stopped);
             }
             self.merge_past_loading.store(false, Ordering::SeqCst);
             self.merge_planned_mark.store(false, Ordering::SeqCst);
@@ -4111,16 +4141,16 @@ impl Writer {
             // Stopped while it waited its turn: the stop is looked for once
             // this merge's own is where a stop finds it, so none is missed.
             if self.merges_stopped.load(Ordering::SeqCst) != asked || given_up() {
-                return Ok(None);
+                return Ok(Err(MergeOutcome::Stopped));
             }
             if stopping.stopped(MergeStage::Planning) {
-                return Ok(None);
+                return Ok(Err(MergeOutcome::Stopped));
             }
             // A lease another writer holds now: the merge could never
             // commit, and is not built for nothing.
             if !self.still_leased().await? {
                 tracing::warn!("a merge is not made on a lease another writer has taken");
-                return Ok(None);
+                return Ok(Err(MergeOutcome::Nothing));
             }
             // A merge with nothing to do waits for no turn among the node's
             // merge builds. One that finds work plans it again, with its turn and no
@@ -4142,17 +4172,17 @@ impl Writer {
                 (bytes, over_cap)
             });
             self.note_over_cap(over_cap);
-            Ok::<_, StorageError>(bytes)
+            Ok::<_, StorageError>(bytes.ok_or(MergeOutcome::Nothing))
         };
         // Ended before it asks for its turn, however it ends: the place
         // kept for this writer's merges, and a turn kept there, are given
         // up, not left idle until they are let go.
         let may_merge = may_merge.await;
         let mut bytes = match may_merge {
-            Ok(Some(bytes)) => bytes,
-            nothing => {
+            Ok(Ok(bytes)) => bytes,
+            unmade => {
                 lock(&self.merge_place).take();
-                return nothing.map(|_| None);
+                return unmade.map(|unmade| unmade.err().unwrap_or(MergeOutcome::Nothing));
             }
         };
         // Its turn among the node's merge builds, with which it plans, with
@@ -4181,7 +4211,10 @@ impl Writer {
                             (false, false) => MergeEnd::Nothing,
                         });
                 }
-                return Ok(None);
+                return Ok(match stopping.is_stopped() {
+                    true => MergeOutcome::Stopped,
+                    false => MergeOutcome::Nothing,
+                });
             };
             let ended = self.merged_in_turn(build, planned, &stopping, flush_first);
             match ended.await {
@@ -4198,14 +4231,17 @@ impl Writer {
         let end = match &ended {
             Ok(Ended::Committed(_)) => MergeEnd::Committed,
             Ok(Ended::Dropped(end) | Ended::DroppedFlushed(end, _)) => *end,
-            Ok(Ended::Short) => MergeEnd::Nothing,
+            Ok(Ended::Short | Ended::Refused) => MergeEnd::Nothing,
             Err(_) => MergeEnd::Failed,
         };
         self.timings.ended(end);
         ended.map(|ended| match ended {
-            Ended::Committed(position) => Some(position),
-            Ended::Dropped(_) | Ended::Short => None,
-            Ended::DroppedFlushed(_, position) => Some(position),
+            Ended::Committed(position) => MergeOutcome::Made(position),
+            Ended::Refused
+            | Ended::Dropped(MergeEnd::Stopped)
+            | Ended::DroppedFlushed(MergeEnd::Stopped, _) => MergeOutcome::Stopped,
+            Ended::Dropped(_) | Ended::Short => MergeOutcome::Nothing,
+            Ended::DroppedFlushed(_, position) => MergeOutcome::Made(position),
         })
     }
 
@@ -4335,7 +4371,7 @@ impl Writer {
         match self.marked_planned(stopping) {
             Marking::Planned => {}
             Marking::Stopped => return Ok(self.given_up(planned)),
-            Marking::Spared => return Ok(Ended::Dropped(MergeEnd::Nothing)),
+            Marking::Spared => return Ok(Ended::Refused),
         }
         let MergePlanned {
             merge,
