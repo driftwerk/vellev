@@ -291,6 +291,9 @@ the metric is). `begins` is the position the run starts at: nothing before
 it is in this run. `state` is told by the node asked, so `behind` goes by
 its `ship_every`.
 
+A stall shows as `stalled` whichever node is asked, one that does not ship
+included, and over `paused` and `off`: it is what an operator is to look at.
+
 `shipped` is what has been written to the backup store, not what a restore
 can be made from: for that, see the restore section below.
 
