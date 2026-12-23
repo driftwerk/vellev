@@ -1298,7 +1298,12 @@ mod tests {
             after: None,
             log_position: LogPosition(2),
             manifest: Some(ManifestRef("restored".into())),
-            restore: None,
+            restore: Some(super::super::Restore {
+                request: vellev_core::RequestId::generate(),
+                asked: [0; 32],
+                from: LogPosition(0),
+                from_at: Utc::now(),
+            }),
             adopting: Some(to_be.lineage),
         };
         let refused = c.commit(&lease, restoring).await;
