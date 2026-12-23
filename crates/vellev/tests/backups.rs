@@ -673,6 +673,15 @@ async fn the_status_of_shipping_says_where_it_has_got_to_and_changes_nothing() {
         "{said}"
     );
     assert_eq!(said.get("stalled"), None, "{said}");
+    // The client reads it as the node says it.
+    let client = vellev_client::Client::connect(&[&served.url], KEY, Default::default()).unwrap();
+    let read = client
+        .tenant(&vellev_core::TenantId::new("acme").unwrap())
+        .backup_status()
+        .await
+        .unwrap();
+    assert_eq!(read.state, vellev_api::BackupState::Ok);
+    assert_eq!(read.shipped, said["shipped"].as_u64());
 
     // Asked again, and as often, it is the same and takes nothing from the
     // backups there are.
