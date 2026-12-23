@@ -11,5 +11,6 @@ pub mod inherited;
 pub mod memory;
 pub mod metrics;
 mod problem;
+pub mod sampler;
 pub mod server;
 mod turns;
