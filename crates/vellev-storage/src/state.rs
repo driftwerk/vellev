@@ -4534,7 +4534,7 @@ mod tests {
     #[test]
     fn a_fields_rows_go_by_rows_left_and_its_postings_by_holders_left() {
         let shape = FieldShape {
-            holders: 100,
+            holders: 300,
             postings: 1_800,
             rows: (0..100).collect(),
             ..FieldShape::default()
@@ -4547,8 +4547,57 @@ mod tests {
                 800.0 * rows + 1_000.0 * holders,
                 "{holders} of holders, {rows} of rows"
             );
-            assert_eq!(field.live_holders, 100.0 * holders);
+            assert_eq!(field.live_holders, 300.0 * holders);
         }
+    }
+
+    /// Row `n` of "a" holding `title`, if any, and nothing else.
+    fn only_a_title(n: u128, title: Option<&str>) -> Op {
+        let Op::Upsert {
+            collection,
+            mut object,
+        } = titled(0, n, 0)
+        else {
+            unreachable!("a row is upserted");
+        };
+        object.properties.clear();
+        if let Some(title) = title {
+            let title = Value::Text(title.to_string());
+            object.properties.insert("title".to_string(), title);
+        }
+        Op::Upsert { collection, object }
+    }
+
+    /// The rows that die have no title: the field keeps every row it had,
+    /// however few of the collection's are left.
+    #[test]
+    fn deaths_of_rows_without_a_field_leave_the_fields_rows() {
+        let row = |n: u128| only_a_title(n, n.is_multiple_of(10).then_some("a"));
+        left_after(20_000, row, |n| !n.is_multiple_of(10));
+    }
+
+    /// Rows of words each in no other die, beside rows that say a few words
+    /// over and over between them: what is left reads no shorter for it.
+    #[test]
+    fn deaths_of_words_said_once_leave_what_the_rest_share() {
+        let row = |n: u128| match n % 2 {
+            0 => {
+                let own: Vec<String> = (0..400).map(|at| format!("u{}", n * 400 + at)).collect();
+                with_title(n, &own.join(" "), &[])
+            }
+            _ => titled(0, n, 100),
+        };
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..2_000).map(row).collect());
+        built.flush();
+        built.commit((0..2_000).step_by(2).map(|n| delete(0, n)).collect());
+        let mut left = Built::new(&[]);
+        left.commit(two_shapes(&[0]));
+        left.commit((1..2_000).step_by(2).map(row).collect());
+        left.flush();
+        let (got, want) = (reckoned_whole(&built.state), reckoned_whole(&left.state));
+        assert!(got.indexed >= 0.95 * want.indexed, "{got:?}, of {want:?}");
     }
 
     /// Long rows, most of a segment's, die and short ones stay: what is left
