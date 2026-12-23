@@ -24,7 +24,9 @@ use serde_json::Value as Json;
 use vellev_core::{Collection, DataType, Object, Value};
 
 /// How deeply filters may nest; far beyond any real query, and shallow
-/// enough that evaluating one cannot exhaust the stack.
+/// enough that evaluating one cannot exhaust the stack. An `and` at the
+/// root is not counted: it is where a node joins a collection's access rule
+/// to the caller's filter, which keeps the whole of this depth.
 pub const MAX_DEPTH: usize = 32;
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -173,7 +175,14 @@ enum Node {
 
 impl Filter {
     pub fn compile(&self, collection: &Collection) -> Result<Predicate, FilterError> {
-        self.compiled(collection, MAX_DEPTH).map(Predicate)
+        match self {
+            Filter::And(filters) => filters
+                .iter()
+                .map(|f| f.compiled(collection, MAX_DEPTH))
+                .collect::<Result<_, _>>()
+                .map(|all| Predicate(Node::And(all))),
+            filter => filter.compiled(collection, MAX_DEPTH).map(Predicate),
+        }
     }
 
     fn compiled(&self, collection: &Collection, depth: usize) -> Result<Node, FilterError> {

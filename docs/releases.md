@@ -631,6 +631,10 @@ A node of an earlier release does not know the flag and exits with status
     mark is comparable across this change. That wait is also told in its
     two halves, as `{part="queued"}`, for a let-go that had a slot, and
     `{part="not_reached"}`, for one the deadline came to first.
+- **A filter as deep as the limit is taken from a person reading a ruled
+  collection**, where the access rule joined to it made it too deep. To
+  that end an `and` at the root of a filter no longer counts towards the
+  32 levels, for any caller, and in `Filter::compile` of `vellev-index`.
 
 ### Numbers are read exactly
 

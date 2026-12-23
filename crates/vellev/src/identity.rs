@@ -168,6 +168,12 @@ impl Viewer {
             return filter;
         };
         Some(match filter {
+            // Joined into the caller's own `and`, so that what it holds
+            // nests no deeper than it did without the rule.
+            Some(Filter::And(mut all)) => {
+                all.insert(0, rule);
+                Filter::And(all)
+            }
             Some(filter) => Filter::And(vec![rule, filter]),
             None => rule,
         })
