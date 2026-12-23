@@ -1185,7 +1185,7 @@ mod tests {
             let gone = tiers().drops(at(now as i64), &left);
             let mut next = Vec::new();
             let mut at_left = 0;
-            for (i, dropped) in was.iter().enumerate() {
+            for dropped in was.iter() {
                 if *dropped {
                     next.push(true);
                 } else {
