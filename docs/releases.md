@@ -516,6 +516,14 @@ A node of an earlier release does not know the flag and exits with status
   13,340 objects/s, group commits unchanged), opening 4M rows from
   their segments about 12% longer, resident memory about 10% more.
   Searches are unchanged.
+- **Merge builds can be given an allowance.** `VELLEV_MERGE_BUILD_BYTES`
+  bounds what merge builds plan to hold between them, and
+  `VELLEV_MERGE_BUILDS` sets how many run at once. Unset, neither limits
+  anything.
+  A merge that gave its turn back while it waited to commit is now dropped
+  once a restore is under way, allowance or none; should the restore fail,
+  its segments are merged again.
+  `vellev_merge_cap_short` and `vellev_segments_full_unclustered` are new.
 - **Merges are stopped at a hard line on measured memory.** A node whose
   cgroup has a `memory.max` watches its anonymous memory, and at
   `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),
@@ -807,6 +815,22 @@ it, which a node that says nothing of it does not have. In `vellev-api`:
 `Stored::vector()`, which gives the vector from whichever form came (the
 array if both). All of these types are `#[non_exhaustive]`, so the
 additions are not breaking.
+
+`vellev-client` sends and reads base64 when it is set to:
+`Options::vector_format(VectorFormat::Base64)` (default `Json`, as before).
+Its request types are unchanged (`vector: Option<Vec<f32>>`); the client
+turns the `vector` of an object, a patch, a nearest or hybrid search, and
+of each upsert, insert and patch of a batch, into a string as it sends it,
+and adds `vector_format: "base64"` to a search or list that asks for
+vectors, and to a read of one object. A property of an object called
+`vector` is its owner's and is left as it is. What is read has the vector
+in `Stored::vector_base64`; read it with `Stored::vector()`. Before the
+first request that needs it the client asks `/v1/limits` and fails with
+`Error::Unusable` where the node does not say `vector_base64`, rather than
+send what a node of the release before would refuse (a search or list) or
+answer with an array it did not ask for (a read of one object).
+The answer is kept for the client, not for each address: upgrade every
+node before setting `Base64`, and restart a client after a rollback.
 
 ### vellev-api
 

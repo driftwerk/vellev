@@ -485,7 +485,8 @@ release before stopped.
 
 ## Between nodes
 
-A node sends writes for a tenant on to the node that holds it, marked
+A node sends writes for a tenant on to the node that holds it, and a
+search it cannot use the collection's model for (DW-669), marked
 with `x-vellev-forwarded`, which carries the protocol the sender speaks
 (`vellev_node::PROTOCOL`); a node receiving one takes any value. Each node
 registers the protocol it speaks.

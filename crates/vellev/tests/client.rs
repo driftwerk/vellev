@@ -899,6 +899,9 @@ mod releasing {
             self.inner.commit(lease, commit).await
         }
 
+        async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>> {
+            self.inner.holder(key).await
+        }
         async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
             self.inner.committed(key).await
         }
@@ -2318,6 +2321,9 @@ async fn a_search_a_node_cannot_embed_for_is_answered_by_one_that_can() {
     // With no node set up right, the search fails once its tries are
     // spent, and says how and where the fault lies; a hybrid search is
     // answered by the words alone.
+    // The node set up right gives the tenant up as it stops: while it held
+    // it, the other sent the search on to it (DW-669).
+    right.node.shutdown().await;
     let only_wrong = Client::connect(&[&wrong.url], KEY, quick(3)).unwrap();
     let notes = only_wrong
         .tenant(&tenant("acme"))

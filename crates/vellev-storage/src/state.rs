@@ -25,6 +25,8 @@ use crate::format::{
     SegmentMeta,
 };
 use crate::freed::off_the_async_threads;
+use crate::gate::Charge;
+use crate::merge_builds::MergeBuilds;
 use crate::merge_builds::OnPool;
 use crate::published::FreesHeld;
 use crate::spill::{SpillAsked, SPILLED_AT_ONCE};
@@ -91,6 +93,13 @@ fn balanced(run: &[(usize, usize)], merging: &Merging) -> bool {
     most <= all - most
 }
 
+/// Whether a segment of `live` rows, a merge of it alone reckoned to hold
+/// `reckoned`, is full: under half a merge's worth of rows and under half
+/// the cap is what is not.
+fn full(live: usize, reckoned: usize, merging: &Merging) -> bool {
+    live >= merging.rows / 2 || reckoned >= merging.build_at_most.div_ceil(2)
+}
+
 /// What a plan comes to: the run of segments to merge next, if any is due.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Planned {
@@ -129,7 +138,7 @@ fn planned_run(
     let small: Vec<bool> = segments
         .iter()
         .enumerate()
-        .map(|(at, &(_, live))| live < merging.rows / 2 && reckoned(at..at + 1) < cap.div_ceil(2))
+        .map(|(at, &(_, live))| !full(live, reckoned(at..at + 1), merging))
         .collect();
     // A run of small ones is merged once it is `fanout` long, or once it is
     // as large as it can grow, the next being too many to add: flushes take
@@ -931,6 +940,21 @@ fn segment_bytes(rows: &[Row], vectors: &Column) -> usize {
     rows.iter().map(row_bytes).sum::<usize>() + vectors.resident()
 }
 
+/// How many times its plan a merge build may hold at its peak, as the
+/// reckoning's bounds have it: a cap is its allowance over this.
+pub const PLANNED_FACTOR: usize = 2;
+
+/// About what a merge is reckoned to hold for each row of 768 dimensions and
+/// a short text, gathered on disk: what a cap is told in rows by.
+pub const MERGE_ROW_BYTES: usize = 2_100;
+
+/// How many merge builds an `allowance` of bytes is shared among, where none
+/// is set.
+pub fn merge_builds_for(allowance: usize) -> usize {
+    let one = 2 * CLUSTERED_ABOVE * MERGE_ROW_BYTES * PLANNED_FACTOR;
+    (allowance / one).max(1)
+}
+
 /// What a merge holds at its peak, reckoned by stage (node memory note,
 /// §2.1, and merge note, §7.7): what it gathers, and on top of that the
 /// most of what each stage of its build holds. Each is what the live rows of
@@ -1718,6 +1742,9 @@ pub(crate) struct Discarded {
     bytes: usize,
     /// Those bytes as counted until they are freed, if they are.
     counted: Vec<Counted>,
+    /// And as charged to the allowance on merges until then, if a merge
+    /// replaced segments.
+    charged: Option<Charge>,
 }
 
 /// `bytes` counted in `freeing` until this goes.
@@ -1750,6 +1777,14 @@ impl Discarded {
         self.counted.push(Counted { freeing, bytes });
     }
 
+    /// Charge it to `builds`' allowance until it is freed, if a merge
+    /// replaced segments: they are held beside whatever is built.
+    pub(crate) fn charge_to(&mut self, builds: &MergeBuilds) {
+        if self.replaced() {
+            self.charged = Some(builds.charge(self.bytes));
+        }
+    }
+
     /// Whether it holds segments a merge replaced: all of it then goes on
     /// alone, the rows of the flush committed with them too.
     pub(crate) fn replaced(&self) -> bool {
@@ -1767,6 +1802,7 @@ impl Discarded {
         let indexes = std::mem::take(&mut self.indexes);
         let segments = std::mem::take(&mut self.segments);
         let counted = std::mem::take(&mut self.counted);
+        let charged = self.charged.take();
         let held = self.held.take();
         #[cfg(test)]
         let probe = self.probe.take();
@@ -1777,7 +1813,7 @@ impl Discarded {
             #[cfg(test)]
             drop(probe);
             drop((segments, rows, indexes));
-            drop(counted);
+            drop((counted, charged));
         }
     }
 }
@@ -2292,6 +2328,8 @@ pub struct Figures {
     pub unmerged_rows: u64,
     /// As [`State::probes`].
     pub probes: Probes,
+    /// As [`State::full_unclustered`], under the writer's [`Merging`].
+    pub full_unclustered: usize,
 }
 
 impl State {
@@ -2336,6 +2374,38 @@ impl State {
             figures.count(meta);
         }
         figures
+    }
+}
+
+impl State {
+    /// How many segments `merging` leaves as full, to be merged with no
+    /// other, that still have vectors with no clustered index.
+    pub fn full_unclustered(&self, merging: &Merging) -> usize {
+        let scanned = |segment: &&Segment| {
+            let mut indexes = segment.indexes.values();
+            indexes.any(|index| matches!(index.vectors, Some(Vectors::Binary(_))))
+        };
+        let is_full = |(at, segment): &(usize, &Segment)| {
+            let live = segment.dead.rows() - segment.dead.count();
+            full(live, self.reckoned_alone(*at, merging), merging)
+        };
+        let segments = self.segments.iter().enumerate();
+        let segments = segments.filter(|(_, segment)| scanned(segment));
+        segments.filter(is_full).count()
+    }
+
+    /// What a merge of the segment at `at` alone is reckoned to hold:
+    /// nothing with no cap to hold it to.
+    fn reckoned_alone(&self, at: usize, merging: &Merging) -> usize {
+        if merging.build_at_most == usize::MAX {
+            return 0;
+        }
+        let merge = Merge {
+            run: at..at + 1,
+            keys: Vec::new(),
+        };
+        self.merge_reckoning(&merge, merging.clustered_above, None)
+            .peak()
     }
 }
 
@@ -3516,6 +3586,7 @@ impl State {
             bytes: segments.iter().map(|segment| segment.resident).sum(),
             segments,
             counted: Vec::new(),
+            charged: None,
         }
     }
 
@@ -3824,6 +3895,7 @@ impl State {
             segments: Vec::new(),
             bytes: *bytes,
             counted: Vec::new(),
+            charged: None,
         };
         *bytes = rows.iter().map(row_bytes).sum();
         discarded.bytes -= *bytes;
@@ -5451,6 +5523,100 @@ mod tests {
         held(&built);
         let dead: usize = built.state.segments.iter().map(|s| s.dead.count()).sum();
         assert!(dead > 500, "{dead} rows died");
+    }
+
+    /// M3-R2: the row a node's cap is counted in comes to what a merge of
+    /// real ones is reckoned at, gathered on disk: 768 dimensions and a short
+    /// text.
+    #[test]
+    fn the_reference_row_is_what_a_merge_of_short_text_reckons_a_row() {
+        const ROWS: u128 = 20_000;
+        let mut built = Built::new(&[]);
+        let mut schema = schema("docs");
+        schema.properties = vec![Property::new("text", DataType::Text).searchable()];
+        schema.embedding.dimensions = 768;
+        built.commit(vec![Op::CreateCollection {
+            id: CollectionId(0),
+            schema: Box::new(schema),
+        }]);
+        for quarter in 0..4 {
+            let rows = (0..ROWS / 4).map(|n| {
+                let n = quarter * (ROWS / 4) + n;
+                let words: Vec<String> =
+                    (0..12).map(|at| format!("w{}", (n + at) % 2_000)).collect();
+                Op::Upsert {
+                    collection: CollectionId(0),
+                    object: Object {
+                        id: oid(n),
+                        properties: BTreeMap::from([(
+                            "text".to_string(),
+                            Value::Text(words.join(" ")),
+                        )]),
+                        vector: Some(vec![1.0; 768]),
+                    },
+                }
+            });
+            built.commit(rows.collect());
+            built.flush();
+        }
+        let whole = Merge {
+            run: 0..4,
+            keys: Vec::new(),
+        };
+        let reckoning = built
+            .state
+            .merge_reckoning(&whole, CLUSTERED_ABOVE, Some(0));
+        let row = reckoning.peak() as f64 / ROWS as f64;
+        let off = MERGE_ROW_BYTES as f64 / row - 1.0;
+        assert!(off.abs() <= 0.3, "{MERGE_ROW_BYTES} a row, reckoned {row}");
+    }
+
+    /// M3-R2: unset, the count of merge builds is the largest whose cap holds
+    /// twice `CLUSTERED_ABOVE` reference rows, and at least one.
+    #[test]
+    fn an_allowance_derives_as_many_builds_as_each_hold_a_clustered_merge() {
+        // What one build's allowance must be: its rows, twice over, as the
+        // plan's factor has it.
+        let one = 2 * CLUSTERED_ABOVE * MERGE_ROW_BYTES * PLANNED_FACTOR;
+        for (allowance, builds) in [
+            (0, 1),
+            (one - 1, 1),
+            (one, 1),
+            (2 * one - 1, 1),
+            (2 * one, 2),
+            (7 * one + 1, 7),
+        ] {
+            assert_eq!(merge_builds_for(allowance), builds, "{allowance}");
+        }
+    }
+
+    /// A segment too large to be merged again, by its rows or by the cap,
+    /// whose vectors are scanned, is counted.
+    #[test]
+    fn full_segments_with_no_clustered_index_are_counted() {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        let rows = SHORTLIST_ABOVE as u128 + 1;
+        for segment in 0..2 {
+            let from = segment * rows;
+            built.commit((from..from + rows).map(|n| titled(0, n, 1)).collect());
+            built.flush();
+        }
+        // And a small one.
+        built.commit((2 * rows..2 * rows + 10).map(|n| titled(0, n, 1)).collect());
+        built.flush();
+        let full = |merging: Merging| built.state.full_unclustered(&merging);
+        let by_rows = Merging {
+            rows: 2 * rows as usize,
+            ..Merging::default()
+        };
+        assert_eq!(full(by_rows), 2);
+        assert_eq!(full(Merging::default()), 0);
+        let by_cap = Merging {
+            build_at_most: 1_000_000,
+            ..Merging::default()
+        };
+        assert_eq!(full(by_cap), 2);
     }
 
     /// A run of tombstones alone is what they take, when anything older is

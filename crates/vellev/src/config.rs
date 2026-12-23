@@ -335,6 +335,14 @@ pub struct Config {
     /// `too_large`).
     #[arg(long, env = "VELLEV_RECALL_SAMPLE_MAX_BYTES", default_value_t = 4 * 1024 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..))]
     pub recall_sample_max_bytes: u64,
+    /// The bytes all merge builds together may hold. Each build's merges
+    /// are kept small enough to fit its share. Unset, no limit.
+    #[arg(long, env = "VELLEV_MERGE_BUILD_BYTES", value_parser = clap::value_parser!(u64).range(1..))]
+    pub merge_build_bytes: Option<u64>,
+    /// How many merges are built at once. Unset, as many as
+    /// VELLEV_MERGE_BUILD_BYTES gives room for, or 2 without it.
+    #[arg(long, env = "VELLEV_MERGE_BUILDS", value_parser = clap::value_parser!(u32).range(1..=1024))]
+    pub merge_builds: Option<u32>,
     /// The hard memory line, as a percentage of the cgroup's `memory.max`:
     /// while the node's anonymous memory is at or past it, merges are
     /// stopped, the one planned last first, and its tenant is let go if
@@ -816,6 +824,10 @@ impl Config {
         let settings = Settings {
             lease: Duration::from_secs(self.lease_secs),
             flush_rows: self.flush_rows,
+            merge_build_bytes: self
+                .merge_build_bytes
+                .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
+            merge_builds: self.merge_builds.map(|builds| builds as usize),
             backlog_rows: self.backlog_rows,
             flush_backoff: Duration::from_millis(self.flush_backoff_ms),
             warm: self
@@ -1190,6 +1202,17 @@ pub(crate) mod tests {
             "memory://",
         ];
         Parsed::parse_from(required.iter().chain(extra)).config
+    }
+
+    #[test]
+    fn the_merge_allowance_and_builds_reach_the_node_as_set() {
+        let node = NodeId::generate("node");
+        let settings = |extra: &[&str]| config(extra).settings(node.clone(), None).unwrap();
+        let unset = settings(&[]);
+        assert_eq!((unset.merge_build_bytes, unset.merge_builds), (None, None));
+        let set = settings(&["--merge-build-bytes", "1000000000", "--merge-builds", "3"]);
+        assert_eq!(set.merge_build_bytes, Some(1_000_000_000));
+        assert_eq!(set.merge_builds, Some(3));
     }
 
     /// With no database, from the command line, the environment or a

@@ -44,7 +44,7 @@ use crate::mutation::{Batch, Mutation, Receipt, Unembedded, Vectorize, Weight};
 use crate::published::{FreesHeld, Published};
 use crate::state::{
     self, Discarded, Figures, Fit, Indexes, Loaded, Merge, Merging, Names, Reckoning, Run, Shape,
-    Snapshot, State, Stored,
+    Snapshot, State, Stored, PLANNED_FACTOR,
 };
 use crate::stopping::{MergeStage, Stopping};
 use crate::timings::{
@@ -506,6 +506,11 @@ impl Partition {
     /// no budget: it goes by itself. Read without the lock, as those are.
     pub fn freeing(&self) -> usize {
         self.state.freeing()
+    }
+
+    /// Count full segments in [`Self::figures`] as `merging` has them.
+    fn merging_as(&self, merging: Merging) {
+        self.state.merging_as(merging);
     }
 
     /// Hold the free of what a merge's commit takes out from now on, at the
@@ -1574,6 +1579,9 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct MergeGate {
     pub reached: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
+    /// What the merge that last arrived would hold of the allowance for
+    /// what it built.
+    pub weighed: AtomicUsize,
 }
 
 /// A writer's building lock held, for whom and since when: the hold is
@@ -1690,6 +1698,9 @@ enum Ended {
     /// Dropped having flushed first, at the position: a checkpoint was
     /// made, and whatever it makes due has yet to be looked at.
     DroppedFlushed(MergeEnd, LogPosition),
+    /// Its plan came to more than its turn took of the allowance, with no
+    /// room for the rest: nothing built, and to be asked for again.
+    Short,
 }
 
 /// What whoever merges is asked and told of the flush a merge makes before
@@ -1907,6 +1918,7 @@ impl Writer {
 
     /// Merge and index segments as `merging` says, instead of as by default.
     pub fn merging_with(self, merging: Merging) -> Self {
+        self.partition.merging_as(merging);
         Self { merging, ..self }
     }
 
@@ -2584,6 +2596,7 @@ impl Writer {
                 let adopting = Instant::now();
                 let mut adopted = self.partition.adopting(adopt);
                 adopted.count_in(self.timings.freeing_counted());
+                adopted.charge_to(&self.merge_builds);
                 if let Some(taking) = taking {
                     let unflushed = self.partition.read(State::unflushed);
                     let (waited, capped) = taking.committed(unflushed);
@@ -3749,36 +3762,50 @@ impl Writer {
             // Stopped while it waited its turn: the stop is looked for once
             // this merge's own is where a stop finds it, so none is missed.
             if self.merges_stopped.load(Ordering::SeqCst) != asked {
-                return Ok(false);
+                return Ok(None);
             }
             if stopping.stopped(MergeStage::Planning) {
-                return Ok(false);
+                return Ok(None);
             }
             // A lease another writer holds now: the merge could never
             // commit, and is not built for nothing.
             if !self.still_leased().await? {
                 tracing::warn!("a merge is not made on a lease another writer has taken");
-                return Ok(false);
+                return Ok(None);
             }
             // A merge with nothing to do waits for no turn among the node's
             // merge builds. One that finds work plans it again, with its turn and no
             // lock, as the partition may have changed meanwhile.
             let spills = self.partition.blobs.spills();
             let spilled = spills.as_ref().map(Spills::held_going_up);
-            let (merge, over_cap) = self
-                .partition
-                .read(|state| state.merge_within(&self.merging, spilled));
+            // And what its turn takes of the allowance, if there is one.
+            let limited = self.merge_builds.limited();
+            let (bytes, over_cap) = self.partition.read(|state| {
+                let (merge, over_cap) = state.merge_within(&self.merging, spilled);
+                let bytes = merge.map(|merge| match limited {
+                    true => {
+                        let above = self.merging.clustered_above;
+                        let reckoning = state.merge_reckoning(&merge, above, spilled);
+                        reckoning.peak().saturating_mul(PLANNED_FACTOR)
+                    }
+                    false => 0,
+                });
+                (bytes, over_cap)
+            });
             self.note_over_cap(over_cap);
-            Ok::<_, StorageError>(merge.is_some())
+            Ok::<_, StorageError>(bytes)
         };
         // Ended before it asks for its turn, however it ends: the place
         // kept for this writer's merges, and a turn kept there, are given
         // up, not left idle until they are let go.
         let may_merge = may_merge.await;
-        if !matches!(may_merge, Ok(true)) {
-            lock(&self.merge_place).take();
-            return may_merge.map(|_| None);
-        }
+        let mut bytes = match may_merge {
+            Ok(Some(bytes)) => bytes,
+            nothing => {
+                lock(&self.merge_place).take();
+                return nothing.map(|_| None);
+            }
+        };
         // Its turn among the node's merge builds, with which it plans, with
         // no lock, in one read; gathered, built, uploaded and loaded
         // without the lock, so that flushes go on meanwhile;
@@ -3787,23 +3814,48 @@ impl Writer {
         // held, with what the build is reckoned to hold, by every piece of
         // work that holds what the merge gathers or builds, and let go with
         // the last of them, not when the merge is dropped (§7.7).
-        let Some(build) = self.merge_turn(&stopping, flush_due).await? else {
-            return Ok(None);
-        };
         // Counted by what ended it, once it has its turn: a stop too late
         // to end it, as one past loading back, hides nothing of what did.
-        let ended = self
-            .merged_in_turn(build, planned, &stopping, flush_first)
-            .await;
+        let mut asked_again = false;
+        let epoch = self.epoch();
+        let ended = loop {
+            let Some(build) = self.merge_turn(&stopping, flush_due, bytes).await? else {
+                // One that had a turn is counted by what ended it.
+                if asked_again {
+                    // Under way first, as in `merged_in_turn`: one that has
+                    // ended moved the epoch before it cleared this.
+                    let restoring = self.restoring.load(Ordering::SeqCst) || self.stale(epoch);
+                    self.timings
+                        .ended(match (restoring, stopping.is_stopped()) {
+                            (true, _) => MergeEnd::Stale,
+                            (false, true) => MergeEnd::Stopped,
+                            (false, false) => MergeEnd::Nothing,
+                        });
+                }
+                return Ok(None);
+            };
+            let ended = self.merged_in_turn(build, planned, &stopping, flush_first);
+            match ended.await {
+                // Its plan grew past what it asked, with no room for the
+                // rest: asked again for what the cap lets any plan come to,
+                // which its next plan is within.
+                Ok(Ended::Short) => {
+                    asked_again = true;
+                    bytes = self.merging.build_at_most.saturating_mul(PLANNED_FACTOR);
+                }
+                ended => break ended,
+            }
+        };
         let end = match &ended {
             Ok(Ended::Committed(_)) => MergeEnd::Committed,
             Ok(Ended::Dropped(end) | Ended::DroppedFlushed(end, _)) => *end,
+            Ok(Ended::Short) => MergeEnd::Nothing,
             Err(_) => MergeEnd::Failed,
         };
         self.timings.ended(end);
         ended.map(|ended| match ended {
             Ended::Committed(position) => Some(position),
-            Ended::Dropped(_) => None,
+            Ended::Dropped(_) | Ended::Short => None,
             Ended::DroppedFlushed(_, position) => Some(position),
         })
     }
@@ -3866,6 +3918,12 @@ impl Writer {
         // One that begins after this is the gather's to see, and the commit's.
         if self.restoring.load(Ordering::SeqCst) || self.stale(planned) {
             return Ok(Ended::Dropped(MergeEnd::Stale));
+        }
+        // Its bytes go by this plan, before it is marked planned, so that one
+        // that goes back to the queue never reads as planned.
+        let bytes = plan.reckoning.peak().saturating_mul(PLANNED_FACTOR);
+        if self.merge_builds.limited() && !build.resize(bytes) {
+            return Ok(Ended::Short);
         }
         // Marked planned, under the lock a stop is asked under, and the stop
         // looked at first, so that a merge a sweep stopped before this is
@@ -3971,18 +4029,30 @@ impl Writer {
         let merged = merged?;
         let gate = self.merge_gate.lock().expect("gate lock").clone();
         if let Some(gate) = gate {
+            let charged = build.charged_for((merged.weighing())());
+            gate.weighed.store(charged, Ordering::SeqCst);
             gate.reached.notify_one();
             gate.release.notified().await;
         }
         // Flush first what is due, if it has the lock with its turn and is
         // not to be dropped: see `lock_to_commit`, and `flushed_first`.
-        let (mut guard, mut waited) = self.lock_to_commit(&build, &merged).await;
+        let (guard, mut waited) = self.lock_to_commit(&build, &merged).await;
+        let Some(mut guard) = guard else {
+            return Ok(self.dropped_for_restore());
+        };
         let mut flushed = None;
         let due = self.lag.due(self.partition.read(State::unflushed));
         if due && build.holds_turn() && self.epoch() == planned && (flush_first.may_be_tried)() {
             self.timed(Timed::BuildingWait(Holder::Flush), waited);
             flushed = self.flushed_first(guard, flush_first).await?;
-            (guard, waited) = self.lock_to_commit(&build, &merged).await;
+            let again = self.lock_to_commit(&build, &merged).await;
+            let Some(locked) = again.0 else {
+                return Ok(match flushed {
+                    Some(position) => Ended::DroppedFlushed(MergeEnd::Stale, position),
+                    None => self.dropped_for_restore(),
+                });
+            };
+            (guard, waited) = (locked, again.1);
         }
         self.timed(Timed::BuildingWait(Holder::MergeCommit), waited);
         let _building = Building {
@@ -4101,7 +4171,9 @@ impl Writer {
     /// With its turn it waits at most [`crate::TURN_IDLE_AT_MOST`], and
     /// until a restore is seen to hold the lock, which holds it for longer
     /// than that. Then the turn goes back, and the merge waits on: it has
-    /// done its work, and only commits. A merge with no turn, or one that
+    /// done its work, and only commits, unless a restore is seen, when no
+    /// guard is given back and the merge is dropped, so that what it holds
+    /// is not held through the restore. A merge with no turn, or one that
     /// gave it back here, flushes its rows along with its commit, however
     /// many, up to the backlog, as what waited this long is no flush's
     /// place to add to.
@@ -4109,7 +4181,7 @@ impl Writer {
         &self,
         build: &MergeBuild,
         merged: &Fit,
-    ) -> (MutexGuard<'_, ()>, Duration) {
+    ) -> (Option<MutexGuard<'_, ()>>, Duration) {
         let asked = Instant::now();
         let building = self.building.lock();
         tokio::pin!(building);
@@ -4126,14 +4198,38 @@ impl Writer {
             let held = with_its_turn.await;
             self.timed(Timed::Merge(MergePhase::TurnIdle), asked.elapsed());
             if let Some(guard) = held {
-                return (guard, asked.elapsed());
+                return (Some(guard), asked.elapsed());
             }
             // Weighed first, or it would read as holding nothing meanwhile.
-            let holding = at_once(merged.weighing()).await.unwrap_or_default();
+            // Not weighed, it goes on holding what its turn took.
+            let weighed = at_once(merged.weighing()).await;
+            let holding = weighed.unwrap_or_else(|_| build.granted());
             build.give_turn_back(holding);
         }
-        let guard = building.await;
+        // With no turn, what it holds stays against the allowance, and a
+        // restore would have it held until it ends, for a merge that could
+        // not then commit: none is waited out.
+        let guard = if build.holds_turn() {
+            Some(building.await)
+        } else {
+            tokio::select! {
+                biased;
+                () = self.restore_seen() => None,
+                guard = &mut building => Some(guard),
+            }
+        };
         (guard, asked.elapsed())
+    }
+
+    /// A merge that gave its turn back, dropped as a restore began: what it
+    /// built and uploaded goes, and should the restore fail, its segments
+    /// are there to be merged again.
+    fn dropped_for_restore(&self) -> Ended {
+        tracing::info!(
+            partition = %self.lease.key,
+            "a merge waiting to commit is dropped for a restore"
+        );
+        Ended::Dropped(MergeEnd::Stale)
     }
 
     /// Done once a restore is seen to have begun, which holds the building
@@ -4254,6 +4350,7 @@ impl Writer {
                             "a merge gathered far more than it planned; it is built all the same"
                         );
                     }
+                    build.reckon_made((reckoning.rows + reckoning.indexed) as usize);
                     build.reckon(reckoning.peak());
                 }
                 timings.record(Timed::Merge(MergePhase::Gather), &key, gathering.elapsed());
@@ -4264,7 +4361,8 @@ impl Writer {
 
     /// A merge's turn among the node's merge builds: `None` if the merge is
     /// stopped first, or a flush falls due while it waits for one, or the
-    /// writer is restoring, when the merge would only be dropped. It plans
+    /// writer is restoring as it is asked for or, under an allowance, begins
+    /// to as it waits, when the merge would only be dropped. It plans
     /// with the turn and no lock, so a flush, a clean or a restore holding
     /// the building lock costs it neither the turn nor an idle one: the
     /// plan is one read of the state, as it was under the lock.
@@ -4272,6 +4370,7 @@ impl Writer {
         &self,
         stopping: &Stopping,
         flush_due: &(dyn Fn() -> bool + Sync),
+        bytes: usize,
     ) -> Result<Option<MergeBuild>> {
         if self.restoring.load(Ordering::SeqCst) {
             // Its place, or a turn kept for it, is given up too.
@@ -4279,10 +4378,24 @@ impl Writer {
             return Ok(None);
         }
         let asked_turn = Instant::now();
-        let turn = self
-            .merge_builds
-            .turn(&self.lease.key, stopping, flush_due, &self.merge_place)
-            .await?;
+        let turn = self.merge_builds.turn(
+            &self.lease.key,
+            stopping,
+            flush_due,
+            &self.merge_place,
+            bytes,
+        );
+        // Under an allowance, a restore seen as it waits ends the wait and
+        // gives up its place, so that nothing behind it waits for bytes it
+        // will not use.
+        let turn = tokio::select! {
+            biased;
+            () = self.restore_seen(), if self.merge_builds.limited() => {
+                lock(&self.merge_place).take();
+                None
+            }
+            turn = turn => turn?,
+        };
         if turn.is_some() {
             self.timed(Timed::Merge(MergePhase::Turn), asked_turn.elapsed());
         }

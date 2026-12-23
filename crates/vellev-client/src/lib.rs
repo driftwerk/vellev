@@ -12,6 +12,7 @@
 //! again like a read.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use vellev_api::{
     After, Backup, BackupRequest, Backups, Batch, Bounded, Change, Changes, Code, Collections,
     Content, Counted, Described, Failure, Hybrid, IssuedKey, Keyword, Limit, Limits, Missing,
     Nearest, Objects, Page, Reason, RestorePoints, RestoreTo, RestoreWindow, Restored, Results,
-    Stored, TenantKey, TenantKeys, Tenants, Written, AFTER, REQUEST, ROOT,
+    Stored, TenantKey, TenantKeys, Tenants, VectorFormat, Written, AFTER, REQUEST, ROOT,
 };
 use vellev_core::{Collection, CollectionName, ObjectId, Property, RequestId, TenantId, Version};
 use vellev_index::filter::Filter;
@@ -32,6 +33,7 @@ pub use vellev_api as api;
 mod schedule;
 
 use schedule::{Next, Schedule, Tried};
+mod vectors;
 
 /// How much of an answer that is not the API's is kept for the error.
 const KEPT_BODY: usize = 300;
@@ -284,9 +286,29 @@ pub struct Options {
     /// and with none no address has time to. No longer than
     /// [`Self::timeout`] in any case.
     pub better_within: Duration,
+    /// How vectors travel. `Json` (the default) sends them as arrays of
+    /// numbers and reads them so. `Base64` sends each as one string of
+    /// base64 and asks for them back so, which a node reads and writes
+    /// without turning a number into text and back: about five times
+    /// fewer instructions to read a search body, and a third the size.
+    /// The vectors of what is read are then in [`Stored::vector_base64`]
+    /// and not in `vector`: read them with [`Stored::vector`], which
+    /// serves either. Only a node of the release that says `vector_base64`
+    /// in [`Client::limits`] takes it; a client set to base64 asks once,
+    /// before the first request that needs it, and fails with
+    /// [`Error::Unusable`] where the node does not say so. A yes is kept for
+    /// the client, not for each address: upgrade every node before setting
+    /// it, and restart a client after a node is rolled back.
+    pub vector_format: VectorFormat,
 }
 
 impl Options {
+    #[must_use]
+    pub fn vector_format(mut self, vector_format: VectorFormat) -> Self {
+        self.vector_format = vector_format;
+        self
+    }
+
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -333,6 +355,7 @@ impl Default for Options {
             batch_objects: 500,
             batch_bytes: 8 * 1024 * 1024,
             better_within: Duration::from_secs(2),
+            vector_format: VectorFormat::Json,
         }
     }
 }
@@ -353,6 +376,9 @@ struct Inner {
     options: Options,
     /// By tenant; requests that concern no tenant are filed under `None`.
     known: Mutex<HashMap<Option<TenantId>, Known>>,
+    /// That the node has said it knows base64: asked for once, and kept
+    /// once yes. A no is asked again, in case it was upgraded.
+    base64_known: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -426,6 +452,7 @@ impl Client {
                 http: reqwest::Client::builder().build()?,
                 options,
                 known: Mutex::default(),
+                base64_known: AtomicBool::new(false),
             }),
         })
     }
@@ -534,6 +561,53 @@ impl Client {
     /// is made by the one node that holds its tenant whichever address is
     /// asked, so every address would say the same.
     async fn ask_for<T: DeserializeOwned>(
+        &self,
+        kind: Kind,
+        method: Method,
+        path: &str,
+        body: Option<&(impl Serialize + ?Sized)>,
+        tenant: Option<&TenantId>,
+        whole: impl Fn(&T) -> bool,
+    ) -> Result<T> {
+        if self.inner.options.vector_format != VectorFormat::Base64 {
+            return self.try_for(kind, method, path, body, tenant, whole).await;
+        }
+        // Set to base64: the body is changed where it carries a vector or
+        // asks for them, and then, and only then, the node must be one
+        // that knows it.
+        let shaped = match body {
+            Some(body) => {
+                let (shaped, changed) = vectors::shaped(serde_json::to_value(body)?);
+                if changed {
+                    self.base64_is_known().await?;
+                }
+                Some(shaped)
+            }
+            None => None,
+        };
+        self.try_for(kind, method, path, shaped.as_ref(), tenant, whole)
+            .await
+    }
+
+    /// Whether the node says it knows base64, as an error if not.
+    async fn base64_is_known(&self) -> Result<()> {
+        if self.inner.base64_known.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // `limits` is asked by the way every request is, so this and it
+        // call each other: boxed, where the cycle would have no end in its
+        // type.
+        let told = Box::pin(self.limits()).await?;
+        if told.is_some_and(|limits| limits.vector_base64) {
+            self.inner.base64_known.store(true, Ordering::Release);
+            return Ok(());
+        }
+        Err(Error::Unusable(
+            "the node does not say it takes vectors as base64 (vector_base64 in its limits): leave Options::vector_format at json",
+        ))
+    }
+
+    async fn try_for<T: DeserializeOwned>(
         &self,
         kind: Kind,
         method: Method,
@@ -951,7 +1025,11 @@ impl Records {
     }
 
     pub async fn get(&self, id: ObjectId) -> Result<Option<Stored>> {
-        let path = self.object(id);
+        let mut path = self.object(id);
+        if self.tenant.client.inner.options.vector_format == VectorFormat::Base64 {
+            self.tenant.client.base64_is_known().await?;
+            path.push_str("?vector_format=base64");
+        }
         found(self.tenant.read(Method::GET, &path, None::<&()>).await)
     }
 

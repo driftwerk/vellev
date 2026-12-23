@@ -446,6 +446,17 @@ impl Coordinator for MemoryCoordinator {
         })
     }
 
+    async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>> {
+        let now = self.clock.now();
+        let rows = self.rows.lock().expect("coordinator lock");
+        Ok(rows.get(key).and_then(|row| {
+            row.lease
+                .as_ref()
+                .filter(|(_, expires_at)| *expires_at > now)
+                .map(|(holder, _)| holder.clone())
+        }))
+    }
+
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease> {
         let ttl = checked_ttl(ttl)?;
         let requested_at = Instant::now();

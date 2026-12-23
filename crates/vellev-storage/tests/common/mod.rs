@@ -414,6 +414,9 @@ impl Coordinator for Unreliable {
         }
         Ok(committed)
     }
+    async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>, CoordinatorError> {
+        self.inner.holder(key).await
+    }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
         let committed = self.inner.committed(key).await?;
         let once = self.committed_once.lock().unwrap().take();

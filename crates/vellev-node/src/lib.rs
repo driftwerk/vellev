@@ -26,14 +26,16 @@ use vellev_storage::coordinator::{
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION, LEFT_OUT_FORMAT};
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
 use vellev_storage::{
-    Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds, MergesEnded, Merging,
-    Mutation, Receipt, State, Stop, StorageError, Transfers, Unembedded, Vectorize, Writer,
-    MERGE_BUILDS,
+    merge_builds_for, Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds,
+    MergesEnded, Merging, Mutation, Receipt, State, Stop, StorageError, Transfers, Unembedded,
+    Vectorize, Writer, CLUSTERED_ABOVE, MERGE_BUILDS, MERGE_ROW_BYTES, PLANNED_FACTOR,
 };
 
 mod backing;
 mod shipping;
-pub use backing::{BackupReport, BackupStage, LANDED_AFTER, WORST_BACKUPS};
+pub use backing::{
+    BackupReport, BackupStage, ShippedPoint, ShippedRestored, LANDED_AFTER, WORST_BACKUPS,
+};
 pub use shipping::ShippingReport;
 mod claim_clock;
 mod hard_line;
@@ -136,6 +138,25 @@ pub const LEAST_GRACE: Duration = Duration::from_secs(15 * 60);
 /// health checks do not ask it every few seconds.
 const STORE_ANSWERED: Duration = Duration::from_secs(30);
 
+/// The most merge builds a node may be set to run at once.
+const MOST_MERGE_BUILDS: usize = 1_024;
+
+/// The merge builds of a node set as `settings` say.
+fn merge_builds(settings: &Settings) -> Arc<MergeBuilds> {
+    let at_once = settings.builds_at_once();
+    let builds = match settings.merge_pool {
+        MergePool::Global => MergeBuilds::new(at_once),
+        MergePool::Own { threads, nice } => {
+            let slots = vellev_storage::merge_slots(at_once, threads, nice);
+            MergeBuilds::building_on(slots.into_iter().map(Arc::new).collect())
+        }
+    };
+    if let Some(allowance) = settings.merge_build_bytes {
+        builds.allow(allowance);
+    }
+    builds
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub node: NodeId,
@@ -149,6 +170,13 @@ pub struct Settings {
     /// A tenant with this many rows written since its last checkpoint is
     /// flushed.
     pub flush_rows: usize,
+    /// The bytes every merge build of the node may hold between them,
+    /// `None` for no limit: each is planned to come to no more than its
+    /// share, halved, as the reckoning's bounds have it.
+    pub merge_build_bytes: Option<usize>,
+    /// How many merge builds at once. `None` is derived from
+    /// `merge_build_bytes`, or [`MERGE_BUILDS`] without one.
+    pub merge_builds: Option<usize>,
     /// The most rows a tenant holds in memory unflushed: once it holds
     /// them, a write is refused, [`NodeError::Backlogged`], until a flush
     /// goes through. They pile up while flushes fail, as one does whose
@@ -382,6 +410,8 @@ impl Settings {
             group: 64,
             queue: 1_024,
             flush_rows: 50_000,
+            merge_build_bytes: None,
+            merge_builds: None,
             backlog_rows: None,
             flush_backoff: Duration::from_secs(1),
             restore_window: Duration::from_secs(14 * 24 * 60 * 60),
@@ -424,6 +454,35 @@ impl Settings {
         }
     }
 
+    /// How many merge builds at once.
+    pub fn builds_at_once(&self) -> usize {
+        let derived = self.merge_build_bytes.map(merge_builds_for);
+        self.merge_builds.or(derived).unwrap_or(MERGE_BUILDS)
+    }
+
+    /// The most a merge's plan may come to, in reckoned bytes.
+    pub fn build_at_most(&self) -> usize {
+        let share = |allowance| allowance / self.builds_at_once().max(1) / PLANNED_FACTOR;
+        self.merge_build_bytes.map_or(usize::MAX, share)
+    }
+
+    /// Whether the cap is too small for a merge to come to a clustered
+    /// index's worth of rows twice over.
+    pub fn merge_cap_short(&self) -> bool {
+        self.build_at_most() / MERGE_ROW_BYTES < 2 * CLUSTERED_ABOVE
+    }
+
+    /// Why merges could not be built by these settings, if they could not.
+    fn merge_builds_problem(&self) -> Option<String> {
+        let builds = self.builds_at_once();
+        if builds == 0 || builds > MOST_MERGE_BUILDS {
+            return Some(format!(
+                "{builds} merge builds at once: it is from 1 to {MOST_MERGE_BUILDS}"
+            ));
+        }
+        self.merge_pool.problem(builds)
+    }
+
     /// Refuse settings a node cannot run by, saying why: the grace first,
     /// if more than one thing is wrong. [`Node::new`] does not ask this:
     /// whoever makes a node from settings of their own calls it, or runs
@@ -434,7 +493,7 @@ impl Settings {
             .grace_problem(self.grace)
             .or_else(|| self.request_bounds.claim_problem(self.backup_claim))
             .or_else(|| self.backlog_problem())
-            .or_else(|| self.merge_pool.problem(MERGE_BUILDS))
+            .or_else(|| self.merge_builds_problem())
             .or_else(|| self.let_go_problem())
             .or_else(|| self.hard_line.as_ref().and_then(HardLine::problem))
             .map_or(Ok(()), |problem| Err(NodeError::Settings(problem)))
@@ -749,6 +808,8 @@ struct TenantWork {
     /// When the hold on the tenant runs out unless renewed, by this node's
     /// own clock.
     deadline: Arc<Mutex<Instant>>,
+    /// Set once its full segments with no clustered index have been logged.
+    said_unclustered: AtomicBool,
 }
 
 /// What a tenant's tasks have done, to tell whether a flush or merge is due
@@ -968,6 +1029,8 @@ pub(crate) enum Target {
         backup: uuid::Uuid,
         with_keys: bool,
     },
+    /// A point of what was shipped to the backup store.
+    Shipped(backing::ShippedPoint),
 }
 
 impl Asking {
@@ -986,6 +1049,16 @@ impl Asking {
             Target::Backup(id) => {
                 digest.update(b"backup");
                 digest.update(id.as_bytes());
+            }
+            Target::Shipped(backing::ShippedPoint::Latest) => digest.update(b"shipped-latest"),
+            Target::Shipped(backing::ShippedPoint::Position(position)) => {
+                digest.update(b"shipped-position");
+                digest.update(position.0.to_be_bytes());
+            }
+            Target::Shipped(backing::ShippedPoint::At(at)) => {
+                digest.update(b"shipped-at");
+                digest.update(at.timestamp().to_be_bytes());
+                digest.update(at.timestamp_subsec_nanos().to_be_bytes());
             }
             Target::Adopt { backup, with_keys } => {
                 digest.update(b"adopt");
@@ -1490,6 +1563,18 @@ impl TenantWork {
             .then(|| at.saturating_duration_since(Instant::now()))
     }
 
+    /// Log once that segments are full with no clustered index.
+    fn say_unclustered(&self) {
+        let figures = self.writer.partition().figures();
+        if figures.full_unclustered > 0 && !self.said_unclustered.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                tenant = %self.id,
+                segments = figures.full_unclustered,
+                "segments are full with no clustered index"
+            );
+        }
+    }
+
     /// Note how the flush tried went: one that failed puts the next off,
     /// twice as long as the one before, and one that went through ends that.
     fn flush_tried(&self, went_through: bool) {
@@ -1751,6 +1836,7 @@ impl TenantWork {
         let merges_ended = tokio::sync::Notify::new();
         let merged = async {
             let merged = self.merged().await;
+            self.say_unclustered();
             merges_ended.notify_one();
             merged
         };
@@ -2274,6 +2360,9 @@ pub struct Segments {
     pub unmerged_rows: u64,
     /// Where the clustered indexes' probes come from.
     pub probes: Probes,
+    /// Segments left as full, to be merged with no other, that have vectors
+    /// with no clustered index.
+    pub full_unclustered: usize,
 }
 
 pub use vellev_storage::Probes;
@@ -2287,6 +2376,7 @@ impl Segments {
         self.unmerged += figures.unmerged;
         self.unmerged_rows += figures.unmerged_rows;
         self.probes += figures.probes;
+        self.full_unclustered += figures.full_unclustered;
     }
 }
 
@@ -2523,6 +2613,12 @@ impl Node {
         embedders: Arc<Embedders>,
         settings: Settings,
     ) -> Self {
+        if settings.merge_cap_short() {
+            tracing::warn!(
+                cap_rows = settings.build_at_most() / MERGE_ROW_BYTES,
+                "the cap on a merge holds too few rows to merge two segments with clustered indexes"
+            );
+        }
         Self(Arc::new(Inner {
             coordinator,
             blobs,
@@ -2537,15 +2633,7 @@ impl Node {
             writes_format: Arc::new(AtomicU16::new(0)),
             flushing: Arc::default(),
             warm: warm::Warm::default(),
-            merge_builds: match settings.merge_pool {
-                MergePool::Global => MergeBuilds::new(MERGE_BUILDS),
-                MergePool::Own { threads, nice } => MergeBuilds::building_on(
-                    vellev_storage::merge_slots(MERGE_BUILDS, threads, nice)
-                        .into_iter()
-                        .map(Arc::new)
-                        .collect(),
-                ),
-            },
+            merge_builds: merge_builds(&settings),
             census: Mutex::default(),
             sweeping: Arc::new(tokio::sync::Mutex::new(())),
             sweep_again: AtomicBool::new(false),
@@ -2787,6 +2875,11 @@ impl Node {
     /// see [`Settings::memory`].
     pub fn memory_budget(&self) -> Option<usize> {
         self.0.settings.memory
+    }
+
+    /// As [`Settings::merge_cap_short`].
+    pub fn merge_cap_short(&self) -> bool {
+        self.0.settings.merge_cap_short()
     }
 
     /// The leases this node has taken, lost and given back.
@@ -3171,6 +3264,14 @@ impl Node {
             }
         }
         opened
+    }
+
+    /// The other node that holds `tenant` now, if one does. Takes and
+    /// opens nothing.
+    pub async fn holder(&self, tenant: &TenantId) -> Result<Option<NodeId>> {
+        self.0.served(tenant)?;
+        let holder = self.0.coordinator.holder(&key(tenant)).await?;
+        Ok(holder.filter(|holder| *holder != self.0.settings.node))
     }
 
     /// Give up every tenant, so that another node can write for them at
@@ -3700,6 +3801,7 @@ impl Inner {
                         .writing_format(self.writes_format.clone())
                         .merging_with(Merging {
                             flush_rows: *flush_rows,
+                            build_at_most: self.settings.build_at_most(),
                             ..Merging::default()
                         })
                         .merging_among(self.merge_builds.clone())
@@ -3735,6 +3837,7 @@ impl Inner {
             clean_at_least_every: self.settings.clean_at_least_every,
             cleaned_at: Mutex::new(Instant::now()),
             backoff: Mutex::new((0, None)),
+            said_unclustered: AtomicBool::new(false),
             flushing: self.flushing.clone(),
             settling: Settling::default(),
             hold,
@@ -4043,6 +4146,7 @@ mod segment_tests {
             first.count(&meta(rows, clustered, merged));
         }
         vellev_storage::Figures::count(&mut second, &meta(50_000, false, false));
+        (first.full_unclustered, second.full_unclustered) = (2, 1);
         let mut segments = Segments::default();
         segments.add(&first);
         segments.add(&second);
@@ -4056,7 +4160,54 @@ mod segment_tests {
                 unmerged: 2,
                 unmerged_rows: 250_000,
                 probes: Probes::default(),
+                full_unclustered: 3,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_settings {
+    use super::*;
+
+    fn set(bytes: Option<usize>, builds: Option<usize>) -> Settings {
+        Settings {
+            merge_build_bytes: bytes,
+            merge_builds: builds,
+            ..Settings::new(NodeId::generate("n"))
+        }
+    }
+
+    #[test]
+    fn no_allowance_is_no_cap_and_two_builds() {
+        let settings = set(None, None);
+        assert_eq!(settings.builds_at_once(), MERGE_BUILDS);
+        assert_eq!(settings.build_at_most(), usize::MAX);
+    }
+
+    /// The cap is the allowance over the builds, halved.
+    #[test]
+    fn a_cap_is_a_builds_share_of_the_allowance_halved() {
+        let settings = set(Some(12_000_000_000), Some(3));
+        assert_eq!(settings.builds_at_once(), 3);
+        assert_eq!(settings.build_at_most(), 2_000_000_000);
+        let derived = set(Some(1_000_000_000), None);
+        assert_eq!(derived.builds_at_once(), 1);
+        assert_eq!(derived.build_at_most(), 500_000_000);
+    }
+
+    #[test]
+    fn a_cap_under_two_clustered_merges_is_short() {
+        let room = 4 * CLUSTERED_ABOVE * MERGE_ROW_BYTES;
+        assert!(!set(None, None).merge_cap_short());
+        assert!(!set(Some(room), Some(1)).merge_cap_short());
+        assert!(set(Some(room - 2 * MERGE_ROW_BYTES), Some(1)).merge_cap_short());
+        assert!(set(Some(room), Some(2)).merge_cap_short());
+    }
+
+    #[test]
+    fn no_builds_at_once_is_refused() {
+        let wrong = set(Some(1_000_000_000), Some(0)).check();
+        assert!(matches!(wrong, Err(NodeError::Settings(_))), "{wrong:?}");
     }
 }

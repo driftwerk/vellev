@@ -467,6 +467,16 @@ the least recently used are let go. It counts what the tenants hold at rest,
 not what a flush or merge copies while it runs, and with one tenant there is
 nothing to let go.
 
+`VELLEV_MERGE_BUILD_BYTES` is what all merge builds together may hold. A
+merge is planned to come to no more than its build's share of it, halved, so
+a segment too large for that is left as it is. `VELLEV_MERGE_BUILDS` is how
+many are built at once: unset, one for each 1.68 GB of the allowance and at
+least one, or two with no allowance. With `VELLEV_MERGE_BUILD_BYTES` unset,
+merges have no such limit. A share that holds, halved, under 400,000 rows of
+768 dimensions is warned of at start and in `vellev_merge_cap_short`, and
+`vellev_segments_full_unclustered` counts the segments too large to merge
+that are searched by a scan.
+
 Merges are also held to what the node is measured to hold. While its
 anonymous memory is at or past `VELLEV_MEMORY_HARD_LINE_PERCENT` (85) of the
 cgroup's `memory.max`, the node stops the merge planned last, a `compact`
@@ -1175,8 +1185,13 @@ right by starting the node again. Meanwhile
 another node may be able to answer, and which node embeds depends on the
 request:
 
-- A search is embedded for by the node it reaches. Another node, set up
-  right, answers it.
+- A search is embedded for by the node it reaches. If that node cannot
+  use the model, and another holds the tenant, it sends the search on to
+  the holder, once, and answers with the holder's answer if the holder
+  searched in full; otherwise, as when nobody holds the tenant or the
+  holder cannot be reached, with its own. A search sent on is counted
+  against the tenant's queries on both nodes. A hybrid search that has its
+  answer by the words waits 5 seconds at most for the holder's.
 - A write is embedded for by the one node that holds its tenant, whichever
   node it reaches. If that node cannot use the model, every node answers
   every such write `model_unavailable` until it is put right, or is
