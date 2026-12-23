@@ -53,7 +53,7 @@
 //! lost file no later backup lists is never mended, and fails at restore
 //! for as long as it is kept.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -144,6 +144,10 @@ impl Owner {
         }
     }
 }
+
+/// Whether a backup is to hold each collection named, whatever the
+/// collection's own setting says; one not named goes by its setting.
+pub type Choices = BTreeMap<CollectionName, bool>;
 
 /// The version of the records this release writes, and the newest it
 /// reads. A field added to a record has a default, so that records
@@ -345,10 +349,27 @@ impl Backups {
         partitions: &[PartitionKey],
         held: &dyn Held,
     ) -> Result<Option<Copied>> {
+        let choices = Choices::new();
+        self.copy_choosing(primary, coordinator, owner, partitions, &choices, held)
+            .await
+    }
+
+    /// [`Self::copy`], holding each collection `choices` names or leaving it
+    /// out as they say, for this backup alone. Refused, copying nothing, if
+    /// they name one there is not.
+    pub async fn copy_choosing(
+        &self,
+        primary: &Arc<dyn Blobs>,
+        coordinator: &dyn Coordinator,
+        owner: &Owner,
+        partitions: &[PartitionKey],
+        choices: &Choices,
+        held: &dyn Held,
+    ) -> Result<Option<Copied>> {
         let mut attempt = 1;
         loop {
             match self
-                .attempt(primary, coordinator, owner, partitions, held)
+                .attempt(primary, coordinator, owner, partitions, choices, held)
                 .await
             {
                 Err(StorageError::Missing { key }) if attempt < ATTEMPTS => {
@@ -366,10 +387,12 @@ impl Backups {
         coordinator: &dyn Coordinator,
         owner: &Owner,
         partitions: &[PartitionKey],
+        choices: &Choices,
         held: &dyn Held,
     ) -> Result<Option<Copied>> {
         let now = self.clock.now();
-        let Some(backup) = taken(primary, coordinator, owner, partitions, now).await? else {
+        let taking = taken(primary, coordinator, owner, partitions, choices, now);
+        let Some(backup) = taking.await? else {
             return Ok(None);
         };
         let pending = record(&backup, PENDING);
@@ -997,19 +1020,26 @@ async fn taken(
     coordinator: &dyn Coordinator,
     owner: &Owner,
     partitions: &[PartitionKey],
+    choices: &Choices,
     now: DateTime<Utc>,
 ) -> Result<Option<Backup>> {
     let mut taken = Vec::with_capacity(partitions.len());
     let mut left_out = Vec::new();
+    let mut names = HashSet::new();
     for key in partitions {
         let committed = coordinator
             .committed(key)
             .await?
             .ok_or_else(|| crate::coordinator::CoordinatorError::UnknownPartition(key.clone()))?;
-        let contents = Partition::contents(key.clone(), primary.clone(), &committed).await?;
+        let contents =
+            Partition::contents(key.clone(), primary.clone(), &committed, choices).await?;
+        names.extend(contents.names);
         let files = match contents.left_out.is_empty() {
             true => contents.files,
-            false => contents.files.iter().map(|key| lean::marked(key)).collect(),
+            false => {
+                let marked = |key: &String| lean::marked(key, &contents.left_out, contents.as_set);
+                contents.files.iter().map(marked).collect()
+            }
         };
         left_out.extend(contents.left_out_names);
         taken.push(Taken {
@@ -1023,6 +1053,9 @@ async fn taken(
     }
     if !taken.iter().any(|taken| taken.head.is_some()) {
         return Ok(None);
+    }
+    if let Some(unknown) = choices.keys().find(|name| !names.contains(*name)) {
+        return Err(StorageError::UnknownCollection(unknown.clone()));
     }
     left_out.sort();
     left_out.dedup();

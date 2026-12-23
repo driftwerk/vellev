@@ -16,9 +16,9 @@ use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use tokio::time::Instant;
-use vellev_core::{CollectionName, Embedding, ModelFault, ObjectError};
+use vellev_core::{Collection, CollectionName, Embedding, ModelFault, ObjectError};
 
-use crate::backups::Held;
+use crate::backups::{Choices, Held};
 use crate::blobs::{
     is_plain, Author, Blobs, Disk, Layout, Linked, Listed, Local, Spills, Transfers,
 };
@@ -417,6 +417,10 @@ fn next_window(from: u64, window: u64, position: LogPosition) -> (u64, u64) {
 pub(crate) struct Contents {
     /// The files the partition is loaded from, as [`Partition::files`].
     pub files: Vec<String>,
+    /// The names of the collections the partition has.
+    pub names: Vec<CollectionName>,
+    /// Whether what is left out is what the collections' settings say.
+    pub as_set: bool,
     /// The collections left out of backups that anything in those files may
     /// be of, dropped ones among them.
     pub left_out: Vec<CollectionId>,
@@ -590,6 +594,7 @@ impl Partition {
         key: PartitionKey,
         blobs: Arc<dyn Blobs>,
         committed: &Committed,
+        choices: &Choices,
     ) -> Result<Contents> {
         let partition = Self::empty(key, blobs, committed.incarnation);
         let Tail { checkpoint, logs } = partition
@@ -630,20 +635,36 @@ impl Partition {
             schemas.extend(see(&log));
             files.push(key);
         }
+        // A choice is of the collection there is by its name; one dropped
+        // goes by its own setting.
+        let held = |id: &CollectionId, schema: &Collection| {
+            let chosen = choices.get(&schema.name).copied();
+            chosen
+                .filter(|_| !dropped.contains(id))
+                .unwrap_or(schema.backup)
+        };
+        let as_set = schemas
+            .iter()
+            .all(|(id, schema)| held(id, schema) == schema.backup);
         let left_out = schemas
             .iter()
-            .filter(|(_, schema)| !schema.backup)
+            .filter(|(id, schema)| !held(id, schema))
             .map(|(id, _)| *id)
             .collect();
         schemas.retain(|id, _| !dropped.contains(id));
-        let mut left_out_names: Vec<_> = schemas
-            .into_values()
-            .filter(|schema| !schema.backup)
-            .map(|schema| schema.name)
-            .collect();
+        let mut left_out_names = Vec::new();
+        let mut names = Vec::with_capacity(schemas.len());
+        for (id, schema) in &schemas {
+            if !held(id, schema) {
+                left_out_names.push(schema.name.clone());
+            }
+            names.push(schema.name.clone());
+        }
         left_out_names.sort();
         Ok(Contents {
             files,
+            names,
+            as_set,
             left_out,
             left_out_names,
         })

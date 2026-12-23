@@ -264,9 +264,10 @@ impl From<NodeError> for ApiError {
                 Self::not_found(Missing::RestorePoint, error.to_string())
             }
             NodeError::UnknownBackup(..) => Self::not_found(Missing::Backup, error.to_string()),
-            NodeError::Ahead(_) | NodeError::NoBackups | NodeError::NoSuchModel(_) => {
-                Self::invalid(error.to_string())
-            }
+            NodeError::Ahead(_)
+            | NodeError::NoBackups
+            | NodeError::CannotLeaveOut(_)
+            | NodeError::NoSuchModel(_) => Self::invalid(error.to_string()),
             NodeError::Empty(_) => Self::new(Code::Empty, error.to_string()),
             NodeError::NotServedHere { .. } => Self::new(Code::NotServedHere, error.to_string()),
             NodeError::BackingUp(_)

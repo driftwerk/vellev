@@ -10,11 +10,12 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value as Document;
 use vellev_api::{
-    After, Backup, Backups, Batch, Bounded, Change, Changes, Code, Collections, Consistency,
-    Content, Counted, Counting, Described as CollectionDescribed, Failure, Found, Hybrid,
-    IssuedKey, Keyword, Limits, Missing, Nearest, ObjectQuery, Objects, OnlyIf, Outcome, Page,
-    RestorePoint, RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Stored, TenantKey,
-    TenantKeys, TenantPage, Tenants, VectorFormat, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
+    After, Backup, BackupRequest, Backups, Batch, Bounded, Change, Changes, Code, Collections,
+    Consistency, Content, Counted, Counting, Described as CollectionDescribed, Failure, Found,
+    Hybrid, IssuedKey, Keyword, Limits, Missing, Nearest, ObjectQuery, Objects, OnlyIf, Outcome,
+    Page, RestorePoint, RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Stored,
+    TenantKey, TenantKeys, TenantPage, Tenants, VectorFormat, Weighted, Written, AFTER,
+    CONSISTENCY, REQUEST,
 };
 use vellev_core::{
     Collection, CollectionName, Object, ObjectId, Property, RequestId, TenantId, Version,
@@ -80,6 +81,22 @@ impl<T: DeserializeOwned + Serialize> FromRequest<App> for Strict<T> {
             ))),
             None => Ok(Strict(read)),
         }
+    }
+}
+
+/// A [`Strict`] body that may be left out altogether.
+pub struct IfSent<T>(T);
+
+impl<T: DeserializeOwned + Serialize + Default> FromRequest<App> for IfSent<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(request: axum::extract::Request, app: &App) -> Result<Self, ApiError> {
+        use axum::body::HttpBody;
+        if request.body().size_hint().exact() == Some(0) {
+            return Ok(IfSent(T::default()));
+        }
+        let Strict(read) = Strict::from_request(request, app).await?;
+        Ok(IfSent(read))
     }
 }
 
@@ -561,6 +578,12 @@ pub async fn restore(
 ) -> Answer<Restored> {
     let node = app.node()?;
     let request = request.unwrap_or_else(RequestId::generate);
+    // Looked up first: once adopted, or pruned, it may not be found again.
+    let left_out = match &to {
+        RestoreTo::Backup(id) => node.left_out_of(&tenant, *id).await?,
+        RestoreTo::Adopt(adopt) => node.left_out_of(&tenant, adopt.backup).await?,
+        RestoreTo::At(_) | RestoreTo::Position(_) => Vec::new(),
+    };
     let restored = match to {
         RestoreTo::At(at) => node.restore(&tenant, Point::At(at), request).await?,
         RestoreTo::Position(position) => {
@@ -580,14 +603,18 @@ pub async fn restore(
         position,
     } = restored;
     let from = RestorePoint::new(restore.from.0, restore.from_at);
-    Ok(Json(Restored::new(from, incarnation.0, position.0)))
+    let mut answer = Restored::new(from, incarnation.0, position.0);
+    answer.left_out = left_out.iter().map(ToString::to_string).collect();
+    Ok(Json(answer))
 }
 
-/// Back the tenant up now, whenever it was last backed up.
+/// Back the tenant up now, whenever it was last backed up. A body may say,
+/// for this backup alone, which collections it holds or leaves out.
 #[utoipa::path(
     post,
     path = "/v1/tenants/{tenant}/backups",
     params(("tenant" = TenantId, Path,)),
+    request_body = Option<BackupRequest>,
     responses((status = CREATED, body = Backup), (status = "4XX", body = Failure),
         (status = "5XX", body = Failure)
     )
@@ -595,8 +622,14 @@ pub async fn restore(
 pub async fn back_up(
     Shared(app): Shared<App>,
     Named(tenant): Named<TenantId>,
+    IfSent(asked): IfSent<BackupRequest>,
 ) -> Result<(StatusCode, Json<Backup>), ApiError> {
-    let backup = app.node()?.back_up(&tenant).await?;
+    let mut choices = std::collections::BTreeMap::new();
+    for (name, held) in asked.collections {
+        let name = CollectionName::new(&name).map_err(|e| ApiError::invalid(e.to_string()))?;
+        choices.insert(name, held);
+    }
+    let backup = app.node()?.back_up_choosing(&tenant, choices).await?;
     Ok((StatusCode::CREATED, Json(kept(backup))))
 }
 
@@ -624,6 +657,7 @@ fn kept(backup: vellev_storage::backups::Backup) -> Backup {
     );
     kept.lineage = Some(backup.lineage.0);
     kept.cluster = Some(backup.cluster.0);
+    kept.left_out = backup.left_out.iter().map(ToString::to_string).collect();
     kept
 }
 
