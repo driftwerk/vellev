@@ -301,12 +301,20 @@ under a key of its own; it needs the backup store and refuses without one.
   coordinator's database.
   - What the lost store held beyond what was shipped is gone: the commits
     from the last shipped one to the one committed. They are not
-    restorable, and the restore says so by being at the latest shipped
-    position, not the committed one.
-  - Shipping starts over at the restore's checkpoint. The positions
-    between the last shipped link and that checkpoint are a gap: they were
-    committed and lost. A restore to a position inside it is a 404
-    `restore_point`, and the shipped history before it stays restorable.
+    restorable. The answer to the restore says which: `lost`, with the
+    `first` and `last` position, both included (not said where nothing was
+    lost, nor when the request is asked again and answered as it was).
+    The restore is at the latest shipped position, not the committed one.
+  - Shipping starts over at the restore's checkpoint, and the link of that
+    checkpoint declares the gap (link version 2, see
+    `docs/compatibility.md`): the positions between the last shipped link
+    and it were committed and lost. A restore to a position inside it is a
+    404 `restore_point` whose reason names them, as is one to a moment
+    that falls in it, and nothing is ever restored across it. The shipped
+    history before it stays restorable, and so does the checkpoint and
+    what follows. The link of version 2 is written only while every node
+    registered speaks protocol 3: until a deploy that adds it is done,
+    shipping is paused.
   - If the node stops between the restore's commit and shipping being
     based again, shipping shows as stopped
     (`vellev_shipping_partitions_stalled`). Ask the same restore again,

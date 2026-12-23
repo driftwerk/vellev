@@ -69,7 +69,7 @@ use crate::coordinator::{
     RestorePoint, ShipBase,
 };
 use crate::format::{decode_head, Framed, Head as Stored, Kind, Manifest};
-use crate::link::{self, Before, Body, Head, Header, Needed, Sum, Timeline, Unlinkable};
+use crate::link::{self, Before, Body, Gap, Head, Header, Needed, Sum, Timeline, Unlinkable};
 use crate::prefix::{Found, Prefix};
 use crate::{Result, StorageError};
 
@@ -842,6 +842,18 @@ impl Shipper {
         })
     }
 
+    /// The gap the link at `position`, a run's first, declares: the
+    /// positions after the newest link below it, if any is and any
+    /// position lies between. The same however often it is asked, as it
+    /// looks only below `position`, where nothing is written after.
+    async fn gap_below(&self, timeline: &Timeline, position: LogPosition) -> Result<Option<Gap>> {
+        let below = crate::restore_shipped::positions(&self.backup, timeline).await?;
+        let newest = below.iter().rev().find(|at| **at < position).copied();
+        Ok(newest
+            .map(|after| Gap { after })
+            .filter(|gap| gap.lost(position).is_some()))
+    }
+
     /// Ship the commit of `row`, made on `last`, or at the run's base if
     /// there is none.
     async fn ship(
@@ -878,6 +890,13 @@ impl Shipper {
             position: last.position,
             sum: last.sum.clone(),
         });
+        // The first link of a run says so if positions between it and the
+        // newest link below it are in no link: a run started again over
+        // commits that were lost (DW-1031).
+        let gap = match last {
+            None => self.gap_below(timeline, position).await?,
+            Some(_) => None,
+        };
         let header = |sum: Sum, size: u64, files: Vec<Needed>, body: Body| Header {
             tenant: timeline.tenant.clone(),
             lineage: timeline.lineage,
@@ -894,9 +913,7 @@ impl Shipper {
             before: made_on.clone(),
             files,
             body,
-            // Nothing here declares a gap yet (DW-1031): a run that
-            // starts again after one will.
-            gap: None,
+            gap,
         };
         // A log is read a part at a time, and spilled as it comes if it is
         // too large to go inline (amendment 1, A2); a checkpoint, which is

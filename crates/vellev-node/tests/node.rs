@@ -12293,6 +12293,14 @@ async fn a_tenant_whose_primary_files_are_lost_is_put_back_from_what_was_shipped
     assert_eq!(made.restored.restore.from, shipped);
     assert_eq!(made.restored.position.0, committed.log_position.0 + 1);
     assert_eq!(made.newest_shipped, Some(shipped));
+    // What was committed beyond what was shipped is told, first to last.
+    assert_eq!(
+        made.lost,
+        Some((
+            vellev_storage::coordinator::LogPosition(shipped.0 + 1),
+            committed.log_position
+        ))
+    );
     let opened = node.tenant(&acme).await.unwrap();
     assert_eq!(present(&opened), [true, true, false, false], "as shipped");
 
@@ -12322,11 +12330,15 @@ async fn a_tenant_whose_primary_files_are_lost_is_put_back_from_what_was_shipped
         .await;
     assert!(
         matches!(
-            refused,
-            Err(NodeError::Storage(StorageError::NotShipped { .. }))
+            &refused,
+            Err(NodeError::Storage(StorageError::NotShipped { reason }))
+                if reason.contains("committed and lost")
         ),
         "{refused:?}"
     );
+    // A restore of a tenant whose files are there loses nothing: it says so
+    // by saying nothing.
+    assert_eq!(latest.lost, None);
     // Asked again, the first is answered as it was and shipping untouched.
     let again = node
         .restore_shipped(&acme, ShippedPoint::Latest, request)
@@ -12526,6 +12538,14 @@ async fn killing_the_primary_store_mid_write_loses_only_what_was_not_shipped() {
         made.newest_shipped,
         lost.len()
     );
+    // The restore tells which positions went: the writes after the one
+    // shipped, as commits, by their positions.
+    let told = made.lost.expect("the lost positions are told");
+    assert_eq!(
+        Some(told.0 .0),
+        made.newest_shipped.map(|shipped| shipped.0 + 1)
+    );
+    assert!(told.1 >= told.0);
     assert_eq!(kept, (1..=shipped_at).collect::<Vec<_>>());
     assert_eq!(
         lost,

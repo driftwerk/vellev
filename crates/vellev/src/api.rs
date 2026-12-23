@@ -600,6 +600,7 @@ pub async fn restore(
     let node = app.node()?;
     let request = request.unwrap_or_else(RequestId::generate);
     let mut newest_shipped = None;
+    let mut lost = None;
     // Looked up first: once adopted, or pruned, it may not be found again.
     let left_out = match &to {
         RestoreTo::Backup(id) => node.left_out_of(&tenant, *id).await?,
@@ -626,6 +627,7 @@ pub async fn restore(
             };
             let made = node.restore_shipped(&tenant, point, request).await?;
             newest_shipped = made.newest_shipped.map(|position| position.0);
+            lost = made.lost.map(|(first, last)| (first.0, last.0));
             made.restored
         }
     };
@@ -635,7 +637,9 @@ pub async fn restore(
         position,
     } = restored;
     let from = RestorePoint::new(restore.from.0, restore.from_at);
-    let mut answer = Restored::new(from, incarnation.0, position.0).shipped_through(newest_shipped);
+    let mut answer = Restored::new(from, incarnation.0, position.0)
+        .shipped_through(newest_shipped)
+        .lost_positions(lost);
     answer.left_out = left_out.iter().map(ToString::to_string).collect();
     Ok(Json(answer))
 }

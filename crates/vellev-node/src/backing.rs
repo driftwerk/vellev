@@ -412,9 +412,10 @@ impl Node {
             return Ok(ShippedRestored {
                 restored: recorded,
                 newest_shipped: None,
+                lost: None,
             });
         }
-        let newest = Arc::new(std::sync::Mutex::new(None));
+        let newest = Arc::new(std::sync::Mutex::new(Told::default()));
         let (restored, lost) = self
             .restoring_from_elsewhere(tenant, asking, |node, opened| {
                 let (store, asked, newest) = (store.clone(), owner.clone(), newest.clone());
@@ -444,10 +445,14 @@ impl Node {
         if lost {
             self.rebase_after(tenant, &restored, false).await;
         }
-        let newest_shipped = *newest.lock().expect("newest lock");
+        let Told {
+            newest_shipped,
+            lost,
+        } = *newest.lock().expect("newest lock");
         Ok(ShippedRestored {
             restored,
             newest_shipped,
+            lost,
         })
     }
 
@@ -473,7 +478,7 @@ impl Node {
         point: ShippedPoint,
         asking: Asking,
         claim: &Claim,
-        newest: &std::sync::Mutex<Option<LogPosition>>,
+        newest: &std::sync::Mutex<Told>,
     ) -> Result<Restored> {
         let tenant = &owner.tenant;
         let incarnation = opened.work.writer.partition().incarnation();
@@ -492,6 +497,21 @@ impl Node {
             .during(async { assemble(store, &timeline, point).await.map_err(told) })
             .await?;
         let restore = asking.to(assembled.position, assembled.committed_at);
+        // Where the files were lost, what was committed beyond what was
+        // shipped is gone: told as the positions, before the restore's own
+        // commit is made over them.
+        let lost = match opened.work.writer.is_primary_lost() {
+            true => {
+                let committed = opened
+                    .work
+                    .writer
+                    .partition()
+                    .read(|state| state.position());
+                let first = LogPosition(assembled.newest_shipped.0 + 1);
+                (first <= committed).then_some((first, committed))
+            }
+            false => None,
+        };
         let preparing = opened.work.writer.restore_from(
             assembled.source.clone(),
             Some(&assembled.head),
@@ -506,7 +526,10 @@ impl Node {
         let position = prepared.commit().await.map_err(told)?;
         // Only of a try that made the restore: one that ended unrecorded and
         // was asked again is not what the answer then given came from.
-        *newest.lock().expect("newest lock") = Some(assembled.newest_shipped);
+        *newest.lock().expect("newest lock") = Told {
+            newest_shipped: Some(assembled.newest_shipped),
+            lost,
+        };
         let restored = Restored {
             restore,
             incarnation,
@@ -2256,6 +2279,13 @@ mod tests {
     }
 }
 
+/// What a restore from shipped history tells beyond the restore.
+#[derive(Debug, Clone, Copy, Default)]
+struct Told {
+    newest_shipped: Option<LogPosition>,
+    lost: Option<(LogPosition, LogPosition)>,
+}
+
 /// A restore from shipped history made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShippedRestored {
@@ -2265,4 +2295,10 @@ pub struct ShippedRestored {
     /// to the latest point did not reach. None when the request was
     /// answered from its record.
     pub newest_shipped: Option<LogPosition>,
+    /// Where the partition's files were lost, the positions committed
+    /// after the newest shipped, first to last, which the restore does not
+    /// have and nothing can bring back: their files are gone and none was
+    /// shipped. None where the files were not lost, and when the request
+    /// was answered from its record.
+    pub lost: Option<(LogPosition, LogPosition)>,
 }

@@ -777,13 +777,39 @@ async fn shipping_goes_on_from_the_restore_over_the_commits_that_were_lost() {
         .await
         .unwrap();
     assert_eq!(before.position, LogPosition(5));
+    // The restore's checkpoint declares what was lost, and the link of 10,
+    // on it, declares nothing.
+    let declared = |position: u64| {
+        let (backup, timeline) = (backup.clone(), timeline.clone());
+        async move {
+            let key = timeline.link(LogPosition(position));
+            let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+            (link.header.gap, link.header.before)
+        }
+    };
+    let (gap, before_it) = declared(9).await;
+    assert_eq!(
+        gap,
+        Some(link::Gap {
+            after: LogPosition(6)
+        })
+    );
+    assert_eq!(before_it, None);
+    assert_eq!(declared(10).await.0, None);
+    assert_eq!(declared(6).await.0, None);
     for gap in [7, 8] {
         let refused = assemble(&backup, &timeline, Point::Position(LogPosition(gap))).await;
         assert!(
-            matches!(refused, Err(StorageError::NotShipped { .. })),
+            matches!(&refused, Err(StorageError::NotShipped { reason })
+                if reason.contains("positions 7 to 8")),
             "{gap}: {refused:?}"
         );
     }
+    // The checkpoint itself holds all that was restored.
+    let at_the_gap = assemble(&backup, &timeline, Point::Position(LogPosition(9)))
+        .await
+        .unwrap();
+    assert_eq!(at_the_gap.position, LogPosition(9));
     let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
     assert_eq!(latest.position, LogPosition(10));
     assert_eq!(

@@ -2093,6 +2093,12 @@ impl Writer {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// Whether this writer was opened over a partition whose files were
+    /// lost, and has not yet restored it (see [`Self::open_lost`]).
+    pub fn is_primary_lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+
     /// Wait until nothing else is committing, unless the writer is closed.
     /// From then until the turn is given back the writer is known to be
     /// held, and for how long it may be: what is done in memory while it
