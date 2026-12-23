@@ -152,6 +152,11 @@ const STORE_HELD_AT_MOST: Duration = Duration::from_secs(10 * 60);
 /// waiting for its turn whether a flush is due.
 pub(crate) const ASKS_EVERY: Duration = Duration::from_millis(20);
 
+/// How far past its planned reckoning a merge's gathered one may come before
+/// it is outside what the plan's bound covers: 1.3 of a peak that is at most
+/// twice the plan.
+const OVER_PLAN: f64 = 2.6;
+
 /// A node's merge builds: their turns, and what each under way is reckoned
 /// to hold. Shared by every writer the node opens; a writer on its own has
 /// one of its own.
@@ -168,6 +173,11 @@ pub struct MergeBuilds {
     held: AtomicUsize,
     /// See [`Self::held_let_go`].
     held_let_go: AtomicU64,
+    /// See [`Self::over_cap`], [`Self::over_plan`] and
+    /// [`Self::reckon_gathered_times`], the last above one.
+    over_cap: AtomicU64,
+    over_plan: AtomicU64,
+    gathered_times_above_one: AtomicUsize,
     /// See [`Self::abandoned`].
     abandoned: AtomicUsize,
     /// How many builds a test has let go one at a time, not yet gone on.
@@ -337,6 +347,9 @@ impl MergeBuilds {
             let_go: Condvar::new(),
             held: AtomicUsize::new(0),
             held_let_go: AtomicU64::new(0),
+            over_cap: AtomicU64::new(0),
+            over_plan: AtomicU64::new(0),
+            gathered_times_above_one: AtomicUsize::new(0),
             abandoned: AtomicUsize::new(0),
             released: AtomicUsize::new(0),
             last_gathered: AtomicUsize::new(0),
@@ -447,20 +460,36 @@ impl MergeBuilds {
     /// How many stale segments have been left as they were, their rewrite
     /// reckoned over the cap: each once by each writer that found it so.
     pub fn over_cap(&self) -> u64 {
-        0
+        self.over_cap.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn left_over_cap(&self) {
+        self.over_cap.fetch_add(1, Ordering::SeqCst);
     }
 
     /// How many merges have gathered what is reckoned past what a plan under
     /// the cap allows for.
     pub fn over_plan(&self) -> u64 {
-        0
+        self.over_plan.load(Ordering::SeqCst)
+    }
+
+    /// Count a merge that `planned` bytes and gathered `gathered` if that is
+    /// past what a plan under the cap allows for, and say whether it was.
+    pub(crate) fn gathered_over_plan(&self, planned: usize, gathered: usize) -> bool {
+        let times = self.gathered_times_above_one.load(Ordering::SeqCst) + 1;
+        let over = gathered.saturating_mul(times) as f64 > planned as f64 * OVER_PLAN;
+        if over {
+            self.over_plan.fetch_add(1, Ordering::SeqCst);
+        }
+        over
     }
 
     /// Have each merge's gathered reckoning read `times` what it is, for a
     /// test.
     #[doc(hidden)]
     pub fn reckon_gathered_times(&self, times: usize) {
-        let _ = times;
+        self.gathered_times_above_one
+            .store(times.saturating_sub(1), Ordering::SeqCst);
     }
 
     /// Wait here while a test holds builds `at` this point: see

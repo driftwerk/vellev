@@ -1240,6 +1240,17 @@ async fn the_nodes_background_work_is_served_as_it_is_timed() {
         Some(0.0),
         "{text}"
     );
+    let over_cap = [("reason", "over_cap")];
+    assert_eq!(
+        sample(&text, "vellev_merges_skipped_total", &over_cap),
+        Some(0.0),
+        "{text}"
+    );
+    assert_eq!(
+        sample(&text, "vellev_merge_reckoning_over_plan_total", &[]),
+        Some(0.0),
+        "{text}"
+    );
     for reason in ["idle", "budget", "hard_line"] {
         let let_go = sample(&text, "vellev_tenants_let_go_total", &[("reason", reason)]);
         assert_eq!(let_go, Some(0.0), "{reason}: {text}");

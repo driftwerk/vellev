@@ -1244,6 +1244,8 @@ pub struct Writer {
     /// Its place among all the node's plans, the later the greater: set with
     /// the planned mark, and meaning nothing without it.
     merge_planned_order: AtomicU64,
+    /// The stale segments found over the cap, by key, each counted once.
+    over_cap: std::sync::Mutex<HashSet<String>>,
     /// Whether the writer is being let go, so that no merge or rows pass is
     /// to begin on it: set and read only under `merge_stop`'s lock, and
     /// never cleared.
@@ -1637,6 +1639,7 @@ impl Writer {
             merge_past_loading: AtomicBool::new(false),
             merge_planned_mark: AtomicBool::new(false),
             merge_planned_order: AtomicU64::new(0),
+            over_cap: std::sync::Mutex::default(),
             merges_closed: AtomicBool::new(false),
             rows_passes: Arc::default(),
             merge_task: std::sync::Mutex::new(None),
@@ -3496,11 +3499,13 @@ impl Writer {
             // A merge with nothing to do waits for no turn among the node's
             // merge builds. One that finds work plans it again, with its turn and no
             // lock, as the partition may have changed meanwhile.
-            Ok::<_, StorageError>(
-                self.partition
-                    .read(|state| state.merge_plan(&self.merging))
-                    .is_some(),
-            )
+            let spills = self.partition.blobs.spills();
+            let spilled = spills.as_ref().map(Spills::held_going_up);
+            let (merge, over_cap) = self
+                .partition
+                .read(|state| state.merge_within(&self.merging, spilled));
+            self.note_over_cap(over_cap);
+            Ok::<_, StorageError>(merge.is_some())
         };
         // Ended before it asks for its turn, however it ends: the place
         // kept for this writer's merges, and a turn kept there, are given
@@ -3869,6 +3874,22 @@ impl Writer {
         }
     }
 
+    /// Count and tell of each stale segment of `keys`, left over the cap,
+    /// the first time it is found so.
+    fn note_over_cap(&self, keys: Vec<String>) {
+        let mut seen = lock(&self.over_cap);
+        for key in keys {
+            if seen.insert(key.clone()) {
+                self.merge_builds.left_over_cap();
+                tracing::warn!(
+                    partition = %self.lease.key,
+                    segment = %key,
+                    "a segment half dead is not rewritten: its rewrite is reckoned over the cap"
+                );
+            }
+        }
+    }
+
     /// The merge most worth doing, as the state stands, with all it takes
     /// of the state: all a merge does, with no lock but the state's read, before
     /// it gathers, a walk of its run's segments.
@@ -3876,7 +3897,7 @@ impl Writer {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);
         self.partition.read(|state| {
-            let merge = state.merge_plan(&self.merging)?;
+            let merge = state.merge_within(&self.merging, spilled).0?;
             let above = self.merging.clustered_above;
             Some(MergePlanned {
                 run: state.merge_run(&merge),
@@ -3914,6 +3935,7 @@ impl Writer {
         let (timings, key) = (self.timings.clone(), self.lease.key.clone());
         let (spills, runtime) = (self.partition.blobs.spills(), Handle::current());
         let last_spilled = self.last_spilled.clone();
+        let builds = self.merge_builds.clone();
         move |stopping, build, on| {
             // On the pool of the merge's slot, as the rest of the build is,
             // and timed as the copy.
@@ -3951,7 +3973,16 @@ impl Writer {
                     return Ok(None);
                 }
                 if let Some(build) = build {
+                    let planned = reckoning.peak();
                     let reckoning = reckoning.gathered(copied, &vectors);
+                    if builds.gathered_over_plan(planned, reckoning.peak()) {
+                        tracing::error!(
+                            partition = %key,
+                            planned,
+                            ?reckoning,
+                            "a merge gathered far more than it planned; it is built all the same"
+                        );
+                    }
                     build.reckon(reckoning.peak());
                 }
                 timings.record(Timed::Merge(MergePhase::Gather), &key, gathering.elapsed());
