@@ -1326,7 +1326,9 @@ async fn a_commit_is_answered_by_its_lease_then_what_it_follows_then_the_adoptio
                             after,
                             log_position: LogPosition(position),
                             manifest,
-                            restore: None,
+                            restore: (says != "nothing")
+                                .then(|| restoring_commit(1, "r").restore)
+                                .flatten(),
                             adopting: match says {
                                 "nothing" => None,
                                 "the lineage noted" => Some(to_be.lineage),
@@ -3624,7 +3626,7 @@ async fn a_commit_that_adopts_a_backup_without_being_a_restore_is_refused(h: &dy
         .unwrap());
     let bare = Commit {
         adopting: Some(to_be.lineage),
-        ..commit(1, "m1")
+        ..commit(2, "m1")
     };
     assert!(matches!(
         c.commit(&held, bare).await,
@@ -3635,7 +3637,7 @@ async fn a_commit_that_adopts_a_backup_without_being_a_restore_is_refused(h: &dy
         c.committed(&key).await.unwrap().unwrap().log_position,
         LogPosition(0)
     );
-    let restoring = adopting_commit(1, "m1", to_be.lineage);
+    let restoring = adopting_commit(2, "m1", to_be.lineage);
     assert_eq!(c.commit(&held, restoring).await.unwrap().epoch.restores, 1);
 }
 
