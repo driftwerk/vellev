@@ -94,7 +94,10 @@ async fn shipped(cluster: &Cluster, backup: &Arc<dyn Blobs>) -> Timeline {
         cluster_id(),
     );
     let batch = shipper.ship_batch(now, 100).await.unwrap();
-    assert!(matches!(batch, Batch::Shipped { stalled: None, .. }), "{batch:?}");
+    assert!(
+        matches!(batch, Batch::Shipped { stalled: None, .. }),
+        "{batch:?}"
+    );
     shipper.timeline(now)
 }
 
@@ -183,10 +186,14 @@ async fn a_moment_is_the_last_commit_at_or_before_it() {
             .at
     };
     // Exactly at a commit, and between two.
-    let exactly = assemble(&backup, &timeline, Point::At(at(4))).await.unwrap();
+    let exactly = assemble(&backup, &timeline, Point::At(at(4)))
+        .await
+        .unwrap();
     assert_eq!(exactly.position, LogPosition(4));
     let between = at(4) + chrono::Duration::seconds(5);
-    let between = assemble(&backup, &timeline, Point::At(between)).await.unwrap();
+    let between = assemble(&backup, &timeline, Point::At(between))
+        .await
+        .unwrap();
     assert_eq!(between.position, LogPosition(4));
     assert_eq!(between.committed_at, at(4));
     // After the last, the last; before the first shipped, none.
@@ -194,7 +201,9 @@ async fn a_moment_is_the_last_commit_at_or_before_it() {
     let late = assemble(&backup, &timeline, Point::At(late)).await.unwrap();
     assert_eq!(late.position, LogPosition(6));
     let early = at(3) - chrono::Duration::seconds(1);
-    assert!(assemble(&backup, &timeline, Point::At(early)).await.is_err());
+    assert!(assemble(&backup, &timeline, Point::At(early))
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -219,7 +228,11 @@ async fn the_latest_stops_where_the_links_stop_being_unbroken_and_says_what_was_
     backup.delete(&timeline.link(LogPosition(5))).await.unwrap();
     let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
     assert_eq!(assembled.newest_shipped, LogPosition(6));
-    assert_eq!(assembled.position, LogPosition(4), "the last reached unbroken");
+    assert_eq!(
+        assembled.position,
+        LogPosition(4),
+        "the last reached unbroken"
+    );
     assert_eq!(
         restored(&assembled).await,
         [Some(1), Some(2), Some(3), None, None]
@@ -258,13 +271,22 @@ async fn a_file_that_is_not_what_was_shipped_is_refused_not_restored() {
         from_at: assembled.committed_at,
     };
     let refused = match writer
-        .restore_from(assembled.source.clone(), Some(&assembled.head), restore, None, &Always)
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
         .await
     {
         Ok(ready) => ready.commit().await.map(|_| ()),
         Err(error) => Err(error),
     };
-    assert!(refused.is_err(), "a damaged checkpoint file is not put back");
+    assert!(
+        refused.is_err(),
+        "a damaged checkpoint file is not put back"
+    );
 }
 
 #[tokio::test]

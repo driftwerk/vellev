@@ -1,16 +1,49 @@
 //! Restoring a point of a partition's history from what was shipped to the
 //! backup store (DW-668): the links of one timeline, walked and verified by
-//! `chain`, read back as a source `Writer::restore_from` takes files from.
-//! It needs nothing of the cluster that shipped them but the backup store.
+//! [`crate::chain`], read back as a source `Writer::restore_from` takes
+//! files from. It needs nothing of the cluster that shipped them but the
+//! backup store.
+//!
+//! A point is resolved to a position among the links listed. From the link
+//! there, the links are fetched down by `before` to the checkpoint, and
+//! down from it to where its restore starts; [`chain::needed`] says whether
+//! they are the whole and unbroken history that point needs. Every frame is
+//! read against the sum its link says, and every checkpoint file is read
+//! against the size and sum its checkpoint's link lists, as it is read.
+//!
+//! `Latest` is the newest position whose history is unbroken, which is the
+//! newest shipped if all is there, and otherwise the last that is: the
+//! caller is told both.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::stream::{self, BoxStream};
+use futures::StreamExt;
+use sha2::{Digest, Sha256};
 
-use crate::blobs::Blobs;
+use crate::blobs::{Blobs, Listed};
+use crate::chain;
 use crate::coordinator::{LogPosition, ManifestRef};
-use crate::link::Timeline;
+use crate::format::{decode_head, Head as Stored};
+use crate::link::{self, Body, Head, Header, Link, Needed, Sum, Timeline};
 use crate::{Result, StorageError};
+
+/// Where a restore of `manifest` starts: its own position, or the first log
+/// it replays.
+fn replay_start(manifest: &crate::format::Manifest) -> LogPosition {
+    match manifest.replay.is_empty() {
+        true => manifest.position,
+        false => LogPosition(manifest.replay_after.0.saturating_add(1)),
+    }
+}
+
+/// How many positions `Latest` goes down through, looking for the newest
+/// whose history is unbroken.
+const LATEST_TRIES: usize = 32;
 
 /// Which point of the history to restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,21 +57,349 @@ pub enum Point {
     At(DateTime<Utc>),
 }
 
-/// A point resolved and its files found and verified.
+/// A point resolved, and its files found and verified.
 #[derive(Debug)]
 pub struct Assembled {
+    /// The position restored.
     pub position: LogPosition,
+    /// When it was committed, by the database's clock.
     pub committed_at: DateTime<Utc>,
+    /// The head there, by its key in the primary: what the restore loads.
     pub head: ManifestRef,
+    /// The checkpoint it is loaded from, if any.
     pub checkpoint: Option<LogPosition>,
+    /// The newest position any link of the timeline is of, which is above
+    /// `position` where the history above it is broken or not asked for.
     pub newest_shipped: LogPosition,
+    /// Every file the restore reads, by its key in the primary, verified as
+    /// it is read.
     pub source: Arc<dyn Blobs>,
 }
 
+/// The positions the timeline has links for, oldest first.
+async fn positions(store: &Arc<dyn Blobs>, timeline: &Timeline) -> Result<Vec<LogPosition>> {
+    let prefix = format!("{}links/", timeline.prefix());
+    let mut positions: Vec<LogPosition> = store
+        .list(&prefix)
+        .await?
+        .iter()
+        .filter_map(|listed| {
+            let name = listed.key.strip_prefix(&prefix)?.strip_suffix(".link")?;
+            name.parse().ok().map(LogPosition)
+        })
+        .collect();
+    positions.sort_unstable();
+    Ok(positions)
+}
+
+async fn link_at(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    position: LogPosition,
+) -> Result<Link> {
+    let key = timeline.link(position);
+    link::decode(&key, &store.get(&key).await?)
+}
+
+/// `link`'s frame, whole and as its header sums it.
+async fn frame_of(store: &Arc<dyn Blobs>, timeline: &Timeline, link: &Link) -> Result<Bytes> {
+    let header = &link.header;
+    let frame = match (&link.frame, header.body) {
+        (Some(frame), Body::Inline) => frame.clone(),
+        _ => store.get(&timeline.frame(&header.key)).await?,
+    };
+    match frame.len() as u64 == header.size && Sum::of(&frame) == header.sum {
+        true => Ok(frame),
+        false => Err(StorageError::corrupt(
+            &header.key,
+            "its shipped frame is not the one its link sums",
+        )),
+    }
+}
+
+/// Resolve `point` among `positions`, which are not empty.
+async fn resolved(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    positions: &[LogPosition],
+    point: Point,
+) -> Result<Vec<LogPosition>> {
+    match point {
+        Point::Latest => Ok(positions.iter().rev().take(LATEST_TRIES).copied().collect()),
+        Point::Position(wanted) => match positions.binary_search(&wanted) {
+            Ok(_) => Ok(vec![wanted]),
+            Err(_) => Err(StorageError::corrupt(
+                &timeline.link(wanted),
+                "no link of that position was shipped",
+            )),
+        },
+        Point::At(moment) => {
+            // Commit times do not fall as positions rise, so the last
+            // commit at or before the moment is found by halving.
+            let (mut low, mut high) = (0, positions.len());
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let link = link_at(store, timeline, positions[middle]).await?;
+                match link.header.committed_at <= moment {
+                    true => low = middle + 1,
+                    false => high = middle,
+                }
+            }
+            match low {
+                0 => Err(StorageError::corrupt(
+                    &timeline.prefix(),
+                    "nothing was shipped as early as that",
+                )),
+                low => Ok(vec![positions[low - 1]]),
+            }
+        }
+    }
+}
+
+/// Resolve `point`, fetch what it needs and verify it.
 pub async fn assemble(
-    _store: &Arc<dyn Blobs>,
-    _timeline: &Timeline,
-    _point: Point,
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    point: Point,
 ) -> Result<Assembled> {
-    Err(StorageError::corrupt("", "not built"))
+    let positions = positions(store, timeline).await?;
+    let Some(newest_shipped) = positions.last().copied() else {
+        return Err(StorageError::corrupt(
+            &timeline.prefix(),
+            "nothing was shipped",
+        ));
+    };
+    let mut broken = None;
+    for target in resolved(store, timeline, &positions, point).await? {
+        match assembled(store, timeline, target, newest_shipped).await {
+            Ok(assembled) => return Ok(assembled),
+            // Only the newest, by `Latest`, is looked past.
+            Err(error) if point == Point::Latest => broken = broken.or(Some(error)),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(broken.unwrap_or_else(|| StorageError::corrupt(&timeline.prefix(), "nothing to restore")))
+}
+
+async fn assembled(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    target: LogPosition,
+    newest_shipped: LogPosition,
+) -> Result<Assembled> {
+    let mut links: BTreeMap<LogPosition, Link> = BTreeMap::new();
+    let first = link_at(store, timeline, target).await?;
+    let mut current = first.header.clone();
+    links.insert(target, first);
+
+    // Down by `before` to the checkpoint: the newest manifest at or below
+    // the target, or the first commit.
+    let mut manifest = None;
+    loop {
+        if current.head == Head::Manifest {
+            let link = &links[&current.position];
+            let frame = frame_of(store, timeline, link).await?;
+            match decode_head(&current.key, &frame)? {
+                Stored::Manifest(found) => manifest = Some(found),
+                Stored::Log(_) => {
+                    return Err(StorageError::corrupt(
+                        &current.key,
+                        "a log where a checkpoint is",
+                    ))
+                }
+            }
+            break;
+        }
+        let Some(before) = current.before.clone() else {
+            break;
+        };
+        let earlier = fetch_before(store, timeline, &current, &before.position).await?;
+        current = earlier.header.clone();
+        links.insert(current.position, earlier);
+    }
+    // Down from the checkpoint to where its restore starts.
+    if let Some(manifest) = &manifest {
+        let start = replay_start(manifest);
+        while current.position > start {
+            let Some(before) = current.before.clone() else {
+                break;
+            };
+            let earlier = fetch_before(store, timeline, &current, &before.position).await?;
+            current = earlier.header.clone();
+            links.insert(current.position, earlier);
+        }
+    }
+
+    let headers: BTreeMap<LogPosition, Header> = links
+        .iter()
+        .map(|(position, link)| (*position, link.header.clone()))
+        .collect();
+    let needed = chain::needed(&headers, target, manifest.as_ref()).map_err(|broken| {
+        StorageError::corrupt(
+            &timeline.link(target),
+            format!("its history is broken: {broken:?}"),
+        )
+    })?;
+
+    let mut kept: HashMap<String, Kept> = HashMap::new();
+    for position in &needed.links {
+        let link = &links[position];
+        let frame = frame_of(store, timeline, link).await?;
+        kept.insert(link.header.key.clone(), Kept::Frame(frame));
+    }
+    for file in &needed.files {
+        kept.insert(
+            file.key.clone(),
+            Kept::File {
+                at: timeline.file(&file.key),
+                needed: file.clone(),
+            },
+        );
+    }
+    let header = &links[&target].header;
+    Ok(Assembled {
+        position: target,
+        committed_at: header.committed_at,
+        head: ManifestRef(header.key.clone()),
+        checkpoint: needed.checkpoint,
+        newest_shipped,
+        source: Arc::new(Shipped {
+            store: store.clone(),
+            kept,
+        }),
+    })
+}
+
+/// The link `current` says is before it, at `position`.
+async fn fetch_before(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    current: &Header,
+    position: &LogPosition,
+) -> Result<Link> {
+    if *position >= current.position {
+        return Err(StorageError::corrupt(
+            &current.key,
+            "it names a commit before it that is not earlier",
+        ));
+    }
+    link_at(store, timeline, *position).await
+}
+
+/// What a restore may read, and where it is.
+#[derive(Debug)]
+enum Kept {
+    /// A head's frame, verified.
+    Frame(Bytes),
+    /// A checkpoint's file, in the backup store, to be verified as read.
+    File { at: String, needed: Needed },
+}
+
+/// The files of a history assembled, by the keys they had in the primary,
+/// and only read: a file is checked against the size and sum its link says
+/// as it is read, one not listed is not there, and nothing is written.
+#[derive(Debug)]
+struct Shipped {
+    store: Arc<dyn Blobs>,
+    kept: HashMap<String, Kept>,
+}
+
+impl Shipped {
+    fn of(&self, key: &str) -> Result<&Kept> {
+        self.kept
+            .get(key)
+            .ok_or_else(|| StorageError::corrupt(key, "the restored history does not list it"))
+    }
+
+    fn only_read(&self, key: &str) -> StorageError {
+        StorageError::Blob {
+            key: key.to_string(),
+            source: "shipped history is only read from".into(),
+        }
+    }
+}
+
+fn damaged(key: &str) -> StorageError {
+    StorageError::corrupt(key, "the shipped file is not the one its link lists")
+}
+
+#[async_trait]
+impl Blobs for Shipped {
+    async fn put(&self, key: &str, _bytes: Bytes) -> Result<()> {
+        Err(self.only_read(key))
+    }
+
+    async fn put_parts(&self, key: &str, _parts: BoxStream<'_, Result<Bytes>>) -> Result<()> {
+        Err(self.only_read(key))
+    }
+
+    async fn get(&self, key: &str) -> Result<Bytes> {
+        match self.of(key)? {
+            Kept::Frame(frame) => Ok(frame.clone()),
+            Kept::File { at, needed } => {
+                let bytes = self.store.get(at).await?;
+                match bytes.len() as u64 == needed.size && Sum::of(&bytes) == needed.sum {
+                    true => Ok(bytes),
+                    false => Err(damaged(key)),
+                }
+            }
+        }
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+        Err(self.only_read(prefix))
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        Err(self.only_read(key))
+    }
+
+    /// As the backup store gives the file, hashed as it goes, so that one
+    /// larger than memory is restored and one that is damaged fails at its
+    /// end, before the restore can commit.
+    fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, Result<Bytes>> {
+        let (at, needed) = match self.of(key) {
+            Ok(Kept::File { at, needed }) => (at, needed),
+            Ok(Kept::Frame(frame)) => return stream::once(async { Ok(frame.clone()) }).boxed(),
+            Err(error) => return stream::once(async { Err(error) }).boxed(),
+        };
+        struct Reading<'a> {
+            parts: BoxStream<'a, Result<Bytes>>,
+            hasher: Sha256,
+            size: u64,
+            done: bool,
+        }
+        let reading = Reading {
+            parts: self.store.parts(at),
+            hasher: Sha256::new(),
+            size: 0,
+            done: false,
+        };
+        stream::unfold(reading, move |mut reading| async move {
+            if reading.done {
+                return None;
+            }
+            match reading.parts.next().await {
+                Some(Ok(part)) => {
+                    reading.hasher.update(&part);
+                    reading.size += part.len() as u64;
+                    Some((Ok(part), reading))
+                }
+                Some(Err(error)) => {
+                    reading.done = true;
+                    Some((Err(error), reading))
+                }
+                None => {
+                    reading.done = true;
+                    let digest = std::mem::take(&mut reading.hasher).finalize();
+                    let sum: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+                    match reading.size == needed.size && sum == needed.sum.0 {
+                        true => None,
+                        false => Some((Err(damaged(key)), reading)),
+                    }
+                }
+            }
+        })
+        .boxed()
+    }
 }
