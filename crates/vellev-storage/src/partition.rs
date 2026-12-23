@@ -3833,13 +3833,23 @@ impl Writer {
         }
         // Flush first what is due, if it has the lock with its turn and is
         // not to be dropped: see `lock_to_commit`, and `flushed_first`.
-        let (mut guard, mut waited) = self.lock_to_commit(&build, &merged).await;
+        let (guard, mut waited) = self.lock_to_commit(&build, &merged).await;
+        let Some(mut guard) = guard else {
+            return Ok(self.dropped_for_restore());
+        };
         let mut flushed = None;
         let due = self.lag.due(self.partition.read(State::unflushed));
         if due && build.holds_turn() && self.epoch() == planned && (flush_first.may_be_tried)() {
             self.timed(Timed::BuildingWait(Holder::Flush), waited);
             flushed = self.flushed_first(guard, flush_first).await?;
-            (guard, waited) = self.lock_to_commit(&build, &merged).await;
+            let again = self.lock_to_commit(&build, &merged).await;
+            let Some(locked) = again.0 else {
+                return Ok(match flushed {
+                    Some(position) => Ended::DroppedFlushed(MergeEnd::Stale, position),
+                    None => self.dropped_for_restore(),
+                });
+            };
+            (guard, waited) = (locked, again.1);
         }
         self.timed(Timed::BuildingWait(Holder::MergeCommit), waited);
         let _building = Building {
@@ -3966,7 +3976,7 @@ impl Writer {
         &self,
         build: &MergeBuild,
         merged: &Fit,
-    ) -> (MutexGuard<'_, ()>, Duration) {
+    ) -> (Option<MutexGuard<'_, ()>>, Duration) {
         let asked = Instant::now();
         let building = self.building.lock();
         tokio::pin!(building);
@@ -3983,7 +3993,7 @@ impl Writer {
             let held = with_its_turn.await;
             self.timed(Timed::Merge(MergePhase::TurnIdle), asked.elapsed());
             if let Some(guard) = held {
-                return (guard, asked.elapsed());
+                return (Some(guard), asked.elapsed());
             }
             // Weighed first, or it would read as holding nothing meanwhile.
             // Not weighed, it goes on holding what its turn took.
@@ -3991,8 +4001,30 @@ impl Writer {
             let holding = weighed.unwrap_or_else(|_| build.granted());
             build.give_turn_back(holding);
         }
-        let guard = building.await;
+        // With no turn, what it holds stays against the allowance, and a
+        // restore would have it held until it ends, for a merge that could
+        // not then commit: none is waited out.
+        let guard = if build.holds_turn() {
+            Some(building.await)
+        } else {
+            tokio::select! {
+                biased;
+                () = self.restore_seen() => None,
+                guard = &mut building => Some(guard),
+            }
+        };
         (guard, asked.elapsed())
+    }
+
+    /// A merge that gave its turn back, dropped as a restore began: what it
+    /// built and uploaded goes, and should the restore fail, its segments
+    /// are there to be merged again.
+    fn dropped_for_restore(&self) -> Ended {
+        tracing::info!(
+            partition = %self.lease.key,
+            "a merge waiting to commit is dropped for a restore"
+        );
+        Ended::Dropped(MergeEnd::Stale)
     }
 
     /// Done once a restore is seen to have begun, which holds the building

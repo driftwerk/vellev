@@ -2407,7 +2407,10 @@ async fn a_restore_drops_a_given_back_merge_and_its_bytes() {
     assert!(restored.unwrap().is_err(), "the restore did not fail");
     let _ = within(30, "the flush never ended", flushing).await;
     store.holding.store(false, Ordering::SeqCst);
-    held.flush().await.unwrap();
+    // The next merge comes to the same gate.
+    gate.release.notify_one();
+    let batch: Vec<Mutation> = (0..NOTES).map(|n| note(3_000 + n)).collect();
+    held.write(batch).await.unwrap();
     until(30, "the segments were never merged", || {
         held.read(|state| state.segments().count()) < segments
     })
