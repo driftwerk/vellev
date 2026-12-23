@@ -502,16 +502,20 @@ pub struct RowValues {
 }
 
 /// About how many bytes one value and the rows holding it take.
+const VALUE_BYTES: usize = std::mem::size_of::<(Key, RoaringBitmap)>() + 176;
+
+/// What a bitmap with no row, or its first, takes besides its rows.
+const EMPTY_BITMAP: usize = 16;
+
 fn value_bytes(key: &Key, rows: &RoaringBitmap) -> usize {
     // Its place in its map, a node's share of it, and what a bitmap's
     // vector of containers takes at its least, four of them: as a value
     // held by one row is measured to take, 245 bytes past its text.
-    const VALUE: usize = std::mem::size_of::<(Key, RoaringBitmap)>() + 176;
     let text = match key {
         Key::Text(text) => text.capacity(),
         _ => 0,
     };
-    VALUE + text + rows.serialized_size()
+    VALUE_BYTES + text + rows.serialized_size()
 }
 
 /// Which rows hold which value, for each filterable property of one
@@ -524,9 +528,17 @@ fn value_bytes(key: &Key, rows: &RoaringBitmap) -> usize {
 pub struct RowIndex {
     rows: RoaringBitmap,
     properties: HashMap<String, PropertyIndex>,
+    /// What [`Self::running_bytes`] says.
+    running: usize,
 }
 
 impl RowIndex {
+    /// About what [`Self::resident`] says, without its walk: from a total
+    /// added to as each row goes in, its bitmaps at two bytes a row.
+    pub fn running_bytes(&self) -> usize {
+        self.running
+    }
+
     /// What each row holding a value has of [`Self::resident`], rows
     /// ascending, and the bytes of all the values, each counted once.
     pub fn held_by_row(&self) -> (Vec<RowValues>, usize) {
@@ -613,8 +625,19 @@ impl RowIndex {
             let index = self.properties.entry(name.clone()).or_default();
             index.runs = None;
             index.present.insert(row);
+            self.running += 2;
             for key in Key::of(value) {
-                index.values.entry(key).or_default().insert(row);
+                let text = match &key {
+                    Key::Text(text) => text.len(),
+                    _ => 0,
+                };
+                let holders = index.values.entry(key).or_default();
+                if holders.is_empty() {
+                    // Its place, its text and an empty bitmap's header.
+                    self.running += VALUE_BYTES + text + EMPTY_BITMAP;
+                }
+                holders.insert(row);
+                self.running += 2;
             }
         }
     }

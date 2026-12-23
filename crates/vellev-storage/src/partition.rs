@@ -3287,6 +3287,7 @@ impl Writer {
             return Err(stopped());
         };
         let prepared = Self::prepared(names.meta(shape), built, self.writes())?;
+        staged.flushing = snapshot.share.clone();
         if !self
             .upload_stopping(&prepared, staged, stopping, None)
             .await?
@@ -3304,6 +3305,7 @@ impl Writer {
             keys: Vec::new(),
             putting: Vec::new(),
             carrying: None,
+            flushing: None,
         }
     }
 
@@ -3490,7 +3492,9 @@ impl Writer {
                 None => bytes.clone(),
             };
             let (blobs, owned) = (self.partition.blobs.clone(), key.to_string());
+            let flushing = staged.flushing.clone();
             staged.putting.push(tokio::spawn(async move {
+                let _flushing = flushing;
                 match spill {
                     Some(spill) => blobs.put_spilled(&owned, bytes, spill).await,
                     None => blobs.put(&owned, bytes).await,
@@ -5349,6 +5353,9 @@ struct Staged {
     putting: Vec<tokio::task::JoinHandle<Result<()>>>,
     /// A merge's share in what it uploads: see [`UnlessDeleted`].
     carrying: Option<Arc<Uploading>>,
+    /// A flush's, which each of its uploads keeps until it ends, awaited or
+    /// not.
+    flushing: Option<Arc<FlushShare>>,
 }
 
 impl Staged {

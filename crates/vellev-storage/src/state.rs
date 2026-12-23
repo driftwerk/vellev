@@ -1571,16 +1571,35 @@ fn row_bytes(Row { object, .. }: &Row) -> usize {
     ROW + properties + object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
 }
 
-/// What the memtable's rows come to, as [`row_sizes`] counts each and by
-/// their vectors' bytes: added to as each is applied, dead or not.
+/// What the memtable's rows come to, added to as each is applied, dead or
+/// not: by collection, so that a flush's reckoning can take out each one's
+/// dead by its own share.
 #[derive(Debug, Clone, Default)]
 struct Sizes {
-    copied: usize,
-    encoded: usize,
-    values: usize,
+    collections: HashMap<CollectionId, RowSizes>,
     /// About how many bytes each [`ROWS_IN_BLOCK`] rows take tokenized, so
     /// that a flush's reckoning can say which chunk they fall in.
     tokens: Blocks,
+}
+
+/// A collection's rows, as [`row_sizes`] counts each and by their vectors'
+/// bytes.
+#[derive(Debug, Clone, Copy, Default)]
+struct RowSizes {
+    copied: usize,
+    encoded: usize,
+    values: usize,
+}
+
+impl Sizes {
+    fn add(&mut self, row: &Row) {
+        let (copied, encoded) = row_sizes(row);
+        let of = self.collections.entry(row.collection).or_default();
+        of.copied += copied;
+        of.encoded += encoded;
+        let vector = row.object.vector.as_deref();
+        of.values += vector.map_or(0, std::mem::size_of_val);
+    }
 }
 
 /// Token bytes by block of rows, in row order.
@@ -1605,16 +1624,6 @@ fn tokenized_bytes(index: &LayerIndex) -> usize {
         .tallies()
         .map(|tally| tally.tokenized_bytes)
         .sum()
-}
-
-impl Sizes {
-    fn add(&mut self, row: &Row) {
-        let (copied, encoded) = row_sizes(row);
-        self.copied += copied;
-        self.encoded += encoded;
-        let vector = row.object.vector.as_deref();
-        self.values += vector.map_or(0, std::mem::size_of_val);
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1688,7 +1697,7 @@ pub(crate) struct Kept {
     rows: usize,
     indexes: Indexes,
     applied: HashMap<CollectionId, usize>,
-    tokens: Blocks,
+    sizes: Sizes,
 }
 
 /// From how many versions of a collection's rows with a vector applied
@@ -3310,16 +3319,36 @@ impl State {
     pub(crate) fn flush_reckoning(&self, snapshot: &Snapshot, clustered_above: usize) -> usize {
         let memtable = &self.memtable;
         let taken = snapshot.at.len();
-        let share = taken as f64 / memtable.rows.len().max(1) as f64;
         let sizes = &memtable.sizes;
+        // Each collection's rows among those the snapshot was taken over,
+        // live and all: a walk of a byte and an id a row.
+        let mut counted: HashMap<CollectionId, (usize, usize)> = HashMap::new();
+        let held = snapshot.held;
+        for (row, dead) in memtable.rows[..held].iter().zip(&memtable.dead[..held]) {
+            let of = counted.entry(row.collection).or_default();
+            of.0 += usize::from(!*dead);
+            of.1 += 1;
+        }
+        // The share of a collection's rows that a flush takes. Those applied
+        // since the snapshot are in the running totals too, and in no count
+        // here: a total is at most that much over.
+        let share = |collection: &CollectionId| match counted.get(collection) {
+            Some((live, all)) => *live as f64 / (*all).max(1) as f64,
+            None => 0.0,
+        };
         let tombstones = snapshot.tombstones.len();
         let mut reckoning = Reckoning {
-            rows: sizes.copied as f64 * share,
-            vectors: sizes.values as f64 * share + (8 * taken) as f64,
+            vectors: (8 * taken) as f64,
             tombstones: (tombstones * std::mem::size_of::<RowKey>()) as f64,
-            encoded: sizes.encoded as f64 * share + (tombstones * FRAMED_TOMBSTONE) as f64,
+            encoded: (tombstones * FRAMED_TOMBSTONE) as f64,
             ..Reckoning::default()
         };
+        for (collection, of) in &sizes.collections {
+            let share = share(collection);
+            reckoning.rows += of.copied as f64 * share;
+            reckoning.vectors += of.values as f64 * share;
+            reckoning.encoded += of.encoded as f64 * share;
+        }
         let mut besides = 0.0;
         let mut fields = Vec::new();
         for (collection, index) in &memtable.indexes {
@@ -3328,8 +3357,9 @@ impl State {
             let Some(schema) = self.catalog.schema(*collection) else {
                 continue;
             };
+            let share = share(collection);
             let rows = index.rows.rows().len() as f64 * share;
-            besides += index.rows.resident() as f64 * share;
+            besides += index.rows.running_bytes() as f64 * share;
             for tally in index.text.tallies() {
                 let postings = (tally.holders * 2 * std::mem::size_of::<u32>()) as f64;
                 let of_rows = (tally.rows * ROW_AND_LENGTH) as f64;
@@ -4032,13 +4062,15 @@ impl State {
         let kept = rows.get(held..).unwrap_or_default();
         let mut indexes = Indexes::default();
         let mut applied: HashMap<CollectionId, usize> = HashMap::new();
-        let mut tokens = Blocks::default();
-        for (row, Row { collection, object }) in kept.iter().enumerate() {
+        let mut sizes = Sizes::default();
+        for (row, taken) in kept.iter().enumerate() {
+            sizes.add(taken);
+            let Row { collection, object } = taken;
             if let Some(schema) = self.catalog.schema(*collection) {
                 let index = indexes.entry(*collection).or_default();
                 let before = tokenized_bytes(index);
                 index.insert(schema, row as u32, object);
-                tokens.add(row, tokenized_bytes(index) - before);
+                sizes.tokens.add(row, tokenized_bytes(index) - before);
             }
             if object.vector.is_some() {
                 *applied.entry(*collection).or_default() += 1;
@@ -4061,7 +4093,7 @@ impl State {
             rows: rows.len(),
             indexes,
             applied,
-            tokens,
+            sizes,
         }
     }
 
@@ -4096,18 +4128,16 @@ impl State {
         };
         *bytes = rows.iter().map(row_bytes).sum();
         discarded.bytes -= *bytes;
-        *sizes = Sizes::default();
-        rows.iter().for_each(|row| sizes.add(row));
         dead.drain(..held);
         *deaths -= held;
         if let Some(Kept {
             indexes: made,
             applied: counted,
-            tokens,
+            sizes: counted_again,
             ..
         }) = kept
         {
-            sizes.tokens = tokens;
+            *sizes = counted_again;
             *indexes = made;
             *applied = counted;
             for location in self.live.values_mut() {
@@ -4117,7 +4147,10 @@ impl State {
             }
             return discarded;
         }
-        for (row, Row { collection, object }) in rows.iter().enumerate() {
+        *sizes = Sizes::default();
+        for (row, kept) in rows.iter().enumerate() {
+            sizes.add(kept);
+            let Row { collection, object } = kept;
             if let Some(schema) = self.catalog.schema(*collection) {
                 let index = indexes.entry(*collection).or_default();
                 let before = tokenized_bytes(index);

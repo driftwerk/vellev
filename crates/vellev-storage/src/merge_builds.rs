@@ -722,8 +722,8 @@ impl MergeBuilds {
 
     /// What the flushes under way are reckoned to hold at their peaks, past
     /// the rows in memory they write, together (node memory note, M9): each
-    /// from its start until its segment is adopted or it fails, and until
-    /// any work it left off the async threads has ended.
+    /// from its start until its segment is adopted or it fails, and, dropped,
+    /// until its build and uploads under way have ended.
     pub fn flush_build_bytes(&self) -> usize {
         self.flushing.load(Ordering::SeqCst)
     }
