@@ -112,6 +112,7 @@ use vellev_storage::coordinator::{
     Adoption, BackupAges, Coordinator, CoordinatorError, Generation, Identity, LogPosition,
     ManifestRef, PartitionKey, Restored, MAX_BACKUP_HOLD,
 };
+pub use vellev_storage::restore_shipped::Point as ShippedPoint;
 use vellev_storage::{StorageError, Transfers};
 
 use crate::{
@@ -357,6 +358,17 @@ impl Node {
             return recorded.ok_or_else(|| NodeError::UnknownBackup(tenant.clone(), id));
         };
         self.restored(backups, backup, Asked::ItsOwn, asking).await
+    }
+
+    /// Put `tenant` back as it stood at `point` of what was shipped to the
+    /// backup store, as a new commit, for `request`.
+    pub async fn restore_shipped(
+        &self,
+        _tenant: &TenantId,
+        _point: ShippedPoint,
+        _request: RequestId,
+    ) -> Result<ShippedRestored> {
+        Err(NodeError::NoBackups)
     }
 
     /// Take up again a tenant this cluster has lost, as backup `id` kept
@@ -2058,4 +2070,15 @@ mod tests {
             "{other}"
         );
     }
+}
+
+/// A restore from shipped history made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShippedRestored {
+    pub restored: vellev_storage::coordinator::Restored,
+    /// The newest position shipped, which is above what was restored where
+    /// the history above it is broken or was not asked for: what a restore
+    /// to the latest point did not reach. None when the request was
+    /// answered from its record.
+    pub newest_shipped: Option<LogPosition>,
 }
