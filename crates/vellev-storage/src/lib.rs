@@ -24,6 +24,7 @@ mod mutation;
 mod partition;
 pub mod prefix;
 mod published;
+pub mod restore_shipped;
 mod search;
 pub mod shipper;
 mod spill;
