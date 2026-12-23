@@ -635,7 +635,7 @@ impl Collector for Counted {
             for (name, help, value) in seen.held.into_iter().flat_map(|held| [
                 (
                     "cache_bytes",
-                    "Bytes of the finished files in the cache directory (not those part written, nor merges' spills; a file with two names once), as of the last walk of it (see cache_walk_age_seconds). The cache evicts nothing, so this only falls as files are deleted; the directory may be shared with other processes",
+                    "Bytes of the finished files in the cache directory (not those part written, nor merges' spills; a file with two names once), as of the last walk of it (see cache_walk_age_seconds). Files are evicted at the cache's size limit (VELLEV_CACHE_MAX), so once the cache is full this stays near it, and falls as files are evicted or deleted; the directory may be shared with other processes",
                     held.bytes,
                 ),
                 (

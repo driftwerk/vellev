@@ -19,6 +19,7 @@ use crate::server::Limits;
 use object_store::aws::AmazonS3ConfigKey;
 use object_store::{BackoffConfig, ClientConfigKey, RetryConfig};
 use vellev_storage::blobs::{Blobs, CachedBlobs, ObjectBlobs};
+use vellev_storage::budget::CacheMax;
 use vellev_storage::coordinator::{Bounded, PostgresCoordinator};
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
 use vellev_storage::{Disk, Transfers};
@@ -51,6 +52,19 @@ pub struct Config {
     /// in place from it; a node without one holds every vector in memory.
     #[arg(long, env = "VELLEV_CACHE_DIR")]
     pub cache_dir: Option<PathBuf>,
+    /// The most the cache directory may take: bytes (`1073741824`), a size
+    /// with a unit (`64GiB`, `500MB`) or a share of the size of the disk the
+    /// directory is on (`50%`, the default). Once it is reached the files
+    /// read least recently are deleted, unless a search is using them, and a
+    /// file there is no room for is not copied: it is read from the store
+    /// each time. There is no "unlimited". Set it below what the disk can
+    /// spare, as the directory shares the disk with the merges' spills and
+    /// the files a search holds open, which count beside it, not inside.
+    /// The node does not start where the directory's file system has no
+    /// file locks (NFS, some FUSE mounts), as it could not tell which files
+    /// are in use. Applies only with `--cache-dir`.
+    #[arg(long, env = "VELLEV_CACHE_MAX", default_value = "50%", value_parser = parse_cache_max)]
+    pub cache_max: CacheMax,
     /// The public keys whose identity tokens are trusted, as KID=X separated
     /// by commas, X being the Ed25519 key in unpadded base64url as a JWK's
     /// `x` holds it. A read of a collection with an access rule made with a
@@ -663,7 +677,13 @@ impl Config {
                 .wrap_err("connecting to Postgres")?;
         let blobs: Arc<dyn Blobs> = Arc::new(store);
         let blobs = match &self.cache_dir {
-            Some(dir) => Arc::new(CachedBlobs::open(blobs, dir).await.on(self.cache_disk()?)),
+            Some(dir) => {
+                let cached = CachedBlobs::open(blobs, dir).await.on(self.cache_disk()?);
+                let cached = cached
+                    .limited_to(self.cache_max)
+                    .map_err(|error| eyre!("VELLEV_CACHE_MAX: {error}"))?;
+                Arc::new(cached)
+            }
             None => blobs,
         };
         let embedders = Embedders::new(self.embedding()?);
@@ -836,6 +856,11 @@ fn hard_line_percent(given: &str) -> Result<u8, String> {
     }
 }
 
+/// `--cache-max` as clap reads it.
+fn parse_cache_max(text: &str) -> std::result::Result<CacheMax, String> {
+    CacheMax::parse(text)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use clap::Parser;
@@ -846,6 +871,38 @@ pub(crate) mod tests {
     struct Parsed {
         #[command(flatten)]
         config: Config,
+    }
+
+    /// The cache is bounded by default, to half of the disk it is on, and
+    /// the setting takes bytes, a size or a share; it is never unbounded
+    /// (DW-986).
+    #[test]
+    fn the_cache_is_bounded_to_half_its_disk_unless_set_and_never_unbounded() {
+        use vellev_storage::budget::CacheMax;
+        assert_eq!(config(&[]).cache_max, CacheMax::Share(50.0));
+        assert_eq!(
+            config(&["--cache-max", "64GiB"]).cache_max,
+            CacheMax::Bytes(64 << 30)
+        );
+        assert_eq!(
+            config(&["--cache-max", "10%"]).cache_max,
+            CacheMax::Share(10.0)
+        );
+        for wrong in ["unlimited", "0", "0%", "150%", ""] {
+            let said = Parsed::try_parse_from([
+                "vellev",
+                "--database-url",
+                "postgres://db",
+                "--store",
+                "memory://",
+                "--cache-max",
+                wrong,
+            ])
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+            assert!(said.contains("not a size for the cache"), "{wrong}: {said}");
+        }
     }
 
     #[test]

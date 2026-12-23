@@ -795,6 +795,31 @@ dead connection passes to another node rather than waiting with it:
   Processes and containers on one host may share a cache directory. Files
   left part written there an hour ago or more are deleted as a node
   starts.
+- **The cache directory has a size limit**, `VELLEV_CACHE_MAX` (or
+  `--cache-max`), which is a number of bytes (`1073741824`), a size with a
+  unit (`64GiB`, `500MB`) or a share of the size of the disk the directory
+  is on, and is `50%` unless set. There is no unlimited setting: a cache
+  that grows without bound fills the disk, and a node whose disk is full
+  stops writing. Once the limit is reached, the files read least recently
+  are deleted to make room, except those a search is using, which are never
+  taken from under it, by this process or by another on the directory; a
+  file that there is no room for, because it is larger than the limit or
+  everything is in use, is not copied, and is read from the store each time
+  it is asked for (and the write that put it there is on the store all the
+  same). Nothing is lost by it: the cache is a copy, and what is deleted is
+  fetched again when it is next wanted. The limit holds for the files in
+  the directory once the writes and fetches under way have ended; the
+  files a search still holds after their names are gone, a merge's spills,
+  and a file lent because there was no room for it, are counted beside it.
+  Set it below what the disk can spare: if the cache disk is shared with
+  anything else, give a size and not a share, at most half of what is free
+  for the cache. A share is read again from the disk once an hour. The
+  limit needs file locks to tell which files are in use, so the node does
+  not start on a file system that has none, such as NFS, and says so:
+  put `VELLEV_CACHE_DIR` on a local disk. One host only: a directory
+  shared between hosts is not covered. Each file a search maps takes a file
+  descriptor for as long as it does, so a node with many tenants wants a
+  generous `ulimit -n`.
 - Vectors are the exception to carrying on without the copy, since they
   may be more than memory holds: a vectors file not yet in the cache is
   fetched into it a part at a time and read there, never held whole in
@@ -1542,8 +1567,9 @@ port never serves metrics. Unset, no metrics are served.
   minute from a thread of its own; `vellev_cache_walk_age_seconds` says how
   long ago. Nothing is reported until the first walk is done, and neither
   of the two while the directory cannot be read (a directory that holds
-  nothing reports 0). The cache evicts nothing, so these only fall as
-  files are deleted, and no evictions are counted.
+  nothing reports 0). With the cache's size limit (`VELLEV_CACHE_MAX`) the
+  bytes stay near the limit once the cache is full, and fall as files are
+  evicted or deleted; the count of evictions has no series yet.
   `vellev_cache_disk_free_bytes` and `vellev_cache_disk_bytes` are the room
   and size of the file system it writes to, spills and all: alert on the
   room, as a full disk stops the cache writing.
