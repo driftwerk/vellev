@@ -138,6 +138,12 @@ pub const LANDED_AFTER: Duration = Duration::from_secs(30);
 /// How many tenants are looked through at a time.
 const PAGE: usize = 256;
 
+/// How long the time a pass took is told for: as long as it was while the
+/// node looked every 10 minutes whatever the interval, so that a pass that
+/// took long is not forgotten by the quick ones that follow it, which find
+/// nothing due.
+const PASSES_TOLD_FOR: Duration = Duration::from_secs(10 * 60);
+
 /// How many tenants a report of backups names, those that have gone longest
 /// without one. Every other tenant is counted, as overdue or not, and no more.
 pub const WORST_BACKUPS: usize = 20;
@@ -181,9 +187,12 @@ pub struct BackupReport {
     /// was last read and the time since added: of every tenant of the
     /// cluster, not only those this node serves. `None` before it is read.
     pub ages: Option<BackupAges>,
-    /// How long the last pass of the node over its tenants took.
+    /// How long the longest pass of the node over its tenants of the last
+    /// ten minutes took (the last, if none ended in them): a pass that
+    /// found nothing due takes next to none, and does not hide one that
+    /// did not.
     pub last_pass: Option<Duration>,
-    /// How long the longest backup of that pass took, if it made any.
+    /// How long the longest backup of those passes took, if any made one.
     pub longest_backup: Option<Duration>,
     /// How many backups have failed since the node started, by
     /// [`BackupStage`], in the order of [`BackupStage::ALL`].
@@ -224,10 +233,23 @@ impl Stats {
                     .collect(),
             }
         });
+        // The longest pass of those lately, not the last only: the passes
+        // after a slow one find nothing due and take no time at all.
+        let lately = || {
+            seen.passes
+                .iter()
+                .filter(|(at, ..)| at.elapsed() <= PASSES_TOLD_FOR)
+        };
+        let last = seen.passes.back();
+        let last_pass = lately()
+            .map(|(_, took, _)| *took)
+            .max()
+            .or(last.map(|(_, took, _)| *took));
+        let longest_backup = lately().filter_map(|(_, _, longest)| *longest).max();
         BackupReport {
             ages,
-            last_pass: seen.last_pass,
-            longest_backup: seen.longest_backup,
+            last_pass,
+            longest_backup,
             failed: std::array::from_fn(|n| self.failed[n].load(Ordering::Relaxed)),
         }
     }
@@ -243,8 +265,17 @@ impl Stats {
 
     fn pass_took(&self, took: Duration) {
         let mut seen = self.seen.lock().expect("backup stats lock");
-        seen.last_pass = Some(took);
-        seen.longest_backup = seen.longest_now;
+        let (now, longest) = (tokio::time::Instant::now(), seen.longest_now);
+        seen.passes.push_back((now, took, longest));
+        // Those older than the time they are told for go, bar the last.
+        while seen.passes.len() > 1
+            && seen
+                .passes
+                .front()
+                .is_some_and(|(at, ..)| now.duration_since(*at) > PASSES_TOLD_FOR)
+        {
+            seen.passes.pop_front();
+        }
     }
 
     fn ages_read(&self, ages: BackupAges) {
@@ -256,8 +287,9 @@ impl Stats {
 #[derive(Debug, Default)]
 struct Seen {
     ages: Option<(BackupAges, tokio::time::Instant)>,
-    last_pass: Option<Duration>,
-    longest_backup: Option<Duration>,
+    /// How long each pass took and the longest backup in it, with when it
+    /// ended, the last few minutes of them.
+    passes: std::collections::VecDeque<(tokio::time::Instant, Duration, Option<Duration>)>,
     /// The longest backup of the pass under way.
     longest_now: Option<Duration>,
 }
@@ -789,7 +821,7 @@ impl Node {
         }
         let inner = Arc::downgrade(&self.0);
         let stopped = self.0.backing_stopped.clone();
-        let every = self.0.settings.backups_looked_for_every;
+        let every = self.0.settings.looked_for_every();
         let first = every.mul_f64(f64::from(Uuid::new_v4().as_u128() as u16) / 65_536.0);
         let task = tokio::spawn(async move {
             let waited = |wait: Duration| {

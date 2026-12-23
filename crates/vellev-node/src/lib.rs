@@ -303,9 +303,11 @@ pub struct Settings {
     /// nothing needs any more is cleaned up. The machine's, unless told
     /// otherwise.
     pub clock: Arc<dyn Clock>,
-    /// How often the node looks for tenants due a backup, the first time
-    /// at a moment of its own within as long, so that nodes started
-    /// together look at different times.
+    /// The most that goes between looks for tenants due a backup. It looks
+    /// more often where tenants are backed up more often: see
+    /// [`Settings::looked_for_every`], which is what the node goes by. The
+    /// first look is at a moment of its own within as long, so that nodes
+    /// started together look at different times.
     pub backups_looked_for_every: Duration,
     /// How often the node looks for removed tenants to purge, and for
     /// those purged lately to look over again.
@@ -413,10 +415,21 @@ impl Served {
     }
 }
 
+/// The least that goes between looks for tenants due a backup, however
+/// often tenants are backed up.
+const LOOKED_FOR_AT_LEAST: Duration = Duration::from_secs(30);
+
 impl Settings {
-    /// STUB: as it was.
+    /// How often the node looks for tenants due a backup: a tenth of how
+    /// often tenants are backed up, so that one is made no more than about
+    /// a tenth late; at least 30 seconds, and at most
+    /// [`Settings::backups_looked_for_every`], 10 minutes unless set. A
+    /// backup every 15 minutes is looked for every 90 seconds, and one a
+    /// day as it always was, every 10 minutes.
     pub fn looked_for_every(&self) -> Duration {
-        self.backups_looked_for_every
+        (self.backup_every / 10)
+            .max(LOOKED_FOR_AT_LEAST)
+            .min(self.backups_looked_for_every)
     }
 
     pub fn new(node: NodeId) -> Self {
