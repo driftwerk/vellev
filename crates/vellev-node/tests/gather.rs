@@ -7,6 +7,7 @@
 //! it: what the rules guard against is that runtime stalled, when neither
 //! its timers nor a timeout in it would ever fire.
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,10 +33,13 @@ const WATCHED: Duration = Duration::from_secs(2);
 const TIMER: Duration = Duration::from_millis(50);
 const FIRES_WITHIN: Duration = Duration::from_millis(250);
 /// How many times over, at most, what goes on is watched for while one
-/// gather is held. The gather stays where it is until it is let go, so
-/// whatever waits on it is late in every watch; a stall that is not the
-/// gather's, such as a loaded machine's, is over by the next (DW-1002).
+/// gather is held: again only after a watch in which the machine itself was
+/// late (DW-1002).
 const WATCHES: usize = 3;
+/// The longest a thread outside the runtime, sleeping as long as the timer
+/// does, may go between wakings before the machine is taken to have stalled
+/// for long enough to make the timer late.
+const MACHINE_STALLED: Duration = FIRES_WITHIN.saturating_sub(TIMER);
 
 /// One rule at a time: each has its marks in milliseconds.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -105,8 +109,8 @@ struct Watch {
     /// Between renewals of the other tenant's lease.
     renewal: Duration,
     /// Between wakings of a thread outside the runtime that sleeps as long
-    /// as the timer does: long too where the machine itself stalled.
-    #[expect(dead_code, reason = "read in a failure's Debug output")]
+    /// as the timer does. Long where the machine stalled; short does not
+    /// show that it did not.
     outside: Duration,
 }
 
@@ -226,14 +230,22 @@ fn nothing_waits_on_a_gather_on(workers: usize) {
     });
 
     let mut late = Vec::new();
-    let went_on = (0..WATCHES).any(|_| {
+    let mut went_on = false;
+    for _ in 0..WATCHES {
         let watch = watched(&other, &fired);
-        let in_time = watch.timer <= FIRES_WITHIN && watch.renewal <= RENEWED_EVERY + FIRES_WITHIN;
-        if !in_time {
-            late.push(watch);
+        if watch.timer <= FIRES_WITHIN && watch.renewal <= RENEWED_EVERY + FIRES_WITHIN {
+            went_on = true;
+            break;
         }
-        in_time
-    });
+        // Past the harness's capture, so that a watch made again is seen in
+        // the log of a run that passes.
+        let _ = writeln!(std::io::stderr(), "late on {workers} workers: {watch:?}");
+        let stalled = watch.outside > MACHINE_STALLED;
+        late.push(watch);
+        if !stalled {
+            break;
+        }
+    }
     let committed = written.load(Ordering::SeqCst);
     let held = builds.held();
     // Let go before anything is said of it: nothing else ends it, and the
@@ -245,8 +257,8 @@ fn nothing_waits_on_a_gather_on(workers: usize) {
     assert_eq!(held, 1, "the gather was held throughout");
     assert!(
         went_on,
-        "on {workers} workers, a {TIMER:?} timer or another tenant's lease was late in \
-         each of {WATCHES} watches of one held gather: {late:#?}"
+        "on {workers} workers, a {TIMER:?} timer or another tenant's lease was late \
+         while a gather was held: {late:#?}"
     );
     assert!(committed, "the commit went through, on {workers} workers");
     runtime.block_on(async {
