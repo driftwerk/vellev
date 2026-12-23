@@ -12,8 +12,8 @@
 //! holds cannot be freed. A failing tenant takes writes only while it holds
 //! under a [`SHARE`] of the bound and the stuck hold under half of it
 //! between them. A tenant that is not stuck is refused only while something
-//! can be freed: with nothing but stuck rows held, its write is taken and
-//! flushed. At the hard line every write that adds rows is refused. All that is held is
+//! can be freed: at the line for writes, while what can be freed is worth a
+//! flush (see [`WORTH`]), and at the bound while there is any. At the hard line every write that adds rows is refused. All that is held is
 //! counted, stuck or not.
 //!
 //! A write is counted until it is committed by what it is reckoned to add, a
@@ -37,6 +37,15 @@ use crate::{HardLine, NodeError, Result, TenantWork};
 
 /// How long a reading of the process's memory is taken as current.
 const LOOKED_FOR: Duration = Duration::from_millis(100);
+
+/// What is worth a flush at the line for writes is one in this many of the
+/// bound: 16 MiB of the 256 a 2 GiB node holds to, and in step with a bound
+/// set smaller. It is of all that can be freed, not of any one tenant, so
+/// that however many hold it, writes are not left waiting for it.
+const WORTH: usize = 16;
+
+/// What is worth a flush at the line where there is no bound.
+const WORTH_UNBOUNDED: usize = 16 * 1024 * 1024;
 
 /// The most tenants flushed early at once: each flush takes memory of its own
 /// while it builds.
@@ -168,14 +177,21 @@ impl Unflushed {
     }
 
     fn press_for(&self, look: &Look) {
-        let under = match (look.over, self.limit) {
-            (true, _) => 0,
-            (false, Some(limit)) => limit.saturating_sub(look.stuck) / 2,
-            (false, None) => usize::MAX,
-        };
+        let mut under = self
+            .limit
+            .map_or(usize::MAX, |limit| limit.saturating_sub(look.stuck) / 2);
+        if look.over {
+            under = under.min(self.worth());
+        }
         if look.free >= under {
             press(&look.tenants, &look.sizes, under);
         }
+    }
+
+    /// See [`WORTH`].
+    fn worth(&self) -> usize {
+        self.limit
+            .map_or(WORTH_UNBOUNDED, |limit| (limit / WORTH).max(1))
     }
 
     fn look(&self, held: &mut Held) -> Look {
@@ -221,7 +237,9 @@ impl Unflushed {
                 }
                 // With nothing that can be freed a write is taken, however
                 // large: refused, it might be refused for ever.
-                false => look.free > 0 && (look.over || total >= limit),
+                // At the line, what is not worth a flush is let grow until it
+                // is: flushed a write at a time it makes segments to merge.
+                false => look.over && look.free >= self.worth() || look.free > 0 && total >= limit,
             };
         if !refused {
             return Ok(());

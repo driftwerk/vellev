@@ -514,8 +514,9 @@ changes to collections, which add no rows, are always taken:
   half the bound between them, a tenant's within a quarter; one whose way of
   embedding has nothing waiting on it is taken besides.
 - While anonymous memory is at or past ten points under the hard line (75%
-  of `memory.max` by default) writes are refused, one being taken whenever
-  nothing is held that a flush could free. At the hard line itself every
+  of `memory.max` by default) writes are refused while what a flush could
+  free is a sixteenth of the bound (16 MiB at 2 GiB) or more, and it is
+  flushed; under that they are taken. At the hard line itself every
   write that adds rows is refused. Rows already flushed
   stay in memory while their tenants are in use, so a node written to faster
   than its tenants are let go reaches its capacity and stays there: give it
