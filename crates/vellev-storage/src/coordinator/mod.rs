@@ -51,7 +51,9 @@ pub struct Generation(pub u64);
 /// What a partition is from its registration to its removal: a partition
 /// removed and registered again has a greater one, and its positions start
 /// again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct Incarnation(pub u64);
 
@@ -132,6 +134,9 @@ impl fmt::Display for Era {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Epoch {
     pub era: Era,
+    /// The incarnation the partition was registered as: a tenant made
+    /// again counts from nothing, under another.
+    pub incarnation: Incarnation,
     pub restores: u64,
 }
 

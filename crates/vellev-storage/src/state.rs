@@ -2106,6 +2106,21 @@ impl State {
         self.epoch
     }
 
+    /// What tells the collection `name` as this state holds it from one of
+    /// the same name that this content may have gone back to or from: the
+    /// coordinator's era, the partition's incarnation, the restores it has
+    /// had, and the collection's id, which a restore keeps. Opaque, and to
+    /// be compared for equality only. `None` if there is no such collection.
+    pub fn identity(&self, name: &CollectionName) -> Option<String> {
+        let (id, _) = self.catalog.get(name)?;
+        let Epoch {
+            era,
+            incarnation,
+            restores,
+        } = self.epoch;
+        Some(format!("{era}.{}.{restores}.{}", incarnation.0, id.0))
+    }
+
     pub(crate) fn set_epoch(&mut self, epoch: Epoch) {
         self.epoch = epoch;
     }

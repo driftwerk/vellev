@@ -684,6 +684,7 @@ impl Snapshot {
             manifest: self.manifest.clone().map(ManifestRef),
             epoch: Epoch {
                 era: Era(self.era),
+                incarnation: self.incarnation,
                 restores: self.restores,
             },
         }

@@ -131,6 +131,7 @@ impl Row {
             manifest: self.manifest.clone(),
             epoch: Epoch {
                 era: *self.era.lock().expect("era lock"),
+                incarnation: self.incarnation,
                 restores: self.restores_made,
             },
         }
