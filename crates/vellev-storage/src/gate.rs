@@ -292,9 +292,12 @@ mod tests {
         let gate = gate(1, 100);
         let first = now(&mut gate.ask(60)).expect("fits");
         let mut small = gate.ask(30);
-        let kept = first.give_back(70);
-        assert!(now(&mut small).is_some() == (30 + 70 <= 100));
+        // More than was asked: what it holds is what it holds.
+        let kept = first.give_back(90);
+        assert_eq!((gate.free(), gate.taken()), (1, 90));
+        assert!(now(&mut small).is_none(), "beside what is kept");
         drop(kept);
+        assert!(now(&mut small).is_some());
         assert_eq!((gate.free(), gate.taken()), (1, 0));
     }
 

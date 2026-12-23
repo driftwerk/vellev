@@ -431,11 +431,6 @@ impl Settings {
         }
     }
 
-    /// Refuse settings a node cannot run by, saying why: the grace first,
-    /// if more than one thing is wrong. [`Node::new`] does not ask this:
-    /// whoever makes a node from settings of their own calls it, or runs
-    /// without the floor under the grace and the check of the backup
-    /// claim.
     /// How many merge builds at once.
     pub fn builds_at_once(&self) -> usize {
         let derived = self.merge_build_bytes.map(merge_builds_for);
@@ -465,6 +460,11 @@ impl Settings {
         self.merge_pool.problem(builds)
     }
 
+    /// Refuse settings a node cannot run by, saying why: the grace first,
+    /// if more than one thing is wrong. [`Node::new`] does not ask this:
+    /// whoever makes a node from settings of their own calls it, or runs
+    /// without the floor under the grace and the check of the backup
+    /// claim.
     pub fn check(&self) -> Result<()> {
         self.request_bounds
             .grace_problem(self.grace)
@@ -742,8 +742,6 @@ pub struct Tenant {
     limits: Arc<Limits>,
     /// The restore running here, if any.
     running: Mutex<Option<Running>>,
-    /// Set once its full segments with no clustered index have been logged.
-    said_unclustered: AtomicBool,
 }
 
 /// What a tenant's tasks work on. Its flush task and its maintenance each
@@ -774,6 +772,8 @@ struct TenantWork {
     /// When the hold on the tenant runs out unless renewed, by this node's
     /// own clock.
     deadline: Arc<Mutex<Instant>>,
+    /// Set once its full segments with no clustered index have been logged.
+    said_unclustered: AtomicBool,
 }
 
 /// What a tenant's tasks have done, to tell whether a flush or merge is due
@@ -1500,6 +1500,18 @@ impl TenantWork {
             .then(|| at.saturating_duration_since(Instant::now()))
     }
 
+    /// Log once that segments are full with no clustered index.
+    fn say_unclustered(&self) {
+        let figures = self.writer.partition().figures();
+        if figures.full_unclustered > 0 && !self.said_unclustered.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                tenant = %self.id,
+                segments = figures.full_unclustered,
+                "segments are full with no clustered index"
+            );
+        }
+    }
+
     /// Note how the flush tried went: one that failed puts the next off,
     /// twice as long as the one before, and one that went through ends that.
     fn flush_tried(&self, went_through: bool) {
@@ -1761,6 +1773,7 @@ impl TenantWork {
         let merges_ended = tokio::sync::Notify::new();
         let merged = async {
             let merged = self.merged().await;
+            self.say_unclustered();
             merges_ended.notify_one();
             merged
         };
@@ -2516,7 +2529,7 @@ impl Node {
         if settings.merge_cap_short() {
             tracing::warn!(
                 cap_rows = settings.build_at_most() / MERGE_ROW_BYTES,
-                "a merge build's share of the allowance holds too few rows for a clustered index"
+                "the cap on a merge holds too few rows to merge two segments with clustered indexes"
             );
         }
         Self(Arc::new(Inner {
@@ -2915,19 +2928,7 @@ impl Node {
     /// have a clustered index, as they are now.
     pub fn segments(&self) -> Segments {
         let mut segments = Segments::default();
-        self.0.each_writer(|tenant| {
-            let figures = tenant.figures();
-            if figures.full_unclustered > 0
-                && !tenant.said_unclustered.swap(true, Ordering::Relaxed)
-            {
-                tracing::warn!(
-                    tenant = %tenant.id(),
-                    segments = figures.full_unclustered,
-                    "segments are full with no clustered index"
-                );
-            }
-            segments.add(&figures);
-        });
+        self.0.each_writer(|tenant| segments.add(&tenant.figures()));
         segments
     }
 
@@ -3671,6 +3672,7 @@ impl Inner {
             clean_at_least_every: self.settings.clean_at_least_every,
             cleaned_at: Mutex::new(Instant::now()),
             backoff: Mutex::new((0, None)),
+            said_unclustered: AtomicBool::new(false),
             flushing: self.flushing.clone(),
             settling: Settling::default(),
             hold,
@@ -3687,7 +3689,6 @@ impl Inner {
             used: Mutex::new(Instant::now()),
             limits: self.limits.clone(),
             running: Mutex::default(),
-            said_unclustered: AtomicBool::new(false),
         }))
     }
 

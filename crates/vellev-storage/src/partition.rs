@@ -3630,8 +3630,16 @@ impl Writer {
         // the last of them, not when the merge is dropped (§7.7).
         // Counted by what ended it, once it has its turn: a stop too late
         // to end it, as one past loading back, hides nothing of what did.
+        let mut asked_again = false;
         let ended = loop {
             let Some(build) = self.merge_turn(&stopping, flush_due, bytes).await? else {
+                // One that had a turn is counted by what ended it.
+                if asked_again {
+                    self.timings.ended(match stopping.is_stopped() {
+                        true => MergeEnd::Stopped,
+                        false => MergeEnd::Nothing,
+                    });
+                }
                 return Ok(None);
             };
             let ended = self.merged_in_turn(build, planned, &stopping, flush_first);
@@ -3640,6 +3648,7 @@ impl Writer {
                 // rest: asked again for what the cap lets any plan come to,
                 // which its next plan is within.
                 Ok(Ended::Short) => {
+                    asked_again = true;
                     bytes = self.merging.build_at_most.saturating_mul(PLANNED_FACTOR);
                 }
                 ended => break ended,
@@ -3968,7 +3977,9 @@ impl Writer {
     /// With its turn it waits at most [`crate::TURN_IDLE_AT_MOST`], and
     /// until a restore is seen to hold the lock, which holds it for longer
     /// than that. Then the turn goes back, and the merge waits on: it has
-    /// done its work, and only commits. A merge with no turn, or one that
+    /// done its work, and only commits, unless a restore is seen, when no
+    /// guard is given back and the merge is dropped, so that what it holds
+    /// is not held through the restore. A merge with no turn, or one that
     /// gave it back here, flushes its rows along with its commit, however
     /// many, up to the backlog, as what waited this long is no flush's
     /// place to add to.
@@ -4171,16 +4182,23 @@ impl Writer {
             return Ok(None);
         }
         let asked_turn = Instant::now();
-        let turn = self
-            .merge_builds
-            .turn(
-                &self.lease.key,
-                stopping,
-                flush_due,
-                &self.merge_place,
-                bytes,
-            )
-            .await?;
+        let turn = self.merge_builds.turn(
+            &self.lease.key,
+            stopping,
+            flush_due,
+            &self.merge_place,
+            bytes,
+        );
+        // A restore seen as it waits ends the wait and gives up its place,
+        // so that nothing behind it waits for bytes it will not use.
+        let turn = tokio::select! {
+            biased;
+            () = self.restore_seen() => {
+                lock(&self.merge_place).take();
+                None
+            }
+            turn = turn => turn?,
+        };
         if turn.is_some() {
             self.timed(Timed::Merge(MergePhase::Turn), asked_turn.elapsed());
         }

@@ -455,7 +455,8 @@ impl MergeBuilds {
     }
 
     /// Whether an allowance holds grants back.
-    pub(crate) fn limited(&self) -> bool {
+    #[doc(hidden)]
+    pub fn limited(&self) -> bool {
         self.turns.limited()
     }
 
@@ -793,7 +794,7 @@ struct Kept {
     told: tokio::sync::Notify,
     /// The wait for the turn, held here and not in the task that polls it,
     /// so that giving the reservation up drops it, and with it the place in
-    /// the semaphore's queue or the turn handed to it, before the drop
+    /// the gate's queue or the turn handed to it, before the drop
     /// returns, not whenever the task is next run (DW-987). Locked before
     /// `turn`, and `turn` before `counted`, by all.
     acquiring: Mutex<Option<Acquiring>>,
@@ -957,11 +958,10 @@ impl MergeBuild {
     /// bytes of what it made held: as a merge past loading does that has
     /// waited as long as a turn may for its building lock, however long
     /// that is held yet, so that another tenant's merge may take the turn.
-    /// The turn goes to the first in the queue at once, with nothing asked
-    /// of what fits, and no limit but one to a writer on how many do this:
-    /// so a node's merges can hold a built segment each for as many writers
-    /// as it has, beside what the turns build. The merge goes on as a
-    /// running build: [`MergeBuilds::waiting_to_commit`] says what it holds.
+    /// What it holds stays against the allowance until the last of its
+    /// holders lets go, so that a merge is granted only what fits beside
+    /// it. The merge goes on as a running build:
+    /// [`MergeBuilds::waiting_to_commit`] says what it holds.
     pub(crate) fn give_turn_back(&self, holding: usize) {
         let reckoned = &self.counted.reckoned;
         reckoned.holding.store(holding, Ordering::SeqCst);
