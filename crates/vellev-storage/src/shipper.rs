@@ -29,11 +29,11 @@
 //!    (and, for a log, made on the row before), its header made from the
 //!    row (its time, by the database's clock) and the key (its
 //!    generation); a checkpoint's files first, each copied to the backup
-//!    store and summed on the way, and only then its link (I3);
-//! 4a. puts a checkpoint link's marker (`manifests/{position}`) just before
-//!    its link, and declares (`markers`) a timeline that holds no link yet,
+//!    store and summed on the way, and only then its link (I3); a
+//!    checkpoint's marker (`manifests/{position}`) goes just before its
+//!    link, and a timeline that holds no link yet is declared (`markers`),
 //!    so that the log can later be cleared knowing every checkpoint
-//!    (DW-668 retention, design §13 to §15);
+//!    (DW-668 retention, design §13 to §16);
 //! 5. creates each link once (`put_new`): a link already there of the same
 //!    commit, every field but `body` equal, is shipped; at the run's own
 //!    base, one that differs only in `before`, its own `None`, is too
