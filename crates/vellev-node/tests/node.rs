@@ -5187,6 +5187,14 @@ async fn a_restore_from_shipped_asked_again_is_answered_as_it_was() {
         .restore_shipped(&acme, ShippedPoint::Latest, request)
         .await;
     assert!(other.is_err(), "{other:?}");
+    let other = node
+        .restore_shipped(
+            &acme,
+            ShippedPoint::Position(vellev_storage::coordinator::LogPosition(before.0 + 1)),
+            request,
+        )
+        .await;
+    assert!(other.is_err(), "a point of another position: {other:?}");
 }
 
 #[tokio::test]
