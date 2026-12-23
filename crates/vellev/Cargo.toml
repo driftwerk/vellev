@@ -40,6 +40,7 @@ uuid.workspace = true
 utoipa.workspace = true
 utoipa-axum.workspace = true
 url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 vellev-bench = { path = "../vellev-bench" }

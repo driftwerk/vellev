@@ -15,6 +15,7 @@ use vellev::server::{App, Stopping};
 use vellev_api::{Adopt, RestoreTo};
 use vellev_core::{Embedding, TenantId};
 use vellev_storage::blobs::ObjectBlobs;
+use zeroize::Zeroize;
 
 #[derive(Parser)]
 #[command(name = "vellev", version, about = "Vellev vector database")]
@@ -359,7 +360,7 @@ async fn main() -> Result<ExitCode> {
                 // and is refused and left open.
                 let inherited = unsafe { vellev::inherited::Inherited::from_descriptor(fd) }?;
                 inherited.apply(&mut config)?;
-                config.database_url = database_url::alone(&config.database_url, |name| {
+                database_url::alone(&mut config.database_url, |name| {
                     std::env::var_os(name).is_some()
                 })?;
             }
@@ -382,6 +383,8 @@ async fn main() -> Result<ExitCode> {
                 }
                 None => app,
             };
+            // The app has its own copy of the keys; nothing else reads these.
+            config.api_keys.zeroize();
             let listener = TcpListener::bind(listen).await?;
             tracing::info!(%listen, version = env!("CARGO_PKG_VERSION"), "vellev listening");
             let port = listener.local_addr()?.port();
@@ -402,13 +405,13 @@ async fn main() -> Result<ExitCode> {
                 None => None,
             };
             let asked_to_stop = stop_requests().wrap_err("listening for SIGTERM and SIGINT")?;
-            let starting = tokio::spawn(start(config.clone(), store, app.clone(), port));
-
             let drain = Duration::from_secs(config.drain_secs);
             let stopping = Stopping {
                 delay: Duration::from_secs(config.stop_delay_secs),
                 drain,
             };
+            // Moved, so that the database URL is held once.
+            let starting = tokio::spawn(start(config, store, app.clone(), port));
             let stop = {
                 let asked_to_stop = asked_to_stop.clone();
                 async move {
@@ -670,12 +673,14 @@ async fn main() -> Result<ExitCode> {
 
 /// Reach Postgres, however long it takes, and then serve from the node.
 /// A node that gave up would be restarted into the same outage.
-async fn start(config: Config, store: ObjectBlobs, app: App, port: u16) {
+async fn start(mut config: Config, store: ObjectBlobs, app: App, port: u16) {
     let mut wait = Duration::from_secs(1);
     loop {
         match config.node(store.clone(), port).await {
             Ok(node) => {
                 app.start(Arc::new(node));
+                // The pool has what it needs of it from here on.
+                config.database_url.zeroize();
                 tracing::info!("vellev ready");
                 return;
             }

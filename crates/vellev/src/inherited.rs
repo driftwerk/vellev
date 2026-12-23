@@ -43,6 +43,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 use eyre::{bail, eyre, Result};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::Config;
 
@@ -61,11 +62,18 @@ const DATABASE_URL: &str = "VELLEV_DATABASE_URL";
 const API_KEYS: &str = "VELLEV_API_KEYS";
 
 /// What a supervisor handed over. `Debug` shows which were given, never
-/// their values.
+/// their values, and they are wiped when it is dropped.
 #[derive(Default)]
 pub struct Inherited {
     pub database_url: Option<String>,
     pub api_keys: Vec<String>,
+}
+
+impl Drop for Inherited {
+    fn drop(&mut self) {
+        self.database_url.zeroize();
+        self.api_keys.zeroize();
+    }
 }
 
 impl std::fmt::Debug for Inherited {
@@ -248,14 +256,14 @@ impl Inherited {
     fn read_frame(
         file: &mut std::fs::File,
         deadline: std::time::Instant,
-    ) -> std::result::Result<Vec<u8>, Unread> {
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, Unread> {
         let mut header = [0u8; 4];
         fill(file, &mut header, deadline, false)?;
         let len = u32::from_be_bytes(header) as usize;
         if len > MAX_BYTES {
             return Err(Unread::TooLong);
         }
-        let mut body = vec![0u8; len];
+        let mut body = Zeroizing::new(vec![0u8; len]);
         fill(file, &mut body, deadline, false)?;
         let mut after = [0u8; 1];
         match read_by(file, &mut after, deadline, true)? {
@@ -277,9 +285,9 @@ impl Inherited {
         let mut inherited = Self::default();
         let mut seen = BTreeSet::new();
         for (name, value) in raw {
-            let known = name == DATABASE_URL || name == API_KEYS;
-            if known && !seen.insert(name.clone()) {
-                bail!("{name} was handed over twice");
+            let known = *name == DATABASE_URL || *name == API_KEYS;
+            if known && !seen.insert(name.as_str().to_owned()) {
+                bail!("{} was handed over twice", name.as_str());
             }
             // A name is repeated only once it is known to be one of the
             // two: a supervisor that writes the wrong shape may put a
@@ -289,7 +297,7 @@ impl Inherited {
                     if value.trim().is_empty() {
                         bail!("{DATABASE_URL} was handed over empty");
                     }
-                    inherited.database_url = Some(value);
+                    inherited.database_url = Some(value.as_str().to_owned());
                 }
                 API_KEYS => {
                     inherited.api_keys = value
@@ -321,7 +329,7 @@ impl Inherited {
     /// line or in the environment, both readable by other processes, is
     /// refused rather than overridden, so a supervisor that still leaks
     /// them is found out.
-    pub fn apply(self, config: &mut Config) -> Result<()> {
+    pub fn apply(mut self, config: &mut Config) -> Result<()> {
         if !config.database_url.trim().is_empty() {
             bail!(
                 "{DATABASE_URL} is also set on the command line or in the environment; \
@@ -334,8 +342,9 @@ impl Inherited {
                  with --secrets-fd they come only on the pipe"
             );
         }
-        config.database_url = self.database_url.unwrap_or_default();
-        config.api_keys = self.api_keys;
+        // Moved, not copied.
+        config.database_url = self.database_url.take().unwrap_or_default();
+        config.api_keys = std::mem::take(&mut self.api_keys);
         Ok(())
     }
 }
@@ -382,7 +391,7 @@ impl Drop for Unseen {
 /// A JSON object of strings, its names and values in the order given,
 /// repeats kept, so a name given twice is seen rather than the last one
 /// silently winning.
-struct Pairs(Vec<(String, String)>);
+struct Pairs(Vec<(Zeroizing<String>, Zeroizing<String>)>);
 
 impl<'de> serde::Deserialize<'de> for Pairs {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -397,8 +406,8 @@ impl<'de> serde::Deserialize<'de> for Pairs {
                 mut map: A,
             ) -> std::result::Result<Pairs, A::Error> {
                 let mut pairs = Vec::new();
-                while let Some(pair) = map.next_entry::<String, String>()? {
-                    pairs.push(pair);
+                while let Some((name, value)) = map.next_entry::<String, String>()? {
+                    pairs.push((Zeroizing::new(name), Zeroizing::new(value)));
                 }
                 Ok(Pairs(pairs))
             }

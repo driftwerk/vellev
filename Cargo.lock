@@ -4307,6 +4307,7 @@ dependencies = [
  "vellev-index",
  "vellev-node",
  "vellev-storage",
+ "zeroize",
 ]
 
 [[package]]
