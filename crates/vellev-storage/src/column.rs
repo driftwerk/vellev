@@ -283,12 +283,6 @@ impl Column {
         values + self.offsets.len() * 8
     }
 
-    /// About how many bytes the column's vectors and offsets take wherever
-    /// they lie: what a copy of it in memory would take.
-    pub fn bytes(&self) -> usize {
-        self.values_bytes() + self.offsets.len() * 8
-    }
-
     /// How many bytes its vectors take wherever they lie.
     pub fn values_bytes(&self) -> usize {
         self.values().len() * 4

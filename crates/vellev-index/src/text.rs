@@ -151,6 +151,13 @@ pub struct FieldShape {
     pub postings: usize,
     /// The sketch of its tokens.
     pub vocabulary: Vocabulary,
+    /// About how many bytes its rows make tokenized.
+    pub held: usize,
+    /// The rows that have it, ascending, and how many of its
+    /// [`Self::holders`] each of them is: the different tokens it holds, up
+    /// to the most a `u16` says.
+    pub rows: Vec<u32>,
+    pub per_row: Vec<u16>,
 }
 
 /// The least a token's postings hold: a vector's first allocation is of
@@ -420,10 +427,17 @@ impl TextIndex {
             };
             let mut postings = field.rows.capacity() * 4 + field.lengths.capacity() * 4;
             let mut held = 0;
+            shape.rows = field.rows.clone();
+            shape.per_row = vec![0u16; field.rows.len()];
             for (token, of) in &field.postings {
                 shape.vocabulary.add(token);
                 shape.token_bytes += token.len();
                 shape.holders += of.holders.len();
+                for holder in &of.holders {
+                    if let Some(tokens) = shape.per_row.get_mut(*holder as usize) {
+                        *tokens = tokens.saturating_add(1);
+                    }
+                }
                 held += of.holders.len() * (HELD + token.len());
                 postings += of.holders.capacity() * 4
                     + of.frequencies.capacity() * 4
@@ -431,6 +445,7 @@ impl TextIndex {
             }
             shape.postings = postings.saturating_sub(shape.tokens * LEAST_POSTINGS);
             let words: u64 = field.lengths.iter().map(|words| u64::from(*words)).sum();
+            shape.held = held;
             let each = held as f64 / words.max(1) as f64;
             for (row, words) in field.rows.iter().zip(&field.lengths) {
                 if let Some(tokens) = tokens.get_mut(*row as usize / every) {
@@ -591,6 +606,27 @@ mod tests {
         }
         assert_eq!(last_grown_at(28_673), Some(28_672));
         assert_eq!(last_grown_at(57_344), Some(28_672));
+    }
+
+    /// What a shape keeps of each row is kept of the rows that have the
+    /// property, not of every row numbered below the last of them.
+    #[test]
+    fn a_shape_keeps_counts_only_of_rows_with_the_property() {
+        let mut index = TextIndex::default();
+        for row in [3, 100_000] {
+            index.insert_tokenized(
+                row,
+                Tokenized {
+                    fields: vec![TokenizedField {
+                        name: "title".to_string(),
+                        length: 3,
+                        frequencies: vec![("a".into(), 2), ("b".into(), 1)],
+                    }],
+                },
+            );
+        }
+        let shapes = index.shapes(1_024, &mut []);
+        assert_eq!(shapes[0].1.per_row, [2, 2]);
     }
 
     fn words(text: &str) -> Vec<String> {
