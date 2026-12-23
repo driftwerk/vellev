@@ -944,6 +944,17 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// `made`. A claim that ran out and was taken by another is left be.
     async fn release_backup(&self, tenant: &TenantId, claim: Uuid, made: bool) -> Result<()>;
 
+    /// How long tenants that hold data have gone without a backup, for the
+    /// alerts on backups: how many hold data, how many of them have gone
+    /// longer than `overdue_over`, which are counted of every tenant, and
+    /// the `worst` of them, the longest first. A tenant is counted once,
+    /// however many partitions it has, as of the one backed up longest ago.
+    /// How long a tenant has gone is from its last backup, or from its
+    /// first commit the coordinator still keeps if it has had none, so that
+    /// a tenant that was never backed up is overdue in time, and one just
+    /// written is not.
+    async fn backup_ages(&self, worst: usize, overdue_over: Duration) -> Result<BackupAges>;
+
     /// The tenants removed at least `due` ago whose files are still to be
     /// purged, and those purged within `lately`.
     async fn purges(&self, due: Duration, lately: Duration) -> Result<Purges>;
@@ -1121,6 +1132,18 @@ pub struct TenantKey {
 }
 
 /// The newest file format and node-to-node protocol a node can read.
+/// How long ago tenants were last backed up, as [`Coordinator::backup_ages`]
+/// reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupAges {
+    /// How many tenants hold data.
+    pub tenants: u64,
+    /// How many of them were last backed up longer ago than asked, or never.
+    pub overdue: u64,
+    /// The worst of them, the longest without a backup first.
+    pub worst: Vec<(TenantId, Duration)>,
+}
+
 /// A node running an older release than the one asking: which, what it
 /// speaks, and when it was last heard from.
 #[derive(Debug, Clone, PartialEq, Eq)]

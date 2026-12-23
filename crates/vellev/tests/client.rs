@@ -1152,6 +1152,14 @@ mod releasing {
             self.inner.release_backup(tenant, claim, made).await
         }
 
+        async fn backup_ages(
+            &self,
+            worst: usize,
+            overdue_over: Duration,
+        ) -> Result<vellev_storage::coordinator::BackupAges> {
+            self.inner.backup_ages(worst, overdue_over).await
+        }
+
         async fn purges(&self, due: Duration, lately: Duration) -> Result<Purges> {
             self.inner.purges(due, lately).await
         }

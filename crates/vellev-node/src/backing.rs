@@ -96,7 +96,7 @@
 //! [`DELETED_AT_ONCE`]: vellev_storage::backups::DELETED_AT_ONCE
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -109,8 +109,8 @@ use vellev_core::{RequestId, TenantId};
 use vellev_storage::backups::{Backup, Backups, Held, Owner, Retention};
 use vellev_storage::blobs::{unanswered, Blobs, Created, Listed};
 use vellev_storage::coordinator::{
-    Adoption, Coordinator, CoordinatorError, Generation, Identity, LogPosition, ManifestRef,
-    PartitionKey, Restored, MAX_BACKUP_HOLD,
+    Adoption, BackupAges, Coordinator, CoordinatorError, Generation, Identity, LogPosition,
+    ManifestRef, PartitionKey, Restored, MAX_BACKUP_HOLD,
 };
 use vellev_storage::{StorageError, Transfers};
 
@@ -134,6 +134,130 @@ const CLAIM_RETRY_DELAY: Duration = Duration::from_millis(200);
 pub const LANDED_AFTER: Duration = Duration::from_secs(30);
 /// How many tenants are looked through at a time.
 const PAGE: usize = 256;
+
+/// How many tenants a report of backups names, those that have gone longest
+/// without one. Every other tenant is counted, as overdue or not, and no more.
+pub const WORST_BACKUPS: usize = 20;
+
+/// Where a backup that failed went wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupStage {
+    /// Taking the claim on backing a tenant up.
+    Claim,
+    /// From holding the claim to the backup made and looked at again: its
+    /// files, its record, and the look after.
+    Backup,
+    /// Pruning the tenant's old backups once one was made.
+    Prune,
+    /// Reading how long tenants have gone without a backup.
+    Ages,
+}
+
+impl BackupStage {
+    pub const ALL: [BackupStage; 4] = [Self::Claim, Self::Backup, Self::Prune, Self::Ages];
+
+    /// The stage as a metric names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Backup => "backup",
+            Self::Prune => "prune",
+            Self::Ages => "ages",
+        }
+    }
+
+    fn slot(self) -> usize {
+        Self::ALL.iter().position(|stage| *stage == self).unwrap()
+    }
+}
+
+/// What a node has to report of backups.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupReport {
+    /// How long tenants hold data have gone without a backup, as of when it
+    /// was last read and the time since added: of every tenant of the
+    /// cluster, not only those this node serves. `None` before it is read.
+    pub ages: Option<BackupAges>,
+    /// How long the last pass of the node over its tenants took.
+    pub last_pass: Option<Duration>,
+    /// How long the longest backup of that pass took, if it made any.
+    pub longest_backup: Option<Duration>,
+    /// How many backups have failed since the node started, by
+    /// [`BackupStage`], in the order of [`BackupStage::ALL`].
+    pub failed: [u64; BackupStage::ALL.len()],
+}
+
+impl BackupReport {
+    /// How many failed at `stage`.
+    pub fn failures(&self, stage: BackupStage) -> u64 {
+        self.failed[stage.slot()]
+    }
+}
+
+/// What [`BackupReport`] is made from.
+#[derive(Debug, Default)]
+pub(crate) struct Stats {
+    failed: [AtomicU64; BackupStage::ALL.len()],
+    seen: std::sync::Mutex<Seen>,
+}
+
+impl Stats {
+    pub(crate) fn failed(&self, stage: BackupStage) {
+        self.failed[stage.slot()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn report(&self) -> BackupReport {
+        let seen = self.seen.lock().expect("backup stats lock");
+        let ages = seen.ages.as_ref().map(|(ages, read)| {
+            // What was read has grown older by the time since.
+            let since = read.elapsed();
+            BackupAges {
+                tenants: ages.tenants,
+                overdue: ages.overdue,
+                worst: ages
+                    .worst
+                    .iter()
+                    .map(|(tenant, age)| (tenant.clone(), *age + since))
+                    .collect(),
+            }
+        });
+        BackupReport {
+            ages,
+            last_pass: seen.last_pass,
+            longest_backup: seen.longest_backup,
+            failed: std::array::from_fn(|n| self.failed[n].load(Ordering::Relaxed)),
+        }
+    }
+
+    fn pass_begun(&self) {
+        self.seen.lock().expect("backup stats lock").longest_now = None;
+    }
+
+    fn backup_took(&self, took: Duration) {
+        let mut seen = self.seen.lock().expect("backup stats lock");
+        seen.longest_now = Some(seen.longest_now.map_or(took, |longest| longest.max(took)));
+    }
+
+    fn pass_took(&self, took: Duration) {
+        let mut seen = self.seen.lock().expect("backup stats lock");
+        seen.last_pass = Some(took);
+        seen.longest_backup = seen.longest_now;
+    }
+
+    fn ages_read(&self, ages: BackupAges) {
+        let at = tokio::time::Instant::now();
+        self.seen.lock().expect("backup stats lock").ages = Some((ages, at));
+    }
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    ages: Option<(BackupAges, tokio::time::Instant)>,
+    last_pass: Option<Duration>,
+    longest_backup: Option<Duration>,
+    /// The longest backup of the pass under way.
+    longest_now: Option<Duration>,
+}
 
 impl RequestBounds {
     /// Why a backup claim of `hold` cannot be held with requests that take
@@ -184,7 +308,9 @@ impl Node {
         }
         let (inner, tenant) = (self.0.clone(), tenant.clone());
         finished(async move {
-            let claim = inner.claim(&tenant, None).await?;
+            let claim = inner.claim(&tenant, None).await.inspect_err(|_| {
+                inner.backup_stats.failed(BackupStage::Claim);
+            })?;
             let claim = claim.ok_or_else(|| NodeError::BackingUp(tenant.clone()))?;
             inner.backed_up(&backups, claim).await
         })
@@ -396,6 +522,18 @@ impl Node {
         Ok(restored)
     }
 
+    /// What the node has to report of backups.
+    pub fn backup_report(&self) -> BackupReport {
+        self.0.backup_stats.report()
+    }
+
+    /// Read how long tenants have gone without a backup, to be reported,
+    /// and which are overdue: those that have gone twice as long as
+    /// tenants are backed up at.
+    pub async fn read_backup_ages(&self) -> Result<()> {
+        self.0.read_backup_ages().await
+    }
+
     /// Back up each tenant this node serves whose last backup is as old as
     /// the node backs tenants up, that no node is backing up already.
     pub async fn back_up_due(&self) -> Result<()> {
@@ -439,6 +577,9 @@ impl Node {
                 }
                 if let Err(error) = node.back_up_due().await {
                     tracing::warn!(%error, "could not look for tenants to back up");
+                }
+                if let Err(error) = node.read_backup_ages().await {
+                    tracing::warn!(%error, "could not read how long tenants have gone without a backup");
                 }
                 drop(node);
                 if !waited(every).await {
@@ -603,7 +744,47 @@ impl Inner {
         }
     }
 
+    async fn read_backup_ages(&self) -> Result<()> {
+        let overdue_over = self.settings.backup_every * 2;
+        match self
+            .coordinator
+            .backup_ages(WORST_BACKUPS, overdue_over)
+            .await
+        {
+            Ok(ages) => {
+                self.backup_stats.ages_read(ages);
+                Ok(())
+            }
+            Err(error) => {
+                self.backup_stats.failed(BackupStage::Ages);
+                Err(error.into())
+            }
+        }
+    }
+
+    /// [`Self::back_up_each_due`], timed: how long the pass took is
+    /// reported, and one that took over half the time tenants are backed up
+    /// at is warned of, as those that follow it may fall behind.
     async fn back_up_due(&self) -> Result<()> {
+        self.backup_stats.pass_begun();
+        let began = tokio::time::Instant::now();
+        let looked = self.back_up_each_due().await;
+        let took = began.elapsed();
+        // A pass that failed to look is not one to report the time of.
+        if looked.is_ok() {
+            self.backup_stats.pass_took(took);
+        }
+        if took > self.settings.backup_every / 2 {
+            tracing::warn!(
+                ?took,
+                every = ?self.settings.backup_every,
+                "a pass over the tenants to back up took over half as long as tenants are backed up at"
+            );
+        }
+        looked
+    }
+
+    async fn back_up_each_due(&self) -> Result<()> {
         let backups = self.backups()?;
         let due = Some(self.settings.backup_every);
         let mut after: Option<PartitionKey> = None;
@@ -633,7 +814,10 @@ impl Inner {
                         Err(error) => tracing::warn!(tenant = %key.tenant, %error, "backup failed"),
                     },
                     Ok(None) => {}
-                    Err(error) => tracing::warn!(tenant = %key.tenant, %error, "could not claim"),
+                    Err(error) => {
+                        self.backup_stats.failed(BackupStage::Claim);
+                        tracing::warn!(tenant = %key.tenant, %error, "could not claim")
+                    }
                 }
             }
             match page.last() {
@@ -676,8 +860,12 @@ impl Inner {
     /// Back up the tenant `claim` is on, under it, prune its backups, and
     /// let the claim go.
     async fn backed_up(&self, backups: &Backups, mut claim: Claim) -> Result<Backup> {
+        let began = tokio::time::Instant::now();
         let made = self.backed_up_under(backups, &mut claim).await;
         claim.let_go(made.is_ok()).await;
+        if made.is_ok() {
+            self.backup_stats.backup_took(began.elapsed());
+        }
         made
     }
 
@@ -688,6 +876,48 @@ impl Inner {
     /// tenant's lineage, which its purge deletes, and looks over again for
     /// a day after.
     async fn backed_up_under(&self, backups: &Backups, claim: &mut Claim) -> Result<Backup> {
+        let tenant = claim.of.tenant.clone();
+        let (backup, owner) = self
+            .backup_made(backups, claim)
+            .await
+            .inspect_err(|error| {
+                // A tenant removed meanwhile, or with nothing to back up, has
+                // no backup to have failed at.
+                if !matches!(error, NodeError::UnknownTenant(_) | NodeError::Empty(_)) {
+                    self.backup_stats.failed(BackupStage::Backup);
+                }
+            })?;
+        let retention = match self.settings.backup_tiers.as_slice() {
+            [] => Retention::Age(self.settings.backups_kept),
+            tiers => Retention::Tiers(tiers.to_vec()),
+        };
+        let pruning = backups.prune(&owner, retention, &*claim);
+        let pruned = claim.during(async { Ok(pruning.await?) }).await;
+        if pruned.is_err() {
+            self.backup_stats.failed(BackupStage::Prune);
+        }
+        match pruned {
+            Ok(pruned) => tracing::info!(%tenant, backup = %backup.id, pruned, "backed up"),
+            Err(NodeError::ClaimLost(_) | NodeError::Storage(StorageError::Unheld(_))) => {
+                tracing::warn!(
+                    %tenant,
+                    backup = %backup.id,
+                    "backed up, but the claim was lost while pruning, so pruning stopped; the \
+                     backup is noted as made only if the claim was still this node's when let go"
+                )
+            }
+            Err(error @ NodeError::Storage(StorageError::UnusableRecords { .. })) => {
+                tracing::error!(%tenant, backup = %backup.id, %error, "backed up; pruning is refused")
+            }
+            Err(error) => {
+                tracing::warn!(%tenant, backup = %backup.id, %error, "backed up; pruning failed")
+            }
+        }
+        Ok(backup)
+    }
+
+    /// [`Self::backed_up_under`] up to the backup made and looked at again.
+    async fn backup_made(&self, backups: &Backups, claim: &mut Claim) -> Result<(Backup, Owner)> {
         let tenant = claim.of.tenant.clone();
         let known = self.known(&tenant).await?;
         let (_, owner) = known.ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
@@ -712,29 +942,7 @@ impl Inner {
             return Err(NodeError::UnknownTenant(tenant));
         }
         self.made_sure_of(backups, claim, &backup).await?;
-        let retention = match self.settings.backup_tiers.as_slice() {
-            [] => Retention::Age(self.settings.backups_kept),
-            tiers => Retention::Tiers(tiers.to_vec()),
-        };
-        let pruning = backups.prune(&owner, retention, &*claim);
-        match claim.during(async { Ok(pruning.await?) }).await {
-            Ok(pruned) => tracing::info!(%tenant, backup = %backup.id, pruned, "backed up"),
-            Err(NodeError::ClaimLost(_) | NodeError::Storage(StorageError::Unheld(_))) => {
-                tracing::warn!(
-                    %tenant,
-                    backup = %backup.id,
-                    "backed up, but the claim was lost while pruning, so pruning stopped; the \
-                     backup is noted as made only if the claim was still this node's when let go"
-                )
-            }
-            Err(error @ NodeError::Storage(StorageError::UnusableRecords { .. })) => {
-                tracing::error!(%tenant, backup = %backup.id, %error, "backed up; pruning is refused")
-            }
-            Err(error) => {
-                tracing::warn!(%tenant, backup = %backup.id, %error, "backed up; pruning failed")
-            }
-        }
-        Ok(backup)
+        Ok((backup, owner))
     }
 
     /// Look again, under `claim`, that every file `backup` lists is there,

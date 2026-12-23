@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,11 +13,11 @@ use vellev_core::{NodeId, RequestId, TenantId};
 
 use super::{
     base_decision, checked_hold, checked_note, checked_ship_base, checked_ttl, checked_window,
-    hold_decision, past_shipped, same_incarnation, window_start, Acquired, Adoption, Cleaned,
-    ClusterId, Commit, Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten, Generation,
-    Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, OlderNode,
-    PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, Ship,
-    ShipBase, ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
+    hold_decision, past_shipped, same_incarnation, window_start, Acquired, Adoption, BackupAges,
+    Cleaned, ClusterId, Commit, Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten,
+    Generation, Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef,
+    OlderNode, PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result,
+    Ship, ShipBase, ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
 };
 
 pub trait Clock: fmt::Debug + Send + Sync {
@@ -1004,6 +1004,35 @@ impl Coordinator for MemoryCoordinator {
                 (before - row.restores.len()) as u64
             })
             .sum())
+    }
+
+    async fn backup_ages(&self, worst: usize, overdue_over: Duration) -> Result<BackupAges> {
+        let now = self.now();
+        let rows = self.rows.lock().expect("coordinator lock");
+        // Each tenant as of the partition it has gone longest without a
+        // backup of: from its last, or from its first commit if none.
+        let mut since: BTreeMap<&TenantId, DateTime<Utc>> = BTreeMap::new();
+        for (key, row) in rows.iter().filter(|(_, row)| row.manifest.is_some()) {
+            let at = row
+                .backed_up_at
+                .or_else(|| row.history.first().map(|first| first.at))
+                .unwrap_or(DateTime::UNIX_EPOCH);
+            let oldest = since.entry(&key.tenant).or_insert(at);
+            *oldest = (*oldest).min(at);
+        }
+        let mut ages: Vec<(TenantId, Duration)> = since
+            .into_iter()
+            .map(|(tenant, at)| (tenant.clone(), (now - at).to_std().unwrap_or_default()))
+            .collect();
+        let overdue = ages.iter().filter(|(_, age)| *age > overdue_over).count();
+        let tenants = ages.len();
+        ages.sort_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
+        ages.truncate(worst);
+        Ok(BackupAges {
+            tenants: tenants as u64,
+            overdue: overdue as u64,
+            worst: ages,
+        })
     }
 
     async fn purges(&self, due: Duration, lately: Duration) -> Result<Purges> {

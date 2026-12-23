@@ -9,10 +9,10 @@ use vellev_core::{NodeId, RequestId, TenantId};
 use crate::failures::{CoordinatorFault, CoordinatorOp, Failures};
 
 use super::{
-    Acquired, Adoption, Cleaned, ClusterId, Commit, Committed, Coordinator, CoordinatorError,
-    Forgotten, Generation, Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef,
-    OlderNode, PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result,
-    ShipBase, Shipping, TenantKey, Unshipped, Versions,
+    Acquired, Adoption, BackupAges, Cleaned, ClusterId, Commit, Committed, Coordinator,
+    CoordinatorError, Forgotten, Generation, Identity, Incarnation, KeyHash, Lease, LogPosition,
+    ManifestRef, OlderNode, PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint,
+    Restored, Result, ShipBase, Shipping, TenantKey, Unshipped, Versions,
 };
 
 /// A coordinator whose every call is given up once it has gone unanswered
@@ -408,6 +408,14 @@ impl Coordinator for Bounded {
         self.bounded(
             CoordinatorOp::Other,
             self.inner.release_backup(tenant, claim, made),
+        )
+        .await
+    }
+
+    async fn backup_ages(&self, worst: usize, overdue_over: Duration) -> Result<BackupAges> {
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner.backup_ages(worst, overdue_over),
         )
         .await
     }
