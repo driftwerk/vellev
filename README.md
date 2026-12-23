@@ -1585,16 +1585,15 @@ port never serves metrics. Unset, no metrics are served.
 
 - `vellev_request_seconds{route,method,status}`: each request to a keyed
   route, whole.
-- `vellev_stage_seconds{route,stage}`: (buckets, here and in
-  `vellev_request_seconds`: 0.1 ms doubling to 3.3 s, and an edge at 0.5, 1,
-  2, 5, 10 and 25 ms) the stages a request passes
+- `vellev_stage_seconds{route,stage}`: the stages a request passes
   through. `auth` finds a tenant key's tenant (an admin key has no
   lookup); `body` receives and parses a JSON body; `reader` finds what a
   read is answered from, opening a tenant if it must; `embed` embeds a
   query's text; `turn` waits for one of the node's read turns; `queue`
   waits, with a turn, for a thread; `read` is the search, page or count
   itself; `serialise` runs from the read's end to the response being
-  made.
+  made. Both this and `vellev_request_seconds` have buckets from 0.1 ms,
+  doubling, to 3.3 s, and an edge at 0.5, 1, 2, 5, 10 and 25 ms.
 - `vellev_search_work{route,kind}`: what each read did, so that a costly
   search can be told from a starved one: rows scored exactly in the
   memtable (`exact_memtable`) and in segments (`exact_segments`), rows a
