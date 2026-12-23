@@ -294,3 +294,67 @@ async fn a_scan_of_what_is_not_there_or_does_not_fit_is_refused() {
         assert!(none.is_empty(), "limit 0");
     });
 }
+
+/// R6: what a writer waits for is one step, not a layer. A step is bounded
+/// by the bytes of vectors it is given, whatever the layer's size, so the
+/// longest step of a scan of a large layer is about the time of the least
+/// bytes that cover a row, times the bytes: measured here on the whole of
+/// a scan, and printed so that the figure the sampler chooses is read off
+/// a run (`cargo test -- --nocapture`).
+#[tokio::test]
+async fn a_step_holds_the_lock_for_the_time_of_its_bytes_not_of_the_layer() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    let dimensions: usize = 768;
+    let mut schema = schema(NOTES);
+    schema.embedding.dimensions = dimensions as u32;
+    writer
+        .commit(vec![Mutation::CreateCollection(Box::new(schema))])
+        .await
+        .unwrap();
+    let mut random = Random(9);
+    for batch in 0..4u128 {
+        let rows = (0..1_000u128)
+            .map(|n| Mutation::Upsert {
+                collection: name(NOTES),
+                id: ObjectId(uuid::Uuid::from_u128(batch * 1_000 + n)),
+                properties: json!({ "title": "row", "n": n as i64 })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                vector: Some(random.vector(dimensions)),
+                only_if_version: None,
+            })
+            .collect();
+        writer.commit(rows).await.unwrap();
+    }
+    writer.flush().await.unwrap();
+    let query = random.vector(dimensions);
+    let mut longest = std::time::Duration::ZERO;
+    let mut steps = 0u32;
+    let mut scan = writer
+        .partition()
+        .read(|state| state.exact_scan(&name(NOTES), &query, 10, None))
+        .unwrap();
+    loop {
+        let began = std::time::Instant::now();
+        let done = writer
+            .partition()
+            .read(|state| state.exact_step(&mut scan, 256 * 1024));
+        longest = longest.max(began.elapsed());
+        steps += 1;
+        if done {
+            break;
+        }
+    }
+    println!(
+        "{steps} steps of 256 KiB over 4,000 rows of 768 dimensions: the longest took {longest:?}"
+    );
+    assert!(steps >= 10, "{steps} steps: the bytes did not bound a step");
+    // A debug build on a loaded runner: far above what a step takes, far
+    // below what the whole layer would.
+    assert!(
+        longest < std::time::Duration::from_millis(100),
+        "{longest:?}"
+    );
+}
