@@ -8,7 +8,7 @@ RUN apt-get update \
 COPY scripts/deps/onnxruntime.sh scripts/deps/onnxruntime.tsv /deps/
 RUN /deps/onnxruntime.sh fetch "$(uname -m)-unknown-linux-gnu" /opt/onnxruntime
 
-FROM rust:1.95-slim-trixie AS build
+FROM rust:1.99-slim-trixie AS build
 # The AWS SDK's TLS and the ONNX Runtime that local embedding links are
 # native code.
 RUN apt-get update \

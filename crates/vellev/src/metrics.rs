@@ -148,6 +148,8 @@ pub(crate) struct Sources {
     pub audit_limiter: Arc<crate::audit::Limiter>,
     /// The cache directory's size and disk, if the node has a cache.
     pub cache: Option<Arc<CacheWatch>>,
+    /// The sampler of recall, if the node samples any.
+    pub recall: Option<crate::sampler::Sampler>,
 }
 
 impl Default for Sources {
@@ -160,6 +162,7 @@ impl Default for Sources {
                 1,
             ))),
             cache: None,
+            recall: None,
         }
     }
 }
@@ -712,6 +715,9 @@ impl Collector for Counted {
                 )?;
             }
         }
+        if let Some(recall) = &self.sources.recall {
+            recall.encode(&mut encoder)?;
+        }
         self.memory(&mut encoder)?;
         let Some(node) = self.node.get() else {
             return Ok(());
@@ -893,6 +899,20 @@ impl Collector for Counted {
             ("shutdown", merges.stopped.shutdown),
         ] {
             ConstCounter::new(count).encode(family.encode_family(&[("reason", reason)])?)?;
+        }
+        let leases = node.leases();
+        let mut family = encoder.encode_descriptor(
+            "lease_changes",
+            "Leases on tenants this node took (acquired), lost (its renewal was refused or ran out, or its writer could write no more) and gave back (released), each lease once: a lease lost is not also counted as given back. A node that keeps losing tenants shows here as a rate",
+            None,
+            counter.metric_type(),
+        )?;
+        for (change, count) in [
+            ("acquired", leases.acquired),
+            ("lost", leases.lost),
+            ("released", leases.released),
+        ] {
+            ConstCounter::new(count).encode(family.encode_family(&[("change", change)])?)?;
         }
         let counter = ConstCounter::new(merges.hard_line_stops);
         counter.encode(encoder.encode_descriptor(

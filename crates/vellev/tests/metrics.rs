@@ -329,6 +329,24 @@ fn the_embed_timings_have_the_buckets_of_the_nodes_other_timings() {
     assert_eq!(vellev_embed::EMBED_BOUNDS, vellev_storage::timings::BOUNDS);
 }
 
+/// DW-642: the leases a node has taken, lost and given back, a series for
+/// each from the start, and counted as the node holds tenants.
+#[tokio::test]
+async fn the_leases_taken_lost_and_given_back_are_reported() {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    let change = |text: &str, change: &str| {
+        sample(text, "vellev_lease_changes_total", &[("change", change)])
+    };
+    for name in ["acquired", "lost", "released"] {
+        assert!(change(&text, name).is_some(), "{name}: {text}");
+    }
+    assert_eq!(change(&text, "acquired"), Some(1.0), "acme: {text}");
+    assert_eq!(change(&text, "lost"), Some(0.0), "{text}");
+    assert_eq!(change(&text, "released"), Some(0.0), "{text}");
+    served.stop().await;
+}
+
 /// DW-642: how long each kind of commit took the coordinator, as a
 /// histogram by kind, with a series for each from the start.
 #[tokio::test]

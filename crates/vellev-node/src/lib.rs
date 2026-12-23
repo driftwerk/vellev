@@ -49,7 +49,7 @@ pub use claim_clock::{BootClock, ClaimClock};
 pub use hard_line::{AnonBytes, HardLine};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
-pub use reading::{Freshness, Reader};
+pub use reading::{Freshness, Reader, Sighting};
 
 /// The node-to-node protocol this release speaks: what a request one node
 /// sends on to another may hold. A release that lets requests hold
@@ -740,6 +740,11 @@ struct Hold {
     lost: AtomicBool,
     /// The node's counts of the merges stopped by losing a hold.
     stops: Arc<StopCounts>,
+    /// The node's counts of leases, one of which losing the hold is.
+    leases: Arc<LeaseCounts>,
+    /// Whether the hold was lost with its lease: a lease counted as lost is
+    /// not counted again as given back.
+    lease_lost: AtomicBool,
     /// The tenant's queue of writes, once it is open.
     commits: OnceLock<GroupCommitter>,
     /// The tenant's writer, once it is open.
@@ -750,6 +755,12 @@ struct Hold {
 impl Hold {
     fn is_lost(&self) -> bool {
         self.lost.load(Ordering::SeqCst)
+    }
+
+    /// Whether the lease was counted lost, so that giving it back is not
+    /// counted as a lease given back too.
+    fn lease_was_lost(&self) -> bool {
+        self.lease_lost.load(Ordering::SeqCst)
     }
 
     /// Lose the hold, stopping every task working on the tenant: its
@@ -768,6 +779,10 @@ impl Hold {
         let mut tasks = self.tasks.lock().expect("tasks lock");
         if self.lost.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if matches!(why, Lost::Lease) {
+            self.lease_lost.store(true, Ordering::SeqCst);
+            self.leases.lost.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(commits) = self.commits.get() {
             commits.stop();
@@ -2180,6 +2195,7 @@ struct Inner {
     stopped_for_budget: AtomicU64,
     /// How many merges losing a hold on a tenant has stopped.
     merges_stopped: Arc<StopCounts>,
+    leases: Arc<LeaseCounts>,
     /// How many tenants, written for or copied, sweeps have let go: those
     /// idle, and those let go for the memory budget.
     let_go_idle: AtomicU64,
@@ -2280,6 +2296,25 @@ pub struct MergesStopped {
     pub lease: u64,
     pub drop: u64,
     pub shutdown: u64,
+}
+
+/// How many leases on tenants this node has taken, lost and given back,
+/// each lease once, as [`Node::leases`] has them. Lost is a hold given up
+/// because its lease ran out or was refused, or its writer could write no
+/// more; a hold ended any other way (let go, dropped, shut down) is given
+/// back, not lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LeaseChanges {
+    pub acquired: u64,
+    pub lost: u64,
+    pub released: u64,
+}
+
+#[derive(Debug, Default)]
+struct LeaseCounts {
+    acquired: AtomicU64,
+    lost: AtomicU64,
+    released: AtomicU64,
 }
 
 /// How many tenants have been let go: by sweeps, those idle for
@@ -2485,6 +2520,7 @@ impl Node {
             kept_since: Mutex::default(),
             stopped_for_budget: AtomicU64::new(0),
             merges_stopped: Arc::default(),
+            leases: Arc::default(),
             let_go_idle: AtomicU64::new(0),
             let_go_for_budget: AtomicU64::new(0),
             let_go_flushes_skipped: AtomicU64::new(0),
@@ -2680,6 +2716,16 @@ impl Node {
     /// see [`Settings::memory`].
     pub fn memory_budget(&self) -> Option<usize> {
         self.0.settings.memory
+    }
+
+    /// The leases this node has taken, lost and given back.
+    pub fn leases(&self) -> LeaseChanges {
+        let counts = &self.0.leases;
+        LeaseChanges {
+            acquired: counts.acquired.load(Ordering::Relaxed),
+            lost: counts.lost.load(Ordering::Relaxed),
+            released: counts.released.load(Ordering::Relaxed),
+        }
     }
 
     /// The merges this node builds, as memory goes.
@@ -3077,7 +3123,8 @@ impl Node {
                     Some(Ok(tenant)) => {
                         tenant.work.hold.lose(Lost::Shutdown);
                         let lease = tenant.work.writer.lease();
-                        Some(self.0.released(lease, releases).await)
+                        let counted = !tenant.work.hold.lease_was_lost();
+                        Some(self.0.released(lease, releases, counted).await)
                     }
                     // Not opened: no lease is held, or its opening gave it up.
                     Some(Err(_)) => None,
@@ -3282,18 +3329,19 @@ impl Inner {
         tracing::info!(tenant = %tenant.id(), "let go of a tenant");
         // Only its lease is kept from here, not what the tenant holds.
         let lease = work.writer.lease().clone();
+        let counted = !work.hold.lease_was_lost();
         drop(tenant);
-        self.released(&lease, releases).await
+        self.released(&lease, releases, counted).await
     }
 
     /// Give up `lease`, of a tenant let go, as `releases` lets it, saying
     /// whether it was sent: one not begun by the end of the releases is
     /// not, and runs out, as one that hangs does.
-    async fn released(&self, lease: &Lease, releases: &Releases) -> bool {
+    async fn released(&self, lease: &Lease, releases: &Releases, counted: bool) -> bool {
         let release = async {
             let _turn = releases.at_once.acquire().await;
             let by = Instant::now() + self.settings.release_within;
-            self.release_by(lease, by).await;
+            self.release_by(lease, by, counted).await;
         };
         unless(releases.over(), release).await.is_some()
     }
@@ -3492,16 +3540,21 @@ impl Inner {
 
     /// Give `lease` up early, waiting at most [`Settings::release_within`]:
     /// left, it runs out.
-    async fn release(&self, lease: &Lease) {
+    async fn release(&self, lease: &Lease, counted: bool) {
         let within = self.settings.release_within;
-        self.release_by(lease, Instant::now() + within).await;
+        self.release_by(lease, Instant::now() + within, counted)
+            .await;
     }
 
     /// As [`Self::release`], given up by `by`, and not sent if it has
     /// passed.
-    async fn release_by(&self, lease: &Lease, by: Instant) {
+    async fn release_by(&self, lease: &Lease, by: Instant, counted: bool) {
         match before(by, self.coordinator.release(lease)).await {
-            Some(Ok(())) => {}
+            Some(Ok(())) => {
+                if counted {
+                    self.leases.released.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             Some(Err(error)) => {
                 tracing::warn!(partition = %lease.key, %error, "lease not released");
             }
@@ -3520,7 +3573,10 @@ impl Inner {
             ..
         } = &self.settings;
         let (lease, committed) = match self.coordinator.acquire(&key(tenant), node, *lease).await {
-            Ok(Acquired::Lease { lease, committed }) => (lease, committed),
+            Ok(Acquired::Lease { lease, committed }) => {
+                self.leases.acquired.fetch_add(1, Ordering::Relaxed);
+                (lease, committed)
+            }
             Ok(Acquired::Held { holder, .. }) => {
                 return Err(NodeError::Elsewhere {
                     tenant: tenant.clone(),
@@ -3534,6 +3590,7 @@ impl Inner {
         };
         let hold = Arc::new(Hold {
             stops: self.merges_stopped.clone(),
+            leases: self.leases.clone(),
             ..Hold::default()
         });
         let deadline = Arc::new(Mutex::new(lease.deadline()));
@@ -3567,15 +3624,15 @@ impl Inner {
                 )
             }
             Ok(_) if self.opened().stopped => {
-                self.release(&lease).await;
+                self.release(&lease, !hold.lease_was_lost()).await;
                 return Err(NodeError::Stopped);
             }
             Ok(_) => {
-                self.release(&lease).await;
+                self.release(&lease, !hold.lease_was_lost()).await;
                 return Err(NodeError::Lost(tenant.clone()));
             }
             Err(error) => {
-                self.release(&lease).await;
+                self.release(&lease, !hold.lease_was_lost()).await;
                 return Err(error.into());
             }
         };

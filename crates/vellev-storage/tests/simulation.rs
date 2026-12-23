@@ -594,7 +594,7 @@ impl BackupBlobs {
     fn reached(&self) -> vellev_storage::Result<()> {
         let down = self
             .down
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |down| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |down| {
                 down.checked_sub(1)
             });
         match down {
@@ -675,7 +675,7 @@ impl Blobs for BackupBlobs {
         self.reached()?;
         let falsely = self
             .falsely_there
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |more| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |more| {
                 more.checked_sub(1)
             });
         if falsely.is_ok() {
