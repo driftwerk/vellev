@@ -3348,7 +3348,12 @@ impl Writer {
         let Some((built, _share)) = built else {
             return Err(stopped());
         };
-        let prepared = self.prepared(names.meta(shape), built, None).await?;
+        let share = snapshot.share.clone();
+        let prepared = self.prepared(names.meta(shape), built, None, share, stopping);
+        let Some(prepared) = prepared.await? else {
+            return Err(stopped());
+        };
+        let prepared = prepared.into_inner();
         staged.flushing = snapshot.share.clone();
         let uploaded = self
             .upload_stopping(&prepared, staged, stopping, None)
@@ -3497,32 +3502,45 @@ impl Writer {
 
     /// A built segment as `meta` names it, with its index file's frame if
     /// it has one, and its indexes' curves: encoded off the async threads,
-    /// an index of 300k rows taking 0.2 to 0.6 s. Given up while it waits
-    /// its turn there, what was built, a merge's as `build` says, is freed
-    /// off them too.
+    /// an index of 300k rows taking 0.2 to 0.6 s. The encode holds what was
+    /// built, so it holds a merge's `build`, its turn and reckoning, or a
+    /// flush's `share` until it ends, awaited or not; and what it makes is
+    /// freed off the async threads however it is let go. `None` if
+    /// `stopping` is stopped as it waits its turn.
     async fn prepared(
         &self,
         meta: SegmentMeta,
         built: Built,
         build: Option<Arc<MergeBuild>>,
-    ) -> Result<Prepared> {
+        share: Option<Arc<FlushShare>>,
+        stopping: &Stopping,
+    ) -> Result<Option<FreedOff<Prepared>>> {
         let built = FreedOff::new(built).of(build);
         let format = self.writes();
         #[cfg(test)]
         if let Some(Hook(before)) = self.before_encoding.lock().expect("hook lock").clone() {
             before();
         }
+        let turn = working().acquire_owned();
+        let Some(turn) = stopping.unless_stopped(MergeStage::Encoding, turn).await else {
+            return Ok(None);
+        };
+        let turn = turn.map_err(|error| StorageError::Background(error.to_string()))?;
         #[cfg(test)]
         let encoding = self.encoding.lock().expect("hook lock").clone();
-        blocking(move || {
+        at_once(move || {
+            // Declared first, so let go last: after what was built.
+            let (_turn, _share) = (turn, share);
+            let build = built.build();
             let built = built.into_inner();
             #[cfg(test)]
             if let Some(Hook(encoding)) = encoding {
                 encoding();
             }
-            Self::encoded(meta, built, format)
+            Self::encoded(meta, built, format).map(|prepared| FreedOff::new(prepared).of(build))
         })
         .await?
+        .map(Some)
     }
 
     fn encoded(mut meta: SegmentMeta, built: Built, format: u16) -> Result<Prepared> {
@@ -4181,20 +4199,21 @@ impl Writer {
         // `clean` leaves the merge's while it is under way.
         let mut staged = self.staging();
         let encoding = Instant::now();
+        let build_of = Some(build.clone());
         let merged = self
-            .prepared(names.meta(shape), built, Some(build.clone()))
+            .prepared(names.meta(shape), built, build_of, None, stopping)
             .await;
-        self.phase_ended(MergePhase::Encode, merged.is_ok(), encoding);
-        let merged = merged?;
+        let through = matches!(merged, Ok(Some(_)));
+        self.phase_ended(MergePhase::Encode, through, encoding);
+        let Some(merged) = merged? else {
+            return Ok(self.given_up(planned));
+        };
         #[cfg(test)]
         let merged = {
             let mut merged = merged;
             merged.built.parts.probe = self.built_probe.lock().expect("probe lock").take();
             merged
         };
-        // From here to its commit all it built is as large a thing to free
-        // as what it would replace, and a stop lets it go on an async thread.
-        let merged = FreedOff::new(merged).of(Some(build.clone()));
         if stopping.stopped(MergeStage::Encoding) {
             return Ok(self.given_up(planned));
         }
