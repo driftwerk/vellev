@@ -177,8 +177,8 @@ jobs:
       - name: Loading count, optimised
         run: |
           cargo test --release --locked -p vellev-storage --test open_account -- \
-            --ignored --nocapture | tee loading.log
-          grep -q "test result: ok. 1 passed" loading.log
+            --ignored --nocapture --test-threads 1 | tee loading.log
+          grep -q "test result: ok. 2 passed" loading.log
 
   # The check a merge requires (the ruleset names `Test`): green only when
   # both halves are. `always()` so that a failed or cancelled half fails this
