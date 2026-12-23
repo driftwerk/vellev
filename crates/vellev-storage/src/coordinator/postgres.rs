@@ -67,24 +67,6 @@ const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// giving up; each retry needs a release to land between its two statements.
 const ACQUIRE_ATTEMPTS: usize = 3;
 
-/// A failure to connect, as it may be said. sqlx (0.9) puts a user name and
-/// password through SASLprep for SCRAM, and fails where Postgres and libpq
-/// take the bytes as they are; its error names the character it stopped at.
-fn repeating_no_secret(error: sqlx::Error) -> CoordinatorError {
-    match &error {
-        sqlx::Error::Configuration(why) if why.to_string().starts_with("Failed to saslprep") => {
-            CoordinatorError::InvalidArgument(
-                "the database password or user name (in VELLEV_DATABASE_URL, or else from \
-                 PGPASSWORD, PGUSER or ~/.pgpass) holds a character SASLprep does not allow, such \
-                 as an emoji or a control character, which the database driver refuses under \
-                 SCRAM: change it to printable ASCII"
-                    .into(),
-            )
-        }
-        _ => error.into(),
-    }
-}
-
 /// Give rustls a provider for what does not name one, as sqlx does not under
 /// `sslmode=verify-ca`: the node has two in its build (`aws-lc-rs` through the
 /// AWS SDK), and rustls then panics rather than pick. `ring` is what sqlx
@@ -147,8 +129,7 @@ impl PostgresCoordinator {
             .max_connections(max_connections)
             .acquire_timeout(acquire_within)
             .connect(url)
-            .await
-            .map_err(repeating_no_secret)?;
+            .await?;
         let mut made = Self::with_pool(pool).await?;
         made.rereading = Some(Arc::new(rereading(made.pool.clone())));
         Ok(made)
@@ -983,9 +964,25 @@ impl TryFrom<i64> for LogPosition {
     }
 }
 
+/// An error of sqlx's, as it may be said. sqlx (0.9) puts a user name and
+/// password through SASLprep for SCRAM, and fails where Postgres and libpq
+/// take the bytes as they are; its error names the character it stopped at.
 impl From<sqlx::Error> for CoordinatorError {
     fn from(error: sqlx::Error) -> Self {
-        CoordinatorError::backend(error)
+        match &error {
+            sqlx::Error::Configuration(why)
+                if why.to_string().starts_with("Failed to saslprep") =>
+            {
+                CoordinatorError::InvalidArgument(
+                    "the database password or user name (in VELLEV_DATABASE_URL, or else from \
+                     PGPASSWORD, PGUSER or ~/.pgpass) holds a character SASLprep does not allow, \
+                     such as an emoji or a control character, which the database driver refuses \
+                     under SCRAM: change it to printable ASCII"
+                        .into(),
+                )
+            }
+            _ => CoordinatorError::backend(error),
+        }
     }
 }
 
@@ -2469,7 +2466,15 @@ mod tests {
 
     use sqlx::postgres::PgPoolOptions;
 
-    use super::{pending, rereading, MIGRATIONS, TLS_REREAD};
+    use super::{pending, rereading, CoordinatorError, MIGRATIONS, TLS_REREAD};
+
+    /// A connection opened later fails through here, not through `connect`.
+    #[test]
+    fn no_error_of_sqlx_repeats_what_sasl_prep_refused() {
+        let error = sqlx::Error::Configuration("Failed to saslprep password: 'Z'".into());
+        let said = format!("{:?}", CoordinatorError::from(error));
+        assert!(said.contains("SASLprep") && !said.contains("'Z'"), "{said}");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_pool_is_told_to_read_its_tls_files_again_until_let_go() {
