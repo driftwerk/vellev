@@ -117,7 +117,7 @@ impl CacheMax {
         };
         let bytes = number * unit;
         match bytes {
-            bytes if !(bytes < u64::MAX as f64) => Err(wrong("it is no size in bytes")),
+            bytes if bytes.is_nan() || bytes >= u64::MAX as f64 => Err(wrong("it is no size in bytes")),
             bytes if bytes < MIN_BYTES as f64 => Err(wrong(
                 "a cache of less than 1 MiB is no cache, and is taken for a slip: a bare number is bytes",
             )),
@@ -732,6 +732,30 @@ pub(crate) fn locks_work_in(dir: &Path) -> std::result::Result<(), String> {
     result.map_err(cannot)
 }
 
+/// Each file a search maps is held open under its lock for as long as the
+/// search holds it, so a node with many tenants needs many descriptors: the
+/// soft limit is raised to the hard one, which is what a process may do.
+/// The limit is logged either way; what is below the need is told by the
+/// error of a file that cannot be opened.
+pub(crate) fn raise_open_files_limit() {
+    #[cfg(unix)]
+    {
+        use nix::sys::resource::{getrlimit, setrlimit, Resource};
+        let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE) else {
+            return;
+        };
+        let wanted = hard.min(1 << 20);
+        let now = match soft < wanted && setrlimit(Resource::RLIMIT_NOFILE, wanted, hard).is_ok() {
+            true => wanted,
+            false => soft,
+        };
+        tracing::info!(
+            open_files = now,
+            "the cache holds a file open for each vectors file a search maps"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,30 +1251,6 @@ mod tests {
         assert!(
             error.contains("VELLEV_CACHE_DIR") && error.contains("locked"),
             "{error}"
-        );
-    }
-}
-
-/// Each file a search maps is held open under its lock for as long as the
-/// search holds it, so a node with many tenants needs many descriptors: the
-/// soft limit is raised to the hard one, which is what a process may do.
-/// The limit is logged either way; what is below the need is told by the
-/// error of a file that cannot be opened.
-pub(crate) fn raise_open_files_limit() {
-    #[cfg(unix)]
-    {
-        use nix::sys::resource::{getrlimit, setrlimit, Resource};
-        let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE) else {
-            return;
-        };
-        let wanted = hard.min(1 << 20);
-        let now = match soft < wanted && setrlimit(Resource::RLIMIT_NOFILE, wanted, hard).is_ok() {
-            true => wanted,
-            false => soft,
-        };
-        tracing::info!(
-            open_files = now,
-            "the cache holds a file open for each vectors file a search maps"
         );
     }
 }
