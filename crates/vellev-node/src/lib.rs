@@ -26,9 +26,9 @@ use vellev_storage::coordinator::{
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
 use vellev_storage::{
-    Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds, MergesEnded, Merging,
-    Mutation, Receipt, State, Stop, StorageError, Transfers, Unembedded, Vectorize, Writer,
-    MERGE_BUILDS,
+    merge_builds_for, Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds,
+    MergesEnded, Merging, Mutation, Receipt, State, Stop, StorageError, Transfers, Unembedded,
+    Vectorize, Writer, MERGE_BUILDS, PLANNED_FACTOR,
 };
 
 mod backing;
@@ -126,6 +126,9 @@ pub const LEAST_GRACE: Duration = Duration::from_secs(15 * 60);
 /// How long object storage having answered counts for readiness, so that
 /// health checks do not ask it every few seconds.
 const STORE_ANSWERED: Duration = Duration::from_secs(30);
+
+/// The most merge builds a node may be set to run at once.
+const MOST_MERGE_BUILDS: usize = 1_024;
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -419,12 +422,25 @@ impl Settings {
     /// claim.
     /// How many merge builds at once.
     pub fn builds_at_once(&self) -> usize {
-        MERGE_BUILDS
+        let derived = self.merge_build_bytes.map(merge_builds_for);
+        self.merge_builds.or(derived).unwrap_or(MERGE_BUILDS)
     }
 
     /// The most a merge's plan may come to, in reckoned bytes.
     pub fn build_at_most(&self) -> usize {
-        usize::MAX
+        let share = |allowance| allowance / self.builds_at_once().max(1) / PLANNED_FACTOR;
+        self.merge_build_bytes.map_or(usize::MAX, share)
+    }
+
+    /// Why merges could not be built by these settings, if they could not.
+    fn merge_builds_problem(&self) -> Option<String> {
+        let builds = self.builds_at_once();
+        if builds == 0 || builds > MOST_MERGE_BUILDS {
+            return Some(format!(
+                "{builds} merge builds at once: it is from 1 to {MOST_MERGE_BUILDS}"
+            ));
+        }
+        self.merge_pool.problem(builds)
     }
 
     pub fn check(&self) -> Result<()> {
@@ -432,7 +448,7 @@ impl Settings {
             .grace_problem(self.grace)
             .or_else(|| self.request_bounds.claim_problem(self.backup_claim))
             .or_else(|| self.backlog_problem())
-            .or_else(|| self.merge_pool.problem(MERGE_BUILDS))
+            .or_else(|| self.merge_builds_problem())
             .or_else(|| self.let_go_problem())
             .or_else(|| self.hard_line.as_ref().and_then(HardLine::problem))
             .map_or(Ok(()), |problem| Err(NodeError::Settings(problem)))
@@ -2484,9 +2500,9 @@ impl Node {
             flushing: Arc::default(),
             warm: warm::Warm::default(),
             merge_builds: match settings.merge_pool {
-                MergePool::Global => MergeBuilds::new(MERGE_BUILDS),
+                MergePool::Global => MergeBuilds::new(settings.builds_at_once()),
                 MergePool::Own { threads, nice } => MergeBuilds::building_on(
-                    vellev_storage::merge_slots(MERGE_BUILDS, threads, nice)
+                    vellev_storage::merge_slots(settings.builds_at_once(), threads, nice)
                         .into_iter()
                         .map(Arc::new)
                         .collect(),
@@ -3576,6 +3592,7 @@ impl Inner {
                         .writing_format(self.writes_format.clone())
                         .merging_with(Merging {
                             flush_rows: *flush_rows,
+                            build_at_most: self.settings.build_at_most(),
                             ..Merging::default()
                         })
                         .merging_among(self.merge_builds.clone())

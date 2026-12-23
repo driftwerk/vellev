@@ -516,6 +516,9 @@ A node of an earlier release does not know the flag and exits with status
   13,340 objects/s, group commits unchanged), opening 4M rows from
   their segments about 12% longer, resident memory about 10% more.
   Searches are unchanged.
+- **Merge builds can be given an allowance.** `VELLEV_MERGE_BUILD_BYTES`
+  bounds what merge builds plan to hold between them, and
+  `VELLEV_MERGE_BUILDS` sets how many run at once. Unset, as before.
 - **Merges are stopped at a hard line on measured memory.** A node whose
   cgroup has a `memory.max` watches its anonymous memory, and at
   `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),

@@ -467,6 +467,12 @@ the least recently used are let go. It counts what the tenants hold at rest,
 not what a flush or merge copies while it runs, and with one tenant there is
 nothing to let go.
 
+`VELLEV_MERGE_BUILD_BYTES` is what all merge builds together may hold. A
+merge is planned to come to no more than its build's share of it, halved, so
+a segment too large for that is left as it is. `VELLEV_MERGE_BUILDS` is how
+many are built at once: unset, one for each 1.68 GB of the allowance and at
+least one, or two with no allowance. Unset, merges have no such limit.
+
 Merges are also held to what the node is measured to hold. While its
 anonymous memory is at or past `VELLEV_MEMORY_HARD_LINE_PERCENT` (85) of the
 cgroup's `memory.max`, the node stops the merge planned last, a `compact`
