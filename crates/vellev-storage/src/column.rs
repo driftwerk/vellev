@@ -57,6 +57,7 @@ pub(crate) struct Hold {
     _file: File,
     bytes: u64,
     counter: &'static AtomicU64,
+    inode: Option<(u64, u64)>,
 }
 
 /// How many bytes of files mapped as columns are held, by the columns
@@ -66,12 +67,35 @@ pub(crate) struct Hold {
 static HELD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// How many bytes of files mapped as columns are held in this process.
-#[allow(
-    dead_code,
-    reason = "read by the cache's budget, in the next change of DW-986"
-)]
+#[cfg(test)]
 pub(crate) fn held_bytes() -> u64 {
     HELD_BYTES.load(Ordering::SeqCst)
+}
+
+/// The files mapped as columns in this process, each once however many
+/// columns are on it or names it has: its device and inode, and its length.
+/// The cache's budget counts those whose names are no longer in its folder
+/// (a file replaced or evicted while mapped still takes its disk), where
+/// the folder's walk cannot see them (DW-986).
+static HELD_INODES: std::sync::LazyLock<std::sync::Mutex<HashMap<(u64, u64), (u64, usize)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn held_inodes() -> Vec<((u64, u64), u64)> {
+    let held = HELD_INODES.lock().unwrap_or_else(|e| e.into_inner());
+    held.iter()
+        .map(|(inode, (bytes, _))| (*inode, *bytes))
+        .collect()
+}
+
+#[cfg(unix)]
+fn inode_of(file: &File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn inode_of(_: &File) -> Option<(u64, u64)> {
+    None
 }
 
 impl Hold {
@@ -104,10 +128,16 @@ impl Hold {
 
     fn of(file: File, bytes: u64, counter: &'static AtomicU64) -> Self {
         counter.fetch_add(bytes, Ordering::SeqCst);
+        let inode = inode_of(&file);
+        if let Some(inode) = inode {
+            let mut held = HELD_INODES.lock().unwrap_or_else(|e| e.into_inner());
+            held.entry(inode).or_insert((bytes, 0)).1 += 1;
+        }
         Self {
             _file: file,
             bytes,
             counter,
+            inode,
         }
     }
 }
@@ -115,6 +145,15 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
+        if let Some(inode) = self.inode {
+            let mut held = HELD_INODES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = held.get_mut(&inode) {
+                entry.1 -= 1;
+                if entry.1 == 0 {
+                    held.remove(&inode);
+                }
+            }
+        }
     }
 }
 

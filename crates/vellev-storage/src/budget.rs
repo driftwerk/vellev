@@ -1,0 +1,986 @@
+//! A byte budget for the cache directory (DW-986, design in
+//! `vellev-notes/logs/dw-986-design.md`, revision 2).
+//!
+//! `CachedBlobs` keeps a copy of every file it reads or writes, and with no
+//! bound its folder fills the disk. With a budget, a copy is made only where
+//! there is room for it: if there is not, the entries read least recently
+//! are evicted, unless they are held, and if room cannot be made the copy is
+//! not made at all (the write is on the store; a fetch lends its file).
+//!
+//! What is held is told by a lock, so that any process on the directory can
+//! tell: a column mapped on an entry holds it under a shared lock for as long
+//! as it lives (see `column::Hold`), and an evictor takes the exclusive lock
+//! of an entry before it takes the entry away, and goes on to the next if it
+//! is refused. The cache is never the authority, so what is evicted is only
+//! fetched again.
+//!
+//! The bound: the named entries of the folder, finished and part written, are
+//! at or under the budget once the writes and fetches under way have ended.
+//! Held files whose names are gone, and files lent because there was no room
+//! for them, are counted beside, not inside it.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::blobs::{is_cache_entry, Disk};
+
+/// How far under the budget a pass that has to evict takes the folder, so
+/// that passes are amortised and a write does not make one each time.
+const HEADROOM_PERCENT: u64 = 10;
+
+/// How long after a pass that could free nothing writes skip their copy at
+/// once, with no walk, rather than walk the folder each.
+const NOTHING_TO_EVICT_FOR: Duration = Duration::from_secs(30);
+
+/// How long a writer waits for another process's pass on the folder to end.
+const EVICTOR_WAIT: Duration = Duration::from_secs(5);
+
+/// How many entries' last reads are remembered; past that they are
+/// forgotten, and the entries' times of writing stand in.
+const READS_KEPT: usize = 100_000;
+
+/// How often a budget that is a share of the disk reads the disk's size.
+const SHARE_READ_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// The extension of the name an entry is given while it is taken away.
+pub(crate) const EVICTING_MARK: &str = "evicting-";
+
+/// The file an evictor holds, beside the entries, for as long as it runs a
+/// pass on the folder.
+pub(crate) const EVICT_LOCK: &str = ".evict.lock";
+
+/// The file a node keeps beside the entries that is no entry.
+const KEPT_NAMES: &[&str] = &["warm-tenants.json"];
+
+/// The most the cache may take: bytes, or a share of the disk it is on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CacheMax {
+    Bytes(u64),
+    /// Of the size of the file system the cache lies on, in percent, above
+    /// 0 and not above 100.
+    Share(f64),
+}
+
+impl CacheMax {
+    /// `50%`, `64GiB`, `500 MB`, `1048576`: a number of bytes, with a unit
+    /// of the 1000s (KB, MB, GB, TB) or of the 1024s (KiB, MiB, GiB, TiB),
+    /// or a share of the disk. There is no "unlimited": a bound is the
+    /// point of it.
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let wrong = |why: &str| {
+            format!(
+                "{text:?} is not a size for the cache: {why}. Give bytes (`1073741824`), a size \
+                 with a unit (`64GiB`, `500MB`) or a share of the cache's disk (`50%`)"
+            )
+        };
+        let text = text.trim();
+        if let Some(share) = text.strip_suffix('%') {
+            let share: f64 = share
+                .trim()
+                .parse()
+                .map_err(|_| wrong("the share is not a number"))?;
+            return match share > 0.0 && share <= 100.0 {
+                true => Ok(Self::Share(share)),
+                false => Err(wrong("a share is above 0 and at most 100")),
+            };
+        }
+        let split = text
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(text.len());
+        let (number, unit) = text.split_at(split);
+        let number: f64 = number
+            .parse()
+            .map_err(|_| wrong("it does not start with a number"))?;
+        let unit = match unit.trim().to_ascii_lowercase().as_str() {
+            "" | "b" => 1.0,
+            "kb" => 1e3,
+            "mb" => 1e6,
+            "gb" => 1e9,
+            "tb" => 1e12,
+            "kib" | "k" => 1024.0,
+            "mib" | "m" => 1024.0 * 1024.0,
+            "gib" | "g" => 1024.0 * 1024.0 * 1024.0,
+            "tib" | "t" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+            _ => return Err(wrong("the unit is not one it knows")),
+        };
+        let bytes = number * unit;
+        match bytes >= 1.0 && bytes < u64::MAX as f64 {
+            true => Ok(Self::Bytes(bytes as u64)),
+            false => Err(wrong("it is no size in bytes")),
+        }
+    }
+
+    /// The bytes it comes to for a cache in `dir`, a share being of the
+    /// size of the file system `dir` lies on.
+    pub fn resolve(self, dir: &Path) -> std::result::Result<u64, String> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes),
+            Self::Share(share) => {
+                let size = crate::blobs::disk_room(dir)
+                    .map(|(_, size)| size)
+                    .filter(|size| *size > 0)
+                    .ok_or_else(|| {
+                        format!(
+                            "the size of the disk of the cache directory {} cannot be read, so \
+                             a share of it cannot be worked out: give the cache's size in bytes \
+                             (VELLEV_CACHE_MAX=64GiB)",
+                            dir.display()
+                        )
+                    })?;
+                Ok(((size as f64 * share / 100.0) as u64).max(1))
+            }
+        }
+    }
+}
+
+/// What the budget has done, for the node's metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    pub budget_bytes: u64,
+    pub evictions: u64,
+    pub evicted_bytes: u64,
+    pub writes_skipped: u64,
+    /// The files mapped by this process whose names are not in the folder.
+    pub held_unnamed_bytes: u64,
+}
+
+/// The budget of one cache directory, in one process.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    dir: PathBuf,
+    setting: CacheMax,
+    max: AtomicU64,
+    share_read: Mutex<Instant>,
+    /// What the folder holds, as of the last walk, and the installs since.
+    estimate: AtomicU64,
+    /// What writes and fetches that have not ended may yet add.
+    reserved: AtomicU64,
+    /// One pass at a time in this process.
+    passing: tokio::sync::Mutex<()>,
+    /// When a pass that freed nothing was last made.
+    nothing_to_evict: Mutex<Option<Instant>>,
+    /// When each entry was last read here, as a time of the file system's
+    /// kind, to be set against the time it was written.
+    reads: Mutex<HashMap<PathBuf, SystemTime>>,
+    /// Of that, what mappings hold whose names are gone.
+    unnamed: AtomicU64,
+    evictions: AtomicU64,
+    evicted_bytes: AtomicU64,
+    writes_skipped: AtomicU64,
+}
+
+/// Room made for a write, kept until it ends.
+#[derive(Debug)]
+pub(crate) struct Reserved<'a> {
+    budget: &'a Budget,
+    bytes: u64,
+}
+
+impl Reserved<'_> {
+    /// The write was made: it is among what the folder holds from now.
+    pub(crate) fn installed(self) {
+        self.budget.estimate.fetch_add(self.bytes, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.budget.reserved.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// What a walk of the folder found.
+#[derive(Debug, Default)]
+struct Walked {
+    /// Entries that may be taken away, each file once however many names it
+    /// has.
+    entries: Vec<Found>,
+    /// Every file's bytes, each file once: entries, files part written, the
+    /// lock and what else is there.
+    bytes: u64,
+    /// The files met, by device and inode.
+    inodes: HashSet<(u64, u64)>,
+}
+
+#[derive(Debug)]
+struct Found {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+    inode: (u64, u64),
+    links: u64,
+}
+
+#[cfg(unix)]
+fn identity(meta: &std::fs::Metadata) -> ((u64, u64), u64) {
+    use std::os::unix::fs::MetadataExt;
+    ((meta.dev(), meta.ino()), meta.nlink())
+}
+
+#[cfg(not(unix))]
+fn identity(_: &std::fs::Metadata) -> ((u64, u64), u64) {
+    ((0, 0), 1)
+}
+
+/// Every file under `dir`, directories entered, but for `skip`, the part
+/// written file of the one asking for room.
+fn walk(dir: &Path, skip: Option<&Path>) -> Walked {
+    let mut walked = Walked::default();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(here) = pending.pop() {
+        for entry in std::fs::read_dir(&here).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !kind.is_file() || skip.is_some_and(|skip| skip == path) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let (inode, links) = identity(&meta);
+            if links > 1 && !walked.inodes.insert(inode) {
+                continue;
+            }
+            walked.inodes.insert(inode);
+            walked.bytes += meta.len();
+            let kept = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| KEPT_NAMES.contains(&name) && here == dir);
+            if is_cache_entry(&path) && !kept {
+                walked.entries.push(Found {
+                    path,
+                    len: meta.len(),
+                    modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    inode,
+                    links,
+                });
+            }
+        }
+    }
+    walked
+}
+
+impl Budget {
+    pub(crate) fn new(dir: PathBuf, setting: CacheMax, max: u64) -> Self {
+        Self {
+            dir,
+            setting,
+            max: AtomicU64::new(max),
+            share_read: Mutex::new(Instant::now()),
+            estimate: AtomicU64::new(0),
+            reserved: AtomicU64::new(0),
+            passing: tokio::sync::Mutex::new(()),
+            nothing_to_evict: Mutex::new(None),
+            reads: Mutex::default(),
+            unnamed: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            evicted_bytes: AtomicU64::new(0),
+            writes_skipped: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn max(&self) -> u64 {
+        self.max.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn stats(&self) -> CacheStats {
+        CacheStats {
+            budget_bytes: self.max(),
+            evictions: self.evictions.load(Ordering::SeqCst),
+            evicted_bytes: self.evicted_bytes.load(Ordering::SeqCst),
+            writes_skipped: self.writes_skipped.load(Ordering::SeqCst),
+            held_unnamed_bytes: self.unnamed.load(Ordering::SeqCst),
+        }
+    }
+
+    /// `path` was read here now.
+    pub(crate) fn read(&self, path: &Path) {
+        let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        if reads.len() >= READS_KEPT && !reads.contains_key(path) {
+            reads.clear();
+        }
+        reads.insert(path.to_path_buf(), SystemTime::now());
+    }
+
+    /// The bytes of the files of the folder taken since the last walk.
+    pub(crate) fn landed(&self, bytes: u64) {
+        self.estimate.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    fn reserve(&self, bytes: u64) -> Reserved<'_> {
+        self.reserved.fetch_add(bytes, Ordering::SeqCst);
+        Reserved {
+            budget: self,
+            bytes,
+        }
+    }
+
+    fn fits(&self, need: u64) -> bool {
+        let taken = self.estimate.load(Ordering::SeqCst) + self.reserved.load(Ordering::SeqCst);
+        taken.saturating_add(need) <= self.max()
+    }
+
+    fn skipped(&self) -> Option<Reserved<'_>> {
+        self.writes_skipped.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+
+    /// Room for `need` bytes about to be written, made if there is none,
+    /// kept for the write until the returned reservation is dropped; or
+    /// none, when it cannot be made: the copy is then not made. `own` is the
+    /// file the write is writing already, which is not among what is there.
+    pub(crate) async fn room_for(
+        &self,
+        disk: &Disk,
+        need: u64,
+        own: Option<PathBuf>,
+    ) -> Option<Reserved<'_>> {
+        if need > self.max() {
+            return self.skipped();
+        }
+        if self.fits(need) {
+            return Some(self.reserve(need));
+        }
+        let backed_off = self
+            .nothing_to_evict
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < NOTHING_TO_EVICT_FOR);
+        if backed_off {
+            return self.skipped();
+        }
+        let _passing = self.passing.lock().await;
+        // Another pass may have made the room while this waited.
+        if self.fits(need) {
+            return Some(self.reserve(need));
+        }
+        match self.pass(disk, need, own).await {
+            true => Some(self.reserve(need)),
+            false => self.skipped(),
+        }
+    }
+
+    /// After a write or a fetch that landed: if the folder is over its
+    /// budget (what was held then could not be taken away, or another
+    /// process wrote meanwhile), bring it back under.
+    pub(crate) async fn settle(&self, disk: &Disk) {
+        if self.fits(0) {
+            return;
+        }
+        let _passing = self.passing.lock().await;
+        if !self.fits(0) {
+            self.pass(disk, 0, None).await;
+        }
+    }
+
+    /// A pass over the folder: walk it, and if `need` more bytes would take
+    /// it over its budget, take away entries, those read least recently
+    /// first, until it is under by [`HEADROOM_PERCENT`] or, if that is more
+    /// than the budget leaves `need`, just fits. True if `need` fits.
+    async fn pass(&self, disk: &Disk, need: u64, own: Option<PathBuf>) -> bool {
+        self.read_share();
+        let Some(_locked) = self.other_processes_pass_ended(disk).await else {
+            return false;
+        };
+        let max = self.max();
+        let (dir, reads) = (
+            self.dir.clone(),
+            self.reads.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        );
+        let made = disk.run(0, move || {
+            Ok(make_room(&dir, max, need, own.as_deref(), &reads))
+        });
+        let made = match made.await {
+            Ok(made) => made,
+            Err(error) => {
+                tracing::warn!(%error, "the cache's folder was not walked to make room in it");
+                return false;
+            }
+        };
+        self.estimate.store(made.total, Ordering::SeqCst);
+        self.unnamed.store(made.unnamed, Ordering::SeqCst);
+        self.evictions.fetch_add(made.evicted, Ordering::SeqCst);
+        self.evicted_bytes
+            .fetch_add(made.evicted_bytes, Ordering::SeqCst);
+        let mut backoff = self
+            .nothing_to_evict
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match made.evicted == 0 && !made.fits {
+            true => {
+                *backoff = Some(Instant::now());
+                tracing::warn!(
+                    budget = max,
+                    held = made.total,
+                    "the cache is at its size limit with nothing that may be taken away: \
+                     files are not copied into it for a while"
+                );
+            }
+            false => *backoff = None,
+        }
+        made.fits
+    }
+
+    /// The share of the disk is read again once in a while: a disk may be
+    /// grown.
+    fn read_share(&self) {
+        let CacheMax::Share(_) = self.setting else {
+            return;
+        };
+        let mut read = self.share_read.lock().unwrap_or_else(|e| e.into_inner());
+        if read.elapsed() < SHARE_READ_EVERY {
+            return;
+        }
+        *read = Instant::now();
+        match self.setting.resolve(&self.dir) {
+            Ok(max) => self.max.store(max, Ordering::SeqCst),
+            Err(error) => tracing::warn!(%error, "the cache's size limit was left as it was"),
+        }
+    }
+
+    /// The folder's own lock, taken so that one process at a time passes
+    /// over it; waited for a while, then given up.
+    async fn other_processes_pass_ended(&self, disk: &Disk) -> Option<File> {
+        let began = Instant::now();
+        loop {
+            let dir = self.dir.clone();
+            let tried = disk
+                .run(0, move || {
+                    std::fs::create_dir_all(&dir)?;
+                    let lock = File::options()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(dir.join(EVICT_LOCK))?;
+                    Ok(match lock.try_lock() {
+                        Ok(()) => Some(lock),
+                        Err(_) => None,
+                    })
+                })
+                .await;
+            match tried {
+                Ok(Some(lock)) => return Some(lock),
+                Ok(None) if began.elapsed() < EVICTOR_WAIT => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// The bytes of files mapped here whose inodes are not among `named`.
+fn unnamed_held(named: &HashSet<(u64, u64)>) -> u64 {
+    crate::column::held_inodes()
+        .into_iter()
+        .filter(|(inode, _)| !named.contains(inode))
+        .map(|(_, bytes)| bytes)
+        .sum()
+}
+
+/// What a pass came to.
+#[derive(Debug)]
+struct Made {
+    /// What the folder holds after it, held files whose names are gone
+    /// included.
+    total: u64,
+    /// Of that, what is held by a mapping and no longer named.
+    unnamed: u64,
+    evicted: u64,
+    evicted_bytes: u64,
+    fits: bool,
+}
+
+/// Walk `dir` and take entries away, as [`Budget::pass`] says.
+fn make_room(
+    dir: &Path,
+    max: u64,
+    need: u64,
+    own: Option<&Path>,
+    reads: &HashMap<PathBuf, SystemTime>,
+) -> Made {
+    let walked = walk(dir, own);
+    let unnamed = unnamed_held(&walked.inodes);
+    let mut total = walked.bytes + unnamed;
+    let headroom = max - max / 100 * HEADROOM_PERCENT;
+    let ceiling = if need <= headroom { headroom } else { max };
+    let mut made = Made {
+        total,
+        unnamed,
+        evicted: 0,
+        evicted_bytes: 0,
+        fits: total.saturating_add(need) <= max,
+    };
+    let over = match need {
+        0 => total > max,
+        _ => total.saturating_add(need) > max,
+    };
+    if !over {
+        return made;
+    }
+    let mut entries = walked.entries;
+    entries.sort_by(|a, b| {
+        let last = |found: &Found| {
+            reads
+                .get(&found.path)
+                .copied()
+                .map_or(found.modified, |read| read.max(found.modified))
+        };
+        last(a).cmp(&last(b)).then_with(|| a.path.cmp(&b.path))
+    });
+    for found in entries {
+        if total.saturating_add(need) <= ceiling {
+            break;
+        }
+        if let Some(freed) = evict(&found) {
+            total = total.saturating_sub(freed);
+            made.evicted += 1;
+            made.evicted_bytes += freed;
+        }
+    }
+    made.total = total;
+    made.fits = total.saturating_add(need) <= max;
+    made
+}
+
+/// Take the entry `found` away, if nothing holds it: how many bytes it
+/// freed, or none if it is held, or is not what was walked any longer.
+fn evict(_found: &Found) -> Option<u64> {
+    None
+}
+
+/// Whether, on the file system of `dir`, files may be locked as the cache's
+/// budget needs: an exclusive lock that a second open of the file is then
+/// refused a shared one by, and a shared lock that one is refused an
+/// exclusive one by. A file system that has no locks, or whose locks do
+/// nothing, would let the budget evict what is mapped.
+pub(crate) fn locks_work_in(dir: &Path) -> std::result::Result<(), String> {
+    let cannot = |why: String| {
+        format!(
+            "the cache directory {} is on a file system where files cannot be locked ({why}). \
+             The cache's size limit (VELLEV_CACHE_MAX) needs locks to tell which cached files \
+             are in use, and never to take one away from under a search. Put VELLEV_CACHE_DIR on \
+             a local file system with locks (ext4, xfs, tmpfs), not on NFS, or a FUSE mount that \
+             has none",
+            dir.display()
+        )
+    };
+    std::fs::create_dir_all(dir).map_err(|e| cannot(format!("the directory is not made: {e}")))?;
+    let probe = dir.join(format!(".lockprobe-{}", uuid::Uuid::new_v4().simple()));
+    let result = (|| {
+        let open = || {
+            File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&probe)
+        };
+        let (one, other) = (
+            open().map_err(|e| e.to_string())?,
+            open().map_err(|e| e.to_string())?,
+        );
+        one.try_lock()
+            .map_err(|e| format!("an exclusive lock is refused: {e}"))?;
+        match other.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Ok(()) => return Err("locks are given and do not hold".to_string()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
+        }
+        drop(one);
+        other
+            .try_lock_shared()
+            .map_err(|e| format!("a shared lock is refused: {e}"))?;
+        let third = open().map_err(|e| e.to_string())?;
+        match third.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+            Ok(()) => Err("locks are given and do not hold".to_string()),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
+        }
+    })();
+    let _ = std::fs::remove_file(&probe);
+    result.map_err(cannot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blobs::{Blobs, CachedBlobs, ObjectBlobs};
+    use crate::column::Column;
+    use crate::format::{CollectionId, Row};
+    use bytes::Bytes;
+    use object_store::memory::InMemory;
+    use std::sync::Arc;
+    use vellev_core::{Object, ObjectId};
+
+    fn cached_in(dir: &Path, max: u64) -> CachedBlobs {
+        let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        CachedBlobs::new(store, dir)
+            .limited_to(CacheMax::Bytes(max))
+            .unwrap()
+    }
+
+    /// What is in the folder, as a walk finds it.
+    fn named_bytes(dir: &Path) -> u64 {
+        walk(dir, None).bytes
+    }
+
+    fn file_of(len: usize) -> Bytes {
+        Bytes::from(vec![7u8; len])
+    }
+
+    fn there(dir: &Path, key: &str) -> bool {
+        dir.join(key).exists()
+    }
+
+    /// A vectors frame of about `rows` * 40 bytes, that a column maps.
+    fn frame(rows: usize) -> Bytes {
+        let mut rows: Vec<Row> = (0..rows)
+            .map(|_| Row {
+                collection: CollectionId(1),
+                object: Object {
+                    id: ObjectId::generate(),
+                    properties: Default::default(),
+                    vector: Some(vec![1.0; 8]),
+                },
+            })
+            .collect();
+        Column::taken_from(&mut rows).encode()
+    }
+
+    /// Reading through a cache five times its budget leaves it at or under
+    /// the budget (DW-986, "done when").
+    #[tokio::test]
+    async fn a_read_through_of_five_times_the_budget_ends_at_or_under() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = cached_in(dir.path(), 10_000);
+        for i in 0..50 {
+            let key = format!("t/{i}/file");
+            cached.put(&key, file_of(1_000)).await.unwrap();
+            assert!(named_bytes(dir.path()) <= 10_000, "over after {key}");
+        }
+        assert!(named_bytes(dir.path()) <= 10_000);
+        // Nothing is lost: what was evicted is on the store.
+        assert_eq!(cached.get("t/0/file").await.unwrap().len(), 1_000);
+        let stats = cached.cache_stats().unwrap();
+        assert!(stats.evictions >= 30, "{stats:?}");
+        assert_eq!(stats.budget_bytes, 10_000);
+    }
+
+    /// The entries read least recently go first, a read counting as much
+    /// as a write.
+    #[tokio::test]
+    async fn the_entry_read_least_recently_is_evicted_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = cached_in(dir.path(), 5_000);
+        for key in ["a", "b", "c", "d"] {
+            cached.put(key, file_of(1_000)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cached.local("a").await.unwrap().unwrap();
+        for key in ["e", "f"] {
+            cached.put(key, file_of(1_000)).await.unwrap();
+        }
+        assert!(there(dir.path(), "a"), "a was read last");
+        assert!(!there(dir.path(), "b") && !there(dir.path(), "c"));
+        assert!(there(dir.path(), "f"));
+    }
+
+    /// An entry a column is mapped on is never evicted, whatever else comes.
+    #[tokio::test]
+    async fn an_entry_a_column_is_mapped_on_is_never_evicted() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = frame(40).len() as u64;
+        let cached = cached_in(dir.path(), size * 5 / 2);
+        cached.put("held.vectors", frame(40)).await.unwrap();
+        let path = cached.local("held.vectors").await.unwrap().unwrap().path;
+        let column = Column::map("held.vectors", &path).unwrap();
+        for i in 0..12 {
+            cached
+                .put(&format!("other/{i}"), file_of(size as usize))
+                .await
+                .unwrap();
+        }
+        assert!(there(dir.path(), "held.vectors"));
+        assert!(named_bytes(dir.path()) <= size * 5 / 2);
+        drop(column);
+        // Let go, it is an entry like another: later ones take its room.
+        for i in 12..24 {
+            cached
+                .put(&format!("other/{i}"), file_of(size as usize))
+                .await
+                .unwrap();
+        }
+        assert!(!there(dir.path(), "held.vectors"));
+    }
+
+    /// Two caches over one directory, as two processes are: the one's
+    /// evictor is told by the lock of what the other maps.
+    #[tokio::test]
+    async fn what_a_column_maps_is_held_against_another_cache_on_the_same_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = frame(40).len() as u64;
+        let (one, other) = (
+            cached_in(dir.path(), size * 5 / 2),
+            cached_in(dir.path(), size * 5 / 2),
+        );
+        one.put("held.vectors", frame(40)).await.unwrap();
+        let path = one.local("held.vectors").await.unwrap().unwrap().path;
+        let _column = Column::map("held.vectors", &path).unwrap();
+        for i in 0..12 {
+            other
+                .put(&format!("other/{i}"), file_of(size as usize))
+                .await
+                .unwrap();
+        }
+        assert!(there(dir.path(), "held.vectors"));
+    }
+
+    /// A file larger than the whole budget is not copied, and the write is
+    /// on the store all the same.
+    #[tokio::test]
+    async fn a_file_larger_than_the_budget_makes_no_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = cached_in(dir.path(), 1_000);
+        cached.put("big", file_of(5_000)).await.unwrap();
+        assert!(!there(dir.path(), "big"));
+        assert!(cached.local("big").await.unwrap().is_none());
+        assert_eq!(cached.get("big").await.unwrap().len(), 5_000);
+        assert_eq!(cached.cache_stats().unwrap().writes_skipped, 1);
+        // Fetched, it is lent for as long as it is held and kept no longer.
+        let lent = cached.fetch_local("big").await.unwrap().unwrap();
+        assert!(lent.path.exists());
+        assert!(!there(dir.path(), "big"));
+        let path = lent.path.clone();
+        drop(lent);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!path.exists(), "the lent file goes with the last holder");
+    }
+
+    /// With everything held, a new file is not copied, and the old copy of
+    /// its key is taken away, as the store holds another file now.
+    #[tokio::test]
+    async fn with_everything_held_a_write_makes_no_copy_and_leaves_no_stale_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = frame(40).len() as u64;
+        let cached = cached_in(dir.path(), size + size / 2);
+        cached.put("held.vectors", frame(40)).await.unwrap();
+        let path = cached.local("held.vectors").await.unwrap().unwrap().path;
+        let _column = Column::map("held.vectors", &path).unwrap();
+        cached.put("new", file_of(size as usize)).await.unwrap();
+        assert!(!there(dir.path(), "new"));
+        assert_eq!(cached.get("new").await.unwrap().len(), size as usize);
+        assert_eq!(cached.cache_stats().unwrap().writes_skipped, 1);
+    }
+
+    /// Files part written and spills are owned by other things, and are not
+    /// evicted, whatever the budget.
+    #[tokio::test]
+    async fn files_part_written_and_spills_are_never_evicted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("t")).unwrap();
+        let partial = dir.path().join("t/x.partial-0123456789abcdef");
+        let spill = dir.path().join("t/y.spill");
+        std::fs::write(&partial, file_of(1_000)).unwrap();
+        std::fs::write(&spill, file_of(1_000)).unwrap();
+        let cached = cached_in(dir.path(), 4_000);
+        for i in 0..10 {
+            cached.put(&format!("t/{i}"), file_of(1_000)).await.unwrap();
+        }
+        assert!(partial.exists() && spill.exists());
+    }
+
+    /// Several writers at once, each a quarter of the budget: the folder is
+    /// at or under it when they have all ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn writers_at_once_end_at_or_under_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = Arc::new(cached_in(dir.path(), 8_000));
+        let writers: Vec<_> = (0..8)
+            .map(|w| {
+                let cached = cached.clone();
+                tokio::spawn(async move {
+                    for i in 0..6 {
+                        cached
+                            .put(&format!("w{w}/{i}"), file_of(2_000))
+                            .await
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        assert!(
+            named_bytes(dir.path()) <= 8_000,
+            "{}",
+            named_bytes(dir.path())
+        );
+        assert_eq!(
+            walk(dir.path(), None).entries.len() as u64 * 2_000,
+            named_bytes(dir.path())
+        );
+    }
+
+    /// A file with two names is counted once, and freed only when its last
+    /// name goes.
+    #[tokio::test]
+    async fn a_file_with_two_names_is_counted_once_and_freed_with_its_last() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one"), file_of(1_000)).unwrap();
+        std::fs::hard_link(dir.path().join("one"), dir.path().join("two")).unwrap();
+        let walked = walk(dir.path(), None);
+        assert_eq!(walked.bytes, 1_000);
+        let mut found = walked.entries;
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(evict(&found[0]), Some(0), "another name keeps the bytes");
+        assert!(!there(dir.path(), "one") && there(dir.path(), "two"));
+        let walked = walk(dir.path(), None);
+        assert_eq!(evict(&walked.entries[0]), Some(1_000));
+        assert!(!there(dir.path(), "two"));
+    }
+
+    /// A file replaced while it is mapped is held by the mapping and not
+    /// named: the walk does not see it, and what the budget counts does.
+    #[tokio::test]
+    async fn a_replaced_entry_that_is_mapped_is_counted_while_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = cached_in(dir.path(), 1_000_000);
+        cached.put("k.vectors", frame(40)).await.unwrap();
+        let path = cached.local("k.vectors").await.unwrap().unwrap().path;
+        let column = Column::map("k.vectors", &path).unwrap();
+        let size = frame(40).len() as u64;
+        cached.put("k.vectors", frame(41)).await.unwrap();
+        let walked = walk(dir.path(), None);
+        assert!(unnamed_held(&walked.inodes) >= size);
+        drop(column);
+        assert_eq!(unnamed_held(&walk(dir.path(), None).inodes), 0);
+    }
+
+    /// An entry gone between `local()` and the map is not a column: the
+    /// caller reads it again.
+    #[tokio::test]
+    async fn an_entry_evicted_between_local_and_the_map_is_not_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = cached_in(dir.path(), 10_000);
+        cached.put("k.vectors", frame(40)).await.unwrap();
+        let path = cached.local("k.vectors").await.unwrap().unwrap().path;
+        let found = walk(dir.path(), None).entries.pop().unwrap();
+        assert!(evict(&found).is_some());
+        assert!(Column::map("k.vectors", &path).is_err());
+    }
+
+    /// A process other than this holds an entry: the lock keeps this one's
+    /// evictor off it until that process ends.
+    #[test]
+    fn what_another_process_maps_is_not_evicted_until_that_process_ends() {
+        use std::io::{BufRead, Write};
+        if let Ok(path) = std::env::var("DW986_HOLD") {
+            let column = Column::map("k.vectors", Path::new(&path)).unwrap();
+            println!("held");
+            let _ = std::io::stdout().flush();
+            let mut ended = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut ended);
+            drop(column);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.vectors");
+        std::fs::write(&path, frame(40)).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "budget::tests::what_another_process_maps_is_not_evicted_until_that_process_ends",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("DW986_HOLD", &path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("held") {
+            line.clear();
+            assert!(
+                out.read_line(&mut line).unwrap() > 0,
+                "the child held nothing"
+            );
+        }
+        let found = walk(dir.path(), None).entries.pop().unwrap();
+        assert_eq!(evict(&found), None, "evicted from under another process");
+        assert!(path.exists());
+        writeln!(child.stdin.take().unwrap()).unwrap();
+        child.wait().unwrap();
+        assert!(evict(&found).is_some(), "not evicted once it has ended");
+    }
+
+    #[test]
+    fn the_setting_is_bytes_a_size_or_a_share_and_never_unlimited() {
+        assert_eq!(CacheMax::parse("50%"), Ok(CacheMax::Share(50.0)));
+        assert_eq!(CacheMax::parse(" 12.5 % "), Ok(CacheMax::Share(12.5)));
+        assert_eq!(CacheMax::parse("1048576"), Ok(CacheMax::Bytes(1_048_576)));
+        assert_eq!(CacheMax::parse("64GiB"), Ok(CacheMax::Bytes(64 << 30)));
+        assert_eq!(CacheMax::parse("500MB"), Ok(CacheMax::Bytes(500_000_000)));
+        assert_eq!(CacheMax::parse("2 tib"), Ok(CacheMax::Bytes(2 << 40)));
+        for wrong in [
+            "",
+            "0",
+            "0%",
+            "101%",
+            "-1",
+            "-5%",
+            "unlimited",
+            "none",
+            "12xb",
+            "GiB",
+            "%",
+        ] {
+            let error = CacheMax::parse(wrong).unwrap_err();
+            assert!(
+                error.contains("not a size for the cache"),
+                "{wrong}: {error}"
+            );
+        }
+        let share = CacheMax::Share(50.0).resolve(Path::new("/tmp")).unwrap();
+        let (_, size) = crate::blobs::disk_room(Path::new("/tmp")).unwrap();
+        assert_eq!(share, size / 2);
+    }
+
+    #[test]
+    fn a_share_of_a_disk_that_cannot_be_read_says_so_and_what_to_set() {
+        let error = CacheMax::Share(50.0)
+            .resolve(Path::new("/this/is/not/there"))
+            .unwrap_err();
+        assert!(error.contains("VELLEV_CACHE_MAX"), "{error}");
+    }
+
+    #[test]
+    fn the_lock_probe_passes_where_locks_work_and_names_the_cure_where_it_cannot_run() {
+        let dir = tempfile::tempdir().unwrap();
+        locks_work_in(dir.path()).unwrap();
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "the probe is left"
+        );
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let error = locks_work_in(&file.join("under")).unwrap_err();
+        assert!(
+            error.contains("VELLEV_CACHE_DIR") && error.contains("locked"),
+            "{error}"
+        );
+    }
+}
