@@ -138,10 +138,9 @@ async fn resolved(
         Point::Latest => Ok(positions.iter().rev().take(LATEST_TRIES).copied().collect()),
         Point::Position(wanted) => match positions.binary_search(&wanted) {
             Ok(_) => Ok(vec![wanted]),
-            Err(_) => Err(StorageError::corrupt(
-                &timeline.link(wanted),
-                "no link of that position was shipped",
-            )),
+            Err(_) => Err(StorageError::NotShipped {
+                reason: format!("no link of position {} was shipped", wanted.0),
+            }),
         },
         Point::At(moment) => {
             // Commit times do not fall as positions rise, so the last
@@ -156,10 +155,9 @@ async fn resolved(
                 }
             }
             match low {
-                0 => Err(StorageError::corrupt(
-                    &timeline.prefix(),
-                    "nothing was shipped as early as that",
-                )),
+                0 => Err(StorageError::NotShipped {
+                    reason: "nothing was shipped as early as that".into(),
+                }),
                 low => Ok(vec![positions[low - 1]]),
             }
         }
@@ -174,10 +172,9 @@ pub async fn assemble(
 ) -> Result<Assembled> {
     let positions = positions(store, timeline).await?;
     let Some(newest_shipped) = positions.last().copied() else {
-        return Err(StorageError::corrupt(
-            &timeline.prefix(),
-            "nothing was shipped",
-        ));
+        return Err(StorageError::NotShipped {
+            reason: "no link was shipped of this tenant".into(),
+        });
     };
     let mut broken = None;
     for target in resolved(store, timeline, &positions, point).await? {

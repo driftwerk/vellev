@@ -470,6 +470,21 @@ pub enum RestoreTo {
     /// As a backup kept under its name took a tenant this cluster has
     /// lost.
     Adopt(Adopt),
+    /// As what was shipped to the backup store of it had it: a position,
+    /// a moment, or the latest the shipped history reaches.
+    Shipped(Shipped),
+}
+
+/// A point of the history shipped to the backup store. A moment is
+/// resolved to the newest shipped commit at or before it; the latest is
+/// the newest position whose history is unbroken.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shipped {
+    At(chrono::DateTime<chrono::Utc>),
+    Position(u64),
+    Latest,
 }
 
 /// Which backup a tenant this cluster has lost is to be taken up again
@@ -532,6 +547,11 @@ pub struct Restored {
     #[serde(default)]
     pub incarnation: u64,
     pub position: u64,
+    /// For a restore from what was shipped: the newest position shipped,
+    /// which is above what was restored where it was asked to go no
+    /// further than the latest unbroken one. Not said for any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_shipped: Option<u64>,
 }
 
 impl Restored {
@@ -1490,6 +1510,15 @@ impl Restored {
             from,
             incarnation,
             position,
+            newest_shipped: None,
+        }
+    }
+
+    /// Say the newest position shipped, for a restore from what was shipped.
+    pub fn shipped_through(self, newest: Option<u64>) -> Self {
+        Self {
+            newest_shipped: newest,
+            ..self
         }
     }
 }

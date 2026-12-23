@@ -50,6 +50,11 @@ pub enum StorageError {
         backup: uuid::Uuid,
         file: String,
     },
+    /// A fact about what was shipped, for whoever asked to restore a point
+    /// of it: there is none there. Not damage, and no secret: it names no
+    /// key.
+    #[error("nothing was shipped to restore from: {reason}")]
+    NotShipped { reason: String },
     #[error("{key} has format version {found}, newer than the supported {supported}")]
     UnsupportedVersion {
         key: String,
