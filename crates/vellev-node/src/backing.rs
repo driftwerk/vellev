@@ -1822,14 +1822,32 @@ impl Claim {
     /// `made`. The release runs on a task of its own, as a dropped claim's
     /// does, so that whoever stops waiting here does not leave the claim
     /// to run out.
-    pub(crate) async fn let_go(mut self, made: bool) {
+    ///
+    /// **Not if a delete sent under a claim to back up through
+    /// [`Self::pruning_through`] was not answered as done:** it may yet
+    /// land, and the claim is what keeps another node from claiming the
+    /// tenant until it has (see [`Self::left_to_run_out`]), so it is
+    /// dropped, to run out, whichever way the work ends. A claim to purge
+    /// is let go as it was: its flag says only that a delete was sent, and
+    /// whoever lets it go has had every one answered. Returns whether the
+    /// claim was let go.
+    pub(crate) async fn let_go(mut self, made: bool) -> bool {
         self.renewing.abort();
+        if self.of.right == Right::BackUp && self.of.unanswered.load(Ordering::SeqCst) {
+            tracing::warn!(
+                tenant = %self.of.tenant,
+                "a claim with a delete that may yet land is left to run out"
+            );
+            // Dropped here, with `let_go` false, so `Drop` leaves it.
+            return false;
+        }
         self.let_go = true;
         let of = self.of.clone();
         let releasing = tokio::spawn(async move { of.released(made).await });
         if releasing.await.is_err() {
             tracing::warn!(tenant = %self.of.tenant, "a claim's release did not run to its end");
         }
+        true
     }
 
     /// Stop renewing a claim the coordinator has ended already, as it has
@@ -2614,6 +2632,45 @@ mod tests {
             .unwrap_err();
         drop(claim);
         assert_eq!(released(&releasing), 0, "let go with a delete in doubt");
+    }
+
+    /// Whoever ends clearing old log by `let_go` must not release a claim
+    /// with a delete in doubt: it is left to run out whichever way the
+    /// work ends (`let_go` says which it did).
+    #[tokio::test(start_paused = true)]
+    async fn a_claim_to_back_up_let_go_after_a_delete_was_cut_short_is_left_to_run_out() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.pruning_through(Arc::new(Hangs));
+        tokio::time::timeout(Duration::from_secs(5), store.delete("a-file"))
+            .await
+            .unwrap_err();
+        assert!(!claim.let_go(true).await, "released with a delete in doubt");
+        assert_eq!(released(&releasing), 0, "released with a delete in doubt");
+    }
+
+    #[tokio::test]
+    async fn a_claim_to_back_up_let_go_after_a_delete_failed_is_left_to_run_out() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.pruning_through(Arc::new(Paced::default()));
+        store.delete("a-file").await.unwrap_err();
+        assert!(
+            !claim.let_go(false).await,
+            "released with a delete in doubt"
+        );
+        assert_eq!(released(&releasing), 0, "released with a delete in doubt");
+    }
+
+    /// With every delete answered, and with none sent (a restore's, a
+    /// backup's), `let_go` releases as it always has.
+    #[tokio::test]
+    async fn a_claim_to_back_up_let_go_after_its_deletes_were_answered_is_released() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.pruning_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        assert!(claim.let_go(false).await, "left to run out");
+        assert_eq!(released(&releasing), 0, "released twice");
+        let (claim, _) = claim_to(Right::BackUp);
+        assert!(claim.let_go(true).await, "left to run out with no delete");
     }
 
     /// A failed delete is told by its answer, whatever came before: a later
