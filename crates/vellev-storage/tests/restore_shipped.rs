@@ -9,7 +9,7 @@ use vellev_storage::coordinator::{ClusterId, Lineage, Restore, ShipBase};
 use vellev_storage::format;
 use vellev_storage::link::{self, Before, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point};
-use vellev_storage::shipper::{Batch, Shipper};
+use vellev_storage::shipper::{Batch, Begin, Shipper};
 use vellev_storage::Transfers;
 
 struct Always;
@@ -116,6 +116,19 @@ async fn shipped(cluster: &Cluster, backup: &Arc<dyn Blobs>) -> Timeline {
 /// The partition of a cluster of nothing, restored to what `assembled` says,
 /// and the notes it then holds.
 async fn restored(assembled: &vellev_storage::restore_shipped::Assembled) -> Vec<Option<i64>> {
+    restored_of(assembled, &[1, 2, 3, 4, 5]).await
+}
+
+async fn restored_into_nothing(
+    assembled: &vellev_storage::restore_shipped::Assembled,
+) -> Vec<Option<i64>> {
+    restored_of(assembled, &[1, 2, 3, 4, 5, 6, 7, 8]).await
+}
+
+async fn restored_of(
+    assembled: &vellev_storage::restore_shipped::Assembled,
+    objects: &[u8],
+) -> Vec<Option<i64>> {
     let lost = Cluster {
         blobs: a_backup(),
         ..Cluster::new().await
@@ -142,9 +155,7 @@ async fn restored(assembled: &vellev_storage::restore_shipped::Assembled) -> Vec
     let follower = Follower::open(lost.key.clone(), lost.blobs.clone(), &committed)
         .await
         .unwrap();
-    follower
-        .partition()
-        .read(|state| ns(state, &[1, 2, 3, 4, 5]))
+    follower.partition().read(|state| ns(state, objects))
 }
 
 #[tokio::test]
@@ -609,5 +620,345 @@ async fn the_latest_is_not_an_older_point_where_the_newest_link_is_of_a_version_
     assert!(
         matches!(refused, Err(StorageError::UnsupportedVersion { .. })),
         "{refused:?}"
+    );
+}
+
+/// `cluster` with a primary store that has lost everything it held, the
+/// coordinator still saying what is committed.
+fn primary_lost(cluster: &Cluster) -> Cluster {
+    Cluster {
+        key: cluster.key.clone(),
+        blobs: a_backup(),
+        clock: cluster.clock.clone(),
+        coordinator: cluster.coordinator.clone(),
+    }
+}
+
+#[tokio::test]
+async fn a_partition_whose_primary_files_are_lost_is_put_back_from_what_was_shipped() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let committed = cluster.committed().await;
+    let lost = primary_lost(&cluster);
+
+    // An ordinary open cannot: what is committed is not there.
+    let (lease, at) = lost.lease().await;
+    let opened = Writer::open(lost.blobs.clone(), lost.coordinator.clone(), lease, &at).await;
+    assert!(opened.is_err(), "nothing to load");
+
+    let (lease, at) = lost.lease().await;
+    let writer = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
+        .await
+        .unwrap();
+    // Nothing but a restore from another store is allowed of it: a write
+    // on what it does not hold would commit on top of what is committed.
+    // A collection made would be committed, on what is not there.
+    let closed = |outcome: &str, error: Option<StorageError>| {
+        assert!(
+            matches!(error, Some(StorageError::Closed)),
+            "{outcome}: {error:?}"
+        )
+    };
+    closed("commit", writer.commit(vec![create("other")]).await.err());
+    closed("flush", writer.flush().await.err());
+    closed("merge", writer.merge().await.err());
+    closed("clean", writer.clean(Duration::ZERO).await.err());
+    closed("restore", writer.restore(None, LogPosition(1)).await.err());
+    let now = lost.committed().await;
+    assert_eq!(
+        (now.log_position, now.manifest),
+        (committed.log_position, committed.manifest.clone()),
+        "nothing was committed"
+    );
+
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = writer
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    let restored = ready.commit().await.unwrap();
+    assert_eq!(
+        restored,
+        LogPosition(committed.log_position.0 + 1),
+        "a commit after the one the lost store had"
+    );
+
+    // What a node with nothing but the new files reads.
+    let follower = Follower::open(
+        lost.key.clone(),
+        lost.blobs.clone(),
+        &lost.committed().await,
+    )
+    .await
+    .unwrap();
+    let held = follower
+        .partition()
+        .read(|state| ns(state, &[1, 2, 3, 4, 5]));
+    assert_eq!(held, [Some(1), Some(2), Some(3), Some(4), Some(5)]);
+
+    // The writer is a writer like any other from then on.
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    writer.flush().await.unwrap();
+}
+
+/// A run that starts again with every commit shipped declares nothing: the
+/// positions are in links, and a gap over none is no link at all.
+#[tokio::test]
+async fn a_run_started_again_with_nothing_lost_between_declares_no_gap() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let now = cluster.committed().await.incarnation;
+    let committed = cluster.committed().await.log_position;
+    assert_eq!(committed, LogPosition(6), "all of it shipped");
+    let lost = primary_lost(&cluster);
+    let (lease, at) = lost.lease().await;
+    let reopened = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
+        .await
+        .unwrap();
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = reopened
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    let restored = ready.commit().await.unwrap();
+    assert_eq!(restored, LogPosition(7), "on the one committed");
+    let shipper = Shipper::new(
+        lost.blobs.clone(),
+        backup.clone(),
+        lost.coordinator.clone(),
+        lost.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    assert!(matches!(
+        shipper.rebase(now, restored).await.unwrap(),
+        Begin::Based(_)
+    ));
+    let batch = shipper.ship_batch(now, 100).await.unwrap();
+    assert!(
+        matches!(batch, Batch::Shipped { stalled: None, .. }),
+        "{batch:?}"
+    );
+    let key = timeline.link(LogPosition(7));
+    let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+    assert_eq!(link.header.gap, None);
+    assert_eq!(link.header.before, None);
+    // Written as version 1, as any link that declares nothing is.
+    assert_eq!(backup.get(&key).await.unwrap()[4..6], 1u16.to_le_bytes());
+    let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(latest.position, LogPosition(7));
+}
+
+/// The run is based at the checkpoint the restore made, and not at a newer
+/// one made since, as when the node stopped before it was based and was
+/// asked again later: the commits after the restore's are in the primary
+/// and are shipped, not declared lost.
+#[tokio::test]
+async fn a_run_is_based_at_the_restores_checkpoint_and_not_at_a_newer_one() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let now = cluster.committed().await.incarnation;
+    let committed = cluster.committed().await.log_position;
+    assert_eq!(committed, LogPosition(6), "all of it shipped");
+    let lost = primary_lost(&cluster);
+    let (lease, at) = lost.lease().await;
+    let reopened = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
+        .await
+        .unwrap();
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = reopened
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    let restored = ready.commit().await.unwrap();
+    assert_eq!(restored, LogPosition(7), "on the one committed");
+    let shipper = Shipper::new(
+        lost.blobs.clone(),
+        backup.clone(),
+        lost.coordinator.clone(),
+        lost.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    // A commit, and a checkpoint of it, made before the run is based.
+    reopened.commit(vec![upsert("notes", 8, 8)]).await.unwrap();
+    reopened.flush().await.unwrap();
+    let newest = lost.committed().await.log_position;
+    assert!(newest > restored, "{newest:?}");
+    let based = shipper.rebase(now, restored).await.unwrap();
+    assert!(
+        matches!(&based, Begin::Based(base) if base.checkpoint_at == restored),
+        "{based:?}"
+    );
+    let batch = shipper.ship_batch(now, 100).await.unwrap();
+    assert!(
+        matches!(batch, Batch::Shipped { stalled: None, .. }),
+        "{batch:?}"
+    );
+    // Every commit from the restore's on is linked, none declared lost.
+    let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(latest.position, newest);
+    for position in [restored, LogPosition(restored.0 + 1), newest] {
+        let key = timeline.link(position);
+        let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+        assert_eq!(link.header.gap, None, "{position:?}");
+    }
+}
+
+#[tokio::test]
+async fn shipping_goes_on_from_the_restore_over_the_commits_that_were_lost() {
+    let (cluster, writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let now = cluster.committed().await.incarnation;
+    // Two more commits that are never shipped, and then the store is lost.
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    writer.commit(vec![upsert("notes", 7, 7)]).await.unwrap();
+    let committed = cluster.committed().await.log_position;
+    assert_eq!(committed, LogPosition(8));
+    let lost = primary_lost(&cluster);
+    let (lease, at) = lost.lease().await;
+    let reopened = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
+        .await
+        .unwrap();
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(assembled.position, LogPosition(6), "all that was shipped");
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = reopened
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    let restored = ready.commit().await.unwrap();
+    assert_eq!(restored, LogPosition(9));
+
+    // The run, as it stood, has commits it can never ship: the files are
+    // gone. Based again at the restore's checkpoint, it ships on from there.
+    let shipper = Shipper::new(
+        lost.blobs.clone(),
+        backup.clone(),
+        lost.coordinator.clone(),
+        lost.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    let rebased = shipper.rebase(now, restored).await.unwrap();
+    assert!(
+        matches!(&rebased, Begin::Based(base) if base.checkpoint_at == restored),
+        "{rebased:?}"
+    );
+    assert!(matches!(
+        shipper.rebase(now, restored).await.unwrap(),
+        Begin::Already(_)
+    ));
+    reopened.commit(vec![upsert("notes", 8, 8)]).await.unwrap();
+    let batch = shipper.ship_batch(now, 100).await.unwrap();
+    assert!(
+        matches!(batch, Batch::Shipped { stalled: None, .. }),
+        "{batch:?}"
+    );
+
+    // What was shipped before the gap is as restorable as it was; the gap
+    // is not a point; the latest is past it.
+    let before = assemble(&backup, &timeline, Point::Position(LogPosition(5)))
+        .await
+        .unwrap();
+    assert_eq!(before.position, LogPosition(5));
+    // The restore's checkpoint declares what was lost, and the link of 10,
+    // on it, declares nothing.
+    let declared = |position: u64| {
+        let (backup, timeline) = (backup.clone(), timeline.clone());
+        async move {
+            let key = timeline.link(LogPosition(position));
+            let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+            (link.header.gap, link.header.before)
+        }
+    };
+    let (gap, before_it) = declared(9).await;
+    assert_eq!(
+        gap,
+        Some(link::Gap {
+            after: LogPosition(6)
+        })
+    );
+    assert_eq!(before_it, None);
+    assert_eq!(declared(10).await.0, None);
+    assert_eq!(declared(6).await.0, None);
+    for gap in [7, 8] {
+        let refused = assemble(&backup, &timeline, Point::Position(LogPosition(gap))).await;
+        assert!(
+            matches!(&refused, Err(StorageError::NotShipped { reason })
+                if reason.contains("positions 7 to 8")),
+            "{gap}: {refused:?}"
+        );
+    }
+    // The checkpoint itself holds all that was restored.
+    let at_the_gap = assemble(&backup, &timeline, Point::Position(LogPosition(9)))
+        .await
+        .unwrap();
+    assert_eq!(at_the_gap.position, LogPosition(9));
+    let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(latest.position, LogPosition(10));
+    assert_eq!(
+        restored_into_nothing(&latest).await,
+        [
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            None,
+            None,
+            Some(8)
+        ]
     );
 }

@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 use vellev_core::{Bm25, Collection, Object, Value};
 
+use crate::heap;
+
 /// The words too common to be worth matching on, in the list Lucene and the
 /// engines built on it use for English. Sorted, to be searched.
 const STOPWORDS: [&str; 33] = [
@@ -402,30 +404,32 @@ struct TokenizedField {
 }
 
 impl TextIndex {
-    /// About how many bytes the index takes in memory: each property's
-    /// rows and their lengths, and each token's text, its place in the
-    /// property's map and its postings. Rough, and a walk over every token.
+    /// What the index takes on the heap: each property's rows and their
+    /// lengths, its map of tokens, and each token's text and postings, each
+    /// at the class the allocator gives it. A walk over every token.
     pub fn resident(&self) -> usize {
-        self.fields
+        let fields: usize = self
+            .fields
             .iter()
             .map(|(name, field)| {
                 let tokens: usize = field
                     .postings
                     .iter()
                     .map(|(token, postings)| {
-                        token.capacity()
-                            + postings.holders.capacity() * 4
-                            + postings.frequencies.capacity() * 4
-                            + postings.blocks.capacity() * std::mem::size_of::<Block>()
+                        heap::vec_bytes::<u8>(token.capacity())
+                            + heap::vec_bytes::<u32>(postings.holders.capacity())
+                            + heap::vec_bytes::<u32>(postings.frequencies.capacity())
+                            + heap::vec_bytes::<Block>(postings.blocks.capacity())
                     })
                     .sum();
-                name.capacity()
-                    + field.rows.capacity() * 4
-                    + field.lengths.capacity() * 4
-                    + field.postings.capacity() * SLOT
+                heap::vec_bytes::<u8>(name.capacity())
+                    + heap::vec_bytes::<u32>(field.rows.capacity())
+                    + heap::vec_bytes::<u32>(field.lengths.capacity())
+                    + heap::hash_map_bytes::<String, Postings>(field.postings.capacity())
                     + tokens
             })
-            .sum()
+            .sum();
+        heap::hash_map_bytes::<String, Field>(self.fields.capacity()) + fields
     }
 
     /// About how many bytes the index's rows take tokenized, every one of

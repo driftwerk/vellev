@@ -22,8 +22,25 @@ use crate::engine::Vellev;
 use crate::fixture::{Case, Query, Row};
 use crate::run::{burst, Burst};
 
-/// Queries asked at once.
+/// Queries asked at once by default: section 6's condition.
 pub const BURST: usize = 16;
+
+/// The requests asked, before the writer starts, to warm a phase: the
+/// same for every size, so that a size asked first is not the cold one by
+/// having been warmed with fewer.
+pub const WARM_REQUESTS: usize = 200;
+
+/// Bursts of `size` that ask at least [`WARM_REQUESTS`] requests.
+pub fn warm_bursts(size: usize) -> usize {
+    WARM_REQUESTS.div_ceil(size.max(1)).max(1)
+}
+
+/// How many bursts of `size` ask as many requests as `count` bursts of the
+/// default size do, rounded up: the p99 of any size rests on as many
+/// requests as another's.
+pub fn bursts_for(size: usize, count: usize) -> usize {
+    (count * BURST).div_ceil(size.max(1)).max(1)
+}
 
 /// Objects the writer puts in one request, and how long it waits between
 /// requests: at most 160 a second, so that flushes and merges go on under
@@ -227,6 +244,12 @@ pub struct Report {
     pub written: u64,
     /// How many writers there were: none is the other half of the A/B.
     pub writers: usize,
+    /// Queries asked at once, and this phase's place among the run's (from
+    /// 1), so that a size asked twice shows whether the node drifted.
+    pub size: usize,
+    pub order: usize,
+    /// Bursts asked in each repetition.
+    pub bursts: usize,
     /// The burst's own p99 at the client, with the harness in it, beside.
     pub client_p99_ms: crate::run::Repeated,
     pub refused: u64,
@@ -331,8 +354,12 @@ pub fn markdown(report: &Report) -> String {
         ),
     };
     out.push_str(&format!(
-        "Bursts of {BURST}, a broad filter, a tenant key, {writing}; {} requests counted, {} objects written meanwhile. A p99 is the bucket it falls in: held only if all of it is at or under the target, over only if all of it is at or over, otherwise unresolved.\n\n",
-        report.requests, report.written,
+        "Bursts of {} (phase {}), {} bursts a repetition, a broad filter, a tenant key, {writing}; {} requests counted, {} objects written meanwhile. A p99 is the bucket it falls in: held only if all of it is at or under the target, over only if all of it is at or over, otherwise unresolved.\n\n",
+        report.size,
+        report.order,
+        report.bursts,
+        report.requests,
+        report.written,
     ));
     out.push_str("| stage | target ms | p99 falls in (ms) | | n |\n|---|---|---|---|---|\n");
     for row in &report.rows {
@@ -372,9 +399,11 @@ pub async fn run(
     count: usize,
     reps: usize,
     writers: usize,
+    size: usize,
+    order: usize,
 ) -> Result<Report> {
     ensure!(
-        !queries.is_empty() && count > 0 && reps > 0,
+        !queries.is_empty() && count > 0 && reps > 0 && size > 0 && order > 0,
         "nothing to ask"
     );
     let tenant = Arc::new(admin.with_key(&admin.issue_key().await?)?);
@@ -384,8 +413,8 @@ pub async fn run(
         queries,
         Case::Broad,
         crate::engine::Knob::VellevDefault,
-        BURST,
-        2,
+        size,
+        warm_bursts(size),
         1,
     )
     .await
@@ -410,8 +439,9 @@ pub async fn run(
                         .map(|n| {
                             let query = &queries[((next + n) as usize) % queries.len()];
                             Row {
-                                // Each writer's ids are its own.
-                                id: FIRST_ID + (which << 32) + next + n,
+                                // Each writer's ids, and each phase's, are its own: a phase
+                                // never upserts what an earlier one put in.
+                                id: FIRST_ID + ((order as u64) << 48) + (which << 32) + next + n,
                                 text: query.text.clone(),
                                 bucket: 0,
                                 owner: query.owner,
@@ -459,8 +489,8 @@ pub async fn run(
         queries,
         Case::Broad,
         crate::engine::Knob::VellevDefault,
-        BURST,
-        count,
+        size,
+        bursts_for(size, count),
         reps,
     )
     .await;
@@ -515,6 +545,9 @@ pub async fn run(
         requests,
         written,
         writers,
+        size,
+        order,
+        bursts: bursts_for(size, count),
         client_p99_ms: asked.p99_ms,
         refused: asked.refused,
     })
@@ -739,12 +772,61 @@ mod tests {
     }
 
     #[test]
+    fn every_burst_size_asks_as_many_requests_as_the_default_does() {
+        // 50 bursts of 16 is 800 requests a repetition, whatever the size:
+        // a p99 of one size is as well founded as another's.
+        assert_eq!(bursts_for(16, 50), 50);
+        assert_eq!(bursts_for(1, 50), 800);
+        assert_eq!(bursts_for(4, 50), 200);
+        assert_eq!(bursts_for(8, 50), 100);
+        // Rounded up, never down: never fewer requests than the default.
+        assert_eq!(bursts_for(3, 50), 267);
+        assert_eq!(bursts_for(32, 50), 25);
+        assert_eq!(bursts_for(64, 1), 1);
+    }
+
+    #[test]
+    fn the_warm_up_is_as_many_requests_for_every_size() {
+        // Not as many bursts: two bursts of 1 would warm nothing.
+        assert_eq!(warm_bursts(16), 13);
+        assert_eq!(warm_bursts(1), 200);
+        assert_eq!(warm_bursts(4), 50);
+        assert_eq!(warm_bursts(256), 1);
+        for size in [1, 2, 3, 4, 8, 16, 100, 256] {
+            assert!(warm_bursts(size) * size >= WARM_REQUESTS, "{size}");
+        }
+    }
+
+    #[test]
+    fn the_table_says_the_size_and_the_place_of_its_phase() {
+        let report = |size, order| Report {
+            rows: vec![],
+            requests: 10,
+            written: 0,
+            writers: 1,
+            size,
+            order,
+            bursts: 50,
+            client_p99_ms: crate::run::Repeated::of(&[1.0]),
+            refused: 0,
+        };
+        let first = markdown(&report(16, 1));
+        assert!(first.contains("Bursts of 16 (phase 1)"), "{first}");
+        assert!(first.contains("a repetition"), "{first}");
+        let again = markdown(&report(1, 6));
+        assert!(again.contains("Bursts of 1 (phase 6)"), "{again}");
+    }
+
+    #[test]
     fn the_table_says_how_many_writers_there_were() {
         let report = |writers| Report {
             rows: vec![],
             requests: 10,
             written: 0,
             writers,
+            size: 16,
+            order: 1,
+            bursts: 50,
             client_p99_ms: crate::run::Repeated::of(&[1.0]),
             refused: 0,
         };
@@ -781,6 +863,9 @@ mod tests {
             requests: 1000,
             written: 640,
             writers: 1,
+            size: 16,
+            order: 1,
+            bursts: 50,
             client_p99_ms: crate::run::Repeated::of(&[30.0]),
             refused: 0,
         };
