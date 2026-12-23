@@ -1464,7 +1464,13 @@ impl Tenant {
                 let admitted = self.unflushed.admit(&self.work, reckoned);
                 coming = Some(admitted.map_err(given_back)?);
             } else {
-                let admitted = self.unflushed.wait(&self.work, reckoned);
+                let mut on: Vec<Embedding> = Vec::new();
+                for (embedding, _) in &wanted {
+                    if !on.contains(embedding) {
+                        on.push(embedding.clone());
+                    }
+                }
+                let admitted = self.unflushed.wait(&self.work, reckoned, on);
                 waiting = Some(admitted.map_err(given_back)?);
             }
         }

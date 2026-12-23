@@ -21,13 +21,16 @@
 //! is not counted as held while the embedder is at it, so that a slow one
 //! holds no other tenant back: such writes wait within half the bound
 //! between them, a tenant's within a share, each passed by at most one
-//! write, and are looked at again once their vectors are made.
+//! write, and one more for each way of embedding with nothing waiting on it.
+//! They are looked at again once their vectors are made.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::time::Instant;
+use vellev_core::Embedding;
 use vellev_storage::{Batch, Mutation};
 
 use crate::{HardLine, NodeError, Result, TenantWork};
@@ -60,6 +63,8 @@ struct Held {
     tenants: Vec<Weak<TenantWork>>,
     /// What the writes waiting for their vectors are reckoned at.
     waiting: usize,
+    /// How many writes wait on each way of embedding.
+    waiting_on: HashMap<Embedding, usize>,
     /// The last reading of the process's memory, and when.
     looked: Option<(Instant, u64)>,
 }
@@ -101,12 +106,21 @@ pub(crate) struct Waiting {
     node: Arc<Unflushed>,
     tenant: Weak<TenantWork>,
     bytes: usize,
+    on: Vec<Embedding>,
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
         let mut held = self.node.held.lock().expect("unflushed lock");
         held.waiting -= self.bytes;
+        for on in &self.on {
+            if let Some(writes) = held.waiting_on.get_mut(on) {
+                *writes -= 1;
+                if *writes == 0 {
+                    held.waiting_on.remove(on);
+                }
+            }
+        }
         if let Some(tenant) = self.tenant.upgrade() {
             tenant.waiting.fetch_sub(self.bytes, Ordering::SeqCst);
         }
@@ -236,22 +250,34 @@ impl Unflushed {
     }
 
     /// Take room for a write of `bytes` to `work`'s tenant while its vectors
-    /// are made, or refuse it.
-    pub(crate) fn wait(self: &Arc<Self>, work: &Arc<TenantWork>, bytes: usize) -> Result<Waiting> {
+    /// are made by `on`, or refuse it. One whose embedders have nothing
+    /// waiting on them is taken however much waits on others: a slow one is
+    /// not to stop the writes of the rest.
+    pub(crate) fn wait(
+        self: &Arc<Self>,
+        work: &Arc<TenantWork>,
+        bytes: usize,
+        on: Vec<Embedding>,
+    ) -> Result<Waiting> {
         let mut held = self.held.lock().expect("unflushed lock");
         self.room_for(work, &mut held)?;
         if let Some(limit) = self.limit {
             let own = work.waiting.load(Ordering::SeqCst);
-            if held.waiting >= (limit / 2).max(1) || own >= (limit / SHARE).max(1) {
+            let alone = on.iter().all(|on| !held.waiting_on.contains_key(on));
+            if !alone && (held.waiting >= (limit / 2).max(1) || own >= (limit / SHARE).max(1)) {
                 return Err(self.full(work));
             }
         }
         held.waiting += bytes;
+        for on in &on {
+            *held.waiting_on.entry(on.clone()).or_default() += 1;
+        }
         work.waiting.fetch_add(bytes, Ordering::SeqCst);
         Ok(Waiting {
             node: self.clone(),
             tenant: Arc::downgrade(work),
             bytes,
+            on,
         })
     }
 
