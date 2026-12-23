@@ -1419,4 +1419,83 @@ mod tests {
         assert!(Http::new("http://e.test", HttpApi::Openai, "m", Some("  ".into())).is_ok());
         assert!(Http::new("http://e.test", HttpApi::Openai, "m", None).is_ok());
     }
+
+    /// What is said is a run of things that shrink when keys are taken out
+    /// (long values, tokens, the endpoint's own key escaped in every way)
+    /// and a key that lies across where looking for keys ends: whatever
+    /// the mix, no start of that key is passed on. A fixed seed, so a
+    /// failure is the same each time.
+    #[test]
+    fn a_key_across_where_looking_ends_is_not_passed_on_whatever_shrank_before_it() {
+        let own = "its_own_key,of;no:shape1";
+        let http = Http::new("http://e.test", HttpApi::Openai, "m", Some(own.into()))
+            .expect("an endpoint");
+        let keys = [
+            "sk-proj-AbCd1234EfGh5678IjKl9012MnOp",
+            "hf_AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyA-0123456789abcdefghijklmnopqrstu",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+            own,
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let escaped = "its%5Fown%5fkey,of;no:shape1";
+        let json = r"its\u005fown_key,of;no:shape1";
+        for round in 0..4_000 {
+            let mut said = String::new();
+            // Up to the window and over it.
+            let aim = LOOKED_THROUGH - 40 + next(80);
+            let key = keys[next(keys.len())];
+            while said.len() + key.len() < aim {
+                let room = aim - key.len() - said.len();
+                match next(7) {
+                    0 => {
+                        said.push_str("GET https://e.test/v1?token=");
+                        said.push_str(&"x".repeat(next(room.min(3_900)) + 1));
+                        said.push(' ');
+                    }
+                    1 => {
+                        let part = (next(room.min(1_200)) / 3).max(1);
+                        said.push_str(&format!(
+                            "token eyJ{}.eyJ{}.{} ",
+                            "a".repeat(part),
+                            "b".repeat(part),
+                            "c".repeat(part)
+                        ));
+                    }
+                    2 => said.push_str(&format!("{own} ")),
+                    3 => said.push_str(&format!("{escaped} ")),
+                    4 => said.push_str(&format!("{json} ")),
+                    5 => said.push_str(&"é密 ".repeat(next(40) + 1)),
+                    _ => said.push_str(&"word ".repeat(next(60) + 1)),
+                }
+            }
+            let at = said.len();
+            said.push_str(key);
+            said.push_str(" and then more is said");
+            let whole = next(2) == 0;
+            // Cut where it falls on a character.
+            let cut = (0..=said.len().min(at + key.len() + next(8)))
+                .rev()
+                .find(|&at| said.is_char_boundary(at))
+                .unwrap();
+            let said = if next(2) == 0 {
+                &said[..cut]
+            } else {
+                &said[..]
+            };
+            let passed = http.opening(said, whole && said.len() <= cut);
+            let start: String = key.chars().take(BEGUN).collect();
+            assert!(
+                !passed.contains(&start),
+                "round {round}: {passed}\n{said:?}"
+            );
+        }
+    }
 }
