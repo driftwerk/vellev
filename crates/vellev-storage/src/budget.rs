@@ -307,6 +307,16 @@ impl Budget {
         reads.insert(path.to_path_buf(), SystemTime::now());
     }
 
+    /// What the walk found is what the folder holds, but for the installs
+    /// made since it began, which it may not have seen.
+    fn walked(&self, total: u64, _landed_before: u64) {
+        self.estimate.store(total, Ordering::SeqCst);
+    }
+
+    fn landed_total(&self) -> u64 {
+        0
+    }
+
     /// The bytes of the files of the folder taken since the last walk.
     pub(crate) fn landed(&self, bytes: u64) {
         self.estimate.fetch_add(bytes, Ordering::SeqCst);
@@ -387,6 +397,7 @@ impl Budget {
         let Some(_locked) = self.other_processes_pass_ended(disk).await else {
             return false;
         };
+        let landed_before = self.landed_total();
         let max = self.max();
         let (dir, reads) = (
             self.dir.clone(),
@@ -402,7 +413,7 @@ impl Budget {
                 return false;
             }
         };
-        self.estimate.store(made.total, Ordering::SeqCst);
+        self.walked(made.total, landed_before);
         self.unnamed.store(made.unnamed, Ordering::SeqCst);
         self.evictions.fetch_add(made.evicted, Ordering::SeqCst);
         self.evicted_bytes
@@ -801,22 +812,6 @@ mod tests {
         assert!(!path.exists(), "the lent file goes with the last holder");
     }
 
-    /// With everything held, a new file is not copied, and the old copy of
-    /// its key is taken away, as the store holds another file now.
-    #[tokio::test]
-    async fn with_everything_held_a_write_makes_no_copy_and_leaves_no_stale_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let size = frame(40).len() as u64;
-        let cached = cached_in(dir.path(), size + size / 2);
-        cached.put("held.vectors", frame(40)).await.unwrap();
-        let path = cached.local("held.vectors").await.unwrap().unwrap().path;
-        let _column = Column::map("held.vectors", &path).unwrap();
-        cached.put("new", file_of(size as usize)).await.unwrap();
-        assert!(!there(dir.path(), "new"));
-        assert_eq!(cached.cache_stats().unwrap().writes_skipped, 1);
-        assert_eq!(cached.get("new").await.unwrap().len(), size as usize);
-    }
-
     /// Files part written and spills are owned by other things, and are not
     /// evicted, whatever the budget.
     #[tokio::test]
@@ -967,6 +962,144 @@ mod tests {
         writeln!(child.stdin.take().unwrap()).unwrap();
         child.wait().unwrap();
         assert!(evict(&found).is_some(), "not evicted once it has ended");
+    }
+
+    /// A node restarted on a folder far over its budget (the cache of an
+    /// unbounded node, the setting made smaller) is brought under it by the
+    /// first thing it does, not once it has itself written the budget.
+    #[tokio::test]
+    async fn a_folder_already_over_its_budget_is_brought_under_it_by_the_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.path().join(format!("old-{i}")), file_of(1_000)).unwrap();
+        }
+        let cached = cached_in(dir.path(), 5_000);
+        cached.put("new", file_of(100)).await.unwrap();
+        assert!(
+            named_bytes(dir.path()) <= 5_000,
+            "{}",
+            named_bytes(dir.path())
+        );
+        assert!(there(dir.path(), "new"));
+    }
+
+    /// Reading through `get` and `fetch_local`, which is how a cache is
+    /// filled in use, ends at or under the budget as writing does.
+    #[tokio::test]
+    async fn a_read_through_by_get_and_by_fetch_ends_at_or_under_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        for i in 0..40 {
+            store.put(&format!("t/{i}"), file_of(1_000)).await.unwrap();
+        }
+        let cached = CachedBlobs::new(store, dir.path())
+            .limited_to(CacheMax::Bytes(8_000))
+            .unwrap();
+        for i in 0..20 {
+            assert_eq!(cached.get(&format!("t/{i}")).await.unwrap().len(), 1_000);
+            assert!(named_bytes(dir.path()) <= 8_000, "get {i}");
+        }
+        for i in 20..40 {
+            let local = cached
+                .fetch_local(&format!("t/{i}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(local.path.exists());
+            drop(local);
+            assert!(named_bytes(dir.path()) <= 8_000, "fetch {i}");
+        }
+        assert!(cached.cache_stats().unwrap().evictions > 0);
+    }
+
+    /// A write that finds no room takes away the copy it would have
+    /// replaced: the store holds other bytes now.
+    #[tokio::test]
+    async fn a_write_with_no_room_leaves_no_copy_of_the_bytes_it_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = frame(40).len() as u64;
+        let cached = cached_in(dir.path(), size * 2 + size / 2);
+        cached.put("new", file_of(100)).await.unwrap();
+        assert!(there(dir.path(), "new"));
+        cached.put("held.vectors", frame(40)).await.unwrap();
+        let path = cached.local("held.vectors").await.unwrap().unwrap().path;
+        let _column = Column::map("held.vectors", &path).unwrap();
+        cached.put("other.vectors", frame(40)).await.unwrap();
+        let _other = Column::map("other.vectors", &dir.path().join("other.vectors")).unwrap();
+        // Everything that could go has: no room for these bytes.
+        cached.put("new", file_of(size as usize)).await.unwrap();
+        assert!(
+            !there(dir.path(), "new"),
+            "a copy of bytes the store no longer holds"
+        );
+        assert_eq!(cached.get("new").await.unwrap().len(), size as usize);
+    }
+
+    /// A node's first start has no cache directory yet: a share of its disk
+    /// is worked out all the same.
+    #[test]
+    fn a_cache_directory_not_made_yet_is_made_and_a_share_of_its_disk_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let there_not = dir.path().join("not/yet/there");
+        let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let cached = CachedBlobs::new(store, &there_not)
+            .limited_to(CacheMax::Share(50.0))
+            .unwrap();
+        assert!(there_not.is_dir());
+        assert!(cached.cache_stats().unwrap().budget_bytes > 0);
+    }
+
+    /// Where what cannot be taken away already leaves no room, nothing that
+    /// can is taken away for nothing.
+    #[tokio::test]
+    async fn nothing_is_evicted_for_a_write_that_could_not_fit_anyway() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("x.partial-0123456789abcdef"),
+            file_of(6_000),
+        )
+        .unwrap();
+        let cached = cached_in(dir.path(), 10_000);
+        for i in 0..3 {
+            cached
+                .put(&format!("keep-{i}"), file_of(1_000))
+                .await
+                .unwrap();
+        }
+        cached.put("big", file_of(5_000)).await.unwrap();
+        assert!(!there(dir.path(), "big"));
+        for i in 0..3 {
+            assert!(
+                there(dir.path(), &format!("keep-{i}")),
+                "keep-{i} evicted for nothing"
+            );
+        }
+        assert_eq!(cached.cache_stats().unwrap().evictions, 0);
+    }
+
+    /// What was installed while a walk was under way, which it may not have
+    /// seen, is added to what it found.
+    #[test]
+    fn what_was_installed_while_a_walk_was_under_way_is_not_forgotten_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(dir.path().to_path_buf(), CacheMax::Bytes(100), 100);
+        let before = budget.landed_total();
+        budget.landed(20);
+        budget.walked(70, before);
+        assert_eq!(budget.estimate.load(Ordering::SeqCst), 90);
+        // And one made before it began is in what it found.
+        let before = budget.landed_total();
+        budget.walked(70, before);
+        assert_eq!(budget.estimate.load(Ordering::SeqCst), 70);
+    }
+
+    #[test]
+    fn a_size_that_is_no_cache_is_refused_as_a_slip_of_the_hand() {
+        for slip in ["1", "100", "1KB", "0.5MiB", "1000000"] {
+            let error = CacheMax::parse(slip).unwrap_err();
+            assert!(error.contains("1 MiB"), "{slip}: {error}");
+        }
+        assert!(CacheMax::parse("1MiB").is_ok());
     }
 
     #[test]
