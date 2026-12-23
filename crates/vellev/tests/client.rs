@@ -2476,3 +2476,80 @@ async fn a_read_no_address_serves_fails_after_one_request_to_each() {
     assert_eq!(failed.code(), Some(Code::NotServedHere), "{failed}");
     assert_eq!((first.asked("acme"), second.asked("acme")), (1, 1));
 }
+
+/// Answers the first try of each tenant's change as one that may have been
+/// carried out, and every later one as `then` names the tenant for.
+async fn unsure_then(then: fn(&Asked, &str) -> (u16, Value)) -> Stub {
+    let tried = Mutex::new(std::collections::HashSet::new());
+    Stub::answering(move |method, path| {
+        if tried.lock().unwrap().insert(path.to_string()) {
+            (503, failure("uncertain"))
+        } else {
+            then(method, path)
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_change_an_earlier_try_may_have_made_is_not_told_as_without_effect() {
+    let stub = unsure_then(by_tenant).await;
+    let client = Client::connect(&[&stub.url], KEY, quick(2)).unwrap();
+    // What the last try was answered, which alone says the change had no
+    // effect.
+    for (name, code) in [
+        ("away", Some(Code::Unavailable)),
+        ("clash", Some(Code::Conflict)),
+        ("locked", Some(Code::Unauthorized)),
+        ("modelless", Some(Code::ModelUnavailable)),
+        ("newer", Some(Code::Unknown)),
+    ] {
+        let failed = client
+            .tenant(&tenant(name))
+            .apply(increment())
+            .await
+            .unwrap_err();
+        assert_eq!(stub.asked(&format!("/tenants/{name}/")), 2, "{name}");
+        assert!(failed.is_unknown_outcome(), "{name}: {failed}");
+        assert_eq!(failed.code(), code, "{name}: the last answer is still told");
+    }
+
+    // A change that is not named is no different.
+    let failed = client
+        .tenant(&tenant("clash-backup"))
+        .back_up()
+        .await
+        .unwrap_err();
+    assert!(failed.is_unknown_outcome(), "{failed}");
+
+    // Nor is one that is part of many.
+    let failed = client
+        .tenant(&tenant("clash-many"))
+        .collection(&notes_named())
+        .store_all([(oid(1), content("fox", 1, None))])
+        .await
+        .unwrap_err();
+    assert!(matches!(failed, Error::Partial { .. }), "{failed}");
+    assert!(failed.is_unknown_outcome(), "{failed}");
+
+    // A read makes nothing.
+    let failed = client
+        .tenant(&tenant("clash-read"))
+        .collections()
+        .await
+        .unwrap_err();
+    assert!(!failed.is_unknown_outcome(), "{failed}");
+}
+
+#[tokio::test]
+async fn a_change_turned_away_after_a_try_that_may_have_made_it_has_an_unknown_outcome() {
+    let stub = unsure_then(|_, _| (429, failure("limited"))).await;
+    let client = Client::connect(&[&stub.url], KEY, quick(2)).unwrap();
+    let failed = client
+        .tenant(&tenant("acme"))
+        .apply(increment())
+        .await
+        .unwrap_err();
+    assert!(failed.is_unknown_outcome(), "{failed}");
+    assert_eq!(failed.code(), Some(Code::Limited), "{failed}");
+}

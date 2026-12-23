@@ -9,7 +9,8 @@
 //! writes, whichever address is asked. Each write is named,
 //! the same on every try, and a node answers a try of a write it has
 //! already made as it did then, so a write whose fate is unknown is sent
-//! again like a read.
+//! again like a read. A change given up after a try that may have made it
+//! says so, however the last try failed: see [`Error::is_unknown_outcome`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,6 +85,13 @@ pub enum Error {
         position: Option<u64>,
         source: Box<Error>,
     },
+    /// A change failed, and though `source`, how its last try did, says
+    /// that try had no effect, an earlier one may have made the change.
+    /// What `source` says of the failure is said here too, by
+    /// [`Error::code`] and the rest.
+    #[error("an earlier try may have made the change; the last failed: {source}")]
+    #[non_exhaustive]
+    Unsettled { source: Box<Error> },
     #[error("{0}")]
     Unusable(&'static str),
 }
@@ -110,7 +118,7 @@ impl Error {
         match self {
             Self::Api { code, .. } => Some(*code),
             Self::Limited { .. } => Some(Code::Limited),
-            Self::Partial { source, .. } => source.code(),
+            Self::Partial { source, .. } | Self::Unsettled { source } => source.code(),
             _ => None,
         }
     }
@@ -122,8 +130,9 @@ impl Error {
     /// Whether the node that answered last cannot use the collection's
     /// embedding model as it is set up: for a read, after every address
     /// was asked and the tries were spent; for a write, the node that
-    /// holds the tenant, asked once. Nothing was done. Keep the request,
-    /// and send it again once a node has been put right; do not drop it.
+    /// holds the tenant, asked once. Nothing was done, unless
+    /// [`Error::is_unknown_outcome`] says an earlier try may have. Keep the
+    /// request, and send it again once a node has been put right; do not drop it.
     /// [`Error::reason`] says where the fault lies.
     pub fn is_model_unavailable(&self) -> bool {
         self.code() == Some(Code::ModelUnavailable)
@@ -134,7 +143,7 @@ impl Error {
     pub fn limit(&self) -> Option<Limit> {
         match self {
             Self::Api { limit, .. } => *limit,
-            Self::Partial { source, .. } => source.limit(),
+            Self::Partial { source, .. } | Self::Unsettled { source } => source.limit(),
             _ => None,
         }
     }
@@ -152,7 +161,7 @@ impl Error {
     pub fn missing(&self) -> Option<Missing> {
         match self {
             Self::Api { missing, .. } => *missing,
-            Self::Partial { source, .. } => source.missing(),
+            Self::Partial { source, .. } | Self::Unsettled { source } => source.missing(),
             _ => None,
         }
     }
@@ -163,7 +172,7 @@ impl Error {
     pub fn reason(&self) -> Option<Reason> {
         match self {
             Self::Api { reason, .. } => *reason,
-            Self::Partial { source, .. } => source.reason(),
+            Self::Partial { source, .. } | Self::Unsettled { source } => source.reason(),
             _ => None,
         }
     }
@@ -174,7 +183,7 @@ impl Error {
     pub fn version(&self) -> Option<Version> {
         match self {
             Self::Api { version, .. } => *version,
-            Self::Partial { source, .. } => source.version(),
+            Self::Partial { source, .. } | Self::Unsettled { source } => source.version(),
             _ => None,
         }
     }
@@ -205,9 +214,9 @@ impl Error {
         }
     }
 
-    /// Whether a write that failed this way, every try of it, may
-    /// nevertheless have been made. Read before making it again: a new
-    /// call is a new write.
+    /// Whether a change that failed this way may nevertheless have been
+    /// made, by any try of it. Read before making it again: a new call is
+    /// a new write.
     pub fn is_unknown_outcome(&self) -> bool {
         self.fate() == Fate::Unknown
     }
@@ -237,6 +246,7 @@ impl Error {
             Self::Status { status, .. } if status.is_server_error() => Fate::Unknown,
             Self::Status { .. } | Self::Unusable(_) => Fate::Final,
             Self::Partial { source, .. } => source.fate(),
+            Self::Unsettled { .. } => Fate::Unknown,
         }
     }
 }
@@ -621,6 +631,8 @@ impl Client {
         let mut schedule = Schedule::new(nodes.len(), node, options.attempts, options.backoff);
         let mut kept: Result<T> = Err(Error::Unusable("a client needs at least one try"));
         let mut asking = self.clone();
+        // Whether a try of a change may have made it.
+        let mut unsure = false;
         loop {
             let (after, request) = match kind {
                 Kind::Read => (tenant.and_then(|tenant| self.after(tenant)), None),
@@ -641,6 +653,7 @@ impl Client {
                 // better it is of no account.
                 Err(_) if kept.is_ok() => Tried::MayPass,
                 Err(failure) => {
+                    unsure |= kind != Kind::Read && failure.fate() == Fate::Unknown;
                     let tried = match (&failure, failure.fate(), kind) {
                         (_, Fate::Final, _) | (_, Fate::NotByThisNode, Kind::Write(_)) => None,
                         (Error::Limited { wait, .. }, ..) => Some(Tried::TurnedAway(*wait)),
@@ -664,12 +677,12 @@ impl Client {
                     kept = Err(failure);
                     match tried {
                         Some(tried) => tried,
-                        None => return kept,
+                        None => return settled(kept, unsure),
                     }
                 }
             };
             match schedule.after(tried) {
-                Next::GiveUp => return kept,
+                Next::GiveUp => return settled(kept, unsure),
                 Next::Ask { address, after } => {
                     if !after.is_zero() {
                         tokio::time::sleep(after).await;
@@ -1137,6 +1150,20 @@ impl Records {
         let counted: Counted = self.search("/count", &Counting { filter }).await?;
         Ok(counted.count)
     }
+}
+
+/// `answer`, saying of a failure that the change may have been made where
+/// a try was `unsure` and the failure does not say so itself.
+fn settled<T>(answer: Result<T>, unsure: bool) -> Result<T> {
+    answer.map_err(|last| {
+        if unsure && last.fate() != Fate::Unknown {
+            Error::Unsettled {
+                source: Box::new(last),
+            }
+        } else {
+            last
+        }
+    })
 }
 
 /// What was asked for, or `None` if the node says there is no such thing.
