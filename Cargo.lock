@@ -4265,6 +4265,7 @@ dependencies = [
  "rayon",
  "rmp-serde",
  "roaring",
+ "rustls",
  "serde",
  "serde_bytes",
  "serde_json",

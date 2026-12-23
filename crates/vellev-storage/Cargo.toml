@@ -34,6 +34,9 @@ uuid.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
+# The node also has rustls's `aws-lc-rs` provider, through the AWS SDK, beside
+# the `ring` sqlx brings: the tests here are built with both, as it is.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 proptest.workspace = true
 # The way the sums are made in, for the instruction bench to say which it measured.
 vellev-index = { workspace = true, features = ["scoring-way"] }
