@@ -32,7 +32,9 @@ use vellev_storage::{
 };
 
 mod backing;
-pub use backing::{BackupReport, BackupStage, LANDED_AFTER, WORST_BACKUPS};
+pub use backing::{
+    BackupReport, BackupStage, ShippedPoint, ShippedRestored, LANDED_AFTER, WORST_BACKUPS,
+};
 mod claim_clock;
 mod hard_line;
 mod keys;
