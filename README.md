@@ -1558,7 +1558,9 @@ port never serves metrics. Unset, no metrics are served.
 A search shortlists, so it can miss a near neighbour, and the benchmark
 that says how often does it on a fixture. `VELLEV_RECALL_SAMPLE` (a share
 from 0 to 1, default 0, which starts nothing) has the node run that share
-of its `nearest` searches again exactly, in the background, and compare
+of its `nearest` searches again exactly, in the background (and the
+vector leg of its `hybrid` searches: the nearest `candidates` the leg
+offered for fusing, not the fused answer, which the words reorder), and compare
 the nearest ten each found. A row of the search as near as the exact tenth
 agrees, as rows at one distance are as much the nearest as each other.
 
