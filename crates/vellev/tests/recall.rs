@@ -61,7 +61,10 @@ async fn flush(served: &Served) {
 /// A node that samples every search, with `ROWS` notes flushed to a
 /// segment, which shortlists. The sampler holds the scan thread's work.
 async fn sampling(share: f64) -> (Served, Sampler) {
-    let sampler = Sampler::new(share, 1 << 30);
+    sampling_with(Sampler::new(share, 1 << 30)).await
+}
+
+async fn sampling_with(sampler: Sampler) -> (Served, Sampler) {
     let kept = sampler.clone();
     let served = Cluster::new()
         .serve_made(|settings| settings, move |app| app.sampling(kept))
@@ -216,12 +219,55 @@ async fn a_search_that_scored_every_row_or_chose_its_oversample_is_not_scanned()
 
 #[tokio::test]
 async fn a_sample_not_scanned_in_time_is_stale() {
-    let (served, sampler) = sampling(1.0).await;
+    let (served, sampler) =
+        sampling_with(Sampler::waiting(1.0, 1 << 30, Duration::from_millis(150))).await;
     let held = sampler.hold();
     nearest(&served, asked(0.9)).await;
-    tokio::time::sleep(Duration::from_millis(5_300)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
     drop(held);
     until(&sampler, Outcome::Stale, 1).await;
+    served.stop().await;
+}
+
+/// A collection with more vectors than a sample may scan is refused before
+/// a row is looked at, not after the bytes are read.
+#[tokio::test]
+async fn a_collection_too_large_to_scan_is_counted_before_it_is_scanned() {
+    let (served, sampler) = sampling_with(Sampler::new(1.0, 1_000)).await;
+    nearest(&served, asked(0.9)).await;
+    until(&sampler, Outcome::TooLarge, 1).await;
+    assert_eq!(sampler.count(Outcome::Compared), 0);
+    served.stop().await;
+}
+
+/// A collection small enough to be scored whole is exact by construction.
+#[tokio::test]
+async fn a_small_collection_is_exact_by_construction_and_never_scanned() {
+    let served = Served::new().await;
+    served.with_notes(supplied()).await;
+    written(&served, 0, 100).await;
+    let sampler = Sampler::new(1.0, 1 << 30);
+    let served = {
+        served.stop().await;
+        let kept = sampler.clone();
+        let served = Cluster::new()
+            .serve_made(|settings| settings, move |app| app.sampling(kept))
+            .await;
+        served.with_notes(supplied()).await;
+        written(&served, 0, 100).await;
+        served
+    };
+    for n in 0..5 {
+        nearest(&served, asked(0.3 + n as f64)).await;
+    }
+    assert_eq!(sampler.count(Outcome::Exact), 5);
+    assert_eq!(sampler.queued(), 0);
+    assert_eq!(sampler.count(Outcome::Compared), 0);
+    let text = served.app.metrics().encoded();
+    assert!(
+        text.contains(r#"vellev_recall_pair_samples_total{tenant="acme",collection="notes",outcome="exact"} 5"#),
+        "{text}"
+    );
     served.stop().await;
 }
 

@@ -53,15 +53,25 @@ pub const STEP_BYTES: usize = 256 * 1024;
 /// tenth of one thread's time.
 const SLEEPS_FOR: u32 = 9;
 const SLEEPS_AT_MOST: Duration = Duration::from_millis(50);
-/// How many compared samples a pair keeps, how long they count, how many
+/// How many compared samples a pair keeps, how long they count (the
+/// alert's own window: a pair that gets 36 samples an hour has 216 in it), how many
 /// it takes for a recall to be reported, how many pairs are kept and how
 /// many reported, and how long an idle pair is remembered.
 const KEPT: usize = 1_000;
-const COUNTS_FOR: Duration = Duration::from_secs(60 * 60);
+const COUNTS_FOR: Duration = Duration::from_secs(6 * 60 * 60);
 const REPORTED_FROM: usize = 20;
 const PAIRS_KEPT: usize = 200;
 const PAIRS_REPORTED: usize = 100;
 const PAIR_FORGOTTEN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// `lock`, whose holder's panic is no reason for every later search to
+/// panic: what these mutexes guard is counts and queues, left whole at any
+/// point a panic could come.
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// What came of a sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,12 +177,13 @@ fn drawn() -> u64 {
 }
 
 /// A sample: a search to run again.
-#[derive(Debug)]
 pub struct Sample {
     pub tenant: TenantId,
     pub collection: CollectionName,
     pub vector: Vec<f32>,
     pub filter: Option<Filter>,
+    /// About how many bytes the filter takes.
+    pub filter_bytes: usize,
     pub limit: usize,
     /// What the search returned, nearest first, with distances.
     pub returned: Vec<(ObjectId, f32)>,
@@ -180,6 +191,17 @@ pub struct Sample {
     pub position: LogPosition,
     pub generation: u64,
     pub queued: Instant,
+}
+
+/// A sample's query is held in memory only, never printed: what is shown
+/// of one is whose it is.
+impl std::fmt::Debug for Sample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sample")
+            .field("tenant", &self.tenant)
+            .field("collection", &self.collection)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Sample {
@@ -193,7 +215,7 @@ impl Sample {
     }
 
     fn bytes(&self) -> usize {
-        self.vector.len() * 4 + self.returned.len() * 20 + 256
+        self.vector.len() * 4 + self.returned.len() * 20 + self.filter_bytes + 256
     }
 }
 
@@ -206,22 +228,20 @@ struct Queue {
 }
 
 impl Queue {
-    /// Queue `sample`. Where there is no room the sample dropped is
-    /// returned: its own, or one of the tenant's that has the most queued,
-    /// whichever is the more a share of the queue than the new one's
-    /// tenant's.
-    fn push(&mut self, sample: Sample) -> Option<Sample> {
+    /// Queue `sample`. Where there is no room, those dropped are returned:
+    /// one of the tenant's own if it has its share, else one of the
+    /// tenant's with the most queued when that is more than this tenant
+    /// would have with the new sample, else the new sample itself.
+    fn push(&mut self, sample: Sample) -> Vec<Sample> {
         let mine = self.by_tenant.get(&sample.tenant).map_or(0, Vec::len);
-        let mut dropped = None;
+        let mut dropped = Vec::new();
         if mine >= QUEUED_PER_TENANT {
             let slots = self.by_tenant.get_mut(&sample.tenant).expect("has some");
             let out = slots.swap_remove(drawn() as usize % slots.len());
             self.queued -= 1;
             self.bytes -= out.bytes();
-            dropped = Some(out);
+            dropped.push(out);
         } else if self.queued >= QUEUED_AT_MOST || self.bytes + sample.bytes() > QUEUED_BYTES {
-            // Take from whoever has most, if that is more than this one's
-            // tenant would have with the new sample; else refuse the new.
             let fullest = self
                 .by_tenant
                 .iter()
@@ -233,13 +253,14 @@ impl Queue {
                     let out = slots.swap_remove(drawn() as usize % slots.len());
                     self.queued -= 1;
                     self.bytes -= out.bytes();
-                    dropped = Some(out);
+                    dropped.push(out);
                 }
-                _ => return Some(sample),
+                _ => return vec![sample],
             }
         }
         if self.bytes + sample.bytes() > QUEUED_BYTES {
-            return Some(sample);
+            dropped.push(sample);
+            return dropped;
         }
         self.queued += 1;
         self.bytes += sample.bytes();
@@ -248,6 +269,14 @@ impl Queue {
             .or_default()
             .push(sample);
         dropped
+    }
+
+    /// When the sample that has waited longest was queued.
+    fn oldest(&self) -> Option<Instant> {
+        self.by_tenant
+            .values()
+            .flat_map(|slots| slots.iter().map(|sample| sample.queued))
+            .min()
     }
 
     /// The sample that has waited longest.
@@ -359,13 +388,14 @@ impl Pairs {
     }
 }
 
-/// What a search tells the sampler to decide whether to sample it.
-pub struct Searched<'a> {
-    pub tenant: &'a TenantId,
-    pub collection: &'a CollectionName,
-    pub vector: &'a [f32],
+/// What a search drawn for sampling hands the sampler, taken in the
+/// search's own look at the partition and owned, so that it is passed out of
+/// the read and queued after the partition's lock is let go: the vector and
+/// the filter are the search's own, moved and not copied.
+pub struct Drawn {
+    pub vector: Vec<f32>,
     /// The filter the search ran with, after the viewer's own was added.
-    pub filter: Option<&'a Filter>,
+    pub filter: Option<Filter>,
     pub limit: usize,
     /// Whether the search was made at the default oversample.
     pub default_oversample: bool,
@@ -391,6 +421,10 @@ struct Inner {
     /// How many [`Hold`]s are held: while any is, the scan thread takes
     /// nothing from the queue.
     held: AtomicU64,
+    /// How long a sample may wait for its scan.
+    waits: Duration,
+    /// Set by a test: the next scan panics.
+    fail_next: AtomicBool,
     worker_up: AtomicBool,
     panics: AtomicU64,
     /// When the worker last finished a sample.
@@ -430,6 +464,13 @@ impl Sampler {
     /// [`Self::draws`], scanning at most `most_bytes` of vectors for one.
     /// Starts the one thread that scans, unless `share` is 0.
     pub fn new(share: f64, most_bytes: u64) -> Self {
+        Self::waiting(share, most_bytes, WAITS_AT_MOST)
+    }
+
+    /// As [`Self::new`], with a sample dropped as stale after `waits` in
+    /// the queue rather than five seconds: for a test that would not wait.
+    #[doc(hidden)]
+    pub fn waiting(share: f64, most_bytes: u64, waits: Duration) -> Self {
         let share = share.clamp(0.0, 1.0);
         let threshold = if share >= 1.0 {
             u64::MAX
@@ -445,6 +486,8 @@ impl Sampler {
             counts: Default::default(),
             ratios: Histogram::new([0.5, 0.8, 0.9, 0.95, 0.97, 0.98, 0.99, 1.0]),
             held: AtomicU64::new(0),
+            waits,
+            fail_next: AtomicBool::new(false),
             worker_up: AtomicBool::new(false),
             panics: AtomicU64::new(0),
             last_sample: Mutex::new(None),
@@ -481,11 +524,10 @@ impl Sampler {
     }
 
     /// Take a search drawn by [`Self::draws`]: count it if it needs no
-    /// scan, else queue it. Never waits.
-    pub fn take(&self, searched: Searched<'_>) {
-        let Searched {
-            tenant,
-            collection,
+    /// scan, else queue it. Never waits for a scan; called with no lock of
+    /// the partition held.
+    pub fn take(&self, tenant: &TenantId, collection: &CollectionName, drawn: Drawn) {
+        let Drawn {
             vector,
             filter,
             limit,
@@ -495,18 +537,21 @@ impl Sampler {
             observer,
             position,
             generation,
-        } = searched;
+        } = drawn;
         if !default_oversample || limit > 100 {
             return self.noted(tenant, collection, Outcome::Custom, None);
         }
         if !shortlisted {
-            return self.noted(tenant, collection, Outcome::Exact, Some(1.0));
+            return self.noted(tenant, collection, Outcome::Exact, None);
         }
         let sample = Sample {
             tenant: tenant.clone(),
             collection: collection.clone(),
-            vector: vector.to_vec(),
-            filter: filter.cloned(),
+            vector,
+            filter_bytes: filter.as_ref().map_or(0, |filter| {
+                serde_json::to_vec(filter).map_or(0, |bytes| bytes.len())
+            }),
+            filter,
             limit,
             returned,
             observer,
@@ -514,8 +559,8 @@ impl Sampler {
             generation,
             queued: Instant::now(),
         };
-        let dropped = self.0.queue.lock().expect("queue lock").push(sample);
-        if let Some(dropped) = dropped {
+        let dropped = locked(&self.0.queue).push(sample);
+        for dropped in dropped {
             self.noted(&dropped.tenant, &dropped.collection, Outcome::Dropped, None);
         }
         self.0.waiting.notify_one();
@@ -529,10 +574,12 @@ impl Sampler {
         ratio: Option<f64>,
     ) {
         self.0.counts[outcome.at()].fetch_add(1, Ordering::Relaxed);
-        if let Some(ratio) = ratio {
+        // Only a scan's recall is a distribution of recall: a search that
+        // scored every row is a recall of 1 that says nothing of the index.
+        if let (Outcome::Compared, Some(ratio)) = (outcome, ratio) {
             self.0.ratios.observe(ratio);
         }
-        self.0.pairs.lock().expect("pairs lock").note(
+        locked(&self.0.pairs).note(
             tenant,
             collection,
             outcome,
@@ -549,10 +596,10 @@ impl Sampler {
         self.0.counts[outcome.at()].load(Ordering::Relaxed)
     }
 
-    /// The mean recall of the samples compared within the last hour for
+    /// The mean recall of the samples compared within the last six hours for
     /// `tenant`'s `collection`, if there are enough.
     pub fn recall(&self, tenant: &TenantId, collection: &CollectionName) -> Option<f64> {
-        let pairs = self.0.pairs.lock().expect("pairs lock");
+        let pairs = locked(&self.0.pairs);
         pairs
             .by_pair
             .get(&(tenant.clone(), collection.clone()))?
@@ -567,9 +614,15 @@ impl Sampler {
         Hold(self.0.clone())
     }
 
+    /// Make the next scan panic: for a test of the thread's keeping on.
+    #[doc(hidden)]
+    pub fn fail_next_scan(&self) {
+        self.0.fail_next.store(true, Ordering::SeqCst);
+    }
+
     /// How many samples are waiting.
     pub fn queued(&self) -> usize {
-        self.0.queue.lock().expect("queue lock").queued
+        locked(&self.0.queue).queued
     }
 
     /// The scan thread's panics, caught.
@@ -579,13 +632,32 @@ impl Sampler {
 }
 
 /// The scan thread: take the sample that has waited longest, scan it,
-/// compare. A panic in one sample is caught and counted, and the thread
-/// goes on. It ends when the sampler is let go.
+/// compare. A panic, in a sample's scan or in anything the thread does, is
+/// caught and counted, and the thread goes on. It ends when the sampler is
+/// let go.
 fn work(inner: Weak<Inner>) {
     loop {
         let Some(this) = inner.upgrade() else { break };
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&inner)));
+        match ended {
+            Ok(()) => {
+                this.worker_up.store(false, Ordering::Relaxed);
+                break;
+            }
+            Err(_) => {
+                this.panics.fetch_add(1, Ordering::Relaxed);
+                this.counts[Outcome::Error.at()].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Take samples and scan them until the sampler is let go.
+fn serve(inner: &Weak<Inner>) {
+    loop {
+        let Some(this) = inner.upgrade() else { break };
         let sample = {
-            let mut queue = this.queue.lock().expect("queue lock");
+            let mut queue = locked(&this.queue);
             loop {
                 // Held is looked at after every wake: a sample queued as a
                 // hold is taken must wait for it.
@@ -597,7 +669,7 @@ fn work(inner: Weak<Inner>) {
                 let (woken, timeout) = this
                     .waiting
                     .wait_timeout(queue, Duration::from_secs(1))
-                    .expect("queue lock");
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 queue = woken;
                 if timeout.timed_out() {
                     break None;
@@ -613,17 +685,17 @@ fn work(inner: Weak<Inner>) {
                     (Outcome::Error, None)
                 });
         sampler.noted(&sample.tenant, &sample.collection, outcome, ratio);
-        *this.last_sample.lock().expect("last lock") = Some(Instant::now());
-    }
-    if let Some(this) = inner.upgrade() {
-        this.worker_up.store(false, Ordering::Relaxed);
+        *locked(&this.last_sample) = Some(Instant::now());
     }
 }
 
 impl Inner {
     /// Scan for `sample` in steps, letting go of the partition between them.
     fn run(&self, sample: &Sample) -> (Outcome, Option<f64>) {
-        if sample.queued.elapsed() > WAITS_AT_MOST {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            panic!("a scan made to fail, by a test");
+        }
+        if sample.queued.elapsed() > self.waits {
             return (Outcome::Stale, None);
         }
         let began = Instant::now();
@@ -649,35 +721,39 @@ impl Inner {
                         wanted,
                         sample.filter.as_ref(),
                     ) {
+                        // Known before a row is looked at: a collection too
+                        // large is not scanned at all.
+                        Ok(begun) if begun.candidates() * row_bytes > self.most_bytes => {
+                            return Step::TooLarge;
+                        }
                         Ok(begun) => scan.insert(begun),
                         Err(_) => return Step::Error,
                     },
                 };
-                let done = state.exact_step(scan, STEP_BYTES);
-                if scan.examined() * row_bytes > self.most_bytes {
-                    Step::TooLarge
-                } else if done {
+                if state.exact_step(scan, STEP_BYTES) {
                     Step::Done
                 } else {
                     Step::More
                 }
             });
+            // Rest in proportion to the work, after every step but the
+            // last of nothing: a scan, and the scans in a row, take about a
+            // tenth of a thread.
+            let rest = (step_began.elapsed() * SLEEPS_FOR).min(SLEEPS_AT_MOST);
             match step {
                 None => return (Outcome::Gone, None),
                 Some(Step::Moved) => return (Outcome::Moved, None),
                 Some(Step::TooLarge) => return (Outcome::TooLarge, None),
                 Some(Step::Error) => return (Outcome::Error, None),
                 Some(Step::Done) => {
+                    std::thread::sleep(rest);
                     let exact = scan.as_ref().map(ExactScan::nearest).unwrap_or_default();
                     return match recall(&sample.returned, &exact) {
                         Some(ratio) => (Outcome::Compared, Some(ratio)),
                         None => (Outcome::Empty, None),
                     };
                 }
-                Some(Step::More) => {
-                    let rest = (step_began.elapsed() * SLEEPS_FOR).min(SLEEPS_AT_MOST);
-                    std::thread::sleep(rest);
-                }
+                Some(Step::More) => std::thread::sleep(rest),
             }
         }
     }
@@ -715,7 +791,7 @@ impl Sampler {
         }
         inner.ratios.encode(encoder.encode_descriptor(
             "recall_ratio",
-            "The share of a sampled search's nearest rows (ten at most) that the exact scan agrees are the nearest; ties at the last place agree. Searches that scored every row are not here",
+            "The share of a sampled search's nearest rows (ten at most) that the exact scan agrees are the nearest; ties at the last place agree. Only scanned samples are here: a search that scored every row is counted as exact, not averaged in",
             None,
             inner.ratios.metric_type(),
         )?)?;
@@ -733,7 +809,7 @@ impl Sampler {
             None,
             panics.metric_type(),
         )?)?;
-        if let Some(at) = *inner.last_sample.lock().expect("last lock") {
+        if let Some(at) = *locked(&inner.last_sample) {
             let age = ConstGauge::new(at.elapsed().as_secs_f64());
             age.encode(encoder.encode_descriptor(
                 "recall_last_sample_age_seconds",
@@ -749,23 +825,59 @@ impl Sampler {
             None,
             queued.metric_type(),
         )?)?;
+        if let Some(oldest) = locked(&inner.queue).oldest() {
+            let age = ConstGauge::new(oldest.elapsed().as_secs_f64());
+            age.encode(encoder.encode_descriptor(
+                "recall_oldest_queued_age_seconds",
+                "How long the sample that has waited longest has waited: a scan thread that has stopped taking samples shows here, as the one thing in the queue that is old",
+                None,
+                age.metric_type(),
+            )?)?;
+        }
+        // What the pairs come to is copied out, and the lock let go, before
+        // anything is written: a scrape never holds a search up.
         let now = Instant::now();
-        let pairs = inner.pairs.lock().expect("pairs lock");
-        let mut reported: Vec<(&(TenantId, CollectionName), f64)> = pairs
-            .by_pair
+        let (mut kept, not_tracked) = {
+            let pairs = locked(&inner.pairs);
+            let kept: Vec<(
+                TenantId,
+                CollectionName,
+                [u64; Outcome::ALL.len()],
+                Option<f64>,
+                Option<Duration>,
+            )> = pairs
+                .by_pair
+                .iter()
+                .map(|((tenant, collection), pair)| {
+                    (
+                        tenant.clone(),
+                        collection.clone(),
+                        pair.outcomes,
+                        pair.mean(now),
+                        pair.last_compared.map(|at| now.duration_since(at)),
+                    )
+                })
+                .collect();
+            (kept, pairs.not_tracked)
+        };
+        kept.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let mut reported: Vec<(&TenantId, &CollectionName, f64)> = kept
             .iter()
-            .filter_map(|(key, pair)| Some((key, pair.mean(now)?)))
+            .filter_map(|(tenant, collection, _, mean, _)| Some((tenant, collection, (*mean)?)))
             .collect();
-        reported.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        reported.sort_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
+        });
         reported.truncate(PAIRS_REPORTED);
         let gauge = ConstGauge::new(0.0f64);
         let mut family = encoder.encode_descriptor(
             "recall",
-            "The mean recall of the sampled searches of a tenant's collection compared in the last hour, for the worst few with at least 20 samples",
+            "The mean recall of the sampled searches of a tenant's collection compared in the last six hours, for the worst 100 with at least 20 samples",
             None,
             gauge.metric_type(),
         )?;
-        for ((tenant, collection), mean) in reported {
+        for (tenant, collection, mean) in reported {
             ConstGauge::new(mean).encode(family.encode_family(&[
                 ("tenant", tenant.as_str()),
                 ("collection", collection.as_str()),
@@ -778,37 +890,31 @@ impl Sampler {
             None,
             counter.metric_type(),
         )?;
-        let mut kept: Vec<_> = pairs.by_pair.iter().collect();
-        kept.sort_by(|a, b| a.0.cmp(b.0));
-        for ((tenant, collection), pair) in &kept {
+        for (tenant, collection, outcomes, _, _) in &kept {
             for outcome in Outcome::ALL {
-                ConstCounter::new(pair.outcomes[outcome.at()]).encode(family.encode_family(
-                    &[
-                        ("tenant", tenant.as_str()),
-                        ("collection", collection.as_str()),
-                        ("outcome", outcome.name()),
-                    ],
-                )?)?;
+                ConstCounter::new(outcomes[outcome.at()]).encode(family.encode_family(&[
+                    ("tenant", tenant.as_str()),
+                    ("collection", collection.as_str()),
+                    ("outcome", outcome.name()),
+                ])?)?;
             }
         }
         let gauge = ConstGauge::new(0.0f64);
         let mut family = encoder.encode_descriptor(
             "recall_last_compared_age_seconds",
-            "How long ago a sample of a tenant's collection was last compared: a tenant sampled and not compared for a day is blind, not well (see recall_pair_samples for why)",
+            "How long ago a sample of a tenant's collection was last compared, for those compared since the node began: a tenant sampled and not compared for a day is blind, not well (see recall_pair_samples for why)",
             None,
             gauge.metric_type(),
         )?;
-        for ((tenant, collection), pair) in &kept {
-            if let Some(at) = pair.last_compared {
-                ConstGauge::new(now.duration_since(at).as_secs_f64()).encode(
-                    family.encode_family(&[
-                        ("tenant", tenant.as_str()),
-                        ("collection", collection.as_str()),
-                    ])?,
-                )?;
+        for (tenant, collection, _, _, age) in &kept {
+            if let Some(age) = age {
+                ConstGauge::new(age.as_secs_f64()).encode(family.encode_family(&[
+                    ("tenant", tenant.as_str()),
+                    ("collection", collection.as_str()),
+                ])?)?;
             }
         }
-        let not_tracked = ConstCounter::new(pairs.not_tracked);
+        let not_tracked = ConstCounter::new(not_tracked);
         not_tracked.encode(encoder.encode_descriptor(
             "recall_pairs_not_tracked",
             "Tenants' collections dropped from the sampler's memory to make room for others, since the node began",
@@ -909,6 +1015,7 @@ mod tests {
             collection: collection(),
             vector: vec![0.0; 8],
             filter: None,
+            filter_bytes: 0,
             limit: 10,
             returned: vec![],
             observer,
@@ -936,9 +1043,11 @@ mod tests {
         let busy = tenant("busy");
         let now = Instant::now();
         for _ in 0..QUEUED_PER_TENANT {
-            assert!(queue.push(sample(&busy, now)).is_none());
+            assert!(queue.push(sample(&busy, now)).is_empty());
         }
-        let dropped = queue.push(sample(&busy, now)).expect("one of its own goes");
+        let dropped = queue.push(sample(&busy, now));
+        assert_eq!(dropped.len(), 1, "one of its own goes");
+        let dropped = dropped.into_iter().next().unwrap();
         assert_eq!(dropped.tenant, busy);
         assert_eq!(queue.queued, QUEUED_PER_TENANT);
     }
@@ -952,14 +1061,14 @@ mod tests {
         for n in 0..(QUEUED_AT_MOST / QUEUED_PER_TENANT) {
             let tenant = tenant(&format!("noisy-{n}"));
             for _ in 0..QUEUED_PER_TENANT {
-                assert!(queue.push(sample(&tenant, now)).is_none());
+                assert!(queue.push(sample(&tenant, now)).is_empty());
             }
         }
         assert_eq!(queue.queued, QUEUED_AT_MOST);
         let quiet = tenant("quiet");
-        let dropped = queue
-            .push(sample(&quiet, now))
-            .expect("one of the fullest goes");
+        let dropped = queue.push(sample(&quiet, now));
+        assert_eq!(dropped.len(), 1, "one of the fullest goes");
+        let dropped = dropped.into_iter().next().unwrap();
         assert_ne!(dropped.tenant, quiet);
         assert_eq!(queue.queued, QUEUED_AT_MOST);
         assert!(
@@ -970,7 +1079,8 @@ mod tests {
         // more, and a fifth is not.
         assert!(queue
             .push(sample(&quiet, now))
-            .is_some_and(|d| d.tenant != quiet));
+            .iter()
+            .all(|dropped| dropped.tenant != quiet));
         assert_eq!(queue.by_tenant[&quiet].len(), 2);
     }
 
@@ -1043,16 +1153,9 @@ mod tests {
         assert!(pairs.not_tracked >= 30, "what was let go is counted");
     }
 
-    fn searched<'a>(
-        tenant: &'a TenantId,
-        collection: &'a CollectionName,
-        default_oversample: bool,
-        shortlisted: bool,
-    ) -> Searched<'a> {
-        Searched {
-            tenant,
-            collection,
-            vector: &[1.0, 0.0],
+    fn searched(default_oversample: bool, shortlisted: bool) -> Drawn {
+        Drawn {
+            vector: vec![1.0, 0.0],
             filter: None,
             limit: 10,
             default_oversample,
@@ -1073,8 +1176,8 @@ mod tests {
         let sampler = Sampler::new(1.0, 1 << 30);
         let (acme, notes) = (tenant("acme"), collection());
         for _ in 0..30 {
-            sampler.take(searched(&acme, &notes, true, false));
-            sampler.take(searched(&acme, &notes, false, true));
+            sampler.take(&acme, &notes, searched(true, false));
+            sampler.take(&acme, &notes, searched(false, true));
         }
         assert_eq!(sampler.count(Outcome::Exact), 30);
         assert_eq!(sampler.count(Outcome::Custom), 30);
@@ -1084,10 +1187,77 @@ mod tests {
             None,
             "30 exact are not 30 compared"
         );
-        let mut long = searched(&acme, &notes, true, true);
+        let mut long = searched(true, true);
         long.limit = 101;
-        sampler.take(long);
+        sampler.take(&acme, &notes, long);
         assert_eq!(sampler.count(Outcome::Custom), 31, "limit above 100");
+    }
+
+    /// A sample whose partition is gone is `gone`, and the thread that
+    /// found it goes on to the next; a scan that panics is caught, counted,
+    /// and the thread still runs (R10, R13).
+    #[test]
+    fn a_sample_of_a_partition_let_go_is_gone_and_a_scan_that_panics_does_not_end_the_thread() {
+        let sampler = Sampler::new(1.0, 1 << 30);
+        let (acme, notes) = (tenant("acme"), collection());
+        sampler.take(&acme, &notes, searched(true, true));
+        wait_for(|| sampler.count(Outcome::Gone) == 1);
+        sampler.fail_next_scan();
+        sampler.take(&acme, &notes, searched(true, true));
+        wait_for(|| sampler.panics() == 1);
+        assert_eq!(sampler.count(Outcome::Error), 1);
+        sampler.take(&acme, &notes, searched(true, true));
+        wait_for(|| sampler.count(Outcome::Gone) == 2);
+        assert!(written(&sampler).contains("recall_worker_up 1"));
+    }
+
+    fn wait_for(mut done: impl FnMut() -> bool) {
+        let by = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < by, "waited for nothing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_sample_that_waits_longer_than_it_may_is_stale() {
+        let sampler = Sampler::waiting(1.0, 1 << 30, Duration::from_millis(30));
+        let hold = sampler.hold();
+        let (acme, notes) = (tenant("acme"), collection());
+        sampler.take(&acme, &notes, searched(true, true));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(written(&sampler).contains("recall_oldest_queued_age_seconds"));
+        drop(hold);
+        wait_for(|| sampler.count(Outcome::Stale) == 1);
+        assert!(
+            !written(&sampler).contains("recall_oldest_queued_age_seconds"),
+            "empty"
+        );
+    }
+
+    /// The alert reads a recall over six hours of compared samples: a pair
+    /// sampled at 36 an hour has hundreds, and one with three in four of
+    /// them lost to writes still has far more than the twenty it needs.
+    #[test]
+    fn a_pair_at_36_samples_an_hour_reports_a_recall_even_when_most_are_lost() {
+        let mut pairs = Pairs::default();
+        let (acme, notes) = (tenant("acme"), collection());
+        let start = Instant::now();
+        // Six hours, 36 an hour, a quarter compared (at 0.95), the rest moved.
+        let step = Duration::from_secs(100);
+        for n in 0..(6 * 36) {
+            let at = start + step * n;
+            if n % 4 == 0 {
+                pairs.note(&acme, &notes, Outcome::Compared, Some(0.95), at);
+            } else {
+                pairs.note(&acme, &notes, Outcome::Moved, None, at);
+            }
+        }
+        let pair = &pairs.by_pair[&(acme, notes)];
+        let mean = pair
+            .mean(start + step * (6 * 36))
+            .expect("54 compared samples");
+        assert!((mean - 0.95).abs() < 1e-9, "{mean}");
     }
 
     fn written(sampler: &Sampler) -> String {

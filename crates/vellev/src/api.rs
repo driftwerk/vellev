@@ -29,7 +29,7 @@ use vellev_storage::{
 use crate::identity::Viewer;
 use crate::metrics::{self, Stage};
 use crate::problem::ApiError;
-use crate::sampler::Searched;
+use crate::sampler::Drawn;
 use crate::server::App;
 
 type Answer<T> = Result<Json<T>, ApiError>;
@@ -1068,9 +1068,9 @@ pub async fn nearest(
             })?,
         _ => return Err(ApiError::invalid("send either a vector or a text")),
     };
-    let sampler = app.sampler().cloned();
-    let (named, own_oversample) = (tenant.clone(), asked.oversample.is_some());
-    let results = read_sighted(
+    let sampling = app.sampler().cloned();
+    let (named, own_oversample) = (collection.clone(), asked.oversample.is_some());
+    let (results, drawn) = read_sighted(
         &app,
         &tenant,
         reader,
@@ -1085,33 +1085,39 @@ pub async fn nearest(
             };
             let hits = state.search_counted(&collection, &query, work)?;
             // A few searches are drawn to be run again, exactly, off this
-            // thread: all a search pays is the draw, and for those drawn a copy
-            // of its query and the ids it found.
-            if let Some(sampler) = sampler.filter(|sampler| sampler.draws()) {
-                sampler.take(Searched {
-                    tenant: &named,
-                    collection: &collection,
-                    vector: &vector,
-                    filter: filter.as_ref(),
-                    limit,
-                    default_oversample: !own_oversample,
-                    shortlisted: work.shortlisted > 0,
-                    returned: hits
-                        .iter()
+            // thread: all a search pays is the draw, and for those drawn the
+            // ids it found, taken here. The sample is queued after the
+            // partition's lock is let go.
+            let returned = sampling
+                .as_ref()
+                .filter(|sampler| sampler.draws())
+                .map(|_| {
+                    hits.iter()
                         .map(|found| (found.object.id, found.distance))
-                        .collect(),
-                    observer: sighting.observer(),
-                    position: state.position(),
-                    generation: sighting.generation,
+                        .collect::<Vec<_>>()
                 });
-            }
-            Ok(hits
+            let results: Vec<_> = hits
                 .into_iter()
                 .map(|found| hit(found, asked.vectors))
-                .collect())
+                .collect();
+            let drawn = returned.map(|returned| Drawn {
+                vector,
+                filter,
+                limit,
+                default_oversample: !own_oversample,
+                shortlisted: work.shortlisted > 0,
+                returned,
+                observer: sighting.observer(),
+                position: state.position(),
+                generation: sighting.generation,
+            });
+            Ok((results, drawn))
         },
     )
     .await?;
+    if let (Some(sampler), Some(drawn)) = (app.sampler(), drawn) {
+        sampler.take(&tenant, &named, drawn);
+    }
     Ok(Json(Results::found(results)))
 }
 

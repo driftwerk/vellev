@@ -562,15 +562,15 @@ impl Config {
         Ok(settings)
     }
 
-    /// What callers may ask of the node, and the store it keeps data in.
-    /// Everything that can be wrong without reaching another machine is
-    /// found wrong here.
     /// The sampler of recall this node is told to run, if any.
     pub fn sampler(&self) -> Option<crate::sampler::Sampler> {
         (self.recall_sample > 0.0)
             .then(|| crate::sampler::Sampler::new(self.recall_sample, self.recall_sample_max_bytes))
     }
 
+    /// What callers may ask of the node, and the store it keeps data in.
+    /// Everything that can be wrong without reaching another machine is
+    /// found wrong here.
     pub fn checked(&self) -> Result<(Limits, ObjectBlobs)> {
         if self.database_url.trim().is_empty() {
             bail!("no database is configured; set VELLEV_DATABASE_URL");

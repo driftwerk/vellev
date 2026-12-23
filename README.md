@@ -1478,15 +1478,16 @@ port never serves metrics. Unset, no metrics are served.
 - Recall of real searches, with `VELLEV_RECALL_SAMPLE` above 0 (see
   "Sampling recall" below; nothing here is reported without it):
   `vellev_recall_sample_share`; `vellev_recall_samples_total{outcome}`;
-  `vellev_recall_ratio`, a histogram of each compared sample's recall;
-  `vellev_recall{tenant,collection}`, the mean recall of the last hour's
-  compared samples, for the 100 worst of those with at least 20;
+  `vellev_recall_ratio`, a histogram of each scanned sample's recall (not of searches that were exact by construction);
+  `vellev_recall{tenant,collection}`, the mean recall of the last six
+  hours' compared samples, for the 100 worst of those with at least 20;
   `vellev_recall_pair_samples_total{tenant,collection,outcome}` and
-  `vellev_recall_last_compared_age_seconds{tenant,collection}` for the 200
-  most lately sampled; `vellev_recall_pairs_not_tracked_total`;
+  `vellev_recall_last_compared_age_seconds{tenant,collection}` (for those
+  compared since the node began) for the 200 most lately sampled; `vellev_recall_pairs_not_tracked_total`;
   `vellev_recall_worker_up`, `vellev_recall_worker_panics_total`,
-  `vellev_recall_last_sample_age_seconds` and `vellev_recall_samples_queued`
-  for the scan thread.
+  `vellev_recall_samples_queued` and `vellev_recall_oldest_queued_age_seconds`
+  (only while a sample waits) for the scan thread, and
+  `vellev_recall_last_sample_age_seconds` (once it has finished one).
 
 ### Sampling recall
 
@@ -1501,9 +1502,12 @@ What it costs: a search pays for one random draw, and the few drawn pay
 for a copy of the query and the ids found. The exact run is one thread
 that looks at about 256 KiB of vectors at a time, lets go of the partition
 between, and sleeps nine times as long as it worked, so about a tenth of
-one core's time, and readers and writers wait for at most a step (about
-0.7 ms on 768 dimensions, a debug build). The query vector is held in
-memory only, never logged or written.
+one core's time (it sleeps after every step, the last too, up to 50 ms), and
+readers and writers wait for at most a step: the rows 256 KiB of vectors
+cover, about 85 of 768 dimensions, which took 0.7 ms at the longest in a
+debug build (printed by the storage test, not asserted). The query vector
+is held in memory only, never logged or written; the sample is queued
+after the search has let go of the partition, the vector moved, not copied.
 
 What it does not say, and how that shows:
 
@@ -1511,17 +1515,21 @@ What it does not say, and how that shows:
   merge) gives no true answer, so the sample is dropped as `moved`. Any
   write moves it. Recall is therefore measured where the data is still;
   a tenant written continuously mostly yields `moved`, and
-  `vellev_recall_pair_samples_total` shows it, with
-  `vellev_recall_last_compared_age_seconds` growing: alert on a tenant
-  that is sampled and not compared for a day, which is blind, not well.
+  `vellev_recall_pair_samples_total` shows it: alert on a tenant that is
+  sampled and not compared for a day, which is blind, not well. The recall
+  is a mean over six hours, so a tenant that is written to every few
+  minutes and yields a quarter of its samples still reports one.
+- Past 200 tenants' collections sampled at once, the one idle longest is
+  forgotten, with its counts, to make room (`vellev_recall_pairs_not_tracked_total`).
 - A search that scored every row it could (a small collection, or a filter
   that leaves few) is exact by construction and counted as `exact`, not
   averaged in. A search with its own `oversample`, or a `limit` above 100,
   is `custom`: the caller chose its recall.
 - A tenant keeps at most 4 samples queued, and the queue 64; the rest are
   `dropped`. A sample that waits 5 seconds, or a scan that takes 5 minutes,
-  is `stale`. A collection with more than `VELLEV_RECALL_SAMPLE_MAX_BYTES`
-  of vectors (4 GiB) is `too_large`.
+  is `stale`. A collection whose rows, in every layer, hold more than
+  `VELLEV_RECALL_SAMPLE_MAX_BYTES` of vectors (4 GiB) is `too_large`,
+  known before a row is read.
 - Only `nearest` is sampled; a hybrid search's vector leg is not yet.
 
 ### Recall on real embeddings
