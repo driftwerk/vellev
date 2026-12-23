@@ -6,8 +6,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use futures::future::join_all;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use vellev_core::{NodeId, Partition, RequestId, TenantId};
 use vellev_storage::coordinator::{
     Acquired, Adoption, Bounded, Cleaned, Commit, Committed, Coordinator, CoordinatorError, Era,
@@ -6381,6 +6383,78 @@ async fn a_restore_asked_for_again_after_its_record_lapsed_is_recorded_again(h: 
     coordinator.commit(&lease, again).await.unwrap();
     let found = coordinator.restored(&key, request).await.unwrap();
     assert_eq!(found.map(|done| done.position), Some(LogPosition(2)));
+}
+
+/// A forwarder to Postgres that, once `hold` is set, keeps back the next
+/// piece sent up that begins a transaction, and all after it, until `hold`
+/// is cleared: a database that stops answering as a transaction begins.
+async fn holding_begin(options: PgConnectOptions) -> (PgConnectOptions, watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream = (options.get_host().to_string(), options.get_port());
+    let hold = watch::Sender::new(false);
+    let held = hold.clone();
+    tokio::spawn(async move {
+        loop {
+            let (near, _) = listener.accept().await.unwrap();
+            let far = TcpStream::connect(upstream.clone()).await.unwrap();
+            let (mut from_near, mut to_near) = near.into_split();
+            let (mut from_far, mut to_far) = far.into_split();
+            let mut held = held.subscribe();
+            tokio::spawn(async move { tokio::io::copy(&mut from_far, &mut to_near).await });
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 64 * 1024];
+                loop {
+                    let read = from_near.read(&mut buffer).await.unwrap_or(0);
+                    if read == 0 {
+                        return;
+                    }
+                    if buffer[..read].windows(6).any(|piece| piece == b"BEGIN\0") {
+                        held.wait_for(|hold| !hold).await.unwrap();
+                    }
+                    if to_far.write_all(&buffer[..read]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let options = options
+        .host("127.0.0.1")
+        .port(port)
+        .ssl_mode(PgSslMode::Disable);
+    (options, hold)
+}
+
+/// A call given up while its transaction was beginning must not leave its
+/// connection inside it: what the connection did next would be answered as
+/// done, and be undone when the connection was lost.
+#[tokio::test]
+async fn a_commit_answered_after_a_call_given_up_as_it_began_is_committed() {
+    let Some(pg) = Pg::connect_beside(1).await else {
+        return;
+    };
+    let key = registered(&pg).await;
+    let holder = node("a");
+    let (lease, _) = lease(&pg, &key, &holder).await;
+    let (options, hold) = holding_begin(pg.options()).await;
+    // One connection, so that the commit is made on the one given up.
+    let one = pool(options, 1).await;
+    let through = PostgresCoordinator::with_pool(one.clone()).await.unwrap();
+    let bounded = Bounded::new(Arc::new(through), Duration::from_secs(2));
+
+    hold.send_replace(true);
+    let given_up = bounded.register(&self::key()).await;
+    assert!(
+        matches!(given_up, Err(CoordinatorError::Backend(_))),
+        "{given_up:?}"
+    );
+    hold.send_replace(false);
+
+    let made = bounded.commit(&lease, commit(1, "one")).await.unwrap();
+    // As another node reads it, on a connection of its own.
+    let read = pg.coordinator().committed(&key).await.unwrap();
+    assert_eq!(read, Some(made), "answered as committed, and not");
 }
 
 #[tokio::test]
