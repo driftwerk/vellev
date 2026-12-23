@@ -1475,6 +1475,54 @@ port never serves metrics. Unset, no metrics are served.
   and size of the file system it writes to, spills and all: alert on the
   room, as a full disk stops the cache writing.
   None are reported on a node with no cache.
+- Recall of real searches, with `VELLEV_RECALL_SAMPLE` above 0 (see
+  "Sampling recall" below; nothing here is reported without it):
+  `vellev_recall_sample_share`; `vellev_recall_samples_total{outcome}`;
+  `vellev_recall_ratio`, a histogram of each compared sample's recall;
+  `vellev_recall{tenant,collection}`, the mean recall of the last hour's
+  compared samples, for the 100 worst of those with at least 20;
+  `vellev_recall_pair_samples_total{tenant,collection,outcome}` and
+  `vellev_recall_last_compared_age_seconds{tenant,collection}` for the 200
+  most lately sampled; `vellev_recall_pairs_not_tracked_total`;
+  `vellev_recall_worker_up`, `vellev_recall_worker_panics_total`,
+  `vellev_recall_last_sample_age_seconds` and `vellev_recall_samples_queued`
+  for the scan thread.
+
+### Sampling recall
+
+A search shortlists, so it can miss a near neighbour, and the benchmark
+that says how often does it on a fixture. `VELLEV_RECALL_SAMPLE` (a share
+from 0 to 1, default 0, which starts nothing) has the node run that share
+of its `nearest` searches again exactly, in the background, and compare
+the nearest ten each found. A row of the search as near as the exact tenth
+agrees, as rows at one distance are as much the nearest as each other.
+
+What it costs: a search pays for one random draw, and the few drawn pay
+for a copy of the query and the ids found. The exact run is one thread
+that looks at about 256 KiB of vectors at a time, lets go of the partition
+between, and sleeps nine times as long as it worked, so about a tenth of
+one core's time, and readers and writers wait for at most a step (about
+0.7 ms on 768 dimensions, a debug build). The query vector is held in
+memory only, never logged or written.
+
+What it does not say, and how that shows:
+
+- A partition that changes while a scan is under way (a write, a flush, a
+  merge) gives no true answer, so the sample is dropped as `moved`. Any
+  write moves it. Recall is therefore measured where the data is still;
+  a tenant written continuously mostly yields `moved`, and
+  `vellev_recall_pair_samples_total` shows it, with
+  `vellev_recall_last_compared_age_seconds` growing: alert on a tenant
+  that is sampled and not compared for a day, which is blind, not well.
+- A search that scored every row it could (a small collection, or a filter
+  that leaves few) is exact by construction and counted as `exact`, not
+  averaged in. A search with its own `oversample`, or a `limit` above 100,
+  is `custom`: the caller chose its recall.
+- A tenant keeps at most 4 samples queued, and the queue 64; the rest are
+  `dropped`. A sample that waits 5 seconds, or a scan that takes 5 minutes,
+  is `stale`. A collection with more than `VELLEV_RECALL_SAMPLE_MAX_BYTES`
+  of vectors (4 GiB) is `too_large`.
+- Only `nearest` is sampled; a hybrid search's vector leg is not yet.
 
 ### Recall on real embeddings
 

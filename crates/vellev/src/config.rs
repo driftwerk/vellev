@@ -280,6 +280,19 @@ pub struct Config {
     /// do not count, being the operating system's to page out.
     #[arg(long, env = "VELLEV_MEMORY_MB")]
     pub memory_mb: Option<usize>,
+    /// The share, from 0 to 1, of vector searches that are run again,
+    /// exactly, in the background, and the nearest ten each found compared:
+    /// the recall of real queries, reported per tenant and collection (see
+    /// the README). 0, the default, samples nothing and starts nothing. The
+    /// exact run is one thread that takes about a tenth of one core's time
+    /// and holds a partition for a fraction of a millisecond at a time.
+    #[arg(long, env = "VELLEV_RECALL_SAMPLE", default_value_t = 0.0, value_parser = share)]
+    pub recall_sample: f64,
+    /// The most bytes of vectors one sample's exact run looks at; a
+    /// tenant's collection with more is not sampled (it is counted as
+    /// `too_large`).
+    #[arg(long, env = "VELLEV_RECALL_SAMPLE_MAX_BYTES", default_value_t = 4 * 1024 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1..))]
+    pub recall_sample_max_bytes: u64,
     /// The tenants this node serves, by id, comma separated; `*`, the
     /// default, for every one. A request for any other is refused with
     /// `not_served_here` (421), read or write, and is sent on to no other
@@ -552,6 +565,12 @@ impl Config {
     /// What callers may ask of the node, and the store it keeps data in.
     /// Everything that can be wrong without reaching another machine is
     /// found wrong here.
+    /// The sampler of recall this node is told to run, if any.
+    pub fn sampler(&self) -> Option<crate::sampler::Sampler> {
+        (self.recall_sample > 0.0)
+            .then(|| crate::sampler::Sampler::new(self.recall_sample, self.recall_sample_max_bytes))
+    }
+
     pub fn checked(&self) -> Result<(Limits, ObjectBlobs)> {
         if self.database_url.trim().is_empty() {
             bail!("no database is configured; set VELLEV_DATABASE_URL");
@@ -722,6 +741,18 @@ impl Config {
     }
 }
 
+/// A share from 0 to 1.
+fn share(text: &str) -> Result<f64, String> {
+    let share: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("{text:?} is not a number"))?;
+    if share.is_nan() || !(0.0..=1.0).contains(&share) {
+        return Err(format!("{text:?} is not between 0 and 1"));
+    }
+    Ok(share)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use clap::Parser;
@@ -732,6 +763,29 @@ pub(crate) mod tests {
     struct Parsed {
         #[command(flatten)]
         config: Config,
+    }
+
+    #[test]
+    fn recall_is_sampled_only_when_told_to_and_by_a_share_from_0_to_1() {
+        assert_eq!(config(&[]).recall_sample, 0.0);
+        assert!(
+            config(&[]).sampler().is_none(),
+            "nothing started by default"
+        );
+        assert!(config(&["--recall-sample", "0"]).sampler().is_none());
+        let on = config(&["--recall-sample", "0.01"]).sampler().unwrap();
+        assert!((on.share() - 0.01).abs() < 1e-9);
+        assert!(config(&["--recall-sample", "1"]).sampler().is_some());
+        let required = ["vellev", "--database-url", "x", "--store", "memory://"];
+        for bad in ["1.01", "-0.1", "nan", "inf", "", "half"] {
+            let asked = required.into_iter().chain(["--recall-sample", bad]);
+            assert!(Parsed::try_parse_from(asked).is_err(), "{bad:?}");
+        }
+        let asked = required
+            .into_iter()
+            .chain(["--recall-sample-max-bytes", "0"]);
+        assert!(Parsed::try_parse_from(asked).is_err());
+        assert_eq!(config(&[]).recall_sample_max_bytes, 4 << 30);
     }
 
     #[test]
