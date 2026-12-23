@@ -1028,8 +1028,10 @@ struct Gone {
     values: usize,
     /// How many of each collection's rows, and their [`payload_bytes`].
     collections: HashMap<CollectionId, (usize, usize)>,
-    /// How many of each field's holders, in the order [`Walked`] has them.
+    /// How many of each field's holders, and of the rows that have it, in
+    /// the order [`Walked`] has them.
     holders: Vec<usize>,
+    with_field: Vec<usize>,
 }
 
 impl Gone {
@@ -1041,14 +1043,19 @@ impl Gone {
         let of = self.collections.entry(row.collection).or_default();
         *of = (of.0 + 1, of.1 + payload_bytes(row, &parts.walked.filtered));
         self.holders.resize(parts.walked.fields.len(), 0);
+        self.with_field.resize(parts.walked.fields.len(), 0);
         let fields = &parts.walked.fields;
         let first = fields.partition_point(|(collection, ..)| *collection < row.collection);
         let its = fields[first..]
             .iter()
             .take_while(|(collection, ..)| *collection == row.collection);
-        for ((_, _, shape), holders) in its.zip(&mut self.holders[first..]) {
+        let counts = self.holders[first..]
+            .iter_mut()
+            .zip(&mut self.with_field[first..]);
+        for ((_, _, shape), (holders, with_field)) in its.zip(counts) {
             if let Ok(of) = shape.rows.binary_search(&(at as u32)) {
                 *holders += usize::from(shape.per_row[of]);
+                *with_field += 1;
             }
         }
     }
@@ -1182,7 +1189,7 @@ struct RunField {
 
 impl RunField {
     /// Add a segment's `shape`, of which `live` of the holders are in live
-    /// rows, `rows` of the collection's being live. Of what it holds past
+    /// rows, and `rows` of the rows that have the field are live. Of what it holds past
     /// its dictionary, a row and a length for each row that has the field go
     /// by the rows, and the postings by the holders.
     fn add(&mut self, shape: &FieldShape, live: f64, rows: f64) {
@@ -3055,7 +3062,6 @@ impl State {
             reckoning.vectors += kept;
             frames += kept;
             values += held as f64;
-            let mut live_of = HashMap::new();
             for (collection, rows, payload, filters) in &parts.collections {
                 let (dead, dead_payload) = gone
                     .collections
@@ -3064,7 +3070,6 @@ impl State {
                     .unwrap_or_default();
                 let live = rows.saturating_sub(dead);
                 *rows_of.entry(*collection).or_default() += live as f64;
-                live_of.insert(*collection, live as f64 / (*rows).max(1) as f64);
                 // Its filter values may lie on its long rows or its short.
                 let by_rows = live as f64 / (*rows).max(1) as f64;
                 let by_payload =
@@ -3080,11 +3085,10 @@ impl State {
                 let dead = gone.holders.get(at).copied().unwrap_or(0);
                 let share = 1.0 - dead as f64 / shape.holders.max(1) as f64;
                 tokens_kept += shape.held as f64 * share;
-                fields.entry((*collection, name.as_str())).or_default().add(
-                    shape,
-                    share,
-                    live_of.get(collection).copied().unwrap_or(0.0),
-                );
+                let dead = gone.with_field.get(at).copied().unwrap_or(0);
+                let rows = 1.0 - dead as f64 / shape.rows.len().max(1) as f64;
+                let field = fields.entry((*collection, name.as_str())).or_default();
+                field.add(shape, share, rows);
             }
             // Which chunk the tokens fall in goes by each block's live rows,
             // and how many they are by the holders left.
