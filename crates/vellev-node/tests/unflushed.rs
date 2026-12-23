@@ -178,6 +178,8 @@ async fn writes_are_refused_while_the_memory_is_at_their_line() {
         matches!(refused, Err(NodeError::Full { .. })),
         "{refused:?}"
     );
+    // So is a collection declared again, which adds no rows.
+    acme.write(vec![notes()]).await.unwrap();
     // A delete is taken all the same: it is how room is made.
     acme.write(vec![Mutation::Delete {
         collection: CollectionName::new("notes").unwrap(),

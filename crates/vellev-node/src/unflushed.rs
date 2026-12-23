@@ -98,8 +98,10 @@ impl Unflushed {
         work: &TenantWork,
         batch: &Batch,
     ) -> Result<Option<Coming>> {
-        // Deletes are never refused: they are how a full node is given room.
-        if (self.limit.is_none() && self.line.is_none()) || batch.mutations.iter().all(removes) {
+        // What adds no rows is never refused: deletes make room, and a client
+        // that declares its collections as it starts is not turned away.
+        if (self.limit.is_none() && self.line.is_none()) || batch.mutations.iter().all(adds_no_rows)
+        {
             return Ok(None);
         }
         let limit = self.limit.unwrap_or(usize::MAX);
@@ -173,10 +175,14 @@ fn press(tenants: &[Arc<TenantWork>], sizes: &[usize], under: usize) {
     }
 }
 
-fn removes(mutation: &Mutation) -> bool {
+fn adds_no_rows(mutation: &Mutation) -> bool {
     matches!(
         mutation,
-        Mutation::Delete { .. } | Mutation::DeleteWhere { .. } | Mutation::DropCollection(_)
+        Mutation::Delete { .. }
+            | Mutation::DeleteWhere { .. }
+            | Mutation::DropCollection(_)
+            | Mutation::CreateCollection(_)
+            | Mutation::AddProperty { .. }
     )
 }
 

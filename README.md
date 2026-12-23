@@ -499,7 +499,7 @@ No merge is begun whose build is reckoned not to fit under that line.
 
 Writes are held to memory too, and refused with 429 and a `retry-after`
 while there is no room (`vellev_writes_held_for_memory_total`). Deletes and
-collection drops are always taken:
+changes to collections, which add no rows, are always taken:
 
 - `VELLEV_UNFLUSHED_MB` bounds the rows not yet flushed, across all
   tenants; unset, it is an eighth of the cgroup's `memory.max`, and 0 is no
