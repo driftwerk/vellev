@@ -241,7 +241,7 @@ impl Stats {
     fn pass_took(&self, took: Duration) {
         let mut seen = self.seen.lock().expect("backup stats lock");
         seen.last_pass = Some(took);
-        seen.longest_backup = seen.longest_now.take();
+        seen.longest_backup = seen.longest_now;
     }
 
     fn ages_read(&self, ages: BackupAges) {
@@ -885,10 +885,13 @@ impl Inner {
             tiers => Retention::Tiers(tiers.to_vec()),
         };
         let pruning = backups.prune(&owner, retention, &*claim);
-        match claim.during(async { Ok(pruning.await?) }).await {
+        let pruned = claim.during(async { Ok(pruning.await?) }).await;
+        if pruned.is_err() {
+            self.backup_stats.failed(BackupStage::Prune);
+        }
+        match pruned {
             Ok(pruned) => tracing::info!(%tenant, backup = %backup.id, pruned, "backed up"),
             Err(NodeError::ClaimLost(_) | NodeError::Storage(StorageError::Unheld(_))) => {
-                self.backup_stats.failed(BackupStage::Prune);
                 tracing::warn!(
                     %tenant,
                     backup = %backup.id,
@@ -897,11 +900,9 @@ impl Inner {
                 )
             }
             Err(error @ NodeError::Storage(StorageError::UnusableRecords { .. })) => {
-                self.backup_stats.failed(BackupStage::Prune);
                 tracing::error!(%tenant, backup = %backup.id, %error, "backed up; pruning is refused")
             }
             Err(error) => {
-                self.backup_stats.failed(BackupStage::Prune);
                 tracing::warn!(%tenant, backup = %backup.id, %error, "backed up; pruning failed")
             }
         }
