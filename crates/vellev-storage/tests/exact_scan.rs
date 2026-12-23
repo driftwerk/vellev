@@ -16,10 +16,15 @@ fn row(object: u128, n: i64, vector: [f32; 2], tag: &str) -> Mutation {
     Mutation::Upsert {
         collection: name(NOTES),
         id: ObjectId(uuid::Uuid::from_u128(object)),
-        properties: json!({ "title": "row", "n": n, "tags": [tag] })
-            .as_object()
-            .unwrap()
-            .clone(),
+        // `score` is on two rows in three, and a number of two kinds.
+        properties: match object % 3 {
+            0 => json!({ "title": "row", "n": n, "tags": [tag] }),
+            1 => json!({ "title": "row", "n": n, "tags": [tag], "score": n as f64 * 0.5 }),
+            _ => json!({ "title": "row", "n": n, "tags": [tag], "score": (object % 11) as f64 }),
+        }
+        .as_object()
+        .unwrap()
+        .clone(),
         vector: Some(vector.to_vec()),
         only_if_version: None,
     }
@@ -295,14 +300,16 @@ async fn a_scan_of_what_is_not_there_or_does_not_fit_is_refused() {
     });
 }
 
-/// R6: what a writer waits for is one step, not a layer. A step is bounded
-/// by the bytes of vectors it is given, whatever the layer's size, so the
-/// longest step of a scan of a large layer is about the time of the least
-/// bytes that cover a row, times the bytes: measured here on the whole of
-/// a scan, and printed so that the figure the sampler chooses is read off
-/// a run (`cargo test -- --nocapture`).
+/// R6: what a writer waits for is one step, not a layer. A step looks at
+/// the rows its bytes cover, whatever the layer's size: so the most rows
+/// any step of a scan looks at is the budget's, and the steps number the
+/// layer's rows over that. These are asserted. The time of the longest
+/// step is measured and printed (`-- --nocapture`), for the figure the
+/// sampler chooses to be read off a run, and held to a bound only wide
+/// enough for a loaded runner: it is a smoke check that a step is not the
+/// layer, not a measurement.
 #[tokio::test]
-async fn a_step_holds_the_lock_for_the_time_of_its_bytes_not_of_the_layer() {
+async fn a_step_looks_at_the_rows_its_bytes_cover_whatever_the_size_of_the_layer() {
     let cluster = Cluster::new().await;
     let writer = cluster.writer().await;
     let dimensions: usize = 768;
@@ -313,8 +320,9 @@ async fn a_step_holds_the_lock_for_the_time_of_its_bytes_not_of_the_layer() {
         .await
         .unwrap();
     let mut random = Random(9);
+    let rows: u64 = 4_000;
     for batch in 0..4u128 {
-        let rows = (0..1_000u128)
+        let batch_rows = (0..1_000u128)
             .map(|n| Mutation::Upsert {
                 collection: name(NOTES),
                 id: ObjectId(uuid::Uuid::from_u128(batch * 1_000 + n)),
@@ -326,35 +334,41 @@ async fn a_step_holds_the_lock_for_the_time_of_its_bytes_not_of_the_layer() {
                 only_if_version: None,
             })
             .collect();
-        writer.commit(rows).await.unwrap();
+        writer.commit(batch_rows).await.unwrap();
     }
     writer.flush().await.unwrap();
     let query = random.vector(dimensions);
+    let budget = 256 * 1024;
+    let per_step = (budget / (dimensions * 4)) as u64;
     let mut longest = std::time::Duration::ZERO;
-    let mut steps = 0u32;
+    let mut most_rows = 0;
+    let mut steps = 0u64;
     let mut scan = writer
         .partition()
         .read(|state| state.exact_scan(&name(NOTES), &query, 10, None))
         .unwrap();
     loop {
+        let before = scan.examined();
         let began = std::time::Instant::now();
         let done = writer
             .partition()
-            .read(|state| state.exact_step(&mut scan, 256 * 1024));
+            .read(|state| state.exact_step(&mut scan, budget));
         longest = longest.max(began.elapsed());
+        most_rows = most_rows.max(scan.examined() - before);
         steps += 1;
         if done {
             break;
         }
     }
-    println!(
-        "{steps} steps of 256 KiB over 4,000 rows of 768 dimensions: the longest took {longest:?}"
-    );
-    assert!(steps >= 10, "{steps} steps: the bytes did not bound a step");
-    // A debug build on a loaded runner: far above what a step takes, far
-    // below what the whole layer would.
+    println!("{steps} steps of {budget} bytes over {rows} rows of {dimensions} dimensions: the longest took {longest:?}");
+    assert_eq!(most_rows, per_step, "a step looks at what its bytes cover");
     assert!(
-        longest < std::time::Duration::from_millis(100),
+        steps >= rows / per_step && steps <= rows / per_step + 3,
+        "{steps} steps of {per_step} rows over {rows}"
+    );
+    assert_eq!(scan.examined(), rows);
+    assert!(
+        longest < std::time::Duration::from_millis(250),
         "{longest:?}"
     );
 }
