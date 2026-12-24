@@ -14,6 +14,12 @@ use vellev_storage::{State, StoppedPlanned};
 
 use crate::{Inner, Lost, Node, Open, Tenant};
 
+/// The default [`HardLine::spares_used_within`]. A load of a tenant large
+/// enough to reach the line takes seconds, so one asked for this lately is
+/// likely to be asked for before memory let go of has stopped being needed:
+/// the one second a sweep spares a tenant is shorter than such a load.
+pub const SPARES_USED_WITHIN: Duration = Duration::from_secs(10);
+
 /// How many settles a stopped build still running holds the next stop back.
 const LEAVING_AT_MOST: u32 = 3;
 
@@ -45,6 +51,11 @@ pub struct HardLine {
     /// How long after a stop before the next, and how long a line not armed
     /// must be met without a break before it acts.
     pub settle: Duration,
+    /// A tenant used less than this ago has its merge stopped and is kept, as
+    /// one a request holds is (DW-1052): let go, it is asked for again at
+    /// once, and loading it back takes more memory than letting go has yet
+    /// given back. [`SPARES_USED_WITHIN`] unless a test says otherwise.
+    pub spares_used_within: Duration,
     pub anon: Arc<dyn AnonBytes>,
 }
 
@@ -277,6 +288,7 @@ mod tests {
             rise: 5,
             every: Duration::from_secs(1),
             settle: SETTLE,
+            spares_used_within: Duration::ZERO,
             anon: Arc::new(Unread),
         }
     }

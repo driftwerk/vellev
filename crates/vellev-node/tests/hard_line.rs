@@ -171,6 +171,7 @@ fn node_on(
             rise: 500,
             every: Duration::from_secs(1),
             settle,
+            spares_used_within: Duration::ZERO,
             anon: measure.clone(),
         }),
         ..Settings::new(NodeId::generate("node"))
@@ -632,6 +633,51 @@ async fn a_tenant_whose_building_lock_is_busy_is_kept_its_merge_stopped() {
     assert_eq!(segments(&kept), 1, "the tenant kept never merged");
 }
 
+/// A node whose line keeps a tenant used in the last minute, with one such
+/// tenant and its merge planned and held, and the memory over the line.
+async fn one_busy_tenant_at_the_line() -> (Node, Arc<Tenant>) {
+    let measure = Arc::new(Measure::default());
+    let node = node_with(HeldPuts::new(), &measure, Duration::from_secs(60), |settings| {
+        let line = settings.hard_line.as_mut().unwrap();
+        line.spares_used_within = Duration::from_secs(60);
+        line.writes_at = AT;
+    });
+    node.merge_builds().hold(Some(Holding::UntilLetGo));
+    four_flushes(&node, "busy").await;
+    until(30, "the merge never came to build", || {
+        node.merge_builds().held() == 1
+    })
+    .await;
+    // Asked for now, and held by nothing once dropped: as between two requests.
+    drop(node.tenant(&tenant("busy")).await.unwrap());
+    measure.says(OVER);
+    assert!(node.check_hard_line(), "nothing was stopped at the line");
+    let after = node.tenant(&tenant("busy")).await.unwrap();
+    (node, after)
+}
+
+/// DW-1052: let go at the line, a tenant in use is loaded straight back, which
+/// takes more than letting it go has given back by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_just_used_is_kept_at_the_line_and_not_loaded_again() {
+    let (node, _after) = one_busy_tenant_at_the_line().await;
+    assert_eq!(node.let_go().for_hard_line, 0, "a tenant in use was let go");
+    assert_eq!(open_tenants(&node), ["busy"]);
+}
+
+/// What holds such a node at its line with its tenant kept: the merge is
+/// stopped all the same, and writes are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_kept_at_the_line_has_its_merge_stopped_and_its_writes_refused() {
+    let (node, kept) = one_busy_tenant_at_the_line().await;
+    assert_eq!(line_stops(&node), 1);
+    let written = kept.write(vec![note(1)]).await;
+    assert!(
+        matches!(written, Err(NodeError::Full { .. })),
+        "a write over the line was answered {written:?}"
+    );
+}
+
 /// The node looks of its own accord once [`Node::sweeping`] is asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sweeping_node_watches_its_line() {
@@ -667,6 +713,7 @@ fn a_line_looked_at_without_a_pause_is_refused() {
         rise: 1,
         every: Duration::ZERO,
         settle: Duration::ZERO,
+        spares_used_within: Duration::ZERO,
         anon: measure,
     });
     assert!(settings.check().is_err());
