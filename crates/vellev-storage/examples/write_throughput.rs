@@ -65,17 +65,6 @@ struct SlowCoordinator {
 
 #[async_trait]
 impl Coordinator for SlowCoordinator {
-    async fn mark(
-        &self,
-    ) -> Result<Option<(u64, vellev_storage::coordinator::Era)>, CoordinatorError> {
-        self.inner.mark().await
-    }
-    async fn raise_mark(
-        &self,
-        at_least: u64,
-    ) -> Result<Option<(u64, vellev_storage::coordinator::Era)>, CoordinatorError> {
-        self.inner.raise_mark(at_least).await
-    }
     async fn register(&self, key: &PartitionKey) -> Result<(), CoordinatorError> {
         self.inner.register(key).await
     }

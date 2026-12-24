@@ -28,11 +28,12 @@ pub(crate) struct Draft<'a> {
 }
 
 /// What has been resolved so far: the catalog as it will be, the rows that
-/// will be written (`None` for a delete), the ops in order, and how many
+/// will be written, each as the place in the ops of the one that writes it
+/// (`None` for a delete), the ops in order, and how many
 /// ops there were after each batch.
 struct Pending {
     catalog: Catalog,
-    rows: HashMap<RowKey, Option<Object>>,
+    rows: HashMap<RowKey, Option<usize>>,
     ops: Vec<Op>,
     ends: Vec<usize>,
     texts: HashMap<usize, String>,
@@ -63,7 +64,7 @@ fn wanting_text(schema: &Collection, object: &Object) -> Option<String> {
 struct Batch<'a> {
     draft: &'a Draft<'a>,
     catalog: Catalog,
-    rows: HashMap<RowKey, Option<Object>>,
+    rows: HashMap<RowKey, Option<usize>>,
     ops: Vec<Op>,
     /// The text to embed for each op, by its place in `ops`, that writes
     /// an object of a collection not storing all it embeds, and wants a
@@ -96,13 +97,13 @@ impl<'a> Draft<'a> {
 
     /// Resolve one caller's batch. Either all of it joins the draft, or, on
     /// the first mutation that cannot be applied, none of it does.
-    pub fn batch(&mut self, mutations: Vec<Mutation>) -> Result<Vec<Outcome>> {
+    pub fn batch(&mut self, mutations: &[Mutation]) -> Result<Vec<Outcome>> {
         let outcomes = self.resolved(mutations);
         self.pending.ends.push(self.pending.ops.len());
         outcomes
     }
 
-    fn resolved(&mut self, mutations: Vec<Mutation>) -> Result<Vec<Outcome>> {
+    fn resolved(&mut self, mutations: &[Mutation]) -> Result<Vec<Outcome>> {
         // Each delete by filter sees what those before it deleted, so the
         // batch may delete as many as all of them may between them: no
         // more than one of them may alone, or the batch is one commit of
@@ -129,7 +130,7 @@ impl<'a> Draft<'a> {
             row_texts: HashMap::new(),
         };
         let outcomes = mutations
-            .into_iter()
+            .iter()
             .map(|m| batch.resolve(m))
             .collect::<Result<Vec<_>>>()?;
         let Batch {
@@ -142,6 +143,9 @@ impl<'a> Draft<'a> {
         } = batch;
         let before = self.pending.ops.len();
         self.pending.catalog = catalog;
+        let rows = rows
+            .into_iter()
+            .map(|(key, at)| (key, at));
         self.pending.rows.extend(rows);
         self.pending.ops.extend(ops);
         let texts = texts.into_iter().map(|(op, text)| (before + op, text));
@@ -296,14 +300,18 @@ fn too_many_deleted(message: String) -> StorageError {
 
 impl Batch<'_> {
     fn row(&self, key: RowKey) -> Option<Live<'_>> {
-        match self
-            .rows
-            .get(&key)
-            .or_else(|| self.draft.pending.rows.get(&key))
-        {
-            Some(pending) => pending.as_ref().map(|object| Live {
-                object,
-                vector: object.vector.as_deref(),
+        let own = self.rows.get(&key).map(|at| (at, &self.ops));
+        let pending = || {
+            let at = self.draft.pending.rows.get(&key);
+            at.map(|at| (at, &self.draft.pending.ops))
+        };
+        match own.or_else(pending) {
+            Some((at, ops)) => at.map(|at| {
+                let object = written(ops, at);
+                Live {
+                    object,
+                    vector: object.vector.as_deref(),
+                }
             }),
             None => self.draft.state.row(key.0, key.1),
         }
@@ -428,7 +436,7 @@ impl Batch<'_> {
         if let Some(text) = text {
             self.texts.insert(self.ops.len(), text);
         }
-        self.rows.insert(key, Some(next.clone()));
+        self.rows.insert(key, Some(self.ops.len()));
         self.ops.push(Op::Upsert {
             collection,
             object: next,
@@ -436,7 +444,7 @@ impl Batch<'_> {
         Outcome::Applied
     }
 
-    fn resolve(&mut self, mutation: Mutation) -> Result<Outcome> {
+    fn resolve(&mut self, mutation: &Mutation) -> Result<Outcome> {
         match mutation {
             Mutation::CreateCollection(schema) => {
                 let format = self.draft.format;
@@ -456,7 +464,7 @@ impl Batch<'_> {
                         schema.name
                     )));
                 }
-                let op = self.catalog.create_collection(schema)?;
+                let op = self.catalog.create_collection(schema.clone())?;
                 Ok(op.map_or(Outcome::Unchanged, |op| {
                     self.ops.push(op);
                     Outcome::Applied
@@ -466,14 +474,14 @@ impl Batch<'_> {
                 collection,
                 property,
             } => {
-                let op = self.catalog.add_property(&collection, property)?;
+                let op = self.catalog.add_property(collection, property.clone())?;
                 Ok(op.map_or(Outcome::Unchanged, |op| {
                     self.ops.push(op);
                     Outcome::Applied
                 }))
             }
             Mutation::DropCollection(collection) => {
-                let op = self.catalog.drop_collection(&collection)?;
+                let op = self.catalog.drop_collection(collection)?;
                 self.ops.push(op);
                 Ok(Outcome::Applied)
             }
@@ -484,10 +492,10 @@ impl Batch<'_> {
                 vector,
                 only_if_version,
             } => {
-                let (cid, schema) = self.collection(&collection)?;
-                self.at_version(&collection, (cid, id), only_if_version)?;
+                let (cid, schema) = self.collection(collection)?;
+                self.at_version(collection, (cid, *id), *only_if_version)?;
                 let supplied = vector.is_some();
-                let object = Object::from_json(&schema, id, &properties, vector)?;
+                let object = Object::from_json(&schema, *id, properties, vector.clone())?;
                 Ok(self.write(cid, &schema, object, supplied, true))
             }
             Mutation::Insert {
@@ -496,12 +504,15 @@ impl Batch<'_> {
                 properties,
                 vector,
             } => {
-                let (cid, schema) = self.collection(&collection)?;
-                if self.row((cid, id)).is_some() {
-                    return Err(StorageError::ObjectExists { collection, id });
+                let (cid, schema) = self.collection(collection)?;
+                if self.row((cid, *id)).is_some() {
+                    return Err(StorageError::ObjectExists {
+                        collection: collection.clone(),
+                        id: *id,
+                    });
                 }
                 let supplied = vector.is_some();
-                let object = Object::from_json(&schema, id, &properties, vector)?;
+                let object = Object::from_json(&schema, *id, properties, vector.clone())?;
                 Ok(self.write(cid, &schema, object, supplied, true))
             }
             Mutation::Patch {
@@ -512,25 +523,25 @@ impl Batch<'_> {
                 only_if,
                 only_if_version,
             } => {
-                let (cid, schema) = self.collection(&collection)?;
-                let stored = self.stored(&collection, (cid, id))?;
+                let (cid, schema) = self.collection(collection)?;
+                let stored = self.stored(collection, (cid, *id))?;
                 if let Some(Condition { property, equals }) = only_if {
-                    let expected = Value::typed(&schema, &property, &equals)?;
-                    if stored.properties.get(&property) != expected.as_ref() {
+                    let expected = Value::typed(&schema, property, equals)?;
+                    if stored.properties.get(property) != expected.as_ref() {
                         return Err(StorageError::ConditionFailed {
-                            collection,
-                            id,
-                            property,
+                            collection: collection.clone(),
+                            id: *id,
+                            property: property.clone(),
                             stored: stored.version(),
                         });
                     }
                 }
-                self.at_version(&collection, (cid, id), only_if_version)?;
+                self.at_version(collection, (cid, *id), *only_if_version)?;
                 let supplied = vector.is_some();
                 if !supplied {
                     unseen(&schema, properties.keys())?;
                 }
-                let patched = stored.patched(&schema, &properties, vector)?;
+                let patched = stored.patched(&schema, properties, vector.clone())?;
                 Ok(self.write(cid, &schema, patched, supplied, false))
             }
             Mutation::Increment {
@@ -539,11 +550,11 @@ impl Batch<'_> {
                 property,
                 by,
             } => {
-                let (cid, schema) = self.collection(&collection)?;
-                let mut object = self.stored(&collection, (cid, id))?;
-                let value = incremented(&schema, &object, &property, by)?;
-                if by != 0.0 {
-                    object.properties.insert(property, value.clone());
+                let (cid, schema) = self.collection(collection)?;
+                let mut object = self.stored(collection, (cid, *id))?;
+                let value = incremented(&schema, &object, property, *by)?;
+                if *by != 0.0 {
+                    object.properties.insert(property.clone(), value.clone());
                     self.write(cid, &schema, object, false, false);
                 }
                 Ok(Outcome::Value(value))
@@ -555,15 +566,16 @@ impl Batch<'_> {
                 values,
                 unique,
             } => {
-                let (cid, schema) = self.collection(&collection)?;
-                unseen(&schema, std::iter::once(&property))?;
-                let mut object = self.stored(&collection, (cid, id))?;
-                let Some(appended) = appended(&schema, &object, &property, values, unique)? else {
+                let (cid, schema) = self.collection(collection)?;
+                unseen(&schema, std::iter::once(property))?;
+                let mut object = self.stored(collection, (cid, *id))?;
+                let Some(appended) = appended(&schema, &object, property, values.clone(), *unique)?
+                else {
                     return Ok(Outcome::Unchanged);
                 };
                 object
                     .properties
-                    .insert(property, Value::TextArray(appended));
+                    .insert(property.clone(), Value::TextArray(appended));
                 Ok(self.write(cid, &schema, object, false, false))
             }
             Mutation::Delete {
@@ -571,12 +583,12 @@ impl Batch<'_> {
                 id,
                 only_if_version,
             } => {
-                let (cid, _) = self.collection(&collection)?;
-                self.at_version(&collection, (cid, id), only_if_version)?;
-                if self.row((cid, id)).is_none() {
+                let (cid, _) = self.collection(collection)?;
+                self.at_version(collection, (cid, *id), *only_if_version)?;
+                if self.row((cid, *id)).is_none() {
                     return Ok(Outcome::Unchanged);
                 }
-                self.delete(cid, id);
+                self.delete(cid, *id);
                 Ok(Outcome::Applied)
             }
             Mutation::DeleteWhere {
@@ -584,7 +596,7 @@ impl Batch<'_> {
                 filter,
                 limit,
             } => {
-                let (cid, schema) = self.collection(&collection)?;
+                let (cid, schema) = self.collection(collection)?;
                 let predicate = filter.compile(&schema)?;
                 if predicate.is_unconditional() {
                     return Err(invalid(format!(
@@ -594,7 +606,7 @@ impl Batch<'_> {
                 // Only a limit past the most is told the most: one of
                 // none is not helped by it.
                 let out_of_range = format!("a delete takes a limit of 1 to {DELETED_AT_MOST}");
-                match limit {
+                match *limit {
                     Some(0) => return Err(invalid(out_of_range)),
                     Some(limit) if limit > DELETED_AT_MOST => {
                         return Err(too_many_deleted(out_of_range))
@@ -645,18 +657,29 @@ impl Batch<'_> {
             .matching(collection, predicate)
             .map(|found| found.id())
             .filter(|id| !overlaid(*id));
-        let written = pending
+        let earlier = pending
             .iter()
             .filter(|(key, _)| !self.rows.contains_key(key))
-            .chain(&self.rows)
-            .filter(|((c, _), _)| *c == collection)
-            .filter_map(|(_, row)| row.as_ref())
+            .map(|row| (row, &self.draft.pending.ops));
+        let own = self.rows.iter().map(|row| (row, &self.ops));
+        let written = earlier
+            .chain(own)
+            .filter(|(((c, _), _), _)| *c == collection)
+            .filter_map(|((_, at), ops)| at.map(|at| written(ops, at)))
             .filter(|object| predicate.matches(object))
             .map(|object| object.id);
         let mut found = stored.chain(written);
         let passing: BTreeSet<ObjectId> = found.by_ref().take(most).collect();
         let more = found.next().is_some();
         (passing, more)
+    }
+}
+
+/// The object the op at `at` writes: rows are kept as the places of those.
+fn written(ops: &[Op], at: usize) -> &Object {
+    match &ops[at] {
+        Op::Upsert { object, .. } => object,
+        _ => unreachable!("a row's place is that of the op that writes it"),
     }
 }
 

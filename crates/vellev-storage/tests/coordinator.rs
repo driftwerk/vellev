@@ -3903,9 +3903,6 @@ conformance! {
     unshipped_partitions_are_given_in_turn_by_key,
     forget_history_keeps_every_row_from_the_floor_shipping_needs,
     what_forget_history_keeps_for_shipping_lets_the_floor_rise_with_what_is_shipped,
-    the_mark_is_raised_only_from_at_or_above_what_is_asked,
-    marks_raised_at_once_are_distinct_and_rising,
-    a_lease_of_another_holder_at_the_same_generation_is_fenced,
 }
 
 /// The test database's connection options.
@@ -4531,8 +4528,8 @@ async fn postgres_the_cleaned_record_rolls_forward_over_the_release_before() {
     // later release added.
     sqlx::raw_sql(
         "ALTER TABLE vellev.partitions DROP COLUMN restores;
-         ALTER TABLE vellev.cluster DROP COLUMN era, DROP COLUMN mark;
-         DELETE FROM vellev.schema_version WHERE version IN (13, 14);
+         ALTER TABLE vellev.cluster DROP COLUMN era;
+         DELETE FROM vellev.schema_version WHERE version = 13;
          DROP TABLE vellev.shipping;
          ALTER TABLE vellev.partitions
              DROP CONSTRAINT ship_held,
@@ -5611,8 +5608,8 @@ async fn postgres_shipping_rolls_forward_over_the_release_before() {
     // As the release before left it: no shipping anywhere.
     sqlx::raw_sql(
         "ALTER TABLE vellev.partitions DROP COLUMN restores;
-         ALTER TABLE vellev.cluster DROP COLUMN era, DROP COLUMN mark;
-         DELETE FROM vellev.schema_version WHERE version IN (13, 14);
+         ALTER TABLE vellev.cluster DROP COLUMN era;
+         DELETE FROM vellev.schema_version WHERE version = 13;
          DROP TABLE vellev.shipping;
          ALTER TABLE vellev.partitions
              DROP CONSTRAINT ship_held,
@@ -5834,8 +5831,8 @@ async fn postgres_tenants_there_before_lineages_are_each_given_one() {
     // later release added.
     sqlx::raw_sql(
         "ALTER TABLE vellev.partitions DROP COLUMN restores;
-         ALTER TABLE vellev.cluster DROP COLUMN era, DROP COLUMN mark;
-         DELETE FROM vellev.schema_version WHERE version IN (13, 14);
+         ALTER TABLE vellev.cluster DROP COLUMN era;
+         DELETE FROM vellev.schema_version WHERE version = 13;
          DROP TABLE vellev.shipping;
          ALTER TABLE vellev.partitions
              DROP CONSTRAINT ship_held,
@@ -6808,239 +6805,4 @@ async fn renewing_the_era_of_postgres_changes_every_epoch_and_nothing_else() {
     assert_eq!(after.log_position, before.log_position);
     let theirs = pg.coordinator.committed(&other).await.unwrap().unwrap();
     assert_eq!(theirs.epoch.era, renewed, "every partition, one era");
-}
-
-async fn the_mark_of(c: &dyn Coordinator) -> (u64, Era) {
-    c.mark().await.unwrap().expect("a database with a mark")
-}
-
-/// DW-997: a database whose mark is below what the store holds is behind,
-/// and raising changes nothing and says so.
-async fn the_mark_is_raised_only_from_at_or_above_what_is_asked(h: &dyn Harness) {
-    let c = h.coordinator();
-    let (start, era) = the_mark_of(c).await;
-    assert_eq!(start, 0);
-    assert_eq!(c.raise_mark(0).await.unwrap(), Some((1, era)));
-    assert_eq!(c.raise_mark(1).await.unwrap(), Some((2, era)), "at it");
-    assert_eq!(c.raise_mark(1).await.unwrap(), Some((3, era)), "past it");
-    for behind in [4, u64::MAX] {
-        assert_eq!(c.raise_mark(behind).await.unwrap(), None, "{behind}");
-    }
-    assert_eq!(the_mark_of(c).await, (3, era), "nothing was changed");
-}
-
-async fn marks_raised_at_once_are_distinct_and_rising(h: &dyn Harness) {
-    let c = h.coordinator();
-    let mut marks: Vec<u64> = join_all((0..16).map(|_| c.raise_mark(0)))
-        .await
-        .into_iter()
-        .map(|raised| raised.unwrap().expect("not behind").0)
-        .collect();
-    marks.sort_unstable();
-    assert_eq!(marks, (1..=16).collect::<Vec<u64>>());
-}
-
-/// DW-997: a database restored to an earlier time gives a generation out
-/// again, so the generation alone does not say whose lease a row is.
-async fn a_lease_of_another_holder_at_the_same_generation_is_fenced(h: &dyn Harness) {
-    let c = h.coordinator();
-    let key = registered(h).await;
-    let (held, _) = lease(h, &key, &node("a")).await;
-    c.commit(&held, commit(1, "m1")).await.unwrap();
-    record(c, &held, 1).await.unwrap();
-    let other = Lease {
-        holder: node("b"),
-        ..held.clone()
-    };
-    let fenced = |error: CoordinatorError| {
-        assert!(
-            matches!(error, CoordinatorError::Fenced { .. }),
-            "{error:?}"
-        )
-    };
-    let before = c.committed(&key).await.unwrap();
-
-    c.release(&other).await.unwrap();
-    assert!(held_by(h, &key, &held.holder).await, "not released");
-    fenced(c.renew(&other, TTL).await.unwrap_err());
-    fenced(c.commit(&other, commit(2, "m2")).await.unwrap_err());
-    // A commit made already, one that does not follow, and one that says it
-    // adopts are each the lease's to be told of first.
-    fenced(c.commit(&other, commit(1, "m1")).await.unwrap_err());
-    fenced(c.commit(&other, commit(1, "x1")).await.unwrap_err());
-    let adopting = Commit {
-        adopting: Some(Lineage(uuid::Uuid::new_v4())),
-        ..restoring_commit(2, "m2")
-    };
-    fenced(c.commit(&other, adopting).await.unwrap_err());
-    // Raising what is recorded, and asking for what already is.
-    for position in [2, 1] {
-        fenced(record(c, &other, position).await.unwrap_err());
-    }
-    assert_eq!(c.committed(&key).await.unwrap(), before);
-    assert_eq!(c.cleaned(&key).await.unwrap(), Some(cleaned_at(1)));
-
-    let held = c.renew(&held, TTL).await.unwrap();
-    c.commit(&held, commit(2, "m2")).await.unwrap();
-    c.release(&held).await.unwrap();
-    assert!(!held_by(h, &key, &held.holder).await);
-}
-
-/// The same on rows that really gave their generation out twice.
-#[tokio::test]
-async fn postgres_a_generation_given_out_again_fences_the_lease_that_had_it_first() {
-    let Some(pg) = Pg::connect().await else {
-        return;
-    };
-    let c = &pg.coordinator;
-    let key = registered(&pg).await;
-    let (first, _) = lease(&pg, &key, &node("a")).await;
-    // As a restore leaves it: the sequence back before that lease.
-    sqlx::query("SELECT setval('vellev.generations', $1, false)")
-        .bind(i64::try_from(first.generation.0).unwrap())
-        .execute(&pg.pool)
-        .await
-        .unwrap();
-    pg.pass(&key, TTL * 2).await;
-    let (second, _) = lease(&pg, &key, &node("b")).await;
-    assert_eq!(second.generation, first.generation);
-
-    c.release(&first).await.unwrap();
-    for refused in [
-        c.renew(&first, TTL).await.map(drop),
-        c.commit(&first, commit(1, "m1")).await.map(drop),
-        record(c, &first, 1).await.map(drop),
-    ] {
-        assert!(
-            matches!(refused, Err(CoordinatorError::Fenced { .. })),
-            "{refused:?}"
-        );
-    }
-    assert!(held_by(&pg, &key, &second.holder).await);
-    c.commit(&second, commit(1, "m2")).await.unwrap();
-}
-
-#[tokio::test]
-async fn a_bounded_coordinator_marks_as_the_one_it_wraps() {
-    let inner = Arc::new(MemoryCoordinator::default());
-    let bounded = Bounded::new(inner.clone(), Duration::from_secs(10));
-    let raised = bounded.raise_mark(0).await.unwrap();
-    assert_eq!(raised.map(|(mark, _)| mark), Some(1));
-    assert_eq!(bounded.mark().await.unwrap(), raised);
-    assert_eq!(inner.mark().await.unwrap(), raised);
-}
-
-/// DW-997: a renewal puts the mark past every value reached before it,
-/// by rounds or by a renewal, even with the clock standing still.
-#[tokio::test]
-async fn renewing_the_era_puts_the_mark_past_every_earlier_one() {
-    let memory = Memory::new();
-    let c = &memory.coordinator;
-    for _ in 0..3 {
-        c.raise_mark(0).await.unwrap();
-    }
-    let now = vellev_storage::coordinator::Clock::now(memory.clock.as_ref());
-    let clock = u64::try_from(now.timestamp_millis()).unwrap();
-    let era = c.renew_era();
-    assert_eq!(the_mark_of(c).await, (clock + 1, era));
-    let era = c.renew_era();
-    assert_eq!(the_mark_of(c).await, (clock + 2, era));
-}
-
-#[tokio::test]
-async fn renewing_the_era_of_postgres_puts_the_mark_past_every_earlier_one() {
-    let Some(pg) = Pg::connect().await else {
-        return;
-    };
-    let c = &pg.coordinator;
-    for _ in 0..3 {
-        c.raise_mark(0).await.unwrap();
-    }
-    let millis = || u64::try_from(Utc::now().timestamp_millis()).unwrap();
-    let database_millis = || async {
-        let millis: i64 =
-            sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint")
-                .fetch_one(&pg.pool)
-                .await
-                .unwrap();
-        u64::try_from(millis).unwrap()
-    };
-    let from = database_millis().await;
-    c.renew_era().await.unwrap();
-    let (first, _) = the_mark_of(c).await;
-    assert!(first > from && first <= database_millis().await + 1);
-    // One already far ahead, as a fast clock leaves it, is passed too.
-    let ahead = millis() * 2;
-    sqlx::query("UPDATE vellev.cluster SET mark = $1")
-        .bind(i64::try_from(ahead).unwrap())
-        .execute(&pg.pool)
-        .await
-        .unwrap();
-    c.renew_era().await.unwrap();
-    assert_eq!(the_mark_of(c).await.0, ahead + 1);
-}
-
-/// DW-997: the renewal of the release before changes the era and not the
-/// mark, so a database that is behind stays behind until this one's.
-#[tokio::test]
-async fn postgres_the_renewal_of_the_release_before_leaves_a_database_behind() {
-    let Some(pg) = Pg::connect().await else {
-        return;
-    };
-    let c = &pg.coordinator;
-    let stored = 40;
-    sqlx::query("UPDATE vellev.cluster SET era = gen_random_uuid()")
-        .execute(&pg.pool)
-        .await
-        .unwrap();
-    assert_eq!(c.raise_mark(stored).await.unwrap(), None);
-    c.renew_era().await.unwrap();
-    assert!(c.raise_mark(stored).await.unwrap().is_some());
-}
-
-/// DW-997: a database from before the mark, left under a running node, is
-/// behind rather than failing.
-#[tokio::test]
-async fn postgres_a_database_without_the_mark_is_behind() {
-    let Some(pg) = Pg::connect().await else {
-        return;
-    };
-    let c = &pg.coordinator;
-    // Each statement is prepared on the connection before what it names goes.
-    c.raise_mark(0).await.unwrap();
-    the_mark_of(c).await;
-    for dropped in [
-        "ALTER TABLE vellev.cluster DROP COLUMN mark",
-        "DROP TABLE vellev.cluster",
-    ] {
-        sqlx::query(dropped).execute(&pg.pool).await.unwrap();
-        for _ in 0..HARNESS {
-            assert_eq!(c.mark().await.unwrap(), None, "{dropped}");
-            assert_eq!(c.raise_mark(0).await.unwrap(), None, "{dropped}");
-        }
-    }
-}
-
-/// DW-997's migration, rolled forward over a database with data: the mark
-/// begins at nothing, and what was committed stays.
-#[tokio::test]
-async fn postgres_the_mark_rolls_forward_over_the_release_before() {
-    let Some(pg) = Pg::connect_beside(HARNESS).await else {
-        return;
-    };
-    let key = registered(&pg).await;
-    committed_heads(&pg, &key, &[(1, "m1")]).await;
-    let before = pg.coordinator.committed(&key).await.unwrap();
-    sqlx::raw_sql(
-        "ALTER TABLE vellev.cluster DROP COLUMN mark;
-         DELETE FROM vellev.schema_version WHERE version = 14;",
-    )
-    .execute(&pg.pool)
-    .await
-    .unwrap();
-    let migrated = PostgresCoordinator::with_pool(pool(pg.options(), HARNESS).await)
-        .await
-        .unwrap();
-    assert_eq!(the_mark_of(&migrated).await.0, 0);
-    assert_eq!(migrated.committed(&key).await.unwrap(), before);
 }

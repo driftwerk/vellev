@@ -137,16 +137,6 @@ impl Row {
         }
     }
 
-    /// Whether the row is `lease`'s still: at its generation and held by its
-    /// holder, as Postgres matches both (DW-997).
-    fn held_by(&self, lease: &Lease) -> bool {
-        self.generation == lease.generation
-            && self
-                .lease
-                .as_ref()
-                .is_some_and(|(holder, _)| *holder == lease.holder)
-    }
-
     /// Whether the partition has ever committed anything.
     fn has_committed(&self) -> bool {
         self.manifest.is_some() || self.log_position != LogPosition(0)
@@ -176,7 +166,6 @@ struct Purge {
 pub struct MemoryCoordinator {
     cluster: ClusterId,
     era: Arc<Mutex<Era>>,
-    mark: Mutex<u64>,
     clock: Arc<dyn Clock>,
     generations: AtomicU64,
     rows: Mutex<HashMap<PartitionKey, Row>>,
@@ -204,7 +193,6 @@ impl MemoryCoordinator {
         Self {
             cluster: ClusterId(Uuid::new_v4()),
             era: Arc::new(Mutex::new(Era(Uuid::new_v4()))),
-            mark: Mutex::new(0),
             clock,
             generations: AtomicU64::new(0),
             rows: Mutex::new(HashMap::new()),
@@ -218,9 +206,6 @@ impl MemoryCoordinator {
     /// Give the coordinator a new era: see `PostgresCoordinator::renew_era`.
     pub fn renew_era(&self) -> Era {
         let era = Era(Uuid::new_v4());
-        let mut mark = self.mark.lock().expect("mark lock");
-        let now = u64::try_from(self.now().timestamp_millis()).unwrap_or(0);
-        *mark = (*mark).max(now) + 1;
         *self.era.lock().expect("era lock") = era;
         era
     }
@@ -254,7 +239,7 @@ impl MemoryCoordinator {
         f: impl FnOnce(&mut Row, DateTime<Utc>) -> Result<T>,
     ) -> Result<T> {
         self.with_row(&lease.key, |row, now| {
-            if row.held_by(lease) {
+            if row.generation == lease.generation {
                 f(row, now)
             } else {
                 Err(lease.fenced_by(row.generation))
@@ -302,20 +287,6 @@ fn shipper_run<'a>(
 
 #[async_trait]
 impl Coordinator for MemoryCoordinator {
-    async fn mark(&self) -> Result<Option<(u64, Era)>> {
-        let mark = self.mark.lock().expect("mark lock");
-        Ok(Some((*mark, *self.era.lock().expect("era lock"))))
-    }
-
-    async fn raise_mark(&self, at_least: u64) -> Result<Option<(u64, Era)>> {
-        let mut mark = self.mark.lock().expect("mark lock");
-        if *mark < at_least {
-            return Ok(None);
-        }
-        *mark += 1;
-        Ok(Some((*mark, *self.era.lock().expect("era lock"))))
-    }
-
     async fn cluster(&self) -> Result<ClusterId> {
         Ok(self.cluster)
     }
@@ -503,7 +474,10 @@ impl Coordinator for MemoryCoordinator {
 
     async fn release(&self, lease: &Lease) -> Result<()> {
         let mut rows = self.rows.lock().expect("coordinator lock");
-        if let Some(row) = rows.get_mut(&lease.key).filter(|row| row.held_by(lease)) {
+        if let Some(row) = rows
+            .get_mut(&lease.key)
+            .filter(|row| row.generation == lease.generation)
+        {
             row.generation = self.next_generation();
             row.lease = None;
         }
@@ -522,7 +496,7 @@ impl Coordinator for MemoryCoordinator {
         let row = rows
             .get_mut(&lease.key)
             .ok_or_else(|| CoordinatorError::UnknownPartition(lease.key.clone()))?;
-        if !row.held_by(lease) {
+        if row.generation != lease.generation {
             return Err(lease.fenced_by(row.generation));
         }
         let follows = commit

@@ -1,5 +1,5 @@
-# Scratch: never merged. The cleaner test on main's code.
-name: DW-1052 cleaner red
+# Scratch: never merged. The cross-batch test with the row offset dropped: it must fail.
+name: DW-1052 offset dropped
 on:
   push:
     branches: [dw-1052-pins]
@@ -11,4 +11,4 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - run: cargo test --locked -p vellev-storage --test flush_memory a_clean_does_not_hold -- --nocapture
+      - run: cargo test --locked -p vellev-storage --test embedding a_later_request_of_a_commit -- --nocapture

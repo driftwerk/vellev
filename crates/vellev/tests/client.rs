@@ -869,15 +869,6 @@ mod releasing {
 
     #[async_trait]
     impl Coordinator for Releasing {
-        async fn mark(&self) -> Result<Option<(u64, vellev_storage::coordinator::Era)>> {
-            self.inner.mark().await
-        }
-        async fn raise_mark(
-            &self,
-            at_least: u64,
-        ) -> Result<Option<(u64, vellev_storage::coordinator::Era)>> {
-            self.inner.raise_mark(at_least).await
-        }
         async fn register(&self, key: &PartitionKey) -> Result<()> {
             self.inner.register(key).await
         }

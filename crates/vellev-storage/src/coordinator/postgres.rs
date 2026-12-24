@@ -35,7 +35,6 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (11, include_str!("../../migrations/0011_cleaned.sql")),
     (12, include_str!("../../migrations/0012_shipping.sql")),
     (13, include_str!("../../migrations/0013_restore_epoch.sql")),
-    (14, include_str!("../../migrations/0014_database_mark.sql")),
 ];
 
 /// The lock shipping's hold on a partition takes, and `forget_history`
@@ -157,19 +156,11 @@ impl PostgresCoordinator {
     /// Give the coordinator a new era, which nothing it has said carries:
     /// to be run once the database is restored from a backup of itself,
     /// before any node serves from it, and every node restarted.
-    ///
-    /// The mark is put past the database clock's milliseconds, and so past
-    /// every mark an earlier history of this database reached, without the
-    /// store being asked: rounds raise it far slower than one a millisecond.
     pub async fn renew_era(&self) -> Result<Era> {
-        let era: Uuid = sqlx::query_scalar(
-            "UPDATE vellev.cluster
-             SET era = gen_random_uuid(),
-                 mark = greatest(mark, (extract(epoch FROM clock_timestamp()) * 1000)::bigint) + 1
-             RETURNING era",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+        let era: Uuid =
+            sqlx::query_scalar("UPDATE vellev.cluster SET era = gen_random_uuid() RETURNING era")
+                .fetch_one(&self.pool)
+                .await?;
         Ok(Era(era))
     }
 
@@ -216,8 +207,7 @@ impl PostgresCoordinator {
         let mut transaction = self.pool.begin().await?;
         lock_tenant(&mut transaction, tenant).await?;
         let row: Option<Held> = sqlx::query_as(
-            "SELECT generation, lease_holder, adopting, lineage, log_position, manifest
-             FROM vellev.partitions
+            "SELECT generation, adopting, lineage, log_position, manifest FROM vellev.partitions
              WHERE tenant = $1 AND partition = $2 FOR UPDATE",
         )
         .bind(tenant.as_str())
@@ -226,7 +216,6 @@ impl PostgresCoordinator {
         .await?;
         let Some(Held {
             generation,
-            lease_holder,
             adopting,
             lineage,
             log_position: position,
@@ -238,9 +227,7 @@ impl PostgresCoordinator {
         // A lease moved on is told so, whatever its commit says of
         // adopting and whatever is noted: the answer is the lease's, to be
         // tried again by whoever holds the partition now.
-        if generation != bigint(lease.generation.0)?
-            || lease_holder.as_deref() != Some(lease.holder.as_str())
-        {
+        if generation != bigint(lease.generation.0)? {
             return Ok(None);
         }
         // Nor is a commit that neither follows what is committed nor
@@ -338,7 +325,7 @@ impl PostgresCoordinator {
     /// partition not registered.
     async fn cleaned_row(&self, key: &PartitionKey) -> Result<Option<CleanedRow>> {
         Ok(sqlx::query_as(
-            "SELECT generation, lease_holder, cleaned_below, cleaned_position, ship_cap
+            "SELECT generation, cleaned_below, cleaned_position, ship_cap
              FROM vellev.partitions WHERE tenant = $1 AND partition = $2",
         )
         .bind(key.tenant.as_str())
@@ -417,42 +404,13 @@ impl PostgresCoordinator {
     }
 
     /// Why a fenced statement on `lease` changed no row. `Ok` means the
-    /// generation is still current and the holder's, so the statement failed
-    /// on another clause.
+    /// generation is still current, so the statement failed on another clause.
     async fn refusal(&self, lease: &Lease) -> Result<Snapshot> {
         match self.row(&lease.key).await? {
             None => Err(CoordinatorError::UnknownPartition(lease.key.clone())),
-            Some(row) if !held_by(lease, row.generation, row.lease_holder.as_deref()) => {
-                Err(lease.fenced_by(row.generation))
-            }
+            Some(row) if row.generation != lease.generation => Err(lease.fenced_by(row.generation)),
             Some(row) => Ok(row),
         }
-    }
-}
-
-/// Whether a row at `generation`, held by `holder`, is `lease`'s still. The
-/// generation alone does not say so in a database restored to an earlier
-/// time, which gives generations out again (DW-997).
-fn held_by(lease: &Lease, generation: Generation, holder: Option<&str>) -> bool {
-    generation == lease.generation && holder == Some(lease.holder.as_str())
-}
-
-/// A statement on the mark, `None` if it found no row, or no mark to read:
-/// a database from before the column, or before the table.
-fn marked(row: sqlx::Result<Option<(i64, Uuid)>>) -> Result<Option<(u64, Era)>> {
-    let missing = |error: &sqlx::Error| {
-        let code = error.as_database_error().and_then(|error| error.code());
-        // undefined_column, undefined_table
-        matches!(code.as_deref(), Some("42703" | "42P01"))
-    };
-    match row {
-        Ok(Some((mark, era))) => {
-            let mark = u64::try_from(mark).map_err(|error| invariant(error.to_string()))?;
-            Ok(Some((mark, Era(era))))
-        }
-        Ok(None) => Ok(None),
-        Err(error) if missing(&error) => Ok(None),
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -472,8 +430,7 @@ fn committing<'q>(
         .bind(restore.map(|restore| restore.from_at))
         .bind(restore.map(|restore| restore.asked.to_vec()))
         .bind(after.map(|after| bigint(after.position.0)).transpose()?)
-        .bind(after.and_then(|after| after.head.as_ref().map(|head| head.0.as_str())))
-        .bind(lease.holder.as_str()))
+        .bind(after.and_then(|after| after.head.as_ref().map(|head| head.0.as_str()))))
 }
 
 /// Whether `tenant` has any key.
@@ -705,7 +662,6 @@ impl RemovedRow {
 #[derive(FromRow)]
 struct Held {
     generation: i64,
-    lease_holder: Option<String>,
     adopting: Option<String>,
     lineage: Uuid,
     log_position: i64,
@@ -720,7 +676,7 @@ struct Adopting {
     adoption: Adoption,
 }
 
-/// A commit, as one statement: fenced by the lease's generation and holder, and
+/// A commit, as one statement: fenced by the lease's generation, and
 /// advancing the partition or repeating what is committed. `$guard` is
 /// what more the row must satisfy.
 ///
@@ -739,7 +695,7 @@ macro_rules! commit {
                  SET log_position = $4, manifest = $5,
                      restores = restores
                          + CASE WHEN $6::uuid IS NOT NULL AND log_position < $4 THEN 1 ELSE 0 END
-                 WHERE tenant = $1 AND partition = $2 AND generation = $3 AND lease_holder = $12
+                 WHERE tenant = $1 AND partition = $2 AND generation = $3
                    AND ((log_position < $4
                          AND ($10::bigint IS NULL
                               OR (log_position = $10 AND manifest IS NOT DISTINCT FROM $11)))
@@ -820,7 +776,6 @@ impl Snapshot {
 /// keeps it, with the row's generation.
 #[derive(FromRow)]
 struct CleanedRow {
-    lease_holder: Option<String>,
     #[sqlx(try_from = "i64")]
     generation: Generation,
     cleaned_below: Option<String>,
@@ -1033,29 +988,6 @@ impl From<sqlx::Error> for CoordinatorError {
 
 #[async_trait]
 impl Coordinator for PostgresCoordinator {
-    async fn mark(&self) -> Result<Option<(u64, Era)>> {
-        marked(
-            sqlx::query_as("SELECT mark, era FROM vellev.cluster")
-                .fetch_optional(&self.pool)
-                .await,
-        )
-    }
-
-    async fn raise_mark(&self, at_least: u64) -> Result<Option<(u64, Era)>> {
-        // No mark reaches past what the column holds.
-        let Ok(at_least) = i64::try_from(at_least) else {
-            return Ok(None);
-        };
-        marked(
-            sqlx::query_as(
-                "UPDATE vellev.cluster SET mark = mark + 1 WHERE mark >= $1 RETURNING mark, era",
-            )
-            .bind(at_least)
-            .fetch_optional(&self.pool)
-            .await,
-        )
-    }
-
     async fn cluster(&self) -> Result<ClusterId> {
         let id: Uuid = sqlx::query_scalar("SELECT id FROM vellev.cluster")
             .fetch_one(&self.pool)
@@ -1259,14 +1191,13 @@ impl Coordinator for PostgresCoordinator {
         let expires_at: Option<DateTime<Utc>> = sqlx::query_scalar(
             "UPDATE vellev.partitions
              SET lease_expires_at = now() + make_interval(secs => $4)
-             WHERE tenant = $1 AND partition = $2 AND generation = $3 AND lease_holder = $5
+             WHERE tenant = $1 AND partition = $2 AND generation = $3
              RETURNING lease_expires_at",
         )
         .bind(lease.key.tenant.as_str())
         .bind(i64::from(lease.key.partition.0))
         .bind(bigint(lease.generation.0)?)
         .bind(ttl.as_secs_f64())
-        .bind(lease.holder.as_str())
         .fetch_optional(&self.pool)
         .await?;
         match expires_at {
@@ -1292,12 +1223,11 @@ impl Coordinator for PostgresCoordinator {
              SET generation = nextval('vellev.generations'),
                  lease_holder = NULL,
                  lease_expires_at = NULL
-             WHERE tenant = $1 AND partition = $2 AND generation = $3 AND lease_holder = $4",
+             WHERE tenant = $1 AND partition = $2 AND generation = $3",
         )
         .bind(lease.key.tenant.as_str())
         .bind(i64::from(lease.key.partition.0))
         .bind(bigint(lease.generation.0)?)
-        .bind(lease.holder.as_str())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1354,17 +1284,16 @@ impl Coordinator for PostgresCoordinator {
         let raised: Option<CleanedRow> = sqlx::query_as(
             "UPDATE vellev.partitions
              SET cleaned_below = $4, cleaned_position = $5
-             WHERE tenant = $1 AND partition = $2 AND generation = $3 AND lease_holder = $6
+             WHERE tenant = $1 AND partition = $2 AND generation = $3
                AND (cleaned_position IS NULL OR cleaned_position < $5)
                AND (ship_cap IS NULL OR $5 <= ship_cap)
-             RETURNING generation, lease_holder, cleaned_below, cleaned_position, ship_cap",
+             RETURNING generation, cleaned_below, cleaned_position, ship_cap",
         )
         .bind(lease.key.tenant.as_str())
         .bind(i64::from(lease.key.partition.0))
         .bind(bigint(lease.generation.0)?)
         .bind(base.0.as_str())
         .bind(bigint(position.0)?)
-        .bind(lease.holder.as_str())
         .fetch_optional(&self.pool)
         .await?;
         let row = match raised {
@@ -1373,7 +1302,7 @@ impl Coordinator for PostgresCoordinator {
             // which, the row says.
             None => match self.cleaned_row(&lease.key).await? {
                 None => return Err(CoordinatorError::UnknownPartition(lease.key.clone())),
-                Some(row) if !held_by(lease, row.generation, row.lease_holder.as_deref()) => {
+                Some(row) if row.generation != lease.generation => {
                     return Err(lease.fenced_by(row.generation))
                 }
                 Some(row) if row.cleaned_position >= Some(bigint(position.0)?) => row,

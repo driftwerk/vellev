@@ -735,3 +735,115 @@ async fn vectors_made_ahead_are_used_only_for_the_text_and_embedding_the_commit_
         .wanted(&[note(1, json!({ "title": "fox" }), None)])
         .is_empty());
 }
+
+/// What a write is reckoned at and what it does, for several changes to the
+/// same rows in one write and after it, as `main` had them before the draft
+/// stopped copying the write (DW-1052).
+#[tokio::test]
+async fn a_write_is_reckoned_and_made_as_it_was_before() {
+    let (_cluster, writer, _lengths) = embedding().await;
+    let property = |name: &str| name.to_string();
+    let first = vec![
+        note(1, json!({ "title": "fox", "n": 1, "tags": ["a"] }), None),
+        note(2, json!({ "title": "hen", "n": 2 }), None),
+        note(3, json!({ "tags": ["b"] }), Some(vec![0.0, 1.0])),
+        note(4, json!({ "title": "owl", "n": 4 }), None),
+    ];
+    writer.commit(first).await.unwrap();
+    let increment = |object: u8, by: f64| Mutation::Increment {
+        collection: name(NOTES),
+        id: id(object),
+        property: property("n"),
+        by,
+    };
+    let append = |object: u8, value: &str| Mutation::Append {
+        collection: name(NOTES),
+        id: id(object),
+        property: property("tags"),
+        values: vec![value.to_string()],
+        unique: true,
+    };
+    let delete = |object: u8| Mutation::Delete {
+        collection: name(NOTES),
+        id: id(object),
+        only_if_version: None,
+    };
+    let mixed = vec![
+        note(5, json!({ "title": "elk", "n": 7 }), None),
+        note(6, json!({ "title": "ant", "n": 9 }), None),
+        patch(1, json!({ "title": "wolf" }), None),
+        patch(1, json!({ "n": null }), None),
+        patch(5, json!({ "n": 8 }), None),
+        increment(2, 1.0),
+        increment(2, 1.0),
+        increment(6, 0.0),
+        append(3, "c"),
+        append(3, "c"),
+        append(1, "d"),
+        delete(4),
+        note(4, json!({ "title": "owl", "n": 4 }), None),
+        delete(6),
+        delete(7),
+        Mutation::DeleteWhere {
+            collection: name(NOTES),
+            filter: serde_json::from_value(json!({ "eq": { "property": "n", "value": 8 } }))
+                .unwrap(),
+            limit: None,
+        },
+        note(2, json!({ "title": "hen", "n": 4 }), None),
+    ];
+    let mut said = format!("foreseen {:?}\n", writer.foreseen(&mixed));
+    let refused = vec![note(8, json!({ "title": "bee" }), None), increment(9, 1.0)];
+    said += &format!("foreseen refused {:?}\n", writer.foreseen(&refused));
+    let outcomes = writer.commit_group(vec![refused, mixed]).await.unwrap();
+    for outcome in outcomes {
+        said += &format!("outcome {:?}\n", outcome.map(|receipt| receipt.outcomes));
+    }
+    for object in 1..=8 {
+        let row = writer.partition().read(|state| {
+            let live = state.get(&name(NOTES), id(object))?;
+            Some((live.object.clone(), live.vector.map(<[f32]>::to_vec)))
+        });
+        said += &format!("row {object} {row:?}\n");
+    }
+    for line in said.lines() {
+        println!("SAME|{line}");
+    }
+    assert_eq!(said, include_str!("reckoning.txt"));
+}
+
+/// A request of a group sees what the one before it in the same commit
+/// wrote, wherever in that commit's ops it was written.
+#[tokio::test]
+async fn a_later_request_of_a_commit_sees_what_an_earlier_one_wrote() {
+    let (_cluster, writer, _lengths) = embedding().await;
+    // So that what `first` writes does not start the commit's ops.
+    let before = vec![note(9, json!({ "title": "elk", "n": 9 }), None)];
+    let first = vec![
+        note(1, json!({ "title": "fox", "n": 1 }), None),
+        note(2, json!({ "title": "hen", "n": 2 }), None),
+    ];
+    let second = vec![
+        note(3, json!({ "title": "owl", "n": 3 }), None),
+        patch(2, json!({ "title": "ant" }), None),
+        Mutation::DeleteWhere {
+            collection: name(NOTES),
+            filter: serde_json::from_value(json!({ "eq": { "property": "n", "value": 1 } }))
+                .unwrap(),
+            limit: None,
+        },
+    ];
+    let outcomes = writer.commit_group(vec![before, first, second]).await.unwrap();
+    assert_eq!(
+        outcomes[2].as_ref().unwrap().outcomes,
+        [Outcome::Applied, Outcome::Applied, Outcome::Deleted(1)]
+    );
+    writer.partition().read(|state| {
+        assert!(state.get(&name(NOTES), id(1)).is_none());
+        let patched = state.get(&name(NOTES), id(2)).unwrap().object.clone();
+        assert_eq!(
+            format!("{:?}", patched.properties),
+            r#"{"n": Int(2), "title": Text("ant")}"#
+        );
+    });
+}
