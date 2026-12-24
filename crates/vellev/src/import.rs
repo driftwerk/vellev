@@ -825,8 +825,9 @@ pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Re
         let copying = Copying::new(&weaviate, tenant, plan, options);
         copying.walk(&mut state, copied).await?;
         if plan.binding.adopting {
-            // Every id Weaviate held has its entry: one without from now
-            // on is new to Weaviate.
+            // Every id Weaviate held has been taken up: one without an
+            // entry from now on is taken as new to Weaviate. One refused
+            // has no entry only where the collection held nothing.
             let name = &plan.schema.name;
             let noted = tenant.collection(&imports()).get(Binding::id(name)).await?;
             let noted = noted.as_ref().map(Binding::held).transpose()?;
@@ -1625,6 +1626,10 @@ impl<'a> Copying<'a> {
             } else {
                 self.store(items, copied).await?;
             }
+            // Before the walk is noted as past them.
+            let refused = page.iter().map(|object| &object.id);
+            self.undate(refused.filter(|id| copied.refused.contains_key(*id)))
+                .await?;
             state.class(name).after = Some(last);
             state.save(&options.state)?;
             pacer.paced(page.len()).await;
@@ -2572,7 +2577,31 @@ impl<'a> Copying<'a> {
         self.forget_unlisted(&mut gone).await?;
         let removed = self.remove(gone, copied).await?;
         self.unrefuse_gone(copied).await?;
+        // Before the class is noted as caught up with.
+        self.undate(copied.refused.keys()).await?;
         Ok(removed)
+    }
+
+    /// Leave no entry of an object refused saying that there is nothing
+    /// to do until Weaviate changes it: a later run would pass it over.
+    /// The entry keeps its mark and hash and loses its time. Only one
+    /// the import may write by, stored or withheld, is so rewritten.
+    async fn undate<'s>(&self, refused: impl Iterator<Item = &'s String>) -> Result<()> {
+        let mut notes = Vec::new();
+        for id in refused {
+            let entry = self.entry(object_id(id)?).await?;
+            let Some(entry) = entry.filter(|entry| {
+                entry.updated.is_some() && matches!(entry.mark, Mark::Stored | Mark::Withheld)
+            }) else {
+                continue;
+            };
+            let undated = Entry {
+                updated: None,
+                ..entry.clone()
+            };
+            notes.push(self.note(&undated, Some(&entry)));
+        }
+        self.noted(notes).await
     }
 
     /// Take off the list what was refused and Weaviate no longer holds:
