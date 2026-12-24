@@ -61,9 +61,9 @@ else
 fi
 
 # Until the API says when the server was made, count from boot (now minus
-# uptime): never later than the real creation, so a token sent late cannot move
+# uptime): about the real creation (boot comes a little after it; the 10 minutes absorb that), so a token sent late cannot move
 # the deadline later than the budget allows.
-created="$(awk -v now="$(date +%s)" '{ printf "%d", now - $1 }' "${UPTIME_FILE:-/proc/uptime}")"
+created="$(awk -v now="$(date +%s)" '{ printf "%d", now - $1 }' "${UPTIME_FILE:-/proc/uptime}" 2> /dev/null)" || created="$(date +%s)"
 protected=no
 if [ -n "$id" ]; then
   if body="$(try "$curl_bin" -fsS --max-time 20 -H "$header" "$api/servers/$id")" \

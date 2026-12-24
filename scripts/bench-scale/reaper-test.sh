@@ -65,6 +65,10 @@ UPTIME_FILE="$tmp/uptime" "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/nu
 got="$(cat "$BENCH_DIR/created-epoch")"
 [ "$(( got - want ))" -ge -5 ] && [ "$(( got - want ))" -le 5 ] || fail "without an id the deadline was not counted from boot"
 rm -f "$API_DIR/metadata-down"
+# No readable uptime must not stop the install before the timer exists.
+fresh
+UPTIME_FILE="$tmp/no-such-uptime" "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1 || fail "a missing uptime file stopped the install"
+[ -s "$BENCH_DIR/deadline-epoch" ] || fail "a missing uptime file left the server with no deadline"
 # One blip of the API or the metadata service is survived.
 fresh; echo 1 > "$API_DIR/blips"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 || fail "one failed call stopped the install: $(cat "$tmp/out")"
