@@ -9,13 +9,13 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, HttpApi,
-    NodeId, ObjectId, Property, TenantId,
+    NodeId, ObjectId, Property, RequestId, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{AnonBytes, HardLine, Node, NodeError, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::MemoryCoordinator;
-use vellev_storage::{Batch, Mutation, RequestId, State};
+use vellev_storage::{Batch, Mutation, State};
 
 /// What the memory is said to be.
 #[derive(Debug, Default)]
@@ -823,7 +823,8 @@ fn reckoned(tenant: &Tenant, batch: &[Mutation]) -> usize {
 async fn one_write_is_taken_up_to_the_bound_and_no_further() {
     let batch: Vec<_> = (0..100).map(note).collect();
     let measured = node_with(|_| {});
-    let bytes = reckoned(&tenant(&measured, "acme").await, &batch);
+    let acme = tenant(&measured, "acme").await;
+    let bytes = reckoned(&acme, &batch);
     for (bound, taken) in [(bytes, true), (bytes - 1, false)] {
         let node = node_with(|settings| settings.unflushed_bytes = Some(bound));
         let acme = tenant(&node, "acme").await;
