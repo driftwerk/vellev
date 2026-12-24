@@ -1,4 +1,4 @@
-# Scratch: never merged. Main against the fix, the same load and one on-demand backup, in a 2 GiB container.
+# Scratch: never merged. Main against 722d472c, a backup of a tenant with large files.
 name: DW-1123 measure
 on:
   push:
@@ -8,31 +8,34 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: Build main and the fix
+      - name: Build main and 722d472c
         run: |
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/main" "$(git merge-base origin/main HEAD)"
+          git worktree add --detach "$RUNNER_TEMP/fix" 722d472c
           docker build -q -t vellev:main "$RUNNER_TEMP/main"
-          docker build -q -t vellev:fix .
+          docker build -q -t vellev:fix "$RUNNER_TEMP/fix"
           docker volume create dw1021-models
           docker run --rm -u 0 -v dw1021-models:/m --entrypoint chown vellev:fix 10001:10001 /m
       - name: Run
         run: |
           set -uo pipefail
           cd measure
+          missing=0
           for round in 1 2 3; do
             for image in main fix; do
-              echo "== $image $round: $(nproc) cpus, load $(cut -d' ' -f1-3 /proc/loadavg)"
-              BACKUP_AT=290 python3 run.py memory "vellev:$image" --load steady > "$image-$round.log" 2>&1 || true
-              grep -E "backup|RESULT|NOT CHECKED|after restart" "$image-$round.log" || tail -30 "$image-$round.log"
-              f=$(ls -t memory-*.series.jsonl | head -1); cp "$f" "$image-$round.series.jsonl"
+              echo "== $image $round: $(nproc) cpus, load $(cut -d' ' -f1-3 /proc/loadavg), $(df -h --output=avail . | tail -1) free"
+              MEM=8192m python3 large.py "vellev:$image" > "$image-$round.log" 2>&1 || { missing=1; tail -30 "$image-$round.log"; }
+              grep -E "round|FIGURES|over 64" "$image-$round.log"
             done
           done
+          [ "$(grep -h FIGURES ./*-[123].log | wc -l)" = 6 ] || missing=1
+          exit $missing
       - uses: actions/upload-artifact@v4
         if: always()
         with:
