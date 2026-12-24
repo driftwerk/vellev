@@ -11,6 +11,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 
 use eyre::{bail, eyre, Result};
+use percent_encoding::percent_decode_str;
 use sqlx::postgres::PgConnectOptions;
 use url::Url;
 use zeroize::Zeroize;
@@ -128,18 +129,62 @@ pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
 /// Refuses what sqlx would fail on only once connecting, and be retried
 /// with for ever. Its error is dropped, so that nothing of the URL is in ours.
 fn usable(url: &str) -> Result<()> {
-    let options = PgConnectOptions::from_str(url).map_err(|_| {
-        eyre!(
-            "VELLEV_DATABASE_URL has a port, hostaddr or statement-cache-capacity \
-             that can't be read, or percent-encoding that isn't UTF-8"
-        )
-    })?;
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| eyre!("VELLEV_DATABASE_URL can't be read by the database driver"))?;
     // libpq takes a list of hosts; sqlx looks the whole of it up as one name.
     if many_hosts(&options) {
         bail!("VELLEV_DATABASE_URL (or PGHOST) names more than one host; the node takes one");
     }
     if options.get_port() == 0 {
         bail!("VELLEV_DATABASE_URL's port is 0");
+    }
+    Ok(())
+}
+
+/// Refuses a part of `url` that sqlx (0.9.1) can't read, or reads as other
+/// than what was written, naming the part and repeating none of it. It takes
+/// a query's percent-encoding that isn't UTF-8 with U+FFFD in its place, and
+/// never decodes a host's, so either would be retried with for ever.
+fn readable(url: &Url) -> Result<()> {
+    let utf8 = |part: &str, text: &str| match percent_decode_str(text).decode_utf8() {
+        Ok(_) => Ok(()),
+        Err(_) => Err(eyre!(
+            "VELLEV_DATABASE_URL's {part} has percent-encoding that isn't UTF-8"
+        )),
+    };
+    utf8("user name", url.username())?;
+    utf8("password", url.password().unwrap_or_default())?;
+    utf8("database name", url.path())?;
+    if let Some(host) = url.host_str() {
+        // A socket's directory is the one host sqlx decodes.
+        if percent_decode_str(host).next() == Some(b'/') {
+            utf8("host", host)?;
+        } else if host.contains('%') && !url.query_pairs().any(|(name, _)| name == "host") {
+            bail!("VELLEV_DATABASE_URL's host is percent-encoded, which the driver doesn't decode");
+        }
+    }
+    for pair in url.query().unwrap_or_default().split('&') {
+        let Some((name, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() else {
+            continue;
+        };
+        if !read(&name) {
+            continue;
+        }
+        // An `options[name]` is named without the name, which is the URL's.
+        let part = READ.into_iter().find(|known| *known == name);
+        let part = part.unwrap_or("options");
+        let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        utf8(part, raw_name)?;
+        utf8(part, raw_value)?;
+        let parsed = match part {
+            "port" => value.parse::<u16>().is_ok(),
+            "hostaddr" => value.parse::<IpAddr>().is_ok(),
+            "statement-cache-capacity" => value.parse::<usize>().is_ok(),
+            _ => true,
+        };
+        if !parsed {
+            bail!("VELLEV_DATABASE_URL's {part} can't be read");
+        }
     }
     Ok(())
 }
@@ -195,6 +240,7 @@ fn only_what_is_read(url: &str) -> Result<Cow<'_, str>> {
              a '/', '?' or '#' in a user name or password must be percent-encoded"
         );
     }
+    readable(&parsed)?;
     address_named(url, |name| std::env::var(name).ok())?;
     let Some(query) = parsed.query() else {
         return Ok(Cow::Borrowed(url));
