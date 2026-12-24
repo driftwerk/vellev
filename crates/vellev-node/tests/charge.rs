@@ -326,3 +326,53 @@ async fn an_open_under_way_never_lets_go_the_tenant_used_last() {
     drop(node.tenant(&last).await.unwrap());
     assert_eq!(blobs.fetched(1), before, "the tenant used last was let go");
 }
+
+/// M6-R7: a tenant used within the window is kept, though another was used
+/// since.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_under_way_keeps_a_tenant_used_within_the_window() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 10).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [older, last, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&older).await.unwrap());
+    drop(probe.tenant(&last).await.unwrap());
+    let two = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    let node = node(&coordinator, &blobs, Some(two + 1024));
+    drop(node.tenant(&older).await.unwrap());
+    // Past the second any tenant is kept, within the window of two.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    drop(node.tenant(&last).await.unwrap());
+
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.sweep_now().await;
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+
+    let before = blobs.fetched(0);
+    drop(node.tenant(&older).await.unwrap());
+    assert_eq!(
+        blobs.fetched(0),
+        before,
+        "a tenant within the window was let go"
+    );
+}
