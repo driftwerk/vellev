@@ -45,10 +45,17 @@ def cgroup(name):
     return got.stdout
 
 peak_anon = 0
+# memory.stat as it stood when the container's own count was highest.
+highest, at_highest = 0, {}
 done = threading.Event()
 def sample():
-    global peak_anon
+    global peak_anon, highest, at_highest
     while not done.is_set():
+        current = cgroup("memory.current").strip()
+        stat = dict(line.split() for line in cgroup("memory.stat").splitlines() if len(line.split()) == 2)
+        if current.isdigit() and int(current) > highest:
+            highest = int(current)
+            at_highest = {k: int(stat.get(k, 0)) >> 20 for k in ("anon", "file", "file_dirty", "file_writeback", "file_mapped", "shmem", "kernel", "inactive_file", "active_file", "slab_reclaimable")}
         for line in cgroup("memory.stat").splitlines():
             parts = line.split()
             if len(parts) == 2 and parts[0] == "anon":
@@ -116,6 +123,7 @@ big.join()
 status, said = result[0]
 time.sleep(30)
 done.set()
+print(f"WORST at_highest chunks={CHUNKS} current={highest >> 20}MiB stat={at_highest} events={cgroup('memory.events').split()}")
 print(f"fill writes answered {answers}")
 print(f"at release: {({k: int(v) for k, v in at.items()})}")
 print(f"large write answered {status} {said[:200] if status != 200 else b''!r}")
