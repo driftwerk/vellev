@@ -3,8 +3,9 @@ name: Scale
 # DW-638: one engine at a time, at a size the published fixture does not
 # reach (scripts/bench-fixture/scale.py makes it from the 1M fixture), timed
 # at the points a match needs only (vellev-bench --matched-only) with what
-# each of the engine's directories holds recorded (--disk-report). On demand
-# only. A small run here proves the harness; the 10M run itself is
+# each of the engine's directories holds recorded (--disk-report). On demand,
+# and on a pull request that touches this workflow, scripts/bench-scale or
+# scale.py (a small run of the defaults below). A small run here proves the harness; the 10M run itself is
 # scripts/bench-scale/run.sh on a rented server, never a production one.
 #
 # Each Vellev image is built in a job of its own on a fresh runner (DW-1094:
@@ -53,7 +54,9 @@ env:
   ENGINE: ${{ inputs.engine || 'vellev' }}
   ROWS: ${{ inputs.rows || '100000' }}
   COPIES: ${{ inputs.copies || '3' }}
-  WANT: ${{ inputs.commit || github.sha }}
+  # On a pull request github.sha is GitHub's trial merge with main, not a
+  # commit of the branch: the branch's own head is built and recorded.
+  WANT: ${{ inputs.commit || github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   # The rules the run's pinning and plan are held to, and the scaled
