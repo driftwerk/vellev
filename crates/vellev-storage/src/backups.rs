@@ -575,9 +575,10 @@ impl Backups {
                         let _places = self.places.take(u32::MAX).await;
                         match lean.copy_of(lean::original(&kept)).await {
                             Ok(bytes) => match still(held, &backup.tenant) {
-                                Ok(()) => self.store.put(&copied, bytes).await,
+                                Ok(()) => self.store.put(&copied, bytes).await.map(|()| true),
                                 Err(unheld) => Err(unheld),
                             },
+                            Err(StorageError::Missing { .. }) => Ok(false),
                             Err(error) => Err(error),
                         }
                     }
@@ -588,8 +589,9 @@ impl Backups {
                     }
                 };
                 match put {
-                    Ok(()) => Ok::<_, StorageError>(None),
-                    Err(StorageError::Missing { .. }) => Ok(Some(copied)),
+                    Ok(true) => Ok::<_, StorageError>(None),
+                    // Gone from `primary`, not refused by the backup store.
+                    Ok(false) => Ok(Some(copied)),
                     Err(error) => Err(error),
                 }
             }
@@ -603,7 +605,10 @@ impl Backups {
 
     /// Copy the file under `kept` of `primary` to `copied`, a part at a time:
     /// from its copy on local disk if there is one there, and from the store
-    /// if not, or if that copy does not read as one whole frame.
+    /// if not, or if that copy does not read as one whole frame. `false` if
+    /// `primary` no longer has it. An index the store holds is copied as it
+    /// is: every load and restore passes over one that cannot be read, so a
+    /// damaged one does not stop a backup.
     async fn copy_file(
         &self,
         primary: &Arc<dyn Blobs>,
@@ -611,20 +616,24 @@ impl Backups {
         copied: &str,
         held: &dyn Held,
         tenant: &TenantId,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Ok(Some(local)) = primary.local(kept).await {
             let unread = AtomicBool::new(false);
-            let parts = checked(local_parts(local, kept), kept, &unread);
+            let parts = checked(local_parts(local, kept), kept, true, &unread);
             match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
                 Err(error) if unread.load(Ordering::SeqCst) => {
                     tracing::warn!(key = kept, %error, "a cache entry could not be copied; reading the store");
                 }
-                put => return put,
+                put => return put.map(|()| true),
             }
         }
         let unread = AtomicBool::new(false);
-        let parts = checked(primary.parts(kept), kept, &unread);
-        put_file(self.store.as_ref(), copied, parts, held, tenant).await
+        let whole = !kept.ends_with(".index");
+        let parts = checked(primary.parts(kept), kept, whole, &unread);
+        match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
+            Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),
+            put => put.map(|()| true),
+        }
     }
 
     /// Put back, from `primary`, any file `backup` lists that the store
@@ -1065,12 +1074,13 @@ async fn put_file(
         .await
 }
 
-/// `parts` of the file under `key`, failing at their end unless they were one
-/// whole frame, so that a put of them never completes otherwise. `unread` is
-/// set if the file did not read so.
+/// `parts` of the file under `key`, failing at their end, if `whole`, unless
+/// they were one whole frame, so that a put of them never completes otherwise.
+/// `unread` is set if the file did not read: the failure is not the put's.
 fn checked<'a>(
     parts: BoxStream<'a, Result<Bytes>>,
     key: &'a str,
+    whole: bool,
     unread: &'a AtomicBool,
 ) -> BoxStream<'a, Result<Bytes>> {
     let going = Some((parts, Framed::default()));
@@ -1086,9 +1096,11 @@ fn checked<'a>(
                 Some((Err(error), None))
             }
             None => {
-                let ended = framed
-                    .came_whole(key)
-                    .inspect_err(|_| unread.store(true, Ordering::SeqCst));
+                let ended = match whole {
+                    true => framed.came_whole(key),
+                    false => Ok(()),
+                };
+                let ended = ended.inspect_err(|_| unread.store(true, Ordering::SeqCst));
                 ended.err().map(|error| (Err(error), None))
             }
         }

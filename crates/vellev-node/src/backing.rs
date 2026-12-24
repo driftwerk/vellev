@@ -1381,6 +1381,9 @@ impl Drop for Awaited<'_> {
 
 #[async_trait::async_trait]
 impl Blobs for Within {
+    fn spilled_up_in_parts_of(&self) -> Option<usize> {
+        self.inner.spilled_up_in_parts_of()
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.bounded(key, self.inner.put(key, bytes)).await
     }
@@ -1496,6 +1499,9 @@ struct Deleting {
 
 #[async_trait::async_trait]
 impl Blobs for Deleting {
+    fn spilled_up_in_parts_of(&self) -> Option<usize> {
+        self.inner.spilled_up_in_parts_of()
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -1574,6 +1580,9 @@ struct Pruning {
 #[cfg(test)]
 #[async_trait::async_trait]
 impl Blobs for Pruning {
+    fn spilled_up_in_parts_of(&self) -> Option<usize> {
+        self.inner.spilled_up_in_parts_of()
+    }
     fn as_written(&self, key: &str) -> bool {
         self.inner.as_written(key)
     }
@@ -2061,6 +2070,20 @@ mod tests {
     use vellev_storage::coordinator::{ManualClock, MemoryCoordinator};
 
     use super::*;
+
+    /// A copy into the backup store goes by its part size: what goes up in
+    /// parts is asked about again before it completes.
+    #[test]
+    fn a_bounded_store_says_the_part_size_of_the_one_it_bounds() {
+        let transfers = vellev_storage::Transfers {
+            part_bytes: 5 * 1024 * 1024,
+            ..vellev_storage::Transfers::default()
+        };
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        let store = vellev_storage::blobs::ObjectBlobs::new(memory).transferring(transfers);
+        let within = Within::new(Arc::new(store), Duration::from_secs(1));
+        assert_eq!(within.spilled_up_in_parts_of(), Some(5 * 1024 * 1024));
+    }
 
     const WITHIN: Duration = Duration::from_secs(10);
     const HOUR: Duration = Duration::from_secs(60 * 60);
