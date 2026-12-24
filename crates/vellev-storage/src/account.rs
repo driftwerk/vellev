@@ -340,7 +340,10 @@ fn start_keeper(keeper: &Mutex<Keeper>, now: Instant, spawn: impl FnOnce() -> st
             Keeper::NotStarted | Keeper::Failed(_) => *keeper = Keeper::Starting,
         }
     }
-    let became = match spawn() {
+    // A start that panics is one that failed, not one still being made.
+    let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(spawn))
+        .unwrap_or_else(|_| Err(std::io::Error::other("its start panicked")));
+    let became = match spawned {
         Ok(()) => Keeper::Started,
         Err(error) => {
             tracing::warn!(%error, "no thread to flush idle load pools");
@@ -401,13 +404,14 @@ fn flush_this_threads_cache() {
     // the process.
     if failed != 0 {
         tracing::warn!(failed, "a load thread's cache was not flushed");
-        return;
     }
     #[cfg(test)]
-    FLUSHED
-        .lock()
-        .expect("flushed lock")
-        .push(std::thread::current().id());
+    if failed == 0 {
+        FLUSHED
+            .lock()
+            .expect("flushed lock")
+            .push(std::thread::current().id());
+    }
 }
 
 /// The threads that have flushed their cache.
