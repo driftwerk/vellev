@@ -502,7 +502,7 @@ async fn a_budget_stops_a_plan_and_the_next_goes_on_from_it() {
     let run = history(60, 10).await;
     let whole = planned(&run, DAY).await;
     let watch = Watch::over(run.backup.clone(), true);
-    let store = ReadOnly::new(watch);
+    let store = ReadOnly::new(watch.clone());
     let records = Records::default();
     let limits = Limits {
         requests: 30,
@@ -764,7 +764,7 @@ async fn a_plan_writes_and_deletes_nothing_and_cannot() {
     let run = history(60, 10).await;
     let before = everything(&run.backup).await;
     let watch = Watch::over(run.backup.clone(), true);
-    let store = ReadOnly::new(watch);
+    let store = ReadOnly::new(watch.clone());
     let records = Records::default();
     let got = plan(
         &store,
@@ -1174,7 +1174,7 @@ async fn links_listed_and_gone_are_held_to_the_budget() {
     let gone: Vec<String> = (4..last.0)
         .map(|position| run.timeline.link(LogPosition(position)))
         .collect();
-    *watch.vanish.lock().unwrap() = gone.clone();
+    *watch.vanish.lock().unwrap() = gone;
     let store = ReadOnly::new(watch);
     // Room for the floor search and a few reads, far short of the run.
     for requests in 20..=30 {
@@ -1192,6 +1192,8 @@ async fn links_listed_and_gone_are_held_to_the_budget() {
                 );
                 // The one listing is not checked against the budget.
                 assert!(found.reads <= requests + 1, "{requests}: {found:?}");
+                // And it went on to the budget: links gone were not free.
+                assert!(found.reads >= requests, "{requests}: {found:?}");
             }
             Outcome::Stopped(Stopped::Budget) => {}
             other => panic!("{requests}: {other:?}"),
@@ -1202,5 +1204,44 @@ async fn links_listed_and_gone_are_held_to_the_budget() {
     match plan(&store, &asked, &mut Resume::default()).await.unwrap() {
         Outcome::Plan(found) => assert!(found.reads > 31, "{found:?}"),
         other => panic!("{other:?}"),
+    }
+}
+
+/// A plan that stopped on a broken gap leaves its resume where it was: the
+/// next plan finds the start at once and must still hold the gap to the
+/// newest link below it, which only the resume remembers.
+#[tokio::test]
+async fn a_second_plan_on_the_same_resume_still_holds_the_gap() {
+    let (run, restored, last) = gap_run().await;
+    let records = Records::default();
+    let store = ReadOnly::new(run.backup.clone());
+    let mut sound = Resume::default();
+    for round in 0..3 {
+        let asked = ask(&run, &records, Duration::from_secs(60), Limits::default());
+        match plan(&store, &asked, &mut sound).await.unwrap() {
+            Outcome::Plan(found) => assert!(found.complete && found.gap_checked, "{round}"),
+            other => panic!("{round}: {other:?}"),
+        }
+    }
+    let key = run.timeline.link(restored);
+    let mut link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
+    link.header.gap = Some(link::Gap {
+        after: LogPosition(last.0 - 1),
+    });
+    run.backup
+        .put(
+            &key,
+            link::encode(&link.header, link.frame.as_deref()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut broken = Resume::default();
+    for round in 0..3 {
+        let asked = ask(&run, &records, Duration::from_secs(60), Limits::default());
+        assert_eq!(
+            plan(&store, &asked, &mut broken).await.unwrap(),
+            Outcome::Stopped(Stopped::GapBroken),
+            "round {round}"
+        );
     }
 }
