@@ -250,6 +250,13 @@ impl Unflushed {
         })
     }
 
+    /// The running totals, free and stuck together.
+    #[cfg(test)]
+    pub(crate) fn totals(&self) -> usize {
+        let held = self.held.lock().expect("unflushed lock");
+        held.free + held.stuck
+    }
+
     #[cfg(test)]
     pub(crate) fn walks(&self) -> usize {
         self.held.lock().expect("unflushed lock").walks

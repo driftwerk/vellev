@@ -5185,7 +5185,8 @@ mod tests {
         tenant.work.registered.store(false, Ordering::SeqCst);
         let other = unflushed::Unflushed::new(Some(1 << 20), None);
         let _first = other.admit(&tenant.work, 2 << 20).unwrap();
-        assert!(other.admit(&tenant.work, 1).is_ok(), "it was counted");
+        // Looked at before any walk, which would put the totals right.
+        assert_eq!(other.totals(), 0, "it was counted");
     }
 
     /// A node held to 1 MiB of unflushed rows, and a tenant of it.
