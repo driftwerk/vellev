@@ -62,6 +62,7 @@ vector of the wrong type => 400 {"error":{"code":"invalid","message":"invalid ty
 vector not base64 => 400 {"error":{"code":"invalid","message":"a vector given as a string must be base64 (standard alphabet, with padding)"}}
 properties not an object => 400 {"error":{"code":"invalid","message":"invalid type: sequence, expected a map"}}
 a property named as serde_json's raw value is => 400 {"error":{"code":"invalid","message":"invalid type: integer `1`, expected a map"}}
+a batch under serde_json's raw value key => 200 
 no content type => 400 {"error":{"code":"invalid","message":"Expected request with `Content-Type: application/json`"}}
 plain text => 400 {"error":{"code":"invalid","message":"Expected request with `Content-Type: application/json`"}}
 json with a charset => 200 

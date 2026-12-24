@@ -6,7 +6,9 @@
 //! and the writing back cost many times the body, so it is done for one change
 //! at a time, the changes not yet looked at left as the bytes they were sent
 //! in. What is refused, and in which words and order, is as it was for the
-//! body read whole.
+//! body read whole. A body with a key `serde_json` takes for its own is read
+//! whole, as before: a tree swaps such an object for what its string holds,
+//! which reading a change at a time does not.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -20,7 +22,7 @@ use serde_json::value::RawValue;
 use serde_json::{json, Value as Document};
 use vellev_api::{Batch, Change};
 
-use crate::api::{not_understood, path, Step};
+use crate::api::{not_understood, path, strictly, Step};
 use crate::metrics::{self, Stage};
 use crate::problem::ApiError;
 use crate::server::App;
@@ -32,15 +34,24 @@ impl FromRequest<App> for Changed {
     type Rejection = ApiError;
 
     async fn from_request(request: Request, app: &App) -> Result<Self, ApiError> {
-        let body = metrics::timed(Stage::Body, readable(request, app))
+        let refused = |rejection| ApiError::unreadable(rejection, app.allowed().body_bytes);
+        let (body, whole) = metrics::timed(Stage::Body, readable(request, app))
             .await
-            .map_err(|rejection| ApiError::unreadable(rejection, app.allowed().body_bytes))?;
+            .map_err(refused)?;
+        if whole {
+            let Json(sent) = Json::<Document>::from_bytes(&body).map_err(refused)?;
+            return strictly::<Batch>(&sent).map(|batch| Changed(batch.changes));
+        }
         changes(&body).map(Changed)
     }
 }
 
-/// The body, refused as [`Json`] refuses one that is not JSON.
-async fn readable(request: Request, app: &App) -> Result<Bytes, JsonRejection> {
+/// The key under which `serde_json` passes a value on as its raw text.
+const RAW_VALUE: &str = "$serde_json::private::RawValue";
+
+/// The body, refused as [`Json`] refuses one that is not JSON, and whether it
+/// has a key [`RAW_VALUE`] and so is to be read whole.
+async fn readable(request: Request, app: &App) -> Result<(Bytes, bool), JsonRejection> {
     let (parts, body) = request.into_parts();
     // `Json` looks at the content type before it reads a byte: asked with
     // nothing to read, it says whether it would.
@@ -51,18 +62,19 @@ async fn readable(request: Request, app: &App) -> Result<Bytes, JsonRejection> {
         return Err(refused);
     }
     let body = Bytes::from_request(Request::from_parts(parts, body), app).await?;
-    let _ = Json::<Readable>::from_bytes(&body)?;
-    Ok(body)
+    let Json(Readable(whole)) = Json::<Readable>::from_bytes(&body)?;
+    Ok((body, whole))
 }
 
 /// Any JSON value, read and not kept. Unlike `serde`'s `IgnoredAny`, which skips over
 /// what it is given, this has every number, string and level of nesting read
 /// as they are when a value is built, and so is refused where one would be.
-struct Readable;
+/// Says whether a key in it starts as [`RAW_VALUE`] does.
+struct Readable(bool);
 
 impl<'de> Deserialize<'de> for Readable {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(Readable)
+        deserializer.deserialize_any(Readable(false))
     }
 }
 
@@ -74,40 +86,43 @@ impl<'de> Visitor<'de> for Readable {
     }
 
     fn visit_bool<E>(self, _: bool) -> Result<Readable, E> {
-        Ok(Readable)
+        Ok(self)
     }
 
     fn visit_i64<E>(self, _: i64) -> Result<Readable, E> {
-        Ok(Readable)
+        Ok(self)
     }
 
     fn visit_u64<E>(self, _: u64) -> Result<Readable, E> {
-        Ok(Readable)
+        Ok(self)
     }
 
     fn visit_f64<E>(self, _: f64) -> Result<Readable, E> {
-        Ok(Readable)
+        Ok(self)
     }
 
     fn visit_str<E>(self, _: &str) -> Result<Readable, E> {
-        Ok(Readable)
+        Ok(self)
     }
 
     fn visit_unit<E>(self) -> Result<Readable, E> {
-        Ok(Readable)
+        Ok(self)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Readable, A::Error> {
-        while items.next_element::<Readable>()?.is_some() {}
-        Ok(Readable)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Readable, A::Error> {
-        // As a string, so that the path to what is refused names it.
-        while fields.next_key::<String>()?.is_some() {
-            fields.next_value::<Readable>()?;
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<Readable, A::Error> {
+        while let Some(Readable(raw)) = items.next_element()? {
+            self.0 |= raw;
         }
-        Ok(Readable)
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut fields: A) -> Result<Readable, A::Error> {
+        // As a string, so that the path to what is refused names it.
+        while let Some(key) = fields.next_key::<String>()? {
+            self.0 |= key.starts_with(RAW_VALUE);
+            self.0 |= fields.next_value::<Readable>()?.0;
+        }
+        Ok(self)
     }
 }
 

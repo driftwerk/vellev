@@ -211,6 +211,11 @@ fn cases() -> Vec<Case> {
             ",\"properties\":{\"$serde_json::private::RawValue\":\"1\"}",
         )),
     );
+    // Swapped for what its string holds, and so taken: here an empty batch.
+    add(
+        "a batch under serde_json's raw value key",
+        r#"{"$serde_json::private::RawValue":"{\"changes\":[]}"}"#.into(),
+    );
 
     let empty = b"{\"changes\":[]}".to_vec();
     let mut big = b"{\"changes\":[],\"z\":\"".to_vec();

@@ -72,16 +72,21 @@ impl<T: DeserializeOwned + Serialize> FromRequest<App> for Strict<T> {
 
     async fn from_request(request: axum::extract::Request, app: &App) -> Result<Self, ApiError> {
         let Json(sent) = json::<Document>(request, app).await?;
-        let read = T::deserialize(&sent).map_err(|error| ApiError::invalid(error.to_string()))?;
-        let understood =
-            serde_json::to_value(&read).map_err(|error| ApiError::invalid(error.to_string()))?;
-        match not_understood(&sent, &understood) {
-            Some(steps) => Err(ApiError::invalid(format!(
-                "unknown field `{}`",
-                path(&steps)
-            ))),
-            None => Ok(Strict(read)),
-        }
+        strictly(&sent).map(Strict)
+    }
+}
+
+/// `sent` read as a `T`, refused if that drops anything of it.
+pub(crate) fn strictly<T: DeserializeOwned + Serialize>(sent: &Document) -> Result<T, ApiError> {
+    let read = T::deserialize(sent).map_err(|error| ApiError::invalid(error.to_string()))?;
+    let understood =
+        serde_json::to_value(&read).map_err(|error| ApiError::invalid(error.to_string()))?;
+    match not_understood(sent, &understood) {
+        Some(steps) => Err(ApiError::invalid(format!(
+            "unknown field `{}`",
+            path(&steps)
+        ))),
+        None => Ok(read),
     }
 }
 
