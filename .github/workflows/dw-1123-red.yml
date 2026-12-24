@@ -1,0 +1,52 @@
+# Scratch: never merged. Each new test with what it guards taken out of the fixed code: every
+# step after the first is to fail, on the test's own assertion.
+name: DW-1123 red
+on:
+  push:
+    branches: [dw-1123-red]
+permissions:
+  contents: read
+jobs:
+  red:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      - name: All of them, as fixed (to pass)
+        run: cargo test --locked -p vellev-storage --test backups
+      - name: A mend beside a damaged file, on the code before the fix
+        if: always()
+        run: |
+          git checkout -q . && git show dd976c3:crates/vellev-storage/src/backups.rs > crates/vellev-storage/src/backups.rs
+          cargo test --locked -p vellev-storage --test backups a_mend_puts_back -- --nocapture
+      - name: A large file gone half way, with any not-found taken as gone
+        if: always()
+        run: |
+          git checkout -q .
+          sed -i 's/Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),/Err(StorageError::Missing { .. }) => Ok(false),/' crates/vellev-storage/src/backups.rs
+          ! git diff --quiet || { echo "NOTHING TAKEN OUT"; exit 0; }
+          cargo test --locked -p vellev-storage --test backups a_large_file_gone_half_way -- --nocapture
+      - name: A damaged index, checked whole like other files
+        if: always()
+        run: |
+          git checkout -q .
+          sed -i 's/let whole = !kept.ends_with(".index");/let whole = true;/' crates/vellev-storage/src/backups.rs
+          ! git diff --quiet || { echo "NOTHING TAKEN OUT"; exit 0; }
+          cargo test --locked -p vellev-storage --test backups a_damaged_index_file -- --nocapture
+      - name: Two lean copies, without the lean turn
+        if: always()
+        run: |
+          git checkout -q .
+          sed -i 's/_turn = Some(self.places.lean_turn().await);/_turn = Some(());/' crates/vellev-storage/src/backups.rs
+          ! git diff --quiet || { echo "NOTHING TAKEN OUT"; exit 0; }
+          cargo test --locked -p vellev-storage --test backups two_lean_copies -- --nocapture
+      - name: A mend whose claim is lost, going on as after any failure
+        if: always()
+        run: |
+          git checkout -q .
+          sed -i 's/ || matches!(error, StorageError::Unheld(_))//' crates/vellev-storage/src/backups.rs
+          ! git diff --quiet || { echo "NOTHING TAKEN OUT"; exit 0; }
+          cargo test --locked -p vellev-storage --test backups a_mend_whose_claim_is_lost -- --nocapture
