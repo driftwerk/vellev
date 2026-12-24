@@ -4395,6 +4395,28 @@ mod tests {
         }
     }
 
+    /// A row still waiting for its vector when its collection is dropped in
+    /// the same write never gets one, and is not counted with one (DW-1052).
+    #[test]
+    fn a_row_dropped_before_it_has_a_vector_is_not_counted_with_one() {
+        let mut wide = schema("wide");
+        wide.embedding.dimensions = 4096;
+        let name = wide.name.clone();
+        let row = Mutation::Upsert {
+            collection: name.clone(),
+            id: oid(1),
+            properties: Default::default(),
+            vector: None,
+            only_if_version: None,
+        };
+        let create = Mutation::CreateCollection(Box::new(wide));
+        let kept = State::default().bytes_to_be_held(&[create.clone(), row.clone()]);
+        let drop = Mutation::DropCollection(name);
+        let dropped = State::default().bytes_to_be_held(&[create, row, drop]);
+        assert!(kept >= 4096 * 4, "{kept}");
+        assert!(dropped < 4096, "{dropped}");
+    }
+
     fn without_vector(collection: u64, id: u128) -> Op {
         match upsert(collection, id, id as i64) {
             Op::Upsert {

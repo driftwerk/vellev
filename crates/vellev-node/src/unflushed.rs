@@ -32,10 +32,10 @@
 //! right for a tenant whenever a write of its takes or gives back room, so
 //! that letting a write in does not walk every tenant open. Rows come to be
 //! held no other way but by replay, as a tenant opens, and are counted then,
-//! so the totals are not short of what is held; they may be long, by a
-//! flush or a tenant gone since. So a write they would refuse is weighed
-//! again by a walk, as is one for a stuck tenant; and a walk is made once
-//! they are [`SUMMED_FOR`] old.
+//! so the totals are not short of what the tenants open hold; they may be
+//! long, by a flush or a tenant gone since. So a write they would refuse is
+//! weighed again by a walk, unless one was made within [`REFUSED_FOR`]; and
+//! a walk is made once they are [`SUMMED_FOR`] old.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +54,10 @@ const LOOKED_FOR: Duration = Duration::from_millis(100);
 /// How long the running totals are taken as they are before every tenant is
 /// walked again.
 const SUMMED_FOR: Duration = Duration::from_millis(100);
+
+/// How old the totals may be and still have a write refused on them: under
+/// overload each refusal would otherwise walk every tenant.
+const REFUSED_FOR: Duration = Duration::from_millis(10);
 
 /// What is worth a flush at the line for writes is one in this many of the
 /// bound: 16 MiB of the 256 a 2 GiB node holds to, and in step with a bound
@@ -98,8 +102,12 @@ struct Held {
     free: usize,
     /// And those that cannot.
     stuck: usize,
+    /// Of `free`, what is still on its way.
+    coming: usize,
     /// When every tenant was last walked.
     summed: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) walks: usize,
     /// The tenants last asked to flush early.
     asked: Vec<Weak<TenantWork>>,
 }
@@ -108,12 +116,19 @@ impl Held {
     /// Walk the tenants still open: count each afresh, and give each with
     /// about the bytes it holds unflushed.
     fn sum(&mut self) -> (Vec<Arc<TenantWork>>, Vec<usize>) {
+        #[cfg(test)]
+        {
+            self.walks += 1;
+        }
         let tenants: Vec<Arc<TenantWork>> = self.tenants.iter().filter_map(Weak::upgrade).collect();
-        (self.free, self.stuck) = (0, 0);
+        (self.free, self.stuck, self.coming) = (0, 0, 0);
         let sizes = tenants
             .iter()
             .map(|tenant| {
                 let (size, bytes, stuck) = measured(tenant);
+                let coming = if stuck { 0 } else { bytes - size };
+                tenant.counted_coming.store(coming, Ordering::SeqCst);
+                self.coming += coming;
                 tenant.counted.store(bytes, Ordering::SeqCst);
                 tenant.counted_stuck.store(stuck, Ordering::SeqCst);
                 *self.total(stuck) += bytes;
@@ -126,7 +141,14 @@ impl Held {
 
     /// Put what `work` is counted at right, the others left as they are.
     fn count(&mut self, work: &TenantWork) {
-        let (_, bytes, stuck) = measured(work);
+        // One not opened to its end is in no walk, and so in no total.
+        if !work.registered.load(Ordering::SeqCst) {
+            return;
+        }
+        let (size, bytes, stuck) = measured(work);
+        let coming = if stuck { 0 } else { bytes - size };
+        let was_coming = work.counted_coming.swap(coming, Ordering::SeqCst);
+        self.coming = self.coming.saturating_sub(was_coming) + coming;
         let was = work.counted.swap(bytes, Ordering::SeqCst);
         let was_stuck = work.counted_stuck.swap(stuck, Ordering::SeqCst);
         let total = self.total(was_stuck);
@@ -222,10 +244,16 @@ impl Unflushed {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn walks(&self) -> usize {
+        self.held.lock().expect("unflushed lock").walks
+    }
+
     pub(crate) fn opened(&self, work: &Arc<TenantWork>) {
         let mut held = self.held.lock().expect("unflushed lock");
         held.tenants.retain(|tenant| tenant.strong_count() > 0);
         held.tenants.push(Arc::downgrade(work));
+        work.registered.store(true, Ordering::SeqCst);
         // What its open replayed.
         held.count(work);
     }
@@ -255,7 +283,8 @@ impl Unflushed {
         }
         let look = self.look(held);
         let under = self.under(&look);
-        if look.free < under {
+        // Only what has arrived can be asked for.
+        if look.free.saturating_sub(held.coming) < under {
             return;
         }
         let (mut under_way, mut being_freed) = (0, 0);
@@ -319,21 +348,24 @@ impl Unflushed {
     /// asking for what would make room.
     fn room_for(&self, work: &Arc<TenantWork>, held: &mut Held) -> Result<()> {
         held.count(work);
-        let stale = held.summed.is_none_or(|at| at.elapsed() >= SUMMED_FOR);
-        if stale || work.failing() || !work.held() {
-            held.sum();
-        }
-        let look = self.look(held);
+        let older = |held: &Held, age| held.summed.is_none_or(|at| at.elapsed() >= age);
+        let mut walked = older(held, SUMMED_FOR).then(|| held.sum());
+        let mut look = self.look(held);
         if !self.refuses(work, &look) {
             return Ok(());
         }
-        // No write is refused on totals that may be long.
-        let (tenants, sizes) = held.sum();
-        let look = self.look(held);
-        if !self.refuses(work, &look) {
-            return Ok(());
+        // No write is refused on totals that may be long by more than this.
+        if walked.is_none() && older(held, REFUSED_FOR) {
+            walked = Some(held.sum());
+            look = self.look(held);
+            if !self.refuses(work, &look) {
+                return Ok(());
+            }
         }
-        self.press_for(held, &look, &tenants, &sizes);
+        // Without a walk here, one within the last moments asked.
+        if let Some((tenants, sizes)) = walked {
+            self.press_for(held, &look, &tenants, &sizes);
+        }
         if work.failing() {
             // Tried again as its backoff allows until it goes through.
             work.press();

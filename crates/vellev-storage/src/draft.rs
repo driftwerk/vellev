@@ -157,6 +157,9 @@ impl<'a> Draft<'a> {
         // collection dropped later in it still holds the rows written first.
         let mut dimensions: HashMap<CollectionId, usize> = HashMap::new();
         let before = self.state.catalog();
+        // Rows still waiting for a vector, by collection, and what each is
+        // counted as taking for it.
+        let mut waiting: HashMap<CollectionId, usize> = HashMap::new();
         let mut total = 0;
         for op in &self.pending.ops {
             match op {
@@ -174,7 +177,13 @@ impl<'a> Draft<'a> {
                         Some(vector) => (vector.len(), 0),
                         None => (declared, declared * 4),
                     };
+                    *waiting.entry(*collection).or_default() +=
+                        unmade + if unmade > 0 { dimensions / 4 } else { 0 };
                     total += object_bytes(object) + unmade + dimensions / 4;
+                }
+                // Dropped, they are never given one.
+                Op::DropCollection { collection } => {
+                    total -= waiting.remove(collection).unwrap_or(0);
                 }
                 _ => {}
             }

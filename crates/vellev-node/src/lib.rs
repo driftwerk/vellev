@@ -877,6 +877,9 @@ struct TenantWork {
     /// among the stuck: kept by [`unflushed::Unflushed`], under its lock.
     counted: AtomicUsize,
     counted_stuck: AtomicBool,
+    counted_coming: AtomicUsize,
+    /// Whether the node's walks see this tenant.
+    registered: AtomicBool,
     /// What the writes to this tenant waiting for their vectors are reckoned
     /// at.
     waiting: AtomicUsize,
@@ -4683,6 +4686,8 @@ impl Inner {
             coming: AtomicUsize::new(0),
             counted: AtomicUsize::new(0),
             counted_stuck: AtomicBool::new(false),
+            counted_coming: AtomicUsize::new(0),
+            registered: AtomicBool::new(false),
             waiting: AtomicUsize::new(0),
             clean_at_least_every: self.settings.clean_at_least_every,
             cleaned_at: Mutex::new(Instant::now()),
@@ -5024,6 +5029,67 @@ mod tests {
         // the flush task has not run.
         tenant.work.press();
         assert!(tenant.work.flush_due(), "the flush asked for is not due");
+    }
+
+    /// Refused writes do not each walk every tenant open: with many open,
+    /// an overload would be spent walking them (DW-1052).
+    #[tokio::test]
+    async fn writes_refused_one_after_another_do_not_each_walk_the_tenants() {
+        let store = object_store::memory::InMemory::new();
+        let node = Node::new(
+            Arc::new(vellev_storage::coordinator::MemoryCoordinator::default()),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                unflushed_bytes: Some(1 << 20),
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let id = TenantId::new("acme").unwrap();
+        node.create_tenant(&id).await.unwrap();
+        let tenant = node.tenant(&id).await.unwrap();
+        let notes = vellev_core::Collection {
+            name: vellev_core::CollectionName::new("notes").unwrap(),
+            properties: vec![],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "stand-in".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: vellev_core::Distance::Cosine,
+            bm25: Default::default(),
+            access_rule: None,
+            backup: true,
+        };
+        let name = notes.name.clone();
+        let create = Mutation::CreateCollection(Box::new(notes));
+        tenant.write(vec![create]).await.unwrap();
+        // As if this much were on its way, so that nothing more is taken.
+        tenant.work.coming.store(2 << 20, Ordering::SeqCst);
+        let before = node.0.unflushed.walks();
+        let began = std::time::Instant::now();
+        for n in 0..1000 {
+            let row = Mutation::Upsert {
+                collection: name.clone(),
+                id: vellev_core::ObjectId(uuid::Uuid::from_u128(n)),
+                properties: Default::default(),
+                vector: Some(vec![1.0; 2]),
+                only_if_version: None,
+            };
+            let refused = tenant.write(vec![row]).await;
+            assert!(
+                matches!(refused, Err(NodeError::Full { .. })),
+                "{refused:?}"
+            );
+        }
+        let walks = node.0.unflushed.walks() - before;
+        // One each ten milliseconds at the most, and one to start with.
+        let most = began.elapsed().as_millis() as usize / 10 + 2;
+        assert!(walks <= most, "{walks} walks, {most} expected at the most");
     }
 
     #[tokio::test]
