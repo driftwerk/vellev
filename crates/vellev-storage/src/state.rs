@@ -1807,6 +1807,10 @@ impl LiveRows for HashMap<RowKey, Location> {
 pub struct State {
     /// What the load that last charged the segments took for those it read.
     segments_took: isize,
+    /// What the load that made this state took to build what it holds over
+    /// every row, its row map among it: no one segment's, and made afresh by
+    /// each load, so never carried to the next.
+    built_took: isize,
     position: LogPosition,
     head: Option<String>,
     /// The latest checkpoint's key.
@@ -2469,13 +2473,15 @@ impl State {
     pub fn charge(&self) -> isize {
         let segments = self.segments.iter();
         let segments: isize = segments.filter_map(|segment| segment.charged).sum();
-        segments + self.memtable.charged
+        segments + self.built_took + self.memtable.charged
     }
 
     /// Charge the segments a load has just read with what it took for them,
     /// `took`, beyond what they are reckoned at, each by its size.
-    pub(crate) fn charge_segments(&mut self, took: isize) {
+    /// What building the state over them all took is `built`.
+    pub(crate) fn charge_segments(&mut self, took: isize, built: isize) {
         self.segments_took = took;
+        self.built_took = built;
         let unread = |segment: &&mut Segment| segment.charged.is_none();
         let read: usize = (self.segments.iter_mut().filter(unread))
             .map(|segment| segment.resident)
@@ -2491,7 +2497,7 @@ impl State {
     /// all, holds beyond its segments and what the rows are reckoned at.
     pub(crate) fn charge_memtable(&mut self, holds: isize) {
         let reckoned = self.unflushed_bytes() as isize;
-        self.memtable.charged = holds - self.segments_took - reckoned;
+        self.memtable.charged = holds - self.segments_took - self.built_took - reckoned;
     }
 
     /// The epoch of the content this state holds.

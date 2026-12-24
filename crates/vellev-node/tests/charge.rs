@@ -201,7 +201,7 @@ async fn what_an_open_took_is_still_counted_once_it_has_ended() {
     opening.sweep_now().await;
     let counted = opening.census().holding.resident;
     assert!(
-        counted >= took / 10 * 8,
+        counted >= took / 10 * 8 && counted <= took / 10 * 13,
         "the sweep counts {counted} bytes of a tenant whose open took {took}"
     );
 }
@@ -365,6 +365,7 @@ async fn an_open_under_way_keeps_a_tenant_used_within_the_window() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     node.sweep_now().await;
+    assert!(node.over_budget() > 0, "over, and nothing let go");
 
     let before = blobs.fetched(0);
     drop(node.tenant(&older).await.unwrap());
@@ -403,9 +404,13 @@ async fn what_a_replay_took_goes_at_the_first_flush() {
 
 /// A row no tenant here has yet.
 fn one() -> Mutation {
+    one_of(0)
+}
+
+fn one_of(n: u128) -> Mutation {
     Mutation::Upsert {
         collection: CollectionName::new("notes").unwrap(),
-        id: ObjectId(uuid::Uuid::from_u128(u128::MAX)),
+        id: ObjectId(uuid::Uuid::from_u128(u128::MAX - n)),
         properties: json!({ "title": "one more" }).as_object().unwrap().clone(),
         vector: Some(vec![1.0, 2.0]),
         only_if_version: None,
@@ -505,14 +510,18 @@ async fn a_copy_catching_up_keeps_the_share_of_what_it_holds() {
     let reading = node(&coordinator, &blobs, None);
     drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
     let opened = reading.resident();
-    writer.write(vec![one()]).await.unwrap();
-    writer.flush().await.unwrap();
-    drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
-    let caught_up = reading.resident();
-    assert!(
-        caught_up >= opened / 10 * 9,
-        "{opened} bytes counted of the copy, {caught_up} once caught up"
-    );
+    // Twice: what is charged again with each checkpoint followed shows as
+    // growth.
+    for round in 0..2 {
+        writer.write(vec![one_of(round)]).await.unwrap();
+        writer.flush().await.unwrap();
+        drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
+        let caught_up = reading.resident();
+        assert!(
+            caught_up.abs_diff(opened) < 100_000,
+            "{opened} bytes counted of the copy, {caught_up} once caught up"
+        );
+    }
 }
 
 /// A restore keeps the share of the segments it takes from what is held.
@@ -539,7 +548,7 @@ async fn a_restore_keeps_the_share_of_what_it_reuses() {
         .unwrap();
     let restored = restoring.resident();
     assert!(
-        restored >= opened / 10 * 9,
+        restored.abs_diff(opened) < 100_000,
         "{opened} bytes counted as opened, {restored} once restored"
     );
 }

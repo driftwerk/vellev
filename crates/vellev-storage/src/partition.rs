@@ -1362,6 +1362,7 @@ impl Partition {
                     .await?
             }
         };
+        let took = before.zip(account::net()).map(|(before, now)| now - before);
         let tokenized_on = segments
             .iter()
             .map(|loaded: &Loaded| loaded.tokenized_on)
@@ -1377,31 +1378,30 @@ impl Partition {
             replayed.tokenized_on_threads = replayed.tokenized_on_threads.max(tokenized_on);
             replayed.tokenized_at_once = replayed.tokenized_at_once.max(tokenized_at_once);
         }
-        let read = account::net();
         let replay = try_join_all(manifest.replay.iter().map(|key| async move {
             let log: LogSegment = decode(key, Kind::Log, &self.fetch(key).await?)?;
             Ok::<_, StorageError>((key.clone(), log))
         }))
         .await?;
-        // And what the manifest's replay logs took, which are not theirs
-        // either.
-        let logs = read.zip(account::net()).map(|(read, now)| now - read);
+        // With the manifest's replay logs, which are not part of what is
+        // built next.
+        let read = account::net();
         let key = key.to_string();
         let (state, together, built) = blocking(move || {
             let (position, after) = (manifest.position, manifest.replay_after);
             threads.replay(move || {
                 let state = State::from_manifest(&key, manifest, segments)?;
-                // The segments and what the state holds of their rows, before
-                // any log is replayed.
-                let built = account::net();
+                // What the state holds of the segments' rows, before any log
+                // is replayed.
+                let built = read.zip(account::net()).map(|(read, now)| now - read);
                 let (state, together) = state.replayed(&key, position, after, &replay)?;
                 Ok::<_, StorageError>((state, together, built))
             })
         })
         .await??;
         let mut state = state;
-        if let (Some(before), Some(logs), Some(built)) = (before, logs, built) {
-            state.charge_segments(built - before - logs);
+        if let (Some(took), Some(built)) = (took, built) {
+            state.charge_segments(took, built);
         }
         self.replayed_together(together);
         Ok(state)

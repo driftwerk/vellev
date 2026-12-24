@@ -3811,6 +3811,10 @@ impl Node {
             }
         }
         let opened = self.0.opening(tenant, true).await;
+        // Never among the tenants: its account is let go of here.
+        if let Ok(tenant) = &opened {
+            tenant.handover.lock().expect("handover lock").take();
+        }
         if opened.is_err() {
             self.0.opened().lost.remove(tenant);
         }
