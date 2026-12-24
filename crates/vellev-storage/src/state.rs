@@ -489,6 +489,9 @@ pub(crate) struct Loaded {
     pub tokenized_at_once: usize,
     /// What its rows and indexes come to, if worked out as they were built.
     pub parts: Option<Parts>,
+    /// What a segment already in a state was charged; none for one this
+    /// load reads.
+    pub charged: Option<isize>,
 }
 
 impl Loaded {
@@ -501,6 +504,7 @@ impl Loaded {
             tokenized_on: 0,
             tokenized_at_once: 0,
             parts: None,
+            charged: None,
         }
     }
 
@@ -662,6 +666,10 @@ struct Segment {
     gone: Gone,
     /// About how many bytes the segment takes in memory.
     resident: usize,
+    /// What the load that read it took for it beyond [`Self::resident`], or
+    /// less than it: its share of the load's charge (node memory note,
+    /// M6b). None until that load charges it.
+    charged: Option<isize>,
     /// What its rows and indexes come to, for a merge's reckoning.
     parts: Parts,
 }
@@ -1653,6 +1661,9 @@ struct Memtable {
     indexes: Indexes,
     /// About how many bytes `rows` take, with what indexes them.
     bytes: usize,
+    /// What replaying logs into these rows took beyond what they are
+    /// reckoned at, or less than it, until the first flush.
+    charged: isize,
     /// What `rows` come to for a flush's reckoning.
     sizes: Sizes,
     /// For each collection, how many versions of its rows with a vector
@@ -1794,6 +1805,8 @@ impl LiveRows for HashMap<RowKey, Location> {
 /// committed files.
 #[derive(Debug, Clone, Default)]
 pub struct State {
+    /// What the load that last charged the segments took for those it read.
+    segments_took: isize,
     position: LogPosition,
     head: Option<String>,
     /// The latest checkpoint's key.
@@ -2420,6 +2433,8 @@ pub(crate) fn curves(indexes: &Indexes) -> Vec<SegmentCurve> {
 pub struct Figures {
     /// As [`State::resident`].
     pub resident: usize,
+    /// As [`State::charge`].
+    pub charge: isize,
     /// As [`State::unflushed`].
     pub unflushed: usize,
     /// As [`State::unflushed_bytes`].
@@ -2440,7 +2455,45 @@ pub struct Figures {
     pub full_unclustered: usize,
 }
 
+impl Figures {
+    /// What the partition is held to the memory budget at: what it is
+    /// reckoned to take, put right by what its loads took.
+    pub fn counted(&self) -> usize {
+        self.resident.saturating_add_signed(self.charge)
+    }
+}
+
 impl State {
+    /// What the loads of what is held took beyond [`Self::resident`], or
+    /// less than it where negative (node memory note, M6b).
+    pub fn charge(&self) -> isize {
+        let segments = self.segments.iter();
+        let segments: isize = segments.filter_map(|segment| segment.charged).sum();
+        segments + self.memtable.charged
+    }
+
+    /// Charge the segments a load has just read with what it took for them,
+    /// `took`, beyond what they are reckoned at, each by its size.
+    pub(crate) fn charge_segments(&mut self, took: isize) {
+        self.segments_took = took;
+        let unread = |segment: &&mut Segment| segment.charged.is_none();
+        let read: usize = (self.segments.iter_mut().filter(unread))
+            .map(|segment| segment.resident)
+            .sum();
+        let excess = took as i128 - read as i128;
+        for segment in self.segments.iter_mut().filter(unread) {
+            let share = excess * segment.resident as i128 / read.max(1) as i128;
+            segment.charged = Some(share as isize);
+        }
+    }
+
+    /// Charge the memtable with what a load that has ended, temporaries and
+    /// all, holds beyond its segments and what the rows are reckoned at.
+    pub(crate) fn charge_memtable(&mut self, holds: isize) {
+        let reckoned = self.unflushed_bytes() as isize;
+        self.memtable.charged = holds - self.segments_took - reckoned;
+    }
+
     /// The epoch of the content this state holds.
     pub fn epoch(&self) -> Epoch {
         self.epoch
@@ -2481,6 +2534,7 @@ impl State {
     pub fn figures(&self) -> Figures {
         let mut figures = Figures {
             resident: self.resident(),
+            charge: self.charge(),
             unflushed: self.unflushed(),
             unflushed_bytes: self.unflushed_bytes(),
             probes: self.probes(),
@@ -2931,6 +2985,7 @@ impl State {
                 tokenized_on: 0,
                 tokenized_at_once: 0,
                 parts: Some(segment.parts.clone()),
+                charged: Some(segment.charged.unwrap_or(0)),
             };
             (segment.meta.key.as_str(), loaded)
         })
@@ -3061,7 +3116,12 @@ impl State {
     ) -> Result<()> {
         let indexes = loaded.indexed(&meta.key, &self.catalog)?;
         let parts = loaded.parts_of(&indexes);
-        let Loaded { file, vectors, .. } = loaded;
+        let Loaded {
+            file,
+            vectors,
+            charged,
+            ..
+        } = loaded;
         let corrupt = |reason: &str| StorageError::corrupt(&meta.key, reason);
         if u32::try_from(file.rows.len()).is_err() {
             return Err(corrupt("more rows than a segment can number"));
@@ -3115,6 +3175,7 @@ impl State {
             indexes,
             dead,
             parts,
+            charged,
         });
         Ok(())
     }
@@ -3866,6 +3927,7 @@ impl State {
             indexes,
             dead,
             parts,
+            charged: Some(0),
         };
         let segments: Vec<Segment> = self.segments.splice(run, [merged]).collect();
         Discarded {
@@ -4104,8 +4166,11 @@ impl State {
                 indexes,
                 dead,
                 parts,
+                charged: Some(0),
             });
         }
+        // The rows replayed leave with the flush, or are indexed afresh.
+        self.memtable.charged = 0;
         let flushed: HashSet<RowKey> = snapshot.tombstones.into_iter().collect();
         self.memtable
             .tombstones

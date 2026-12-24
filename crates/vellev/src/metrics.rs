@@ -1168,6 +1168,14 @@ impl Collector for Counted {
             None,
             gauge.metric_type(),
         )?)?;
+        let over = node.over_budget();
+        let gauge = ConstGauge::new(i64::try_from(over).unwrap_or(i64::MAX));
+        gauge.encode(encoder.encode_descriptor(
+            "memory_over_budget",
+            "How many bytes over its memory budget the last sweep left the node, with nothing more it could let go: 0 within it",
+            None,
+            gauge.metric_type(),
+        )?)?;
         let mut family = encoder.encode_descriptor(
             "merges_stopped",
             "Merges stopped, or cut off with their task past where a stop ends them, each counted once, by what first stopped it: a sweep letting its tenant go (one whose merge had not planned, which includes an attempt yet to find it had nothing to do, or one kept for its merge as long as it is kept at the most) or the hard line on measured memory (counted as let_go, though a tenant something holds is kept), its lease lost or its writer unable to write, its tenant dropped, or the node shutting down",

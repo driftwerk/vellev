@@ -653,6 +653,13 @@ impl<F> Drop for Accounted<F> {
     }
 }
 
+/// The net of the account this thread works for. None where it works for
+/// none, or where the process's allocator books nothing to it.
+pub(crate) fn net() -> Option<isize> {
+    let held = current()?.held();
+    (held > 0).then_some(held)
+}
+
 /// What each account starts at, for what is made where it is not booked.
 pub const FLOOR: u64 = 64 * 1024;
 

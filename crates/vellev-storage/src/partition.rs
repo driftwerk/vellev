@@ -1149,6 +1149,10 @@ impl Partition {
                         })
                         .await??;
                         self.replayed_together(together);
+                        let mut state = state;
+                        if let Some(holds) = account::net() {
+                            state.charge_memtable(holds);
+                        }
                         let replaced = self.changing(|now| std::mem::replace(now, state));
                         // What is replaced was not this load's to hold, and its
                         // going is not booked to it.
@@ -1170,6 +1174,9 @@ impl Partition {
                 // it ends: given up or not, no other replay runs beside it.
                 let (published, logs) = (self.state.clone(), tail.logs);
                 let epoch = committed.epoch;
+                // A first load's alone: a copy following along charges
+                // nothing for the logs it applies.
+                let first = ours && position == LogPosition::default();
                 #[cfg(test)]
                 let replaying = self.replaying.lock().expect("hook lock").clone();
                 let together = blocking(move || {
@@ -1200,6 +1207,9 @@ impl Partition {
                 })
                 .await??;
                 self.replayed_together(together);
+                if let Some(holds) = account::net().filter(|_| first) {
+                    self.changing(|state| state.charge_memtable(holds));
+                }
             }
         }
         Ok(committed.log_position)
@@ -1280,6 +1290,9 @@ impl Partition {
         // holds none. A segment's segment and index files are fetched on
         // one of the open's own two leaves or one of the node's spare, one
         // for each slot, held until it is decoded (M6a).
+        // What the load holds before it reads a segment: the manifest and
+        // the log tails, which are not the segments' to be charged with.
+        let before = account::net();
         let decodes = Decodes::shared();
         let threads = account::Threads::of_the_current_account(decodes.slots());
         let threads = Arc::new(threads.map_err(StorageError::Background)?);
@@ -1349,6 +1362,9 @@ impl Partition {
                     .await?
             }
         };
+        let took = before
+            .zip(account::net())
+            .map(|(before, now)| now - before);
         let tokenized_on = segments
             .iter()
             .map(|loaded: &Loaded| loaded.tokenized_on)
@@ -1378,6 +1394,10 @@ impl Partition {
             })
         })
         .await??;
+        let mut state = state;
+        if let Some(took) = took {
+            state.charge_segments(took);
+        }
         self.replayed_together(together);
         Ok(state)
     }
@@ -3887,6 +3907,7 @@ impl Writer {
         };
         let (file, indexes, parts, _segment, _column, _index, _probe) = held.into_inner();
         let loaded = Loaded {
+            charged: Some(0),
             file: Arc::new(file),
             vectors: Arc::new(vectors),
             indexes: Some(Arc::new(indexes)),

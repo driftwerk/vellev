@@ -856,6 +856,8 @@ pub struct Tenant {
     unflushed: Arc<unflushed::Unflushed>,
     /// When the tenant was last asked for.
     used: Mutex<Instant>,
+    /// How long it took to open.
+    opened_in: Duration,
     limits: Arc<Limits>,
     /// The restore running here, if any.
     running: Mutex<Option<Running>>,
@@ -2453,7 +2455,13 @@ struct Held {
     id: TenantId,
     kind: Kind,
     unused: Duration,
+    /// What it is held to the budget at: `reckoned` and its charge.
     size: usize,
+    /// What it is reckoned to take, its charge left out.
+    reckoned: usize,
+    /// How long it must have gone unused before loads and charges may have it
+    /// let go.
+    keep_for: Duration,
     /// A copy warming opened that nobody has read.
     warmed: bool,
 }
@@ -2487,6 +2495,8 @@ struct Taken {
     kept_by: KeptBySweeps,
     /// About how many bytes what was taken out held.
     freed: usize,
+    /// And as it was reckoned, its charges left out.
+    freed_reckoned: usize,
     /// How many were taken out for being idle, and for the budget.
     idle: u64,
     for_budget: u64,
@@ -2528,6 +2538,7 @@ impl Taken {
         let tenant = tenant.clone();
         self.going.push(Going { tenant, building });
         self.freed += held.size;
+        self.freed_reckoned += held.reckoned;
         true
     }
 
@@ -2614,6 +2625,7 @@ impl Taken {
                 if same && Arc::strong_count(following) == 2 && Arc::strong_count(copy) == 2 {
                     open.followers.remove(&held.id);
                     self.freed += held.size;
+        self.freed_reckoned += held.reckoned;
                     return true;
                 } else if same {
                     self.kept_by.count(KeptFor::Held);
@@ -2730,6 +2742,8 @@ struct Inner {
     /// The merge builds of every tenant this node writes for, taken in
     /// turns, at most [`MERGE_BUILDS`] at once.
     merge_builds: Arc<MergeBuilds>,
+    /// How far over the memory budget the last sweep left the node.
+    over_budget: AtomicU64,
     /// The loads under way on this node, and what they hold.
     loads: Arc<Loads>,
     /// What the last sweep found the node holding: see [`Node::census`].
@@ -3156,6 +3170,7 @@ impl Node {
             ),
             warm: warm::Warm::default(),
             merge_builds: merge_builds(&settings),
+            over_budget: AtomicU64::new(0),
             loads: Arc::default(),
             census: Mutex::default(),
             sweeping: Arc::new(tokio::sync::Mutex::new(())),
@@ -3302,6 +3317,12 @@ impl Node {
     /// hold one. Each is a read of what its state counts as it changes.
     pub fn resident(&self) -> usize {
         self.0.resident()
+    }
+
+    /// How many bytes over its memory budget the last sweep left the node,
+    /// with nothing more it could let go: 0 within it.
+    pub fn over_budget(&self) -> u64 {
+        self.0.over_budget.load(Ordering::Relaxed)
     }
 
     /// What the loads under way hold (node memory note, M6b). None where the
@@ -4240,7 +4261,12 @@ impl Inner {
         };
         let (idle, recent) = (self.settings.tenant_idle, RESIDENT_AT_LEAST);
         let abandoned = self.merge_builds.abandoned();
+        // What is reckoned to be held, and beyond it what the tenants' loads
+        // took and what the loads under way hold (node memory note, M6b).
+        let reckoned = held.iter().map(|held| held.reckoned).sum::<usize>() + abandoned;
+        let loading = usize::try_from(self.loads.loading().unwrap_or(0)).unwrap_or(usize::MAX);
         let total = held.iter().map(|held| held.size).sum::<usize>() + abandoned;
+        let total = total.saturating_add(loading);
         // Within the budget, no tenant in use need be spared any longer.
         if self.settings.memory.is_none_or(|budget| total <= budget) {
             for held in held.iter().filter(|held| held.unused < idle) {
@@ -4270,7 +4296,8 @@ impl Inner {
         if let Some(hold) = hold {
             hold.reached_here().await;
         }
-        let taken = self.taken_out(&idle, &older, total);
+        let latest = held.iter().map(|held| held.unused).min();
+        let taken = self.taken_out(&idle, &older, total, reckoned, latest);
         self.kept_by_sweeps
             .lock()
             .expect("kept by sweeps lock")
@@ -4282,7 +4309,9 @@ impl Inner {
         if let Some(budget) = self.settings.memory {
             // Only what was taken out comes off: what something else held
             // is held still.
-            let left = total - taken.freed;
+            let left = total.saturating_sub(taken.freed);
+            let over = left.saturating_sub(budget);
+            self.over_budget.store(over as u64, Ordering::Relaxed);
             if left > budget {
                 tracing::warn!(
                     budget,
@@ -4433,7 +4462,7 @@ impl Inner {
         (self.opened().tenants.values())
             .filter_map(|opening| opening.get())
             .filter(|tenant| tenant.work.spared_since().is_some())
-            .map(|tenant| tenant.figures().resident)
+            .map(|tenant| tenant.figures().counted())
             .sum()
     }
 
@@ -4444,7 +4473,7 @@ impl Inner {
         let open = self.opened();
         let writers: usize = (open.tenants.values())
             .filter_map(|opening| opening.get())
-            .map(|tenant| tenant.figures().resident)
+            .map(|tenant| tenant.figures().counted())
             .sum();
         let copies: usize = (open.followers.values())
             .filter_map(|following| following.get())
@@ -4480,15 +4509,27 @@ impl Inner {
         };
         held.into_iter()
             .map(|(id, kind)| {
-                let (unused, size, warmed) = match &kind {
-                    Kind::Writer(_, tenant) => (tenant.idle(), tenant.figures().resident, false),
-                    Kind::Copy(_, copy) => (copy.idle(), copy.resident(), copy.warmed().is_some()),
+                let (unused, figures, opened_in, warmed) = match &kind {
+                    Kind::Writer(_, tenant) => {
+                        (tenant.idle(), tenant.figures(), tenant.opened_in, false)
+                    }
+                    Kind::Copy(_, copy) => (
+                        copy.idle(),
+                        copy.figures(),
+                        copy.opened_in,
+                        copy.warmed().is_some(),
+                    ),
                 };
+                // Kept from what only loads and charges would push out, the
+                // longer the dearer it is to open again.
+                let keep_for = (self.settings.churn_window).max(opened_in.saturating_mul(10));
                 Held {
                     id,
                     kind,
                     unused,
-                    size,
+                    size: figures.counted(),
+                    reckoned: figures.resident,
+                    keep_for,
                     warmed,
                 }
             })
@@ -4536,7 +4577,14 @@ impl Inner {
     /// only if [`Taken::take`] finds it free to go. Those something else
     /// holds are kept, and the next is tried, so that what can go goes
     /// first.
-    fn taken_out(&self, idle: &[&Held], older: &[&Held], total: usize) -> Taken {
+    fn taken_out(
+        &self,
+        idle: &[&Held],
+        older: &[&Held],
+        total: usize,
+        reckoned: usize,
+        latest: Option<Duration>,
+    ) -> Taken {
         let mut open = self.opened();
         let mut taken = Taken {
             spared_at_most: self.settings.spared_at_most,
@@ -4547,8 +4595,16 @@ impl Inner {
         }
         if let Some(budget) = self.settings.memory {
             for held in older {
-                if total - taken.freed <= budget {
-                    break;
+                // What the reckoning alone would let go is let go. What only
+                // charges and loads push over lets go no tenant used of late,
+                // and never the one used last.
+                if reckoned.saturating_sub(taken.freed_reckoned) <= budget {
+                    if total.saturating_sub(taken.freed) <= budget {
+                        break;
+                    }
+                    if held.unused < held.keep_for || Some(held.unused) == latest {
+                        continue;
+                    }
                 }
                 taken.take(&mut open, held, true);
             }
@@ -4641,7 +4697,9 @@ impl Inner {
                 true => Writer::open_lost(blobs, coordinator, lease.clone(), &committed).await,
             }
         };
+        let begun = Instant::now();
         let opened = self.loads.of(|| Box::pin(opening)).await;
+        let opened_in = begun.elapsed();
         let still_held =
             !hold.is_lost() && Instant::now() < *deadline.lock().expect("deadline lock");
         let writer = match opened {
@@ -4721,6 +4779,7 @@ impl Inner {
             backlog_rows: self.settings.backlog(),
             unflushed: self.unflushed.clone(),
             used: Mutex::new(Instant::now()),
+            opened_in,
             limits: self.limits.clone(),
             running: Mutex::default(),
         }))

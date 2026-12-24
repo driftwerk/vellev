@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 use tokio::time::Instant;
 
 use tokio::sync::OnceCell;
@@ -11,7 +12,7 @@ use vellev_core::{CollectionName, Embedding, TenantId};
 use vellev_embed::Embedders;
 use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogPosition};
 use vellev_storage::format::FORMAT_VERSION;
-use vellev_storage::{Follower, Mutation, Observer, Partition, State, StorageError};
+use vellev_storage::{Figures, Follower, Mutation, Observer, Partition, State, StorageError};
 
 use crate::{key, Asked, Inner, Node, NodeError, Outcome, Result, Tenant};
 
@@ -173,6 +174,8 @@ impl Reader {
 pub struct Followed {
     follower: Follower,
     embedders: Arc<Embedders>,
+    /// How long it took to open.
+    pub(crate) opened_in: Duration,
     used: Mutex<Instant>,
     /// Where on the warm list the copy stood, while it was opened by
     /// warming and nobody has read it since (see [`Node::warming`]); else
@@ -205,10 +208,15 @@ impl Followed {
         *self.used.lock().expect("use lock")
     }
 
+    /// What the copy comes to, as it was last changed.
+    pub(crate) fn figures(&self) -> Figures {
+        self.follower.partition().figures()
+    }
+
     /// About how many bytes the copy takes in memory, as it was last
     /// changed: read without its lock.
     pub(crate) fn resident(&self) -> usize {
-        self.follower.partition().figures().resident
+        self.follower.partition().figures().counted()
     }
 
     fn reached(&self, incarnation: Incarnation, position: LogPosition) -> bool {
@@ -464,6 +472,7 @@ impl Inner {
             .committed(&key(tenant))
             .await?
             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
+        let begun = Instant::now();
         let follower = self
             .loads
             .of(|| {
@@ -481,6 +490,7 @@ impl Inner {
             follower,
             embedders: self.embedders.clone(),
             used: Mutex::new(Instant::now()),
+            opened_in: begun.elapsed(),
             warmed: AtomicUsize::new(warmed.unwrap_or(NOT_WARMED)),
         });
         self.bound_followers();
