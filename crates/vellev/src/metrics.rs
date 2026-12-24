@@ -28,7 +28,7 @@ use prometheus_client::encoding::{DescriptorEncoder, EncodeLabelSet, EncodeMetri
 use prometheus_client::encoding::{MetricEncoder, NoLabelSet};
 use prometheus_client::metrics::counter::ConstCounter;
 use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::gauge::ConstGauge;
+use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
@@ -244,6 +244,16 @@ impl Metrics {
         let work = Histograms::new_with_constructor(counts as fn() -> Histogram);
         let selectivity = Histograms::new_with_constructor(shares as fn() -> Histogram);
         let mut registry = Registry::with_prefix("vellev");
+        // Which program is answering, for whoever measures it (DW-1094). A
+        // gauge: Prometheus' text format has no `info` type, and refuses a
+        // whole scrape that names one.
+        let build = Family::<Vec<(&str, &str)>, Gauge>::default();
+        build.get_or_create(&vec![("commit", crate::COMMIT)]).set(1);
+        registry.register(
+            "build_info",
+            "The commit the node was built from, or \"unknown\"",
+            build,
+        );
         registry.register(
             "request_seconds",
             "How long a request to a keyed route took, from its arrival to its response being made",

@@ -20,10 +20,18 @@ COPY --from=onnxruntime /opt/onnxruntime /opt/onnxruntime
 ENV ORT_LIB_LOCATION=/opt/onnxruntime ORT_SKIP_DOWNLOAD=1
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+# The commit the program says it is (`vellev commit`): .git is not in the
+# context, so whoever builds says it, and unsaid it is "unknown".
+ARG VELLEV_COMMIT=
+# Downloads are cached between builds; compiled output never is. Cargo goes
+# by file times, so a target directory shared between builds hands one source
+# tree another's program (DW-1094; scripts/two-builds/check.sh). The target
+# directory goes in the same step, so that no layer holds it. Cargo's lock
+# lies outside the registry's cache, so builds at once get a copy each.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=private \
     cargo build --release --locked -p vellev \
-    && cp target/release/vellev /usr/local/bin/vellev
+    && cp target/release/vellev /usr/local/bin/vellev \
+    && rm -rf target
 
 FROM debian:trixie-slim
 RUN apt-get update \
