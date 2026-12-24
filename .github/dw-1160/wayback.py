@@ -72,7 +72,7 @@ def wayback(sabotage):
                 for tenant in ("chat", "hub"):
                     ask(port, "POST", f"/v1/tenants/{tenant}/backups")
             say(f"{label}: wrote; merges={merges(metrics(mport))} files in the store={len(stored('vellev-data'))}")
-            held = everything(port, ALL)
+            held = everything(port, ALL, first=True)
             # Every acknowledged write is there and every delete took effect.
             new_ids, deleted = live_ids(base)
             expected.difference_update(deleted)

@@ -4,7 +4,7 @@ import hashlib, json, re, urllib.parse
 from common import *
 
 
-def everything(port, which):
+def everything(port, which, first=False):
     """Every object, whole, of every collection, and what some searches answer."""
     held = {}
     for tenant, name in which:
@@ -14,7 +14,7 @@ def everything(port, which):
             page = ask(port, "POST", f"{path}/list", {"limit": 500, "vectors": True, **({"after": after} if after else {})})
             rows = page["objects"]
             for row in rows:
-                if not row.get("vector"):
+                if first and not row.get("vector"):
                     raise NoResult(f"an object listed with no vector: {tenant}/{name} {row['id']}")
                 whole = json.dumps([row.get("properties"), row.get("vector")], sort_keys=True)
                 objects[row["id"]] = hashlib.sha256(whole.encode()).hexdigest()
@@ -27,7 +27,7 @@ def everything(port, which):
 
         keyword = [hits("keyword", {"text": text, "limit": 10}) for text in ("heron quartz", "amber", "willow pine slate")]
         nearest = [hits("nearest", {"vector": vector(n), "limit": 10}) for n in (7, 8, 9)]
-        if not objects or not all(keyword) or not all(nearest):
+        if first and (not objects or not all(keyword) or not all(nearest)):
             raise NoResult(f"nothing to compare in {tenant}/{name}")
         held[f"{tenant}/{name}"] = {"objects": objects, "keyword": keyword, "nearest": nearest}
     return held

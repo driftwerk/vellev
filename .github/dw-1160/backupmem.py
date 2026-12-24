@@ -25,7 +25,7 @@ def load_and_settle(port, mport):
         raise NoResult(f"loaded {acked.value} of {BACKUP_ROWS}")
     # Until no merge has ended for two minutes.
     seen, since, began = None, time.time(), time.time()
-    while time.time() - since < 120:
+    while seen is None or time.time() - since < 120:
         if not running():
             return False
         if time.time() - began > 900:
@@ -46,7 +46,11 @@ def backup_round(version, tag):
         # Ten samples a second: a part held for a moment must not fall between two.
         sampler = Sampler(every=0.1)
         collection(port, "one", "notes")
-        warm_up(port)
+        try:
+            warm_up(port)
+        except RuntimeError:
+            if running():
+                raise
         clients = Clients(port, tag, ["one"], 20, 1, 10)
         result = {"tag": tag, "version": version, "killed": True, "finished": False, "adds_mib": None}
         asked = ended = status = None

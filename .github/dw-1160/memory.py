@@ -29,6 +29,8 @@ def fetch_model():
     try:
         warm_up(start(OLD))
         stop()
+    except RuntimeError as error:
+        raise NoResult(f"the model could not be fetched: {error!r}")
     finally:
         clean()
 
@@ -56,7 +58,11 @@ def memory_round(version, load, tag, sabotage=None):
         tenants = list(writers)
         for tenant in tenants:
             collection(port, tenant, "notes")
-        warm_up(port)
+        try:
+            warm_up(port)
+        except RuntimeError:
+            if running():
+                raise
         longest = max(rows / per_second for rows, per_second, _ in writers.values())
         began = time.time()
         deadline = began + 2 * longest + 300

@@ -52,6 +52,8 @@ def search(port, tenants, rate, done, path):
                              {"vector": vector(n), "limit": 10}, raw=True, timeout=30)[0]
             except (OSError, http.client.HTTPException):
                 status = 0
+            if time.time() - due > 30:
+                status = 0
             with lock:
                 out.write(f"{due} {time.time() - due} {status}\n")
 

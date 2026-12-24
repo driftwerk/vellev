@@ -40,6 +40,6 @@ def backup_verdict(rounds):
     adds = [r["adds_mib"] for r in new]
     old_adds = [r["adds_mib"] for r in old]
     why = (f"new adds {adds} MiB (old adds {old_adds}{'' if max(old_adds) > 128 else ': old shows no fault, so this proves less'}), "
-           f"new p99 {p99(new)} ms, old p99 {p99(old)} ms, allowed median {allowed}, new failed searches {failed}")
+           f"new p99 {p99(new)} ms, new failed during the backups {sum(r['searches_during']['failed'] for r in new)}, old p99 {p99(old)} ms, allowed median {allowed}, new failed searches {failed}")
     ok = max(adds) <= 128 and statistics.median(p99(new)) <= allowed and not failed
     return ("pass" if ok else "fail"), why

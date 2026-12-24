@@ -35,7 +35,7 @@ def restore_one(writer, restorer, sabotage):
                 raise NoResult("no large file was flushed")
             time.sleep(5)
         changes(port, rows(range(BIG_ROWS, BIG_ROWS + 300), "tail"))
-        at_backup = everything(port, BIG)
+        at_backup = everything(port, BIG, first=True)
         backup = ask(port, "POST", "/v1/tenants/big/backups", tries=1, timeout=900)
         large = [(size, etag) for _, size, etag in stored("vellev-backups") if size > PART]
         # The store ends the ETag of a file uploaded in parts with how many.
