@@ -102,7 +102,7 @@ async fn positions(store: &Arc<dyn Blobs>, timeline: &Timeline) -> Result<Vec<Lo
     Ok(positions)
 }
 
-async fn link_at(
+pub(crate) async fn link_at(
     store: &Arc<dyn Blobs>,
     timeline: &Timeline,
     position: LogPosition,
@@ -112,7 +112,11 @@ async fn link_at(
 }
 
 /// `link`'s frame, whole and as its header sums it.
-async fn frame_of(store: &Arc<dyn Blobs>, timeline: &Timeline, link: &Link) -> Result<Bytes> {
+pub(crate) async fn frame_of(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    link: &Link,
+) -> Result<Bytes> {
     let header = &link.header;
     let frame = match (&link.frame, header.body) {
         (Some(frame), Body::Inline) => frame.clone(),
@@ -256,7 +260,7 @@ fn is_broken(error: &StorageError) -> bool {
 /// declares a gap that holds: `after` is the newest position shipped
 /// below it, or nothing is. A gap that said another would name positions
 /// that were shipped as lost, or leave lost ones unnamed.
-fn gap_holds(header: &Header, positions: &[LogPosition]) -> Result<()> {
+pub(crate) fn gap_holds(header: &Header, positions: &[LogPosition]) -> Result<()> {
     let Some(gap) = header.gap else {
         return Ok(());
     };

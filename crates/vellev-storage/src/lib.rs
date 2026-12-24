@@ -31,6 +31,7 @@ mod partition;
 pub mod prefix;
 mod published;
 pub mod restore_shipped;
+pub mod retention;
 mod search;
 pub mod shipper;
 mod spill;
@@ -50,7 +51,8 @@ pub use hybrid::{
 };
 pub use keyword::{Keywords, Scored, MAX_WEIGHT};
 pub use merge_builds::{
-    sections_ran_on, Holding, MergeBuilds, Probed, SectionRan, MERGE_BUILDS, TURN_IDLE_AT_MOST,
+    sections_ran_on, Holding, MergeBuilds, Probed, Room, SectionRan, MERGE_BUILDS,
+    TURN_IDLE_AT_MOST,
 };
 pub use mutation::{
     Batch, Condition, Mutation, Outcome, Receipt, Unembedded, Vectorize, Weight, DELETED_AT_MOST,

@@ -247,6 +247,16 @@ pub struct Config {
     /// Needs `VELLEV_BACKUP_STORE`. Off unless set.
     #[arg(long, env = "VELLEV_BACKUP_SHIPPING", default_value_t = false, action = clap::ArgAction::Set)]
     pub backup_shipping: bool,
+    /// Work out what a clean-up of the shipped log could delete, and report
+    /// it in metrics and the log, keeping points restorable at least this
+    /// long, in seconds (DW-668, step 1). **Nothing is deleted**: this is a
+    /// report. Needs shipping and a backup store; at least twice
+    /// `VELLEV_BACKUP_EVERY_SECS`. Off unless set.
+    #[arg(long, env = "VELLEV_BACKUP_LOG_PLAN_SECS")]
+    pub backup_log_plan_secs: Option<u64>,
+    /// How often one tenant is planned, in seconds: at least 300.
+    #[arg(long, env = "VELLEV_BACKUP_LOG_PLAN_EVERY_SECS", default_value_t = 3600, value_parser = clap::value_parser!(u64).range(300..=7 * 24 * 60 * 60))]
+    pub backup_log_plan_every_secs: u64,
     /// How long a node's claim to back a tenant up or restore it lasts
     /// unless renewed, in seconds: a node that dies holding one blocks the
     /// tenant's backups and restores for no longer. A third of it must
@@ -328,6 +338,13 @@ pub struct Config {
     /// do not count, being the operating system's to page out.
     #[arg(long, env = "VELLEV_MEMORY_MB")]
     pub memory_mb: Option<usize>,
+    /// About how many megabytes of unflushed rows the node holds across its
+    /// tenants: past half of it the tenants holding the most are flushed
+    /// early, and at all of it writes are refused (429) until a flush frees
+    /// room. Unset, an eighth of the cgroup's `memory.max`, or no bound
+    /// where the cgroup has no limit. 0 for no bound.
+    #[arg(long, env = "VELLEV_UNFLUSHED_MB")]
+    pub unflushed_mb: Option<usize>,
     /// The share, from 0 to 1, of vector searches that are run again,
     /// exactly, in the background, and the nearest ten each found compared:
     /// the recall of real queries, reported per tenant and collection (see
@@ -858,6 +875,8 @@ impl Config {
                 .unwrap_or_default(),
             backups_scheduled: self.backups_scheduled,
             shipping: self.backup_shipping,
+            log_plan: self.backup_log_plan_secs.map(Duration::from_secs),
+            log_plan_every: Duration::from_secs(self.backup_log_plan_every_secs),
             backup_claim: Duration::from_secs(self.backup_claim_secs),
             purge_after: Duration::from_secs(self.purge_after_secs),
             transfers: self.store_client().transfers(),
@@ -874,6 +893,11 @@ impl Config {
                 .memory_mb
                 .map(|megabytes| megabytes.saturating_mul(1024 * 1024)),
             served: self.served()?,
+            unflushed_bytes: match self.unflushed_mb {
+                Some(0) => None,
+                Some(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
+                None => memory.unflushed_bytes(),
+            },
             hard_line: memory.hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };

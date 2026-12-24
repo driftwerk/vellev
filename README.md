@@ -495,6 +495,60 @@ It then waits ten seconds, thirty while a stopped merge is still ending,
 before stopping another, unless memory has climbed by 2% of the limit
 meanwhile (`vellev_hard_line_stops_total`). 0 turns the line off, and a
 cgroup with no `memory.max` has none. Flushes and opens are not stopped.
+No merge is begun whose build is reckoned not to fit under that line: a
+smaller one is made if one fits, and one passed over is counted
+(`vellev_merges_skipped_total{reason="no_room_in_memory"}`), with a warning
+when the same tenant's keeps being.
+
+The rows not yet flushed are bounded in bytes too, and writes are refused
+with 429 and a `retry-after` past that bound or near the memory limit
+(`vellev_writes_held_for_memory_total`). Deletes and changes to collections,
+which add no rows, are always taken. **This does not bound the node's
+memory: large writes can still get it killed, even one sender at a time.**
+In tests on 2 GiB, 20
+requests of about 30 MiB at once killed the node, and so did one sender of
+33 MiB writes back to back (DW-1052). The two limits:
+
+- `VELLEV_UNFLUSHED_MB` bounds the rows not yet flushed, across all
+  tenants; unset, it is an eighth of the cgroup's `memory.max`, and 0 is no
+  bound (the memory line below still applies). The write that reaches it is
+  taken whole, so while flushes work the rows can pass the bound by less than
+  one write; while they fail, one more write per tenant can pass it. Past half of it the tenants
+  holding the most are flushed early, two at a time, however few their rows.
+  A tenant whose flushes are failing is refused once it holds a quarter of
+  the bound, or the failing hold half of it between them, so that they do not
+  stop the others. Writes waiting for their vectors to be made wait within
+  half the bound between them, a tenant's within a quarter; one whose way of
+  embedding has nothing waiting on it is taken besides.
+  One write that would by itself hold more than the bound is refused before
+  any of its vectors are made, with 413 `too_large`, however empty the node:
+  nothing of it is stored, and sending it again changes nothing. Send it in
+  smaller batches; the refusal's `limit` is the bound, in `held_bytes`, which
+  is what the node reckons the rows will take, not the request's length. A
+  retry of a write already taken gets its first answer. The importer makes a
+  refused page an object at a time, which is slow if every page is over the
+  bound: lower `--page` or `--batch-bytes` then. The client's `store_all` does not split
+  again, so lower its batch on a small container. One object over the bound
+  by itself needs a node with more memory.
+- While anonymous memory is at or past ten points under the hard line (75%
+  of `memory.max` by default) writes are refused while what a flush could
+  free is a sixteenth of the bound (16 MiB at 2 GiB) or more, and it is
+  flushed; under that they are taken. At the hard line itself every
+  write that adds rows is refused. Rows already flushed
+  stay in memory while their tenants are in use, so a node written to faster
+  than its tenants are let go reaches its capacity and stays there: give it
+  more memory, or fewer tenants. 0 for the hard line turns this off too.
+- That capacity, measured: under five minutes of bulk writes a 2 GiB node (3
+  CPUs, 768-dimension vectors, about 710 bytes of text a row, three tenants)
+  held about 250,000 rows, then refused every write that adds rows for as long
+  as the load went on. Reads were answered and every acknowledged row was
+  kept. When the load stopped it took writes again within seconds, with room
+  for only some thousands of rows (worked out, not measured). A tenant's rows
+  are let go after 15 minutes with no read or write. Alert on
+  `vellev_writes_held_for_memory_total` rising.
+
+The client crate asks again after a 429, up to its `attempts` (4); a bulk
+load is to keep waiting and asking past that.
 
 The node runs on jemalloc rather than the system's malloc. A flush or merge
 copies a run's vectors and frees the copies among what it keeps; glibc's

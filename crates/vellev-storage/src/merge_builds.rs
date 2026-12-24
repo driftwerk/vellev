@@ -11,7 +11,7 @@
 //! hold counts as draining until then.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -163,6 +163,10 @@ const OVER_PLAN: f64 = 2.6;
 #[derive(Debug)]
 pub struct MergeBuilds {
     turns: Gate,
+    /// See [`Self::fitting_in`].
+    room: OnceLock<Arc<dyn Room>>,
+    /// See [`Self::waited_for_room`].
+    waited_for_room: AtomicU64,
     /// Each build under way, from its turn to the end of the last work
     /// that holds what it gathered or built.
     under_way: Mutex<Vec<Arc<Reckoned>>>,
@@ -254,6 +258,13 @@ impl Drop for FlushShare {
     fn drop(&mut self) {
         self.builds.flushing.fetch_sub(self.bytes, Ordering::SeqCst);
     }
+}
+
+/// How many more bytes the process may take before its memory line, as
+/// measured.
+pub trait Room: std::fmt::Debug + Send + Sync {
+    /// `None` if it cannot be measured, when anything fits.
+    fn bytes(&self) -> Option<usize>;
 }
 
 /// What one build under way is reckoned to hold, and the stop of its merge.
@@ -377,6 +388,8 @@ impl MergeBuilds {
         assert!(at_once >= 1, "merges are built at least one at a time");
         Arc::new(Self {
             turns: Gate::new(at_once),
+            room: OnceLock::new(),
+            waited_for_room: AtomicU64::new(0),
             under_way: Mutex::default(),
             holding: Mutex::default(),
             let_go: Condvar::new(),
@@ -483,6 +496,39 @@ impl MergeBuilds {
     #[doc(hidden)]
     pub fn turns_free(&self) -> usize {
         self.turns.free()
+    }
+
+    /// Begin no merge from now on whose build is reckoned to take more
+    /// than `room` has beside the builds under way (DW-1052): stopped at
+    /// the line, one begun with no room for it allocates faster than it is
+    /// stopped. Once set, it stays.
+    pub fn fitting_in(&self, room: Arc<dyn Room>) {
+        let _ = self.room.set(room);
+    }
+
+    /// The most a build begun now may be reckoned to hold: what is left
+    /// under the line beside the builds under way, [`usize::MAX`] where
+    /// nothing is measured.
+    pub(crate) fn room(&self) -> usize {
+        let Some(room) = self.room.get().and_then(|room| room.bytes()) else {
+            return usize::MAX;
+        };
+        let under_way: usize = lock(&self.under_way)
+            .iter()
+            .map(|build| build.bytes.load(Ordering::SeqCst))
+            .sum();
+        room.saturating_sub(under_way)
+    }
+
+    /// Count a merge passed over for want of room.
+    pub(crate) fn passed_over_for_room(&self) {
+        self.waited_for_room.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many merges have been passed over for want of room in memory,
+    /// each time one was: a smaller one may have been made instead.
+    pub fn waited_for_room(&self) -> u64 {
+        self.waited_for_room.load(Ordering::SeqCst)
     }
 
     /// Hold the builds' grants, with what else is charged, to `allowance`

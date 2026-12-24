@@ -33,10 +33,12 @@ use vellev_storage::{
 };
 
 mod backing;
+mod log_plan;
 mod shipping;
 pub use backing::{
     BackupReport, BackupStage, ShippedPoint, ShippedRestored, LANDED_AFTER, WORST_BACKUPS,
 };
+pub use log_plan::LogPlanReport;
 pub use shipping::{ShippingReport, ShippingState, ShippingStatus};
 mod claim_clock;
 mod hard_line;
@@ -44,6 +46,7 @@ mod keys;
 mod limits;
 mod purging;
 mod reading;
+mod unflushed;
 mod warm;
 
 use keys::Keys;
@@ -162,6 +165,9 @@ fn merge_builds(settings: &Settings) -> Arc<MergeBuilds> {
     if let Some(allowance) = settings.merge_build_bytes {
         builds.allow(allowance);
     }
+    if let Some(line) = &settings.hard_line {
+        builds.fitting_in(Arc::new(hard_line::UnderTheLine(line.clone())));
+    }
     builds
 }
 
@@ -196,6 +202,11 @@ pub struct Settings {
     /// `flush_rows` is refused by [`Settings::check`], as no flush would
     /// ever be asked for and every write would be refused.
     pub backlog_rows: Option<usize>,
+    /// The bytes of unflushed rows the node holds across its tenants: past
+    /// half of them the tenants holding the most are flushed early, and at
+    /// all of them writes are refused, [`NodeError::Full`]. `None` for no
+    /// bound.
+    pub unflushed_bytes: Option<usize>,
     /// How long after a failed flush the tenant's next is tried, at the
     /// least: twice as long after each that fails in a row, up to 64 times
     /// this, and from this again once one goes through.
@@ -276,6 +287,16 @@ pub struct Settings {
     /// committed (DW-668), where every node registered may be shipped
     /// beside. Off unless set.
     pub shipping: bool,
+    /// Whether the node works out what a clean-up of the shipped log could
+    /// delete, and reports it, and how far back points are kept restorable
+    /// at least (DW-668, step 1). **It deletes nothing**: this is not the
+    /// clean-up and never becomes it. Absent, the node makes no request
+    /// for it. The larger of this and the tenant's restore window is what
+    /// the plan keeps. Needs shipping and a backup store, and at least
+    /// twice [`Settings::backup_every`].
+    pub log_plan: Option<Duration>,
+    /// How often one tenant is planned.
+    pub log_plan_every: Duration,
     /// How often the runs with commits to ship are shipped.
     pub ship_every: Duration,
     /// How often every partition is looked at, to begin shipping those that
@@ -443,6 +464,7 @@ impl Settings {
             merge_build_bytes: None,
             merge_builds: None,
             backlog_rows: None,
+            unflushed_bytes: None,
             flush_backoff: Duration::from_secs(1),
             restore_window: Duration::from_secs(14 * 24 * 60 * 60),
             grace: Duration::from_secs(60 * 60),
@@ -463,6 +485,8 @@ impl Settings {
             backup_every: Duration::from_secs(24 * 60 * 60),
             backups_scheduled: true,
             shipping: false,
+            log_plan: None,
+            log_plan_every: Duration::from_secs(3600),
             ship_every: Duration::from_secs(2),
             ship_begin_every: Duration::from_secs(60),
             backups_kept: Duration::from_secs(35 * 24 * 60 * 60),
@@ -526,8 +550,28 @@ impl Settings {
             .or_else(|| self.backlog_problem())
             .or_else(|| self.merge_builds_problem())
             .or_else(|| self.let_go_problem())
+            .or_else(|| self.log_plan_problem())
             .or_else(|| self.hard_line.as_ref().and_then(HardLine::problem))
             .map_or(Ok(()), |problem| Err(NodeError::Settings(problem)))
+    }
+
+    /// Why the plan of the log clean-up cannot be on by these settings, if
+    /// it cannot: it reads what shipping wrote, so shipping and a backup
+    /// store are needed; a plan for less than two backups' time is not a
+    /// meaningful retention; and a tenant is planned no more often than
+    /// every five minutes, a plan being many reads.
+    pub fn log_plan_problem(&self) -> Option<String> {
+        let keep = self.log_plan?;
+        if !self.shipping || self.backups.is_none() {
+            return Some("a log plan needs shipping and a backup store".into());
+        }
+        if keep < self.backup_every.saturating_mul(2) {
+            return Some("a log plan keeps at least twice the time between backups".into());
+        }
+        if self.log_plan_every < Duration::from_secs(300) {
+            return Some("a tenant is planned at most every five minutes".into());
+        }
+        None
     }
 
     /// Why a sweep could not let tenants go by these settings, if it could
@@ -667,6 +711,21 @@ pub enum NodeError {
          until a flush goes through; try again in {wait:?}"
     )]
     Backlogged { tenant: TenantId, wait: Duration },
+    #[error(
+        "tenant {tenant}: the node has no memory for more writes now; \
+         try again in {wait:?}"
+    )]
+    Full { tenant: TenantId, wait: Duration },
+    #[error(
+        "tenant {tenant}: this write would hold about {reckoned} bytes in memory, and the node \
+         takes {limit} at most in one write; send it in smaller batches (one object over it by \
+         itself needs a node with more memory)"
+    )]
+    TooLarge {
+        tenant: TenantId,
+        reckoned: usize,
+        limit: usize,
+    },
     #[error("this node's hold on tenant {0} was lost; ask again")]
     Lost(TenantId),
     /// A merge asked for was stopped before it was made, as at the
@@ -821,6 +880,8 @@ pub struct Tenant {
     embedders: Arc<Embedders>,
     /// See [`Settings::backlog_rows`].
     backlog_rows: usize,
+    /// See [`Settings::unflushed_bytes`].
+    unflushed: Arc<unflushed::Unflushed>,
     /// When the tenant was last asked for.
     used: Mutex<Instant>,
     limits: Arc<Limits>,
@@ -840,6 +901,22 @@ struct TenantWork {
     flush_rows: usize,
     /// See [`Settings::flush_backoff`].
     flush_backoff: Duration,
+    /// Set while the node holds too much unflushed and wants this tenant
+    /// flushed, short of its rows or not.
+    pressed: AtomicBool,
+    /// What the writes to this tenant let through and not yet committed are
+    /// reckoned at.
+    coming: AtomicUsize,
+    /// What the node's totals of unflushed bytes have it at, and whether
+    /// among the stuck: kept by [`unflushed::Unflushed`], under its lock.
+    counted: AtomicUsize,
+    counted_stuck: AtomicBool,
+    counted_coming: AtomicUsize,
+    /// Whether the node's walks see this tenant.
+    registered: AtomicBool,
+    /// What the writes to this tenant waiting for their vectors are reckoned
+    /// at.
+    waiting: AtomicUsize,
     /// See [`Settings::clean_at_least_every`].
     clean_at_least_every: Duration,
     /// When it was last cleaned up all through, or opened.
@@ -1361,9 +1438,9 @@ impl Tenant {
     /// now. Callers embed side by side here; whatever is not made here,
     /// for any reason, is made or refused by the commit, one commit at a
     /// time.
-    async fn embedded(&self, mutations: &[Mutation]) -> Embedded {
+    async fn embedded(&self, wanted: Vec<(Embedding, String)>) -> Embedded {
         let mut alike: HashMap<Embedding, Vec<String>> = HashMap::new();
-        for (embedding, text) in self.work.writer.wanted(mutations) {
+        for (embedding, text) in wanted {
             alike.entry(embedding).or_default().push(text);
         }
         let made = alike.into_iter().map(|(embedding, texts)| async move {
@@ -1436,13 +1513,64 @@ impl Tenant {
                 .admit(&self.work.id, Asked::Write, batch.mutations.len())?;
             self.can_embed(&batch.mutations)?;
         }
-        let made = match answered {
-            true => Embedded::new(),
-            false => self.embedded(&batch.mutations).await,
+        // A write turned away for want of memory costs its tenant nothing.
+        let given_back = |refused| {
+            let cost = batch.mutations.len();
+            self.limits.give_back(&self.work.id, Asked::Write, cost);
+            refused
         };
+        // The vectors to be made, and what the rows will be held at.
+        let (wanted, reckoned) = match answered {
+            true => (Vec::new(), 0),
+            false => self.work.writer.foreseen(&batch.mutations),
+        };
+        let weighed = !answered && self.unflushed.weighs(&batch);
+        let reckoned = if weighed { reckoned } else { 0 };
+        // One write over the whole bound is refused before any of its
+        // vectors are made: what others hold, or none holding anything,
+        // does not come into it. Only here, never as a log is replayed.
+        if let Some(limit) = self.unflushed.limit().filter(|limit| reckoned > *limit) {
+            // A first try of it may have been answered since it was asked.
+            if !batch
+                .request
+                .is_some_and(|request| self.read(|state| state.answered(request)))
+            {
+                return Err(given_back(NodeError::TooLarge {
+                    tenant: self.work.id.clone(),
+                    reckoned,
+                    limit,
+                }));
+            }
+        }
+        // Kept with the batch until its rows are applied, and counted as
+        // held by then. With vectors still to be made, only looked for now,
+        // and taken once they are.
+        let mut coming = None;
+        let mut waiting = None;
+        if weighed {
+            if wanted.is_empty() {
+                let admitted = self.unflushed.admit(&self.work, reckoned);
+                coming = Some(admitted.map_err(given_back)?);
+            } else {
+                let mut on: Vec<Embedding> = Vec::new();
+                for (embedding, _) in &wanted {
+                    if !on.contains(embedding) {
+                        on.push(embedding.clone());
+                    }
+                }
+                let admitted = self.unflushed.wait(&self.work, reckoned, on);
+                waiting = Some(admitted.map_err(given_back)?);
+            }
+        }
+        let made = self.embedded(wanted).await;
+        if waiting.is_some() {
+            drop(waiting);
+            let admitted = self.unflushed.admit(&self.work, reckoned);
+            coming = Some(admitted.map_err(given_back)?);
+        }
         let receipt = self
             .commits
-            .submit_batch(batch, made)
+            .submit_holding(batch, made, coming.map(|coming| Box::new(coming) as _))
             .await
             .map_err(|error| self.work.failed(error))?;
         // A delete by filter was let through as one write: every object
@@ -1699,10 +1827,35 @@ impl TenantWork {
         self.writer.partition().read(f)
     }
 
+    /// The rows a flush is now worth making for: any at all while pressed.
+    fn flush_at(&self) -> usize {
+        match self.pressed.load(Ordering::SeqCst) {
+            true => 1,
+            false => self.flush_rows,
+        }
+    }
+
+    /// Ask for an early flush of this tenant.
+    fn press(&self) {
+        self.pressed.store(true, Ordering::SeqCst);
+        let _ = self.flushes.try_send(());
+    }
+
+    /// Whether the last flush tried failed.
+    fn failing(&self) -> bool {
+        self.backoff.lock().expect("backoff lock").0 > 0
+    }
+
+    /// About the bytes its unflushed rows take.
+    fn held_bytes(&self) -> usize {
+        self.writer.partition().figures().unflushed_bytes
+    }
+
     /// Whether the tenant's flush task would flush it now: it holds a
-    /// flush's worth of rows, and no failed flush puts the next off.
+    /// flush's worth of rows, any at all while pressed, and no failed flush
+    /// puts the next off.
     fn flush_due(&self) -> bool {
-        self.read(State::unflushed) >= self.flush_rows && self.flush_may_be_tried()
+        self.read(State::unflushed) >= self.flush_at() && self.flush_may_be_tried()
     }
 
     /// Whether a flush may be tried now, none having failed lately.
@@ -1720,7 +1873,7 @@ impl TenantWork {
     /// to be: not with too few rows for its flush task to flush.
     fn flush_wait(&self) -> Option<Duration> {
         let at = self.flush_retried_at()?;
-        (self.read(State::unflushed) >= self.flush_rows)
+        (self.read(State::unflushed) >= self.flush_at())
             .then(|| at.saturating_duration_since(Instant::now()))
     }
 
@@ -1765,7 +1918,7 @@ impl TenantWork {
     /// there by then, and nothing was tried.
     async fn flush_when_due(&self) -> Result<Option<LogPosition>> {
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
-        let flushed = self.writer.flush_if_holding(self.flush_rows).await;
+        let flushed = self.writer.flush_if_holding(self.flush_at()).await;
         if matches!(flushed, Ok(None)) {
             under_way.ended(false);
             return Ok(None);
@@ -2598,6 +2751,8 @@ struct Inner {
     writes_format: Arc<AtomicU16>,
     /// Flushes failed and writes refused for them, on every tenant.
     flushing: Arc<FlushCounts>,
+    /// The bytes of unflushed rows held across the tenants.
+    unflushed: Arc<unflushed::Unflushed>,
     /// The warm list, and the warming that reads it.
     warm: warm::Warm,
     /// The merge builds of every tenant this node writes for, taken in
@@ -2658,6 +2813,7 @@ struct Inner {
     /// long tenants have gone without one.
     backup_stats: backing::Stats,
     shipping: shipping::Shipping,
+    log_plans: log_plan::LogPlans,
     /// What the watch of the hard line remembers between its looks.
     hard_line: hard_line::Watch,
     /// How many tenants were given up as their maintenance panicked.
@@ -2677,6 +2833,20 @@ struct FlushCounts {
 /// each is a pass over a segment's vectors, and after an upgrade every
 /// clustered segment of every tenant needs one.
 static ROWS_PASSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// The node's one rows pass at a time, held: no tenant of this process
+/// makes a rows pass, nor counts one, until it is dropped. Waits for a pass
+/// under way to end first. Nothing in the node calls it. For tests that
+/// show what a round does when another tenant's pass is under way.
+#[doc(hidden)]
+pub async fn hold_rows_passes() -> RowsPassesHeld {
+    RowsPassesHeld(ROWS_PASSES.acquire().await.expect("never closed"))
+}
+
+/// The rows passes of this process held: see [`hold_rows_passes`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct RowsPassesHeld(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
 /// The segments the tenants this node writes hold: those with an index file
 /// (a clustered vector index for at least one of their collections) and the
 /// rest, each with their rows as written: rows since replaced or deleted
@@ -2931,6 +3101,9 @@ pub struct Flushing {
     pub failed: u64,
     /// Writes refused as their tenant held its backlog, since it started.
     pub backlogged: u64,
+    /// Writes refused as the node held as many bytes unflushed as it may,
+    /// since it started.
+    pub full: u64,
     /// Rows written to the tenants this node writes and not flushed yet.
     pub unflushed_rows: usize,
     /// About how many bytes those rows take in memory.
@@ -3020,6 +3193,10 @@ impl Node {
             cluster_format: AtomicU16::new(0),
             writes_format: Arc::new(AtomicU16::new(0)),
             flushing: Arc::default(),
+            unflushed: unflushed::Unflushed::new(
+                settings.unflushed_bytes,
+                settings.hard_line.clone(),
+            ),
             warm: warm::Warm::default(),
             merge_builds: merge_builds(&settings),
             loads: Arc::default(),
@@ -3047,6 +3224,7 @@ impl Node {
             let_go_flushes_skipped: AtomicU64::new(0),
             backup_stats: backing::Stats::default(),
             shipping: shipping::Shipping::default(),
+            log_plans: log_plan::LogPlans::default(),
             hard_line: hard_line::Watch::default(),
             given_up: Arc::default(),
             timings: Arc::default(),
@@ -3435,6 +3613,7 @@ impl Node {
         Flushing {
             failed: self.0.flushing.failed.load(Ordering::Relaxed),
             backlogged: self.0.flushing.backlogged.load(Ordering::Relaxed),
+            full: self.0.unflushed.refused.load(Ordering::Relaxed),
             unflushed_rows: rows,
             unflushed_bytes: bytes,
         }
@@ -4553,6 +4732,13 @@ impl Inner {
             flushes,
             flush_rows: *flush_rows,
             flush_backoff: *flush_backoff,
+            pressed: AtomicBool::new(false),
+            coming: AtomicUsize::new(0),
+            counted: AtomicUsize::new(0),
+            counted_stuck: AtomicBool::new(false),
+            counted_coming: AtomicUsize::new(0),
+            registered: AtomicBool::new(false),
+            waiting: AtomicUsize::new(0),
             clean_at_least_every: self.settings.clean_at_least_every,
             cleaned_at: Mutex::new(Instant::now()),
             backoff: Mutex::new((0, None)),
@@ -4568,12 +4754,16 @@ impl Inner {
         if !lost {
             self.flushing(&work, wanted, flushed.clone());
             self.maintaining(&work, flushed);
+            self.unflushed.opened(&work);
+            // Rows replayed by the open ask for no flush of their own.
+            self.unflushed.relieve();
         }
         Ok(Arc::new(Tenant {
             work,
             commits,
             embedders: self.embedders.clone(),
             backlog_rows: self.settings.backlog(),
+            unflushed: self.unflushed.clone(),
             used: Mutex::new(Instant::now()),
             limits: self.limits.clone(),
             running: Mutex::default(),
@@ -4615,6 +4805,7 @@ impl Inner {
             given_up: self.given_up.clone(),
         };
         let work = Arc::downgrade(work);
+        let unflushed = self.unflushed.clone();
         let flushing = tokio::spawn(async move {
             let _ends = ends;
             // A flush a write asked for, not yet looked at.
@@ -4646,17 +4837,34 @@ impl Inner {
                 // One that failed is tried again on its own, if no write
                 // asks, but never sooner than its backoff lets it.
                 let due = std::mem::take(&mut asked) || work.flush_retried_at().is_some();
+                // Asked for before this flush, which therefore answers it:
+                // one asked for while it is under way stays asked for.
+                let early = work.pressed.load(Ordering::SeqCst);
                 if due
-                    && work.read(State::unflushed) >= work.flush_rows
+                    && work.read(State::unflushed) >= work.flush_at()
                     && work.flush_may_be_tried()
                 {
                     match work.flush_when_due().await {
-                        Ok(Some(_)) => flushed.notify_one(),
-                        Ok(None) => {}
+                        Ok(went) => {
+                            if early {
+                                work.pressed.store(false, Ordering::SeqCst);
+                            }
+                            if went.is_some() {
+                                flushed.notify_one();
+                                // The next tenant due an early flush.
+                                unflushed.relieve();
+                            }
+                        }
+                        // Still asked for: tried again as the backoff allows.
                         Err(error) => {
                             tracing::error!(tenant = %work.id, %error, "flush failed; rows wait in memory");
+                            // Its place among the early flushes is another's.
+                            unflushed.relieve();
                         }
                     }
+                }
+                if work.read(State::unflushed) == 0 {
+                    work.pressed.store(false, Ordering::SeqCst);
                 }
             }
         });
@@ -4820,6 +5028,221 @@ mod tests {
         let restore = asking.to(LogPosition(1), taken_at);
         assert_eq!(restore.from_at.timestamp_subsec_nanos(), 1_000);
         assert_eq!(restore.from_at.timestamp(), 1_760_000_000);
+    }
+
+    /// A flush asked for early is due, however few its rows: the round's
+    /// clean up makes way for it, or holds the lock it needs while writes
+    /// wait for the room it is to make (DW-1052).
+    #[tokio::test]
+    async fn a_flush_asked_for_early_is_due_to_the_round_s_clean_up() {
+        let store = object_store::memory::InMemory::new();
+        let node = Node::new(
+            Arc::new(vellev_storage::coordinator::MemoryCoordinator::default()),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let id = TenantId::new("acme").unwrap();
+        node.create_tenant(&id).await.unwrap();
+        let tenant = node.tenant(&id).await.unwrap();
+        let notes = vellev_core::Collection {
+            name: vellev_core::CollectionName::new("notes").unwrap(),
+            properties: vec![],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "stand-in".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: vellev_core::Distance::Cosine,
+            bm25: Default::default(),
+            access_rule: None,
+            backup: true,
+        };
+        let row = Mutation::Upsert {
+            collection: notes.name.clone(),
+            id: vellev_core::ObjectId(uuid::Uuid::from_u128(1)),
+            properties: Default::default(),
+            vector: Some(vec![1.0; 2]),
+            only_if_version: None,
+        };
+        let create = Mutation::CreateCollection(Box::new(notes));
+        tenant.write(vec![create, row]).await.unwrap();
+
+        assert!(!tenant.work.flush_due(), "one row is no flush's worth");
+        // Nothing is awaited from the ask to the look, so on this one thread
+        // the flush task has not run.
+        tenant.work.press();
+        assert!(tenant.work.flush_due(), "the flush asked for is not due");
+    }
+
+    /// Refused writes do not each walk every tenant open: with many open,
+    /// an overload would be spent walking them (DW-1052).
+    #[tokio::test]
+    async fn writes_refused_one_after_another_do_not_each_walk_the_tenants() {
+        let store = object_store::memory::InMemory::new();
+        let node = Node::new(
+            Arc::new(vellev_storage::coordinator::MemoryCoordinator::default()),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                unflushed_bytes: Some(1 << 20),
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let id = TenantId::new("acme").unwrap();
+        node.create_tenant(&id).await.unwrap();
+        let tenant = node.tenant(&id).await.unwrap();
+        let notes = vellev_core::Collection {
+            name: vellev_core::CollectionName::new("notes").unwrap(),
+            properties: vec![],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "stand-in".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: vellev_core::Distance::Cosine,
+            bm25: Default::default(),
+            access_rule: None,
+            backup: true,
+        };
+        let name = notes.name.clone();
+        let create = Mutation::CreateCollection(Box::new(notes));
+        tenant.write(vec![create]).await.unwrap();
+        // As if this much were on its way, so that nothing more is taken.
+        tenant.work.coming.store(2 << 20, Ordering::SeqCst);
+        let before = node.0.unflushed.walks();
+        let began = std::time::Instant::now();
+        for n in 0..1000 {
+            let row = Mutation::Upsert {
+                collection: name.clone(),
+                id: vellev_core::ObjectId(uuid::Uuid::from_u128(n)),
+                properties: Default::default(),
+                vector: Some(vec![1.0; 2]),
+                only_if_version: None,
+            };
+            let refused = tenant.write(vec![row]).await;
+            assert!(
+                matches!(refused, Err(NodeError::Full { .. })),
+                "{refused:?}"
+            );
+        }
+        let walks = node.0.unflushed.walks() - before;
+        // One each ten milliseconds at the most, and one to start with.
+        let most = began.elapsed().as_millis() as usize / 10 + 2;
+        assert!(walks <= most, "{walks} walks, {most} expected at the most");
+    }
+
+    /// However many tenants write at the same moment, what is let in ends at
+    /// the bound: each is weighed with all that was let in before it.
+    #[tokio::test]
+    async fn tenants_writing_at_once_are_let_in_to_the_bound_and_no_further() {
+        let (node, tenants) = held_to(256 << 20, 20).await;
+        for _ in 0..50 {
+            let let_in = at_once(&node, &tenants, 32 << 20);
+            assert_eq!(let_in.len(), 8, "32 MiB each against 256 MiB");
+            // Dropped, each gives its room back, for the next time round.
+        }
+    }
+
+    /// One write, and no more, goes past the bound: by less than itself.
+    #[tokio::test]
+    async fn one_write_only_is_let_past_the_bound() {
+        let (node, tenants) = held_to(256 << 20, 20).await;
+        for _ in 0..50 {
+            let under = at_once(&node, &tenants[..7], 32 << 20);
+            assert_eq!(under.len(), 7, "224 MiB are under the bound");
+            let past = at_once(&node, &tenants[7..], 100 << 20);
+            assert_eq!(past.len(), 1, "100 MiB each from 13 tenants");
+        }
+    }
+
+    /// The room each of `tenants` is given, all asking at the same moment.
+    fn at_once(node: &Node, tenants: &[Arc<Tenant>], bytes: usize) -> Vec<unflushed::Coming> {
+        let start = std::sync::Barrier::new(tenants.len());
+        std::thread::scope(|scope| {
+            let asking: Vec<_> = tenants
+                .iter()
+                .map(|tenant| {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        node.0.unflushed.admit(&tenant.work, bytes).ok()
+                    })
+                })
+                .collect();
+            asking
+                .into_iter()
+                .filter_map(|asked| asked.join().expect("an admission panicked"))
+                .collect()
+        })
+    }
+
+    /// A node held to `bound` bytes of unflushed rows, and `count` tenants.
+    async fn held_to(bound: usize, count: usize) -> (Node, Vec<Arc<Tenant>>) {
+        let store = object_store::memory::InMemory::new();
+        let node = Node::new(
+            Arc::new(vellev_storage::coordinator::MemoryCoordinator::default()),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                unflushed_bytes: Some(bound),
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let mut tenants = Vec::new();
+        for n in 0..count {
+            let id = TenantId::new(format!("t{n}")).unwrap();
+            node.create_tenant(&id).await.unwrap();
+            tenants.push(node.tenant(&id).await.unwrap());
+        }
+        (node, tenants)
+    }
+
+    /// Writes whose rows have not arrived have nothing to ask a flush for,
+    /// and do not walk the tenants for it (DW-1052).
+    #[tokio::test]
+    async fn what_has_not_arrived_is_not_walked_for() {
+        let (node, tenant) = bounded().await;
+        // Past the half at which a flush is asked for, none of it applied.
+        tenant.work.coming.store(800 << 10, Ordering::SeqCst);
+        let before = node.0.unflushed.walks();
+        let began = std::time::Instant::now();
+        for _ in 0..1000 {
+            drop(node.0.unflushed.admit(&tenant.work, 1).unwrap());
+        }
+        let walks = node.0.unflushed.walks() - before;
+        // Those that fall due of themselves.
+        let most = began.elapsed().as_millis() as usize / 100 + 2;
+        assert!(walks <= most, "{walks} walks, {most} expected at the most");
+    }
+
+    /// A tenant not opened to its end is in no walk, and so in no total
+    /// (DW-1052).
+    #[tokio::test]
+    async fn a_tenant_not_opened_to_its_end_is_in_no_total() {
+        let (_node, tenant) = bounded().await;
+        tenant.work.registered.store(false, Ordering::SeqCst);
+        let other = unflushed::Unflushed::new(Some(1 << 20), None);
+        let _first = other.admit(&tenant.work, 2 << 20).unwrap();
+        // Looked at before any walk, which would put the totals right.
+        assert_eq!(other.totals(), 0, "it was counted");
+    }
+
+    /// A node held to 1 MiB of unflushed rows, and a tenant of it.
+    async fn bounded() -> (Node, Arc<Tenant>) {
+        let (node, mut tenants) = held_to(1 << 20, 1).await;
+        (node, tenants.remove(0))
     }
 
     #[tokio::test]

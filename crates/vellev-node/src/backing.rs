@@ -429,7 +429,8 @@ impl Node {
             self.rebase_after(tenant, &recorded, true).await;
             return Ok(recorded);
         }
-        self.restored(backups, backup, Asked::ItsOwn, asking).await
+        // Boxed: built in place it takes most of a 2 MiB stack in a debug build.
+        Box::pin(self.restored(backups, backup, Asked::ItsOwn, asking)).await
     }
 
     /// Put `tenant` back as it stood at `point` of what was shipped to the
@@ -921,7 +922,7 @@ impl Inner {
 
     /// Which tenant `tenant` is now, and as the backups this cluster takes
     /// of it know it, if there is one.
-    async fn known(&self, tenant: &TenantId) -> Result<Option<(Identity, Owner)>> {
+    pub(crate) async fn known(&self, tenant: &TenantId) -> Result<Option<(Identity, Owner)>> {
         let Some(now) = self.coordinator.identity(tenant).await? else {
             return Ok(None);
         };
