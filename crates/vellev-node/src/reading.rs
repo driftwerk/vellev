@@ -284,7 +284,7 @@ impl Node {
                     !writer.work.writer.is_closed()
                         && committed.generation == writer.work.writer.lease().generation
                         && committed.incarnation == partition.incarnation()
-                        && partition.read(State::position) >= committed.log_position
+                        && partition.read(|state| state.holds(&committed))
                 }
             };
             if current {
