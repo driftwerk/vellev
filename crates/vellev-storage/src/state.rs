@@ -19,7 +19,7 @@ use vellev_index::vector::{BinaryIndex, Coded, Skipped, Ties, VectorIndex};
 use crate::answers::Answers;
 use crate::catalog::Catalog;
 use crate::column::{frame_bytes, Column, Gathering};
-use crate::coordinator::{Epoch, LogPosition};
+use crate::coordinator::{Committed, Epoch, LogPosition};
 use crate::draft::Draft;
 use crate::format::FORMAT_VERSION;
 use crate::format::{
@@ -2679,6 +2679,16 @@ impl State {
     /// The segments the flushed data is in, oldest first.
     pub fn segments(&self) -> impl Iterator<Item = &SegmentMeta> {
         self.segments.iter().map(|segment| &segment.meta)
+    }
+
+    /// Whether the state holds all of `committed`: it is past it, or at it
+    /// with its head. At one position under another head, the two are of
+    /// histories that parted, as a restore of the coordinator's database
+    /// makes (DW-997).
+    pub fn holds(&self, committed: &Committed) -> bool {
+        let head = committed.manifest.as_ref().map(|head| head.0.as_str());
+        self.position > committed.log_position
+            || (self.position == committed.log_position && self.head.as_deref() == head)
     }
 
     pub(crate) fn at(&self) -> (LogPosition, Option<String>) {

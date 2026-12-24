@@ -479,6 +479,12 @@ async fn main() -> Result<ExitCode> {
                 let _ = starting.await;
             };
             vellev::server::serve(listener, app.clone(), stop, hurry, settled).await?;
+            // A database restored or renewed under the node: what it has
+            // loaded is from a history that is gone, so nothing more of it
+            // is run (DW-997).
+            if app.started().is_some_and(|node| node.ending().is_some()) {
+                std::process::exit(1);
+            }
             if let Some(measuring) = measuring {
                 measuring.abort();
             }
@@ -758,9 +764,9 @@ async fn start(mut config: Config, store: ObjectBlobs, app: App, port: u16) {
     loop {
         match config.node(store.clone(), port).await {
             Ok(node) => {
-                app.start(Arc::new(node));
                 // The pool has what it needs of it from here on.
                 config.database_url.zeroize();
+                vellev::server::start_once_sound(&app, Arc::new(node)).await;
                 tracing::info!("vellev ready");
                 return;
             }

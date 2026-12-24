@@ -294,6 +294,14 @@ impl Cluster {
         served
     }
 
+    /// As [`Self::unstarted`], keeping marks of its database in the
+    /// cluster's store.
+    pub async fn unstarted_marking(&self) -> Served {
+        let marks = Some(self.blobs.clone());
+        self.unstarted_with(&[], None, &[], |settings| Settings { marks, ..settings })
+            .await
+    }
+
     /// A node that is listening but has not yet reached what it serves
     /// from.
     pub async fn unstarted(&self, urls: &[String], advertised: Option<&str>) -> Served {
