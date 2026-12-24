@@ -59,8 +59,7 @@ env:
   WANT: ${{ inputs.commit || github.event.pull_request.head.sha || github.sha }}
 
 # A pull request's older runs are cancelled when a newer head is pushed; a run
-# started by hand, by the schedule or on main is never cancelled (its group is
-# its own run id).
+# started by hand is never cancelled (its group is its own run id).
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

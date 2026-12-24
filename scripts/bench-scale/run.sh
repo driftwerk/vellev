@@ -120,7 +120,9 @@ fi
 
 # The program under test is the commit asked for, from a checkout nobody
 # has touched.
-sh "test -z \"\$(git -C $(q "$root") status --porcelain --untracked-files=no)\""
+# Tracked files unchanged, and no untracked file among what the build reads
+# (the run's own output elsewhere in the checkout is not one).
+sh "test -z \"\$(git -C $(q "$root") status --porcelain --untracked-files=no)\" && test -z \"\$(git -C $(q "$root") status --porcelain --untracked-files=normal -- .cargo Cargo.toml Cargo.lock rust-toolchain.toml crates scripts Dockerfile .github)\""
 sh "test \"\$(git -C $(q "$root") rev-parse HEAD)\" = $COMMIT"
 if [ "$ENGINE" = vellev ]; then
   sh "zstd -dc $(q "$IMAGE_TAR") | docker load"

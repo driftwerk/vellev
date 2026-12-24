@@ -15,7 +15,7 @@ expect() {
 # EUR 0.7267 an hour before VAT (EUR 0.8720 with it: VAT 20%, read from Hetzner
 # on 24 December), USD 1.0678 to the euro, USD 6 with VAT.
 # 6 / (0.7267 * 1.20 * 1.0678) = 6.444 hours.
-# VAT is a setting (VAT=0.19 gives the old figure) and the default is 20%.
+# VAT is a setting (VAT=0.19 gives 6.7 for a cap of 6.2) and the default is 20%.
 expect "6.6" BILLED_BY=minute CAP_USD=6.2
 expect "6.7" BILLED_BY=minute CAP_USD=6.2 VAT=0.19
 expect "6.4" BILLED_BY=minute

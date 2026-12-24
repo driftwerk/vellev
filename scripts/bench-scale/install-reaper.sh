@@ -72,7 +72,7 @@ if [ -n "$id" ]; then
 import json, sys, datetime
 s = json.loads(sys.stdin.read())["server"]
 t = datetime.datetime.fromisoformat(s["created"]).timestamp()
-loc = (s.get("location") or s.get("datacenter", {}).get("location") or {}).get("name", "")
+loc = (s.get("location") or (s.get("datacenter") or {}).get("location") or {}).get("name", "")
 net = "-"
 for p in s.get("server_type", {}).get("prices", []):
     if p.get("location") == loc and loc:

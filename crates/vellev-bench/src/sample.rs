@@ -143,20 +143,26 @@ pub fn parse_du(text: &str) -> Option<u64> {
     text.split_whitespace().next()?.parse().ok()
 }
 
-/// A total `du` gave, taken unless it was refused a directory: then it
-/// printed only what it could see, a few KiB for a store it cannot open.
-/// A file that vanished during the walk leaves the total whole.
+/// A total `du` gave, taken only if every complaint it made was a file
+/// that vanished during the walk (which leaves the total whole). Any other
+/// complaint (a directory refused, an I/O error, too many open files) means
+/// it printed only what it could see, a few KiB for a store it cannot open.
+/// `du` is run with `LC_ALL=C`, so the words are the English ones.
 pub fn accept_du(stdout: &str, stderr: &str) -> Option<u64> {
-    match stderr.contains("Permission denied") {
-        true => None,
-        false => parse_du(stdout),
-    }
+    let only_vanished = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .all(|line| line.contains("No such file or directory"));
+    only_vanished.then(|| parse_du(stdout)).flatten()
 }
 
-/// Whether a walk's error is a file or directory gone since it was listed:
-/// an engine running beside the walk removes them.
+/// Whether a walk's error is a file or directory gone since it was listed
+/// (or swapped for a file): an engine running beside the walk removes them.
 pub fn vanished(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::NotFound
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 /// `du` of `dir` in allocated bytes, as root when it is not readable
@@ -167,9 +173,13 @@ pub fn du(dir: &Path) -> Result<u64> {
     let run = |sudo: bool| {
         let mut command = std::process::Command::new(if sudo { "sudo" } else { "du" });
         if sudo {
-            command.args(["-n", "du"]);
+            command.args(["-n", "env", "LC_ALL=C", "du"]);
         }
-        command.args(["-s", "-B1"]).arg(dir).output()
+        command
+            .env("LC_ALL", "C")
+            .args(["-s", "-B1"])
+            .arg(dir)
+            .output()
     };
     for sudo in [false, true] {
         let output = run(sudo).wrap_err("du")?;
@@ -236,12 +246,12 @@ pub fn unmeasured(report: &serde_json::Value, filled: bool) -> Vec<String> {
         if !filled {
             continue;
         }
-        // A walk that was refused cannot count files: Postgres, whose
-        // initdb alone is tens of MB, is judged by 8 MiB, any other
-        // directory by 64 KiB, as one that was walked is.
+        // Postgres, whose initdb alone is tens of MB, is empty under 8 MiB
+        // however it was measured; any other directory is empty at 64 KiB or
+        // less (or, walked, with no files), refused walks included.
         let empty = match one["walk"]["files"].as_u64() {
+            _ if name == "postgres" && du < 8 << 20 => true,
             Some(files) => files == 0 || du <= 65536,
-            None if name == "postgres" => du < 8 << 20,
             None => du <= 65536,
         };
         if empty {
@@ -542,6 +552,52 @@ mod tests {
         );
         assert!(unmeasured(&serde_json::json!({}), false).len() == 1);
         assert!(unmeasured(&serde_json::Value::Null, false).len() == 1);
+    }
+
+    #[test]
+    fn only_a_du_whose_every_complaint_is_a_vanished_file_is_a_total() {
+        let gone = "du: cannot access '/d/tmp': No such file or directory\n";
+        assert_eq!(accept_du("8192\t/d\n", gone), Some(8192));
+        // Any other complaint, in any language, means a partial walk.
+        for bad in [
+            "du: cannot read directory '/d/x': Input/output error\n",
+            "du: kann Verzeichnis '/d/x' nicht lesen: Keine Berechtigung\n",
+            "du: cannot access '/d/y': Too many open files\n",
+        ] {
+            assert_eq!(accept_du("8192\t/d\n", bad), None, "{bad}");
+            assert_eq!(
+                accept_du("8192\t/d\n", &format!("{gone}{bad}")),
+                None,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_swapped_for_a_file_during_a_walk_is_a_vanished_one() {
+        assert!(vanished(&std::io::Error::from(
+            std::io::ErrorKind::NotADirectory
+        )));
+        // The directory asked for being gone is still a failed walk.
+        assert!(tree(Path::new("/definitely/not/here/vellev-bench"), 1).is_err());
+    }
+
+    #[test]
+    fn the_empty_thresholds_hold_at_their_edges() {
+        let walked = |name: &str, du: u64, files: u64| serde_json::json!({ name: { "du_bytes": du, "walk": { "files": files } } });
+        let refused = |name: &str, du: u64| serde_json::json!({ name: { "du_bytes": du, "walk_error": "denied" } });
+        let empty = |report: serde_json::Value| !unmeasured(&report, true).is_empty();
+        // 64 KiB or less is empty, one byte more is not.
+        assert!(empty(walked("store", 65536, 2)));
+        assert!(!empty(walked("store", 65537, 2)));
+        assert!(empty(walked("store", 0, 0)));
+        assert!(empty(refused("store", 65536)));
+        assert!(!empty(refused("store", 65537)));
+        // Postgres is judged by 8 MiB whether or not it could be walked.
+        assert!(empty(refused("postgres", (8 << 20) - 1)));
+        assert!(!empty(refused("postgres", 8 << 20)));
+        assert!(empty(walked("postgres", 1 << 20, 5)));
+        assert!(!empty(walked("postgres", 8 << 20, 5)));
     }
 
     #[test]

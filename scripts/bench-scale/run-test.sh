@@ -18,6 +18,23 @@ refused() {
     failed=1
   fi
 }
+# `stopped_at FRAGMENT SCRIPT ENV...`: run.sh exits non-zero with its own
+# "run.sh: failed:" line for the command containing FRAGMENT (the echoed `+ command`
+# line alone would be there whether or not the command failed), and goes no further.
+stopped_at() {
+  local fragment="$1" script="$2" err
+  shift 2
+  if err="$(env "$@" "$script" 2>&1 > /dev/null)"; then
+    echo "run.sh went on where it should fail at: $fragment" >&2
+    failed=1
+  elif ! grep -E "^run\.sh: failed: .*$fragment" <<< "$err" > /dev/null; then
+    echo "run.sh did not fail at: $fragment (it said: $err)" >&2
+    failed=1
+  elif grep -qF "+ cargo build" <<< "$err"; then
+    echo "run.sh went past: $fragment" >&2
+    failed=1
+  fi
+}
 must() {
   if ! grep -qF -- "$1" "$tmp/plan"; then
     echo "the plan lacks: $1" >&2
@@ -107,12 +124,19 @@ cp "$here/../../.github/workflows/scale.yml" "$repo/.github/workflows/scale.yml"
 git -C "$repo" init -q
 git -C "$repo" add -A
 git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q -m t
-refused "rev-parse HEAD" "$repo/scripts/bench-scale/run.sh" "${armed[@]}" SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
-  WORK="$tmp/w" DEST=bench@keep.invalid:/keep/run1 COMMIT=0123456789abcdef0123456789abcdef01234567
-# A checkout with a tracked file changed is refused before that.
+RUNENV=("${armed[@]}" SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 WORK="$tmp/w" DEST=bench@keep.invalid:/keep/run1)
+WRONG=0123456789abcdef0123456789abcdef01234567
+stopped_at "rev-parse HEAD" "$repo/scripts/bench-scale/run.sh" "${RUNENV[@]}" COMMIT=$WRONG
+# An untracked file that is no build input is tolerated (the check goes on to the commit).
+echo x > "$repo/notes.txt"
+stopped_at "rev-parse HEAD" "$repo/scripts/bench-scale/run.sh" "${RUNENV[@]}" COMMIT=$WRONG
+# An untracked source file is not.
+mkdir -p "$repo/crates" && echo x > "$repo/crates/new.rs"
+stopped_at "status --porcelain" "$repo/scripts/bench-scale/run.sh" "${RUNENV[@]}" COMMIT="$(git -C "$repo" rev-parse HEAD)"
+rm -r "$repo/crates"
+# A tracked file changed is refused before the commit is looked at.
 echo "# changed" >> "$repo/scripts/bench-scale/sizes.sh"
-refused "status --porcelain" "$repo/scripts/bench-scale/run.sh" "${armed[@]}" SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
-  WORK="$tmp/w" DEST=bench@keep.invalid:/keep/run1 COMMIT="$(git -C "$repo" rev-parse HEAD)"
+stopped_at "status --porcelain" "$repo/scripts/bench-scale/run.sh" "${RUNENV[@]}" COMMIT="$(git -C "$repo" rev-parse HEAD)"
 # A destination that cannot take a file stops the run before it starts.
 cat > "$tmp/rsync-fails" <<'SH'
 #!/usr/bin/env bash
