@@ -744,18 +744,18 @@ async fn the_description_covers_every_route_that_needs_a_key() {
 }
 
 /// A stand-in embedding server, which can be made to fail: a text's
-/// vector is its length and its number of words.
-fn calls() -> &'static std::sync::atomic::AtomicUsize {
-    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    &CALLS
-}
-
-async fn embedding_server(down: std::sync::Arc<std::sync::atomic::AtomicBool>) -> String {
+/// vector is its length and its number of words. With its URL, how many
+/// times it, and no other test's server, has been called.
+async fn embedding_server(
+    down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use axum::extract::State;
-    use std::sync::atomic::Ordering;
-    let embed = |State(down): State<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let embed = |State((down, calls)): State<(Arc<AtomicBool>, Arc<AtomicUsize>)>,
                  axum::Json(body): axum::Json<Value>| async move {
-        calls().fetch_add(1, Ordering::SeqCst);
+        calls.fetch_add(1, Ordering::SeqCst);
         if down.load(Ordering::SeqCst) {
             return Err((axum::http::StatusCode::BAD_REQUEST, "INTERNAL-ONLY detail"));
         }
@@ -770,17 +770,17 @@ async fn embedding_server(down: std::sync::Arc<std::sync::atomic::AtomicBool>) -
     };
     let router = axum::Router::new()
         .route("/embed", axum::routing::post(embed))
-        .with_state(down);
+        .with_state((down, calls.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    url
+    (url, calls)
 }
 
 #[tokio::test]
 async fn a_collection_that_embeds_takes_text_and_falls_back_to_words_when_it_cannot() {
     let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let url = embedding_server(down.clone()).await;
+    let (url, calls) = embedding_server(down.clone()).await;
     let served = Cluster::new()
         .serve_embedding_through(std::slice::from_ref(&url))
         .await;
@@ -825,13 +825,13 @@ async fn a_collection_that_embeds_takes_text_and_falls_back_to_words_when_it_can
     assert_eq!(fused["results"].as_array().unwrap().len(), 2);
     assert!(fused["results"][0]["distance"].is_number());
     assert!(fused.get("degraded").is_none());
-    let before = calls().load(std::sync::atomic::Ordering::SeqCst);
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
     let words_only = json!({ "text": "never embedded", "limit": 5, "alpha": 0.0 });
     served
         .ok(Method::POST, &format!("{NOTES}/hybrid"), Some(words_only))
         .await;
     assert_eq!(
-        calls().load(std::sync::atomic::Ordering::SeqCst),
+        calls.load(std::sync::atomic::Ordering::SeqCst),
         before,
         "no weight, no embedding"
     );
@@ -1884,7 +1884,7 @@ async fn a_read_that_had_its_turn_is_a_query_however_it_ends() {
 #[tokio::test]
 async fn a_read_turned_away_after_something_costly_was_done_for_it_stays_counted() {
     let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let url = embedding_server(down).await;
+    let (url, _) = embedding_server(down).await;
     let served = Cluster::new()
         .serve_limited_embedding_through(2.0, std::slice::from_ref(&url))
         .await;
