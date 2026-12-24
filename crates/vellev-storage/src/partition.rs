@@ -630,8 +630,16 @@ impl Partition {
         choices: &Choices,
     ) -> Result<Contents> {
         let partition = Self::empty(key, blobs, committed.incarnation);
+        // Of each log, only what says which collections there are: its rows
+        // are not held while the walk goes on.
+        let collections = |log: &mut LogSegment| {
+            log.ops
+                .retain(|op| matches!(op, Op::CreateCollection { .. } | Op::DropCollection { .. }));
+            log.ops.shrink_to_fit();
+            log.answered = Vec::new();
+        };
         let Tail { checkpoint, logs } = partition
-            .tail(committed, LogPosition::default(), None)
+            .tail(committed, LogPosition::default(), None, collections)
             .await?
             .ok_or_else(|| {
                 StorageError::corrupt(
@@ -734,7 +742,7 @@ impl Partition {
     ) -> Result<Vec<String>> {
         let partition = Self::empty(key, blobs, committed.incarnation);
         let Tail { checkpoint, logs } = partition
-            .tail(committed, LogPosition::default(), None)
+            .tail(committed, LogPosition::default(), None, |_| {})
             .await?
             .ok_or_else(|| {
                 StorageError::corrupt(
@@ -1060,7 +1068,7 @@ impl Partition {
             return Err(lost());
         }
         let tail = self
-            .tail(committed, position, head.as_deref())
+            .tail(committed, position, head.as_deref(), |_| {})
             .await?
             .ok_or_else(lost)?;
         *seen = committed.generation;
@@ -1109,6 +1117,7 @@ impl Partition {
         committed: &Committed,
         position: LogPosition,
         known: Option<&str>,
+        kept: fn(&mut LogSegment),
     ) -> Result<Option<Tail>> {
         let mut logs = Vec::new();
         let mut cursor = committed.manifest.as_ref().map(|head| head.0.clone());
@@ -1137,9 +1146,10 @@ impl Partition {
             }
             match head {
                 Head::Manifest(manifest) => break Some((key, manifest)),
-                Head::Log(log) => {
+                Head::Log(mut log) => {
                     expected = LogPosition(expected.0 - 1);
                     cursor = log.prev.clone();
+                    kept(&mut log);
                     logs.push((key, log));
                 }
             }
@@ -3042,7 +3052,7 @@ impl Writer {
         self.still(held)?;
         let chain = Partition::empty(key.clone(), source.clone(), self.partition.incarnation);
         let Tail { checkpoint, logs } = chain
-            .tail(&at, LogPosition::default(), None)
+            .tail(&at, LogPosition::default(), None, |_| {})
             .await?
             .ok_or_else(|| {
                 let reason = format!(

@@ -82,8 +82,9 @@ use crate::{Result, StorageError};
 const ATTEMPTS: usize = 3;
 /// How many files are copied or read at once.
 const AT_ONCE: usize = 8;
-/// How many files are copied into a backup store at once, by every copy that
-/// shares [`Places`]. Each holds no more than about two parts of its file,
+/// How many files are copied into a backup store at once, or backups planned,
+/// by every copy that shares [`Places`]. Each file copied holds no more than
+/// about two parts of it,
 /// however large the file is.
 pub const COPIES_AT_ONCE: usize = 4;
 /// How much of a file's copy on local disk is read at a time.
@@ -456,9 +457,14 @@ impl Backups {
         choices: &Choices,
         held: &dyn Held,
     ) -> Result<Option<Copied>> {
-        let now = self.clock.now();
-        let taking = taken(primary, coordinator, owner, partitions, choices, now);
-        let Some(backup) = taking.await? else {
+        // Planned in a place, which holds the newest checkpoint and one
+        // commit at a time, and given back before any file is copied.
+        let planned = {
+            let _place = self.places.take(1).await;
+            let now = self.clock.now();
+            taken(primary, coordinator, owner, partitions, choices, now).await?
+        };
+        let Some(backup) = planned else {
             return Ok(None);
         };
         let pending = record(&backup, PENDING);
