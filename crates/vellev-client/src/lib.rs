@@ -6,8 +6,9 @@
 //! do as it is set up is asked of every other address first, and then
 //! tried again like any other: behind one address there may be another
 //! node. A write it cannot do is asked of each address not yet asked, once
-//! and at once, and again only of one that may have made it. Each write is
-//! named,
+//! and at once, and of none again, even one whose answer leaves it unknown
+//! whether it made the write: the write then fails as
+//! [`Error::is_unknown_outcome`]. Each write is named,
 //! the same on every try, and a node answers a try of a write it has
 //! already made as it did then, so a write whose fate is unknown is sent
 //! again like a read. A change given up after a try that may have made it
@@ -93,7 +94,7 @@ pub enum Error {
     /// though another address may have failed otherwise since.
     /// What `source` says of the failure is said here too, by
     /// [`Error::code`] and the rest.
-    #[error("an earlier try may have made the change; the last failed: {source}")]
+    #[error("an earlier try may have made the change: {source}")]
     #[non_exhaustive]
     Unsettled { source: Box<Error> },
     #[error("{0}")]
@@ -282,7 +283,7 @@ pub struct Options {
     /// so take as long as that many tries of [`Self::timeout`] each, and
     /// the waits between, none longer than a minute. Once a node has said
     /// it cannot do a write, each address not yet asked is asked once,
-    /// whatever the tries, and no other but one that may have made it.
+    /// whatever the tries, and no other.
     pub attempts: u32,
     /// How long to wait before an address is asked again; each wait after
     /// is twice the one before, up to five seconds. An address that turns
@@ -716,12 +717,7 @@ impl Client {
                     } else {
                         kept = Err(failure);
                     }
-                    // An address that may have made it is asked again, by
-                    // the request's tries, until it says.
-                    let unsaid = matches!(&kept, Err(last) if last.fate() == Fate::Unknown);
-                    if cannot.is_some() && unsaid {
-                        Tried::TurnedAway(Duration::ZERO)
-                    } else if cannot.is_some() {
+                    if cannot.is_some() {
                         // Each address not yet asked, and then no more.
                         match schedule.unasked() {
                             Some(address) => node = address,

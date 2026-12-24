@@ -2109,7 +2109,11 @@ async fn one_address_with_a_node_behind_it_that_can_answers_on_a_later_try() {
 
 #[tokio::test]
 async fn an_address_that_fails_another_way_is_asked_the_write_once_and_the_model_is_still_told() {
-    for (status, code) in [(503, "unavailable"), (421, "not_served_here")] {
+    for (status, code) in [
+        (503, "unavailable"),
+        (421, "not_served_here"),
+        (503, "uncertain"),
+    ] {
         let (unable, _) = modelless((200, json!(null))).await;
         let other = Stub::answering(move |_, _| (status, failure(code))).await;
         let client = Client::connect(&[&unable.url, &other.url], KEY, quick(4)).unwrap();
@@ -2119,31 +2123,13 @@ async fn an_address_that_fails_another_way_is_asked_the_write_once_and_the_model
             .await
             .unwrap_err();
         assert!(failed.is_model_unavailable(), "{code}: {failed}");
-        assert!(!failed.is_unknown_outcome(), "{code}");
+        assert_eq!(failed.is_unknown_outcome(), code == "uncertain", "{code}");
         assert_eq!(
             (unable.asked("acme"), other.asked("acme")),
             (1, 1),
             "{code}"
         );
     }
-}
-
-#[tokio::test]
-async fn an_address_that_may_have_made_the_write_is_asked_again() {
-    let (unable, _) = modelless((200, json!(null))).await;
-    let sent = AtomicUsize::new(0);
-    let other = Stub::answering(move |_, _| match sent.fetch_add(1, Ordering::SeqCst) {
-        0 => (503, failure("uncertain")),
-        _ => (
-            200,
-            json!({ "incarnation": 3, "position": 7, "outcomes": [{ "outcome": "applied" }] }),
-        ),
-    })
-    .await;
-    let client = Client::connect(&[&unable.url, &other.url], KEY, quick(4)).unwrap();
-    let notes = client.tenant(&tenant("acme")).collection(&notes_named());
-    notes.put(oid(1), &content("fox", 1, None)).await.unwrap();
-    assert_eq!((unable.asked("acme"), other.asked("acme")), (1, 2));
 }
 
 #[tokio::test]
