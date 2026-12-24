@@ -27,7 +27,7 @@ sha2.workspace = true
 sqlx.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 thiserror.workspace = true
-# A lent pool flushes its threads' caches as it is given back.
+# A load pool that sits idle flushes its threads' caches.
 tikv-jemalloc-sys = "0.6"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
