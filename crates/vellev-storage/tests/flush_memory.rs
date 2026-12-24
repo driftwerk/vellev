@@ -14,8 +14,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use bytes::Bytes;
 use common::*;
 use serde_json::{Map, Value as JsonValue};
+use vellev_storage::backups::{Backups, Held, Owner};
 
 /// The system allocator, counting what is held now and at most since the
 /// peak was last reset.
@@ -1590,4 +1592,105 @@ async fn a_flush_reckons_what_it_holds_at_its_peak_within_thirty_percent() {
             off * 100.0
         );
     }
+}
+
+/// A backup store that notes the most held when it is first written to: by
+/// then a backup has been planned, and nothing of it copied.
+#[derive(Debug)]
+struct Planned {
+    inner: Arc<dyn Blobs>,
+    peak: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Blobs for Planned {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        let peak = COUNTING.peak();
+        let _ = self
+            .peak
+            .compare_exchange(0, peak, Ordering::SeqCst, Ordering::SeqCst);
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+struct Holding;
+
+#[async_trait::async_trait]
+impl Held for Holding {
+    async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    fn still(&self) -> bool {
+        true
+    }
+}
+
+/// The most held planning a backup of `commits` commits of 1,000 rows of
+/// [`WIDE`] vectors each, none of them flushed.
+async fn planning(commits: usize) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, writer) = on_disk(dir.path()).await;
+    writer.commit(vec![collection(0, WIDE)]).await.unwrap();
+    for commit in 0..commits {
+        let rows = (0..1_000)
+            .map(|row| Mutation::Upsert {
+                collection: docs(0),
+                id: ObjectId(uuid::Uuid::from_u128((commit * 1_000 + row) as u128)),
+                properties: Map::new(),
+                vector: Some(vec![0.5; WIDE]),
+                only_if_version: None,
+            })
+            .collect();
+        writer.commit(rows).await.unwrap();
+    }
+    drop(writer);
+    let identity = cluster.coordinator.identity(&cluster.key.tenant).await;
+    let owner = Owner::new(
+        &cluster.key.tenant,
+        identity.unwrap().unwrap(),
+        cluster.coordinator.cluster().await.unwrap(),
+    );
+    let store = Arc::new(Planned {
+        inner: Arc::new(ObjectBlobs::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        ))),
+        peak: AtomicUsize::new(0),
+    });
+    let backups = Backups::new(store.clone());
+    let before = COUNTING.now();
+    COUNTING.reset_peak();
+    backups
+        .copy(
+            &cluster.blobs,
+            cluster.coordinator.as_ref(),
+            &owner,
+            std::slice::from_ref(&cluster.key),
+            &Holding,
+        )
+        .await
+        .unwrap()
+        .expect("a partition that committed is backed up");
+    store.peak.load(Ordering::SeqCst).saturating_sub(before)
+}
+
+#[tokio::test]
+async fn planning_a_backup_holds_the_rows_of_one_unflushed_commit_at_a_time() {
+    let _alone = ALONE.lock().await;
+    let fewer = planning(4).await;
+    let more = planning(12).await;
+    println!("held planning: {fewer} bytes of 4 commits, {more} of 12");
+    // Eight more commits are eight times 3 MiB of vectors and more.
+    assert!(
+        more < fewer + 4 * 1024 * 1024,
+        "planning holds more the more is unflushed: {fewer} then {more}"
+    );
 }
