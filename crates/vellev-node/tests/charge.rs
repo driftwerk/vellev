@@ -376,3 +376,26 @@ async fn an_open_under_way_keeps_a_tenant_used_within_the_window() {
         "a tenant within the window was let go"
     );
 }
+
+/// What a writer's replay took is counted until the first flush, and no longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_replay_took_goes_at_the_first_flush() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    drop(logged(&first, TENANTS[0], 5_000).await);
+    first.shutdown().await;
+    drop(first);
+
+    let writing = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = writing.tenant(&tenant).await.unwrap();
+    let replayed = writing.resident();
+    writer.flush().await.unwrap();
+    let flushed = writing.resident();
+    assert!(
+        flushed < replayed / 10 * 7,
+        "{replayed} bytes counted of the replay, {flushed} once flushed"
+    );
+}
