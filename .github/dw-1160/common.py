@@ -1,0 +1,125 @@
+"""DW-1160: services, one node and its API. Made-up data only."""
+import http.client, json, os, random, subprocess, time, uuid
+
+OLD = "kingsleyh/vellev:sha-fbc81520f9303b70554a08fcb0bfc63619734110@sha256:0b1b176477170b52bc2c0407fe2cca62b81f8a11fd745a4d44305d5ae1564571"
+NEW = "kingsleyh/vellev:sha-3fdd13b630d49091b7ad1e4bc0e8bc38c9ac0eca@sha256:c85e41b8c9a3c38bc32ec68e63da84bd55d93af6e2444667a0a4ea655f9c25ee"
+IMAGES = {"old": OLD, "new": NEW}
+KEY = "made-up-key"
+S3 = "adobe/s3mock@sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92"
+OUT_DIR = os.environ.get("OUT_DIR", "results")
+MODELS = "dw1160-models"
+MIB = 1 << 20
+LIMIT_MIB = 2048
+
+
+class NoResult(Exception):
+    """The run stopped early: neither a pass nor a fail."""
+
+
+class Now:
+    """The names of the run's containers, and its log."""
+    out = node = pg = store = net = cache = None
+    count = 0
+
+
+def say(*words):
+    line = time.strftime("%H:%M:%S ", time.gmtime()) + " ".join(str(w) for w in words)
+    print(line, flush=True)
+    if Now.out:
+        with open(Now.out, "a") as f:
+            f.write(line + "\n")
+
+
+def sh(*args, check=True):
+    done = subprocess.run(args, capture_output=True, text=True)
+    if check and done.returncode:
+        raise NoResult(f"{' '.join(args)}\n{done.stdout}{done.stderr}")
+    return done.stdout.strip()
+
+
+def services():
+    """A fresh Postgres, store, network and cache volume."""
+    Now.count += 1
+    name = f"dw1160-{os.getpid()}-{Now.count}"
+    Now.node, Now.pg, Now.store, Now.net, Now.cache = (f"{name}-{x}" for x in ("node", "pg", "s3", "net", "cache"))
+    sh("docker", "network", "create", Now.net)
+    sh("docker", "run", "-d", "--name", Now.pg, "--network", Now.net, "-e", "POSTGRES_USER=vellev",
+       "-e", "POSTGRES_PASSWORD=vellev", "-e", "POSTGRES_DB=vellev", "postgres:17")
+    sh("docker", "run", "-d", "--name", Now.store, "--network", Now.net, "-e",
+       "COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=vellev-data,vellev-backups", S3)
+    for _ in range(90):
+        ready = [["docker", "exec", Now.pg, "pg_isready", "-h", "127.0.0.1", "-U", "vellev"],
+                 ["docker", "exec", Now.store, "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/vellev-data"]]
+        if all(subprocess.run(c, capture_output=True).returncode == 0 for c in ready):
+            return
+        time.sleep(1)
+    raise NoResult("postgres or the store didn't start")
+
+
+def clean():
+    if not Now.node:
+        return
+    # A run that failed part way keeps its node's log.
+    log = subprocess.run(["docker", "logs", Now.node], capture_output=True, text=True)
+    if log.returncode == 0 and Now.out:
+        with open(Now.out.replace(".txt", ".node.log"), "a") as f:
+            f.write(f"\n===== node left by a run that stopped =====\n{log.stdout}{log.stderr}")
+    for name in (Now.node, Now.pg, Now.store):
+        sh("docker", "rm", "-fv", name, check=False)
+    sh("docker", "volume", "rm", Now.cache, check=False)
+    sh("docker", "network", "rm", Now.net, check=False)
+
+
+def ask(port, method, path, body=None, raw=False, tries=60, timeout=180):
+    data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
+    last = "no answer"
+    for _ in range(tries):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            conn.request(method, path, data, {"authorization": f"Bearer {KEY}", "content-type": "application/json"})
+            answer = conn.getresponse()
+            text = answer.read()
+        except (OSError, http.client.HTTPException) as error:
+            if raw:
+                raise
+            last = repr(error)
+            time.sleep(1)
+            continue
+        finally:
+            conn.close()
+        if raw:
+            return answer.status, text
+        if answer.status in (429, 502, 503, 504):
+            last = f"{answer.status} {text[:200]!r}"
+            time.sleep(min(float(answer.headers.get("retry-after") or 1), 5))
+            continue
+        if answer.status >= 400:
+            raise RuntimeError(f"{method} {path}: {answer.status} {text[:400]!r}")
+        return json.loads(text) if text else None
+    raise RuntimeError(f"{method} {path}: {last} after {tries} tries")
+
+
+def oid(n):
+    return str(uuid.UUID(int=n + 1))
+
+
+def vector(seed, dims=768):
+    r = random.Random(seed)
+    return [round(r.uniform(-1, 1), 4) for _ in range(dims)]
+
+
+WORDS = "amber basil cedar dune ember fjord grove heron iris juniper kelp lotus maple north ochre pine quartz reed slate tidal umber violet willow yarrow zinc".split()
+
+
+def words(seed, n=12):
+    r = random.Random(seed)
+    return " ".join(r.choice(WORDS) for _ in range(n))
+
+
+def collection(port, tenant, name, local=False):
+    ask(port, "PUT", f"/v1/tenants/{tenant}")
+    embedding = ({"provider": "local", "model": "BAAI/bge-base-en-v1.5", "dimensions": 768, "properties": ["text"]}
+                 if local else {"provider": "none", "model": "client", "dimensions": 768})
+    ask(port, "PUT", f"/v1/tenants/{tenant}/collections/{name}", {
+        "name": name, "embedding": embedding,
+        "properties": [{"name": "text", "data_type": "text", "searchable": True}]})
