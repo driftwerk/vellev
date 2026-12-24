@@ -420,8 +420,38 @@ fn counting() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::given;
+    use super::{given, Account, Threads, POOLS_KEPT};
     use std::alloc::{GlobalAlloc, Layout};
+
+    /// However many loads run parallel work at once, the threads they run on
+    /// are those of [`POOLS_KEPT`] pools and no more.
+    #[test]
+    fn loads_at_once_run_on_a_bounded_set_of_threads() {
+        use rayon::prelude::*;
+        const LOADS: usize = 12;
+        const SIZE: usize = 3;
+        let ran_on = std::sync::Mutex::new(std::collections::HashSet::new());
+        // Every load holds its threads before any runs, so that all are held
+        // at once.
+        let held = std::sync::Barrier::new(LOADS);
+        std::thread::scope(|scope| {
+            for _ in 0..LOADS {
+                scope.spawn(|| {
+                    let threads = Account::new().during(|| Threads::of_the_current_account(SIZE));
+                    let threads = threads.unwrap();
+                    held.wait();
+                    threads.run(|| {
+                        (0..64).into_par_iter().for_each(|_| {
+                            ran_on.lock().unwrap().insert(std::thread::current().id());
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        });
+                    });
+                });
+            }
+        });
+        let ran_on = ran_on.lock().unwrap().len();
+        assert!(ran_on <= POOLS_KEPT * SIZE, "{ran_on} threads ran");
+    }
 
     #[test]
     fn what_is_given_is_what_jemalloc_gives() {

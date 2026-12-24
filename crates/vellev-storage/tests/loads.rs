@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU64;
 use common::*;
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use vellev_storage::account::{note, Account, Loads, FLOOR};
@@ -195,6 +195,9 @@ struct Pooling {
     inner: InMemory,
     keeping: AtomicBool,
     kept: Mutex<Vec<Vec<u8>>>,
+    /// Reads still to answer with a stream that holds [`KEPT`] bytes and
+    /// then fails, as a connection dropped mid-answer does.
+    failing: AtomicUsize,
 }
 
 impl std::fmt::Display for Pooling {
@@ -228,7 +231,34 @@ impl ObjectStore for Pooling {
         if self.keeping.load(Ordering::SeqCst) {
             self.kept.lock().unwrap().push(vec![0; KEPT]);
         }
-        self.inner.get_opts(location, options).await
+        let found = self.inner.get_opts(location, options).await?;
+        let fail = self
+            .failing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if fail.is_err() {
+            return Ok(found);
+        }
+        let (meta, range, attributes) = (found.meta, found.range, found.attributes);
+        let holds = vec![0u8; KEPT];
+        let failed = futures::stream::once(async move {
+            drop(holds);
+            Err(object_store::Error::Generic {
+                store: "Pooling",
+                source: "the connection was dropped".into(),
+            })
+        });
+        // Held by the stream until it is dropped, unread or read.
+        let held = vec![0u8; KEPT];
+        let failed = futures::StreamExt::map(failed, move |answer| {
+            let _ = &held;
+            answer
+        });
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(Box::pin(failed)),
+            meta,
+            range,
+            attributes,
+        })
     }
     async fn delete(&self, location: &Path) -> object_store::Result<()> {
         self.inner.delete(location).await
@@ -306,5 +336,22 @@ async fn what_the_coordinator_keeps_for_itself_is_no_loads() {
     assert!(
         pooled <= plain + FLOOR as isize,
         "{pooled} booked, {plain} without the coordinator's own"
+    );
+}
+
+/// A read that fails part way and is asked for again takes nothing off the
+/// load's count that was never on it.
+#[tokio::test]
+async fn a_read_that_failed_part_way_takes_nothing_off_the_count() {
+    let store = Arc::new(Pooling::default());
+    let cluster = with_logs(store.clone()).await;
+    let commits = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let plain = opened_through(&cluster, commits.clone()).await;
+    store.failing.store(1, Ordering::SeqCst);
+    let retried = opened_through(&cluster, commits).await;
+    assert_eq!(store.failing.load(Ordering::SeqCst), 0, "no read failed");
+    assert!(
+        retried >= plain - FLOOR as isize,
+        "{retried} booked after a failed read, {plain} without"
     );
 }

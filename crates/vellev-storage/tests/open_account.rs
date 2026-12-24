@@ -207,14 +207,14 @@ async fn measured(cluster: &Cluster, what: &str, opens: usize) -> (String, bool)
 
 /// As [`measured`], of whatever `open` opens; `before` runs between the
 /// warm opens and the ones watched.
-async fn watched<F>(
+async fn watched<F, Opened>(
     open: impl Fn() -> F,
     opens: usize,
     what: &str,
     before: impl FnOnce(),
 ) -> (String, isize, isize)
 where
-    F: std::future::Future<Output = vellev_storage::Result<Follower>>,
+    F: std::future::Future<Output = vellev_storage::Result<Opened>>,
 {
     // What the process makes once and keeps, such as the threads an open is
     // lent, made: it is no one open's to hold.
@@ -573,4 +573,36 @@ async fn an_opens_account_holds_with_its_commits_listed_by_postgres() {
     let (line, under, over) = watched(open, 1, "Postgres", || {}).await;
     println!("{line}");
     assert!(under <= 0 && over <= 0, "{line}");
+}
+
+/// A writer's open, held to the same as a follower's.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "measured optimised, in CI's Test job"]
+async fn a_writers_account_says_what_its_open_holds_at_every_allocation() {
+    let _alone = ALONE.lock().await;
+    let mut failures = Vec::new();
+    for case in [Left::LogsAfter, Left::Dead, Left::Clustered] {
+        let what = format!("Writer, {case:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut cluster = Cluster::new().await;
+        let local = LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        cluster.blobs = Arc::new(ObjectBlobs::on_disk(Arc::new(local), dir.path()));
+        let writer = cluster.writer().await.merging_with(Merging {
+            clustered_above: 4_000,
+            ..Merging::default()
+        });
+        left(&writer, case, Like::Memories).await;
+        drop(writer);
+        let open = || async {
+            let (lease, committed) = cluster.lease().await;
+            let coordinator = cluster.coordinator.clone();
+            Writer::open(cluster.blobs.clone(), coordinator, lease, &committed).await
+        };
+        let (line, under, over) = watched(open, 1, &what, || {}).await;
+        println!("{line}");
+        if under > 0 || over > 0 {
+            failures.push(line);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

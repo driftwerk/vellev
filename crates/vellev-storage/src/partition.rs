@@ -6673,8 +6673,7 @@ mod tests {
 
     /// A catch-up given up as it replays is still the one under way until
     /// its replay ends: no other begins beside it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_catch_up_dropped_as_it_replays_is_waited_for() {
+    async fn dropped_as_it_replays(from_a_checkpoint: bool) {
         let (writer, follower) = followed().await;
         let writer = Arc::new(writer);
         let (reached, at_replay) = std::sync::mpsc::channel();
@@ -6685,6 +6684,10 @@ mod tests {
             let _ = held.lock().unwrap().recv_timeout(FREE_HELD);
         });
         writer.commit(indexable(0)).await.unwrap();
+        if from_a_checkpoint {
+            writer.flush().await.unwrap();
+            writer.commit(indexable(10_000)).await.unwrap();
+        }
         let catch_up = || {
             let (writer, follower) = (writer.clone(), follower.clone());
             tokio::spawn(async move { caught_up(&writer, &follower).await })
@@ -6695,8 +6698,19 @@ mod tests {
         let second = catch_up();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!second.is_finished(), "beside a replay under way");
+        assert!(at_replay.try_recv().is_err(), "a second replay begun");
         let_go.send(()).unwrap();
         second.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catch_up_dropped_as_it_replays_is_waited_for() {
+        dropped_as_it_replays(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catch_up_dropped_as_it_replays_past_a_checkpoint_is_waited_for() {
+        dropped_as_it_replays(true).await;
     }
 
     /// A merge dropped as its segment is encoded holds its turn until the
