@@ -1,9 +1,9 @@
 # Scratch: never merged. #299 at cb32598a against main: a burst of bulk writes in 2 GiB,
 # the production-sized load for an hour and a quiet end, and the burst.
-name: DW-1052 long
+name: DW-1052 quiet
 on:
   push:
-    branches: [dw-1052-long]
+    branches: [dw-1052-quiet]
 permissions:
   contents: read
 jobs:
@@ -14,6 +14,7 @@ jobs:
       matrix:
         include:
           - {name: head, ref: 3621255ce83ee87387ee90e4d86a09b9d92ae8e1}
+          - {name: main, ref: 55d177eedbc038b664ad9e3910020636e6750a44}
     steps:
       # A runner to itself: two builds in one job share /src/target, and the second
       # can come out as the first (DW-1094).
@@ -36,7 +37,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [long, burst, worst]
+        image: [head, main]
+        rows: [64000, 120000]
     timeout-minutes: 300
     steps:
       - name: Room on the disk
@@ -44,9 +46,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: image-head
+          name: image-${{ matrix.image }}
           path: images
-      - run: docker load -q -i images/head.tar.gz && rm -rf images
+      - run: docker load -q -i images/${{ matrix.image }}.tar.gz && rm -rf images
       - name: Node's neighbours
         run: |
           set -euo pipefail
@@ -55,24 +57,16 @@ jobs:
           docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: An hour at the production-sized load, then ten minutes with no writes
-        if: matrix.run == 'long'
+      - name: The same rows loaded, then ten quiet minutes
+        timeout-minutes: 75
         env:
-          NOLIMIT: 1
+          LIMIT: ${{ matrix.rows }}
           QUIET: 600
         run: |
           set -o pipefail
-          measure/run.sh vellev:head production 3600 long 2>&1 | tee measure/long.out
-      - name: The burst, five minutes
-        if: matrix.run == 'burst'
-        run: |
-          set -o pipefail
-          measure/run.sh vellev:head burst 300 burst 2>&1 | tee measure/burst.out
-      - name: The largest write on a full node
-        if: matrix.run == 'worst'
-        run: measure/worst.sh vellev:head
+          measure/run.sh vellev:${{ matrix.image }} production 2400 quiet 2>&1 | tee measure/quiet.out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dw-1052-final-${{ matrix.run }}
+          name: dw-1052-quiet-${{ matrix.image }}-${{ matrix.rows }}
           path: measure/

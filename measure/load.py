@@ -78,6 +78,8 @@ if mode == "verify":
 tenants, per_request, pause, search_rate = {
     "burst": (3, 250, 0.0, 5), "steady": (3, 250, 250 * 3 / 860, 5), "production": (1, 100, 1.0, 20)}[mode]
 limit = {"production": 64000, "steady": 280000 // 3}.get(mode)
+if __import__("os").environ.get("LIMIT"):
+    limit = int(__import__("os").environ["LIMIT"])
 if __import__("os").environ.get("NOLIMIT"):
     limit = None
 
