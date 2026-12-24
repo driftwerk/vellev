@@ -165,6 +165,8 @@ fn node_on(
         flush_rows: NOTES as usize,
         tenant_idle: Duration::from_secs(60 * 60),
         hard_line: Some(HardLine {
+            writes_at: u64::MAX,
+            merges_under: u64::MAX,
             at: AT,
             rise: 500,
             every: Duration::from_secs(1),
@@ -659,6 +661,8 @@ fn a_line_looked_at_without_a_pause_is_refused() {
     let measure: Arc<Measure> = Arc::default();
     let mut settings = Settings::new(NodeId::generate("node"));
     settings.hard_line = Some(HardLine {
+        writes_at: u64::MAX,
+        merges_under: u64::MAX,
         at: AT,
         rise: 1,
         every: Duration::ZERO,

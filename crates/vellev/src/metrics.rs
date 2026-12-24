@@ -1205,12 +1205,14 @@ impl Collector for Counted {
         )?)?;
         let mut family = encoder.encode_descriptor(
             "merges_skipped",
-            "Merges not started, by why: over_cap, a half-dead segment whose rewrite is reckoned over the cap on a merge's build, counted at most once for each opening of its tenant",
+            "Merges not started, by why: over_cap, a half-dead segment whose rewrite is reckoned over the cap on a merge's build, counted at most once for each opening of its tenant; no_room_in_memory, the merge due passed over as its build had no room, each time",
             None,
             ConstCounter::new(0u64).metric_type(),
         )?;
         ConstCounter::new(merges.over_cap)
             .encode(family.encode_family(&[("reason", "over_cap")])?)?;
+        ConstCounter::new(node.merge_builds().waited_for_room())
+            .encode(family.encode_family(&[("reason", "no_room_in_memory")])?)?;
         let counter = ConstCounter::new(merges.over_plan);
         counter.encode(encoder.encode_descriptor(
             "merge_reckoning_over_plan",
@@ -1340,6 +1342,11 @@ impl Collector for Counted {
                 "writes_backlogged",
                 "Writes refused as their tenant held as many rows unflushed as it may",
                 flushing.backlogged,
+            ),
+            (
+                "writes_held_for_memory",
+                "Writes refused as the node had no memory for them",
+                flushing.full,
             ),
         ] {
             let counter = ConstCounter::new(count);

@@ -607,6 +607,27 @@ whole (write beside it and rename), so that none is read half-written.
   budget; what a store keeps of an abandoned one does.
   `vellev_merges_stopped_for_budget_total` stays at 0.
   `vellev_let_go_spares_total` and `vellev_tenants_spared_bytes` are new.
+- **A node bounds its unflushed rows in bytes**, refusing writes with 429 and a
+  `retry-after`: past `VELLEV_UNFLUSHED_MB` of unflushed rows across its
+  tenants (an eighth of `memory.max` unless set), and while its anonymous
+  memory is within ten points of the hard line. While flushes work the
+  last write let in can pass the bound, by less than itself; while they fail,
+  one more write per tenant can. Tenants holding the most are
+  flushed early, so there can be more, smaller segments. No merge is begun
+  that does not fit under the hard line, a smaller one being made if one
+  does. `VELLEV_UNFLUSHED_MB=0` turns off the bound, not the memory line. New:
+  `vellev_writes_held_for_memory_total` and
+  `vellev_merges_skipped_total{reason="no_room_in_memory"}`. This does not
+  bound a node's memory: large writes can still get it killed, even one sender
+  at a time (in tests on 2 GiB, 20 of about 30 MiB at once, and one sender of
+  33 MiB writes back to back).
+- **A write that would by itself hold more than `VELLEV_UNFLUSHED_MB` is
+  refused** with 413 and the new code `too_large`, naming the new limit
+  `held_bytes`. A client of an earlier release reads both as `unknown` and
+  does not send it again. A bulk load or an import whose batches were taken
+  before may now be refused on a small container: send smaller batches.
+  `vellev_api::Code::TooLarge` and
+  `vellev_api::Bounded::HeldBytes` are new.
 - **Merges are stopped at a hard line on measured memory.** A node whose
   cgroup has a `memory.max` watches its anonymous memory, and at
   `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),
