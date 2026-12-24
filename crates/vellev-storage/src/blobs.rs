@@ -183,6 +183,10 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     async fn forget_local(&self, _prefix: &str) -> Result<()> {
         Ok(())
     }
+    /// Drop the copy on local disk of the file under `key`, which
+    /// [`Self::local`] gave and the caller found damaged. Never fails: one
+    /// that stays is found damaged again by whoever reads it.
+    async fn forget_damaged(&self, _key: &str) {}
     /// Give the file under `to`, which the caller has seen to hold just
     /// what the file under `from` holds, the copy on local disk `from` has,
     /// without copying it. Never fails: a store that cannot says so, and
@@ -2839,6 +2843,12 @@ impl Blobs for CachedBlobs {
                 Ok(local)
             }
             None => Ok(None),
+        }
+    }
+
+    async fn forget_damaged(&self, key: &str) {
+        if let Err(error) = self.forget(key).await {
+            tracing::warn!(key, %error, "a damaged cache entry was left");
         }
     }
 

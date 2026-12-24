@@ -2559,6 +2559,8 @@ struct Open {
 
 #[derive(Debug)]
 struct Inner {
+    /// Where the files of every backup of this node wait to be copied.
+    copying: vellev_storage::backups::Places,
     /// The tenants given up in the last [`GIVEN_UP_AGAIN_AFTER`] for a
     /// model this node cannot run.
     unable: Mutex<HashMap<TenantId, GivenUp>>,
@@ -2999,6 +3001,7 @@ impl Node {
             );
         }
         Self(Arc::new(Inner {
+            copying: Default::default(),
             coordinator,
             blobs,
             unable: Mutex::default(),
