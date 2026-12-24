@@ -272,7 +272,11 @@ pub struct Settings {
     pub writes_per_second: Option<f64>,
     /// About how many bytes the tenants this node holds, written for or
     /// copied for reads, may take in memory together, if there is a bound.
-    /// Past it the least recently used that nobody is using go first.
+    /// Past it the least recently used that nobody is using go first. What
+    /// only tenants' loads and the loads under way put over it lets go none
+    /// used within [`Settings::churn_window`] (longer for one slow to open),
+    /// nor the one used last, but a copy warming opened that nobody has read
+    /// is not kept so: the node then stays over.
     pub memory: Option<usize>,
     /// Where tenants are backed up to, if anywhere.
     pub backups: Option<Arc<dyn Blobs>>,
@@ -3364,9 +3368,8 @@ impl Node {
 
     /// About how many bytes the tenants and copies this node holds take
     /// in memory together, as of now. Read under the node's own lock and
-    /// holding no tenant, as warming asks it before each copy it opens: a
-    /// sweep lets go only what nothing else holds, so asking must never
-    /// hold one. Each is a read of what its state counts as it changes.
+    /// holding no tenant: a sweep lets go only what nothing else holds, so
+    /// asking must never hold one. Each is a read of what its state counts as it changes.
     pub fn resident(&self) -> usize {
         self.0.resident()
     }
@@ -4292,7 +4295,13 @@ impl Inner {
     /// [`Settings::tenant_idle`], and of the least recently used beyond
     /// [`Settings::memory`]; for a tenant written for, flush what it holds
     /// in memory, so that whoever opens it next need not read its log, and
-    /// release its lease. None used within [`RESIDENT_AT_LEAST`] is let go,
+    /// release its lease. The budget is over by either of two figures: what
+    /// the tenants' rows are reckoned at, and what their loads took with the
+    /// loads under way, each with abandoned merges. What the rows alone put
+    /// over lets go as above; what only the second does lets go none used
+    /// within [`Settings::churn_window`] or ten times its open's time, nor
+    /// the one used last, copies warming opened that nobody has read aside.
+    /// None used within [`RESIDENT_AT_LEAST`] is let go,
     /// so that tenants in use are not opened over and over, and none a
     /// request holds or is opening.
     ///
@@ -4313,7 +4322,9 @@ impl Inner {
     async fn sweep(&self) {
         self.sweeps_begun.fetch_add(1, Ordering::Relaxed);
         *self.last_swept.lock().expect("last swept lock") = Some(Instant::now());
-        // Before what is held: a load ending meanwhile is then in both.
+        // Before what is held: a load ending meanwhile is then in both, and
+        // counts twice for this sweep, which can then let go what one count
+        // would have kept.
         let loading = self.loads.loading().unwrap_or(0);
         let held = self.held_now();
         *self.census.lock().expect("census lock") = Census {
@@ -4556,6 +4567,8 @@ impl Inner {
     /// and what their rows are reckoned at, each with abandoned merges.
     /// Warming stops by either.
     fn held_by_either(&self) -> usize {
+        // Before what is held: a load ending meanwhile is then in both.
+        let loading = self.loads.loading().unwrap_or(0);
         let open = self.opened();
         let writers = (open.tenants.values())
             .filter_map(|opening| opening.get())
@@ -4568,7 +4581,6 @@ impl Inner {
             .fold((0, 0), |(counted, reckoned), held| {
                 (counted + held.counted(), reckoned + held.resident)
             });
-        let loading = self.loads.loading().unwrap_or(0);
         let loading = usize::try_from(loading).unwrap_or(usize::MAX);
         let abandoned = self.merge_builds.abandoned();
         counted
@@ -4668,8 +4680,9 @@ impl Inner {
     }
 
     /// Take out of what the node holds each of `idle`, and then, while what
-    /// is left of `total` is over the budget, each of `older` in turn: each
-    /// only if [`Taken::take`] finds it free to go. Those something else
+    /// is left of `total` or of `reckoned` is over the budget, each of `older`
+    /// in turn, passing over, where only `total` is, one used of late or
+    /// `latest` unless it is a warmed copy nobody has read: each only if [`Taken::take`] finds it free to go. Those something else
     /// holds are kept, and the next is tried, so that what can go goes
     /// first.
     fn taken_out(

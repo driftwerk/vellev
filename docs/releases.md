@@ -205,9 +205,10 @@ whole (write beside it and rename), so that none is read half-written.
   memory to spare. What loads and that correction alone put over the budget
   lets go no tenant used in the last 30 seconds (longer for one slow to
   open), nor the one used last, so the node can be over its budget:
-  `vellev_memory_over_budget` says by how many bytes. One high reading can
-  come from a load ending while a sweep looked, so alert only on several
-  sweeps in a row.
+  `vellev_memory_over_budget` says by how many bytes. A load ending while a
+  sweep looked counts twice in that sweep, which can let go tenants one
+  count would have kept, and read high: alert only on several sweeps in a
+  row.
 - **A new code, `model_unavailable` (501)**, where a node used to answer
   `unavailable` (503): it cannot use the collection's embedding model as
   it is set up, and will not until someone puts that right. Nothing was
@@ -521,9 +522,10 @@ whole (write beside it and rename), so that none is read half-written.
 - **A restarted node opens what it lately served before it is read**
   (`VELLEV_WARM_TENANTS`, 16; 0 for none): it keeps a list of those
   tenants in its cache directory and opens copies of them as it starts.
-  It stops for good, until the next start, once its share of the memory budget
-  is filled, counting the tenants being opened at that moment: one large open
-  while the node starts can end it early for the rest of the list.
+  It stops once its share of the memory budget is filled, counting the tenants
+  being opened at that moment: one large open while the node starts can end it
+  early. What it had not come to drops off the list at its next write, so a
+  later start does not warm it either, unless it was used since.
   Opening a tenant fetches the logs it replays sixteen at a time, named by
   the commits the coordinator records, rather than one after another.
 - **Metrics for Prometheus**, on a listener of their own: set

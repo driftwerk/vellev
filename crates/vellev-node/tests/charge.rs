@@ -4,7 +4,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -89,6 +89,11 @@ struct Watched {
 }
 
 const TENANTS: [&str; 3] = ["aaaa", "bbbb", "cccc"];
+
+/// Room in a budget above what the tenants in it count: more than one node's
+/// count of them differs from another's, and less than the [`FLOOR`] a load
+/// under way counts at.
+const MARGIN: usize = 16 * 1024;
 
 impl Watched {
     fn new() -> Arc<Self> {
@@ -281,13 +286,13 @@ async fn an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used() {
     // Less than what a load under way counts at the least: with the idle one
     // gone the node is still over, and the sweep comes to the one just used.
     assert!(
-        alone + 1024 < FLOOR as usize,
+        alone + MARGIN < FLOOR as usize,
         "the idle tenant counts {alone}"
     );
     probe.shutdown().await;
     drop(probe);
 
-    let node = node(&coordinator, &blobs, Some(two + 1024));
+    let node = node(&coordinator, &blobs, Some(two + MARGIN));
     drop(node.tenant(&idle).await.unwrap());
     drop(node.tenant(&used).await.unwrap());
     tokio::time::sleep(Duration::from_secs(6)).await;
@@ -382,8 +387,12 @@ async fn an_open_under_way_never_lets_go_the_tenant_used_last() {
     drop(probe);
 
     let node = node(&coordinator, &blobs, Some(one + 1024));
+    let began = Instant::now();
     drop(node.tenant(&last).await.unwrap());
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    // Past its window, the longer of the node's and ten times its open, so
+    // that only being the one used last keeps it.
+    let window = Duration::from_secs(5).max(began.elapsed() * 10);
+    tokio::time::sleep(window + Duration::from_secs(1)).await;
 
     *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
     let opening = tokio::spawn({
@@ -678,7 +687,7 @@ async fn warmed_then(read: bool) {
     probe.shutdown().await;
     drop(probe);
 
-    let node = warming_node(&coordinator, &blobs, &list, Some(two + 1024));
+    let node = warming_node(&coordinator, &blobs, &list, Some(two + MARGIN));
     node.warming();
     warming_ended(&node).await;
     assert_eq!(node.copies(), 1, "the copy was warmed");
@@ -741,7 +750,21 @@ async fn warming_counts_the_loads_under_way() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     node.warming();
-    warming_ended(&node).await;
+    // Not until warming has read the list and come to its end is what it
+    // named off it: the list is not written over before it is read. Or a
+    // copy was begun, which the assertion catches.
+    let came_to_it = async {
+        while node.opens().copies == 0 {
+            node.remember_warm().await;
+            if !std::fs::read_to_string(&list).unwrap().contains(TENANTS[0]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), came_to_it)
+        .await
+        .expect("warming never came to the list's end");
     assert_eq!(
         node.opens().copies,
         0,

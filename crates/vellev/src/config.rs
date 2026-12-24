@@ -333,8 +333,9 @@ pub struct Config {
     #[arg(long, env = "VELLEV_TENANT_WRITES_PER_SECOND")]
     pub tenant_writes_per_second: Option<f64>,
     /// About how many megabytes the tenants a node holds may take in
-    /// memory together; past it the least recently used are let go.
-    /// Unbounded if unset. Vectors read in place from the cache directory
+    /// memory together; past it the least recently used are let go. Where
+    /// only what loading took puts the node over, tenants used of late or
+    /// last are kept, and it stays over. Unbounded if unset. Vectors read in place from the cache directory
     /// do not count, being the operating system's to page out.
     #[arg(long, env = "VELLEV_MEMORY_MB")]
     pub memory_mb: Option<usize>,

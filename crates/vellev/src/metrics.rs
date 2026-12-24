@@ -1050,7 +1050,7 @@ impl Collector for Counted {
         for (name, help, value) in [
             (
                 "tenants_resident_bytes",
-                "About how many bytes the tenants this node holds take in memory together, as the node reckons them for its memory budget, by how it reckons them (rows: from each row's size, put right by what opening each took), as the last sweep found them: with what tenants being opened held, held to the budget beside what the rows alone come to, which lets tenants go as before",
+                "About how many bytes the tenants this node holds take in memory together, as the last sweep counted them: each from its rows' sizes, put right by what opening it took. Tenants being opened and abandoned merges are not in it. The memory budget is held to this with those added, and to what the rows alone come to",
                 holding.resident,
             ),
             (
@@ -1247,7 +1247,7 @@ impl Collector for Counted {
         let gauge = ConstGauge::new(i64::try_from(over).unwrap_or(i64::MAX));
         gauge.encode(encoder.encode_descriptor(
             "memory_over_budget",
-            "Bytes the last sweep left the node over its memory budget with nothing more it would let go: the more of its tenants' rows' reckoning, and what their loads took with the loads under way, each with abandoned merges; 0 within it. Tenants in use or kept for a merge stay, as do, when only loads put it over, those used of late or last. A load ending mid-sweep counts twice that once: alert only on several sweeps in a row",
+            "Bytes the last sweep left the node over its memory budget with nothing more it would let go: the more of its tenants' rows' reckoning, and what their loads took with the loads under way, each with abandoned merges; 0 within it. Tenants in use or kept for a merge stay, as do, when only loads put it over, those used of late or last. A load ending mid-sweep counts twice that once, which can also let go tenants: alert only on several sweeps in a row",
             None,
             gauge.metric_type(),
         )?)?;

@@ -481,9 +481,10 @@ counts such a segment at what loading it took. Where opening took less than
 the rows come to, the rows still decide what is let go. What opening alone
 puts over the budget lets go no tenant used in the last 30 seconds (longer
 for one slow to open), nor the one used last: `vellev_memory_over_budget`
-says how far over the node is. One high reading can come from a load ending
-while a sweep looked, so alert only on several sweeps in a row. With one
-tenant there is nothing to let go.
+says how far over the node is. A load ending while a sweep looked counts
+twice in that sweep, which can let go tenants one count would have kept, and
+read high: alert only on several sweeps in a row. With one tenant there is
+nothing to let go.
 
 `VELLEV_MERGE_BUILD_BYTES` is what all merge builds together may hold. A
 merge is planned to come to no more than its build's share of it, halved, so

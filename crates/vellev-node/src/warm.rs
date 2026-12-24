@@ -10,8 +10,10 @@
 //! reads it.
 //!
 //! Warming does not wait for room: once its share is filled, by the tenants
-//! being opened at that moment too, it stops until the next start. One large
-//! open while the node starts can so end it early for the rest of the list.
+//! being opened at that moment too, it stops. One large open while the node
+//! starts can so end it early. What it had not come to drops off the list at
+//! its next write, so a later start does not warm it either, unless it was
+//! used since.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -94,7 +96,7 @@ impl Node {
     /// one gone since, and, once warming has filled its share of the
     /// memory budget, the rest. Tenants being opened count in that share, and
     /// warming does not look again once they are done: what it stopped short
-    /// of stays unwarmed until the next start.
+    /// of stays unwarmed, and drops off the list at its next write.
     pub fn warming(&self) {
         let Some(path) = self.0.settings.warm.clone() else {
             return;
