@@ -136,7 +136,7 @@ impl Node {
     /// as the node runs. Starts nothing unless the setting is there.
     pub fn log_plan_up(&self) {
         let settings = &self.0.settings;
-        if settings.log_plan.is_none() || !settings.shipping || settings.backups.is_none() {
+        if !settings.shipping || settings.backups.is_none() {
             return;
         }
         let mut task = self.0.log_plans.task.lock().expect("log plan task");

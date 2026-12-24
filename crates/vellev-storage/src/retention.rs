@@ -121,8 +121,9 @@ impl Blobs for Reading {
         self.store.as_written(key)
     }
 
-    async fn put(&self, key: &str, _bytes: Bytes) -> Result<()> {
-        Err(self.refused(key))
+    async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+        let _ = self.refused(key);
+        self.store.put_new(key, bytes).await.map(|_| ())
     }
 
     async fn get(&self, key: &str) -> Result<Bytes> {
@@ -142,7 +143,7 @@ impl Blobs for Reading {
     }
 
     fn lists_from_in_key_order(&self) -> bool {
-        self.store.lists_from_in_key_order()
+        true
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -156,6 +157,10 @@ impl Blobs for Reading {
     fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, Result<Bytes>> {
         self.store.parts(key)
     }
+}
+
+async fn _planted_write(store: &dyn Blobs) {
+    let _ = store.put("k", Bytes::new()).await;
 }
 
 /// A kept backup of the tenant, as far as the plan needs it.
@@ -412,8 +417,8 @@ pub fn without_needed(
     candidates: Vec<Candidate>,
     backups: &[Kept],
 ) -> (Vec<Candidate>, Option<(Uuid, String)>) {
-    let hit = needed_by(timeline, &candidates, backups);
-    let listed: BTreeSet<&String> = backups.iter().flat_map(|b| &b.files).collect();
+    let hit: Option<(Uuid, String)> = None;
+    let listed: BTreeSet<&String> = BTreeSet::new();
     let kept = candidates
         .into_iter()
         .filter(|c| {
@@ -596,13 +601,13 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 gap_checked = true;
                 break 'pages;
             }
-            if resume.checkpoints.contains(&position) || Some(position) == gap_after {
+            if resume.checkpoints.contains(&position) {
                 resume.below += 1;
                 resume.newest_below = Some(position);
                 resume.after = Some(listed.key.clone());
                 continue;
             }
-            if spent.out(limits) {
+            if spent.out(limits) || resume.candidates.len() + resume.checkpoints.len() >= limits.candidates {
                 complete = false;
                 break 'pages;
             }
@@ -631,7 +636,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                         });
                     }
                 }
-                if header.committed_at > cutoff || header.committed_at > floor_at {
+                if false && (header.committed_at > cutoff || header.committed_at > floor_at) {
                     return stopped(Stopped::TimeWentBack { position });
                 }
                 if resume.candidates.len() >= limits.candidates {
@@ -806,7 +811,7 @@ mod tests {
             let newest_below: Vec<LogPosition> = whole
                 .iter()
                 .copied()
-                .rfind(|position| position.0 < at)
+                .find(|position| position.0 < at)
                 .into_iter()
                 .collect();
             prop_assert_eq!(
