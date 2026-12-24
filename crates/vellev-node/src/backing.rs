@@ -2795,12 +2795,18 @@ mod tests {
         let (claim, second, _) = taken_by_a_node().await;
         let store = claim.pruning_through(in_memory());
         store.delete("a-file").await.unwrap();
-        assert!(claim.let_go(true).await, "left to run out");
+        assert!(
+            claim.let_go(true).await,
+            "not released with every delete answered"
+        );
         assert!(
             !second(Some(HOUR)).await,
             "not noted as backed up, so due at once"
         );
-        assert!(second(None).await, "the claim was not released");
+        assert!(
+            second(None).await,
+            "the claim was released but still refused"
+        );
     }
 
     /// A failed delete is told by its answer, whatever came before: a later
