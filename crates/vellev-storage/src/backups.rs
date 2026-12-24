@@ -84,8 +84,7 @@ const ATTEMPTS: usize = 3;
 const AT_ONCE: usize = 8;
 /// How many files are copied into a backup store at once, or backups planned,
 /// by every copy that shares [`Places`]. Each file copied holds no more than
-/// about two parts of it,
-/// however large the file is.
+/// about two parts of it, however large the file is.
 pub const COPIES_AT_ONCE: usize = 4;
 /// How much of a file's copy on local disk is read at a time.
 const LOCAL_PIECE: usize = 4 * 1024 * 1024;
