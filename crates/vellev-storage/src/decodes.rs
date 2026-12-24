@@ -49,9 +49,11 @@ pub(crate) struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut state = self.decodes.lock();
-        state.put_back(self.open);
-        self.decodes.grant(&mut state);
+        crate::account::unbooked(|| {
+            let mut state = self.decodes.lock();
+            state.put_back(self.open);
+            self.decodes.grant(&mut state);
+        });
     }
 }
 
@@ -114,9 +116,12 @@ impl Decodes {
     pub(crate) async fn slot(self: &Arc<Self>, open: u64) -> Option<Slot> {
         let slot = {
             let (give, slot) = oneshot::channel();
-            let mut state = self.lock();
-            state.waiting.push_back((open, give));
-            self.grant(&mut state);
+            // The queue is the process's, and whom it wakes may be others.
+            crate::account::unbooked(|| {
+                let mut state = self.lock();
+                state.waiting.push_back((open, give));
+                self.grant(&mut state);
+            });
             slot
         };
         slot.await.ok()

@@ -1,5 +1,7 @@
 #![allow(dead_code, unused_imports)]
 
+pub mod shapes;
+
 pub use std::collections::{BTreeMap, BTreeSet};
 pub use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub use std::sync::{Arc, Mutex};
@@ -341,6 +343,10 @@ pub struct Unreliable {
     pub hold_on_clean: Mutex<Option<LogPosition>>,
     /// Every reading of shipping fails, as a coordinator not reached does.
     pub fail_shipping: AtomicBool,
+    /// Each listing of commits keeps this many bytes for the coordinator
+    /// itself, as a connection opened for it would.
+    pub keeps: AtomicUsize,
+    pub kept: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Unreliable {
@@ -361,6 +367,8 @@ impl Unreliable {
             committed_once: Mutex::new(None),
             hold_on_clean: Mutex::new(None),
             fail_shipping: AtomicBool::new(false),
+            keeps: AtomicUsize::new(0),
+            kept: Mutex::new(Vec::new()),
         }
     }
 }
@@ -521,6 +529,10 @@ impl Coordinator for Unreliable {
         after: vellev_storage::coordinator::LogPosition,
         limit: usize,
     ) -> Result<Vec<vellev_storage::coordinator::RestorePoint>, CoordinatorError> {
+        let keeps = self.keeps.load(Ordering::SeqCst);
+        if keeps > 0 {
+            self.kept.lock().unwrap().push(vec![0; keeps]);
+        }
         let re_base = self.re_base.lock().unwrap().take();
         if let Some(base) = re_base {
             self.inner.record_base(key, incarnation, &base).await?;

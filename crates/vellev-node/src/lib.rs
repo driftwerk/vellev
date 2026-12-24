@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, watch, Notify, OnceCell, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use vellev_core::{Embedding, ModelFault, NodeId, Partition, RequestId, TenantId};
 use vellev_embed::{EmbedError, Embedders};
+use vellev_storage::account::Loads;
 use vellev_storage::blobs::{Blobs, SpillFigures};
 use vellev_storage::coordinator::{
     Acquired, Clock, Coordinator, CoordinatorError, Generation, Lease, Lineage, LogPosition,
@@ -2602,6 +2603,8 @@ struct Inner {
     /// The merge builds of every tenant this node writes for, taken in
     /// turns, at most [`MERGE_BUILDS`] at once.
     merge_builds: Arc<MergeBuilds>,
+    /// The loads under way on this node, and what they hold.
+    loads: Arc<Loads>,
     /// What the last sweep found the node holding: see [`Node::census`].
     census: Mutex<Census>,
     /// Held across a sweep, so that no two run at once: each would hold
@@ -3019,6 +3022,7 @@ impl Node {
             flushing: Arc::default(),
             warm: warm::Warm::default(),
             merge_builds: merge_builds(&settings),
+            loads: Arc::default(),
             census: Mutex::default(),
             sweeping: Arc::new(tokio::sync::Mutex::new(())),
             sweep_again: AtomicBool::new(false),
@@ -3164,6 +3168,12 @@ impl Node {
     /// hold one. Each is a read of what its state counts as it changes.
     pub fn resident(&self) -> usize {
         self.0.resident()
+    }
+
+    /// What the loads under way hold (node memory note, M6b). None where the
+    /// process's allocator books nothing.
+    pub fn loading(&self) -> Option<u64> {
+        self.0.loads.loading()
     }
 
     /// How long ago the last sweep took its census, or since the node was
@@ -4489,26 +4499,14 @@ impl Inner {
         });
         let deadline = Arc::new(Mutex::new(lease.deadline()));
         self.renewing(lease.clone(), hold.clone(), &deadline);
-        let opened = match lost {
-            false => {
-                Writer::open(
-                    self.blobs.clone(),
-                    self.coordinator.clone(),
-                    lease.clone(),
-                    &committed,
-                )
-                .await
-            }
-            true => {
-                Writer::open_lost(
-                    self.blobs.clone(),
-                    self.coordinator.clone(),
-                    lease.clone(),
-                    &committed,
-                )
-                .await
+        let opening = async {
+            let (blobs, coordinator) = (self.blobs.clone(), self.coordinator.clone());
+            match lost {
+                false => Writer::open(blobs, coordinator, lease.clone(), &committed).await,
+                true => Writer::open_lost(blobs, coordinator, lease.clone(), &committed).await,
             }
         };
+        let opened = self.loads.of(|| Box::pin(opening)).await;
         let still_held =
             !hold.is_lost() && Instant::now() < *deadline.lock().expect("deadline lock");
         let writer = match opened {
@@ -4517,6 +4515,7 @@ impl Inner {
                 let documents = Arc::new(Documents(self.embedders.clone()));
                 Arc::new(
                     writer
+                        .loading_into(self.loads.clone())
                         .writing_format(self.writes_format.clone())
                         .merging_with(Merging {
                             flush_rows: *flush_rows,

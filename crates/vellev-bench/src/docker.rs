@@ -97,6 +97,26 @@ pub fn digest(image: &str) -> Result<String> {
     Ok(digests)
 }
 
+/// The commit `image` says its program was built from, held to the one the
+/// run means to measure (DW-1094).
+pub fn built_from(image: &str, meant: &str) -> Result<()> {
+    let said = docker(&["run", "--rm", image, "commit"])
+        .wrap_err_with(|| format!("{image} does not say which commit it is"))?;
+    named(image, &said, meant)
+}
+
+fn named(image: &str, said: &str, meant: &str) -> Result<()> {
+    ensure!(
+        said != "unknown",
+        "{image} does not know its commit: build it with --build-arg VELLEV_COMMIT=<sha>"
+    );
+    ensure!(
+        said == meant,
+        "{image} is commit {said}, and the run means to measure {meant}"
+    );
+    Ok(())
+}
+
 pub fn pull(image: &str) -> Result<()> {
     docker(&["pull", "-q", image]).map(|_| ())
 }
@@ -370,4 +390,17 @@ pub async fn ready(url: &str, within: Duration, container: &Container) -> Result
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     bail!("{url} not ready within {within:?}:\n{}", container.logs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::named;
+
+    #[test]
+    fn only_an_image_of_the_commit_meant_is_measured() {
+        assert!(named("i", "abc", "abc").is_ok());
+        assert!(named("i", "abd", "abc").is_err());
+        assert!(named("i", "unknown", "abc").is_err());
+        assert!(named("i", "unknown", "unknown").is_err());
+    }
 }

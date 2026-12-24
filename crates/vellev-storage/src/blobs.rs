@@ -1050,10 +1050,10 @@ impl Disk {
             .name("vellev-disk".into())
             .spawn({
                 let progress = progress.clone();
-                move || {
+                crate::account::carried(move || {
                     let _thread = thread;
                     let _ = done.send(step(&progress));
-                }
+                })
             })?;
         // What it must have done by each time it is looked at, to be no
         // slower than a quarter of what the disk gives, shared between as
@@ -1126,10 +1126,10 @@ impl Disk {
         });
         let spawned = std::thread::Builder::new()
             .name("vellev-disk".into())
-            .spawn(move || {
+            .spawn(crate::account::carried(move || {
                 let _stepping = stepping;
                 step();
-            });
+            }));
         if let Err(error) = spawned {
             tracing::warn!(%error, "a step on local disk is left undone");
         }
@@ -1147,10 +1147,10 @@ impl Disk {
         let (done, waited) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("vellev-disk".into())
-            .spawn(move || {
+            .spawn(crate::account::carried(move || {
                 let _thread = thread;
                 let _ = done.send(step());
-            })?;
+            }))?;
         match tokio::time::timeout(within, waited).await {
             Ok(stepped) => stepped.map_err(std::io::Error::other)?,
             Err(_) => Err(std::io::Error::new(
@@ -1355,7 +1355,10 @@ impl ObjectBlobs {
     /// it can be asked for to tell.
     async fn empty(&self, key: &str, path: &ObjectPath) -> bool {
         let within = self.transfers.request_within;
-        matches!(bounded(StoreOp::Head, key, within, self.store.head(path)).await, Ok(meta) if meta.size == 0)
+        let size = crate::account::unaccounted(|| async {
+            self.store.head(path).await.map(|meta| meta.size)
+        });
+        matches!(bounded(StoreOp::Head, key, within, size).await, Ok(0))
     }
 }
 
@@ -1404,19 +1407,25 @@ impl Reading {
         upto: u64,
     ) -> object_store::Result<()> {
         use futures::{StreamExt, TryStreamExt};
-        let options = GetOptions {
-            range: Some(GetRange::Bounded(self.at()..upto)),
-            if_match: self.of.as_ref().and_then(|(version, _)| version.clone()),
-            ..GetOptions::default()
-        };
-        let found = store.get_opts(path, options).await?;
+        // The store's own calls book nothing (see [`crate::account`]): what
+        // is kept of an answer is copied here.
+        let found = crate::account::unaccounted(|| {
+            let options = GetOptions {
+                range: Some(GetRange::Bounded(self.at()..upto)),
+                if_match: self.of.as_ref().and_then(|(version, _)| version.clone()),
+                ..GetOptions::default()
+            };
+            store.get_opts(path, options)
+        })
+        .await?;
         let (version, size) = (found.meta.e_tag.clone(), found.meta.size);
         match &self.of {
             Some((_, pinned)) if *pinned != size => {
+                crate::account::unbooked(|| drop(found));
                 return Err(object_store::Error::Generic {
                     store: "vellev",
                     source: format!("{path} was {pinned} bytes and is now {size}").into(),
-                })
+                });
             }
             Some(_) => {}
             None => {
@@ -1429,12 +1438,34 @@ impl Reading {
             }
         }
         // A file on local disk is read in one go; any other as it arrives.
-        let mut arriving = match &found.payload {
-            GetResultPayload::Stream(_) => found.into_stream(),
-            _ => futures::stream::once(found.bytes()).boxed(),
+        let (arriving, filling) = crate::account::unbooked(|| match &found.payload {
+            GetResultPayload::Stream(_) => (found.into_stream(), 0),
+            _ => {
+                let asked = found.range.end - found.range.start;
+                let asked = usize::try_from(asked).unwrap_or(usize::MAX);
+                (futures::stream::once(found.bytes()).boxed(), asked)
+            }
+        });
+        let mut arriving = crate::account::Theirs::new(arriving);
+        // Made by another thread: an open's to hold while it is here, and
+        // neither its allocation nor its free the open's to book. It is noted
+        // while still pending, so that no allocation between finds it neither.
+        let mut arrive = async || {
+            let _filled = crate::account::Pending::of(filling);
+            let piece = crate::account::unaccounted(|| arriving.try_next()).await;
+            if let Ok(Some(piece)) = &piece {
+                crate::account::note(crate::account::given(piece.len()) as isize);
+            }
+            piece
         };
-        while let Some(piece) = arriving.try_next().await? {
+        while let Some(piece) = arrive().await? {
+            let held = crate::account::given(piece.len()) as isize;
             self.received.extend_from_slice(&piece);
+            // Off the books first, so as never to be counted once freed, and
+            // pending until it is, so as not to be missed while still there.
+            let _going = crate::account::Pending::of(piece.len());
+            crate::account::note(-held);
+            crate::account::unbooked(|| drop(piece));
         }
         Ok(())
     }
@@ -1978,12 +2009,13 @@ impl Marks {
 
     /// The key marked, to be done before the store is asked.
     fn track(self: &Arc<Self>, key: &str) -> Tracked {
-        let mark = {
+        // The marks are the process's: see [`crate::account`].
+        let mark = crate::account::unbooked(|| {
             let mut entries = self.entries();
             let (mark, holders) = entries.entry(key.to_string()).or_default();
             *holders += 1;
             mark.clone()
-        };
+        });
         let seen = mark.state.load(Ordering::SeqCst) & COUNTED;
         Tracked {
             marks: self.clone(),
@@ -2049,13 +2081,15 @@ impl Tracked {
 
 impl Drop for Tracked {
     fn drop(&mut self) {
-        let mut entries = self.marks.entries();
-        if let Some((_, holders)) = entries.get_mut(&self.key) {
-            *holders -= 1;
-            if *holders == 0 {
-                entries.remove(&self.key);
+        crate::account::unbooked(|| {
+            let mut entries = self.marks.entries();
+            if let Some((_, holders)) = entries.get_mut(&self.key) {
+                *holders -= 1;
+                if *holders == 0 {
+                    entries.remove(&self.key);
+                }
             }
-        }
+        });
     }
 }
 
