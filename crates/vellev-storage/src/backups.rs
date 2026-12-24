@@ -66,7 +66,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 use vellev_core::{CollectionName, Partition as PartitionNumber, TenantId};
 
-use crate::blobs::{is_plain, Blobs, Layout, Listed, Local};
+use crate::blobs::{is_plain, Blobs, Layout, Listed, Local, Transfers};
 use crate::coordinator::{
     Clock, ClusterId, Coordinator, Identity, Incarnation, Lineage, LogPosition, PartitionKey,
     SystemClock, TenantKey,
@@ -83,8 +83,8 @@ const ATTEMPTS: usize = 3;
 /// How many files are copied or read at once.
 const AT_ONCE: usize = 8;
 /// How many files are copied into a backup store at once, by every copy that
-/// shares [`Places`]. Each holds no more than a part of its file and the
-/// piece coming after it, however large the file is.
+/// shares [`Places`]. Each holds no more than about two parts of its file,
+/// however large the file is.
 pub const COPIES_AT_ONCE: usize = 4;
 /// How much of a file's copy on local disk is read at a time.
 const LOCAL_PIECE: usize = 4 * 1024 * 1024;
@@ -611,7 +611,7 @@ impl Backups {
         if let Ok(Some(local)) = primary.local(kept).await {
             let unread = AtomicBool::new(false);
             let parts = checked(local_parts(local, kept), kept, &unread, held, tenant);
-            match self.store.put_parts(copied, parts).await {
+            match put_file(self.store.as_ref(), copied, parts).await {
                 Err(error) if unread.load(Ordering::SeqCst) => {
                     tracing::warn!(key = kept, %error, "a cache entry could not be copied; reading the store");
                 }
@@ -620,7 +620,7 @@ impl Backups {
         }
         let unread = AtomicBool::new(false);
         let parts = checked(primary.parts(kept), kept, &unread, held, tenant);
-        self.store.put_parts(copied, parts).await
+        put_file(self.store.as_ref(), copied, parts).await
     }
 
     /// Put back, from `primary`, any file `backup` lists that the store
@@ -1023,6 +1023,32 @@ impl Blobs for Source {
             Err(unlisted) => stream::once(async { Err(unlisted) }).boxed(),
         }
     }
+}
+
+/// Put the file that comes as `parts` under `key` of `store`: one no larger
+/// than a part of the store's with one plain put, a larger one as it comes.
+/// A failure of `parts` leaves nothing under `key`.
+async fn put_file(
+    store: &dyn Blobs,
+    key: &str,
+    mut parts: BoxStream<'_, Result<Bytes>>,
+) -> Result<()> {
+    let part = store.spilled_up_in_parts_of();
+    let part = part.unwrap_or_else(|| Transfers::default().part_bytes);
+    let (mut came, mut size) = (Vec::new(), 0);
+    while size <= part {
+        let Some(next) = parts.try_next().await? else {
+            let file = match came.len() {
+                1 => came.remove(0),
+                _ => Bytes::from(came.concat()),
+            };
+            return store.put(key, file).await;
+        };
+        size += next.len();
+        came.push(next);
+    }
+    let came = stream::iter(came).map(Ok::<_, StorageError>);
+    store.put_parts(key, came.chain(parts).boxed()).await
 }
 
 /// `parts` of the file under `key`, failing at their end unless they were one

@@ -101,18 +101,6 @@ async fn take(backups: &Backups, cluster: &Cluster) -> Backup {
         .expect("a partition that committed is backed up")
 }
 
-/// The parts of a file put together, for a store that is only ever asked to
-/// keep small ones.
-async fn gathered(
-    mut parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-) -> vellev_storage::Result<Bytes> {
-    let mut whole = Vec::new();
-    while let Some(part) = futures::TryStreamExt::try_next(&mut parts).await? {
-        whole.extend_from_slice(&part);
-    }
-    Ok(whole.into())
-}
-
 #[tokio::test]
 async fn a_partition_that_never_committed_is_not_backed_up() {
     let cluster = Cluster::new().await;
@@ -458,13 +446,6 @@ struct Vanishing {
 
 #[async_trait]
 impl Blobs for Vanishing {
-    async fn put_parts(
-        &self,
-        key: &str,
-        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-    ) -> vellev_storage::Result<()> {
-        self.put(key, gathered(parts).await?).await
-    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -513,13 +494,6 @@ struct Counted {
 
 #[async_trait]
 impl Blobs for Counted {
-    async fn put_parts(
-        &self,
-        key: &str,
-        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-    ) -> vellev_storage::Result<()> {
-        self.put(key, gathered(parts).await?).await
-    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.put(key, bytes).await
@@ -928,13 +902,6 @@ struct LosingAsRead {
 
 #[async_trait]
 impl Blobs for LosingAsRead {
-    async fn put_parts(
-        &self,
-        key: &str,
-        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-    ) -> vellev_storage::Result<()> {
-        self.put(key, gathered(parts).await?).await
-    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -1161,13 +1128,6 @@ struct Losing {
 
 #[async_trait]
 impl Blobs for Losing {
-    async fn put_parts(
-        &self,
-        key: &str,
-        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-    ) -> vellev_storage::Result<()> {
-        self.put(key, gathered(parts).await?).await
-    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         if key.contains("/data/") && !self.lost.swap(true, Ordering::SeqCst) {
             return Ok(());
@@ -1491,13 +1451,6 @@ impl Listings {
 
 #[async_trait]
 impl Blobs for Listings {
-    async fn put_parts(
-        &self,
-        key: &str,
-        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-    ) -> vellev_storage::Result<()> {
-        self.put(key, gathered(parts).await?).await
-    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -1552,13 +1505,6 @@ struct LandingUnsaid(Arc<dyn Blobs>);
 
 #[async_trait]
 impl Blobs for LandingUnsaid {
-    async fn put_parts(
-        &self,
-        key: &str,
-        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-    ) -> vellev_storage::Result<()> {
-        self.put(key, gathered(parts).await?).await
-    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.0.put(key, bytes).await?;
         match key.ends_with(".backup.json") {
@@ -1604,13 +1550,6 @@ struct LosingAsFetched {
 
 #[async_trait]
 impl Blobs for LosingAsFetched {
-    async fn put_parts(
-        &self,
-        key: &str,
-        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-    ) -> vellev_storage::Result<()> {
-        self.put(key, gathered(parts).await?).await
-    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -1720,13 +1659,6 @@ struct DeletingSlowly(Arc<dyn Blobs>);
 
 #[async_trait]
 impl Blobs for DeletingSlowly {
-    async fn put_parts(
-        &self,
-        key: &str,
-        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-    ) -> vellev_storage::Result<()> {
-        self.put(key, gathered(parts).await?).await
-    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.0.put(key, bytes).await
     }
@@ -1822,13 +1754,6 @@ impl Asked {
 
 #[async_trait]
 impl Blobs for Asked {
-    async fn put_parts(
-        &self,
-        key: &str,
-        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-    ) -> vellev_storage::Result<()> {
-        self.put(key, gathered(parts).await?).await
-    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.note("put", key);
         self.inner.put(key, bytes).await
@@ -2591,6 +2516,9 @@ struct Copying(Arc<dyn Blobs>);
 
 #[async_trait]
 impl Blobs for Copying {
+    fn spilled_up_in_parts_of(&self) -> Option<usize> {
+        Some(PIECE)
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.0.put(key, Bytes::copy_from_slice(&bytes)).await
     }
@@ -2803,7 +2731,10 @@ async fn killed_part_way(store: Arc<dyn Blobs>, bytes: usize, piece: usize, whol
         );
     }
     let backup = backed_up(&after, &cluster.blobs, &cluster).await.unwrap();
-    assert_eq!(after.list(&owner).await.unwrap(), [backup.clone()]);
+    assert_eq!(
+        after.list(&owner).await.unwrap(),
+        std::slice::from_ref(&backup)
+    );
     assert_copied_whole(&store, &cluster, &backup).await;
 }
 
