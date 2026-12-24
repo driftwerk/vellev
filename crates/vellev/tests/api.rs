@@ -219,6 +219,37 @@ async fn collections_are_created_read_extended_and_dropped() {
     assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "not_found"));
 }
 
+/// `stored: true` is the default, which a schema does not write back: sent
+/// all the same, on any route that takes a property, it is understood
+/// (DW-1039).
+#[tokio::test]
+async fn a_property_may_say_that_it_is_stored() {
+    let served = Served::new().await;
+    served.ok(Method::PUT, "/v1/tenants/acme", None).await;
+    let mut schema = notes(supplied());
+    schema["properties"][0]["stored"] = json!(true);
+    served.ok(Method::PUT, NOTES, Some(schema.clone())).await;
+    let added = json!({ "name": "reviewed", "data_type": "bool", "stored": true });
+    served
+        .ok(Method::POST, &format!("{NOTES}/properties"), Some(added))
+        .await;
+    schema["name"] = json!("other");
+    let batch = json!({ "changes": [
+        { "op": "create_collection", "schema": schema },
+        { "op": "add_property", "collection": "other",
+          "property": { "name": "draft", "data_type": "bool", "stored": true } },
+    ] });
+    served
+        .ok(Method::POST, "/v1/tenants/acme/changes", Some(batch))
+        .await;
+
+    // Anywhere but on a property it is still a field nothing reads.
+    let mut misplaced = notes(supplied());
+    misplaced["stored"] = json!(true);
+    let (status, body) = served.put(NOTES, misplaced).await;
+    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "invalid"));
+}
+
 #[tokio::test]
 async fn an_object_is_stored_read_patched_and_deleted() {
     let served = Served::new().await;
