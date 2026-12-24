@@ -628,13 +628,16 @@ async fn indexed_again(dropped: &str, shared: bool) {
     writer.flush().await.unwrap();
     drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
     let caught_up = reading.resident();
+    // Where the segment held another collection, what its file takes beyond
+    // its reckoning is left out, until it is next loaded.
+    let off = if shared { 1_500_000 } else { 50_000 };
     for (who, counted) in [
         ("the writer", restored),
         ("the copy", first_caught_up),
         ("the copy past a checkpoint", caught_up),
     ] {
         assert!(
-            counted.abs_diff(held) < 1_500_000,
+            counted.abs_diff(held) < off,
             "{dropped} dropped, shared {shared}: {held} bytes counted before, \
              {counted} by {who} after the restore"
         );
