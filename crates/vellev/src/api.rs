@@ -131,6 +131,14 @@ fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<S
                     // A collection's `backup` is not written back when it
                     // is true, its default: sent so, it is understood.
                     None if name == "backup" && *value == Document::Bool(true) => None,
+                    // Nor is a property's `stored`, likewise. A property is
+                    // what is written back with a `data_type`.
+                    None if name == "stored"
+                        && *value == Document::Bool(true)
+                        && understood.contains_key("data_type") =>
+                    {
+                        None
+                    }
                     None => Some(vec![Step::Field(name)]),
                 })
         }
