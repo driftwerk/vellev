@@ -12,7 +12,7 @@ use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,10 @@ pub struct Account {
     counts: [Count; COUNTS],
     /// What other threads are making for it, not yet in hand.
     pending: AtomicIsize,
+    /// Held while a buffer moves between `pending` and the counts, and while
+    /// both are looked at, so that no look sees it in neither: across those
+    /// few atomics only, never a read, a wait or an allocation.
+    moves: Mutex<()>,
 }
 
 thread_local! {
@@ -54,6 +58,7 @@ impl Account {
         Arc::new(Self {
             counts: std::array::from_fn(|_| Count::default()),
             pending: AtomicIsize::new(0),
+            moves: Mutex::new(()),
         })
     }
 
@@ -65,15 +70,23 @@ impl Account {
     }
 
     /// The bytes another thread is filling a buffer with for this account,
-    /// not yet part of [`Self::held`]: no more than the rule of what it
-    /// holds has any use for.
+    /// not yet part of [`Self::held`]. Read beside it, use
+    /// [`Self::covered`].
     pub fn pending(&self) -> isize {
         self.pending.load(Ordering::Relaxed)
     }
 
-    /// What is booked and what is pending, as of one moment.
+    /// What is booked and what is pending, as of one moment between the moves
+    /// from one to the other: a buffer is in one of them, or for a moment in
+    /// both.
     pub fn covered(&self) -> (isize, isize) {
+        let _moves = self.moving();
         (self.held(), self.pending())
+    }
+
+    fn moving(&self) -> std::sync::MutexGuard<'_, ()> {
+        // It guards no data, so a panic under it leaves nothing half made.
+        self.moves.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Run `f` with this thread working for the account.
@@ -162,10 +175,17 @@ impl Pending {
     }
 
     /// The buffer is here, `bytes` of it: booked, and pending no longer.
-    pub(crate) fn arrived(self, bytes: usize) {
+    pub(crate) fn arrived(mut self, bytes: usize) {
+        // Nothing was pending of a piece whose size no one knew: there is no
+        // move to make whole.
+        let Some(account) = (self.1 != 0).then(|| self.0.take()).flatten() else {
+            note(given(bytes) as isize);
+            return;
+        };
+        let _moves = account.moving();
         note(given(bytes) as isize);
         between_the_two();
-        drop(self);
+        account.pending.fetch_sub(self.1, Ordering::Relaxed);
     }
 
     /// A buffer of `bytes` is about to be let go: off the books, and pending
@@ -173,9 +193,13 @@ impl Pending {
     /// nor missed while still there.
     #[must_use]
     pub(crate) fn going(bytes: usize) -> Self {
-        let going = Self::of(bytes);
-        between_the_two();
-        note(-going.1);
+        let going = Self(current(), given(bytes) as isize);
+        if let Some(account) = &going.0 {
+            let _moves = account.moving();
+            account.pending.fetch_add(going.1, Ordering::Relaxed);
+            between_the_two();
+            note(-going.1);
+        }
         going
     }
 }
@@ -667,8 +691,8 @@ impl Loads {
         account.of(load)
     }
 
-    /// What the loads under way hold, each at [`FLOOR`] and what is booked
-    /// to it. None where the process's allocator books nothing.
+    /// What the loads under way hold, each at [`FLOOR`], what is booked to it
+    /// and what other threads are filling buffers with for it. None where the process's allocator books nothing.
     pub fn loading(&self) -> Option<u64> {
         if !counting() {
             return None;
@@ -679,7 +703,8 @@ impl Loads {
             let Some(account) = account.upgrade() else {
                 return false;
             };
-            loading += FLOOR + u64::try_from(account.held()).unwrap_or(0);
+            let (held, pending) = account.covered();
+            loading += FLOOR + u64::try_from(held + pending).unwrap_or(0);
             true
         });
         Some(loading)
