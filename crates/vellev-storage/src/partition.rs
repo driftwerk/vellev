@@ -2385,7 +2385,7 @@ impl Writer {
     pub fn creates(&self, mutations: &[Mutation]) -> Vec<vellev_core::Collection> {
         self.partition.read(|state| {
             let mut draft = Draft::new(state, self.writes());
-            let _ = draft.batch(mutations.to_vec());
+            let _ = draft.batch(mutations);
             let (ops, _) = draft.finish();
             ops.into_iter()
                 .filter_map(|op| match op {
@@ -2521,8 +2521,8 @@ impl Writer {
                         .iter()
                         .zip(decided)
                         .map(|(batch, decided)| match decided {
-                            false => draft.batch(batch.mutations.clone()),
-                            true => draft.batch(Vec::new()),
+                            false => draft.batch(&batch.mutations),
+                            true => draft.batch(&[]),
                         })
                         .collect();
                     (state.at(), outcomes, draft.finish())
@@ -2594,6 +2594,9 @@ impl Writer {
                 })
             })
             .collect();
+        // Nothing after this reads them: not held while the log is encoded
+        // and applied, which each take a copy of their own.
+        drop(batches);
         let position = if ops.is_empty() && answered.is_empty() {
             position
         } else {

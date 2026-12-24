@@ -2713,7 +2713,7 @@ impl State {
         // One that cannot be made now adds nothing: its commit refuses it,
         // unless another write makes it possible in between, and then it is
         // taken uncounted.
-        let _ = draft.batch(mutations.to_vec());
+        let _ = draft.batch(mutations);
         let bytes = draft.held_bytes();
         let (_, wanted) = draft.finish();
         let wanted = wanted
