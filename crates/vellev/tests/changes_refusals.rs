@@ -36,25 +36,59 @@ fn cases() -> Vec<Case> {
     let mut add = |name: &str, body: Vec<u8>| cases.push((name.to_string(), JSON, body));
 
     let one = |change: String| batch(&[change]);
-    add("number out of range in a vector", one(upsert(",\"vector\":[1e999,0]")));
-    add("number out of range in a property", one(upsert(",\"properties\":{\"body\":1e999}")));
-    add("bad escape", one(upsert(",\"properties\":{\"body\":\"a\\qb\"}")));
-    add("lone surrogate", one(upsert(",\"properties\":{\"body\":\"\\ud800\"}")));
-    add("lone surrogate in a name", one(upsert(",\"properties\":{\"\\udc00\":1}")));
+    add(
+        "number out of range in a vector",
+        one(upsert(",\"vector\":[1e999,0]")),
+    );
+    add(
+        "number out of range in a property",
+        one(upsert(",\"properties\":{\"body\":1e999}")),
+    );
+    add(
+        "bad escape",
+        one(upsert(",\"properties\":{\"body\":\"a\\qb\"}")),
+    );
+    add(
+        "lone surrogate",
+        one(upsert(",\"properties\":{\"body\":\"\\ud800\"}")),
+    );
+    add(
+        "lone surrogate in a name",
+        one(upsert(",\"properties\":{\"\\udc00\":1}")),
+    );
     let mut utf8 = one(upsert(",\"properties\":{\"body\":\"X\"}"));
     let at = utf8.iter().position(|b| *b == b'X').unwrap();
     utf8[at] = 0xff;
     add("invalid utf-8", utf8);
-    add("control character in a string", one(upsert(",\"properties\":{\"body\":\"a\u{1}b\"}")));
+    add(
+        "control character in a string",
+        one(upsert(",\"properties\":{\"body\":\"a\u{1}b\"}")),
+    );
     for n in [122, 123, 124, 125, 200] {
-        add(&format!("{n} arrays in a property"), one(upsert(&format!(",\"properties\":{{\"body\":{}}}", nested(n)))));
+        add(
+            &format!("{n} arrays in a property"),
+            one(upsert(&format!(
+                ",\"properties\":{{\"body\":{}}}",
+                nested(n)
+            ))),
+        );
     }
-    add("200 arrays beside a change", format!("{{\"changes\":[],\"z\":{}}}", nested(200)).into_bytes());
+    add(
+        "200 arrays beside a change",
+        format!("{{\"changes\":[],\"z\":{}}}", nested(200)).into_bytes(),
+    );
     add(
         "syntax error in change 2 after a wrong field in change 1",
-        format!("{{\"changes\":[\n {},\n {{\"op\":\"delete\",, }}\n]}}", delete(",\"nope\":1")).into_bytes(),
+        format!(
+            "{{\"changes\":[\n {},\n {{\"op\":\"delete\",, }}\n]}}",
+            delete(",\"nope\":1")
+        )
+        .into_bytes(),
     );
-    add("syntax error after a wrong type", format!("{{\"changes\":[{},\n {{]}}", upsert(",\"vector\":\"!\"")).into_bytes());
+    add(
+        "syntax error after a wrong type",
+        format!("{{\"changes\":[{},\n {{]}}", upsert(",\"vector\":\"!\"")).into_bytes(),
+    );
     add("cut short", b"{\"changes\":[{\"op\":\"delete\"".to_vec());
     add("trailing characters", b"{\"changes\":[]} x".to_vec());
     add("empty body", Vec::new());
@@ -66,13 +100,34 @@ fn cases() -> Vec<Case> {
     add("changes not a list", b"{\"changes\":\"x\"}".to_vec());
     add("changes null", b"{\"changes\":null}".to_vec());
     add("changes an object", b"{\"changes\":{\"a\":1}}".to_vec());
-    add("duplicate changes, the last empty", b"{\"changes\":[{\"op\":\"nope\"}],\"changes\":[]}".to_vec());
-    add("duplicate changes, the last wrong", b"{\"changes\":[],\"changes\":[{\"op\":\"nope\"}]}".to_vec());
-    add("an unknown field before changes", b"{\"a\":1,\"changes\":[{\"op\":\"nope\"}]}".to_vec());
-    add("an unknown field after changes", b"{\"changes\":[],\"z\":1}".to_vec());
-    add("an unknown field after wrong changes", b"{\"z\":1,\"changes\":[{\"op\":\"nope\"}]}".to_vec());
-    add("two unknown fields", b"{\"z\":1,\"y\":2,\"changes\":[]}".to_vec());
-    add("an unknown field that is null", b"{\"changes\":[],\"z\":null}".to_vec());
+    add(
+        "duplicate changes, the last empty",
+        b"{\"changes\":[{\"op\":\"nope\"}],\"changes\":[]}".to_vec(),
+    );
+    add(
+        "duplicate changes, the last wrong",
+        b"{\"changes\":[],\"changes\":[{\"op\":\"nope\"}]}".to_vec(),
+    );
+    add(
+        "an unknown field before changes",
+        b"{\"a\":1,\"changes\":[{\"op\":\"nope\"}]}".to_vec(),
+    );
+    add(
+        "an unknown field after changes",
+        b"{\"changes\":[],\"z\":1}".to_vec(),
+    );
+    add(
+        "an unknown field after wrong changes",
+        b"{\"z\":1,\"changes\":[{\"op\":\"nope\"}]}".to_vec(),
+    );
+    add(
+        "two unknown fields",
+        b"{\"z\":1,\"y\":2,\"changes\":[]}".to_vec(),
+    );
+    add(
+        "an unknown field that is null",
+        b"{\"changes\":[],\"z\":null}".to_vec(),
+    );
     for (name, root) in [
         ("root null", "null"),
         ("root number", "7"),
@@ -91,27 +146,71 @@ fn cases() -> Vec<Case> {
     add("change a number", one("7".into()));
     add("change a string", one("\"delete\"".into()));
     add("change an empty array", one("[]".into()));
-    add("change an array", one(format!("[\"delete\",{{\"collection\":\"notes\",\"id\":\"{ID}\"}}]")));
-    add("missing id", one("{\"op\":\"delete\",\"collection\":\"notes\"}".into()));
-    add("wrong id", one("{\"op\":\"delete\",\"collection\":\"notes\",\"id\":\"x\"}".into()));
-    add("wrong collection name", one(format!("{{\"op\":\"delete\",\"collection\":\"No!\",\"id\":\"{ID}\"}}")));
+    add(
+        "change an array",
+        one(format!(
+            "[\"delete\",{{\"collection\":\"notes\",\"id\":\"{ID}\"}}]"
+        )),
+    );
+    add(
+        "missing id",
+        one("{\"op\":\"delete\",\"collection\":\"notes\"}".into()),
+    );
+    add(
+        "wrong id",
+        one("{\"op\":\"delete\",\"collection\":\"notes\",\"id\":\"x\"}".into()),
+    );
+    add(
+        "wrong collection name",
+        one(format!(
+            "{{\"op\":\"delete\",\"collection\":\"No!\",\"id\":\"{ID}\"}}"
+        )),
+    );
     add("unknown field in a change", one(delete(",\"nope\":1")));
     add("unknown field that is null", one(delete(",\"nope\":null")));
-    add("unknown field in the second change", batch(&[delete(""), delete(",\"nope\":1")]));
-    add("two changes with unknown fields", batch(&[delete(",\"b\":1"), delete(",\"a\":1")]));
-    add("a wrong type after an unknown field", batch(&[delete(",\"nope\":1"), delete(",\"only_if_version\":\"x\"")]));
+    add(
+        "unknown field in the second change",
+        batch(&[delete(""), delete(",\"nope\":1")]),
+    );
+    add(
+        "two changes with unknown fields",
+        batch(&[delete(",\"b\":1"), delete(",\"a\":1")]),
+    );
+    add(
+        "a wrong type after an unknown field",
+        batch(&[delete(",\"nope\":1"), delete(",\"only_if_version\":\"x\"")]),
+    );
     add("duplicate field in a change", one(delete(",\"id\":\"x\"")));
     add("unknown field in only_if", one(format!("{{\"op\":\"patch\",\"collection\":\"notes\",\"id\":\"{ID}\",\"only_if\":{{\"nope\":1}}}}")));
     add("unknown field in a filter", one("{\"op\":\"delete_where\",\"collection\":\"notes\",\"filter\":{\"property\":\"body\",\"equal\":\"a\",\"nope\":1}}".into()));
     let schema = json!({"name": "other", "nope": 1, "properties": []});
-    add("unknown field in a schema", one(format!("{{\"op\":\"create_collection\",\"schema\":{schema}}}")));
-    let schema = json!({"name": "other", "properties": [{"name": "a", "data_type": "text", "nope": 1}]});
-    add("unknown field in a property of a schema", one(format!("{{\"op\":\"create_collection\",\"schema\":{schema}}}")));
+    add(
+        "unknown field in a schema",
+        one(format!(
+            "{{\"op\":\"create_collection\",\"schema\":{schema}}}"
+        )),
+    );
+    let schema =
+        json!({"name": "other", "properties": [{"name": "a", "data_type": "text", "nope": 1}]});
+    add(
+        "unknown field in a property of a schema",
+        one(format!(
+            "{{\"op\":\"create_collection\",\"schema\":{schema}}}"
+        )),
+    );
     add("unknown field in an added property", one("{\"op\":\"add_property\",\"collection\":\"notes\",\"property\":{\"name\":\"a\",\"data_type\":\"text\",\"nope\":1}}".into()));
     add("vector of the wrong type", one(upsert(",\"vector\":{}")));
     add("vector not base64", one(upsert(",\"vector\":\"!!\"")));
-    add("properties not an object", one(upsert(",\"properties\":[]")));
-    add("a property named as serde_json's raw value is", one(upsert(",\"properties\":{\"$serde_json::private::RawValue\":\"1\"}")));
+    add(
+        "properties not an object",
+        one(upsert(",\"properties\":[]")),
+    );
+    add(
+        "a property named as serde_json's raw value is",
+        one(upsert(
+            ",\"properties\":{\"$serde_json::private::RawValue\":\"1\"}",
+        )),
+    );
 
     let empty = b"{\"changes\":[]}".to_vec();
     let mut big = b"{\"changes\":[],\"z\":\"".to_vec();
@@ -119,8 +218,16 @@ fn cases() -> Vec<Case> {
     for (name, kind, body) in [
         ("no content type", None, empty.clone()),
         ("plain text", Some("text/plain"), empty.clone()),
-        ("json with a charset", Some("application/json; charset=utf-8"), empty.clone()),
-        ("a json suffix", Some("application/vnd.api+json"), empty.clone()),
+        (
+            "json with a charset",
+            Some("application/json; charset=utf-8"),
+            empty.clone(),
+        ),
+        (
+            "a json suffix",
+            Some("application/vnd.api+json"),
+            empty.clone(),
+        ),
         ("too large", JSON, big.clone()),
         ("too large and plain text", Some("text/plain"), big),
     ] {
