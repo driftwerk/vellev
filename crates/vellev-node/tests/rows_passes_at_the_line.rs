@@ -86,12 +86,19 @@ async fn a_round_stopped_at_the_line(every: Duration, spared: bool, wait: Wait) 
     .await;
     // Held, so that it is kept.
     let kept = node.tenant(&tenant("busy")).await.unwrap();
-    // Cleaning beside the merge is at most once a second: not yet.
+    // Cleaning beside the merge is at most once a second: not yet, but on a
+    // slow runner it may come before the stop, and its pass would be read as
+    // the stopped round's. So no pass is made, nor counted, until the stop.
+    let before_the_stop = match wait {
+        Wait::ForPass => Some(vellev_node::hold_rows_passes().await),
+        _ => None,
+    };
     let listed = store.listings.load(Ordering::SeqCst);
     let rows_passes = kept.rows_passes();
     if spared {
         kept.writer().spare_merges();
     }
+    drop(before_the_stop);
     measure.says(OVER);
     assert!(node.check_hard_line());
     measure.says(0);
