@@ -27,6 +27,8 @@ SLACK = 60
 # The size the tenant is grown to under the new image before going back: what it held when the old
 # image's node died in run 51582661895.
 BIG = 380_000
+# Leg "alone": the old image never switched, at about the size the tenant had when its node died.
+DIED_AT = 430_000
 # "off": the planted fault, a node that makes no backup by itself.
 PLANTED = set()
 
@@ -93,7 +95,8 @@ class Phase:
         self.stop_clients()
         self.sampler.finish()
         state, bad = stop()
-        self.ended = {"clients_lasted": self.clients_lasted, "sampled": sampled, "oom": state["OOMKilled"] or bool(
+        self.ended = {"exit_code": state["ExitCode"], "memory_events": self.sampler.events,
+                      "clients_lasted": self.clients_lasted, "sampled": sampled, "oom": state["OOMKilled"] or bool(
             self.sampler.events.get("oom_kill")), "log_errors": len(bad), "searches": searched(self.clients.path)}
         return rows
 
@@ -208,8 +211,8 @@ def switch(rows, sabotage, restore=True):
         clean()
 
 
-def full_round(version, tag):
-    say(f"round {tag}: {version}, the first backup by itself of {ROWS} rows, one every {EVERY} s")
+def full_round(version, tag, rows=ROWS, late=EVERY - 90):
+    say(f"round {tag}: {version}, the first backup by itself of {rows} rows, one every {EVERY} s")
     services()
     try:
         port = start(IMAGES[version], **settings())
@@ -227,12 +230,12 @@ def full_round(version, tag):
         stop()
         def prepare(port, mport):
             # Rows 0..ROWS, then settled.
-            load(port, mport, ROWS)
+            load(port, mport, rows)
             # A minute of memory is needed from before it.
-            if time.time() > first_done + EVERY - 90:
+            if time.time() > first_done + late:
                 raise NoResult("the backup fell due before the load had settled")
 
-        phase = Phase(version, tag, ROWS, prepare)
+        phase = Phase(version, tag, rows, prepare)
         ok = phase.backups_made(1, since=first_done + EVERY / 2)
         phase.stop()
         out = phase.report()
@@ -255,6 +258,11 @@ def sched(leg, sabotage):
         ok = r["all_made"] and all(map(healthy, r["phases"])) and (
             leg == "back" or r["restored"] and r["restored"]["whole"])
         return ("pass" if ok else "fail"), r
+    if leg == "alone":
+        # The old image looks every 10 minutes: after a first backup at one look, the next one due
+        # is found two looks later, 1200 s on.
+        r = full_round("old", "alone-old", DIED_AT, late=EVERY + LOOK["old"] - 390)
+        return ("pass" if r["made"] and healthy(r) else "fail"), r
     pairs = [int(os.environ["ROUND"])] if os.environ.get("ROUND") else [1, 2, 3]
     rounds = [full_round(v, f"full-{n}-{v}") for n in pairs for v in ("old", "new")]
     new = [r for r in rounds if r["version"] == "new"]

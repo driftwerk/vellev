@@ -20,7 +20,7 @@ from common import OUT_DIR, Now, say
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("test", choices=["selftest", "wayback", "restore", "memory", "backupmem", "sched", "slowsql"])
-    p.add_argument("load", nargs="?", choices=["production", "steady", "switch", "full", "back"])
+    p.add_argument("load", nargs="?", choices=["production", "steady", "switch", "full", "back", "alone"])
     # row: one dropped before a comparison or count. kill: the node killed under load (memory).
     p.add_argument("--sabotage", choices=["row", "kill", "off", "oom"])
     a = p.parse_args()

@@ -13,34 +13,7 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
-  # A node that dies must leave its exit, its memory events and its samples: a kill and a
-  # real out-of-memory kill, both planted. The other checks were shown to fail in run 51582661895.
-  can-fail:
-    name: "Can fail: sched, ${{ matrix.how }}"
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {how: kill, wanted: "NODE LEFT: running=False exit=137 oom_killed=False"}
-          - {how: oom, wanted: "NODE LEFT: running=False exit=137 oom_killed=True"}
-    steps:
-      - uses: actions/checkout@v5
-      - name: The run must fail, for the planted fault, and say how the node ended
-        run: |
-          status=0
-          python3 .github/dw-1160/run.py sched switch --sabotage ${{ matrix.how }} > run.log 2>&1 || status=$?
-          cat run.log
-          [ "$status" = 1 ]
-          grep -q "${{ matrix.wanted }}" run.log
-          ls -l results
-          [ -s "$(ls results/*.left.json | head -1)" ]
-          [ "$(cat results/*.samples | wc -l)" -gt 100 ]
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: {name: "can-fail-sched-${{ matrix.how }}", path: results}
-
+  # The planted kill and out-of-memory jobs are in run 51598043625.
   run:
     name: "Run: ${{ matrix.name }}"
     runs-on: ubuntu-latest
@@ -49,14 +22,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: sched-restore, args: sched switch, round: ""}
-          - {name: sched-no-restore, args: sched back, round: ""}
+          - {name: sched-alone, args: sched alone, round: ""}
     steps:
       - uses: actions/checkout@v5
       - run: nproc; free -m; uname -r
       - run: python3 .github/dw-1160/run.py ${{ matrix.args }}
         env:
           ROUND: ${{ matrix.round }}
+      - name: What the kernel says it killed
+        if: always()
+        run: sudo dmesg | grep -i -E "out of memory|oom-kill|killed process" || echo "the kernel logged no out-of-memory kill"
       - if: always()
         uses: actions/upload-artifact@v4
         with: {name: "run-${{ matrix.name }}", path: results}
