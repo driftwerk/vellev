@@ -4621,6 +4621,7 @@ impl Inner {
             }
             Err(error) => return Err(error.into()),
         };
+        self.opening_after_the_line(tenant);
         let hold = Arc::new(Hold {
             stops: self.merges_stopped.clone(),
             leases: self.leases.clone(),

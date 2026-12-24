@@ -538,6 +538,10 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   stay in memory while their tenants are in use, so a node written to faster
   than its tenants are let go reaches its capacity and stays there: give it
   more memory, or fewer tenants. 0 for the hard line turns this off too.
+  There too the merge planned last is stopped, and its tenant let go unless a
+  request holds it or it was used in the last ten seconds: a node whose
+  tenants are all in use lets none go, and has only the stopped merges and
+  the refused writes to hold it.
 - That capacity, measured: under five minutes of bulk writes a 2 GiB node (3
   CPUs, 768-dimension vectors, about 710 bytes of text a row, three tenants)
   held about 250,000 rows, then refused every write that adds rows for as long

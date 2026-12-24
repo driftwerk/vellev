@@ -637,11 +637,16 @@ async fn a_tenant_whose_building_lock_is_busy_is_kept_its_merge_stopped() {
 /// tenant and its merge planned and held, and the memory over the line.
 async fn one_busy_tenant_at_the_line() -> (Node, Arc<Tenant>) {
     let measure = Arc::new(Measure::default());
-    let node = node_with(HeldPuts::new(), &measure, Duration::from_secs(60), |settings| {
-        let line = settings.hard_line.as_mut().unwrap();
-        line.spares_used_within = Duration::from_secs(60);
-        line.writes_at = AT;
-    });
+    let node = node_with(
+        HeldPuts::new(),
+        &measure,
+        Duration::from_secs(60),
+        |settings| {
+            let line = settings.hard_line.as_mut().unwrap();
+            line.spares_used_within = Duration::from_secs(60);
+            line.writes_at = AT;
+        },
+    );
     node.merge_builds().hold(Some(Holding::UntilLetGo));
     four_flushes(&node, "busy").await;
     until(30, "the merge never came to build", || {
@@ -671,7 +676,8 @@ async fn a_tenant_just_used_is_kept_at_the_line_and_not_loaded_again() {
 async fn a_tenant_kept_at_the_line_has_its_merge_stopped_and_its_writes_refused() {
     let (node, kept) = one_busy_tenant_at_the_line().await;
     assert_eq!(line_stops(&node), 1);
-    let written = kept.write(vec![note(1)]).await;
+    // A row not there yet: one already stored adds nothing and is taken.
+    let written = kept.write(vec![note(4 * NOTES)]).await;
     assert!(
         matches!(written, Err(NodeError::Full { .. })),
         "a write over the line was answered {written:?}"
