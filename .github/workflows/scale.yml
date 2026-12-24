@@ -76,6 +76,10 @@ jobs:
       - run: |
           scripts/bench-scale/sizes-test.sh
           scripts/bench-scale/run-test.sh
+          scripts/bench-scale/budget-test.sh
+          scripts/bench-scale/reaper-test.sh
+          scripts/bench-scale/ship-test.sh
+          scripts/bench-scale/verify-gone-test.sh
           python -W error::ResourceWarning -m unittest discover -s scripts/bench-fixture -p 'test_scale.py'
 
   # The program under test, built alone on a fresh runner.

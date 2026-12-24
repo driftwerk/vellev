@@ -113,6 +113,11 @@ struct Args {
     /// the largest, in results.json under the engine's settings.
     #[arg(long)]
     disk_report: bool,
+    /// The longest a load may take to settle, in seconds: the run stops
+    /// with an error when it does not (DW-638: a rented server is paid by the
+    /// hour, so run.sh gives 1.8 h, 6480).
+    #[arg(long, default_value_t = 3 * 3600, value_parser = clap::value_parser!(u64).range(60..))]
+    settle_within_secs: u64,
     /// Measure only the first N queries (a smoke run); all by default.
     #[arg(long)]
     queries: Option<usize>,
@@ -994,7 +999,7 @@ async fn main() -> Result<()> {
         reps: args.reps,
         batch: args.batch,
         in_flight: args.in_flight,
-        settle_within: Duration::from_secs(3 * 3600),
+        settle_within: Duration::from_secs(args.settle_within_secs),
         defaults_only: args.gate_only,
         matched_only: args.matched_only,
         disk_report: args.disk_report,
@@ -1172,4 +1177,46 @@ async fn main() -> Result<()> {
     println!("{summary}");
     ensure!(gate.passed, "the hard gate failed: see summary.md");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
+        let mut argv = vec![
+            "vellev-bench",
+            "--fixture",
+            "f",
+            "--truth",
+            "t",
+            "--rows",
+            "1",
+            "--out",
+            "o",
+            "--data",
+            "d",
+            "--vellev-image",
+            "v",
+            "--weaviate-image",
+            "w",
+            "--postgres-image",
+            "p",
+        ];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv)
+    }
+
+    #[test]
+    fn a_settle_may_take_three_hours_unless_the_run_says_less() {
+        assert_eq!(parse(&[]).unwrap().settle_within_secs, 3 * 3600);
+        assert_eq!(
+            parse(&["--settle-within-secs", "6480"])
+                .unwrap()
+                .settle_within_secs,
+            6480
+        );
+        assert!(parse(&["--settle-within-secs", "0"]).is_err());
+        assert!(parse(&["--settle-within-secs", "soon"]).is_err());
+    }
 }

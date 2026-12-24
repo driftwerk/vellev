@@ -9,6 +9,14 @@
 #   COPIES      copies of it (1 is the source and its published truth)
 #   WORK        where the scaled fixture, the engine's data and the results go
 #   COMMIT      the full hash this checkout must be at
+#   DEST        where results are copied while the run goes, as rsync takes it,
+#               on a host that is not this server (ship.sh); without it no run
+#
+# A run starts only on a server that will delete itself in time (armed.sh:
+# install-reaper.sh at creation, from budget.sh's hours); its results are
+# copied off every 30 s and once more when it ends, however it ends; a settle
+# that takes over 1.8 h stops it. That the server, its disks and its address
+# are gone afterwards is checked from elsewhere: verify-gone.sh.
 #   IMAGE_TAR   (vellev) the image scale.yml's "Vellev image" job built, zstd-compressed docker save
 #   BUILT_SHA256 (vellev) the sha256 that job recorded for /usr/local/bin/vellev
 #   SERVER_CPUS, SERVER_MEMORY_MB   the server's size; its own by default
@@ -29,6 +37,7 @@ fi
 if [ "$ENGINE" = vellev ]; then
   : "${IMAGE_TAR:?IMAGE_TAR}" "${BUILT_SHA256:?BUILT_SHA256}"
 fi
+: "${DEST:?DEST: somewhere off this server to copy the results to}"
 
 cpus="${SERVER_CPUS:-$(nproc)}"
 mem="${SERVER_MEMORY_MB:-$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)}"
@@ -66,10 +75,22 @@ sh() {
 # A word quoted for the shell that `sh` hands it to.
 q() { printf '%q' "$1"; }
 
+# The server deletes itself before the money is spent, or nothing starts.
+sh "$(q "$here")/armed.sh"
+# Results leave as they are made, and once more however the run ends.
+sh "mkdir -p $(q "$WORK")"
+if [ "${DRY_RUN:-}" = 1 ]; then
+  echo "+ $here/ship.sh loop $WORK $DEST &"
+  echo "+ trap: $here/ship.sh once $WORK $DEST"
+else
+  "$here/ship.sh" loop "$WORK" "$DEST" &
+  shipper=$!
+  trap 'kill "$shipper" 2> /dev/null; "$here/ship.sh" once "$WORK" "$DEST"' EXIT
+fi
+
 # The program under test is the commit asked for, from a checkout nobody
 # has touched.
 sh "test -z \"\$(git -C $(q "$root") status --porcelain --untracked-files=no)\""
-sh "mkdir -p $(q "$WORK")"
 sh "test \"\$(git -C $(q "$root") rev-parse HEAD)\" = $COMMIT"
 if [ "$ENGINE" = vellev ]; then
   sh "zstd -dc $(q "$IMAGE_TAR") | docker load"
@@ -101,4 +122,5 @@ fi
 sh "taskset -c $client_cpuset $(q "$root")/target/release/vellev-bench --fixture $(q "$fixture") --truth $(q "$truth") --rows $total \
   --out $(q "$WORK")/results --data $(q "$WORK")/engines --vellev-image vellev:bench --weaviate-image $weaviate --postgres-image $postgres \
   --cpuset $engine_cpuset --cpus $engine_cpus --memory-mb $memory_mb \
-  --vellev-commit $COMMIT --only $ENGINE --matched-only --disk-report --limits 10 2>&1 | tee $(q "$WORK")/run.log"
+  --settle-within-secs 6480 --vellev-commit $COMMIT --only $ENGINE --matched-only --disk-report --limits 10 2>&1 | tee $(q "$WORK")/run.log"
+echo "after the server is gone, from another machine: $here/verify-gone.sh SERVER_ID LABEL"
