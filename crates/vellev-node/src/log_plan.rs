@@ -497,10 +497,6 @@ mod tests {
     use vellev_storage::blobs::{Blobs, ObjectBlobs};
     use vellev_storage::coordinator::ClusterId;
 
-    fn tenant_named(n: usize) -> TenantId {
-        tenant(n)
-    }
-
     fn tenant(n: usize) -> TenantId {
         TenantId::new(format!("tenant-{n}")).unwrap()
     }
@@ -572,9 +568,9 @@ mod tests {
     async fn a_list_of_a_tenant_this_node_no_longer_serves_goes_though_it_is_filling() {
         let mut state = State::default();
         full(&mut state, true).await;
-        state.forget(|tenant| tenant != &tenant_named(3));
+        state.forget(|served| served != &tenant(3));
         assert_eq!(state.records.len(), RECORDS_KEPT - 1);
-        assert!(!state.records.contains_key(&tenant_named(3)));
+        assert!(!state.records.contains_key(&tenant(3)));
     }
 
     #[tokio::test]
@@ -590,15 +586,30 @@ mod tests {
         assert_eq!(state.records.len(), RECORDS_KEPT);
         // For more, what its tenant has not used goes; what was used lately
         // stays.
-        state.touched.insert(tenant_named(5), state.turn);
+        state.touched.insert(tenant(5), state.turn);
         state.turn += 30;
         state.forget_idle();
         assert_eq!(state.records.len(), 1, "only the tenant used lately stays");
-        assert!(state.records.contains_key(&tenant_named(5)));
+        assert!(state.records.contains_key(&tenant(5)));
         // The slots are free for another tenant's.
         let (lineage, cache) = list(99, true).await;
-        state.keep_records(tenant_named(99), lineage, cache);
-        assert!(state.records.contains_key(&tenant_named(99)));
+        state.keep_records(tenant(99), lineage, cache);
+        assert!(state.records.contains_key(&tenant(99)));
+    }
+
+    #[tokio::test]
+    async fn the_idle_window_counts_the_tenants_planned_and_not_only_those_that_finished() {
+        // A hundred tenants are in the rotation, and the store is failing for
+        // most: only a few plans finish, so `last` is short, but every
+        // tenant's turn counts. A rotation is two hundred turns.
+        let mut state = State::default();
+        full(&mut state, true).await;
+        for n in 100..200 {
+            state.touched.insert(tenant(n), 1);
+        }
+        state.turn += 150;
+        state.forget_idle();
+        assert_eq!(state.records.len(), RECORDS_KEPT, "less than two rotations");
     }
 
     #[tokio::test]
