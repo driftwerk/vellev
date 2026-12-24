@@ -143,11 +143,13 @@ changed after; drop the collection and make it again to change it.
   from the tenant's own store, which holds everything, and keeps it.
 - A segment or log holds every collection's rows together, so a backup of a
   tenant with such a collection keeps copies of its files without it, under
-  the files' names with `.lean` after them. Making a copy reads the whole
-  file from the tenant's store, its vectors file too unless every row in it
-  is left out, and decodes it in memory. Each file is copied once. What is
-  saved is what the backup store holds and is sent, and what a restore
-  reads; a row left out still costs its collection and id.
+  the files' names with `.lean` after them. A copy is made a piece at a
+  time, so what it holds in memory does not grow with the segment, but the
+  file is read more than once (from the node's disk if it has it, else from
+  the tenant's store), and so is the segment to copy its vectors file. Each
+  file is copied once. What is saved is what the backup store holds and is
+  sent, and what a restore reads; a row left out still costs its collection
+  and id.
 - **Continuous backup does not yet leave them out**: with
   `VELLEV_BACKUP_SHIPPING=true`, what is shipped holds them whole.
 - The first backup after a tenant gets its first such collection copies the
