@@ -811,3 +811,37 @@ async fn a_write_is_reckoned_and_made_as_it_was_before() {
     }
     assert_eq!(said, include_str!("reckoning.txt"));
 }
+
+/// A request of a group sees what the one before it in the same commit
+/// wrote, wherever in that commit's ops it was written.
+#[tokio::test]
+async fn a_later_request_of_a_commit_sees_what_an_earlier_one_wrote() {
+    let (_cluster, writer, _lengths) = embedding().await;
+    let first = vec![
+        note(1, json!({ "title": "fox", "n": 1 }), None),
+        note(2, json!({ "title": "hen", "n": 2 }), None),
+    ];
+    let second = vec![
+        note(3, json!({ "title": "owl", "n": 3 }), None),
+        patch(2, json!({ "title": "ant" }), None),
+        Mutation::DeleteWhere {
+            collection: name(NOTES),
+            filter: serde_json::from_value(json!({ "eq": { "property": "n", "value": 1 } }))
+                .unwrap(),
+            limit: None,
+        },
+    ];
+    let outcomes = writer.commit_group(vec![first, second]).await.unwrap();
+    assert_eq!(
+        outcomes[1].as_ref().unwrap().outcomes,
+        [Outcome::Applied, Outcome::Applied, Outcome::Deleted(1)]
+    );
+    writer.partition().read(|state| {
+        assert!(state.get(&name(NOTES), id(1)).is_none());
+        let patched = state.get(&name(NOTES), id(2)).unwrap().object.clone();
+        assert_eq!(
+            format!("{:?}", patched.properties),
+            r#"{"n": Int(2), "title": Text("ant")}"#
+        );
+    });
+}

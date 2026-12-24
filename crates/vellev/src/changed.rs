@@ -10,9 +10,10 @@
 //!
 //! A change's `properties` are kept just as they are sent, so nothing in them
 //! can go unread: they are read once, apart from the rest of their change,
-//! which is what is written back and compared. A body with a key `serde_json` takes for its own is read
-//! whole, as before, from where that key is met: a tree swaps such an object
-//! for what its string holds, which reading a change at a time does not.
+//! which is what is written back and compared. A body with a key `serde_json`
+//! takes for its own is read whole, as before, from where that key is met: a
+//! tree swaps such an object for what its string holds, which reading a change
+//! at a time does not.
 
 use std::collections::BTreeMap;
 use std::fmt;
