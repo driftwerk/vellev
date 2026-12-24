@@ -1451,20 +1451,16 @@ impl Reading {
         // neither its allocation nor its free the open's to book. It is noted
         // while still pending, so that no allocation between finds it neither.
         let mut arrive = async || {
-            let _filled = crate::account::Pending::of(filling);
+            let filled = crate::account::Pending::of(filling);
             let piece = crate::account::unaccounted(|| arriving.try_next()).await;
             if let Ok(Some(piece)) = &piece {
-                crate::account::note(crate::account::given(piece.len()) as isize);
+                filled.arrived(piece.len());
             }
             piece
         };
         while let Some(piece) = arrive().await? {
-            let held = crate::account::given(piece.len()) as isize;
             self.received.extend_from_slice(&piece);
-            // Off the books first, so as never to be counted once freed, and
-            // pending until it is, so as not to be missed while still there.
-            let _going = crate::account::Pending::of(piece.len());
-            crate::account::note(-held);
+            let _going = crate::account::Pending::going(piece.len());
             crate::account::unbooked(|| drop(piece));
         }
         Ok(())

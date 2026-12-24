@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 
-use vellev_storage::account::{current, note, unbooked, Account, Loads, FLOOR};
+use vellev_storage::account::{current, note, unbooked, Account, Loads, Pending, FLOOR};
 
 struct Noting;
 
@@ -146,4 +146,22 @@ async fn a_load_is_counted_while_it_runs_and_while_work_of_it_does() {
     loading(&loads, 1, 0);
     drop(work);
     loading(&loads, 0, 0);
+}
+
+/// A buffer another thread is filling for a load is the load's to hold, and
+/// what the node reports counts it.
+#[test]
+fn a_buffer_being_filled_is_counted_as_loading() {
+    let loads = Loads::default();
+    let told: Arc<std::sync::Mutex<Vec<Arc<Account>>>> = Arc::default();
+    loads.watch({
+        let told = told.clone();
+        move |account| told.lock().unwrap().push(account)
+    });
+    let load = loads.of(|| async {});
+    let account = told.lock().unwrap().pop().unwrap();
+    let filled = account.during(|| Pending::of(BIG));
+    let loading = loads.loading().expect("counted");
+    assert!(loading >= FLOOR + BIG as u64, "{loading} loading");
+    drop((filled, load));
 }
