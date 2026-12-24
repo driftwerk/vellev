@@ -3342,7 +3342,7 @@ async fn a_lean_copy_reads_no_manifest_before_it_has_the_places() {
         done = &mut holding => panic!("its store never answers: {done:?}"),
         () = held.reached.notified() => {}
     }
-    // One place of four is held, and a lean copy waits for them all.
+    // Places are held, and a lean copy waits for them all.
     let live = Arc::new(Live::default());
     let primary: Arc<dyn Blobs> = Arc::new(Weighed {
         inner: lean.blobs.clone(),
@@ -3368,4 +3368,73 @@ async fn a_lean_copy_reads_no_manifest_before_it_has_the_places() {
         .expect("the places were given back")
         .unwrap()
         .is_empty());
+}
+
+/// A backup store that notes in a list shared with others each file written
+/// to it, and takes a while over it.
+#[derive(Debug)]
+struct Noted {
+    inner: Arc<dyn Blobs>,
+    who: &'static str,
+    written: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    reached: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Blobs for Noted {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/data/") {
+            self.written.lock().unwrap().push(self.who);
+            self.reached.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn a_backup_that_asks_beside_a_lean_copy_waits_for_few_of_its_files() {
+    let lean = leaving_out().await;
+    let format = std::sync::atomic::AtomicU16::new(vellev_storage::format::FORMAT_VERSION);
+    let writer = lean.writer().await.writing_format(Arc::new(format));
+    for round in 0..10 {
+        let change = upsert("notes", 1, round);
+        writer.commit(vec![change]).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    let other = Cluster::new().await;
+    one_large(&other, 100).await;
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = |who| {
+        Arc::new(Noted {
+            inner: memory(),
+            who,
+            written: written.clone(),
+            reached: tokio::sync::Notify::new(),
+        })
+    };
+    let (large, small) = (noted("lean"), noted("other"));
+    let places = Places::default();
+    let first = Backups::new(large.clone()).copying_in(places.clone());
+    let second = Backups::new(small).copying_in(places);
+    let (one, two) = tokio::join!(backed_up(&first, &lean.blobs, &lean), async {
+        large.reached.notified().await;
+        backed_up(&second, &other.blobs, &other).await
+    });
+    one.unwrap();
+    two.unwrap();
+    let written = written.lock().unwrap();
+    let before = written.iter().take_while(|who| **who == "lean").count();
+    assert!(written.len() > 8, "files enough to queue: {written:?}");
+    // The one being written when it asked, and one more while it planned.
+    assert!(before <= 2, "{before} lean files went first: {written:?}");
 }

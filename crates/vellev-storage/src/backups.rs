@@ -584,17 +584,21 @@ impl Backups {
             };
             wanted.extend(missing.into_iter().map(|key| (key.clone(), lean.clone())));
         }
+        // Of the lean files here, only one asks for places at a time.
+        let asking = tokio::sync::Mutex::new(());
+        let asking = &asking;
         let copies = wanted.into_iter().map(|(kept, lean)| {
             let copied = format!("{prefix}{kept}");
             async move {
                 let put = match &lean {
                     // Made whole in memory, from files read whole: one at a
                     // time, in every place there is. Waiting for them all, it
-                    // keeps those who ask after it waiting, but no longer than
-                    // the files and plans already under way take, and then
-                    // its own one file: one lean copy waits at a time on the
-                    // node, and its next file asks behind them.
+                    // keeps those who ask after it waiting, but only until the
+                    // files and plans that asked before it are done, and then
+                    // its own one file: one lean file asks at a time on the
+                    // node, and the next asks behind those who came meanwhile.
                     Some(lean) => {
+                        let _one = asking.lock().await;
                         let _places = self.places.take(u32::MAX).await;
                         match lean.copy_of(lean::original(&kept)).await {
                             Ok(bytes) => match still(held, &backup.tenant) {

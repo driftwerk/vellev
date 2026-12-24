@@ -13358,6 +13358,7 @@ async fn how_long_a_pass_that_made_a_backup_took_is_told_for_ten_minutes_though_
 }
 
 /// A backup store that counts the writes of files under way at once.
+#[derive(Debug)]
 struct Crowded {
     inner: ObjectBlobs,
     now: std::sync::atomic::AtomicUsize,
