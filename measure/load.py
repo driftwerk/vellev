@@ -78,6 +78,8 @@ if mode == "verify":
 tenants, per_request, pause, search_rate = {
     "burst": (3, 250, 0.0, 5), "steady": (3, 250, 250 * 3 / 860, 5), "production": (1, 100, 1.0, 20)}[mode]
 limit = {"production": 64000, "steady": 280000 // 3}.get(mode)
+if __import__("os").environ.get("NOLIMIT"):
+    limit = None
 
 for t in range(1, tenants + 1):
     assert call("PUT", f"/v1/tenants/t{t}")[0] < 300
