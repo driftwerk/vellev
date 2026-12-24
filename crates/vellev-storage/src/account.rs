@@ -654,10 +654,7 @@ fn counting() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        given, start_keeper, Account, Keeper, Threads, FLUSHED, FLUSHED_AFTER_IDLE,
-        KEEPER_RETRIED_AFTER,
-    };
+    use super::{given, start_keeper, Account, Keeper, Threads, FLUSHED, KEEPER_RETRIED_AFTER};
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -726,8 +723,8 @@ mod tests {
     fn a_pool_is_flushed_once_it_sits_idle_and_not_before() {
         use rayon::prelude::*;
         // A size no other test asks for: these pools are this test's alone.
-        let threads = Account::new().during(|| Threads::of_the_current_account(5));
         let began = std::time::Instant::now();
+        let threads = Account::new().during(|| Threads::of_the_current_account(5));
         let on: Vec<std::thread::ThreadId> = threads.unwrap().run(|| {
             (0..rayon::current_num_threads())
                 .into_par_iter()
@@ -743,7 +740,10 @@ mod tests {
             let now = flushed();
             if now > 0 {
                 let sat = began.elapsed();
-                assert!(sat >= FLUSHED_AFTER_IDLE, "flushed after {sat:?}");
+                assert!(
+                    sat >= std::time::Duration::from_secs(3),
+                    "flushed after {sat:?}"
+                );
             }
             if now == on.len() {
                 break;
@@ -781,6 +781,21 @@ mod tests {
         start(began + KEEPER_RETRIED_AFTER, true);
         start(began + 2 * KEEPER_RETRIED_AFTER, true);
         assert_eq!(tries.get(), 2, "tried until it started, then no more");
+    }
+
+    /// A start that panics is a start that failed: tried again, and the load
+    /// that made it goes on.
+    #[test]
+    fn a_keeper_whose_start_panicked_is_tried_again() {
+        let keeper = std::sync::Mutex::new(Keeper::NotStarted);
+        let began = std::time::Instant::now();
+        start_keeper(&keeper, began, || panic!("no thread"));
+        let mut tries = 0;
+        start_keeper(&keeper, began + KEEPER_RETRIED_AFTER, || {
+            tries += 1;
+            Ok(())
+        });
+        assert_eq!(tries, 1);
     }
 
     /// A pool's threads do not grow with the decode slots past four, so the
