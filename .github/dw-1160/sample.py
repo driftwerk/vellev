@@ -30,6 +30,7 @@ class Sampler(threading.Thread):
             raise NoResult(f"no cgroup at {self.dir}")
         self.samples, self.events, self.peak, self.done = [], {}, 0, threading.Event()
         self.start()
+        Now.sampler = self
 
     def run(self):
         due = time.time()

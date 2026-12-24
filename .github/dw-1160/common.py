@@ -22,8 +22,9 @@ PG_ARGS = []
 
 class Now:
     """The names of the run's containers, and its log."""
-    out = node = pg = store = net = cache = None
+    out = node = pg = store = net = cache = sampler = None
     count = 0
+    plant = None
 
 
 def say(*words):
@@ -61,9 +62,38 @@ def services():
     raise NoResult("postgres or the store didn't start")
 
 
+def left_behind():
+    """A node that was never stopped, because it died or the run broke off: how it ended and the
+    memory samples, saved whatever happens next."""
+    sampler, Now.sampler = Now.sampler, None
+    if sampler:
+        sampler.done.set()
+        sampler.join(10)
+        with open(Now.out.replace(".txt", f".{Now.count}.samples"), "w") as f:
+            f.write("time unreclaimable_mib anon_mib\n")
+            f.writelines(f"{t:.1f} {u:.0f} {a:.0f}\n" for t, u, a in sampler.samples)
+    found = subprocess.run(["docker", "inspect", "-f", "{{json .State}}", Now.node], capture_output=True, text=True)
+    if found.returncode:
+        return
+    state = json.loads(found.stdout)
+    kernel = subprocess.run(["sudo", "-n", "dmesg"], capture_output=True, text=True).stdout.splitlines()
+    record = {"running": state["Running"], "exit_code": state["ExitCode"], "oom_killed": state["OOMKilled"],
+              "memory_events": sampler.events if sampler else None,
+              "samples": len(sampler.samples) if sampler else 0,
+              "last_samples_unreclaimable_mib": [round(u) for _, u, _ in sampler.samples[-20:]] if sampler else [],
+              "highest_unreclaimable_mib": round(max((u for _, u, _ in sampler.samples), default=0)) if sampler else None,
+              "kernel_log": [l for l in kernel if "oom" in l.lower() or "Killed process" in l][-8:]}
+    with open(Now.out.replace(".txt", f".{Now.count}.left.json"), "w") as f:
+        json.dump(record, f, indent=1)
+    say(f"NODE LEFT: running={record['running']} exit={record['exit_code']} oom_killed={record['oom_killed']} "
+        f"samples={record['samples']}", json.dumps(record))
+
+
 def clean():
     if not Now.node:
         return
+    if Now.out:
+        left_behind()
     # A run that failed part way keeps its node's log.
     log = subprocess.run(["docker", "logs", Now.node], capture_output=True, text=True)
     if log.returncode == 0 and Now.out:

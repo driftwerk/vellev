@@ -22,7 +22,7 @@ if __name__ == "__main__":
     p.add_argument("test", choices=["selftest", "wayback", "restore", "memory", "backupmem", "sched", "slowsql"])
     p.add_argument("load", nargs="?", choices=["production", "steady", "switch", "full", "back"])
     # row: one dropped before a comparison or count. kill: the node killed under load (memory).
-    p.add_argument("--sabotage", choices=["row", "kill", "off"])
+    p.add_argument("--sabotage", choices=["row", "kill", "off", "oom"])
     a = p.parse_args()
     os.makedirs(OUT_DIR, exist_ok=True)
     name = "-".join(x for x in (a.test, a.load, f"sabotage-{a.sabotage}" if a.sabotage else None) if x)
@@ -52,7 +52,7 @@ if __name__ == "__main__":
     except Exception as error:
         say(traceback.format_exc())
         # Going back, a node that won't start or refuses what is asked of it is what the test is for.
-        verdict = "fail" if a.test in ("wayback", "restore") and isinstance(error, RuntimeError) else "no result"
+        verdict = "fail" if a.test in ("wayback", "restore", "sched") and isinstance(error, RuntimeError) else "no result"
         detail = repr(error)
     say(f"RESULT {name}: {verdict.upper()}", json.dumps(detail))
     with open(f"{OUT_DIR}/{name}.json", "w") as f:

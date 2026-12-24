@@ -85,6 +85,14 @@ def wait_for(port, sampler, since, within, writer=None, acks=None, files=None):
     """The first backup of tenant one begun after `since`, waited for `within` seconds. None if none came."""
     end = time.time() + within
     while time.time() < end:
+        if Now.plant and time.time() - (end - within) > 30:
+            say(f"SABOTAGE: {Now.plant} planted")
+            if Now.plant == "kill":
+                sh("docker", "kill", Now.node)
+            else:
+                sh("docker", "update", "--memory", "64m", "--memory-swap", "64m", Now.node)
+            Now.plant = None
+            time.sleep(10)
         if not running():
             state = json.loads(sh("docker", "inspect", "-f", "{{json .State}}", Now.node))
             last = sampler.samples[-1][0] if sampler.samples else 0

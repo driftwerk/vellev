@@ -24,9 +24,9 @@ LOOK = {"old": 600, "new": 90}
 SLACK = 60
 
 
-# Rows a second while backups are waited for. "back" writes fewer, so that the tenant the old image
-# comes back to is near the size measured, and restores nothing.
-TRICKLE = [50]
+# The size the tenant is grown to under the new image before going back: what it held when the old
+# image's node died in run 51582661895.
+BIG = 380_000
 # "off": the planted fault, a node that makes no backup by itself.
 PLANTED = set()
 
@@ -36,9 +36,9 @@ def settings():
             "VELLEV_BACKUP_EVERY_SECS": str(EVERY), "VELLEV_BACKUP_CLAIM_SECS": "660"}
 
 
-def load(port, mport, writer_rows):
-    """Append up to `writer_rows` rows at 860 a second, then wait until no merge ends for two minutes."""
-    writer = Writer(port, 0, 860, rows=writer_rows, batch=250)
+def load(port, mport, writer_rows, first=0):
+    """Append rows up to `writer_rows` at 860 a second, then wait until no merge ends for two minutes."""
+    writer = Writer(port, first, 860, rows=writer_rows - first, batch=250)
     while writer.job.is_alive():
         if not running():
             raise RuntimeError("the node died under the load")
@@ -62,11 +62,12 @@ class Phase:
         self.version, self.tag = version, tag
         self.port = start(IMAGES[version], **settings(), **more)
         self.mport = metrics_port()
+        # From the start, so that a node that dies under a load leaves its samples too.
+        self.sampler = Sampler(every=0.1)
         if prepare:
             prepare(self.port, self.mport)
-        self.sampler = Sampler(every=0.1)
         self.clients = Clients(self.port, tag, ["one"], 20, 1, 10)
-        self.writer = Writer(self.port, first, TRICKLE[0])
+        self.writer = Writer(self.port, first, 50)
         self.began, self.acks, self.files = time.time(), [], backup_files()
         self.backups, self.counts, self.clients_lasted = [], [], None
 
@@ -187,8 +188,12 @@ def switch(rows, sabotage, restore=True):
         phases = [phase.report()]
         if sabotage and not ok:
             return {"all_made": False, "restored": None, "phases": phases}
-        phase = Phase("new", "switch-new", written, **small)
-        ok &= phase.backups_made(2 if restore and not sabotage else 1)
+        def grow(port, mport):
+            if not sabotage:
+                load(port, mport, BIG, first=written)
+
+        phase = Phase("new", "switch-new", BIG if not sabotage else written, grow, **small)
+        ok &= phase.backups_made(1)
         restored = restored_whole(phase, phase.backups[-1], sabotage) if ok and restore else None
         written = phase.stop()
         phases.append(phase.report())
@@ -243,9 +248,9 @@ def sched(leg, sabotage):
     fetch_model()
     if sabotage == "off":
         PLANTED.add("off")
+    if sabotage in ("kill", "oom"):
+        Now.plant = sabotage
     if leg in ("switch", "back"):
-        if leg == "back":
-            TRICKLE[0] = 10
         r = switch(3_000 if sabotage else ROWS, sabotage, restore=leg == "switch")
         ok = r["all_made"] and all(map(healthy, r["phases"])) and (
             leg == "back" or r["restored"] and r["restored"]["whole"])
