@@ -67,6 +67,22 @@ pub struct Tree {
     pub files: u64,
     /// Path under the directory and bytes, largest first.
     pub largest: Vec<(String, u64)>,
+    /// Files and bytes by kind: the file's extension, `merged.` before it
+    /// for a file of a merged segment (its name holds `-merged`).
+    pub kinds: BTreeMap<String, (u64, u64)>,
+}
+
+/// The kind of a file by its name (`Tree::kinds`).
+pub fn kind_of(name: &str) -> String {
+    let file = name.rsplit('/').next().unwrap_or(name);
+    let extension = match file.rsplit_once('.') {
+        Some((_, extension)) => extension,
+        None => "none",
+    };
+    match file.contains("-merged") {
+        true => format!("merged.{extension}"),
+        false => extension.to_string(),
+    }
 }
 
 /// Walk `dir`: every file's allocated bytes, the count, and the `top`
@@ -96,6 +112,9 @@ pub fn tree(dir: &Path, top: usize) -> Result<Tree> {
                     .expect("below dir")
                     .display()
                     .to_string();
+                let kind = found.kinds.entry(kind_of(&name)).or_default();
+                kind.0 += 1;
+                kind.1 += bytes;
                 files.push((name, bytes));
             }
         }
@@ -424,5 +443,29 @@ mod tests {
         );
         assert!(unmeasured(&serde_json::json!({}), false).len() == 1);
         assert!(unmeasured(&serde_json::Value::Null, false).len() == 1);
+    }
+
+    #[test]
+    fn files_are_counted_by_kind_with_merged_segments_apart() {
+        let dir = scratch("kinds");
+        std::fs::create_dir_all(dir.join("t/0/vectors")).unwrap();
+        for (name, size) in [
+            ("t/0/vectors/1-2-aa-bb.vectors", 3000),
+            ("t/0/vectors/1-2-aa-bb-merged.vectors", 9000),
+            ("t/0/vectors/3-4-cc-dd.vectors", 3000),
+            ("t/0/seg.segment", 100),
+            ("t/0/log", 10),
+        ] {
+            std::fs::write(dir.join(name), vec![1u8; size]).unwrap();
+        }
+        let found = tree(&dir, 1).unwrap();
+        assert_eq!(found.kinds["vectors"].0, 2);
+        assert_eq!(found.kinds["merged.vectors"].0, 1);
+        assert!(found.kinds["merged.vectors"].1 >= 9000);
+        assert_eq!(found.kinds["segment"].0, 1);
+        assert_eq!(found.kinds["none"].0, 1);
+        assert_eq!(kind_of("a/b-merged.segment"), "merged.segment");
+        assert_eq!(kind_of("a/b.c/d"), "none");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
