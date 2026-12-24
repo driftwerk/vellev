@@ -506,7 +506,8 @@ changes to collections, which add no rows, are always taken:
 
 - `VELLEV_UNFLUSHED_MB` bounds the rows not yet flushed, across all
   tenants; unset, it is an eighth of the cgroup's `memory.max`, and 0 is no
-  bound (the memory line below still holds). Past half of it the tenants
+  bound (the memory line below still holds). The write that reaches it is
+  taken whole, so the rows can stand at the bound and one write more. Past half of it the tenants
   holding the most are flushed early, two at a time, however few their rows.
   A tenant whose flushes are failing is refused once it holds a quarter of
   the bound, or the failing hold half of it between them, so that they do not

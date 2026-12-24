@@ -6,7 +6,10 @@
 //! Past half of [`crate::Settings::unflushed_bytes`] the tenants holding the
 //! most are flushed early, [`AT_ONCE`] at a time. At the whole of it writes
 //! are refused, [`NodeError::Full`], until a flush frees room, and so they
-//! are while the measured memory is at the line for writes.
+//! are while the measured memory is at the line for writes. A write is let in
+//! while what is held is under the bound, whatever its own size, so the bound
+//! can be passed by one write and by no more: what each is let in with is
+//! counted before the next is weighed, under one lock.
 //!
 //! A tenant is stuck while its flushes fail or its hold has run out: what it
 //! holds cannot be freed. A failing tenant takes writes only while it holds
@@ -106,6 +109,8 @@ struct Held {
     coming: usize,
     /// When every tenant was last walked.
     summed: Option<Instant>,
+    /// Whether flushes have been asked for since that walk.
+    pressed_since: bool,
     #[cfg(test)]
     pub(crate) walks: usize,
     /// The tenants last asked to flush early.
@@ -136,6 +141,7 @@ impl Held {
             })
             .collect();
         self.summed = Some(Instant::now());
+        self.pressed_since = false;
         (tenants, sizes)
     }
 
@@ -318,6 +324,7 @@ impl Unflushed {
         tenants: &[Arc<TenantWork>],
         sizes: &[usize],
     ) {
+        held.pressed_since = true;
         let under = self.under(look);
         if look.free >= under {
             held.asked = press(tenants, sizes, under);
@@ -349,20 +356,26 @@ impl Unflushed {
     fn room_for(&self, work: &Arc<TenantWork>, held: &mut Held) -> Result<()> {
         held.count(work);
         let older = |held: &Held, age| held.summed.is_none_or(|at| at.elapsed() >= age);
-        let mut walked = older(held, SUMMED_FOR).then(|| held.sum());
+        // A stuck tenant is held to what the others hold that is stuck too,
+        // and a tenant's hold runs out unannounced: walked for sooner.
+        let kept = match work.failing() || !work.held() {
+            true => REFUSED_FOR,
+            false => SUMMED_FOR,
+        };
+        let mut walked = older(held, kept).then(|| held.sum());
         let mut look = self.look(held);
         if !self.refuses(work, &look) {
             return Ok(());
         }
-        // No write is refused on totals that may be long by more than this.
-        if walked.is_none() && older(held, REFUSED_FOR) {
+        // No write is refused on totals that may be long by more than this,
+        // nor with nothing asked to make room since the last walk.
+        if walked.is_none() && (older(held, REFUSED_FOR) || !held.pressed_since) {
             walked = Some(held.sum());
             look = self.look(held);
             if !self.refuses(work, &look) {
                 return Ok(());
             }
         }
-        // Without a walk here, one within the last moments asked.
         if let Some((tenants, sizes)) = walked {
             self.press_for(held, &look, &tenants, &sizes);
         }
@@ -456,6 +469,8 @@ impl Unflushed {
         let mut held = self.held.lock().expect("unflushed lock");
         self.room_for(work, &mut held)?;
         work.coming.fetch_add(bytes, Ordering::SeqCst);
+        // The next write, to whichever tenant, is weighed with these.
+        held.count(work);
         Ok(Coming {
             node: self.clone(),
             tenant: Arc::downgrade(work),

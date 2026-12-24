@@ -5092,6 +5092,108 @@ mod tests {
         assert!(walks <= most, "{walks} walks, {most} expected at the most");
     }
 
+    /// However many tenants write at the same moment, what is let in ends at
+    /// the bound: each is weighed with all that was let in before it.
+    #[tokio::test]
+    async fn tenants_writing_at_once_are_let_in_to_the_bound_and_no_further() {
+        let (node, tenants) = held_to(256 << 20, 20).await;
+        for _ in 0..50 {
+            let let_in = at_once(&node, &tenants, 32 << 20);
+            assert_eq!(let_in.len(), 8, "32 MiB each against 256 MiB");
+            // Dropped, each gives its room back, for the next time round.
+        }
+    }
+
+    /// One write, and no more, goes past the bound: by less than itself.
+    #[tokio::test]
+    async fn one_write_only_is_let_past_the_bound() {
+        let (node, tenants) = held_to(256 << 20, 20).await;
+        for _ in 0..50 {
+            let under = at_once(&node, &tenants[..7], 32 << 20);
+            assert_eq!(under.len(), 7, "224 MiB are under the bound");
+            let past = at_once(&node, &tenants[7..], 100 << 20);
+            assert_eq!(past.len(), 1, "100 MiB each from 13 tenants");
+        }
+    }
+
+    /// The room each of `tenants` is given, all asking at the same moment.
+    fn at_once(node: &Node, tenants: &[Arc<Tenant>], bytes: usize) -> Vec<unflushed::Coming> {
+        let start = std::sync::Barrier::new(tenants.len());
+        std::thread::scope(|scope| {
+            let asking: Vec<_> = tenants
+                .iter()
+                .map(|tenant| {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        node.0.unflushed.admit(&tenant.work, bytes).ok()
+                    })
+                })
+                .collect();
+            asking
+                .into_iter()
+                .filter_map(|asked| asked.join().expect("an admission panicked"))
+                .collect()
+        })
+    }
+
+    /// A node held to `bound` bytes of unflushed rows, and `count` tenants.
+    async fn held_to(bound: usize, count: usize) -> (Node, Vec<Arc<Tenant>>) {
+        let store = object_store::memory::InMemory::new();
+        let node = Node::new(
+            Arc::new(vellev_storage::coordinator::MemoryCoordinator::default()),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                unflushed_bytes: Some(bound),
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let mut tenants = Vec::new();
+        for n in 0..count {
+            let id = TenantId::new(format!("t{n}")).unwrap();
+            node.create_tenant(&id).await.unwrap();
+            tenants.push(node.tenant(&id).await.unwrap());
+        }
+        (node, tenants)
+    }
+
+    /// Writes whose rows have not arrived have nothing to ask a flush for,
+    /// and do not walk the tenants for it (DW-1052).
+    #[tokio::test]
+    async fn what_has_not_arrived_is_not_walked_for() {
+        let (node, tenant) = bounded().await;
+        // Past the half at which a flush is asked for, none of it applied.
+        tenant.work.coming.store(800 << 10, Ordering::SeqCst);
+        let before = node.0.unflushed.walks();
+        let began = std::time::Instant::now();
+        for _ in 0..1000 {
+            drop(node.0.unflushed.admit(&tenant.work, 1).unwrap());
+        }
+        let walks = node.0.unflushed.walks() - before;
+        // Those that fall due of themselves.
+        let most = began.elapsed().as_millis() as usize / 100 + 2;
+        assert!(walks <= most, "{walks} walks, {most} expected at the most");
+    }
+
+    /// A tenant not opened to its end is in no walk, and so in no total
+    /// (DW-1052).
+    #[tokio::test]
+    async fn a_tenant_not_opened_to_its_end_is_in_no_total() {
+        let (_node, tenant) = bounded().await;
+        tenant.work.registered.store(false, Ordering::SeqCst);
+        let other = unflushed::Unflushed::new(Some(1 << 20), None);
+        let _first = other.admit(&tenant.work, 2 << 20).unwrap();
+        assert!(other.admit(&tenant.work, 1).is_ok(), "it was counted");
+    }
+
+    /// A node held to 1 MiB of unflushed rows, and a tenant of it.
+    async fn bounded() -> (Node, Arc<Tenant>) {
+        let (node, mut tenants) = held_to(1 << 20, 1).await;
+        (node, tenants.remove(0))
+    }
+
     #[tokio::test]
     async fn a_collection_whose_clients_supply_the_vectors_is_never_embedded_for() {
         let supplied = Embedding {
