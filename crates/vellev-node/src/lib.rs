@@ -872,6 +872,10 @@ struct TenantWork {
     /// What the writes to this tenant let through and not yet committed are
     /// reckoned at.
     coming: AtomicUsize,
+    /// What the node's totals of unflushed bytes have it at, and whether
+    /// among the stuck: kept by [`unflushed::Unflushed`], under its lock.
+    counted: AtomicUsize,
+    counted_stuck: AtomicBool,
     /// What the writes to this tenant waiting for their vectors are reckoned
     /// at.
     waiting: AtomicUsize,
@@ -1785,8 +1789,6 @@ impl TenantWork {
         self.writer.partition().read(f)
     }
 
-    /// Whether the tenant's flush task would flush it now: it holds a
-    /// flush's worth of rows, and no failed flush puts the next off.
     /// The rows a flush is now worth making for: any at all while pressed.
     fn flush_at(&self) -> usize {
         match self.pressed.load(Ordering::SeqCst) {
@@ -1811,8 +1813,11 @@ impl TenantWork {
         self.writer.partition().figures().unflushed_bytes
     }
 
+    /// Whether the tenant's flush task would flush it now: it holds a
+    /// flush's worth of rows, any at all while pressed, and no failed flush
+    /// puts the next off.
     fn flush_due(&self) -> bool {
-        self.read(State::unflushed) >= self.flush_rows && self.flush_may_be_tried()
+        self.read(State::unflushed) >= self.flush_at() && self.flush_may_be_tried()
     }
 
     /// Whether a flush may be tried now, none having failed lately.
@@ -4674,6 +4679,8 @@ impl Inner {
             flush_backoff: *flush_backoff,
             pressed: AtomicBool::new(false),
             coming: AtomicUsize::new(0),
+            counted: AtomicUsize::new(0),
+            counted_stuck: AtomicBool::new(false),
             waiting: AtomicUsize::new(0),
             clean_at_least_every: self.settings.clean_at_least_every,
             cleaned_at: Mutex::new(Instant::now()),
@@ -4964,6 +4971,57 @@ mod tests {
         let restore = asking.to(LogPosition(1), taken_at);
         assert_eq!(restore.from_at.timestamp_subsec_nanos(), 1_000);
         assert_eq!(restore.from_at.timestamp(), 1_760_000_000);
+    }
+
+    /// A flush asked for early is due, however few its rows: the round's
+    /// clean up makes way for it, or holds the lock it needs while writes
+    /// wait for the room it is to make (DW-1052).
+    #[tokio::test]
+    async fn a_flush_asked_for_early_is_due_to_the_round_s_clean_up() {
+        let store = object_store::memory::InMemory::new();
+        let node = Node::new(
+            Arc::new(vellev_storage::coordinator::MemoryCoordinator::default()),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let id = TenantId::new("acme").unwrap();
+        node.create_tenant(&id).await.unwrap();
+        let tenant = node.tenant(&id).await.unwrap();
+        let notes = vellev_core::Collection {
+            name: vellev_core::CollectionName::new("notes").unwrap(),
+            properties: vec![],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "stand-in".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: vellev_core::Distance::Cosine,
+            bm25: Default::default(),
+            access_rule: None,
+            backup: true,
+        };
+        let row = Mutation::Upsert {
+            collection: notes.name.clone(),
+            id: vellev_core::ObjectId(uuid::Uuid::from_u128(1)),
+            properties: Default::default(),
+            vector: Some(vec![1.0; 2]),
+            only_if_version: None,
+        };
+        let create = Mutation::CreateCollection(Box::new(notes));
+        tenant.write(vec![create, row]).await.unwrap();
+
+        assert!(!tenant.work.flush_due(), "one row is no flush's worth");
+        // Nothing is awaited from the ask to the look, so on this one thread
+        // the flush task has not run.
+        tenant.work.press();
+        assert!(tenant.work.flush_due(), "the flush asked for is not due");
     }
 
     #[tokio::test]

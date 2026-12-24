@@ -4576,8 +4576,6 @@ impl Writer {
         }
     }
 
-    /// Count and tell of each stale segment of `keys`, left over the cap,
-    /// the first time it is found so.
     /// [`Self::merging`], held to the room in memory there is now.
     fn merging_in_room(&self) -> Merging {
         Merging {
@@ -4605,6 +4603,8 @@ impl Writer {
         }
     }
 
+    /// Count and tell of each stale segment of `keys`, left over the cap,
+    /// the first time it is found so.
     fn note_over_cap(&self, keys: Vec<String>) {
         let mut seen = lock(&self.over_cap);
         for key in keys {

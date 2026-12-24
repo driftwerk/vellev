@@ -1560,11 +1560,12 @@ fn indexes_bytes(indexes: &Indexes) -> usize {
         .sum()
 }
 
+/// What a row takes in [`row_bytes`] beside its own text and values.
+const ROW_BYTES: usize = 160 + 64;
+
 /// About how many bytes a row takes in memory, with its place among the
 /// live rows and what the filter and keyword indexes hold of it: about as
 /// much again as its text, and a little for each value.
-const ROW_BYTES: usize = 160 + 64;
-
 fn row_bytes(Row { object, .. }: &Row) -> usize {
     touch();
     object_bytes(object)
