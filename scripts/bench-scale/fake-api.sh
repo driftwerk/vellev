@@ -21,6 +21,7 @@ code=200; body="{}"
 reply() { code="$1"; body="$2"; }
 case "$method $path" in
   "GET /hetzner/v1/metadata/instance-id") body="4242" ;;
+  "GET /hetzner/v1/userdata") body="$(cat "$API_DIR/userdata" 2> /dev/null || echo "#cloud-config")" ;;
   "GET /v1/servers/4242")
     if [ -f "$API_DIR/server.json" ]; then body="$(cat "$API_DIR/server.json")"; else reply 404 '{"error":{"code":"not_found"}}'; fi ;;
   "PUT /v1/servers/4242")

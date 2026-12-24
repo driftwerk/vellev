@@ -30,6 +30,14 @@ awk -v c="$created" -v d="$deadline" -v a="$allowed" 'BEGIN { exit !((d - c) / 3
   && no "the deadline is $(awk -v c="$created" -v d="$deadline" 'BEGIN { printf "%.2f", (d - c) / 3600 }') h after creation, over the budget of $allowed h"
 awk -v n="$now" -v d="$deadline" -v need="$need" 'BEGIN { exit !((d - n) / 3600 < need) }' \
   && no "only $(awk -v n="$now" -v d="$deadline" 'BEGIN { printf "%.2f", (d - n) / 3600 }') h left before the deadline, the run needs $need"
+# The token must never be in the server's user-data (readable from the
+# metadata service, and kept by cloud-init on disk): it goes to a root-only
+# file over ssh, not in the cloud-init the server was made with.
+metadata="${METADATA:-http://169.254.169.254/hetzner/v1/metadata}"
+userdata="$("$curl_bin" -sS --max-time 10 "${metadata%/metadata}/userdata" 2> /dev/null || true)"
+if [ -n "$userdata" ] && grep -qF -- "$(cat "$dir/token")" <<< "$userdata"; then
+  no "the token is in this server's user-data: destroy this server and make it again with the token sent over ssh"
+fi
 header="@$dir/auth-header"
 id="$(cat "$dir/server-id")"
 label="$(cat "$dir/label")"

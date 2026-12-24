@@ -98,6 +98,11 @@ NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted 
 grep -q "volume 99" "$tmp/out" || fail "armed.sh did not name the volume"
 echo '{"volumes":[{"id":99,"labels":{"bench":"dw-638"}}]}' > "$API_DIR/volumes.json"
 NOW=$((now + 60)) "$here/armed.sh" > /dev/null 2>&1 || fail "armed.sh refused the run's own volume"
+echo "#cloud-config runcmd: [echo secret-token]" > "$API_DIR/userdata"
+NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a token in the user-data"
+grep -q "user-data" "$tmp/out" || fail "armed.sh did not say the token is in the user-data"
+grep -q "secret-token" "$tmp/out" && fail "armed.sh printed the token"
+rm -f "$API_DIR/userdata"
 rm "$BENCH_DIR/token"
 NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted no token"
 # An API that does not answer is not an empty project.
