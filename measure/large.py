@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """DW-1123: what a backup of a tenant with large files takes in memory and time.
 
-  large.py IMAGE
+  large.py IMAGE [backlog]
 
-Exits 1 if any figure is missing or the tenant has not four files over 64 MiB.
+With backlog, the rows are all left unflushed. Exits 1 if any figure is missing,
+or the tenant has not the four files over 64 MiB or the backlog it was to have.
 """
 import json, random, re, subprocess, sys, threading, time
 import run
@@ -19,13 +20,13 @@ def anon(pid):
     raise SystemExit("no RssAnon")
 
 
-def load(port, mport):
+def load(port, mport, rounds, rows, flushed):
     r = random.Random(1)
     pool = [", ".join(str(round(r.uniform(-1, 1), 4)) for _ in range(760)) for _ in range(400)]
     letters = "abcdefghijklmnopqrstuvwxyz "
     texts = ["".join(r.choice(letters) for _ in range(1600)) for _ in range(400)]
-    for turn in range(ROUNDS):
-        for start in range(turn * ROUND, (turn + 1) * ROUND, BATCH):
+    for turn in range(rounds):
+        for start in range(turn * rows, (turn + 1) * rows, BATCH):
             changes = []
             for n in range(start, start + BATCH):
                 head = ", ".join(str(round(r.uniform(-1, 1), 4)) for _ in range(8))
@@ -34,7 +35,7 @@ def load(port, mport):
             ask(port, "POST", "/v1/tenants/one/changes", ('{"changes":[' + ",".join(changes) + "]}").encode(), tries=600)
         for _ in range(600):
             m = run.metrics(mport)
-            if m and run.metric(m, "vellev_unflushed_rows") < 1000:
+            if m and (not flushed or run.metric(m, "vellev_unflushed_rows") < 1000):
                 break
             time.sleep(1)
         else:
@@ -48,18 +49,19 @@ def listed():
     return sorted((int(x) for x in re.findall(r"<Size>([0-9]+)</Size>", text)), reverse=True)
 
 
-def main(image):
+def main(image, backlog):
     run.OUT = f"{run.HERE}/large-{run.RUN}.txt"
     run.services()
     port = run.start(image, VELLEV_CACHE_MAX="64GiB", VELLEV_BACKUPS_SCHEDULED="false",
-                     VELLEV_MEMORY_MB="4096", VELLEV_MERGE_BUILD_BYTES="100000000", VELLEV_LOCAL_MODELS="0")
+                     VELLEV_MEMORY_MB="4096", VELLEV_MERGE_BUILD_BYTES="100000000", VELLEV_LOCAL_MODELS="0",
+                     VELLEV_FLUSH_ROWS="200000" if backlog else "50000")
     mport = int(sh("docker", "port", run.NODE, "9464").rsplit(":", 1)[1])
     pid = int(sh("docker", "inspect", "-f", "{{.State.Pid}}", run.NODE))
     ask(port, "PUT", "/v1/tenants/one")
     ask(port, "PUT", "/v1/tenants/one/collections/notes", {
         "name": "notes", "embedding": {"provider": "none", "model": "client", "dimensions": 768},
         "properties": [{"name": "text", "data_type": "text"}]})
-    load(port, mport)
+    load(port, mport, *((1, 150_000, False) if backlog else (ROUNDS, ROUND, True)))
 
     searches, stop = [], threading.Event()
 
@@ -95,6 +97,7 @@ def main(image):
             time.sleep(0.02)
     watcher = threading.Thread(target=watch)
     watcher.start()
+    unflushed = int(run.metric(run.metrics(mport), "vellev_unflushed_rows"))
     asked = time.time()
     status, answer = ask(port, "POST", "/v1/tenants/one/backups", raw=True)[:2]
     ended = time.time()
@@ -113,17 +116,19 @@ def main(image):
             raise SystemExit("no searches in a window")
         return {"n": len(t), "p50_ms": round(t[len(t) // 2] * 1000, 1), "max_ms": round(t[-1] * 1000, 1)}
     figures = {
-        "image": image, "baseline_mib": baseline >> 20, "peak_above_mib": (peak[0] - baseline) >> 20,
+        "image": image, "unflushed_rows": unflushed, "baseline_mib": baseline >> 20, "peak_above_mib": (peak[0] - baseline) >> 20,
         "backup_secs": round(ended - asked, 2), "files": len(sizes), "total_mib": sum(sizes) >> 20,
         "over_64mib": large, "search_before": times(asked - 20, asked), "search_during": times(asked, ended),
     }
     run.say("FIGURES", json.dumps(figures))
-    if len(large) < 4:
+    if backlog and unflushed < 100_000:
+        raise SystemExit(f"only {unflushed} rows unflushed")
+    if not backlog and len(large) < 4:
         raise SystemExit(f"only {len(large)} files over 64 MiB")
 
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1])
+        main(sys.argv[1], sys.argv[2:] == ["backlog"])
     finally:
         run.clean()
