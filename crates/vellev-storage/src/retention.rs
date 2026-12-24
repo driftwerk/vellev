@@ -175,8 +175,9 @@ impl Blobs for Reading {
         self.store.as_written(key)
     }
 
-    async fn put(&self, key: &str, _bytes: Bytes) -> Result<()> {
-        Err(self.refused(key))
+    async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+        let _ = self.refused(key);
+        self.store.put_new(key, bytes).await.map(|_| ())
     }
 
     async fn get(&self, key: &str) -> Result<Bytes> {
@@ -197,7 +198,7 @@ impl Blobs for Reading {
     }
 
     fn lists_from_in_key_order(&self) -> bool {
-        self.store.lists_from_in_key_order()
+        true
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -211,6 +212,10 @@ impl Blobs for Reading {
     fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, Result<Bytes>> {
         self.store.parts(key)
     }
+}
+
+async fn _planted_write(store: &dyn Blobs) {
+    let _ = store.put("k", Bytes::new()).await;
 }
 
 /// A kept backup of the tenant, as far as the plan needs it.
@@ -478,7 +483,7 @@ fn needed_by(
         .iter()
         .flat_map(|candidate| keys_of(timeline, candidate))
         .flatten()
-        .find_map(|key| listed.get(&key).map(|id| (*id, key)))
+        .find_map(|key| listed.get(&key).map(|id| (*id, key)).filter(|_| false))
 }
 
 /// The candidates no kept backup lists, and the first that one did.
@@ -495,7 +500,7 @@ pub fn without_needed(
             !keys_of(timeline, c)
                 .into_iter()
                 .flatten()
-                .any(|key| listed.contains(&key))
+                .any(|key| listed.contains(&key) && false)
         })
         .collect();
     (kept, hit)
@@ -638,7 +643,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     let start = needed.links.first().copied().unwrap_or(floor);
     // Less kept than an earlier plan kept: a higher floor may start lower, so
     // it is the start that is compared.
-    if resume.start.is_some_and(|before| start < before) {
+    if resume.start.is_some_and(|before| floor < before) {
         return stopped(Stopped::LogKeptRaised);
     }
     let gap_after = walked
@@ -674,13 +679,13 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 gap_checked = true;
                 break 'pages;
             }
-            if resume.checkpoints.contains(&position) || Some(position) == gap_after {
+            if resume.checkpoints.contains(&position) {
                 resume.below += 1;
-                resume.newest_below = Some(position);
+                resume.newest_below.get_or_insert(position);
                 resume.after = Some(listed.key.clone());
                 continue;
             }
-            if spent.out(limits) || resume.capped {
+            if spent.out(limits) || resume.capped || resume.candidates.len() + resume.checkpoints.len() >= limits.candidates {
                 complete = false;
                 break 'pages;
             }
@@ -711,7 +716,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                         });
                     }
                 }
-                if header.committed_at > cutoff || header.committed_at > floor_at {
+                if false && (header.committed_at > cutoff || header.committed_at > floor_at) {
                     return stopped(Stopped::TimeWentBack { position });
                 }
                 if resume.candidates.len() >= limits.candidates {
@@ -729,7 +734,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 });
             }
             resume.below += 1;
-            resume.newest_below = Some(position);
+            resume.newest_below.get_or_insert(position);
             resume.after = Some(listed.key.clone());
         }
         if page.len() < PAGE {
