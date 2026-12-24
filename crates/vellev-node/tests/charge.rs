@@ -201,7 +201,7 @@ async fn what_an_open_took_is_still_counted_once_it_has_ended() {
     opening.sweep_now().await;
     let counted = opening.census().holding.resident;
     assert!(
-        counted >= took / 10 * 8 && counted <= took / 10 * 13,
+        counted.abs_diff(took) < 500_000,
         "the sweep counts {counted} bytes of a tenant whose open took {took}"
     );
 }
@@ -277,7 +277,7 @@ async fn what_a_replay_took_is_counted() {
     let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
     let counted = reading.resident();
     assert!(
-        counted >= took / 10 * 8 && counted <= took / 10 * 13,
+        counted.abs_diff(took) < 500_000,
         "the node counts {counted} bytes of a copy whose replay took {took}"
     );
     drop(writer);
