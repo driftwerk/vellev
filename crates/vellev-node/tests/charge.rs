@@ -140,22 +140,7 @@ async fn logged(node: &Node, tenant: &str, rows: u128) -> Arc<Tenant> {
     let notes = CollectionName::new("notes").unwrap();
     node.create_tenant(&tenant).await.unwrap();
     let writer = node.tenant(&tenant).await.unwrap();
-    let schema = Mutation::CreateCollection(Box::new(Collection {
-        name: notes.clone(),
-        properties: vec![Property::new("title", DataType::Text).searchable()],
-        embedding: Embedding {
-            provider: EmbeddingProvider::None,
-            model: "stand-in".into(),
-            dimensions: 2,
-            query_prefix: None,
-            document_prefix: None,
-            properties: vec![],
-        },
-        distance: Distance::Cosine,
-        bm25: Bm25::default(),
-        access_rule: None,
-        backup: true,
-    }));
+    let schema = self::schema("notes");
     writer.write(vec![schema]).await.unwrap();
     for from in (0..rows).step_by(500) {
         let batch = (from..(from + 500).min(rows)).map(|n| {
@@ -174,6 +159,33 @@ async fn logged(node: &Node, tenant: &str, rows: u128) -> Arc<Tenant> {
         writer.write(batch.collect::<Vec<_>>()).await.unwrap();
     }
     writer
+}
+
+fn schema(name: &str) -> Mutation {
+    Mutation::CreateCollection(Box::new(Collection {
+        name: CollectionName::new(name).unwrap(),
+        properties: vec![Property::new("title", DataType::Text).searchable()],
+        embedding: Embedding {
+            provider: EmbeddingProvider::None,
+            model: "stand-in".into(),
+            dimensions: 2,
+            query_prefix: None,
+            document_prefix: None,
+            properties: vec![],
+        },
+        distance: Distance::Cosine,
+        bm25: Bm25::default(),
+        access_rule: None,
+        backup: true,
+    }))
+}
+
+fn one_in(name: &str) -> Mutation {
+    let mut row = one();
+    if let Mutation::Upsert { collection, .. } = &mut row {
+        *collection = CollectionName::new(name).unwrap();
+    }
+    row
 }
 
 /// M6-R2b: the sweep's total does not fall as an open ends. What the node
@@ -551,4 +563,57 @@ async fn a_restore_keeps_the_share_of_what_it_reuses() {
         restored.abs_diff(opened) < 100_000,
         "{opened} bytes counted as opened, {restored} once restored"
     );
+}
+
+/// A restore that brings a dropped collection back has the indexes of the
+/// segments it reuses built again, and they are counted as they are held.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_restore_indexes_again_is_counted() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 5_000).await;
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    first.shutdown().await;
+    drop(first);
+    let first = node(&coordinator, &blobs, None);
+    let writer = first.tenant(&tenant).await.unwrap();
+    let at = writer.flush().await.unwrap();
+    let held = first.resident();
+    let notes = CollectionName::new("notes").unwrap();
+    writer
+        .write(vec![Mutation::DropCollection(notes)])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    drop(writer);
+    first.shutdown().await;
+    drop(first);
+
+    let writing = node(&coordinator, &blobs, None);
+    drop(writing.tenant(&tenant).await.unwrap());
+    let reading = node(&coordinator, &blobs, None);
+    drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
+    writing
+        .restore(&tenant, Point::Position(at), RequestId::generate())
+        .await
+        .unwrap();
+    let writer = writing.tenant(&tenant).await.unwrap();
+    let restored = writing.resident();
+    drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
+    // And past the next checkpoint, which builds nothing again.
+    writer
+        .write(vec![schema("other"), one_in("other")])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
+    let caught_up = reading.resident();
+    for (who, counted) in [("the writer", restored), ("the copy", caught_up)] {
+        assert!(
+            counted >= held / 10 * 9 && counted <= held / 10 * 12,
+            "{held} bytes counted before the drop, {counted} by {who} after the restore"
+        );
+    }
 }

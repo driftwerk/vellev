@@ -1290,12 +1290,25 @@ impl Partition {
         // holds none. A segment's segment and index files are fetched on
         // one of the open's own two leaves or one of the node's spare, one
         // for each slot, held until it is decoded (M6a).
-        // What the load holds before it reads a segment: the manifest and
-        // the log tails, which are not the segments' to be charged with.
-        let before = account::net();
         let decodes = Decodes::shared();
         let threads = account::Threads::of_the_current_account(decodes.slots());
         let threads = Arc::new(threads.map_err(StorageError::Background)?);
+        // Before any segment is read, one at a time, so that what each takes
+        // to be indexed again is told apart.
+        let mut held = held;
+        for meta in &manifest.segments {
+            if let Some(loaded) = held.remove(&meta.key) {
+                let (key, catalog) = (meta.key.clone(), catalog.clone());
+                let threads = threads.clone();
+                let loaded =
+                    blocking(move || threads.run(move || loaded.indexed_again(&key, &catalog)))
+                        .await??;
+                held.insert(meta.key.clone(), loaded);
+            }
+        }
+        // What the load holds before it reads a segment: the manifest and
+        // the log tails, which are not the segments' to be charged with.
+        let before = account::net();
         let open = decodes.open();
         let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
         let segment = |meta: &SegmentMeta| {

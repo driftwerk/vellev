@@ -508,6 +508,26 @@ impl Loaded {
         }
     }
 
+    /// A segment held already, its indexes built again if `catalog` has back
+    /// a collection they have nothing of, and then charged with what that
+    /// took: it was charged for those it had. Only with nothing else being
+    /// booked to the account meanwhile.
+    pub(crate) fn indexed_again(self, key: &str, catalog: &Catalog) -> Result<Self> {
+        let lacks = (self.indexes.as_ref()).is_some_and(|held| self.lacking(held, catalog));
+        if !lacks {
+            return Ok(self);
+        }
+        let before = crate::account::net();
+        let mut again = self.indexed_now(key, catalog)?;
+        let took = before.zip(crate::account::net());
+        let reckoned = again.indexes.as_deref().map_or(0, indexes_bytes)
+            + again.parts.as_ref().map_or(0, Parts::resident);
+        if let (Some(charged), Some((before, now))) = (again.charged, took) {
+            again.charged = Some(charged + now - before - reckoned as isize);
+        }
+        Ok(again)
+    }
+
     /// The segment with its indexes built, under the collections of
     /// `catalog`, so that building them need not wait for other segments.
     pub fn indexed_now(self, key: &str, catalog: &Catalog) -> Result<Self> {
