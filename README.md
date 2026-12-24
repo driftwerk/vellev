@@ -518,7 +518,10 @@ changes to collections, which add no rows, are always taken:
   nothing of it is stored, and sending it again changes nothing. Send it in
   smaller batches; the refusal's `limit` is the bound, in `held_bytes`, which
   is what the node reckons the rows will take, not the request's length. A
-  retry of a write already taken gets its first answer.
+  retry of a write already taken gets its first answer. The importer makes a
+  refused page an object at a time; the client's `store_all` does not split
+  again, so lower its batch on a small container. One object over the bound
+  by itself needs a node with more memory.
 - While anonymous memory is at or past ten points under the hard line (75%
   of `memory.max` by default) writes are refused while what a flush could
   free is a sixteenth of the bound (16 MiB at 2 GiB) or more, and it is

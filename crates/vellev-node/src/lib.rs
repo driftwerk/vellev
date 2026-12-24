@@ -683,7 +683,8 @@ pub enum NodeError {
     Full { tenant: TenantId, wait: Duration },
     #[error(
         "tenant {tenant}: this write would hold about {reckoned} bytes in memory, and the node \
-         takes {limit} at most in one write; send it in smaller batches"
+         takes {limit} at most in one write; send it in smaller batches (one object over it by \
+         itself needs a node with more memory)"
     )]
     TooLarge {
         tenant: TenantId,
@@ -1476,15 +1477,13 @@ impl Tenant {
             self.limits.give_back(&self.work.id, Asked::Write, cost);
             refused
         };
-        let wanted = match answered {
-            true => Vec::new(),
-            false => self.work.writer.wanted(&batch.mutations),
+        // The vectors to be made, and what the rows will be held at.
+        let (wanted, reckoned) = match answered {
+            true => (Vec::new(), 0),
+            false => self.work.writer.foreseen(&batch.mutations),
         };
         let weighed = !answered && self.unflushed.weighs(&batch);
-        let reckoned = match weighed {
-            true => self.read(|state| state.bytes_to_be_held(&batch.mutations)),
-            false => 0,
-        };
+        let reckoned = if weighed { reckoned } else { 0 };
         // One write over the whole bound is refused before any of its
         // vectors are made: what others hold, or none holding anything,
         // does not come into it. Only here, never as a log is replayed.

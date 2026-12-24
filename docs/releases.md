@@ -614,7 +614,9 @@ whole (write beside it and rename), so that none is read half-written.
 - **A write that would by itself hold more than `VELLEV_UNFLUSHED_MB` is
   refused** with 413 and the new code `too_large`, naming the new limit
   `held_bytes`. A client of an earlier release reads both as `unknown` and
-  does not send it again. `vellev_api::Code::TooLarge` and
+  does not send it again. A bulk load or an import whose batches were taken
+  before may now be refused on a small container: send smaller batches.
+  `vellev_api::Code::TooLarge` and
   `vellev_api::Bounded::HeldBytes` are new.
 - **Merges are stopped at a hard line on measured memory.** A node whose
   cgroup has a `memory.max` watches its anonymous memory, and at

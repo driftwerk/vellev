@@ -16,6 +16,10 @@
 //! flush (see [`WORTH`]), and at the bound while there is any. At the hard line every write that adds rows is refused. All that is held is
 //! counted, stuck or not.
 //!
+//! One write that would by itself hold more than the bound is refused for
+//! good, [`NodeError::TooLarge`], before it is weighed against what others
+//! hold.
+//!
 //! A write is counted until it is committed by what it is reckoned to add, a
 //! row changed in part counted whole. One whose vectors are still to be made
 //! is not counted as held while the embedder is at it, so that a slow one
@@ -235,8 +239,9 @@ impl Unflushed {
                             .limit
                             .is_some_and(|limit| own >= limit / SHARE || look.stuck >= limit / 2)
                 }
-                // With nothing that can be freed a write is taken, however
-                // large: refused, it might be refused for ever.
+                // With nothing that can be freed a write is taken: refused,
+                // it might be refused for ever. None is over the bound by
+                // itself: such a one is refused before it asks for room.
                 // At the line, what is not worth a flush is let grow until it
                 // is: flushed a write at a time it makes segments to merge.
                 false => look.over && look.free >= self.worth() || look.free > 0 && total >= limit,
