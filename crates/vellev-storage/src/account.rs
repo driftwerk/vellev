@@ -12,8 +12,9 @@ use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 /// How many counts an account is split among, a thread to one, so that the
 /// threads of an open do not contend on a line of cache.
@@ -239,6 +240,15 @@ pub(crate) fn carried<T>(work: impl FnOnce() -> T + Send + 'static) -> impl FnOn
 /// as slots and [`REPLAY_POOLS`] more, at most four times that.
 const THREADS_A_POOL: usize = 4;
 
+/// How long a pool sits free before its threads' caches are flushed. Not as it
+/// is given back: a flush between one load and the next leaves more freed
+/// pages resident while loads go on, about 150 MiB more at 4 slots and 8
+/// opens at once. Flushed only once idle, the peak is that of no flush.
+const FLUSHED_AFTER_IDLE: Duration = Duration::from_secs(3);
+
+/// How often the free pools are looked over for one that has sat that long.
+const IDLE_LOOKED_FOR_EVERY: Duration = Duration::from_secs(1);
+
 /// How many pools replays share, whatever the decode slots are.
 const REPLAY_POOLS: usize = 4;
 
@@ -254,12 +264,62 @@ enum Work {
     Replay,
 }
 
+/// A pool no run holds.
+struct Free {
+    pool: rayon::ThreadPool,
+    since: Instant,
+    /// Whether it has been flushed since it came free.
+    flushed: bool,
+}
+
+impl Free {
+    fn new(pool: rayon::ThreadPool) -> Self {
+        Self {
+            pool,
+            since: Instant::now(),
+            flushed: false,
+        }
+    }
+}
+
+/// Flush the pools that have sat free for [`FLUSHED_AFTER_IDLE`], once each.
+/// The flush is queued on each thread of a pool while the pools are locked, so
+/// it runs before anything a borrower sends it, and no run waits for it.
+fn flush_the_idle() {
+    let mut pools = POOLS.lock().expect("pools lock");
+    for of in pools.values_mut() {
+        for free in &mut of.free {
+            if !free.flushed && free.since.elapsed() >= FLUSHED_AFTER_IDLE {
+                free.flushed = true;
+                free.pool.spawn_broadcast(|_| flush_this_threads_cache());
+            }
+        }
+    }
+}
+
+/// Start the thread that flushes idle pools, once in the process's life.
+fn keep_the_pools() -> Result<(), String> {
+    static KEEPER: OnceLock<Result<(), String>> = OnceLock::new();
+    KEEPER
+        .get_or_init(|| {
+            std::thread::Builder::new()
+                .name("vellev-pools".to_string())
+                .spawn(|| loop {
+                    std::thread::sleep(IDLE_LOOKED_FOR_EVERY);
+                    flush_the_idle();
+                })
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+}
+
 /// The pools of one kind and size: made as they are first needed, and kept
 /// for the life of the process. A thread that exits leaves memory behind it
 /// (an epoch's garbage, a couple of KiB), which no account can be told of.
 #[derive(Default)]
 struct Pools {
-    free: Vec<rayon::ThreadPool>,
+    free: Vec<Free>,
     made: usize,
 }
 
@@ -325,12 +385,11 @@ impl Drop for Lent {
         };
         pool.broadcast(|_| {
             LENT_TO.set(None);
-            flush_this_threads_cache();
         });
         // The pools are the process's: see the module's note.
         unbooked(|| {
             let mut pools = POOLS.lock().expect("pools lock");
-            pools.entry(self.of).or_default().free.push(pool);
+            pools.entry(self.of).or_default().free.push(Free::new(pool));
             // Waiters for other pools are woken too, and look again.
             GIVEN_BACK.notify_all();
         });
@@ -348,11 +407,12 @@ impl Threads {
         // run then waits for a pool that never comes.
         if threads.account.is_some() {
             unbooked(|| {
+                keep_the_pools()?;
                 let mut pools = POOLS.lock().expect("pools lock");
                 for work in [Work::Decode, Work::Replay] {
                     let of = pools.entry((work, size)).or_default();
                     if of.made == 0 {
-                        of.free.push(Self::made(size)?);
+                        of.free.push(Free::new(Self::made(size)?));
                         of.made = 1;
                     }
                 }
@@ -382,7 +442,7 @@ impl Threads {
             let mut pools = POOLS.lock().expect("pools lock");
             loop {
                 let kept = pools.entry(of).or_default();
-                if let Some(pool) = kept.free.pop() {
+                if let Some(Free { pool, .. }) = kept.free.pop() {
                     return Lent {
                         pool: Some(pool),
                         of,
