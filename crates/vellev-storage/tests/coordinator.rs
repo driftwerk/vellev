@@ -6906,9 +6906,16 @@ async fn postgres_a_generation_given_out_again_fences_the_lease_that_had_it_firs
     assert_eq!(second.generation, first.generation);
 
     c.release(&first).await.unwrap();
-    assert!(c.renew(&first, TTL).await.is_err());
-    assert!(c.commit(&first, commit(1, "m1")).await.is_err());
-    assert!(record(c, &first, 1).await.is_err());
+    for refused in [
+        c.renew(&first, TTL).await.map(drop),
+        c.commit(&first, commit(1, "m1")).await.map(drop),
+        record(c, &first, 1).await.map(drop),
+    ] {
+        assert!(
+            matches!(refused, Err(CoordinatorError::Fenced { .. })),
+            "{refused:?}"
+        );
+    }
     assert!(held_by(&pg, &key, &second.holder).await);
     c.commit(&second, commit(1, "m2")).await.unwrap();
 }
