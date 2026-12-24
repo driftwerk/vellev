@@ -1,5 +1,5 @@
 # Scratch: never merged. #299 at cb32598a against main: a burst of bulk writes in 2 GiB,
-# the production-sized load for thirty minutes, each image on a runner of its own.
+# the production-sized load for an hour and a quiet end, and the burst.
 name: DW-1052 long
 on:
   push:
@@ -13,8 +13,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - {name: main, ref: 48aa4b0be6d83ffeb8f258737279639f83b98622}
-          - {name: head, ref: cb32598a2cf50d1b5e52bb50df0610396e007cf1}
+          - {name: head, ref: 9efa3055807bc3deb7d6505db7c130a158d40fdd}
     steps:
       # A runner to itself: two builds in one job share /src/target, and the second
       # can come out as the first (DW-1094).
@@ -37,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [main, head]
+        run: [long, burst]
     timeout-minutes: 300
     steps:
       - name: Room on the disk
@@ -45,9 +44,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: image-${{ matrix.image }}
+          name: image-head
           path: images
-      - run: docker load -q -i images/${{ matrix.image }}.tar.gz && rm -rf images
+      - run: docker load -q -i images/head.tar.gz && rm -rf images
       - name: Node's neighbours
         run: |
           set -euo pipefail
@@ -56,14 +55,21 @@ jobs:
           docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: Production-sized, thirty minutes, ${{ matrix.image }}
+      - name: An hour at the production-sized load, then ten minutes with no writes
+        if: matrix.run == 'long'
         env:
           NOLIMIT: 1
+          QUIET: 600
         run: |
           set -o pipefail
-          measure/run.sh vellev:${{ matrix.image }} production 1800 long-${{ matrix.image }} 2>&1 | tee measure/long.out
+          measure/run.sh vellev:head production 3600 long 2>&1 | tee measure/long.out
+      - name: The burst, five minutes
+        if: matrix.run == 'burst'
+        run: |
+          set -o pipefail
+          measure/run.sh vellev:head burst 300 burst 2>&1 | tee measure/burst.out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dw-1052-long-${{ matrix.image }}
+          name: dw-1052-final-${{ matrix.run }}
           path: measure/

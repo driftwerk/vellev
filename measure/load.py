@@ -97,6 +97,7 @@ for _ in range(60):
     print("warming", s, b[:200]); time.sleep(2)
 
 stop = threading.Event()
+done = threading.Event()
 acked = {f"t{t}": [] for t in range(1, tenants + 1)}
 stats = {"refused": 0, "errors": 0, "searches": 0, "search_errors": 0, "embeds": 0, "latency": [], "search_latency": []}
 
@@ -124,7 +125,8 @@ def writer(t):
 def searcher():
     body = ('{"text":"w1 w2 w3","vector":"%s","limit":10}' % QUERY).encode()
     i = 0
-    while not stop.is_set():
+    # Searches go on through a quiet end.
+    while not (done if float(__import__("os").environ.get("QUIET", "0")) else stop).is_set():
         i += 1
         began = time.time()
         try:
@@ -152,7 +154,7 @@ samples = []
 def sample():
     began = time.time()
     keep = ("unflushed", "memory", "writes_", "flush_build", "resident", "hard_line", "merge", "segment", "cache", "segments", "allocator", "tenants", "shadow")
-    while not stop.is_set():
+    while not done.is_set():
         row = {"t": round(time.time() - began, 1)}
         try:
             with urllib.request.urlopen(METRICS + "/metrics", timeout=2) as r:
@@ -168,8 +170,8 @@ def sample():
                 row["cg_" + line.split()[0]] = int(line.split()[1])
         samples.append(row)
         if subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER], capture_output=True, text=True).stdout.strip() != "true":
-            print("CONTAINER STOPPED at", row["t"]); stop.set()
-        stop.wait(1)
+            print("CONTAINER STOPPED at", row["t"]); stop.set(); done.set()
+        done.wait(1)
 
 threads = [threading.Thread(target=writer, args=(t,)) for t in range(1, tenants + 1)]
 threads += [threading.Thread(target=f) for f in (searcher, embedder, sample)]
@@ -180,6 +182,18 @@ while time.time() - began < SECONDS and not stop.is_set() and any(w.is_alive() f
     time.sleep(0.5)
 took = time.time() - began
 stop.set()
+quiet = float(__import__("os").environ.get("QUIET", "0"))
+if quiet:
+    for th in threads[:tenants] + [threads[-2]]: th.join()
+    print("LOAD STOPPED, no writes from here", flush=True)
+    stopped = time.time()
+    while time.time() - stopped < quiet and not done.is_set():
+        if samples:
+            x = samples[-1]
+            print(f"after {time.time() - stopped:.0f}s: anon {x.get('cg_anon', 0) >> 20}MiB "
+                  f"allocated {int(x.get('allocator_allocated_bytes', 0)) >> 20}MiB", flush=True)
+        done.wait(60)
+done.set()
 for th in threads: th.join()
 
 def pct(values, p):
