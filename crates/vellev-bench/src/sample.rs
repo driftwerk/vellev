@@ -587,6 +587,8 @@ mod tests {
     fn sudos_own_warnings_and_a_swapped_directory_do_not_throw_a_whole_total_away() {
         let warn = "sudo: unable to resolve host bench: Name or service not known\n";
         assert_eq!(accept_du("8192\t/d\n", warn), Some(8192));
+        let gone_dir = "du: cannot read directory '/d/x': No such file or directory\n";
+        assert_eq!(accept_du("8192\t/d\n", gone_dir), Some(8192));
         let swapped = "du: cannot access '/d/x/y': Not a directory\n";
         assert_eq!(accept_du("8192\t/d\n", swapped), Some(8192));
         // sudo refusing is not a total (and prints nothing on stdout).
