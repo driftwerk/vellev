@@ -2021,6 +2021,32 @@ async fn an_object_as_large_as_a_request_takes_is_replaced_like_any_other() {
     assert!(title.as_str().unwrap().starts_with("second"));
 }
 
+/// The requests of changes to the tenant, as the node is asked them.
+const APPLIED: [&str; 2] = ["POST ", "/changes"];
+
+/// A node short of memory turns a write away, saying to wait.
+fn turned_away() -> (StatusCode, Value) {
+    let body = json!({ "error": { "code": "limited", "message": "short of memory" } });
+    (StatusCode::TOO_MANY_REQUESTS, body)
+}
+
+#[tokio::test]
+async fn an_import_goes_on_past_more_refusals_than_a_client_has_tries() {
+    let Some(importing) = Importing::new("VellevImportTurnedAway", 3).await else {
+        return;
+    };
+    // Past the note of where the class came from: its page is turned
+    // away more often than the client tries.
+    let (status, body) = turned_away();
+    importing.front.answer(1, &APPLIED, status, body.clone());
+    for _ in 0..5 {
+        importing.front.answer(0, &APPLIED, status, body.clone());
+    }
+    assert_eq!(importing.counts().await, ([3, 0, 0, 0, 0], [3; 3]));
+    assert!(importing.front.spent());
+    importing.assert_same().await;
+}
+
 #[tokio::test]
 async fn a_change_is_caught_up_with_however_far_behind_weaviates_clock_is() {
     let Some(importing) = Importing::new("VellevImportBehind", 10).await else {
