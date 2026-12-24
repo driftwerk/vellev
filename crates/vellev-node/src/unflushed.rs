@@ -148,9 +148,6 @@ impl Held {
     /// Put what `work` is counted at right, the others left as they are.
     fn count(&mut self, work: &TenantWork) {
         // One not opened to its end is in no walk, and so in no total.
-        if !work.registered.load(Ordering::SeqCst) {
-            return;
-        }
         let (size, bytes, stuck) = measured(work);
         let coming = if stuck { 0 } else { bytes - size };
         let was_coming = work.counted_coming.swap(coming, Ordering::SeqCst);
