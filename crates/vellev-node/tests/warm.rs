@@ -484,8 +484,8 @@ async fn the_list_a_node_writes_as_it_stops_is_the_last_written() {
     let first = shared.node(16);
     first.warming();
     // A node stopped before it has read its old list writes none over it
-    // (as `a_node_stopped_before_it_has_read_its_list_keeps_the_list` holds), so
-    // wait for that here.
+    // (as `a_node_stopped_before_it_has_read_its_list_keeps_the_list`
+    // holds), so wait for that here.
     settled(&first).await;
     read(&first, &["beta", "acme"]).await;
     first.shutdown().await;

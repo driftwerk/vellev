@@ -744,8 +744,8 @@ async fn the_description_covers_every_route_that_needs_a_key() {
 }
 
 /// A stand-in embedding server, which can be made to fail: a text's
-/// vector is its length and its number of words. With its URL, how many
-/// times it, and no other test's server, has been called.
+/// vector is its length and its number of words. With its URL, a count of
+/// the calls to this server alone.
 async fn embedding_server(
     down: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -826,6 +826,7 @@ async fn a_collection_that_embeds_takes_text_and_falls_back_to_words_when_it_can
     assert!(fused["results"][0]["distance"].is_number());
     assert!(fused.get("degraded").is_none());
     let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(before > 0, "the calls are counted");
     let words_only = json!({ "text": "never embedded", "limit": 5, "alpha": 0.0 });
     served
         .ok(Method::POST, &format!("{NOTES}/hybrid"), Some(words_only))
