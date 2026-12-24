@@ -26,6 +26,7 @@ must "--rows 10000000"
 must "--only vellev --matched-only --disk-report --limits 10"
 must "--cpuset 0-2 --cpus 3 --memory-mb 95232"
 must "taskset -c 3-31"
+must "--vellev-commit 0123456789abcdef0123456789abcdef01234567"
 must "git rev-parse HEAD"
 must "sha256sum"
 # One engine at a time: never both.

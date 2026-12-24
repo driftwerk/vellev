@@ -78,4 +78,4 @@ fi
 sh "taskset -c $client_cpuset $root/target/release/vellev-bench --fixture $fixture --truth $truth --rows $total \
   --out $WORK/results --data $WORK/engines --vellev-image vellev:bench --weaviate-image $weaviate --postgres-image $postgres \
   --cpuset $engine_cpuset --cpus $engine_cpus --memory-mb $memory_mb \
-  --only $ENGINE --matched-only --disk-report --limits 10 2>&1 | tee $WORK/run.log"
+  --vellev-commit $COMMIT --only $ENGINE --matched-only --disk-report --limits 10 2>&1 | tee $WORK/run.log"

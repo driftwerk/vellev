@@ -108,6 +108,7 @@ jobs:
       - name: Build the image
         run: |
           docker build --no-cache \
+            --build-arg "VELLEV_COMMIT=$WANT" \
             --label "org.opencontainers.image.revision=$WANT" \
             -t vellev:bench .
       - id: built
@@ -230,7 +231,7 @@ jobs:
             --fixture "$FIXTURE_DIR" --truth "$TRUTH" --rows "$TOTAL" \
             --out "$RUNNER_TEMP/results" --data "$RUNNER_TEMP/engines" \
             --vellev-image "$image" --weaviate-image "$WEAVIATE_IMAGE" --postgres-image "$POSTGRES_IMAGE" \
-            --only "$ENGINE" --matched-only --disk-report --limits 10 2>&1 | tee "$RUNNER_TEMP/run.log"
+            --vellev-commit "$WANT" --only "$ENGINE" --matched-only --disk-report --limits 10 2>&1 | tee "$RUNNER_TEMP/run.log"
       - name: Record what was run
         if: always()
         env:
