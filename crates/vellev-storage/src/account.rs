@@ -474,6 +474,7 @@ fn counting() -> bool {
 mod tests {
     use super::{given, Account, Threads, POOLS_KEPT};
     use std::alloc::{GlobalAlloc, Layout};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// However many loads run parallel work at once, the threads they run on
     /// are those of [`POOLS_KEPT`] pools and no more.
@@ -503,6 +504,33 @@ mod tests {
         });
         let ran_on = ran_on.lock().unwrap().len();
         assert!(ran_on <= POOLS_KEPT * SIZE, "{ran_on} threads ran");
+    }
+
+    /// As many loads decode at once as there are decode slots, which is the
+    /// size asked for: none waits on another for its threads.
+    #[test]
+    fn as_many_loads_decode_at_once_as_there_are_slots() {
+        const SLOTS: usize = 8;
+        let inside = AtomicUsize::new(0);
+        let together = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..SLOTS {
+                scope.spawn(|| {
+                    let threads = Account::new().during(|| Threads::of_the_current_account(SLOTS));
+                    threads.unwrap().run(|| {
+                        inside.fetch_add(1, Ordering::SeqCst);
+                        for _ in 0..500 {
+                            if inside.load(Ordering::SeqCst) == SLOTS {
+                                together.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    });
+                });
+            }
+        });
+        assert_eq!(together.load(Ordering::SeqCst), SLOTS, "ran at once");
     }
 
     #[test]
