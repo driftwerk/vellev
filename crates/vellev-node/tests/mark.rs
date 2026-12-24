@@ -741,38 +741,47 @@ async fn a_running_node_finds_its_database_restored_before_it_acts() {
 }
 
 /// A database restored under an open writer, and another node's writes then
-/// brought to the writer's generation and position: only the head tells the
-/// two histories apart, and a strong read does not answer from the writer.
+/// brought to the writer's generation, at its position or short of it: a
+/// strong read does not answer from the writer.
 #[tokio::test]
 async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
-    let Some(database) = Database::new().await else {
-        return;
-    };
-    let store = Store::new();
-    let (coordinator, pool) = database.coordinator().await;
-    let node = node_over(coordinator, store.clone(), |_| {});
-    sound(&[&node]).await;
-    made(&node, "acme").await;
-    node.shutdown().await;
-    pool.close().await;
-    database.back_up().await;
+    for ahead in [false, true] {
+        let Some(database) = Database::new().await else {
+            return;
+        };
+        let store = Store::new();
+        let (coordinator, pool) = database.coordinator().await;
+        let node = node_over(coordinator, store.clone(), |_| {});
+        sound(&[&node]).await;
+        made(&node, "acme").await;
+        node.shutdown().await;
+        pool.close().await;
+        database.back_up().await;
 
-    let (coordinator, _pool) = database.coordinator().await;
-    let a = node_over(coordinator, store.clone(), |_| {});
-    let open = a.tenant(&id("acme")).await.unwrap();
-    open.write(vec![note(2)]).await.unwrap();
-    database.restore().await;
+        let (coordinator, _pool) = database.coordinator().await;
+        let a = node_over(coordinator, store.clone(), |_| {});
+        let open = a.tenant(&id("acme")).await.unwrap();
+        open.write(vec![note(2)]).await.unwrap();
+        if ahead {
+            open.write(vec![note(5)]).await.unwrap();
+        }
+        database.restore().await;
 
-    let (coordinator, _pool) = database.coordinator().await;
-    let b = node_over(coordinator.clone(), store, |_| {});
-    let other = b.tenant(&id("acme")).await.unwrap();
-    other.write(vec![note(3), note(4)]).await.unwrap();
-    let committed = coordinator.committed(&key("acme")).await.unwrap().unwrap();
-    assert_eq!(committed.generation, open.writer().lease().generation);
-    assert_eq!(committed.log_position, open.read(State::position));
+        let (coordinator, _pool) = database.coordinator().await;
+        let b = node_over(coordinator.clone(), store, |_| {});
+        let other = b.tenant(&id("acme")).await.unwrap();
+        other.write(vec![note(3), note(4), note(6)]).await.unwrap();
+        let committed = coordinator.committed(&key("acme")).await.unwrap().unwrap();
+        assert_eq!(committed.generation, open.writer().lease().generation);
+        let applied = open.read(State::position);
+        match ahead {
+            true => assert!(committed.log_position < applied),
+            false => assert_eq!(committed.log_position, applied),
+        }
 
-    let read = a.reader(&id("acme"), Freshness::Strong).await.unwrap();
-    assert_eq!(read.read(count), 3);
+        let read = a.reader(&id("acme"), Freshness::Strong).await.unwrap();
+        assert_eq!(read.read(count), 4, "ahead: {ahead}");
+    }
 }
 
 /// A restore to a point after the last round is not noticed: the limit.

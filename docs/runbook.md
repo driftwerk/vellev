@@ -755,13 +755,13 @@ A round deletes only what it can list, so a backlog too large to list in
 under `_database-mark/{cluster id}/` by hand, **keeping the greatest name**.
 Do not do it with a rule that expires them by age, which removes the greatest
 too once no node has put one for that long.
-Its listing must show every finished put (S3 and a local directory do), and
-the database read must be the primary, never a replica. On S3 this is 8,640
-listings and 8,640 puts a day for each node. On a versioned bucket, set
-**both** lifecycle rules under `_database-mark/`: expire noncurrent
-versions, and remove expired delete markers. Without them the listing,
-which every opening of a tenant waits on, slows over weeks until openings
-are refused.
+The store's listing must show every finished put (S3 and a local directory
+do), and the database read must be the primary, never a replica. On S3 this
+is 8,640 listings and 8,640 puts a day for each node. On a versioned bucket,
+set **both** lifecycle rules under `_database-mark/`: expire noncurrent
+versions, and remove expired delete markers. Without them the listing, which
+every opening of a tenant waits on, slows over weeks until openings are
+refused.
 
 **A restore drill** whose store is a copy of the live one may find the
 copy's marks past the dump's: it is behind until the `renew-era` the drill

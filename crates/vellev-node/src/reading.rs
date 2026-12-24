@@ -281,10 +281,19 @@ impl Node {
                     asked = true;
                     let committed = self.committed(tenant).await?;
                     partition.readable().await;
-                    !writer.work.writer.is_closed()
+                    let all = !writer.work.writer.is_closed()
                         && committed.generation == writer.work.writer.lease().generation
                         && committed.incarnation == partition.incarnation()
-                        && partition.read(|state| state.holds(&committed))
+                        && partition.read(|state| state.holds(&committed));
+                    // Past what was read as committed: a commit landed since,
+                    // or the database was restored and another node writes on
+                    // from there, which only the holder's name tells (DW-997).
+                    if all && partition.read(State::position) > committed.log_position {
+                        let holder = self.0.coordinator.holder(&key(tenant)).await?;
+                        holder.as_ref() == Some(&self.0.settings.node)
+                    } else {
+                        all
+                    }
                 }
             };
             if current {
