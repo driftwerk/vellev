@@ -7,8 +7,8 @@
 //! at a time, the changes not yet looked at left as the bytes they were sent
 //! in. What is refused, and in which words and order, is as it was for the
 //! body read whole. A body with a key `serde_json` takes for its own is read
-//! whole, as before: a tree swaps such an object for what its string holds,
-//! which reading a change at a time does not.
+//! whole, as before, from where that key is met: a tree swaps such an object
+//! for what its string holds, which reading a change at a time does not.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -40,6 +40,7 @@ impl FromRequest<App> for Changed {
             .map_err(refused)?;
         if whole {
             let Json(sent) = Json::<Document>::from_bytes(&body).map_err(refused)?;
+            drop(body);
             return strictly::<Batch>(&sent).map(|batch| Changed(batch.changes));
         }
         changes(&body).map(Changed)
@@ -49,8 +50,13 @@ impl FromRequest<App> for Changed {
 /// The key under which `serde_json` passes a value on as its raw text.
 const RAW_VALUE: &str = "$serde_json::private::RawValue";
 
+/// What [`Readable`] says on meeting such a key. A body whose own words put
+/// this into a refusal is read whole too, and refused as it would be.
+const READ_WHOLE: &str = "to be read whole, for a key of serde_json's own";
+
 /// The body, refused as [`Json`] refuses one that is not JSON, and whether it
-/// has a key [`RAW_VALUE`] and so is to be read whole.
+/// has a key [`RAW_VALUE`] and so is to be read whole. What is after such a
+/// key is not looked at: a tree would have read what it holds first.
 async fn readable(request: Request, app: &App) -> Result<(Bytes, bool), JsonRejection> {
     let (parts, body) = request.into_parts();
     // `Json` looks at the content type before it reads a byte: asked with
@@ -62,19 +68,22 @@ async fn readable(request: Request, app: &App) -> Result<(Bytes, bool), JsonReje
         return Err(refused);
     }
     let body = Bytes::from_request(Request::from_parts(parts, body), app).await?;
-    let Json(Readable(whole)) = Json::<Readable>::from_bytes(&body)?;
-    Ok((body, whole))
+    match Json::<Readable>::from_bytes(&body) {
+        Ok(_) => Ok((body, false)),
+        Err(refused) if refused.body_text().contains(READ_WHOLE) => Ok((body, true)),
+        Err(refused) => Err(refused),
+    }
 }
 
 /// Any JSON value, read and not kept. Unlike `serde`'s `IgnoredAny`, which skips over
 /// what it is given, this has every number, string and level of nesting read
 /// as they are when a value is built, and so is refused where one would be.
-/// Says whether a key in it starts as [`RAW_VALUE`] does.
-struct Readable(bool);
+/// Stops, saying [`READ_WHOLE`], at a key that starts as [`RAW_VALUE`] does.
+struct Readable;
 
 impl<'de> Deserialize<'de> for Readable {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(Readable(false))
+        deserializer.deserialize_any(Readable)
     }
 }
 
@@ -86,43 +95,43 @@ impl<'de> Visitor<'de> for Readable {
     }
 
     fn visit_bool<E>(self, _: bool) -> Result<Readable, E> {
-        Ok(self)
+        Ok(Readable)
     }
 
     fn visit_i64<E>(self, _: i64) -> Result<Readable, E> {
-        Ok(self)
+        Ok(Readable)
     }
 
     fn visit_u64<E>(self, _: u64) -> Result<Readable, E> {
-        Ok(self)
+        Ok(Readable)
     }
 
     fn visit_f64<E>(self, _: f64) -> Result<Readable, E> {
-        Ok(self)
+        Ok(Readable)
     }
 
     fn visit_str<E>(self, _: &str) -> Result<Readable, E> {
-        Ok(self)
+        Ok(Readable)
     }
 
     fn visit_unit<E>(self) -> Result<Readable, E> {
-        Ok(self)
+        Ok(Readable)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<Readable, A::Error> {
-        while let Some(Readable(raw)) = items.next_element()? {
-            self.0 |= raw;
-        }
-        Ok(self)
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Readable, A::Error> {
+        while items.next_element::<Readable>()?.is_some() {}
+        Ok(Readable)
     }
 
-    fn visit_map<A: MapAccess<'de>>(mut self, mut fields: A) -> Result<Readable, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Readable, A::Error> {
         // As a string, so that the path to what is refused names it.
         while let Some(key) = fields.next_key::<String>()? {
-            self.0 |= key.starts_with(RAW_VALUE);
-            self.0 |= fields.next_value::<Readable>()?.0;
+            if key.starts_with(RAW_VALUE) {
+                return Err(serde::de::Error::custom(READ_WHOLE));
+            }
+            fields.next_value::<Readable>()?;
         }
-        Ok(self)
+        Ok(Readable)
     }
 }
 
@@ -167,13 +176,13 @@ fn changes(body: &[u8]) -> Result<Vec<Change>, ApiError> {
         // takes: nothing in it is then held against what was understood.
         Some(b'[') => {
             let fields: Vec<&RawValue> = serde_json::from_str(root.get()).map_err(invalid)?;
-            match fields[..] {
-                [value] => listed(value).map(|(changes, _)| changes),
-                _ => {
-                    let sent: Document = serde_json::from_str(root.get()).map_err(invalid)?;
-                    Err(not_a_batch(&sent))
-                }
+            if let [value] = fields[..] {
+                return listed(value).map(|(changes, _)| changes);
             }
+            // Not held beside the tree: it has a place for every element.
+            drop(fields);
+            let sent: Document = serde_json::from_str(root.get()).map_err(invalid)?;
+            Err(not_a_batch(&sent))
         }
         _ => Err(not_a_batch(
             &serde_json::from_str(root.get()).map_err(invalid)?,
@@ -191,7 +200,9 @@ fn listed(sent: &RawValue) -> Result<(Vec<Change>, Option<String>), ApiError> {
         return Ok((changes, None));
     }
     let sent: Vec<&RawValue> = serde_json::from_str(sent.get()).map_err(invalid)?;
-    let mut changes = Vec::with_capacity(sent.len());
+    // Grown as they are read: a list of numbers, say, is refused at its first,
+    // with no room made for the rest.
+    let mut changes = Vec::new();
     let mut unknown = None;
     for (at, sent) in sent.into_iter().enumerate() {
         let sent: Document = serde_json::from_str(sent.get()).map_err(invalid)?;
