@@ -48,6 +48,8 @@ enum Command {
     Serve(Box<Serve>),
     /// Print the API's OpenAPI description.
     Openapi,
+    /// Print the commit this program was built from, or "unknown".
+    Commit,
     /// Check that a node is live; exits non-zero when it is not. Container
     /// health checks run this, so the image needs no curl or shell.
     Health {
@@ -399,7 +401,12 @@ async fn main() -> Result<ExitCode> {
             // The app has its own copy of the keys; nothing else reads these.
             config.api_keys.zeroize();
             let listener = TcpListener::bind(listen).await?;
-            tracing::info!(%listen, version = env!("CARGO_PKG_VERSION"), "vellev listening");
+            tracing::info!(
+                %listen,
+                version = env!("CARGO_PKG_VERSION"),
+                commit = vellev::COMMIT,
+                "vellev listening"
+            );
             let port = listener.local_addr()?.port();
             if metrics_listen == Some(listen) {
                 eyre::bail!("VELLEV_METRICS_LISTEN must not be VELLEV_LISTEN's address");
@@ -470,6 +477,10 @@ async fn main() -> Result<ExitCode> {
             .wrap_err("connecting to Postgres")?;
             let era = coordinator.renew_era().await?;
             println!("the coordinator's era is now {era}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Commit => {
+            println!("{}", vellev::COMMIT);
             Ok(ExitCode::SUCCESS)
         }
         Command::Openapi => {

@@ -3,8 +3,13 @@
 //! returning whole objects, against the exact answer.
 //!
 //!   VELLEV_URL=http://127.0.0.1:8080 VELLEV_KEY=dev-key \
+//!   VELLEV_METRICS_URL=http://127.0.0.1:9464 VELLEV_COMMIT_MEANT=<sha> \
 //!   WEAVIATE_URL=http://127.0.0.1:58080 \
 //!   cargo run --release -p vellev --example versus_weaviate
+//!
+//! Nothing is loaded unless the node's metrics name the commit meant
+//! (`VELLEV_COMMIT_MEANT`): so the node is built with `VELLEV_COMMIT` set and
+//! serves its metrics (`VELLEV_METRICS_LISTEN`).
 //!
 //! Environment: OBJECTS (1000000), DIMS (768), GROUPS (1000), QUERIES (200),
 //! SETTLE (seconds to wait after loading, for vellev to flush and merge and
@@ -45,6 +50,23 @@ fn normalised(mut vector: Vec<f32>) -> Vec<f32> {
     let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
     vector.iter_mut().for_each(|x| *x /= norm);
     vector
+}
+
+async fn scraped(metrics: &str) -> Result<String, reqwest::Error> {
+    reqwest::get(metrics)
+        .await?
+        .error_for_status()?
+        .text()
+        .await
+}
+
+/// How many requests the node's metrics say it has answered.
+fn requests(metrics: &str) -> f64 {
+    metrics
+        .lines()
+        .filter(|line| line.starts_with("vellev_request_seconds_count"))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum()
 }
 
 /// Vectors around `groups` centres, as embeddings of related text are.
@@ -132,6 +154,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vellev_url = std::env::var("VELLEV_URL")?;
     let key = std::env::var("VELLEV_KEY")?;
     let weaviate_url = std::env::var("WEAVIATE_URL")?;
+    let meant = std::env::var("VELLEV_COMMIT_MEANT")?;
+    let metrics = std::env::var("VELLEV_METRICS_URL")?;
+    let metrics = format!("{}/metrics", metrics.trim_end_matches('/'));
+    let said = scraped(&metrics).await?;
+    let built = format!("vellev_build_info{{commit=\"{meant}\"}} 1");
+    if meant == "unknown" || !said.lines().any(|line| line == built) {
+        return Err(format!("the node does not say it is commit {meant}").into());
+    }
     println!("{objects} objects of {dims} dims in {groups} groups, {queries} queries");
 
     let data = vectors(objects, dims, groups, 7);
@@ -153,6 +183,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tenant = client.tenant(&TenantId::new("versus")?);
     let _ = tenant.drop().await;
     tenant.create().await?;
+    // The metrics are of the node that was just asked, not of another one
+    // on a port beside it.
+    if requests(&scraped(&metrics).await?) <= requests(&said) {
+        return Err("VELLEV_METRICS_URL is not of the node at VELLEV_URL".into());
+    }
     let schema: Collection = serde_json::from_value(json!({
         "name": "objects",
         "properties": [

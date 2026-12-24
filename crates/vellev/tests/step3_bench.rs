@@ -3107,6 +3107,13 @@ fn step3_arm() {
             "STEP3_AS_IMAGE: not run as the image runs: {running:?}"
         );
     }
+    // What is measured is the commit the reports will name (DW-1094).
+    assert!(
+        bench.sha.is_empty() || bench.sha == vellev::COMMIT,
+        "STEP3_SHA is {}, and the node was built as {}",
+        bench.sha,
+        vellev::COMMIT
+    );
     // The global pool as rayon would make it, named, so that its threads'
     // CPU is told from the others'.
     rayon::ThreadPoolBuilder::new()

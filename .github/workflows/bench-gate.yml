@@ -65,6 +65,7 @@ jobs:
         if: steps.changes.outputs.needed == 'true'
         with:
           context: .
+          build-args: VELLEV_COMMIT=${{ github.sha }}
           push: false
           load: true
           tags: vellev:bench
@@ -156,6 +157,7 @@ jobs:
         if: steps.changes.outputs.needed == 'true'
         with:
           context: .
+          build-args: VELLEV_COMMIT=${{ github.sha }}
           push: false
           load: true
           tags: vellev:bench
