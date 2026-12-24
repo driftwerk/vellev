@@ -536,6 +536,25 @@ async fn a_budget_stops_a_plan_and_the_next_goes_on_from_it() {
 }
 
 #[tokio::test]
+async fn a_floor_that_starts_lower_than_an_earlier_plan_did_is_stopped() {
+    let run = history(60, 10).await;
+    let records = Records::default();
+    let store = ReadOnly::new(run.backup.clone());
+    let mut resume = Resume::default();
+    let kept = |keep| ask(&run, &records, keep, Limits::default());
+    // First keeping little, then more: the start moves down.
+    let first = plan(&store, &kept(HOUR * 3), &mut resume).await.unwrap();
+    assert!(matches!(first, Outcome::Plan(_)), "{first:?}");
+    let again = plan(&store, &kept(HOUR * 40), &mut resume).await.unwrap();
+    assert_eq!(again, Outcome::Stopped(Stopped::LogKeptRaised));
+    // Keeping less goes on.
+    let mut resume = Resume::default();
+    plan(&store, &kept(HOUR * 40), &mut resume).await.unwrap();
+    let less = plan(&store, &kept(HOUR * 3), &mut resume).await.unwrap();
+    assert!(matches!(less, Outcome::Plan(_)), "{less:?}");
+}
+
+#[tokio::test]
 async fn candidates_are_counted_and_not_reads() {
     // A checkpoint every second commit: most links are checkpoints.
     let run = history(40, 2).await;
@@ -561,6 +580,7 @@ async fn candidates_are_counted_and_not_reads() {
         };
         assert_eq!(got.complete, complete, "cap {cap}");
         assert_eq!(got.candidates.len(), cap);
+        assert_eq!(got.capped, !complete, "cap {cap}");
     }
 }
 
@@ -876,8 +896,7 @@ async fn every_point_at_or_above_the_floor_restores_as_before_the_candidates_go(
 /// The one gap a restore leaves: positions 7 and 8 were committed and lost,
 /// the restore's checkpoint at 9 says so. The link at 6, which it says was
 /// the last shipped before it, is not a candidate.
-#[tokio::test]
-async fn the_link_a_gap_is_declared_after_is_not_a_candidate() {
+async fn gap_run() -> (Run, LogPosition) {
     let cluster = Cluster::new().await;
     let writer = cluster.writer().await;
     writer
@@ -977,6 +996,12 @@ async fn the_link_a_gap_is_declared_after_is_not_a_candidate() {
         newest,
         now: cluster.clock.now() + chrono::Duration::hours(1),
     };
+    (run, restored)
+}
+
+#[tokio::test]
+async fn the_link_a_gap_is_declared_after_is_not_a_candidate() {
+    let (run, restored) = gap_run().await;
     let got = planned(&run, Duration::from_secs(60)).await;
     assert_eq!(got.floor, restored);
     assert_eq!(got.start, restored);
@@ -984,4 +1009,89 @@ async fn the_link_a_gap_is_declared_after_is_not_a_candidate() {
     // declared after, and is kept.
     assert_eq!(positions(&got), [LogPosition(4), LogPosition(5)]);
     assert!(got.complete && got.gap_checked);
+
+    // A gap that says another position was the last shipped before it than
+    // the links bear out: the plan stops, as a restore would fail there.
+    let key = run.timeline.link(restored);
+    let mut link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
+    link.header.gap = Some(link::Gap {
+        after: LogPosition(5),
+    });
+    run.backup
+        .put(
+            &key,
+            link::encode(&link.header, link.frame.as_deref()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome(&run, Duration::from_secs(60)).await,
+        Outcome::Stopped(Stopped::GapBroken)
+    );
+}
+
+/// The plan holds the gap of the link at its start to the newest link listed
+/// below it, wherever its walk is cut and taken up again: a cut in the middle
+/// of the links below must not leave it with an older one, which would call a
+/// sound gap broken (or, as it holds the other way, a broken one sound).
+#[tokio::test]
+async fn the_newest_link_below_the_start_is_found_however_the_walk_is_cut() {
+    let (run, restored) = gap_run().await;
+    let records = Records::default();
+    let store = ReadOnly::new(run.backup.clone());
+    let mut got_through = 0;
+    for requests in 6..60 {
+        let limits = Limits {
+            requests,
+            ..Limits::default()
+        };
+        let mut resume = Resume::default();
+        let mut cut = false;
+        for _ in 0..40 {
+            let asked = ask(&run, &records, Duration::from_secs(60), limits);
+            match plan(&store, &asked, &mut resume).await.unwrap() {
+                Outcome::Plan(found) if found.complete => {
+                    assert_eq!(found.start, restored, "{requests}");
+                    assert_eq!(positions(&found), [LogPosition(4), LogPosition(5)]);
+                    assert!(found.gap_checked, "{requests}");
+                    got_through += usize::from(cut);
+                    break;
+                }
+                Outcome::Plan(_) => cut = true,
+                // Out of budget before a floor: nothing was claimed.
+                Outcome::Stopped(Stopped::Budget) => break,
+                other => panic!("{requests}: {other:?}"),
+            }
+        }
+    }
+    assert!(
+        got_through > 3,
+        "walks cut and taken up again: {got_through}"
+    );
+}
+
+/// What a gap declares is held to the link just below the start, whichever
+/// that is: a gap after any other position than the newest listed is broken.
+#[tokio::test]
+async fn a_gap_after_any_other_position_than_the_newest_below_is_broken() {
+    let (run, restored) = gap_run().await;
+    for after in [1, 2, 3, 4, 5, 7, 8] {
+        let key = run.timeline.link(restored);
+        let mut link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
+        link.header.gap = Some(link::Gap {
+            after: LogPosition(after),
+        });
+        run.backup
+            .put(
+                &key,
+                link::encode(&link.header, link.frame.as_deref()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome(&run, Duration::from_secs(60)).await,
+            Outcome::Stopped(Stopped::GapBroken),
+            "after {after}"
+        );
+    }
 }

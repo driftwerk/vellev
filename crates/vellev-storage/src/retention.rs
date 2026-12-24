@@ -12,8 +12,8 @@
 //!
 //! The rule, in order:
 //!
-//! 1. The cutoff is the newer of nothing: `min(now, committed_at of the
-//!    newest link) - keep - keep / 10`.
+//! 1. The cutoff is `min(now, committed_at of the newest link) - keep -
+//!    keep / 10`.
 //! 2. `L` is the newest link committed at or before it, found by halving.
 //! 3. The floor `F` is the newest checkpoint at or below `L` whose history
 //!    is whole: [`down`], [`restorable`] and every needed frame read and
@@ -27,6 +27,24 @@
 //!    Checkpoints, their files and their markers are never candidates.
 //! 5. The link `S` declares a gap after is not a candidate: a restore
 //!    refuses to cross a gap, and says which positions were lost, from it.
+//!
+//! **An assumption this plan makes and does not check**, which the step that
+//! deletes must settle before it deletes anything: that no checkpoint above
+//! `F`, which a point at or above it restores from, replays from a start below
+//! `S`. A checkpoint's replay starts where its segments end, and segments only
+//! move up, so it holds as the writer makes checkpoints; a checkpoint a restore
+//! makes is a base link and cannot be walked below. The plan reads no link at
+//! or above `S`, so it cannot see one that broke it. The candidates here are
+//! therefore an upper bound on what may be deleted. The deleting step must
+//! read the checkpoints above `F`, take the least start, stop where it cannot,
+//! and prove it with tests (design notes, step 1, section 14): it does not run
+//! without them.
+//!
+//! Bounds, said plainly: a plan reads at most [`Limits`]; the walk down from
+//! `L` to a checkpoint is a read for each log between them and is not resumed,
+//! so a run whose checkpoints are further apart than the request budget stops
+//! at [`Stopped::Budget`] every time (which says so); and more candidates than
+//! `Limits::candidates` are counted up to it and the plan says it was capped.
 //!
 //! A kept backup holds its files in its own copy, so none is under the
 //! shipped prefix; if a record says otherwise, or names a key a candidate
@@ -71,7 +89,7 @@ impl Default for Limits {
         Self {
             bytes: 256 * 1024 * 1024,
             requests: 2_000,
-            candidates: 100_000,
+            candidates: 20_000,
         }
     }
 }
@@ -91,7 +109,23 @@ impl ReadOnly {
     /// order.
     pub fn new(store: Arc<dyn Blobs>) -> Self {
         Self {
-            blobs: Arc::new(Reading { store }),
+            blobs: Arc::new(Reading {
+                store,
+                within: None,
+            }),
+        }
+    }
+
+    /// As [`Self::new`], giving up a read, as failed, that takes longer than
+    /// `within`: the bound of the node's requests to the store, which a
+    /// wrapper over the store would have given, said here because such a
+    /// wrapper would hide how the store lists.
+    pub fn bounded(store: Arc<dyn Blobs>, within: Duration) -> Self {
+        Self {
+            blobs: Arc::new(Reading {
+                store,
+                within: Some(within),
+            }),
         }
     }
 
@@ -104,9 +138,29 @@ impl ReadOnly {
 #[derive(Debug)]
 struct Reading {
     store: Arc<dyn Blobs>,
+    within: Option<Duration>,
 }
 
 impl Reading {
+    /// `read`, given up if it outlasts the bound, if there is one.
+    async fn bounded<T>(
+        &self,
+        key: &str,
+        read: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        match self.within {
+            None => read.await,
+            Some(within) => {
+                tokio::time::timeout(within, read)
+                    .await
+                    .map_err(|_| StorageError::Blob {
+                        key: key.to_string(),
+                        source: format!("no answer in {within:?}").into(),
+                    })?
+            }
+        }
+    }
+
     fn refused(&self, key: &str) -> StorageError {
         StorageError::Blob {
             key: key.to_string(),
@@ -126,11 +180,11 @@ impl Blobs for Reading {
     }
 
     async fn get(&self, key: &str) -> Result<Bytes> {
-        self.store.get(key).await
+        self.bounded(key, self.store.get(key)).await
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
-        self.store.list(prefix).await
+        self.bounded(prefix, self.store.list(prefix)).await
     }
 
     async fn list_within(&self, prefix: &str, each: Duration) -> Result<Vec<Listed>> {
@@ -138,7 +192,8 @@ impl Blobs for Reading {
     }
 
     async fn list_from(&self, prefix: &str, after: &str, limit: usize) -> Result<Vec<Listed>> {
-        self.store.list_from(prefix, after, limit).await
+        self.bounded(prefix, self.store.list_from(prefix, after, limit))
+            .await
     }
 
     fn lists_from_in_key_order(&self) -> bool {
@@ -284,6 +339,9 @@ pub struct Plan {
     /// Whether the link at `start` declares a gap that the links listed
     /// bear out. Said only of a complete plan.
     pub gap_checked: bool,
+    /// Whether the candidates stopped at [`Limits::candidates`]: more may lie
+    /// below the start than are counted.
+    pub capped: bool,
     /// Whether the files of the floor were found. They are not looked for.
     pub files_checked: bool,
     /// Requests made, the listing's included.
@@ -321,7 +379,8 @@ pub struct Resume {
     checkpoints: BTreeSet<LogPosition>,
     after: Option<String>,
     candidates: Vec<Candidate>,
-    bytes: u64,
+    /// Whether the candidates are at the cap: the plan goes on no further.
+    capped: bool,
     below: u64,
     newest_below: Option<LogPosition>,
 }
@@ -364,7 +423,13 @@ impl Spent {
 
     fn link(&mut self, link: &Link) {
         self.requests += 1;
-        self.bytes += link.header.size + 512 + 200 * link.header.files.len() as u64;
+        // A link read is its header and, inline, its frame; a spilled frame
+        // is not fetched with it.
+        let frame = match link.header.body {
+            Body::Inline => link.header.size,
+            Body::Spilled => 0,
+        };
+        self.bytes += frame + 512 + 200 * link.header.files.len() as u64;
     }
 }
 
@@ -379,31 +444,41 @@ fn is_broken(error: &StorageError) -> bool {
     )
 }
 
-/// `keys` of the candidates, as the shipped timeline names them and as the
-/// primary does, and whether any is among the files a kept backup lists, or
-/// is under the shipped prefix at all.
+/// The keys a candidate is known by: its link in the backup store, its head's
+/// key in the primary, and, if spilled, its frame in the backup store.
+fn keys_of(timeline: &Timeline, candidate: &Candidate) -> [Option<String>; 3] {
+    [
+        Some(timeline.link(candidate.position)),
+        Some(candidate.key.clone()),
+        candidate.spilled.then(|| timeline.frame(&candidate.key)),
+    ]
+}
+
+/// Whether any candidate is among the files a kept backup lists, or a backup
+/// lists a key under the shipped prefix at all: the first, by backup and key.
 fn needed_by(
     timeline: &Timeline,
     candidates: &[Candidate],
     backups: &[Kept],
 ) -> Option<(Uuid, String)> {
     let shipped = format!("_backups/{}/ship/", timeline.tenant);
+    let mut listed: std::collections::BTreeMap<&String, Uuid> = std::collections::BTreeMap::new();
     for backup in backups {
         for file in &backup.files {
             if file.starts_with(&shipped) {
                 return Some((backup.id, file.clone()));
             }
-            for candidate in candidates {
-                let held = *file == timeline.link(candidate.position)
-                    || *file == candidate.key
-                    || (candidate.spilled && *file == timeline.frame(&candidate.key));
-                if held {
-                    return Some((backup.id, file.clone()));
-                }
-            }
+            listed.entry(file).or_insert(backup.id);
         }
     }
-    None
+    if listed.is_empty() {
+        return None;
+    }
+    candidates
+        .iter()
+        .flat_map(|candidate| keys_of(timeline, candidate))
+        .flatten()
+        .find_map(|key| listed.get(&key).map(|id| (*id, key)))
 }
 
 /// The candidates no kept backup lists, and the first that one did.
@@ -417,9 +492,10 @@ pub fn without_needed(
     let kept = candidates
         .into_iter()
         .filter(|c| {
-            !(listed.contains(&timeline.link(c.position))
-                || listed.contains(&c.key)
-                || (c.spilled && listed.contains(&timeline.frame(&c.key))))
+            !keys_of(timeline, c)
+                .into_iter()
+                .flatten()
+                .any(|key| listed.contains(&key))
         })
         .collect();
     (kept, hit)
@@ -460,8 +536,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     // The cutoff, from the newest link's time and not the clock alone.
     let newest = match read_link(blobs, timeline, shipped, &mut spent).await? {
         Read::Found(link) => link,
-        Read::Missing => return stopped(Stopped::NothingShipped),
-        Read::Unreadable => {
+        Read::Missing | Read::Unreadable => {
             return stopped(Stopped::Unreadable {
                 position: Some(shipped),
             })
@@ -560,10 +635,12 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     if floor_at > cutoff {
         return stopped(Stopped::TimeWentBack { position: floor });
     }
-    if resume.start.is_some_and(|before| floor < before) {
+    let start = needed.links.first().copied().unwrap_or(floor);
+    // Less kept than an earlier plan kept: a higher floor may start lower, so
+    // it is the start that is compared.
+    if resume.start.is_some_and(|before| start < before) {
         return stopped(Stopped::LogKeptRaised);
     }
-    let start = needed.links.first().copied().unwrap_or(floor);
     let gap_after = walked
         .links
         .get(&start)
@@ -576,12 +653,13 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
         resume.start = Some(start);
         resume.after = None;
         resume.candidates.clear();
-        resume.bytes = 0;
+        resume.capped = false;
         resume.below = 0;
         resume.newest_below = None;
     }
     let mut complete = true;
     let mut gap_checked = false;
+    let mut vanished = false;
     'pages: loop {
         let cursor = resume.after.clone().unwrap_or_else(|| links.clone());
         spent.requests += 1;
@@ -602,14 +680,16 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 resume.after = Some(listed.key.clone());
                 continue;
             }
-            if spent.out(limits) {
+            if spent.out(limits) || resume.capped {
                 complete = false;
                 break 'pages;
             }
             let read = match read_link(blobs, timeline, position, &mut spent).await? {
                 Read::Found(link) => link,
                 Read::Missing => {
-                    // Gone since it was listed: not a candidate.
+                    // Gone since it was listed: not a candidate, and the
+                    // listing the gap is checked against is not whole.
+                    vanished = true;
                     resume.after = Some(listed.key.clone());
                     continue;
                 }
@@ -637,10 +717,10 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 if resume.candidates.len() >= limits.candidates {
                     // Counted as found, not as read: a run of checkpoints
                     // does not use it up.
+                    resume.capped = true;
                     complete = false;
                     break 'pages;
                 }
-                resume.bytes += header.size;
                 resume.candidates.push(Candidate {
                     position,
                     key: header.key.clone(),
@@ -660,7 +740,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
             resume.after = Some(last.key.clone());
         }
     }
-    let complete = complete && gap_checked;
+    let complete = complete && gap_checked && !vanished;
     if complete {
         // The same rule a restore holds the link at its start to, given the
         // one position it looks at: the newest listed below it.
@@ -689,6 +769,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
         complete,
         gap_checked: complete,
         files_checked: false,
+        capped: resume.capped,
         reads: spent.requests,
         kept: ask
             .backups
@@ -747,6 +828,10 @@ async fn verified(
     spent: &mut Spent,
 ) -> Result<(crate::restore_shipped::Down, crate::chain::Restorable)> {
     let walked = down(blobs, timeline, floor).await?;
+    // What `down` read: each link, and the frame of the checkpoint.
+    for link in walked.links.values() {
+        spent.link(link);
+    }
     let needed = restorable(timeline, floor, &walked)?;
     for position in &needed.links {
         let link = &walked.links[position];

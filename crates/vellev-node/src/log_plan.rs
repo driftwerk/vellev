@@ -30,6 +30,12 @@ use crate::{Inner, Node, NodeError, Result};
 
 /// How many partitions a look at the coordinator reads at a time.
 const PAGE: usize = 256;
+/// How many tenants one tick looks at to find one it plans: a tenant whose
+/// shipping is not as it should be is passed over, and not for a whole tick.
+const LOOKED_AT: usize = 32;
+/// How many tenants' resumes a node keeps, each of up to the cap of
+/// candidates: more are dropped, and begin again at their turn.
+const RESUMES_KEPT: usize = 64;
 
 /// What the plans found, as of the node's last ones.
 #[derive(Debug, Clone, PartialEq)]
@@ -99,7 +105,11 @@ impl Node {
     pub fn log_plan_report(&self) -> LogPlanReport {
         let state = self.0.log_plans.state.lock().expect("log plan state");
         let mut report = state.report.clone();
-        report.tenants = state.last.len() as u64;
+        report.tenants = state
+            .last
+            .values()
+            .filter(|last| last.stopped.is_none())
+            .count() as u64;
         report.candidate_links = state.last.values().map(|last| last.links).sum();
         report.candidate_frames = state.last.values().map(|last| last.frames).sum();
         report.candidate_bytes = state.last.values().map(|last| last.bytes).sum();
@@ -188,12 +198,33 @@ impl Inner {
     }
 
     async fn log_plan_next(&self) -> Result<bool> {
+        if self.settings.log_plan.is_none()
+            || !self.settings.shipping
+            || self.settings.backups.is_none()
+        {
+            return Ok(false);
+        }
+        {
+            // What is kept of a tenant this node no longer serves goes.
+            let mut state = self.log_plans.state.lock().expect("log plan state");
+            let served = |tenant: &TenantId| self.settings.served.serves(tenant);
+            state.resumes.retain(|tenant, _| served(tenant));
+            state.last.retain(|tenant, _| served(tenant));
+        }
+        for _ in 0..LOOKED_AT {
+            if self.log_plan_one().await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The next tenant in the rotation, planned if its shipping is as it
+    /// should be: whether it was.
+    async fn log_plan_one(&self) -> Result<bool> {
         let Some(floor) = self.settings.log_plan else {
             return Ok(false);
         };
-        if !self.settings.shipping || self.settings.backups.is_none() {
-            return Ok(false);
-        }
         let after = self
             .log_plans
             .state
@@ -230,7 +261,10 @@ impl Inner {
         };
         let keep = floor.max(self.restore_window(&tenant).await?);
         let records = self.backups()?.kept(&owner).await?;
-        let store = ReadOnly::new(self.settings.backups.clone().ok_or(NodeError::NoBackups)?);
+        let store = ReadOnly::bounded(
+            self.settings.backups.clone().ok_or(NodeError::NoBackups)?,
+            self.settings.request_bounds.store,
+        );
 
         let mut resume = {
             let mut state = self.log_plans.state.lock().expect("log plan state");
@@ -264,6 +298,11 @@ impl Inner {
         }
 
         let mut state = self.log_plans.state.lock().expect("log plan state");
+        if state.resumes.len() >= RESUMES_KEPT && !state.resumes.contains_key(&tenant) {
+            if let Some(dropped) = state.resumes.keys().next().cloned() {
+                state.resumes.remove(&dropped);
+            }
+        }
         state.resumes.insert(tenant.clone(), (timeline, resume));
         state.report.plans += 1;
         state.report.last_took = took;
@@ -279,6 +318,7 @@ impl Inner {
                 }
             }
             Outcome::Stopped(why) => {
+                state.report.last_reads = 0;
                 *state.report.stopped.entry(why.name()).or_default() += 1;
                 Last {
                     links: 0,

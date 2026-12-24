@@ -13506,6 +13506,30 @@ async fn settings_refuse_a_log_plan_that_cannot_work() {
 }
 
 #[tokio::test]
+async fn a_plan_that_finds_a_floor_is_reported_and_writes_nothing() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let day = Settings::new(NodeId::generate("node")).backup_every;
+    let node = planning_node(&cluster, backup.clone(), Some(day * 2));
+    let acme = written_acme(&node).await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    // Twenty days on, past the restore window, more is written and shipped:
+    // the first checkpoint is old enough to be the floor.
+    cluster
+        .clock
+        .advance(Duration::from_secs(20 * 24 * 60 * 60));
+    acme.write(vec![note(2, "owl", None)]).await.unwrap();
+    node.ship_due().await.unwrap();
+    let before = contents(&backup).await;
+    assert!(node.log_plan_next().await.unwrap());
+    let report = node.log_plan_report();
+    assert_eq!((report.tenants, report.complete), (1, 1), "{report:?}");
+    assert_eq!(report.stopped.values().sum::<u64>(), 0, "{report:?}");
+    assert_eq!(contents(&backup).await, before, "nothing was written");
+}
+
+#[tokio::test]
 async fn a_log_plan_reports_and_writes_and_claims_nothing() {
     let cluster = Cluster::new();
     let backup = Flaky::new();
