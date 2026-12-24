@@ -14,4 +14,4 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p vellev-node --lib what_is_let_in_counts
+      - run: cargo test --locked -p vellev-node --lib -- tenants_writing_at_once one_write_only
