@@ -323,6 +323,9 @@ impl Home {
 pub struct Places {
     free: Arc<Semaphore>,
     most: u32,
+    /// The one copy that leaves collections out under way: it holds its
+    /// partition's manifest from file to file, out of any place.
+    lean: Arc<Semaphore>,
 }
 
 impl Default for Places {
@@ -338,7 +341,16 @@ impl Places {
         Self {
             free: Arc::new(Semaphore::new(most as usize)),
             most,
+            lean: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    /// The turn to copy leaving collections out, asked for holding no
+    /// place. Whoever holds a place never asks for it, so its holder's wait
+    /// for places always ends.
+    async fn lean_turn(&self) -> SemaphorePermit<'_> {
+        let taken = self.lean.acquire().await;
+        taken.expect("the turn is never closed")
     }
 
     /// `count` places, or every one if there are fewer, in turn: those who
@@ -550,6 +562,8 @@ impl Backups {
         let prefix = &backup.home().files();
         let lacking: HashSet<String> = lacking(backup, prefix, present).into_iter().collect();
         let mut wanted = Vec::with_capacity(lacking.len());
+        // Held until the copies are made, if any is to be made lean.
+        let mut _turn = None;
         for taken in &backup.partitions {
             let missing: Vec<&String> = taken
                 .files
@@ -559,6 +573,11 @@ impl Backups {
             let lean = match missing.is_empty() || taken.left_out.is_empty() {
                 true => None,
                 false => {
+                    if _turn.is_none() {
+                        _turn = Some(self.places.lean_turn().await);
+                    }
+                    // Reading the manifest is reading a file whole too.
+                    let _places = self.places.take(u32::MAX).await;
                     let lean = Lean::new(primary.clone(), &taken.left_out, &taken.files);
                     Some(Arc::new(lean.await?))
                 }
@@ -570,7 +589,11 @@ impl Backups {
             async move {
                 let put = match &lean {
                     // Made whole in memory, from files read whole: one at a
-                    // time, in every place there is.
+                    // time, in every place there is. Waiting for them all, it
+                    // keeps those who ask after it waiting, but no longer than
+                    // the files and plans already under way take, and then
+                    // its own one file: one lean copy waits at a time on the
+                    // node, and its next file asks behind them.
                     Some(lean) => {
                         let _places = self.places.take(u32::MAX).await;
                         match lean.copy_of(lean::original(&kept)).await {
@@ -607,7 +630,7 @@ impl Backups {
     /// from its copy on local disk if there is one there, and from the store
     /// if not, or if that copy does not read as one whole frame. `false` if
     /// `primary` no longer has it. An index the store holds is copied as it
-    /// is: every load and restore passes over one that cannot be read, so a
+    /// is: a load or restore passes over an index it cannot read, so a
     /// damaged one does not stop a backup.
     async fn copy_file(
         &self,
@@ -623,6 +646,9 @@ impl Backups {
             match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
                 Err(error) if unread.load(Ordering::SeqCst) => {
                     tracing::warn!(key = kept, %error, "a cache entry could not be copied; reading the store");
+                    if matches!(error, StorageError::Corrupt { .. }) {
+                        primary.forget_damaged(kept).await;
+                    }
                 }
                 put => return put.map(|()| true),
             }

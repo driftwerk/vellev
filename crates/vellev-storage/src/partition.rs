@@ -629,6 +629,8 @@ impl Partition {
         committed: &Committed,
         choices: &Choices,
     ) -> Result<Contents> {
+        // With no coordinator, so that the walk back fetches one log at a
+        // time: given one, it would fetch a window of them and hold them all.
         let partition = Self::empty(key, blobs, committed.incarnation);
         // Of each log, only what says which collections there are: its rows
         // are not held while the walk goes on.

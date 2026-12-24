@@ -13356,3 +13356,65 @@ async fn how_long_a_pass_that_made_a_backup_took_is_told_for_ten_minutes_though_
         "{later:?}"
     );
 }
+
+/// A backup store that counts the writes of files under way at once.
+struct Crowded {
+    inner: ObjectBlobs,
+    now: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Blobs for Crowded {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !key.contains("/data/") {
+            return self.inner.put(key, bytes).await;
+        }
+        self.most
+            .fetch_max(self.now.fetch_add(1, SeqCst) + 1, SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.now.fetch_sub(1, SeqCst);
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// The places files are copied in are the node's: tenants backed up together
+/// share four, and do not have four each.
+#[tokio::test]
+async fn the_backups_of_every_tenant_copy_in_the_nodes_four_places() {
+    let cluster = Cluster::new();
+    let store = Arc::new(Crowded {
+        inner: ObjectBlobs::new(Arc::new(InMemory::new())),
+        now: Default::default(),
+        most: Default::default(),
+    });
+    let node = cluster.node_from(Settings {
+        backups: Some(store.clone()),
+        ..cluster.settings()
+    });
+    let tenants: Vec<_> = (0..8).map(|n| tenant(&format!("t{n}"))).collect();
+    for name in &tenants {
+        node.create_tenant(name).await.unwrap();
+        let held = node.tenant(name).await.unwrap();
+        held.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+            .await
+            .unwrap();
+        held.flush().await.unwrap();
+    }
+
+    let backups = tenants.iter().map(|name| node.back_up(name));
+    for made in futures::future::join_all(backups).await {
+        made.unwrap();
+    }
+    assert_eq!(store.most.load(std::sync::atomic::Ordering::SeqCst), 4);
+}

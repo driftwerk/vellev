@@ -2904,8 +2904,13 @@ async fn a_backup_copies_from_the_local_copy_and_not_from_a_damaged_one() {
     std::fs::write(dir.path().join(file), damaged).unwrap();
     let again = memory();
     let backups = Backups::new(again.clone());
+    assert!(dir.path().join(file).exists());
     let backup = backed_up(&backups, &cluster.blobs, &cluster).await.unwrap();
     assert!(live.most.load(Ordering::SeqCst) > 0, "the store is read");
+    assert!(
+        !dir.path().join(file).exists(),
+        "the damaged copy is dropped"
+    );
     let kept = format!("{}{file}", files(&owner(&cluster).await));
     assert_eq!(again.get(&kept).await.unwrap(), whole);
     assert_eq!(
@@ -3235,4 +3240,132 @@ async fn four_files_are_copied_at_once_by_every_backup_together_and_no_more() {
     one.unwrap();
     other.unwrap();
     assert_eq!(store.most.load(Ordering::SeqCst), 4);
+}
+
+/// A backup store that never answers a write of a file, and says it was
+/// asked.
+#[derive(Debug)]
+struct Stuck {
+    inner: Arc<dyn Blobs>,
+    reached: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Blobs for Stuck {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/data/") {
+            self.reached.notify_one();
+            std::future::pending::<()>().await;
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+fn stuck() -> Arc<Stuck> {
+    Arc::new(Stuck {
+        inner: memory(),
+        reached: tokio::sync::Notify::new(),
+    })
+}
+
+/// A cluster with a collection backups hold and one they leave out.
+async fn leaving_out() -> Cluster {
+    let cluster = Cluster::new().await;
+    let format = std::sync::atomic::AtomicU16::new(vellev_storage::format::FORMAT_VERSION);
+    let writer = cluster.writer().await.writing_format(Arc::new(format));
+    let mut code = schema("code");
+    code.backup = false;
+    let changes = vec![
+        create("notes"),
+        Mutation::CreateCollection(Box::new(code)),
+        upsert("notes", 1, 1),
+        upsert("code", 2, 2),
+    ];
+    writer.commit(changes).await.unwrap();
+    writer.flush().await.unwrap();
+    cluster
+}
+
+#[tokio::test]
+async fn a_copy_leaving_collections_out_takes_every_place() {
+    let lean = leaving_out().await;
+    let other = Cluster::new().await;
+    one_large(&other, 100).await;
+    let held = stuck();
+    let places = Places::default();
+    let first = Backups::new(held.clone()).copying_in(places.clone());
+    let mut copying = Box::pin(backed_up(&first, &lean.blobs, &lean));
+    tokio::select! {
+        done = &mut copying => panic!("its store never answers: {done:?}"),
+        () = held.reached.notified() => {}
+    }
+
+    let store = memory();
+    let second = Backups::new(store.clone()).copying_in(places);
+    let mut waiting = Box::pin(backed_up(&second, &other.blobs, &other));
+    tokio::select! {
+        biased;
+        done = &mut copying => panic!("its store never answers: {done:?}"),
+        done = &mut waiting => panic!("copied beside a lean copy: {done:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    drop(copying);
+    let done = tokio::time::timeout(Duration::from_secs(30), waiting).await;
+    done.expect("the places were given back").unwrap();
+}
+
+#[tokio::test]
+async fn a_lean_copy_reads_no_manifest_before_it_has_the_places() {
+    let lean = leaving_out().await;
+    let other = Cluster::new().await;
+    one_large(&other, 100).await;
+    let store = memory();
+    let backup = take(&Backups::new(store.clone()), &lean).await;
+    let under = files(&owner(&lean).await);
+    let lost = format!("{under}{}", backup.partitions[0].files[0]);
+    store.delete(&lost).await.unwrap();
+
+    let held = stuck();
+    let places = Places::default();
+    let holder = Backups::new(held.clone()).copying_in(places.clone());
+    let mut holding = Box::pin(backed_up(&holder, &other.blobs, &other));
+    tokio::select! {
+        done = &mut holding => panic!("its store never answers: {done:?}"),
+        () = held.reached.notified() => {}
+    }
+    // One place of four is held, and a lean copy waits for them all.
+    let live = Arc::new(Live::default());
+    let primary: Arc<dyn Blobs> = Arc::new(Weighed {
+        inner: lean.blobs.clone(),
+        live: live.clone(),
+    });
+    let backups = Backups::new(store).copying_in(places);
+    let claimed = Claimed(true);
+    let mut mending = Box::pin(backups.mended(&primary, &backup, &claimed));
+    tokio::select! {
+        biased;
+        done = &mut holding => panic!("its store never answers: {done:?}"),
+        done = &mut mending => panic!("mended beside a copy: {done:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    assert_eq!(
+        live.read_whole.lock().unwrap().len(),
+        0,
+        "nothing is read yet"
+    );
+    drop(holding);
+    let done = tokio::time::timeout(Duration::from_secs(30), mending).await;
+    assert!(done
+        .expect("the places were given back")
+        .unwrap()
+        .is_empty());
 }
