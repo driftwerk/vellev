@@ -297,6 +297,15 @@ fn flush_the_idle() {
     }
 }
 
+/// Start the thread that flushes idle pools, unless it has been.
+fn start_keeper(started: &Mutex<bool>, spawn: impl FnOnce() -> std::io::Result<()>) {
+    let mut started = started.lock().expect("keeper lock");
+    if !*started {
+        let _ = spawn();
+        *started = true;
+    }
+}
+
 /// Start the thread that flushes idle pools, once in the process's life.
 fn keep_the_pools() -> Result<(), String> {
     static KEEPER: OnceLock<Result<(), String>> = OnceLock::new();
@@ -612,7 +621,7 @@ fn counting() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{given, Account, Threads, FLUSHED};
+    use super::{given, start_keeper, Account, Threads, FLUSHED, FLUSHED_AFTER_IDLE};
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -682,6 +691,7 @@ mod tests {
         use rayon::prelude::*;
         // A size no other test asks for: these pools are this test's alone.
         let threads = Account::new().during(|| Threads::of_the_current_account(5));
+        let began = std::time::Instant::now();
         let on: Vec<std::thread::ThreadId> = threads.unwrap().run(|| {
             (0..rayon::current_num_threads())
                 .into_par_iter()
@@ -693,13 +703,37 @@ mod tests {
             let flushed = FLUSHED.lock().unwrap();
             on.iter().filter(|id| flushed.contains(id)).count()
         };
-        assert_eq!(flushed(), 0, "flushed as it was given back");
-        let given_back = std::time::Instant::now();
-        while flushed() < on.len() {
-            let waited = given_back.elapsed().as_secs();
-            assert!(waited < 30, "a thread kept its cache");
+        loop {
+            let now = flushed();
+            if now > 0 {
+                let sat = began.elapsed();
+                assert!(sat >= FLUSHED_AFTER_IDLE, "flushed after {sat:?}");
+            }
+            if now == on.len() {
+                break;
+            }
+            assert!(began.elapsed().as_secs() < 30, "a thread kept its cache");
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// A keeper that could not be started is tried again at the next load,
+    /// and no load fails for it.
+    #[test]
+    fn a_keeper_that_could_not_start_is_tried_again() {
+        let started = std::sync::Mutex::new(false);
+        let mut tries = 0;
+        start_keeper(&started, || {
+            tries += 1;
+            Err(std::io::Error::other("no thread"))
+        });
+        for _ in 0..2 {
+            start_keeper(&started, || {
+                tries += 1;
+                Ok(())
+            });
+        }
+        assert_eq!(tries, 2, "tried until it started, then no more");
     }
 
     /// A pool's threads do not grow with the decode slots past four, so the
