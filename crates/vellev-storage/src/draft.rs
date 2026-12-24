@@ -12,7 +12,7 @@ use vellev_index::filter::Predicate;
 use crate::catalog::Catalog;
 use crate::format::{CollectionId, Op, LEFT_OUT_FORMAT, UNSTORED_FORMAT};
 use crate::mutation::{Condition, Mutation, Outcome, DELETED_AT_MOST};
-use crate::state::{Live, State};
+use crate::state::{object_bytes, Live, State};
 use crate::{Capped, Over, Result, StorageError};
 
 type RowKey = (CollectionId, ObjectId);
@@ -148,6 +148,29 @@ impl<'a> Draft<'a> {
         self.pending.texts.extend(texts);
         self.pending.row_texts.extend(row_texts);
         Ok(outcomes)
+    }
+
+    /// About how many bytes the rows the ops write take in memory until
+    /// they are flushed, a code for each vector among them.
+    pub(crate) fn held_bytes(&self) -> usize {
+        let ops = self.pending.ops.iter();
+        ops.filter_map(|op| {
+            let Op::Upsert { collection, object } = op else {
+                return None;
+            };
+            let schema = self.pending.catalog.schema(*collection)?;
+            // One still to be given its vector is held with it.
+            let dimensions = object
+                .vector
+                .as_ref()
+                .map_or(schema.embedding.dimensions as usize, Vec::len);
+            let unmade = match object.vector {
+                Some(_) => 0,
+                None => dimensions * 4,
+            };
+            Some(object_bytes(object) + unmade + dimensions / 4)
+        })
+        .sum()
     }
 
     /// The ops to log, and the objects they leave still to be given a

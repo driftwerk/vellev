@@ -1411,7 +1411,9 @@ fn refusal(error: &vellev_client::Error) -> Option<Refusal> {
     };
     let large =
         matches!(error, vellev_client::Error::Status { status, .. } if status.as_u16() == 413);
-    if large || error.limit_max(Bounded::BodyBytes).is_some() {
+    // Or more than the node can hold at once, however short the request.
+    let held = error.code() == Some(Code::TooLarge);
+    if large || held || error.limit_max(Bounded::BodyBytes).is_some() {
         return Some(Refusal::TooLarge);
     }
     let message = match error {

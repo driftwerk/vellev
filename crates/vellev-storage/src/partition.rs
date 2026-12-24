@@ -459,15 +459,16 @@ impl Partition {
     /// to this state, written in `format`, with how each is embedded: for a
     /// node that only follows the partition, to see what a write would need.
     pub fn wanted(&self, mutations: &[Mutation], format: u16) -> Vec<(Embedding, String)> {
-        self.read(|state| {
-            let mut draft = Draft::new(state, format);
-            let _ = draft.batch(mutations.to_vec());
-            let (_, wanted) = draft.finish();
-            wanted
-                .into_iter()
-                .map(|wanted| (wanted.embedding, wanted.text))
-                .collect()
-        })
+        self.foreseen(mutations, format).0
+    }
+
+    /// [`State::foreseen`] of the partition as it is.
+    pub fn foreseen(
+        &self,
+        mutations: &[Mutation],
+        format: u16,
+    ) -> (Vec<(Embedding, String)>, usize) {
+        self.read(|state| state.foreseen(mutations, format))
     }
 
     pub fn key(&self) -> &PartitionKey {
@@ -2275,6 +2276,11 @@ impl Writer {
     /// while every other write waits.
     pub fn wanted(&self, mutations: &[Mutation]) -> Vec<(Embedding, String)> {
         self.partition.wanted(mutations, self.writes())
+    }
+
+    /// [`State::foreseen`] of a write made now.
+    pub fn foreseen(&self, mutations: &[Mutation]) -> (Vec<(Embedding, String)>, usize) {
+        self.partition.foreseen(mutations, self.writes())
     }
 
     /// As [`Self::commit_group`], using `made` for any vector the commit

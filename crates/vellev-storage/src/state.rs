@@ -6,7 +6,7 @@ use vellev_index::curve::{Curve, Source};
 
 use roaring::RoaringBitmap;
 use vellev_core::{
-    Collection, CollectionName, Distance, Object, ObjectId, RequestId, Value, Version,
+    Collection, CollectionName, Distance, Embedding, Object, ObjectId, RequestId, Value, Version,
 };
 use vellev_index::clustered::{ClusteredIndex, Unfit};
 use vellev_index::filter::{Filter, Predicate, RowIndex, RowValues};
@@ -20,6 +20,8 @@ use crate::answers::Answers;
 use crate::catalog::Catalog;
 use crate::column::{frame_bytes, Column, Gathering};
 use crate::coordinator::{Epoch, LogPosition};
+use crate::draft::Draft;
+use crate::format::FORMAT_VERSION;
 use crate::format::{
     Answer, CollectionId, LogSegment, Manifest, Op, Row, SegmentCurve, SegmentFile, SegmentIndex,
     SegmentMeta,
@@ -1565,6 +1567,11 @@ const ROW_BYTES: usize = 160 + 64;
 
 fn row_bytes(Row { object, .. }: &Row) -> usize {
     touch();
+    object_bytes(object)
+}
+
+/// As [`row_bytes`], of an object.
+pub(crate) fn object_bytes(object: &Object) -> usize {
     let properties: usize = object
         .properties
         .iter()
@@ -1579,30 +1586,6 @@ fn row_bytes(Row { object, .. }: &Row) -> usize {
         })
         .sum();
     ROW_BYTES + properties + object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
-}
-
-/// As [`row_bytes`] counts a row, of one as a caller gives it, with a code
-/// for its vector of `dimensions`.
-fn given_bytes(
-    properties: &serde_json::Map<String, serde_json::Value>,
-    dimensions: usize,
-) -> usize {
-    let properties: usize = properties
-        .iter()
-        .map(|(name, value)| name.len() + 80 + given_value_bytes(value))
-        .sum();
-    ROW_BYTES + properties + dimensions * 4 + dimensions / 4
-}
-
-fn given_value_bytes(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::String(text) => text.len() * 2,
-        serde_json::Value::Array(values) => values
-            .iter()
-            .map(|value| given_value_bytes(value) + 24)
-            .sum(),
-        _ => 0,
-    }
 }
 
 /// What the memtable's rows come to, added to as each is applied, dead or
@@ -2709,97 +2692,32 @@ impl State {
         self.catalog.get(name).map(|(_, schema)| schema)
     }
 
-    /// About the most bytes `mutations` will add to what is held until the
-    /// next flush (DW-1052), erring high: a row changed in part is written
-    /// again whole, and one with no vector of its own in a collection that
-    /// embeds is given one.
+    /// What [`Self::foreseen`] says `mutations` will add to what is held.
     pub fn bytes_to_be_held(&self, mutations: &[Mutation]) -> usize {
-        // Collections the batch declares, and rows it writes, which a later
-        // change of the same batch changes again.
-        let mut declared: HashMap<&CollectionName, usize> = HashMap::new();
-        let mut written: HashMap<(&CollectionName, ObjectId), usize> = HashMap::new();
-        let mut total = 0;
-        for mutation in mutations {
-            let dimensions = |name: &CollectionName| {
-                declared.get(name).copied().unwrap_or_else(|| {
-                    self.collection(name)
-                        .map_or(0, |schema| schema.embedding.dimensions as usize)
-                })
-            };
-            let (row, bytes) = match mutation {
-                Mutation::CreateCollection(schema) => {
-                    declared.insert(&schema.name, schema.embedding.dimensions as usize);
-                    continue;
-                }
-                Mutation::Upsert {
-                    collection,
-                    id,
-                    properties,
-                    vector,
-                    ..
-                }
-                | Mutation::Insert {
-                    collection,
-                    id,
-                    properties,
-                    vector,
-                } => {
-                    let dimensions = vector
-                        .as_ref()
-                        .map_or_else(|| dimensions(collection), Vec::len);
-                    ((collection, *id), given_bytes(properties, dimensions))
-                }
-                Mutation::Patch { collection, id, .. }
-                | Mutation::Increment { collection, id, .. }
-                | Mutation::Append { collection, id, .. } => {
-                    // The row as it is, and what the change puts in it.
-                    let row = (collection, *id);
-                    let was = written.get(&row).copied().unwrap_or_else(|| {
-                        let dimensions = dimensions(collection);
-                        let stored: usize = self.get(collection, *id).map_or(0, |live| {
-                            live.object
-                                .properties
-                                .iter()
-                                .map(|(name, value)| {
-                                    name.len()
-                                        + 80
-                                        + match value {
-                                            Value::Text(text) => text.len() * 2,
-                                            Value::TextArray(texts) => {
-                                                texts.iter().map(|text| text.len() * 2 + 24).sum()
-                                            }
-                                            _ => 0,
-                                        }
-                                })
-                                .sum()
-                        });
-                        ROW_BYTES + stored + dimensions * 4 + dimensions / 4
-                    });
-                    let added = match mutation {
-                        Mutation::Patch { properties, .. } => {
-                            given_bytes(properties, 0) - ROW_BYTES
-                        }
-                        Mutation::Append {
-                            property, values, ..
-                        } => {
-                            property.len()
-                                + 80
-                                + values
-                                    .iter()
-                                    .map(|value| value.len() * 2 + 24)
-                                    .sum::<usize>()
-                        }
-                        Mutation::Increment { property, .. } => property.len() + 80,
-                        _ => 0,
-                    };
-                    (row, was + added)
-                }
-                _ => continue,
-            };
-            written.insert(row, bytes);
-            total += bytes;
-        }
-        total
+        self.foreseen(mutations, FORMAT_VERSION).1
+    }
+
+    /// What `mutations`, written now in `format`, will want: the vectors
+    /// to be made, and about the most bytes they will add to what is held
+    /// until the next flush (DW-1052). Counted from the rows the commit
+    /// would hold, so a row changed in part is counted whole, once for each
+    /// change of it, one written again as it is not at all, and one with no
+    /// vector yet as if it had one.
+    pub fn foreseen(
+        &self,
+        mutations: &[Mutation],
+        format: u16,
+    ) -> (Vec<(Embedding, String)>, usize) {
+        let mut draft = Draft::new(self, format);
+        // One that cannot be made adds nothing: its commit refuses it.
+        let _ = draft.batch(mutations.to_vec());
+        let bytes = draft.held_bytes();
+        let (_, wanted) = draft.finish();
+        let wanted = wanted
+            .into_iter()
+            .map(|wanted| (wanted.embedding, wanted.text))
+            .collect();
+        (wanted, bytes)
     }
 
     pub fn get(&self, collection: &CollectionName, id: ObjectId) -> Option<Live<'_>> {
