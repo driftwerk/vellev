@@ -81,9 +81,21 @@ def start(image, **more):
        "-p", "127.0.0.1::8080", "-p", "127.0.0.1::9464",
        "-v", f"{CACHE}:/var/lib/vellev/cache", "-v", "dw1021-models:/var/lib/vellev/models",
        *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], image, "serve")
+
+    def why():
+        state = sh("docker", "inspect", "-f", "status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}", NODE, check=False)
+        log = subprocess.run(["docker", "logs", "--tail", "60", NODE], capture_output=True, text=True)
+        print(state, log.stdout, log.stderr, sep="\n", flush=True)
+
+    def running():
+        return sh("docker", "inspect", "-f", "{{.State.Running}}", NODE) == "true"
+    time.sleep(1)
+    if not running():
+        why()
+        raise SystemExit(f"the node stopped at once: {image}")
     port = int(sh("docker", "port", NODE, "8080").rsplit(":", 1)[1])
     began = time.time()
-    while time.time() - began < 120:
+    while time.time() - began < 120 and running():
         try:
             if ask(port, "GET", "/health/ready", raw=True)[0] == 200:
                 say(f"ready after {time.time() - began:.1f}s: {image}")
@@ -91,7 +103,7 @@ def start(image, **more):
         except OSError:
             pass
         time.sleep(0.5)
-    print(sh("docker", "logs", "--tail", "60", NODE, check=False))
+    why()
     raise SystemExit(f"not ready: {image}")
 
 

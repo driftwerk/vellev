@@ -1,4 +1,4 @@
-# Scratch: never merged. Main against 722d472c, a backup of a tenant with large files.
+# Scratch: never merged. Main against #305's head: backups of large files, of an unflushed backlog, and a wait behind four.
 name: DW-1123 measure
 on:
   push:
@@ -8,33 +8,42 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: Build main and 722d472c
+      - name: Build main and 3b68bd58
         run: |
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/main" "$(git merge-base origin/main HEAD)"
-          git worktree add --detach "$RUNNER_TEMP/fix" 722d472c
+          git worktree add --detach "$RUNNER_TEMP/fix" 3b68bd58b9d9af151afcadf5b41dd68a960383a5
           docker build -q -t vellev:main "$RUNNER_TEMP/main"
           docker build -q -t vellev:fix "$RUNNER_TEMP/fix"
           docker volume create dw1021-models
           docker run --rm -u 0 -v dw1021-models:/m --entrypoint chown vellev:fix 10001:10001 /m
+      - name: Both images start
+        run: |
+          cd measure
+          for image in main fix; do MEM=8192m python3 large.py "vellev:$image" ready; done
       - name: Run
         run: |
+          set +e
           set -uo pipefail
           cd measure
           missing=0
           for round in 1 2 3; do
-            for image in main fix; do
-              echo "== $image $round: $(nproc) cpus, load $(cut -d' ' -f1-3 /proc/loadavg), $(df -h --output=avail . | tail -1) free"
-              MEM=8192m python3 large.py "vellev:$image" > "$image-$round.log" 2>&1 || { missing=1; tail -30 "$image-$round.log"; }
-              grep -E "round|FIGURES|over 64" "$image-$round.log"
+            for case in large backlog queue; do
+              for image in main fix; do
+                out="$case-$image-$round.log"
+                echo "== $case $image $round: load $(cut -d' ' -f1-3 /proc/loadavg), $(df -h --output=avail . | tail -1) free"
+                arg=$case; [ "$case" = large ] && arg=
+                MEM=8192m python3 large.py "vellev:$image" $arg > "$out" 2>&1 || { missing=1; tail -40 "$out"; }
+                grep -E "FIGURES|over 64|naming a model" "$out" || true
+              done
             done
           done
-          [ "$(grep -h FIGURES ./*-[123].log | wc -l)" = 6 ] || missing=1
+          [ "$(grep -h ' FIGURES ' ./*-*-[123].log | wc -l)" = 18 ] || missing=1
           exit $missing
       - uses: actions/upload-artifact@v4
         if: always()

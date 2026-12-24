@@ -53,7 +53,7 @@ def main(image, backlog):
     run.OUT = f"{run.HERE}/large-{run.RUN}.txt"
     run.services()
     port = run.start(image, VELLEV_CACHE_MAX="64GiB", VELLEV_BACKUPS_SCHEDULED="false",
-                     VELLEV_MEMORY_MB="4096", VELLEV_MERGE_BUILD_BYTES="100000000", VELLEV_LOCAL_MODELS="0",
+                     VELLEV_MEMORY_MB="4096", VELLEV_MERGE_BUILD_BYTES="100000000", VELLEV_LOCAL_MODELS="1",
                      VELLEV_FLUSH_ROWS="200000" if backlog else "50000")
     mport = int(sh("docker", "port", run.NODE, "9464").rsplit(":", 1)[1])
     pid = int(sh("docker", "inspect", "-f", "{{.State.Pid}}", run.NODE))
@@ -62,6 +62,8 @@ def main(image, backlog):
         "name": "notes", "embedding": {"provider": "none", "model": "client", "dimensions": 768},
         "properties": [{"name": "text", "data_type": "text"}]})
     load(port, mport, *((1, 150_000, False) if backlog else (ROUNDS, ROUND, True)))
+    log = subprocess.run(["docker", "logs", run.NODE], capture_output=True, text=True)
+    run.say("log lines naming a model:", [line[:200] for line in (log.stdout + log.stderr).splitlines() if "model" in line.lower()][:5])
 
     searches, stop = [], threading.Event()
 
@@ -139,7 +141,7 @@ def queue(image):
     run.OUT = f"{run.HERE}/large-{run.RUN}.txt"
     run.services()
     port = run.start(image, VELLEV_CACHE_MAX="64GiB", VELLEV_BACKUPS_SCHEDULED="false",
-                     VELLEV_MEMORY_MB="4096", VELLEV_MERGE_BUILD_BYTES="100000000", VELLEV_LOCAL_MODELS="0")
+                     VELLEV_MEMORY_MB="4096", VELLEV_MERGE_BUILD_BYTES="100000000", VELLEV_LOCAL_MODELS="1")
     mport = int(sh("docker", "port", run.NODE, "9464").rsplit(":", 1)[1])
     bigs = ["big1", "big2", "big3", "big4"]
     for tenant in bigs + ["small", "alone"]:
@@ -177,9 +179,22 @@ def queue(image):
         raise SystemExit(f"only {len(still)} large backups under way")
 
 
+def ready(image):
+    """Only that the image starts, with the settings of both kinds of case."""
+    for flush_rows in ("50000", "200000"):
+        run.services()
+        run.start(image, VELLEV_CACHE_MAX="64GiB", VELLEV_BACKUPS_SCHEDULED="false", VELLEV_MEMORY_MB="4096",
+                  VELLEV_MERGE_BUILD_BYTES="100000000", VELLEV_LOCAL_MODELS="1", VELLEV_FLUSH_ROWS=flush_rows)
+        log = subprocess.run(["docker", "logs", run.NODE], capture_output=True, text=True)
+        print([line[:200] for line in (log.stdout + log.stderr).splitlines() if "model" in line.lower()], flush=True)
+        run.clean()
+
+
 if __name__ == "__main__":
     try:
-        if sys.argv[2:] == ["queue"]:
+        if sys.argv[2:] == ["ready"]:
+            ready(sys.argv[1])
+        elif sys.argv[2:] == ["queue"]:
             queue(sys.argv[1])
         else:
             main(sys.argv[1], sys.argv[2:] == ["backlog"])
