@@ -34,3 +34,4 @@ Nothing here creates a server, and nothing here may touch a production server, l
 - `install-reaper.sh` retries a call only when curl itself fails, not on a 5xx or 429 answer: such an answer is recorded as a refusal (the server is deleted by hand or the install re-run with the token sent again).
 - `DEST` is checked as `host:path` with no slash before the colon and not localhost, 127.x or this machine's name; other names for this machine (`[::1]`, `LOCALHOST`, `0.0.0.0`, an ssh alias) are not caught.
 - Load balancers are not checked either.
+- Other names for this machine as `DEST` (`[::1]`, `LOCALHOST`, `0.0.0.0`, an ssh alias that points here) are not caught: results sent there would die with the server. The owner must give a host that is not this server.

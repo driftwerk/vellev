@@ -60,7 +60,10 @@ else
   byhand=1
 fi
 
-created="$(date +%s)"
+# Until the API says when the server was made, count from boot (now minus
+# uptime): never later than the real creation, so a token sent late cannot move
+# the deadline later than the budget allows.
+created="$(awk -v now="$(date +%s)" '{ printf "%d", now - $1 }' "${UPTIME_FILE:-/proc/uptime}")"
 protected=no
 if [ -n "$id" ]; then
   if body="$(try "$curl_bin" -fsS --max-time 20 -H "$header" "$api/servers/$id")" \
@@ -83,7 +86,7 @@ print(int(t), "yes" if s.get("protection", {}).get("delete") else "no", net)
       problems+=("the server type costs EUR $net an hour before VAT, the budget was made for ${PRICE_EUR_HOUR:-0.7267}: set PRICE_EUR_HOUR and the hours again")
     fi
   else
-    problems+=("the token cannot read server $id (wrong project, no rights, or the API did not answer): the deadline counts from now, and the reaper's delete will fail too")
+    problems+=("the token cannot read server $id (wrong project, no rights, or the API did not answer): the deadline counts from boot, and the reaper's delete will fail too")
     byhand=1
   fi
   [ "$protected" = no ] || { problems+=("server $id is delete-protected: it could not delete itself"); byhand=1; }

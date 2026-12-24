@@ -53,6 +53,18 @@ fresh; echo '{"servers":[{"id":4242},{"id":7}]}' > "$API_DIR/servers.json"
 grep -q "other servers" "$tmp/out" || fail "install did not say why"
 grep -q "DELETE THIS SERVER BY HAND" "$tmp/out" && fail "a refusal that still deletes itself said to delete by hand"
 [ -s "$BENCH_DIR/deadline-epoch" ] || fail "a project with another server left the billing server with no deadline"
+# When the API read fails the deadline counts from BOOT (now minus uptime), not from install time: a token sent late must not move it later.
+echo 7200 > "$tmp/uptime"
+fresh; rm "$API_DIR/server.json"
+UPTIME_FILE="$tmp/uptime" "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1 && fail "an unreadable server was accepted"
+want=$(( $(date +%s) - 7200 ))
+got="$(cat "$BENCH_DIR/created-epoch")"
+[ "$(( got - want ))" -ge -5 ] && [ "$(( got - want ))" -le 5 ] || fail "the deadline was not counted from boot (created $got, boot $want)"
+fresh; echo 99 > "$API_DIR/metadata-down"
+UPTIME_FILE="$tmp/uptime" "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1 && fail "an install without an id was accepted"
+got="$(cat "$BENCH_DIR/created-epoch")"
+[ "$(( got - want ))" -ge -5 ] && [ "$(( got - want ))" -le 5 ] || fail "without an id the deadline was not counted from boot"
+rm -f "$API_DIR/metadata-down"
 # One blip of the API or the metadata service is survived.
 fresh; echo 1 > "$API_DIR/blips"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 || fail "one failed call stopped the install: $(cat "$tmp/out")"
