@@ -1,0 +1,25 @@
+# Scratch: never merged. A test that must fail on the code as it is, and what
+# admission costs with many tenants open.
+name: DW-1052 cost
+on:
+  push:
+    branches: [dw-1052-cost]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  cost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: The new test, which fails without its fix
+        run: cargo test --release --locked -p vellev-node --lib a_flush_asked_for_early
+      - name: What admission costs
+        if: always()
+        run: |
+          set -o pipefail
+          cargo test --release --locked -p vellev-node --test admission_cost -- --nocapture | tee cost.log
+          grep '^COST' cost.log >> "$GITHUB_STEP_SUMMARY"

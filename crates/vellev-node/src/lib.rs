@@ -4966,6 +4966,57 @@ mod tests {
         assert_eq!(restore.from_at.timestamp(), 1_760_000_000);
     }
 
+    /// A flush asked for early is due, however few its rows: the round's
+    /// clean up makes way for it, or holds the lock it needs while writes
+    /// wait for the room it is to make (DW-1052).
+    #[tokio::test]
+    async fn a_flush_asked_for_early_is_due_to_the_round_s_clean_up() {
+        let store = object_store::memory::InMemory::new();
+        let node = Node::new(
+            Arc::new(vellev_storage::coordinator::MemoryCoordinator::default()),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let id = TenantId::new("acme").unwrap();
+        node.create_tenant(&id).await.unwrap();
+        let tenant = node.tenant(&id).await.unwrap();
+        let notes = vellev_core::Collection {
+            name: CollectionName::new("notes").unwrap(),
+            properties: vec![],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "stand-in".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: vellev_core::Distance::Cosine,
+            bm25: Default::default(),
+            access_rule: None,
+            backup: true,
+        };
+        let row = Mutation::Upsert {
+            collection: notes.name.clone(),
+            id: vellev_core::ObjectId(uuid::Uuid::from_u128(1)),
+            properties: Default::default(),
+            vector: Some(vec![1.0; 2]),
+            only_if_version: None,
+        };
+        let create = Mutation::CreateCollection(Box::new(notes));
+        tenant.write(vec![create, row]).await.unwrap();
+
+        assert!(!tenant.work.flush_due(), "one row is no flush's worth");
+        // Nothing is awaited from the ask to the look, so on this one thread
+        // the flush task has not run.
+        tenant.work.press();
+        assert!(tenant.work.flush_due(), "the flush asked for is not due");
+    }
+
     #[tokio::test]
     async fn a_collection_whose_clients_supply_the_vectors_is_never_embedded_for() {
         let supplied = Embedding {
