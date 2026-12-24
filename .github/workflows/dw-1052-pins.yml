@@ -1,31 +1,28 @@
-# Scratch: never merged. #333's pinned answers, asked of main's parser.
-name: DW-1052 pins
+# Scratch: never merged. Instructions for small writes, main against #338.
+name: DW-1052 write instructions
 on:
   push:
     branches: [dw-1052-pins]
 permissions:
   contents: read
 jobs:
-  pins:
+  count:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: vellev
-          POSTGRES_PASSWORD: vellev
-          POSTGRES_DB: vellev
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U vellev"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 30
-    env:
-      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p vellev-storage --test embedding a_write_is_reckoned -- --nocapture
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update -q && sudo apt-get install -yq valgrind
+      - run: |
+          set -euo pipefail
+          cp crates/vellev-storage/tests/write_instructions.rs "$RUNNER_TEMP/w.rs"
+          for ref in 8c82fee1d1a8b4bd68b64c881e16f8962398acfc origin/dw-1052-large; do
+            git checkout -qf "$ref"
+            cp "$RUNNER_TEMP/w.rs" crates/vellev-storage/tests/write_instructions.rs
+            cargo test --release --locked -p vellev-storage --test write_instructions --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"
+            bin=$(sed -n 's/.*Executable .*(\(.*write_instructions-[0-9a-f]*\))/\1/p' "$RUNNER_TEMP/build.log")
+            for rounds in 0 200 200; do
+              ROUNDS=$rounds valgrind --tool=callgrind --callgrind-out-file=/dev/null "$bin" 2>&1 | sed -n "s/.*Collected : /INSTR $ref rounds=$rounds /p"
+            done
+          done
