@@ -2294,12 +2294,12 @@ async fn an_object_refused_as_a_collection_is_taken_up_and_shortened_is_replaced
     importing.assert_same().await;
 }
 
-#[tokio::test]
-async fn an_object_refused_though_the_ledger_has_its_time_is_tried_again_and_listed() {
-    let Some(importing) = Importing::new("VellevImportOtherVector", 0).await else {
-        return;
-    };
-    let (class, weaviate) = (importing.class, &importing.weaviate);
+/// Three notes imported with one named vector, the state then lost, and
+/// how to run that names another of the same size, whose replacement of
+/// the first note the node refuses. None has a later time in Weaviate.
+async fn another_vector_refused(class: &'static str) -> Option<(Importing, Options)> {
+    let importing = Importing::new(class, 0).await?;
+    let weaviate = &importing.weaviate;
     let mut schema = Weaviate::schema(class);
     let fields = schema.as_object_mut().unwrap();
     fields.remove("vectorizer");
@@ -2327,15 +2327,48 @@ async fn an_object_refused_though_the_ledger_has_its_time_is_tried_again_and_lis
     };
     importing.run_as(&of("a")).await.unwrap();
 
-    // With the state lost, another vector of the same size is named: the
-    // walk replaces every object, though none has a later time.
     std::fs::remove_file(&importing.options.state).unwrap();
     importing.front.refuse("oversized");
-    let report = importing.run_as(&of("b")).await.unwrap();
+    let other = of("b");
+    Some((importing, other))
+}
+
+#[tokio::test]
+async fn an_object_refused_though_the_ledger_has_its_time_is_tried_again_and_listed() {
+    let Some((importing, other)) = another_vector_refused("VellevImportOtherVector").await else {
+        return;
+    };
+    let class = importing.class;
+    // The walk replaces every object; a later run tries the refused one
+    // again, though the walk is done and the catch-up saved.
+    for changed in [2, 0] {
+        let report = importing.run_as(&other).await.unwrap();
+        let copied = &report.classes[class];
+        assert_eq!(copied.refused.keys().collect::<Vec<_>>(), [&uuid(0)]);
+        assert_eq!(copied.changed, changed);
+        assert!(copied.caught_up(), "{copied:?}");
+        assert_eq!(report.outcome(false), Outcome::Unsettled);
+    }
+}
+
+#[tokio::test]
+async fn an_object_refused_in_a_walk_whose_run_then_stopped_is_listed_by_the_next() {
+    let Some((importing, other)) = another_vector_refused("VellevImportStoppedRefused").await
+    else {
+        return;
+    };
+    let class = importing.class;
+    // Weaviate fails the catch-up, once the walk has saved its page.
+    let failed = StatusCode::BAD_REQUEST;
+    importing
+        .proxy
+        .answer(0, &strs(&importing.first()), failed, json!({}));
+    importing.run_as(&other).await.unwrap_err();
+    assert!(importing.proxy.spent());
+
+    let report = importing.run_as(&other).await.unwrap();
     let copied = &report.classes[class];
     assert_eq!(copied.refused.keys().collect::<Vec<_>>(), [&uuid(0)]);
-    assert_eq!(copied.changed, 2);
-    assert!(copied.caught_up(), "{copied:?}");
     assert_eq!(report.outcome(false), Outcome::Unsettled);
 }
 
