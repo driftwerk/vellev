@@ -142,10 +142,13 @@ impl Hold {
         counter.fetch_add(bytes, Ordering::SeqCst);
         let inode = inode_of(&file);
         if let Some(inode) = inode {
-            let mut held = HELD_INODES.lock().unwrap_or_else(|e| e.into_inner());
-            held.entry(inode)
-                .or_insert((bytes, 0, path.to_path_buf()))
-                .1 += 1;
+            // The process's, not the open's that happens to add to it.
+            crate::account::unbooked(|| {
+                let mut held = HELD_INODES.lock().unwrap_or_else(|e| e.into_inner());
+                held.entry(inode)
+                    .or_insert((bytes, 0, path.to_path_buf()))
+                    .1 += 1;
+            });
         }
         Self {
             _file: file,
@@ -164,13 +167,15 @@ impl Drop for Hold {
         let _ = self._file.unlock();
         self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
         if let Some(inode) = self.inode {
-            let mut held = HELD_INODES.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = held.get_mut(&inode) {
-                entry.1 -= 1;
-                if entry.1 == 0 {
-                    held.remove(&inode);
+            crate::account::unbooked(|| {
+                let mut held = HELD_INODES.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = held.get_mut(&inode) {
+                    entry.1 -= 1;
+                    if entry.1 == 0 {
+                        held.remove(&inode);
+                    }
                 }
-            }
+            });
         }
     }
 }
@@ -737,25 +742,25 @@ fn summed() -> std::sync::MutexGuard<'static, Summed> {
 
 /// Whether this process has summed `file` as it lies now.
 pub(crate) fn summed_before(file: &Seen) -> bool {
-    summed().holds(file)
+    crate::account::unbooked(|| summed().holds(file))
 }
 
 /// Remember that `file` was summed as it lies: it is another name of a
 /// file this process summed, and proved the same.
 pub(crate) fn remember_summed(file: Seen) {
-    summed().remember(file);
+    crate::account::unbooked(|| summed().remember(file));
 }
 
 /// Remember no longer that the file at `path` was summed: its copy is
 /// removed or replaced.
 pub(crate) fn forget_summed(path: &Path) {
-    summed().forget(path);
+    crate::account::unbooked(|| summed().forget(path));
 }
 
 /// As [`forget_summed`], for every file in the directory `dir` or below
 /// it.
 pub(crate) fn forget_summed_under(dir: &Path) {
-    summed().forget_under(dir);
+    crate::account::unbooked(|| summed().forget_under(dir));
 }
 
 /// A column read in place whose file has not been summed: nothing of it
@@ -787,7 +792,7 @@ impl Unsummed {
         given_up: impl Fn() -> bool,
     ) -> Result<Column> {
         let column = self.summed_unless(key, told, given_up)?;
-        summed().remember(file);
+        crate::account::unbooked(|| summed().remember(file));
         Ok(column)
     }
 

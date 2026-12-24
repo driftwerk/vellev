@@ -371,11 +371,13 @@ impl Budget {
 
     /// `path` was read here now.
     pub(crate) fn read(&self, path: &Path) {
-        let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
-        if reads.len() >= READS_KEPT && !reads.contains_key(path) {
-            reads.clear();
-        }
-        reads.insert(path.to_path_buf(), SystemTime::now());
+        crate::account::unbooked(|| {
+            let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+            if reads.len() >= READS_KEPT && !reads.contains_key(path) {
+                reads.clear();
+            }
+            reads.insert(path.to_path_buf(), SystemTime::now());
+        });
     }
 
     /// What the walk found is what the folder holds, but for the installs

@@ -14,8 +14,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use bytes::Bytes;
+use common::shapes::*;
 use common::*;
-use serde_json::{Map, Value as JsonValue};
+use serde_json::Map;
+use vellev_storage::backups::{Backups, Held, Owner, Places};
 
 /// The system allocator, counting what is held now and at most since the
 /// peak was last reset.
@@ -116,32 +119,6 @@ const NARROW: usize = 8;
 const WRITTEN_WITHIN: u64 = 600;
 const MERGED_WITHIN: u64 = 600;
 
-/// The most properties a row here holds besides those of `schema`.
-const WIDEST_SCHEMA: usize = 30;
-
-/// The name of the `of`th collection written to.
-fn docs(of: usize) -> CollectionName {
-    name(&format!("docs{of}"))
-}
-
-fn collection(of: usize, dimensions: usize) -> Mutation {
-    let mut schema = schema(&format!("docs{of}"));
-    schema.embedding.dimensions = dimensions as u32;
-    schema.properties.push(Property {
-        filterable: false,
-        ..Property::new("body", DataType::Text)
-    });
-    schema.properties.push(Property {
-        filterable: false,
-        ..Property::new("notes", DataType::Text).searchable()
-    });
-    for property in 0..WIDEST_SCHEMA {
-        let name = format!("p{property}");
-        schema.properties.push(Property::new(&name, DataType::Int));
-    }
-    Mutation::CreateCollection(Box::new(schema))
-}
-
 /// A writer on a store that is a local directory, as a node's cache is:
 /// nothing the store keeps is held in memory.
 async fn on_disk(dir: &std::path::Path) -> (Cluster, Writer) {
@@ -178,186 +155,6 @@ async fn cached_on_disk(
     });
     let writer = cluster.writer().await;
     (cluster, writer)
-}
-
-/// The text each row's title holds.
-#[derive(Debug, Clone, Copy)]
-enum Text {
-    /// "row" and its number.
-    Short,
-    /// 200 words, each found in this row alone: as code, paths and ids are.
-    Unique,
-    /// 200 words drawn from 50,000, the commoner far more often.
-    Wide,
-    /// 200 words drawn from 20.
-    Few,
-    /// 200 words drawn evenly from 50,000, each of a row's nearly always
-    /// different: as many tokens as text of its length can hold.
-    Even,
-    /// 100 words of 40 characters, each found in this row alone.
-    LongUnique,
-    /// About 120 words in about 690 bytes, about 60 of them different and
-    /// no stopwords, the rest of them stopwords: as the bench's passages
-    /// are.
-    Passage,
-    /// The rows from `from` up to `to` of the run, however its segments
-    /// fall, hold `words` words drawn evenly from 50,000, as a bulk import of
-    /// long documents does, or if `short`, of four letters drawn from 65,536,
-    /// whose tokens outweigh their text the more, and if `unfiltered`, in a
-    /// property searched on and not filtered on, so that tokens are most of
-    /// all such a row comes to; of the rest, one in two holds "row" and its
-    /// number and the other no text at all.
-    Block {
-        from: usize,
-        to: usize,
-        words: usize,
-        short: bool,
-        unfiltered: bool,
-    },
-    /// "row" and its number, and a body of 800 words, each found in this row
-    /// alone, in a property neither searched nor filtered on.
-    Bodied,
-    /// "row" and its number, and this many properties of a number found in
-    /// this row alone, each filtered on.
-    Properties(usize),
-    /// "row" and its number, and a text array of this many tags, each found
-    /// in this row alone and filtered on.
-    Tags(usize),
-}
-
-impl Text {
-    /// Row `n`'s title.
-    fn of(self, n: usize, random: &mut Random) -> String {
-        let words = |word: &mut dyn FnMut(usize) -> String| {
-            (0..200).map(word).collect::<Vec<_>>().join(" ")
-        };
-        match self {
-            Self::Short | Self::Bodied | Self::Properties(_) | Self::Tags(_) => {
-                format!("row {n}")
-            }
-            Self::Unique => words(&mut |at| format!("u{n}x{at}")),
-            Self::Wide => words(&mut |_| format!("w{}", Self::ranked(random))),
-            Self::Few => words(&mut |_| format!("f{}", (Self::drawn(random) * 20.0) as usize)),
-            Self::Even => words(&mut |_| format!("e{}", (Self::drawn(random) * 50_000.0) as usize)),
-            Self::LongUnique => (0..100)
-                .map(|at| format!("{:x>40}", format!("l{n}y{at}")))
-                .collect::<Vec<_>>()
-                .join(" "),
-            Self::Passage => {
-                const STOPWORDS: [&str; 8] = ["the", "of", "and", "in", "to", "a", "that", "it"];
-                (0..120)
-                    .map(|at| match at % 3 {
-                        0 => STOPWORDS[(Self::drawn(random) * 8.0) as usize].to_string(),
-                        _ => format!("pas{}", Self::ranked(random)),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }
-            Self::Block {
-                from,
-                to,
-                words,
-                short,
-                ..
-            } if (from..to).contains(&n) => (0..words)
-                .map(|_| match short {
-                    true => format!("{:04x}", (Self::drawn(random) * 65_536.0) as usize),
-                    false => format!("e{}", (Self::drawn(random) * 50_000.0) as usize),
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-            Self::Block { .. } if n.is_multiple_of(2) => String::new(),
-            Self::Block { .. } => format!("row {n}"),
-        }
-    }
-
-    /// The properties of the row at `place` of the run, numbered `n`.
-    fn properties(self, place: usize, n: usize, random: &mut Random) -> Map<String, JsonValue> {
-        let mut properties = json!({ "n": n }).as_object().unwrap().clone();
-        let title = self.of(place, random);
-        let in_notes = matches!(self, Self::Block { from, to, unfiltered: true, .. }
-            if (from..to).contains(&place));
-        if !title.is_empty() {
-            let name = if in_notes { "notes" } else { "title" };
-            properties.insert(name.to_string(), json!(title));
-        }
-        match self {
-            Self::Bodied => {
-                let words: Vec<String> = (0..800).map(|at| format!("b{n}x{at}")).collect();
-                properties.insert("body".to_string(), json!(words.join(" ")));
-            }
-            Self::Properties(many) => {
-                for property in 0..many {
-                    properties.insert(format!("p{property}"), json!(n * WIDEST_SCHEMA + property));
-                }
-            }
-            Self::Tags(many) => {
-                let tags: Vec<String> = (0..many).map(|at| format!("t{n}x{at}")).collect();
-                properties.insert("tags".to_string(), json!(tags));
-            }
-            _ => {}
-        }
-        properties
-    }
-
-    /// A draw from 0 up to 1.
-    fn drawn(random: &mut Random) -> f32 {
-        random.unit() + 0.5
-    }
-
-    /// A rank of 50,000: that to the power of a uniform draw, each rank
-    /// about as often as its inverse, as words are.
-    fn ranked(random: &mut Random) -> usize {
-        50_000f32.powf(Self::drawn(random)) as usize
-    }
-}
-
-/// Rows to commit.
-#[derive(Debug, Clone, Copy)]
-struct Writes {
-    /// How many rows, of how many dimensions.
-    rows: usize,
-    dimensions: usize,
-    /// The first row's number, which its id is made from.
-    first: usize,
-    /// The first row's place among all the rows the run holds.
-    place: usize,
-    text: Text,
-    /// If given, every fourth row rewrites the one this many rows before
-    /// it, which dies.
-    rewriting: Option<usize>,
-    /// How many collections the rows go to, each taking every so many rows.
-    collections: usize,
-}
-
-impl Writes {
-    /// The id of the row numbered `n`.
-    fn id(&self, n: usize) -> ObjectId {
-        let n = match self.rewriting {
-            Some(back) if n % 4 == 3 && n >= back => n - back,
-            _ => n,
-        };
-        ObjectId(uuid::Uuid::from_u128(n as u128))
-    }
-}
-
-/// Commit `writes`.
-async fn committed(writer: &Writer, random: &mut Random, writes: Writes) {
-    for batch in (0..writes.rows).step_by(500) {
-        let commit = (batch..(batch + 500).min(writes.rows))
-            .map(|at| {
-                let n = writes.first + at;
-                Mutation::Upsert {
-                    collection: docs(n % writes.collections),
-                    id: writes.id(n),
-                    properties: writes.text.properties(writes.place + at, n, random),
-                    vector: Some(random.vector(writes.dimensions)),
-                    only_if_version: None,
-                }
-            })
-            .collect();
-        writer.commit(commit).await.unwrap();
-    }
 }
 
 /// What a flush of `rows` rows of `dimensions` holds at its peak beyond
@@ -1590,4 +1387,188 @@ async fn a_flush_reckons_what_it_holds_at_its_peak_within_thirty_percent() {
             off * 100.0
         );
     }
+}
+
+/// A backup store that notes the most held when it is first written to: by
+/// then a backup has been planned, and nothing of it copied.
+#[derive(Debug)]
+struct Planned {
+    inner: Arc<dyn Blobs>,
+    peak: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Blobs for Planned {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        let peak = COUNTING.peak();
+        let _ = self
+            .peak
+            .compare_exchange(0, peak, Ordering::SeqCst, Ordering::SeqCst);
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+struct Holding;
+
+#[async_trait::async_trait]
+impl Held for Holding {
+    async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    fn still(&self) -> bool {
+        true
+    }
+}
+
+/// The most held planning a backup of `commits` commits of 1,000 rows of
+/// [`WIDE`] vectors each, none of them flushed.
+async fn planning(commits: usize) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, writer) = on_disk(dir.path()).await;
+    writer.commit(vec![collection(0, WIDE)]).await.unwrap();
+    for commit in 0..commits {
+        let rows = (0..1_000)
+            .map(|row| Mutation::Upsert {
+                collection: docs(0),
+                id: ObjectId(uuid::Uuid::from_u128((commit * 1_000 + row) as u128)),
+                properties: Map::new(),
+                vector: Some(vec![0.5; WIDE]),
+                only_if_version: None,
+            })
+            .collect();
+        writer.commit(rows).await.unwrap();
+    }
+    drop(writer);
+    let identity = cluster.coordinator.identity(&cluster.key.tenant).await;
+    let owner = Owner::new(
+        &cluster.key.tenant,
+        identity.unwrap().unwrap(),
+        cluster.coordinator.cluster().await.unwrap(),
+    );
+    let store = Arc::new(Planned {
+        inner: Arc::new(ObjectBlobs::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        ))),
+        peak: AtomicUsize::new(0),
+    });
+    let backups = Backups::new(store.clone());
+    let before = COUNTING.now();
+    COUNTING.reset_peak();
+    backups
+        .copy(
+            &cluster.blobs,
+            cluster.coordinator.as_ref(),
+            &owner,
+            std::slice::from_ref(&cluster.key),
+            &Holding,
+        )
+        .await
+        .unwrap()
+        .expect("a partition that committed is backed up");
+    store.peak.load(Ordering::SeqCst).saturating_sub(before)
+}
+
+#[tokio::test]
+async fn planning_a_backup_holds_the_rows_of_one_unflushed_commit_at_a_time() {
+    let _alone = ALONE.lock().await;
+    let fewer = planning(4).await;
+    let more = planning(12).await;
+    println!("held planning: {fewer} bytes of 4 commits, {more} of 12");
+    // Eight more commits are eight times 3 MiB of vectors and more.
+    assert!(
+        more < fewer + 4 * 1024 * 1024,
+        "planning holds more the more is unflushed: {fewer} then {more}"
+    );
+}
+
+/// A tenant's store that counts what is asked of it, and may never answer.
+#[derive(Debug)]
+struct Asking {
+    inner: Arc<dyn Blobs>,
+    answers: bool,
+    asked: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Blobs for Asking {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if !self.answers {
+            std::future::pending::<()>().await;
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn a_backup_being_planned_holds_a_place() {
+    let _alone = ALONE.lock().await;
+    let mut clusters = Vec::new();
+    for answers in [false, true] {
+        let cluster = Cluster::new().await;
+        let writer = cluster.writer().await;
+        writer.commit(vec![create("notes")]).await.unwrap();
+        let identity = cluster.coordinator.identity(&cluster.key.tenant).await;
+        let owner = Owner::new(
+            &cluster.key.tenant,
+            identity.unwrap().unwrap(),
+            cluster.coordinator.cluster().await.unwrap(),
+        );
+        let asking = Arc::new(Asking {
+            inner: cluster.blobs.clone(),
+            answers,
+            asked: AtomicUsize::new(0),
+        });
+        clusters.push((cluster, owner, asking));
+    }
+    let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let backups = Backups::new(store).copying_in(Places::new(1));
+    let copy = |at: usize| {
+        let (cluster, owner, asking) = &clusters[at];
+        let primary: Arc<dyn Blobs> = asking.clone();
+        let backups = &backups;
+        async move {
+            backups
+                .copy(
+                    &primary,
+                    cluster.coordinator.as_ref(),
+                    owner,
+                    std::slice::from_ref(&cluster.key),
+                    &Holding,
+                )
+                .await
+        }
+    };
+    let mut stuck = Box::pin(copy(0));
+    let mut waiting = Box::pin(copy(1));
+    tokio::select! {
+        biased;
+        done = &mut stuck => panic!("its store never answers: {done:?}"),
+        done = &mut waiting => panic!("planned beside another, with one place: {done:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    assert_eq!(clusters[1].2.asked.load(Ordering::SeqCst), 0);
+    drop(stuck);
+    let done = tokio::time::timeout(Duration::from_secs(30), waiting).await;
+    assert!(done.expect("the place was given back").unwrap().is_some());
 }

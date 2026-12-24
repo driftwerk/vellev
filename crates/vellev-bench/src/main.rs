@@ -37,6 +37,11 @@ struct Args {
     data: PathBuf,
     #[arg(long)]
     vellev_image: String,
+    /// The commit vellev's image is meant to be: the image is asked, and
+    /// nothing is measured unless it names this one. Needed to run vellev;
+    /// on GitHub it is the run's commit unless given.
+    #[arg(long, env = "GITHUB_SHA")]
+    vellev_commit: Option<String>,
     #[arg(long)]
     weaviate_image: String,
     #[arg(long)]
@@ -160,7 +165,8 @@ fn environment() -> Value {
         "docker": shell("docker version --format '{{json .Server}}'"),
         "runner_image": std::env::var("ImageVersion").ok(),
         "runner_os": std::env::var("ImageOS").ok(),
-        "commit": std::env::var("GITHUB_SHA").ok(),
+        // The harness's own run, not the image measured: see the image's.
+        "harness_commit": std::env::var("GITHUB_SHA").ok(),
         "run": std::env::var("GITHUB_RUN_ID").ok(),
         "client_cpus": shell("taskset -pc $$ 2>/dev/null"),
     })
@@ -500,7 +506,7 @@ async fn vellev(
             hybrid_reference: "the truth's exact top 100 as the vector leg, vellev's keyword search as the keyword leg, fused by vellev's own fusion (vellev_index::fusion::fuse) at alpha 0.75 with relative scores; fused in f32 from f64 cosines, so fused scores within about 1e-6 may swap at the 10th place",
             memory,
             opened,
-            image: json!({ "image": args.vellev_image, "digest": docker::digest(&args.vellev_image)?, "postgres": args.postgres_image, "postgres_digest": docker::digest(&args.postgres_image)? }),
+            image: json!({ "image": args.vellev_image, "commit": args.vellev_commit, "digest": docker::digest(&args.vellev_image)?, "postgres": args.postgres_image, "postgres_digest": docker::digest(&args.postgres_image)? }),
             extra: json!({ "postgres": "runs on the same CPUs as vellev, within the same memory (512 MiB of it), and its memory is counted with vellev's" }),
         })
     }
@@ -989,6 +995,13 @@ async fn main() -> Result<()> {
             || (!args.gate_only && args.only.as_deref().is_none_or(|only| only == "vellev")),
         "--stage-b is a measure of vellev's, in an ordinary run: not with --gate-only, and not with --only weaviate"
     );
+    // Before either engine is up or anything is loaded (DW-1094).
+    if args.only.as_deref() != Some("weaviate") {
+        let meant = args.vellev_commit.as_deref().ok_or_else(|| {
+            eyre::eyre!("--vellev-commit: say which commit {} is", args.vellev_image)
+        })?;
+        docker::built_from(&args.vellev_image, meant)?;
+    }
     if args.gate_only {
         return gate_only(
             &args,

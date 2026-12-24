@@ -1583,6 +1583,9 @@ Set `VELLEV_METRICS_LISTEN` (for example `0.0.0.0:9464`) and a node serves
 only the scraper reaches. It must not be `VELLEV_LISTEN`'s, and the API's
 port never serves metrics. Unset, no metrics are served.
 
+- `vellev_build_info{commit}`: always 1; the commit the node was built
+  from, as the image's build was told it (`--build-arg VELLEV_COMMIT`), or
+  `unknown`. `vellev commit` prints the same.
 - `vellev_request_seconds{route,method,status}`: each request to a keyed
   route, whole.
 - `vellev_stage_seconds{route,stage}`: the stages a request passes
