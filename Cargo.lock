@@ -4274,6 +4274,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "thiserror",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
  "tracing",

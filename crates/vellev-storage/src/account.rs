@@ -234,15 +234,20 @@ pub(crate) fn carried<T>(work: impl FnOnce() -> T + Send + 'static) -> impl FnOn
     }
 }
 
+/// How many threads a pool has at the most, so that the threads there can be
+/// grow with the decode slots and not with their square: with as many pools
+/// as slots and [`REPLAY_POOLS`] more, at most four times that.
+const THREADS_A_POOL: usize = 4;
+
 /// How many pools replays share, whatever the decode slots are.
 const REPLAY_POOLS: usize = 4;
 
 /// What a run is for, each with pools of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Work {
-    /// A segment's decode, under a decode slot: as many pools as a pool has
-    /// threads, which is as many as there are slots, so that no decode ever
-    /// waits here and the slots alone say who goes next.
+    /// A segment's decode, under a decode slot: as many pools as there are
+    /// slots, so that no decode ever waits here and the slots alone say who
+    /// goes next.
     Decode,
     /// A replay of logs, under no slot: [`REPLAY_POOLS`], which no decode
     /// waits behind.
@@ -278,7 +283,30 @@ pub(crate) struct Threads {
 }
 
 /// Give back to the arenas what this thread keeps cached of what it freed.
-fn flush_this_threads_cache() {}
+///
+/// An idle thread's cache is flushed by nothing else: jemalloc trims it as the
+/// thread allocates, and its background thread purges only the arenas. With
+/// every pool made and idle, the caches kept are tens of MiB at 3 slots and
+/// hundreds at 16, outside every account.
+fn flush_this_threads_cache() {
+    // SAFETY: `thread.tcache.flush` neither reads nor writes through any of
+    // the pointers, all null.
+    let failed = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"thread.tcache.flush".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    debug_assert_eq!(failed, 0, "tcache flush");
+    #[cfg(test)]
+    FLUSHED
+        .lock()
+        .expect("flushed lock")
+        .push(std::thread::current().id());
+}
 
 /// The threads that have flushed their cache.
 #[cfg(test)]
@@ -310,7 +338,7 @@ impl Drop for Lent {
 }
 
 impl Threads {
-    /// Of `size` threads a run: the decode slots there are.
+    /// For `size` decode slots: up to [`THREADS_A_POOL`] threads a run.
     pub(crate) fn of_the_current_account(size: usize) -> Result<Self, String> {
         let threads = Self {
             account: current(),
@@ -336,7 +364,7 @@ impl Threads {
 
     fn made(size: usize) -> Result<rayon::ThreadPool, String> {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(size)
+            .num_threads(size.min(THREADS_A_POOL))
             .thread_name(|_| "vellev-open".to_string())
             .build()
             .map_err(|error| error.to_string())
@@ -529,7 +557,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// However many loads run parallel work at once, the threads they run on
-    /// are those of as many pools as a pool has threads, and no more.
+    /// are those of as many pools as there are slots, and no more.
     #[test]
     fn loads_at_once_run_on_a_bounded_set_of_threads() {
         use rayon::prelude::*;
