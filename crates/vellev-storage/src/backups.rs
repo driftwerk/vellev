@@ -596,8 +596,10 @@ impl Backups {
             let copied = format!("{prefix}{kept}");
             async move {
                 let put = match &lean {
-                    // Made whole in memory, from files read whole: one at a
-                    // time, in every place there is. Waiting for them all, it
+                    // Made a piece at a time, from files read more than once
+                    // and a row decoded: one at a time, in every place there
+                    // is, as it holds more than a plain copy does. Waiting for
+                    // them all, it
                     // keeps those who ask after it waiting, but only until the
                     // files and plans that asked before it are done, and then
                     // its own one file: one lean file asks at a time on the
@@ -605,14 +607,8 @@ impl Backups {
                     Some(lean) => {
                         let _one = asking.lock().await;
                         let _places = self.places.take(u32::MAX).await;
-                        match lean.copy_of(lean::original(&kept)).await {
-                            Ok(bytes) => match still(held, &backup.tenant) {
-                                Ok(()) => self.store.put(&copied, bytes).await.map(|()| true),
-                                Err(unheld) => Err(unheld),
-                            },
-                            Err(StorageError::Missing { .. }) => Ok(false),
-                            Err(error) => Err(error),
-                        }
+                        self.copy_lean(lean, &kept, &copied, held, &backup.tenant)
+                            .await
                     }
                     None => {
                         let _place = self.places.take(1).await;
@@ -680,6 +676,32 @@ impl Backups {
         let unread = AtomicBool::new(false);
         let whole = !kept.ends_with(".index");
         let parts = checked(primary.parts(kept), kept, whole, &unread);
+        match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
+            Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),
+            put => put.map(|()| true),
+        }
+    }
+
+    /// Put under `copied` the copy `lean` makes of the file kept as `kept`,
+    /// a part at a time. `false` if the primary no longer has what it is made
+    /// from.
+    async fn copy_lean(
+        &self,
+        lean: &Lean,
+        kept: &str,
+        copied: &str,
+        held: &dyn Held,
+        tenant: &TenantId,
+    ) -> Result<bool> {
+        let parts = match lean.copy_of(lean::original(kept)).await {
+            Ok(parts) => parts,
+            Err(StorageError::Missing { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let unread = AtomicBool::new(false);
+        let parts = parts
+            .inspect_err(|_| unread.store(true, Ordering::SeqCst))
+            .boxed();
         match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
             Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),
             put => put.map(|()| true),
@@ -1313,7 +1335,7 @@ fn checked<'a>(
 
 /// The copy on local disk `local` of the file under `key`, a piece at a time.
 /// It is held open from the first, so a copy evicted meanwhile still reads.
-fn local_parts<'a>(local: Local, key: &'a str) -> BoxStream<'a, Result<Bytes>> {
+pub(crate) fn local_parts<'a>(local: Local, key: &'a str) -> BoxStream<'a, Result<Bytes>> {
     let reading = (local, None::<std::fs::File>);
     stream::try_unfold(reading, move |(local, file)| async move {
         let path = local.path.clone();
