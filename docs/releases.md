@@ -136,8 +136,9 @@ take, now stops the node starting**, as is an `sslmode` that is not one of
 Postgres's: a `/`, `?` or `#` in a user name or password must be
 percent-encoded. So does one the driver could never connect by, which a node
 used to retry for ever: a port, `hostaddr` or `statement-cache-capacity` that
-can't be read, port 0, percent-encoding that isn't UTF-8, a host written
-percent-encoded, or a list of hosts. The refusal names the part that is wrong.
+can't be read, port 0, percent-encoding that isn't UTF-8, a NUL character, an
+empty `user` or `host` parameter, a host written percent-encoded or outside
+ASCII, or a list of hosts. The refusal names the part that is wrong.
 Check the URL a node is given before it takes this release. A URL whose host is
 an IPv6 address in brackets now also connects over TLS; a `~/.pgpass` line for
 it is now matched by the address without the brackets (`\:\:1`, as libpq has
