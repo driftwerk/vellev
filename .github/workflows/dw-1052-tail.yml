@@ -1,9 +1,9 @@
 # Scratch: never merged. #299 at cb32598a against main: a burst of bulk writes in 2 GiB,
 # the production-sized load for an hour and a quiet end, and the burst.
-name: DW-1052 p99
+name: DW-1052 tail
 on:
   push:
-    branches: [dw-1052-p99]
+    branches: [dw-1052-tail]
 permissions:
   contents: read
 jobs:
@@ -13,7 +13,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - {name: head, ref: 3621255ce83ee87387ee90e4d86a09b9d92ae8e1}
+          - {name: head, ref: 8a64f1afe33b32c0b3d2f8696a214055f68a66aa}
           - {name: main, ref: 55d177eedbc038b664ad9e3910020636e6750a44}
     steps:
       # A runner to itself: two builds in one job share /src/target, and the second
@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         image: [head, main]
-        rows: [120000]
+        rows: [240000]
         time: [1, 2, 3]
     timeout-minutes: 300
     steps:
@@ -69,5 +69,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dw-1052-p99-${{ matrix.image }}-${{ matrix.time }}
+          name: dw-1052-tail-${{ matrix.image }}-${{ matrix.time }}
           path: measure/

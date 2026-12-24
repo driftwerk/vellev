@@ -102,6 +102,8 @@ stop = threading.Event()
 done = threading.Event()
 acked = {f"t{t}": [] for t in range(1, tenants + 1)}
 stats = {"refused": 0, "errors": 0, "searches": 0, "search_errors": 0, "embeds": 0, "latency": [], "search_latency": []}
+# Every write and search tried: (seconds since the load began, seconds it took, status).
+timed = {"write": [], "search": []}
 
 def writer(t):
     n = int(__import__("os").environ.get("OFFSET", "0"))
@@ -113,7 +115,9 @@ def writer(t):
         try:
             status, reply, headers = call("POST", f"/v1/tenants/t{t}/changes", body, named=named)
         except (OSError, http.client.HTTPException):
+            timed["write"].append((round(began - START, 3), round(time.time() - began, 4), 0))
             stats["errors"] += 1; time.sleep(0.5); continue
+        timed["write"].append((round(began - START, 3), round(time.time() - began, 4), status))
         if status == 200:
             acked[f"t{t}"].append((n, per_request)); n += per_request; named = None
             stats["latency"].append(time.time() - began)
@@ -134,6 +138,7 @@ def searcher():
         try:
             status, _, _ = call("POST", f"/v1/tenants/t{i % tenants + 1}/collections/docs/hybrid", body)
             stats["searches" if status == 200 else "search_errors"] += 1
+            timed["search"].append((round(began - START, 3), round(time.time() - began, 4), status))
             if status == 200: stats["search_latency"].append(time.time() - began)
         except (OSError, http.client.HTTPException):
             stats["search_errors"] += 1
@@ -154,10 +159,9 @@ def embedder():
 
 samples = []
 def sample():
-    began = time.time()
     keep = ("unflushed", "memory", "writes_", "flush_build", "resident", "hard_line", "merge", "segment", "cache", "segments", "allocator", "tenants", "shadow")
     while not done.is_set():
-        row = {"t": round(time.time() - began, 1)}
+        row = {"t": round(time.time() - START, 2)}
         try:
             with urllib.request.urlopen(METRICS + "/metrics", timeout=2) as r:
                 for line in r.read().decode().splitlines():
@@ -170,14 +174,20 @@ def sample():
         for line in got.stdout.splitlines():
             if line.split()[0] in ("anon", "file", "file_dirty", "file_mapped", "kernel"):
                 row["cg_" + line.split()[0]] = int(line.split()[1])
+        # CPU throttling and waits on the CPU and the disk, both running totals.
+        got = subprocess.run(["docker", "exec", CONTAINER, "sh", "-c", "cd /sys/fs/cgroup; cat cpu.stat; for f in cpu io memory; do sed -n \"s/^some .*total=/$f.pressure /p\" $f.pressure; done"], capture_output=True, text=True)
+        for line in got.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in ("usage_usec", "throttled_usec", "cpu.pressure", "io.pressure", "memory.pressure"):
+                row["cg_" + parts[0]] = int(parts[1])
         samples.append(row)
         if subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER], capture_output=True, text=True).stdout.strip() != "true":
             print("CONTAINER STOPPED at", row["t"]); stop.set(); done.set()
-        done.wait(1)
+        done.wait(0.5)
 
 threads = [threading.Thread(target=writer, args=(t,)) for t in range(1, tenants + 1)]
 threads += [threading.Thread(target=f) for f in (searcher, embedder, sample)]
-began = time.time()
+began = START = time.time()
 for th in threads: th.start()
 writers = threads[:tenants]
 while time.time() - began < SECONDS and not stop.is_set() and any(w.is_alive() for w in writers):
@@ -203,7 +213,7 @@ def pct(values, p):
     return round(values[int(p * (len(values) - 1))], 3) if values else None
 
 rows = sum(n for spans in acked.values() for _, n in spans)
-json.dump({"acked": acked, "samples": samples}, open(OUT, "w"))
+json.dump({"acked": acked, "samples": samples, "timed": timed, "began": START}, open(OUT, "w"))
 peak = max((s.get("cg_anon", 0) for s in samples), default=0) >> 20
 print(f"mode {mode} took {took:.0f}s rows {rows} ({rows / took:.0f}/s) peak_anon {peak}MiB "
       f"refused {stats['refused']} errors {stats['errors']} searches {stats['searches']} search_errors {stats['search_errors']} embeds {stats['embeds']} "
