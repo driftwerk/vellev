@@ -8,6 +8,9 @@
 //! to commit. Generations come from one sequence per coordinator, so a
 //! generation is never seen twice, even after a partition is removed and
 //! registered again.
+//!
+//! A database restored to an earlier time gives generations out again, so
+//! whatever takes a [`Lease`] matches its holder too.
 
 mod bounded;
 mod memory;
@@ -576,6 +579,21 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// Which cluster this is.
     async fn cluster(&self) -> Result<ClusterId>;
 
+    /// The database's mark and era, or `None` if the database has no mark:
+    /// it is from before there was one, which whoever asks takes as behind.
+    ///
+    /// The mark is a counter only [`Self::raise_mark`] and a renewal of the
+    /// era raise, each value of which the caller then puts in the primary
+    /// store (DW-997): a database whose mark is below the greatest there was
+    /// restored to an earlier time, or lost commits. A restore to a point
+    /// after the greatest mark put there is not told by it.
+    async fn mark(&self) -> Result<Option<(u64, Era)>>;
+
+    /// Raise the mark by one and return it with the era, if it is at or
+    /// above `at_least`, in one step. `None`, and nothing changed, if it is
+    /// below, or the database has no mark: the database is behind.
+    async fn raise_mark(&self, at_least: u64) -> Result<Option<(u64, Era)>>;
+
     /// Create the partition's row at a fresh generation, of its tenant's
     /// lineage, or of a new one if it is the tenant's first. Registering an
     /// existing partition changes nothing; one of a tenant whose files are
@@ -642,9 +660,10 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// partition not registered.
     async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>>;
 
-    /// Extend the lease. Succeeds while the generation is still current, even
-    /// after the lease expired, because the generation is the fence: an
-    /// expired lease nobody has taken over cannot have been written past.
+    /// Extend the lease. Succeeds while the generation is still current and
+    /// the holder's, even after the lease expired, because the generation is
+    /// the fence: an expired lease nobody has taken over cannot have been
+    /// written past.
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease>;
 
     /// Give the lease up early. A lease that is no longer current is left

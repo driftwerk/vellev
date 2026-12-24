@@ -1,21 +1,14 @@
-# Scratch: never merged. Reads the heap profiles of run 51663936828.
-name: DW-1052 heaps
+# Scratch: never merged. The cleaner test on main's code.
+name: DW-1052 cleaner red
 on:
   push:
     branches: [dw-1052-pins]
 permissions:
   contents: read
-  actions: read
 jobs:
-  read:
+  red:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          name: dw-1052-gap-heap
-          path: got
-          run-id: 51663936828
-          github-token: ${{ github.token }}
-      - run: python3 -I analyze.py got/heaps got/vellev.bin
+      - run: cargo test --locked -p vellev-storage --test flush_memory a_clean_does_not_hold -- --nocapture
