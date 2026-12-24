@@ -335,8 +335,9 @@ pub struct Config {
     /// About how many megabytes the tenants a node holds may take in
     /// memory together; past it the least recently used are let go. Where
     /// only what loading took puts the node over, tenants used of late or
-    /// last are kept, and it can stay over. Unbounded if unset. Vectors read in place from the cache directory
-    /// do not count, being the operating system's to page out.
+    /// last are kept, and it can stay over. Unbounded if unset. Vectors read
+    /// in place from the cache directory do not count, being the operating
+    /// system's to page out.
     #[arg(long, env = "VELLEV_MEMORY_MB")]
     pub memory_mb: Option<usize>,
     /// About how many megabytes of unflushed rows the node holds across its
