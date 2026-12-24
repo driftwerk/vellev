@@ -6,7 +6,7 @@ use common::*;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use vellev_storage::backups::{
-    Backup, Backups, Held, Owner, Retention, Tier, DELETED_AT_ONCE, RECORD_VERSION,
+    Backup, Backups, Held, Owner, Places, Retention, Tier, DELETED_AT_ONCE, RECORD_VERSION,
 };
 use vellev_storage::blobs::unanswered;
 use vellev_storage::coordinator::{ClusterId, Lineage, Restore};
@@ -99,6 +99,18 @@ async fn take(backups: &Backups, cluster: &Cluster) -> Backup {
     taken(backups, cluster)
         .await
         .expect("a partition that committed is backed up")
+}
+
+/// The parts of a file put together, for a store that is only ever asked to
+/// keep small ones.
+async fn gathered(
+    mut parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+) -> vellev_storage::Result<Bytes> {
+    let mut whole = Vec::new();
+    while let Some(part) = futures::TryStreamExt::try_next(&mut parts).await? {
+        whole.extend_from_slice(&part);
+    }
+    Ok(whole.into())
 }
 
 #[tokio::test]
@@ -446,6 +458,13 @@ struct Vanishing {
 
 #[async_trait]
 impl Blobs for Vanishing {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -494,6 +513,13 @@ struct Counted {
 
 #[async_trait]
 impl Blobs for Counted {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.put(key, bytes).await
@@ -902,6 +928,13 @@ struct LosingAsRead {
 
 #[async_trait]
 impl Blobs for LosingAsRead {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -1128,6 +1161,13 @@ struct Losing {
 
 #[async_trait]
 impl Blobs for Losing {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         if key.contains("/data/") && !self.lost.swap(true, Ordering::SeqCst) {
             return Ok(());
@@ -1451,6 +1491,13 @@ impl Listings {
 
 #[async_trait]
 impl Blobs for Listings {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -1505,6 +1552,13 @@ struct LandingUnsaid(Arc<dyn Blobs>);
 
 #[async_trait]
 impl Blobs for LandingUnsaid {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.0.put(key, bytes).await?;
         match key.ends_with(".backup.json") {
@@ -1550,6 +1604,13 @@ struct LosingAsFetched {
 
 #[async_trait]
 impl Blobs for LosingAsFetched {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -1659,6 +1720,13 @@ struct DeletingSlowly(Arc<dyn Blobs>);
 
 #[async_trait]
 impl Blobs for DeletingSlowly {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.0.put(key, bytes).await
     }
@@ -1754,6 +1822,13 @@ impl Asked {
 
 #[async_trait]
 impl Blobs for Asked {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.note("put", key);
         self.inner.put(key, bytes).await
@@ -2215,6 +2290,13 @@ struct GivingUp {
 
 #[async_trait]
 impl Blobs for GivingUp {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -2588,4 +2670,258 @@ async fn a_backup_holds_a_part_of_each_file_it_copies_however_large_the_file() {
             "{file} is copied byte for byte"
         );
     }
+}
+
+/// A tenant's store that gives each file `piece` bytes at a time, and after
+/// `whole` of them either fails, once, or gives nothing more ever.
+#[derive(Debug)]
+struct Cut {
+    inner: Arc<dyn Blobs>,
+    piece: usize,
+    whole: usize,
+    stalls: bool,
+    cut: AtomicBool,
+    reached: tokio::sync::Notify,
+}
+
+impl Cut {
+    fn new(inner: Arc<dyn Blobs>, piece: usize, whole: usize, stalls: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            piece,
+            whole,
+            stalls,
+            cut: AtomicBool::new(false),
+            reached: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Blobs for Cut {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
+        let read = async move {
+            let file = self.inner.get(key).await?;
+            let pieces = file.len().div_ceil(self.piece);
+            let given = stream::iter(0..pieces).then(move |at| {
+                let from = at * self.piece;
+                let part = file.slice(from..file.len().min(from + self.piece));
+                async move {
+                    if at == self.whole && !self.cut.swap(true, Ordering::SeqCst) {
+                        self.reached.notify_one();
+                        if self.stalls {
+                            std::future::pending::<()>().await;
+                        }
+                        return Err(unanswered(key, Duration::from_secs(1)));
+                    }
+                    Ok(part)
+                }
+            });
+            Ok::<_, vellev_storage::StorageError>(given)
+        };
+        stream::once(read).try_flatten().boxed()
+    }
+}
+
+/// One object of `bytes` bytes, in a segment of its own.
+async fn one_large(cluster: &Cluster, bytes: usize) {
+    let writer = written(cluster).await;
+    let large = Mutation::Upsert {
+        collection: name("notes"),
+        id: id(3),
+        properties: json!({ "title": "x".repeat(bytes), "n": 3 })
+            .as_object()
+            .unwrap()
+            .clone(),
+        vector: Some(vec![3.0, 0.5]),
+        only_if_version: None,
+    };
+    writer.commit(vec![large]).await.unwrap();
+    writer.flush().await.unwrap();
+}
+
+/// A backup of `cluster` out of `primary`, into `backups`.
+async fn backed_up(
+    backups: &Backups,
+    primary: &Arc<dyn Blobs>,
+    cluster: &Cluster,
+) -> vellev_storage::Result<Backup> {
+    let copied = backups
+        .copy(
+            primary,
+            cluster.coordinator.as_ref(),
+            &owner(cluster).await,
+            std::slice::from_ref(&cluster.key),
+            &Claimed(true),
+        )
+        .await?
+        .expect("a partition that committed is backed up");
+    backups.complete(copied, &Claimed(true)).await
+}
+
+async fn assert_copied_whole(store: &Arc<dyn Blobs>, cluster: &Cluster, backup: &Backup) {
+    let under = files(&owner(cluster).await);
+    for file in backup.partitions[0].files.iter() {
+        assert_eq!(
+            store.get(&format!("{under}{file}")).await.unwrap(),
+            cluster.blobs.get(file).await.unwrap(),
+            "{file} is copied byte for byte"
+        );
+    }
+}
+
+/// A node killed with a file part way up: nothing is under the file's key
+/// but what is whole, there is no backup, and the next one finishes it.
+async fn killed_part_way(store: Arc<dyn Blobs>, bytes: usize, piece: usize, whole: usize) {
+    let cluster = Cluster::new().await;
+    one_large(&cluster, bytes).await;
+    let backups = Backups::new(store.clone());
+    let cut = Cut::new(cluster.blobs.clone(), piece, whole, true);
+    let primary: Arc<dyn Blobs> = cut.clone();
+    let mut copying = Box::pin(backed_up(&backups, &primary, &cluster));
+    tokio::select! {
+        done = &mut copying => panic!("it never stopped part way: {done:?}"),
+        () = cut.reached.notified() => {}
+    }
+    // As a kill leaves it: nothing of it runs again, to abort or tidy.
+    std::mem::forget(copying);
+
+    let owner = owner(&cluster).await;
+    let after = Backups::new(store.clone());
+    assert_eq!(after.list(&owner).await.unwrap(), []);
+    for key in keys(&store, &files(&owner)).await {
+        let file = key.strip_prefix(&files(&owner)).unwrap();
+        assert_eq!(
+            store.get(&key).await.unwrap(),
+            cluster.blobs.get(file).await.unwrap(),
+            "{file} is there, so it is whole"
+        );
+    }
+    let backup = backed_up(&after, &cluster.blobs, &cluster).await.unwrap();
+    assert_eq!(after.list(&owner).await.unwrap(), [backup.clone()]);
+    assert_copied_whole(&store, &cluster, &backup).await;
+}
+
+fn in_parts_of(part_bytes: usize, store: ObjectBlobs) -> Arc<dyn Blobs> {
+    Arc::new(store.transferring(Transfers {
+        part_bytes,
+        ..Transfers::default()
+    }))
+}
+
+#[tokio::test]
+async fn a_backup_killed_part_way_into_a_multipart_upload_is_not_one_and_is_finished() {
+    let store = in_parts_of(256, ObjectBlobs::new(Arc::new(InMemory::new())));
+    killed_part_way(store, 4_000, 64, 8).await;
+}
+
+#[tokio::test]
+async fn a_backup_killed_part_way_on_local_disk_is_not_one_and_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let store = in_parts_of(256, ObjectBlobs::on_disk(Arc::new(local), dir.path()));
+    killed_part_way(store, 4_000, 64, 8).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VELLEV_TEST_S3_ENDPOINT and VELLEV_TEST_S3_BUCKET"]
+async fn a_backup_killed_part_way_on_s3_is_not_one_and_is_finished() {
+    let from = |name: &str| std::env::var(name).expect(name);
+    let s3 = object_store::aws::AmazonS3Builder::new()
+        .with_endpoint(from("VELLEV_TEST_S3_ENDPOINT"))
+        .with_allow_http(true)
+        .with_bucket_name(from("VELLEV_TEST_S3_BUCKET"))
+        .with_region("us-east-1")
+        .with_access_key_id("made-up")
+        .with_secret_access_key("made-up")
+        .build()
+        .unwrap();
+    // S3 takes no part under 5 MiB but the last.
+    let part = 5 * 1024 * 1024;
+    let store = in_parts_of(part, ObjectBlobs::new(Arc::new(s3)));
+    killed_part_way(store, 12 * 1024 * 1024, 1024 * 1024, 7).await;
+}
+
+#[tokio::test]
+async fn a_copy_that_fails_gives_its_place_back() {
+    let cluster = Cluster::new().await;
+    one_large(&cluster, 4_000).await;
+    let other = Cluster::new().await;
+    one_large(&other, 4_000).await;
+    let store = memory();
+    let places = Places::new(1);
+    let backups = Backups::new(store.clone()).copying_in(places);
+    let failing: Arc<dyn Blobs> = Cut::new(cluster.blobs.clone(), 64, 8, false);
+    backed_up(&backups, &failing, &cluster)
+        .await
+        .expect_err("a file that stops coming fails the backup");
+
+    let both = async {
+        tokio::join!(
+            backed_up(&backups, &cluster.blobs, &cluster),
+            backed_up(&backups, &other.blobs, &other),
+        )
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .expect("the one place is given back and taken in turn");
+    assert_copied_whole(&store, &cluster, &first.unwrap()).await;
+    assert_copied_whole(&store, &other, &second.unwrap()).await;
+}
+
+/// A cluster whose store keeps copies under `dir`, and what is read of the
+/// store beneath them.
+async fn caching(dir: &std::path::Path) -> (Cluster, Arc<Live>) {
+    let mut cluster = Cluster::new().await;
+    let live = Arc::new(Live::default());
+    let beneath = Arc::new(Weighed {
+        inner: cluster.blobs.clone(),
+        live: live.clone(),
+    });
+    cluster.blobs = Arc::new(CachedBlobs::open(beneath, dir).await);
+    (cluster, live)
+}
+
+#[tokio::test]
+async fn a_backup_copies_from_the_local_copy_and_not_from_a_damaged_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, live) = caching(dir.path()).await;
+    one_large(&cluster, 4_000).await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = backed_up(&backups, &cluster.blobs, &cluster).await.unwrap();
+    assert_eq!(live.most.load(Ordering::SeqCst), 0, "the store is not read");
+    assert_copied_whole(&store, &cluster, &backup).await;
+
+    let file = backup.partitions[0]
+        .files
+        .iter()
+        .find(|file| file.ends_with(".segment"))
+        .expect("a segment");
+    let whole = cluster.blobs.get(file).await.unwrap();
+    let mut damaged = std::fs::read(dir.path().join(file)).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(dir.path().join(file), damaged).unwrap();
+    let again = memory();
+    let backups = Backups::new(again.clone());
+    let backup = backed_up(&backups, &cluster.blobs, &cluster).await.unwrap();
+    assert!(live.most.load(Ordering::SeqCst) > 0, "the store is read");
+    let kept = format!("{}{file}", files(&owner(&cluster).await));
+    assert_eq!(again.get(&kept).await.unwrap(), whole);
+    assert_eq!(
+        backup.partitions[0].files.len(),
+        keys(&again, &files(&owner(&cluster).await)).await.len()
+    );
 }

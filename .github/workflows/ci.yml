@@ -266,6 +266,8 @@ jobs:
             --ignored --nocapture | tee cluster.log
           # Both ran: neither left out by its ignore.
           [ "$(grep -c 'test result: ok. 1 passed' cluster.log)" = 2 ]
+      - name: A backup killed part way, on S3
+        run: cargo test --locked -p vellev-storage --test backups on_s3 -- --ignored
 
   # The benchmark fixture's tools, on tiny hand-made data.
   fixture-scripts:

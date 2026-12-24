@@ -91,6 +91,13 @@ impl Metered {
 
 #[async_trait]
 impl Blobs for Metered {
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.put(key, gathered(parts).await?).await
+    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.calls.lock().unwrap().puts += 1;
         self.slow(1).await;
@@ -187,6 +194,18 @@ async fn seeded(
             .await
             .unwrap();
     }
+}
+
+/// The parts of a file put together, for a store that is only ever asked to
+/// keep small ones.
+async fn gathered(
+    mut parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+) -> vellev_storage::Result<Bytes> {
+    let mut whole = Vec::new();
+    while let Some(part) = futures::TryStreamExt::try_next(&mut parts).await? {
+        whole.extend_from_slice(&part);
+    }
+    Ok(whole.into())
 }
 
 #[tokio::test]

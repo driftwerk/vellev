@@ -915,7 +915,8 @@ impl Inner {
         let within = self.settings.request_bounds.store;
         let inner = self.settings.backups.clone().ok_or(NodeError::NoBackups)?;
         let store = through(Arc::new(Within::new(inner, within)));
-        Ok(Backups::new(store).timed_by(self.settings.clock.clone()))
+        let backups = Backups::new(store).timed_by(self.settings.clock.clone());
+        Ok(backups.copying_in(self.copying.clone()))
     }
 
     /// Which tenant `tenant` is now, and as the backups this cluster takes
