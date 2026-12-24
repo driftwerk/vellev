@@ -6,7 +6,7 @@ body, its vectors with it).
 """
 import base64, json, random, struct, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
 
-BASE, METRICS, EMBED, CONTAINER, KIND, IMAGE = sys.argv[1:7]
+BASE, METRICS, EMBED, CONTAINER, KIND, IMAGE, STORE = sys.argv[1:8]
 TENANTS, OUTAGE = 20, 300
 rng = random.Random(1)
 WORDS = [f"w{i}" for i in range(20000)]
@@ -62,13 +62,29 @@ def cgroup(name):
 
 peak_anon = 0
 done = threading.Event()
+def state():
+    return subprocess.run(["docker", "inspect", "-f", "oomkilled={{.State.OOMKilled}} running={{.State.Running}} restarts={{.RestartCount}}", CONTAINER], capture_output=True, text=True).stdout.strip()
+
+timeline = []
+died = threading.Event()
 def sample():
     global peak_anon
+    began, shown = time.time(), 0.0
     while not done.is_set():
+        anon = 0
         for line in cgroup("memory.stat").splitlines():
-            key, value = line.split()
-            if key == "anon":
-                peak_anon = max(peak_anon, int(value))
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "anon":
+                anon = int(parts[1])
+        peak_anon = max(peak_anon, anon)
+        if anon:
+            timeline.append((round(time.time() - began, 1), anon >> 20, gauges()))
+        if "running=false" in state():
+            died.set()
+            print(f"NODE DIED {state()} after {time.time() - began:.0f}s of load; the last samples (s, anon MiB, gauges):", flush=True)
+            for row in timeline[-12:]:
+                print("sample", row, flush=True)
+            return
         done.wait(0.2)
 
 names = [f"t{t}" for t in range(TENANTS)]
@@ -96,9 +112,10 @@ for name in names:
 dirs = [d for d in inside("find /data/store -type d -name log").split() if d.split("/")[3] in names]
 assert len(dirs) == TENANTS, dirs
 blocks = [d.rsplit("/", 1)[0] + "/segment" for d in dirs]
-inside("; ".join(f"test ! -e {b} && touch {b}" for b in blocks))
+if STORE == "refusing":
+    inside("; ".join(f"test ! -e {b} && touch {b}" for b in blocks))
 
-threading.Thread(target=sample).start()
+threading.Thread(target=sample, daemon=True).start()
 # The largest write the node accepts.
 while True:
     status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(1000, count, pool))
@@ -118,7 +135,7 @@ def writer(t):
     name, first = names[t], 100_000
     body, named = changes(first, count, pool), str(uuid.uuid4())
     start.wait()
-    while time.time() < until:
+    while time.time() < until and not died.is_set():
         began = time.time()
         status, _ = call("POST", f"/v1/tenants/{name}/changes", body, named=named)
         with lock:
@@ -134,7 +151,7 @@ def writer(t):
 def reader():
     global slowest_read
     i = 0
-    while time.time() < until:
+    while time.time() < until and not died.is_set():
         began = time.time()
         ask = json.dumps({"limit": 5}).encode()
         status, _ = call("POST", f"/v1/tenants/{names[i % TENANTS]}/collections/docs/list", ask, 60)
@@ -143,16 +160,27 @@ def reader():
         i += 1
         time.sleep(0.5)
 
-threads = [threading.Thread(target=writer, args=(t,)) for t in range(TENANTS)] + [threading.Thread(target=reader)]
+threads = [threading.Thread(target=writer, args=(t,), daemon=True) for t in range(TENANTS)] + [threading.Thread(target=reader, daemon=True)]
 for th in threads: th.start()
-while time.time() < until:
-    time.sleep(30)
+while time.time() < until and not died.is_set():
+    died.wait(30)
     print(f"outage: anon peak {peak_anon >> 20}MiB writes {statuses} {gauges()}", flush=True)
 for th in threads: th.join()
 during = peak_anon
-print(f"segment blocks still plain files: {inside('; '.join(f'test -f {b} && echo y' for b in blocks)).split().count('y')}/{TENANTS}")
+if STORE == "refusing":
+    print(f"segment blocks still plain files: {inside('; '.join(f'test -f {b} && echo y' for b in blocks)).split().count('y')}/{TENANTS}")
 
-inside("; ".join(f"rm {b}" for b in blocks))
+if STORE == "refusing":
+    inside("; ".join(f"rm {b}" for b in blocks))
+killed = state()
+if died.is_set():
+    # Started again for the rows it had acknowledged, after its leases run out.
+    time.sleep(35)
+    subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+    for _ in range(600):
+        if call("GET", "/health/ready", timeout=5)[0] == 200:
+            break
+        time.sleep(0.5)
 restored = time.time()
 taken = {}
 next_first = 5_000_000
@@ -188,13 +216,13 @@ def missing():
         lost += len({ident(n) for first, c in acked[name] for n in range(first, first + c)} - seen)
     return lost
 
-running = subprocess.run(["docker", "inspect", "-f", "oomkilled={{.State.OOMKilled}} running={{.State.Running}} restarts={{.RestartCount}}", CONTAINER], capture_output=True, text=True).stdout.strip()
+running = killed
 peak = int(cgroup("memory.peak") or 0)
 lost = missing()
-print(f"OUTAGE kind={KIND} rows_per_write={count} writes={statuses} slowest_write={slowest:.0f}s reads={reads} slowest_read={slowest_read:.1f}s")
-print(f"OUTAGE kind={KIND} acked_rows={sum(c for spans in acked.values() for _, c in spans)} missing={lost} "
+print(f"OUTAGE store={STORE} kind={KIND} rows_per_write={count} writes={statuses} slowest_write={slowest:.0f}s reads={reads} slowest_read={slowest_read:.1f}s")
+print(f"OUTAGE store={STORE} kind={KIND} acked_rows={sum(c for spans in acked.values() for _, c in spans)} missing={lost} "
       f"peak_anon_in_outage={during >> 20}MiB peak_anon={peak_anon >> 20}MiB memory_peak={peak >> 20}MiB spare={2048 - (peak >> 20)}MiB {running}")
-print(f"OUTAGE kind={KIND} after_restore: tenants_taking_writes={len(taken)}/{TENANTS} last_after={max(taken.values(), default=-1):.0f}s segment_files={segments} {after}")
+print(f"OUTAGE store={STORE} kind={KIND} after_restore: tenants_taking_writes={len(taken)}/{TENANTS} last_after={max(taken.values(), default=-1):.0f}s segment_files={segments} {after}")
 ok = (lost == 0 and len(taken) == TENANTS and "oomkilled=false running=true restarts=0" == running and int(segments) > 0
-      and 0 not in statuses and set(reads) == {200})
-print("OUTAGE", "PASS" if ok else "LOOK", f"kind={KIND}")
+      and not died.is_set() and 0 not in statuses and set(reads) == {200})
+print("OUTAGE", "PASS" if ok else "LOOK", f"store={STORE} kind={KIND}")

@@ -14,6 +14,7 @@ jobs:
       matrix:
         include:
           - {name: head, ref: 3621255ce83ee87387ee90e4d86a09b9d92ae8e1}
+          - {name: main, ref: 55d177eedbc038b664ad9e3910020636e6750a44}
     steps:
       # A runner to itself: two builds in one job share /src/target, and the second
       # can come out as the first (DW-1094).
@@ -36,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [outage]
+        image: [head, main]
     timeout-minutes: 300
     steps:
       - name: Room on the disk
@@ -44,9 +45,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: image-head
+          name: image-${{ matrix.image }}
           path: images
-      - run: docker load -q -i images/head.tar.gz && rm -rf images
+      - run: docker load -q -i images/${{ matrix.image }}.tar.gz && rm -rf images
       - name: Node's neighbours
         run: |
           set -euo pipefail
@@ -56,9 +57,10 @@ jobs:
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
       - name: Every flush refused while twenty tenants write
-        run: measure/outage.sh vellev:head
+        timeout-minutes: 45
+        run: measure/outage.sh vellev:${{ matrix.image }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dw-1052-final-${{ matrix.run }}
+          name: dw-1052-outage-${{ matrix.image }}
           path: measure/
