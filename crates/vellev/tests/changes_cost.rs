@@ -1,0 +1,117 @@
+//! What reading a changes request holds in memory at its highest, for each
+//! byte of its body (DW-1052): a node that holds many times what it is sent
+//! is killed by the request, whatever it then answers. The test's own client
+//! sends a body made before the measuring begins.
+
+mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use common::{Cluster, KEY};
+
+struct Counting;
+
+static HELD: AtomicUsize = AtomicUsize::new(0);
+static MOST: AtomicUsize = AtomicUsize::new(0);
+
+fn took(size: usize) {
+    let held = HELD.fetch_add(size, Ordering::SeqCst) + size;
+    MOST.fetch_max(held, Ordering::SeqCst);
+}
+
+// SAFETY: every call is the system allocator's, with what it was given.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        took(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        took(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        HELD.fetch_sub(layout.size(), Ordering::SeqCst);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // Both may stand at once while one is copied to the other.
+        took(size);
+        HELD.fetch_sub(layout.size(), Ordering::SeqCst);
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+const ABOUT: usize = 4 << 20;
+
+fn id(n: usize) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+/// A batch of `ABOUT` bytes of the changes `change` makes.
+fn batch(change: impl Fn(usize) -> String) -> Vec<u8> {
+    let mut body = String::from("{\"changes\":[");
+    for n in 0.. {
+        if n > 0 {
+            body.push(',');
+        }
+        body.push_str(&change(n));
+        if body.len() >= ABOUT {
+            break;
+        }
+    }
+    body.push_str("]}");
+    body.into_bytes()
+}
+
+fn upsert(n: usize, rest: &str) -> String {
+    format!("{{\"op\":\"upsert\",\"collection\":\"docs\",\"id\":\"{}\",{rest}}}", id(n))
+}
+
+#[tokio::test]
+async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
+    let served = Cluster::new().taking(2 * ABOUT).serve().await;
+    served.put("/v1/tenants/t", serde_json::json!({})).await;
+
+    let text = "word ".repeat(140);
+    // 768 numbers of four bytes, as base64.
+    let vector = "AACAPwAA".repeat(512);
+    let long = "word ".repeat(200_000);
+    let many = |n: usize| (0..n).map(|_| "\"ab\"").collect::<Vec<_>>().join(",");
+    let shapes: [(&str, Vec<u8>, Option<f64>); 5] = [
+        ("deletes", batch(|n| format!("{{\"op\":\"delete\",\"collection\":\"docs\",\"id\":\"{}\"}}", id(n))), Some(9.0)),
+        ("vectors supplied", batch(|n| upsert(n, &format!("\"properties\":{{\"body\":\"{text}\"}},\"vector\":\"{vector}\""))), Some(4.0)),
+        ("vectors to be made", batch(|n| upsert(n, &format!("\"properties\":{{\"body\":\"{text}{text}\"}}"))), Some(5.0)),
+        ("long text", batch(|n| upsert(n, &format!("\"properties\":{{\"body\":\"{long}\"}}"))), Some(4.5)),
+        // One change that is the whole body: checked whole, so not helped.
+        ("one large change", batch(|_| upsert(0, &format!("\"properties\":{{\"tags\":[{}]}}", many(ABOUT / 5)))), None),
+    ];
+
+    let mut over = Vec::new();
+    for (shape, body, bound) in shapes {
+        let body = bytes::Bytes::from(body);
+        let size = body.len();
+        // No such collection: read and checked, then refused.
+        let request = served
+            .http
+            .post(format!("{}/v1/tenants/t/changes", served.url))
+            .bearer_auth(KEY)
+            .header("content-type", "application/json")
+            .body(body.clone());
+        let before = HELD.load(Ordering::SeqCst);
+        MOST.store(before, Ordering::SeqCst);
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let said = response.text().await.unwrap();
+        let cost = (MOST.load(Ordering::SeqCst) - before) as f64 / size as f64;
+        println!("COST {shape}: {cost:.1} bytes held for each of {size}");
+        assert_eq!(status.as_u16(), 404, "{shape}: {said}");
+        if let Some(bound) = bound.filter(|bound| cost > *bound) {
+            over.push(format!("{shape}: {cost:.1}, over {bound}"));
+        }
+    }
+    assert!(over.is_empty(), "{over:?}");
+}
