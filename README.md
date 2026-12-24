@@ -502,7 +502,10 @@ when the same tenant's keeps being.
 
 Writes are held to memory too, and refused with 429 and a `retry-after`
 while there is no room (`vellev_writes_held_for_memory_total`). Deletes and
-changes to collections, which add no rows, are always taken:
+changes to collections, which add no rows, are always taken. **Neither
+limit below is known to keep the node alive when many large writes arrive at
+once:** in a test, 20 tenants each sending the largest write, with the store
+refusing flushes, got a 2 GiB node killed for memory (DW-1052):
 
 - `VELLEV_UNFLUSHED_MB` bounds the rows not yet flushed, across all
   tenants; unset, it is an eighth of the cgroup's `memory.max`, and 0 is no
