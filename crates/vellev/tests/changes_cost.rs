@@ -6,6 +6,7 @@
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{Cluster, KEY};
@@ -145,7 +146,13 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
         let status = response.status();
         let said = response.text().await.unwrap();
         let cost = (MOST.load(Ordering::SeqCst) - before) as f64 / size as f64;
-        println!("COST {shape}: {cost:.1} bytes held for each of {size}");
+        // To the stream itself, which the test harness does not hold back: the
+        // figures are read from runs that pass too.
+        writeln!(
+            std::io::stderr(),
+            "COST {shape}: {cost:.1} bytes held for each of {size}"
+        )
+        .unwrap();
         assert_eq!(status.as_u16(), 404, "{shape}: {said}");
         if let Some(bound) = bound.filter(|bound| cost > *bound) {
             over.push(format!("{shape}: {cost:.1}, over {bound}"));
