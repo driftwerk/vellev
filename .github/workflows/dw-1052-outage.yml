@@ -1,9 +1,9 @@
 # Scratch: never merged. #299 at cb32598a against main: a burst of bulk writes in 2 GiB,
 # the production-sized load for an hour and a quiet end, and the burst.
-name: DW-1052 long
+name: DW-1052 outage
 on:
   push:
-    branches: [dw-1052-long]
+    branches: [dw-1052-outage]
 permissions:
   contents: read
 jobs:
@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [long, burst, worst]
+        run: [outage]
     timeout-minutes: 300
     steps:
       - name: Room on the disk
@@ -55,22 +55,8 @@ jobs:
           docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: An hour at the production-sized load, then ten minutes with no writes
-        if: matrix.run == 'long'
-        env:
-          NOLIMIT: 1
-          QUIET: 600
-        run: |
-          set -o pipefail
-          measure/run.sh vellev:head production 3600 long 2>&1 | tee measure/long.out
-      - name: The burst, five minutes
-        if: matrix.run == 'burst'
-        run: |
-          set -o pipefail
-          measure/run.sh vellev:head burst 300 burst 2>&1 | tee measure/burst.out
-      - name: The largest write on a full node
-        if: matrix.run == 'worst'
-        run: measure/worst.sh vellev:head
+      - name: Every flush refused while twenty tenants write
+        run: measure/outage.sh vellev:head
       - uses: actions/upload-artifact@v4
         if: always()
         with:
