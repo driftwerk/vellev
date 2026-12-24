@@ -618,7 +618,8 @@ whole (write beside it and rename), so that none is read half-written.
   `vellev_writes_held_for_memory_total` and
   `vellev_merges_skipped_total{reason="no_room_in_memory"}`. This does not
   protect a node from many large writes arriving at once: in a test, 20
-  tenants doing so, with the store refusing flushes, got a 2 GiB node killed.
+  tenants each sending about 30 MiB, with the store refusing flushes, got a
+  2 GiB node killed.
 - **A write that would by itself hold more than `VELLEV_UNFLUSHED_MB` is
   refused** with 413 and the new code `too_large`, naming the new limit
   `held_bytes`. A client of an earlier release reads both as `unknown` and
