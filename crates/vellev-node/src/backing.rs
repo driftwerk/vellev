@@ -2062,6 +2062,7 @@ mod tests {
     use super::*;
 
     const WITHIN: Duration = Duration::from_secs(10);
+    const HOUR: Duration = Duration::from_secs(60 * 60);
     /// Less than the bound, and more than it by the second time.
     const EACH: Duration = Duration::from_secs(6);
 
@@ -2627,7 +2628,11 @@ mod tests {
     /// of asking that coordinator for the same tenant: what is given to it
     /// is told by the coordinator, not by anything this node counts. The
     /// coordinator runs on a clock that moves only when told to.
-    async fn taken_by_a_node() -> (Claim, impl Fn() -> BoxClaim, Arc<ManualClock>) {
+    async fn taken_by_a_node() -> (
+        Claim,
+        impl Fn(Option<Duration>) -> BoxClaim,
+        Arc<ManualClock>,
+    ) {
         let clock = Arc::new(ManualClock::starting_at(chrono::Utc::now()));
         let coordinator = Arc::new(MemoryCoordinator::new(clock.clone()));
         let acme = TenantId::new("acme").unwrap();
@@ -2650,11 +2655,11 @@ mod tests {
             unanswered: Arc::default(),
             releasing: Releasing::default(),
         };
-        let second = move || -> BoxClaim {
+        let second = move |due: Option<Duration>| -> BoxClaim {
             let (coordinator, acme) = (coordinator.clone(), acme.clone());
             Box::pin(async move {
                 coordinator
-                    .claim_backup(&acme, Uuid::new_v4(), None, Duration::from_secs(60))
+                    .claim_backup(&acme, Uuid::new_v4(), due, Duration::from_secs(60))
                     .await
                     .unwrap()
             })
@@ -2677,11 +2682,14 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!claim.let_go(true).await, "let_go says it released");
-        assert!(!second().await, "given to a second node at once");
+        assert!(!second(None).await, "given to a second node at once");
         clock.advance(Duration::from_secs(59));
-        assert!(!second().await, "given to a second node within the hold");
+        assert!(
+            !second(None).await,
+            "given to a second node within the hold"
+        );
         clock.advance(Duration::from_secs(2));
-        assert!(second().await, "never given, the hold has passed");
+        assert!(second(None).await, "never given, the hold has passed");
     }
 
     #[tokio::test]
@@ -2690,11 +2698,14 @@ mod tests {
         let store = claim.pruning_through(Arc::new(Paced::default()));
         store.delete("a-file").await.unwrap_err();
         assert!(!claim.let_go(false).await, "let_go says it released");
-        assert!(!second().await, "given to a second node at once");
+        assert!(!second(None).await, "given to a second node at once");
         clock.advance(Duration::from_secs(59));
-        assert!(!second().await, "given to a second node within the hold");
+        assert!(
+            !second(None).await,
+            "given to a second node within the hold"
+        );
         clock.advance(Duration::from_secs(2));
-        assert!(second().await, "never given, the hold has passed");
+        assert!(second(None).await, "never given, the hold has passed");
     }
 
     /// With every delete answered as done, or none sent, the claim is
@@ -2706,11 +2717,92 @@ mod tests {
         store.delete("a-file").await.unwrap();
         store.delete("another").await.unwrap();
         assert!(claim.let_go(false).await, "left to run out");
-        assert!(second().await, "refused after every delete was answered");
+        assert!(
+            second(None).await,
+            "refused after every delete was answered"
+        );
         let (claim, second, _) = taken_by_a_node().await;
         assert!(claim.let_go(false).await, "left to run out with no delete");
-        assert!(second().await, "refused with no delete sent");
+        assert!(second(None).await, "refused with no delete sent");
     }
+    /// A claim to purge let go once its deletes were answered is released
+    /// at once: the coordinator gives the purge to a second node without
+    /// waiting out the hold. (A claim to purge with a delete in doubt is
+    /// left to run out by `Drop`, pinned above.)
+    #[tokio::test]
+    async fn after_a_purge_whose_deletes_were_answered_and_let_go_a_second_node_is_given_it_at_once(
+    ) {
+        let clock = Arc::new(ManualClock::starting_at(chrono::Utc::now()));
+        let coordinator = Arc::new(MemoryCoordinator::new(clock.clone()));
+        let acme = TenantId::new("acme").unwrap();
+        coordinator.register(&crate::key(&acme)).await.unwrap();
+        assert!(coordinator.remove(&crate::key(&acme)).await.unwrap());
+        let hold = Duration::from_secs(60);
+        let purge = coordinator
+            .claim_purge(&acme, Duration::ZERO, hold)
+            .await
+            .unwrap()
+            .expect("the first node was not given the purge");
+        let claimed = Claimed {
+            right: Right::Purge,
+            coordinator: coordinator.clone(),
+            clock: Arc::new(Still),
+            tenant: acme.clone(),
+            id: purge.id,
+            hold,
+            within: WITHIN,
+            deleted: Arc::default(),
+            unanswered: Arc::default(),
+            releasing: Releasing::default(),
+        };
+        let claim = claimed.renewed(Duration::ZERO);
+        let store = claim.deleting_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        assert!(claim.let_go(false).await, "left to run out");
+        assert!(
+            coordinator
+                .claim_purge(&acme, Duration::ZERO, hold)
+                .await
+                .unwrap()
+                .is_some(),
+            "refused to a second node after the purge was let go"
+        );
+    }
+
+    /// A backup made (`let_go(true)`) under a claim with a delete in doubt
+    /// is not noted as done: the claim is left to run out and no release
+    /// carries `made`, so the tenant is due again, as one never backed up.
+    /// The backup itself is not touched: its record and files are in the
+    /// backup store, which prunes by what the records list, not by when the
+    /// coordinator was told a backup was made.
+    #[tokio::test]
+    async fn a_backup_made_under_a_claim_with_a_delete_in_doubt_is_not_noted_done() {
+        let (claim, second, clock) = taken_by_a_node().await;
+        let store = claim.pruning_through(Arc::new(Paced::default()));
+        store.delete("a-file").await.unwrap_err();
+        assert!(!claim.let_go(true).await, "released with a delete in doubt");
+        clock.advance(Duration::from_secs(61));
+        assert!(
+            second(Some(HOUR)).await,
+            "noted as backed up, so not due again"
+        );
+    }
+
+    /// The other way: a backup made under a claim whose deletes were all
+    /// answered is noted done, so the tenant is not due for an hour.
+    #[tokio::test]
+    async fn a_backup_made_under_a_claim_whose_deletes_were_answered_is_noted_done() {
+        let (claim, second, _) = taken_by_a_node().await;
+        let store = claim.pruning_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        assert!(claim.let_go(true).await, "left to run out");
+        assert!(
+            !second(Some(HOUR)).await,
+            "not noted as backed up, so due at once"
+        );
+        assert!(second(None).await, "the claim was not released");
+    }
+
     /// A failed delete is told by its answer, whatever came before: a later
     /// delete answered as done does not clear one that was not.
     #[tokio::test]
