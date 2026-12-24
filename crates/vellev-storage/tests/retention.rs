@@ -1342,6 +1342,36 @@ async fn the_time_of_a_checkpoint_or_the_gap_guard_below_the_start_is_held_to_th
     );
 }
 
+/// A checkpoint a plan has read is held to the time again by the plans that
+/// follow, from what the resume remembers of it, as the floor's moves.
+#[tokio::test]
+async fn a_checkpoint_known_from_an_earlier_plan_is_held_to_the_time_again() {
+    let (run, restored, _) = gap_run().await;
+    let records = Records::default();
+    let store = ReadOnly::new(run.backup.clone());
+    let mut resume = Resume::default();
+    let asked = ask(&run, &records, Duration::from_secs(60), Limits::default());
+    match plan(&store, &asked, &mut resume).await.unwrap() {
+        Outcome::Plan(found) => assert!(found.complete, "{found:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(resume.known_checkpoints(), 1);
+    // The floor's link is now older than the checkpoint below it. The logs
+    // after the checkpoint at 3 are newer than it too, but the checkpoint is
+    // the first link met, and the one the resume remembers.
+    let checkpoint_at = header(&run, 3).await.unwrap().committed_at;
+    rewrite(&run, restored.0, |header| {
+        header.committed_at = checkpoint_at - chrono::Duration::seconds(1)
+    })
+    .await;
+    assert_eq!(
+        plan(&store, &asked, &mut resume).await.unwrap(),
+        Outcome::Stopped(Stopped::TimeWentBack {
+            position: LogPosition(3)
+        })
+    );
+}
+
 /// What an earlier plan read is read again once its walk has come to the
 /// end: a link gone since makes the next plan stop, and not say complete.
 #[tokio::test]

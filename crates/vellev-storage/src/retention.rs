@@ -404,9 +404,9 @@ pub struct Resume {
     /// Whether the candidates are at the cap: the plan goes on no further.
     capped: bool,
     /// Whether a link listed below the start was gone when read: the gap is
-    /// then not claimed to be checked, until the floor or the start changes
-    /// or this resume is dropped (so a link really gone keeps a tenant's plan
-    /// incomplete until its floor moves, which is about daily).
+    /// then not claimed to be checked, in this walk. A walk that comes to its
+    /// end clears it, and the next plan reads again (a link really gone is
+    /// not listed then); the flag is kept only across the turns of a cut walk.
     vanished: bool,
     below: u64,
     newest_below: Option<LogPosition>,
@@ -827,7 +827,10 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
             resume.vanished,
         )
     };
-    let complete = complete && gap_checked && !vanished;
+    // Links listed below the start and none remembered as the newest: a
+    // resume that lost it (a failed plan at a page's end) must not let the
+    // gap pass for want of a position to hold it to.
+    let complete = complete && gap_checked && !vanished && (below == 0 || newest_below.is_some());
     if complete {
         // The same rule a restore holds the link at its start to, given the
         // one position it looks at: the newest listed below it.
@@ -984,6 +987,10 @@ async fn verified(
     }
     let needed = restorable(timeline, floor, &walked)?;
     for position in &needed.links {
+        // The floor's own frame is the one read above.
+        if *position == floor {
+            continue;
+        }
         let link = &walked.links[position];
         let frame = frame_of(blobs, timeline, link).await?;
         spent.requests += 1;

@@ -589,7 +589,7 @@ fn log_plan(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt
         ),
         (
             "log_plan_complete_tenants",
-            "Tenants whose last plan looked at every link below its start; the others were cut short by their budget (and go on at the tenant's next turn), hit the candidate cap, or found a link listed and gone when read (until the tenant's floor moves)",
+            "Tenants whose last plan looked at every link below its start; the others were cut short by their budget (and go on at the tenant's next turn), hit the candidate cap, or found a link listed and gone when read (until its next plan)",
             report.complete,
         ),
         (

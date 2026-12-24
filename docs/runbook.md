@@ -444,9 +444,12 @@ serves, so N nodes read N times what one would.
   clean-up could free, never that anything was.
 - `vellev_log_plan_complete_tenants` against `vellev_log_plan_tenants`: how
   many of those looked at every link below their start. A plan that is
-  not complete was cut short by its budget, hit the candidate cap, or found a
-  link listed and gone when read; the last keeps it so until the floor
-  moves, about daily. The plan does not say which of the three it was. A tenant that stays
+  not complete was cut short by its budget, hit the candidate cap (frozen
+  until the floor moves, about daily), or found a link listed and gone when
+  read (until the next plan, which reads again). The plan does not say which
+  of the three it was. The `_candidate_*` figures are meaningful only summed
+  over complete tenants: a tenant whose walk is longer than one plan's budget
+  shows a part of its candidates, then all of them once, then a part again. A tenant that stays
   incomplete (capped, or a vanished link) keeps its resume, up to 16 tenants'
   worth, which can keep newer incomplete tenants from resuming: a matter of
   throughput, bounded.

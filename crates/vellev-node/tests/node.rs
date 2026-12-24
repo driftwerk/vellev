@@ -13583,8 +13583,11 @@ async fn a_real_backup_taken_while_the_head_is_a_log_does_not_stop_the_plan() {
     // The head is a log, and the backup lists the logs after the checkpoint.
     let taken = node.back_up(&tenant("acme")).await.unwrap();
     assert!(
-        taken.partitions.iter().any(|taken| !taken.files.is_empty()),
-        "{taken:?}"
+        taken
+            .partitions
+            .iter()
+            .any(|taken| taken.files.iter().any(|file| file.contains("/log/"))),
+        "the record lists the logs: {taken:?}"
     );
     acme.flush().await.unwrap();
     node.ship_due().await.unwrap();

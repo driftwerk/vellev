@@ -101,6 +101,36 @@ struct State {
     report: LogPlanReport,
 }
 
+impl State {
+    /// Keep `resume` of `tenant`, dropping another's if there are too many: a
+    /// plan that finished needs nothing to go on from, so those go first; then
+    /// the one planned most lately, whose turn is the furthest off in a
+    /// rotation, and not the one planned longest ago, whose turn is next.
+    /// Failed plans keep theirs the same way, so a store that does not answer
+    /// cannot make a node hold every tenant's.
+    fn keep(&mut self, tenant: TenantId, timeline: Timeline, resume: Resume) {
+        if self.resumes.len() >= RESUMES_KEPT && !self.resumes.contains_key(&tenant) {
+            let turn_of = |tenant: &TenantId| self.touched.get(tenant).copied().unwrap_or(0);
+            let finished =
+                |tenant: &TenantId| self.last.get(tenant).is_some_and(|last| last.complete);
+            let oldest = self
+                .resumes
+                .keys()
+                .filter(|tenant| finished(tenant))
+                .min_by_key(|tenant| turn_of(tenant))
+                .or_else(|| self.resumes.keys().max_by_key(|tenant| turn_of(tenant)))
+                .cloned();
+            if let Some(dropped) = oldest {
+                self.resumes.remove(&dropped);
+            }
+        }
+        self.turn += 1;
+        let turn = self.turn;
+        self.touched.insert(tenant.clone(), turn);
+        self.resumes.insert(tenant, (timeline, resume));
+    }
+}
+
 /// What a node keeps of its plans.
 #[derive(Debug, Default)]
 pub(crate) struct LogPlans {
@@ -314,7 +344,7 @@ impl Inner {
                 // from where it was at its next turn, not from the start.
                 let mut state = self.log_plans.state.lock().expect("log plan state");
                 state.report.failed += 1;
-                state.resumes.insert(tenant.clone(), (timeline, resume));
+                state.keep(tenant.clone(), timeline, resume);
                 return Err(error.into());
             }
         };
@@ -331,29 +361,7 @@ impl Inner {
         }
 
         let mut state = self.log_plans.state.lock().expect("log plan state");
-        if state.resumes.len() >= RESUMES_KEPT && !state.resumes.contains_key(&tenant) {
-            // A plan that finished needs nothing to go on from, so those go
-            // first; then the one planned most lately, whose turn is the
-            // furthest off in a rotation, and not the one planned longest ago,
-            // whose turn is next.
-            let turn_of = |tenant: &TenantId| state.touched.get(tenant).copied().unwrap_or(0);
-            let finished =
-                |tenant: &TenantId| state.last.get(tenant).is_some_and(|last| last.complete);
-            let oldest = state
-                .resumes
-                .keys()
-                .filter(|tenant| finished(tenant))
-                .min_by_key(|tenant| turn_of(tenant))
-                .or_else(|| state.resumes.keys().max_by_key(|tenant| turn_of(tenant)))
-                .cloned();
-            if let Some(dropped) = oldest {
-                state.resumes.remove(&dropped);
-            }
-        }
-        state.turn += 1;
-        let turn = state.turn;
-        state.touched.insert(tenant.clone(), turn);
-        state.resumes.insert(tenant.clone(), (timeline, resume));
+        state.keep(tenant.clone(), timeline, resume);
         state.report.plans += 1;
         state.report.last_took = took;
         let last = match &outcome {
