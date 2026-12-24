@@ -94,12 +94,25 @@ pub fn tree(dir: &Path, top: usize) -> Result<Tree> {
     let mut files: Vec<(String, u64)> = Vec::new();
     let mut open = vec![dir.to_path_buf()];
     while let Some(next) = open.pop() {
-        for entry in std::fs::read_dir(&next).wrap_err_with(|| next.display().to_string())? {
-            let entry = entry.wrap_err_with(|| next.display().to_string())?;
-            let meta = entry
-                .path()
-                .symlink_metadata()
-                .wrap_err_with(|| entry.path().display().to_string())?;
+        let listing = match std::fs::read_dir(&next) {
+            Ok(listing) => listing,
+            // A directory gone since it was listed: not the one asked for.
+            Err(error) if next != dir && vanished(&error) => continue,
+            Err(error) => return Err(error).wrap_err_with(|| next.display().to_string()),
+        };
+        for entry in listing {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if vanished(&error) => continue,
+                Err(error) => return Err(error).wrap_err_with(|| next.display().to_string()),
+            };
+            let meta = match entry.path().symlink_metadata() {
+                Ok(meta) => meta,
+                Err(error) if vanished(&error) => continue,
+                Err(error) => {
+                    return Err(error).wrap_err_with(|| entry.path().display().to_string())
+                }
+            };
             if meta.is_dir() {
                 open.push(entry.path());
             } else if meta.is_file() {
@@ -130,6 +143,22 @@ pub fn parse_du(text: &str) -> Option<u64> {
     text.split_whitespace().next()?.parse().ok()
 }
 
+/// A total `du` gave, taken unless it was refused a directory: then it
+/// printed only what it could see, a few KiB for a store it cannot open.
+/// A file that vanished during the walk leaves the total whole.
+pub fn accept_du(stdout: &str, stderr: &str) -> Option<u64> {
+    match stderr.contains("Permission denied") {
+        true => None,
+        false => parse_du(stdout),
+    }
+}
+
+/// Whether a walk's error is a file or directory gone since it was listed:
+/// an engine running beside the walk removes them.
+pub fn vanished(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
 /// `du` of `dir` in allocated bytes, as root when it is not readable
 /// as this user (Postgres keeps its files to itself). GNU `du` exits 1 when
 /// a file vanishes while it walks (a temporary file, a merged-away
@@ -144,7 +173,10 @@ pub fn du(dir: &Path) -> Result<u64> {
     };
     for sudo in [false, true] {
         let output = run(sudo).wrap_err("du")?;
-        if let Some(bytes) = parse_du(&String::from_utf8_lossy(&output.stdout)) {
+        if let Some(bytes) = accept_du(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        ) {
             return Ok(bytes);
         }
     }
@@ -205,11 +237,12 @@ pub fn unmeasured(report: &serde_json::Value, filled: bool) -> Vec<String> {
             continue;
         }
         // A walk that was refused cannot count files: Postgres, whose
-        // initdb alone is tens of MB, is judged by 8 MiB; the rest by 64 KiB
-        // and a file or more.
+        // initdb alone is tens of MB, is judged by 8 MiB, any other
+        // directory by 64 KiB, as one that was walked is.
         let empty = match one["walk"]["files"].as_u64() {
             Some(files) => files == 0 || du <= 65536,
-            None => du < 8 << 20,
+            None if name == "postgres" => du < 8 << 20,
+            None => du <= 65536,
         };
         if empty {
             problems.push(format!("{name}: holds nothing"));
@@ -454,18 +487,58 @@ mod tests {
     }
 
     #[test]
+    fn a_du_that_was_refused_a_directory_is_not_taken_for_a_total() {
+        // Unreadable (Postgres's own, root's): du prints what it could see.
+        assert_eq!(
+            accept_du(
+                "8192\t/d\n",
+                "du: cannot read directory '/d/pg': Permission denied\n"
+            ),
+            None
+        );
+        // A file that vanished mid-walk: the total stands.
+        assert_eq!(
+            accept_du(
+                "4096\t/d\n",
+                "du: cannot access '/d/x.tmp': No such file or directory\n"
+            ),
+            Some(4096)
+        );
+        assert_eq!(accept_du("4096\t/d\n", ""), Some(4096));
+        assert_eq!(accept_du("", "du: boom\n"), None);
+    }
+
+    #[test]
+    fn only_postgres_is_judged_by_eight_mib_when_its_walk_is_refused() {
+        let report = serde_json::json!({
+            "store": { "du_bytes": 5_000_000u64, "walk_error": "denied" },
+            "postgres": { "du_bytes": 5_000_000u64, "walk_error": "denied" },
+        });
+        assert_eq!(
+            unmeasured(&report, true),
+            vec!["postgres: holds nothing".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_file_that_vanishes_during_a_walk_is_not_a_failed_walk() {
+        assert!(vanished(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!vanished(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
     fn a_walk_refused_is_judged_by_du_alone() {
         let refused = serde_json::json!({
             "postgres": { "du_bytes": 4096, "walk_error": "denied" },
-            "barely": { "du_bytes": 5_000_000u64, "walk_error": "denied" },
             "other": { "du_bytes": 90_000_000u64, "walk_error": "denied" },
         });
         assert_eq!(
             unmeasured(&refused, true),
-            vec![
-                "barely: holds nothing".to_string(),
-                "postgres: holds nothing".to_string()
-            ]
+            vec!["postgres: holds nothing".to_string()]
         );
         assert!(unmeasured(&serde_json::json!({}), false).len() == 1);
         assert!(unmeasured(&serde_json::Value::Null, false).len() == 1);

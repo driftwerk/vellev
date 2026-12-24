@@ -153,6 +153,8 @@ def read_rows(directory, stop=None):
     # One array of the whole, each shard read into its place: not a list of
     # parts joined into a second copy (twice the bytes, 61 GB at 10M rows).
     files = shards(directory)
+    if not files:
+        raise ValueError(f"no shards in {directory}")
     sizes = [os.path.getsize(p) // (4 * DIMENSIONS) for p in files]
     rows = np.empty((sum(sizes), DIMENSIONS), dtype="<f4")
     at = 0

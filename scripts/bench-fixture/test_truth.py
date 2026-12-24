@@ -173,18 +173,41 @@ class Files(unittest.TestCase):
 
 
 class ReadRowsTest(unittest.TestCase):
-    def test_shards_are_read_in_order_without_a_second_copy_of_the_whole(self):
+    def shards(self, tmp, sizes, seed=1):
+        rng = np.random.default_rng(seed)
+        parts = [rng.standard_normal((n, truth.DIMENSIONS)).astype("<f4") for n in sizes]
+        for i, part in enumerate(parts):
+            part.tofile(Path(tmp) / f"{i:05}.f32")
+        return parts
+
+    def test_shards_are_read_in_order_and_stop_cuts_them(self):
         with tempfile.TemporaryDirectory() as tmp:
-            rng = np.random.default_rng(1)
-            parts = [rng.standard_normal((n, truth.DIMENSIONS)).astype("<f4") for n in (7, 5, 3)]
-            for i, part in enumerate(parts):
-                part.tofile(Path(tmp) / f"{i:05}.f32")
+            parts = self.shards(tmp, (7, 5, 3))
             got = truth.read_rows(Path(tmp))
             self.assertTrue(np.array_equal(got, np.concatenate(parts)))
             self.assertTrue(np.array_equal(truth.read_rows(Path(tmp), stop=9), np.concatenate(parts)[:9]))
             self.assertEqual(got.dtype, np.dtype("<f4"))
-            # One array of the whole, not a list of parts joined into another.
-            self.assertTrue(got.flags["OWNDATA"])
+
+    def test_the_whole_is_never_held_twice(self):
+        import tracemalloc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            parts = self.shards(tmp, [200] * 20)
+            total = sum(p.nbytes for p in parts)
+            del parts
+            tracemalloc.start()
+            got = truth.read_rows(Path(tmp))
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            self.assertEqual(got.nbytes, total)
+            # One array of the whole and a shard: a list of parts joined into
+            # a second copy would peak at twice.
+            self.assertLess(peak, 1.3 * total)
+
+    def test_no_shards_is_an_error_not_an_empty_fixture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                truth.read_rows(Path(tmp))
 
 
 if __name__ == "__main__":

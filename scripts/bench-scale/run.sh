@@ -55,7 +55,11 @@ sh() {
     echo "+ $1"
   else
     echo "+ $1" >&2
-    bash -o pipefail -c "$1"
+    bash -o pipefail -c "$1" || {
+      status=$?
+      echo "run.sh: failed: $1" >&2
+      exit "$status"
+    }
   fi
 }
 
@@ -64,7 +68,7 @@ q() { printf '%q' "$1"; }
 
 # The program under test is the commit asked for, from a checkout nobody
 # has touched.
-sh "test -z \"\$(git -C $(q "$root") status --porcelain)\""
+sh "test -z \"\$(git -C $(q "$root") status --porcelain --untracked-files=no)\""
 sh "mkdir -p $(q "$WORK")"
 sh "test \"\$(git -C $(q "$root") rev-parse HEAD)\" = $COMMIT"
 if [ "$ENGINE" = vellev ]; then

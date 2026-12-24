@@ -5,6 +5,18 @@ here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 failed=0
+# `refused REASON SCRIPT ENV...`: run.sh really exits non-zero and says REASON on stderr.
+refused() {
+  local reason="$1" script="$2" err
+  shift 2
+  if err="$(env "$@" "$script" 2>&1 > /dev/null)"; then
+    echo "run.sh went on where it should say: $reason" >&2
+    failed=1
+  elif ! grep -qF -- "$reason" <<< "$err"; then
+    echo "run.sh stopped, but not with: $reason (it said: $err)" >&2
+    failed=1
+  fi
+}
 must() {
   if ! grep -qF -- "$1" "$tmp/plan"; then
     echo "the plan lacks: $1" >&2
@@ -48,27 +60,29 @@ must "--truth /src/truth/truth-100000.jsonl"
 env DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
   WORK=/work COMMIT=0123456789abcdef0123456789abcdef01234567 "$here/run.sh" > "$tmp/plan"
 must "--truth /src/truth/truth.jsonl"
-if env DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=500000 COPIES=1 \
-  WORK=/work COMMIT=0123456789abcdef0123456789abcdef01234567 "$here/run.sh" > /dev/null 2>&1; then
-  echo "a source slice with no published truth was accepted" >&2
-  failed=1
-fi
+refused "no truth is published for 500000 rows" "$here/run.sh" DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate \
+  SOURCE=/src ROWS=500000 COPIES=1 WORK=/work COMMIT=0123456789abcdef0123456789abcdef01234567
 # A server too small for the pinning stops the script before anything is planned.
-if env DRY_RUN=1 SERVER_CPUS=2 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=2 \
-  WORK=/work COMMIT=0123456789abcdef0123456789abcdef01234567 "$here/run.sh" > "$tmp/plan" 2>&1; then
-  echo "a server of 2 CPUs was accepted" >&2
-  failed=1
-fi
+refused "sizes.sh: 2 CPUs" "$here/run.sh" DRY_RUN=1 SERVER_CPUS=2 SERVER_MEMORY_MB=64000 ENGINE=weaviate \
+  SOURCE=/src ROWS=1000000 COPIES=2 WORK=/work COMMIT=0123456789abcdef0123456789abcdef01234567
 # What is run is quoted: a path with a space stays one word.
 env DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE="/my src" ROWS=1000000 COPIES=1 \
   WORK="/my work" COMMIT=0123456789abcdef0123456789abcdef01234567 "$here/run.sh" > "$tmp/plan"
 must "--fixture /my\\ src"
-# Really run (not dry) on a commit that is not the checkout's: it stops at the first check.
-if env SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 WORK="$tmp/w" \
-  COMMIT=0123456789abcdef0123456789abcdef01234567 "$here/run.sh" > /dev/null 2>&1; then
-  echo "a run on another commit went on" >&2
-  failed=1
-fi
+# Really run, in a clean repository of its own at another commit than asked: it stops at the commit check.
+repo="$tmp/repo"
+mkdir -p "$repo/scripts" "$repo/.github/workflows"
+cp -r "$here" "$repo/scripts/bench-scale"
+cp "$here/../../.github/workflows/scale.yml" "$repo/.github/workflows/scale.yml"
+git -C "$repo" init -q
+git -C "$repo" add -A
+git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q -m t
+refused "rev-parse HEAD" "$repo/scripts/bench-scale/run.sh" SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
+  WORK="$tmp/w" COMMIT=0123456789abcdef0123456789abcdef01234567
+# A checkout with a tracked file changed is refused before that.
+echo "# changed" >> "$repo/scripts/bench-scale/sizes.sh"
+refused "status --porcelain" "$repo/scripts/bench-scale/run.sh" SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
+  WORK="$tmp/w" COMMIT="$(git -C "$repo" rev-parse HEAD)"
 # Refused: a commit that is not a full hash; an engine that is neither.
 if env DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=vellev SOURCE=/src ROWS=1 COPIES=2 WORK=/w COMMIT=abc \
   IMAGE_TAR=/i BUILT_SHA256=aa "$here/run.sh" > /dev/null 2>&1; then
