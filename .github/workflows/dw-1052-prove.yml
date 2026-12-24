@@ -1,0 +1,62 @@
+# Scratch: never merged. #299 against main: a burst of bulk writes in 2 GiB, then steady and
+# production-sized loads in turn.
+name: DW-1052 prove
+on:
+  push:
+    branches: [dw-1052-prove]
+permissions:
+  contents: read
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Room on the disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
+      - name: Build main and the branch
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/main" "$(git merge-base origin/main HEAD)"
+          docker build -q -t vellev:main "$RUNNER_TEMP/main"
+          docker build -q -t vellev:head .
+          docker builder prune -af >/dev/null
+          docker network create prove
+          docker volume create models
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Burst, five minutes in 2 GiB
+        run: |
+          set +e
+          failed=0
+          for name in head-1 head-2 main-1; do
+            echo "== burst $name, $(df -h --output=avail / | tail -1) free"
+            measure/run.sh "vellev:${name%-*}" burst 300 "burst-$name" 2>&1 | tee "measure/burst-$name.out"
+            rc=${PIPESTATUS[0]}
+            case $name in head-*) [ $rc = 0 ] || failed=1 ;; esac
+          done
+          exit $failed
+      - name: Steady and production-sized, main and the branch in turn
+        if: always()
+        run: |
+          set +e
+          failed=0
+          for round in 1 2 3; do
+            for mode in production steady; do
+              for image in main head; do
+                name="$mode-$image-$round"
+                echo "== $name, $(df -h --output=avail / | tail -1) free"
+                measure/run.sh "vellev:$image" $mode 300 "$name" > "measure/$name.out" 2>&1 || { failed=1; tail -20 "measure/$name.out"; }
+                grep -E "^mode |^RESULT |VERIFY|CONTAINER STOPPED" "measure/$name.out"
+              done
+            done
+          done
+          exit $failed
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dw-1052-prove
+          path: measure/
