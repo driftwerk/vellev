@@ -160,16 +160,24 @@ fn readable(url: &Url, var: impl Fn(&str) -> Option<String>) -> Result<()> {
     text("user name", url.username())?;
     text("password", url.password().unwrap_or_default())?;
     text("database name", url.path())?;
-    // With an address to connect to and no TLS, the host's name is not used.
+    // With an address to connect to, no TLS and a password, the host's name
+    // is not used: it is otherwise looked up, checked or matched in
+    // `~/.pgpass`.
     let parameter = |wanted: &[&str]| {
         url.query_pairs()
             .filter(|(name, _)| wanted.contains(&&**name))
             .last()
             .map(|(_, value)| value.into_owned())
     };
-    let addressed = parameter(&["hostaddr"]).or_else(|| var("PGHOSTADDR"));
+    // sqlx drops a `PGHOSTADDR` that is no IP address.
+    let addressed = parameter(&["hostaddr"])
+        .or_else(|| var("PGHOSTADDR").filter(|address| address.parse::<IpAddr>().is_ok()));
     let tls = parameter(&["sslmode", "ssl-mode"]).or_else(|| var("PGSSLMODE"));
+    let password = url.password().is_some()
+        || parameter(&["password"]).is_some()
+        || var("PGPASSWORD").is_some();
     let host_unused = addressed.is_some()
+        && password
         && tls.is_some_and(|mode| {
             mode.eq_ignore_ascii_case("disable") || mode.eq_ignore_ascii_case("allow")
         });
@@ -200,6 +208,15 @@ fn readable(url: &Url, var: impl Fn(&str) -> Option<String>) -> Result<()> {
         let empty = value.is_empty() && (part == "user" || part == "host" && !host_unused);
         if empty {
             bail!("VELLEV_DATABASE_URL's {part} is empty");
+        }
+        // Looked up as it reads once decoded, with no conversion to ASCII.
+        // A `%` in an IPv6 address names its zone.
+        let unresolved = !value.is_ascii() || value.contains('%') && !value.contains(':');
+        if part == "host" && unresolved && !value.starts_with('/') && !host_unused {
+            bail!(
+                "VELLEV_DATABASE_URL's host has percent-encoding or letters outside ASCII, \
+                 which the driver doesn't decode: write it in plain ASCII"
+            );
         }
         let parsed = match part {
             "port" => value.parse::<u16>().is_ok(),
@@ -481,6 +498,11 @@ mod tests {
                 "host",
             ),
             ("postgres:///db?password=pw-fixture&host=", "host"),
+            (
+                "postgres:///db?password=pw-fixture&host=b%C3%BCcher.example",
+                "host",
+            ),
+            ("postgres:///db?password=pw-fixture&host=h%2531", "host"),
             ("postgres://u:pw-fixture@h/db?user=", "user"),
             ("postgres://pw-fixture%00@h/db", "user name"),
             ("postgres://u:pw-fixture%00@h/db", "password"),
@@ -526,6 +548,25 @@ mod tests {
     }
 
     #[test]
+    fn an_encoded_host_is_taken_only_where_nothing_goes_by_it() {
+        let url = |text: &str| Url::parse(text).unwrap();
+        let unused = url("postgres://u:p@h%31/db?sslmode=disable");
+        let variable = |name: &'static str, value: &'static str| {
+            move |asked: &str| (asked == name).then(|| value.to_owned())
+        };
+        assert!(readable(&unused, variable("PGHOSTADDR", "10.0.0.5")).is_ok());
+        // sqlx drops these, and goes by the name.
+        for dropped in ["", "db.internal"] {
+            assert!(readable(&unused, variable("PGHOSTADDR", dropped)).is_err());
+        }
+        // With no password, `~/.pgpass` is matched by the host.
+        let none = |_: &str| None;
+        let bare = url("postgres://u@h%31/db?hostaddr=10.0.0.5&sslmode=disable");
+        assert!(readable(&bare, none).is_err());
+        assert!(readable(&bare, variable("PGPASSWORD", "p")).is_ok());
+    }
+
+    #[test]
     fn a_list_of_hosts_is_named_as_such() {
         for url in [
             "postgres://u:pw-fixture@h1,h2/db",
@@ -553,8 +594,11 @@ mod tests {
             "postgres:///db?host=/var/run/postgresql&user=u",
             "postgres://u@%2Fvar%2Frun%2Fpostgresql/db",
             "postgres://u:p@h/db?options[search_path]=a%20b&statement-cache-capacity=0",
-            // With an address to go to and no TLS, the host's name is not used.
+            // With an address to go to, no TLS and a password, the host's
+            // name is not used.
             "postgres://u:p@b%C3%BCcher.example/db?hostaddr=10.0.0.5&sslmode=disable",
+            // An IPv6 address's zone, a parameter.
+            "postgres:///db?user=u&password=p&host=fe80::1%25eth0",
             // A host named as a parameter is gone by, not the one before it.
             "postgres://u:p@%ff/db?host=db.internal",
             // What the node doesn't read is ignored, not judged.
