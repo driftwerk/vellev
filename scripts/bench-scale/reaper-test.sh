@@ -78,6 +78,17 @@ d["server"]["location"] = d["server"].pop("datacenter")["location"]
 json.dump(d, open(p, "w"))
 PY
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 || fail "a server with its location at the top level was refused: $(cat "$tmp/out")"
+# "datacenter": null with no top-level location is a server whose price cannot be found, not a crash.
+fresh; python3 -I - "$API_DIR/server.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["server"]["datacenter"] = None
+json.dump(d, open(p, "w"))
+PY
+"$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "a server with no location was accepted"
+grep -q "no hourly price" "$tmp/out" || fail "a null datacenter was not reported as an unknown price: $(cat "$tmp/out")"
+grep -q "DELETE THIS SERVER BY HAND" "$tmp/out" && fail "a null datacenter was taken for a token problem"
 # One blip of the API or the metadata service is survived.
 fresh; echo 1 > "$API_DIR/blips"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 || fail "one failed call stopped the install: $(cat "$tmp/out")"

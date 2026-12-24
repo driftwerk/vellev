@@ -134,9 +134,18 @@ stopped_at "rev-parse HEAD" "$repo/scripts/bench-scale/run.sh" "${RUNENV[@]}" CO
 mkdir -p "$repo/crates" && echo x > "$repo/crates/new.rs"
 stopped_at "status --porcelain" "$repo/scripts/bench-scale/run.sh" "${RUNENV[@]}" COMMIT="$(git -C "$repo" rev-parse HEAD)"
 rm -r "$repo/crates"
+# A tracked file changed OUTSIDE the build inputs is refused too (the first half of the check).
+echo "# changed" >> "$repo/README.md" 2> /dev/null || true
+git -C "$repo" ls-files --error-unmatch README.md > /dev/null 2>&1 || { echo readme > "$repo/README.md"; git -C "$repo" add README.md; git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q -m readme; echo "# changed" >> "$repo/README.md"; }
+stopped_at "status --porcelain" "$repo/scripts/bench-scale/run.sh" "${RUNENV[@]}" COMMIT="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" checkout -q README.md
+# A WORK directory inside the checkout does not make the checkout dirty: the check comes before anything is written there.
+stopped_at "rev-parse HEAD" "$repo/scripts/bench-scale/run.sh" "${RUNENV[@]}" WORK="$repo/scripts/work" COMMIT=$WRONG
+rm -rf "$repo/scripts/work"
 # A tracked file changed is refused before the commit is looked at.
 echo "# changed" >> "$repo/scripts/bench-scale/sizes.sh"
 stopped_at "status --porcelain" "$repo/scripts/bench-scale/run.sh" "${RUNENV[@]}" COMMIT="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" checkout -q scripts/bench-scale/sizes.sh
 # A destination that cannot take a file stops the run before it starts.
 cat > "$tmp/rsync-fails" <<'SH'
 #!/usr/bin/env bash
@@ -144,7 +153,7 @@ exit 23
 SH
 chmod +x "$tmp/rsync-fails"
 refused "cannot be written to" "$repo/scripts/bench-scale/run.sh" "${armed[@]}" RSYNC="$tmp/rsync-fails" SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
-  WORK="$tmp/w3" DEST=bench@keep.invalid:/keep/run1 COMMIT=0123456789abcdef0123456789abcdef01234567
+  WORK="$tmp/w3" DEST=bench@keep.invalid:/keep/run1 COMMIT="$(git -C "$repo" rev-parse HEAD)"
 # Refused: a commit that is not a full hash; an engine that is neither.
 if env DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=vellev SOURCE=/src ROWS=1 COPIES=2 WORK=/w COMMIT=abc \
   IMAGE_TAR=/i BUILT_SHA256=aa "$here/run.sh" > /dev/null 2>&1; then

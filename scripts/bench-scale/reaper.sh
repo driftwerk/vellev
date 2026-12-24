@@ -3,7 +3,7 @@
 # (DW-638): reaper.sh tick (the systemd timer, every minute: nothing before the
 # deadline) or reaper.sh now (the run has finished and shipped its results).
 # It uses the server id and the deadline fixed at install, needs neither the
-# machine that started the run nor the session that started the run, and goes on until the API says
+# machine nor the session that started the run, and goes on until the API says
 # the server is gone. It deletes the server and nothing else: it runs on that
 # server, so whatever it did after the server is gone would never run. The
 # test therefore has no volume or floating address (armed.sh refuses them) and

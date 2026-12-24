@@ -88,11 +88,18 @@ q() { printf '%q' "$1"; }
 
 # The server deletes itself before the money is spent, or nothing starts.
 sh "$(q "$here")/armed.sh"
-[ "${DRY_RUN:-}" = 1 ] || { mkdir -p "$WORK"; "$here/armed.sh" | grep "^resources: " > "$WORK/resources.txt"; }
+# The program under test is the commit asked for, from a checkout nobody
+# has touched: looked at before anything is written into the checkout (a WORK
+# directory inside it would otherwise make it dirty).
+# Tracked files unchanged, and no untracked file among what the build reads.
+sh "test -z \"\$(git -C $(q "$root") status --porcelain --untracked-files=no)\" && test -z \"\$(git -C $(q "$root") status --porcelain --untracked-files=normal -- .cargo Cargo.toml Cargo.lock rust-toolchain.toml crates scripts Dockerfile .github)\""
+sh "test \"\$(git -C $(q "$root") rev-parse HEAD)\" = $COMMIT"
+
 # Results leave as they are made, and once more however the run ends; DEST
 # must take a file now, not turn out not to after hours.
 sh "$(q "$here")/ship.sh check $(q "$DEST")"
 sh "mkdir -p $(q "$WORK")"
+[ "${DRY_RUN:-}" = 1 ] || "$here/armed.sh" | grep "^resources: " > "$WORK/resources.txt"
 [ "${DRY_RUN:-}" = 1 ] || { echo "run.sh: started $(date -u +%FT%TZ) commit $COMMIT engine $ENGINE" >> "$WORK/run.log"; cat "$WORK/resources.txt" >> "$WORK/run.log" 2>/dev/null || true; }
 if [ "${DRY_RUN:-}" = 1 ]; then
   echo "+ $here/ship.sh loop $WORK $DEST &"
@@ -118,12 +125,6 @@ else
   trap finish EXIT
 fi
 
-# The program under test is the commit asked for, from a checkout nobody
-# has touched.
-# Tracked files unchanged, and no untracked file among what the build reads
-# (the run's own output elsewhere in the checkout is not one).
-sh "test -z \"\$(git -C $(q "$root") status --porcelain --untracked-files=no)\" && test -z \"\$(git -C $(q "$root") status --porcelain --untracked-files=normal -- .cargo Cargo.toml Cargo.lock rust-toolchain.toml crates scripts Dockerfile .github)\""
-sh "test \"\$(git -C $(q "$root") rev-parse HEAD)\" = $COMMIT"
 if [ "$ENGINE" = vellev ]; then
   sh "zstd -dc $(q "$IMAGE_TAR") | docker load"
   sh "test \"\$(docker run --rm --entrypoint sha256sum vellev:bench /usr/local/bin/vellev | cut -d' ' -f1)\" = $(q "$BUILT_SHA256")"

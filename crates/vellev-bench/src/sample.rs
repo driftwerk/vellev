@@ -143,16 +143,22 @@ pub fn parse_du(text: &str) -> Option<u64> {
     text.split_whitespace().next()?.parse().ok()
 }
 
-/// A total `du` gave, taken only if every complaint it made was a file
-/// that vanished during the walk (which leaves the total whole). Any other
-/// complaint (a directory refused, an I/O error, too many open files) means
-/// it printed only what it could see, a few KiB for a store it cannot open.
+/// A total `du` gave, taken only if every complaint it made was a file or
+/// directory that vanished or was swapped during the walk (which leaves the
+/// total whole), or a line of sudo's own (a warning such as "unable to
+/// resolve host"; sudo refusing leaves no total to take). Any other complaint
+/// (a directory refused, an I/O error, too many open files) means it printed
+/// only what it could see, a few KiB for a store it cannot open.
 /// `du` is run with `LC_ALL=C`, so the words are the English ones.
 pub fn accept_du(stdout: &str, stderr: &str) -> Option<u64> {
     let only_vanished = stderr
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .all(|line| line.contains("No such file or directory"));
+        .all(|line| {
+            line.contains("No such file or directory")
+                || line.contains(": Not a directory")
+                || line.starts_with("sudo: ")
+        });
     only_vanished.then(|| parse_du(stdout)).flatten()
 }
 
@@ -173,7 +179,7 @@ pub fn du(dir: &Path) -> Result<u64> {
     let run = |sudo: bool| {
         let mut command = std::process::Command::new(if sudo { "sudo" } else { "du" });
         if sudo {
-            command.args(["-n", "env", "LC_ALL=C", "du"]);
+            command.args(["-n", "du"]);
         }
         command
             .env("LC_ALL", "C")
@@ -227,9 +233,9 @@ pub fn directories(dirs: &[(String, PathBuf)]) -> serde_json::Value {
 
 /// Why a report from `directories` cannot be trusted, one line for each
 /// directory that fails: it has no `du` figure, or (with `filled`) holds
-/// nothing, by its walk's file count or, where the walk was refused, by
-/// `du` under 8 MiB; a walked directory with a file or two but 64 KiB or less
-/// is empty too. Empty when every directory is fine.
+/// nothing: Postgres by `du` under 8 MiB however it was measured, any other
+/// directory by its walk's file count or `du` of 64 KiB or less (a refused
+/// walk by `du` alone). Empty when every directory is fine.
 pub fn unmeasured(report: &serde_json::Value, filled: bool) -> Vec<String> {
     let mut problems = Vec::new();
     let Some(dirs) = report.as_object() else {
@@ -571,6 +577,23 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn sudos_own_warnings_and_a_swapped_directory_do_not_throw_a_whole_total_away() {
+        let warn = "sudo: unable to resolve host bench: Name or service not known\n";
+        assert_eq!(accept_du("8192\t/d\n", warn), Some(8192));
+        let swapped = "du: cannot access '/d/x/y': Not a directory\n";
+        assert_eq!(accept_du("8192\t/d\n", swapped), Some(8192));
+        // sudo refusing is not a total (and prints nothing on stdout).
+        assert_eq!(accept_du("", "sudo: a password is required\n"), None);
+        assert_eq!(
+            accept_du(
+                "8192\t/d\n",
+                "du: cannot read directory '/d/x': Permission denied\n"
+            ),
+            None
+        );
     }
 
     #[test]
