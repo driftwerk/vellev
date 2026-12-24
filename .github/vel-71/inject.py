@@ -16,6 +16,12 @@ if case == "warm":
         "let file = match std::fs::File::open(&path) {",
         "std::thread::sleep(std::time::Duration::from_millis(500));\n        ",
     )
+elif case == "warm-open":
+    put(
+        "crates/vellev-node/src/reading.rs",
+        "let follower = Follower::open_through(",
+        "tokio::time::sleep(std::time::Duration::from_millis(300)).await;\n        ",
+    )
 elif case == "embed":
     api = "crates/vellev/tests/api.rs"
     # The other test embeds while the first is between its two looks.

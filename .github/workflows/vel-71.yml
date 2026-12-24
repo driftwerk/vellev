@@ -15,24 +15,28 @@ env:
 
 jobs:
   cause:
-    name: "Cause: ${{ matrix.case }}"
+    name: "Cause: a copy still opening"
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        case: [warm, embed]
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
-      - run: python3 .github/vel-71/inject.py ${{ matrix.case }}
-      - if: matrix.case == 'warm'
-        run: cargo test --locked -p vellev-node --test warm
-      - if: matrix.case == 'embed'
-        run: >-
-          cargo test --locked -p vellev --test api -- --exact
-          a_collection_that_embeds_takes_text_and_falls_back_to_words_when_it_cannot
-          a_read_turned_away_after_something_costly_was_done_for_it_stays_counted
+      - run: python3 .github/vel-71/inject.py warm-open
+      - name: The test as it was fails
+        run: |
+          git show eddb05678061e833b56fb43b8414afb987d3b30e:crates/vellev-node/tests/warm.rs \
+            > crates/vellev-node/tests/warm.rs
+          if cargo test --locked -p vellev-node --test warm a_node_started_again >out.log 2>&1; then
+            cat out.log; echo "the test passed with the delay"; exit 1
+          fi
+          cat out.log
+          grep -A3 "panicked at" out.log | grep "no tenant opened by a read"
+      - name: The test as fixed passes
+        run: |
+          git checkout -- crates/vellev-node/tests/warm.rs
+          cargo test --locked -p vellev-node --test warm a_node_started_again
 
   repeat-warm:
     name: "Repeated: warm, under load"
@@ -51,25 +55,4 @@ jobs:
               { failed=$((failed + 1)); echo "run $run failed"; cat run.log; }
           done
           echo "500 runs, $failed failed"
-          [ "$failed" = 0 ]
-
-  repeat-api:
-    name: "Repeated: api, 50 runs (${{ matrix.shard }} of 4)"
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p vellev --test api --no-run
-      - run: |
-          failed=0
-          for run in $(seq 50); do
-            cargo test -q --locked -p vellev --test api >run.log 2>&1 ||
-              { failed=$((failed + 1)); echo "run $run failed"; cat run.log; }
-          done
-          echo "50 runs, $failed failed"
           [ "$failed" = 0 ]
