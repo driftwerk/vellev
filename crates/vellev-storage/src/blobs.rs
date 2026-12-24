@@ -1438,7 +1438,7 @@ impl Reading {
             }
         }
         // A file on local disk is read in one go; any other as it arrives.
-        let (arriving, filling) = crate::account::unbooked(|| match &found.payload {
+        let (arriving, mut filling) = crate::account::unbooked(|| match &found.payload {
             GetResultPayload::Stream(_) => (found.into_stream(), 0),
             _ => {
                 let asked = found.range.end - found.range.start;
@@ -1451,7 +1451,9 @@ impl Reading {
         // neither its allocation nor its free the open's to book. It is noted
         // while still pending, so that no allocation between finds it neither.
         let mut arrive = async || {
-            let filled = crate::account::Pending::of(filling);
+            // The one buffer a file comes in: what is asked for after it,
+            // to see that it has ended, fills none.
+            let filled = crate::account::Pending::of(std::mem::take(&mut filling));
             let piece = crate::account::unaccounted(|| arriving.try_next()).await;
             if let Ok(Some(piece)) = &piece {
                 filled.arrived(piece.len());

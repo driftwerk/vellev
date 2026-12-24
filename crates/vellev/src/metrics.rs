@@ -991,7 +991,7 @@ impl Collector for Counted {
             let gauge = ConstGauge::new(i64::try_from(loading).unwrap_or(i64::MAX));
             gauge.encode(encoder.encode_descriptor(
                 "loading_bytes",
-                "About how many bytes the loads under way hold: each tenant being opened, or loading a checkpoint again, what the allocator has given out for it and not had back, the buffers being filled for it, and 64 KiB for what that misses; nothing once a load and the work it sent off have ended, whatever is still held of it",
+                "About how many bytes the loads under way hold: each tenant being opened, or loading a checkpoint again, what the allocator has given out for it and not had back, the buffers being filled for it (counted from when they are asked for), and 64 KiB for what that misses; nothing once a load and the work it sent off have ended, whatever is still held of it",
                 None,
                 gauge.metric_type(),
             )?)?;

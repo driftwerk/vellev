@@ -700,7 +700,10 @@ impl Loads {
     }
 
     /// What the loads under way hold, each at [`FLOOR`], what is booked to it
-    /// and what other threads are filling buffers with for it. None where the process's allocator books nothing.
+    /// and what other threads are filling buffers with for it. A buffer counts
+    /// from when it is asked for, before the other thread has made it: while a
+    /// file read whole waits for that thread, it is reported at up to twice
+    /// what is held of it. None where the process's allocator books nothing.
     pub fn loading(&self) -> Option<u64> {
         counting().then(|| self.sum())
     }
