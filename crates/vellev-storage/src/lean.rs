@@ -20,7 +20,8 @@
 //!
 //! A copy is made a piece at a time (DW-1125): of a file, what is held is a
 //! part of it as read, one row or operation, and a piece of the copy,
-//! however large the file. A frame's header says how long its body is and
+//! however large the file, and to copy vectors a few bytes a row of the
+//! segment besides. A frame's header says how long its body is and
 //! what it sums to, so a file is read once to learn that and again to make
 //! the copy, and vectors and logs once more before, for how wide each row's
 //! vector is and how many operations are kept. The checkpoint's manifest

@@ -144,7 +144,8 @@ changed after; drop the collection and make it again to change it.
 - A segment or log holds every collection's rows together, so a backup of a
   tenant with such a collection keeps copies of its files without it, under
   the files' names with `.lean` after them. A copy is made a piece at a
-  time, so what it holds in memory does not grow with the segment, but the
+  time, so what it holds in memory does not grow with the files' size, but
+  for a few bytes a row while a vectors file is copied. The
   file is read more than once (from the node's disk if it has it, else from
   the tenant's store), and so is the segment to copy its vectors file. Each
   file is copied once. What is saved is what the backup store holds and is
