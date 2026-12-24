@@ -161,7 +161,7 @@ async fn nothing_acknowledged_while_held(
 ) {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let until = Instant::now() + for_;
-    let mut before: Option<Vec<u64>> = None;
+    let mut before: Option<[u64; 3]> = None;
     while Instant::now() < until {
         // Read before the holder is, so that what is counted between two
         // looks that find the node holding was answered while it did.
