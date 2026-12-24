@@ -907,7 +907,7 @@ mod tests {
             let newest_below: Vec<LogPosition> = whole
                 .iter()
                 .copied()
-                .rfind(|position| position.0 < at)
+                .find(|position| position.0 < at)
                 .into_iter()
                 .collect();
             prop_assert_eq!(
