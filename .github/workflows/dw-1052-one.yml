@@ -1,9 +1,9 @@
 # Scratch: never merged. #299 at cb32598a against main: a burst of bulk writes in 2 GiB,
 # the production-sized load for an hour and a quiet end, and the burst.
-name: DW-1052 repeat
+name: DW-1052 one
 on:
   push:
-    branches: [dw-1052-repeat]
+    branches: [dw-1052-one]
 permissions:
   contents: read
 jobs:
@@ -58,9 +58,9 @@ jobs:
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
       - name: Every flush refused while twenty tenants write
         timeout-minutes: 90
-        run: measure/repeat.sh vellev:${{ matrix.image }}
+        run: measure/one.sh vellev:${{ matrix.image }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dw-1052-repeat-${{ matrix.image }}
+          name: dw-1052-one-${{ matrix.image }}
           path: measure/

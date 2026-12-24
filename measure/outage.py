@@ -44,9 +44,10 @@ def gauges():
     try:
         with urllib.request.urlopen(METRICS + "/metrics", timeout=5) as r:
             for line in r.read().decode().splitlines():
-                if line.startswith(("vellev_unflushed_bytes", "vellev_writes_held", "vellev_flush", "vellev_segments")) and "_bucket" not in line:
+                if line.startswith(("vellev_allocator", "vellev_process_resident", "vellev_memory", "vellev_merge", "vellev_tenants", "vellev_unflushed_bytes", "vellev_writes_held", "vellev_flush", "vellev_segments")) and "_bucket" not in line:
                     name, value = line.rsplit(" ", 1)
-                    name = name.split("{")[0]
+                    if not name.startswith("vellev_process_resident"):
+                        name = name.split("{")[0]
                     out[name] = out.get(name, 0) + float(value)
     except OSError:
         pass
@@ -68,6 +69,7 @@ def state():
     return subprocess.run(["docker", "inspect", "-f", "oomkilled={{.State.OOMKilled}} running={{.State.Running}} restarts={{.RestartCount}}", CONTAINER], capture_output=True, text=True).stdout.strip()
 
 timeline = []
+flying = {}
 died = threading.Event()
 def sample():
     global peak_anon
@@ -80,7 +82,11 @@ def sample():
                 anon = int(parts[1])
         peak_anon = max(peak_anon, anon)
         if anon:
-            timeline.append((round(time.time() - began, 1), anon >> 20, gauges()))
+            held = gauges()
+            stat = dict(l.split() for l in cgroup("memory.stat").splitlines() if len(l.split()) == 2)
+            row = (round(time.time() - began, 2), anon >> 20, held, {"file_mib": int(stat.get("file", 0)) >> 20, "kernel_mib": int(stat.get("kernel", 0)) >> 20, "in_flight": sorted(flying.values()), "answered": dict(statuses)})
+            timeline.append(row)
+            print("ROW", json.dumps(row), flush=True)
         if "running=false" in state():
             died.set()
             print(f"NODE DIED {state()} after {time.time() - began:.1f}s of load; the last samples (s, anon MiB, gauges):", flush=True)
@@ -150,7 +156,9 @@ def writer(t):
     start.wait()
     while time.time() < until and not died.is_set():
         began = time.time()
+        flying[t] = round(began, 2)
         status, _ = call("POST", f"/v1/tenants/{name}/changes", body, named=named)
+        flying.pop(t, None)
         with lock:
             statuses[status] = statuses.get(status, 0) + 1
             slowest = max(slowest, time.time() - began)
