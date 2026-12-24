@@ -56,9 +56,29 @@ env:
   WANT: ${{ inputs.commit || github.sha }}
 
 jobs:
+  # The rules the run's pinning and plan are held to, and the scaled
+  # fixture's, before anything is built.
+  rules:
+    name: Rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.WANT }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy==2.3.3
+      - run: |
+          scripts/bench-scale/sizes-test.sh
+          scripts/bench-scale/run-test.sh
+          python -W error::ResourceWarning -m unittest discover -s scripts/bench-fixture -p 'test_scale.py'
+
   # The program under test, built alone on a fresh runner.
   image:
     name: Vellev image
+    needs: rules
     if: inputs.engine != 'weaviate'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -107,9 +127,9 @@ jobs:
 
   scale:
     name: Scaled run
-    needs: image
+    needs: [rules, image]
     # The image job is skipped for Weaviate alone.
-    if: always() && (needs.image.result == 'success' || (inputs.engine == 'weaviate' && needs.image.result == 'skipped'))
+    if: always() && needs.rules.result == 'success' && (needs.image.result == 'success' || (inputs.engine == 'weaviate' && needs.image.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
