@@ -2086,13 +2086,17 @@ impl<'a> Copying<'a> {
         changes: &[Change],
     ) -> Result<bool> {
         let refused = matches!(refusal(error), Some(Refusal::TooLarge | Refusal::Unfit(_)));
-        // Temporary, to show the tests fail: never looked into.
-        if refused || error.is_unknown_outcome() || !refused {
+        if !(refused && error.is_unknown_outcome()) {
             return Ok(false);
         }
         let ledger = &self.plan.ledger_name;
         let wrote = changes.iter().find_map(|change| match change {
             Change::Insert {
+                collection,
+                properties,
+                ..
+            }
+            | Change::Upsert {
                 collection,
                 properties,
                 ..
