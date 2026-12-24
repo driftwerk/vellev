@@ -862,10 +862,7 @@ impl Backups {
         let mut incomplete = wanted.len() > reads_at_most;
         wanted.truncate(reads_at_most);
         let reads = 1 + wanted.len();
-        let results: Vec<(
-            String,
-            Result<Option<(String, std::result::Result<Backup, Unusable>)>>,
-        )> = stream::iter(wanted.iter().cloned().map(|key| async move {
+        let results: Vec<Asked> = stream::iter(wanted.iter().cloned().map(|key| async move {
             let got = read(self.store.as_ref(), key.clone()).await;
             (key, got)
         }))
@@ -1566,6 +1563,12 @@ enum Unusable {
     #[error("it is of another tenant of the name, or by another cluster, than where it lies says")]
     Misplaced,
 }
+
+/// A record asked for by its key, as it was read: gone, or what it is.
+type Asked = (
+    String,
+    Result<Option<(String, std::result::Result<Backup, Unusable>)>>,
+);
 
 /// What `cache` holds, as the plan asks for it: the usable ones and the keys
 /// of those that cannot be used, in key order.
