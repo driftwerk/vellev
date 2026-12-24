@@ -224,7 +224,7 @@ fn readable(url: &Url, var: impl Fn(&str) -> Option<String>) -> Result<()> {
             if value.contains(':') && !value.contains(',') && !is_ipv6(&value) {
                 bail!(
                     "VELLEV_DATABASE_URL's host has a ':' and is no IPv6 address: \
-                     a port goes in port"
+                     a port goes in port, and a zone after '%' can't be empty"
                 );
             }
         }
