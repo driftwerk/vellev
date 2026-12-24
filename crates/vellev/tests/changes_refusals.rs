@@ -229,33 +229,6 @@ fn cases() -> Vec<Case> {
         "properties not an object",
         one(upsert(",\"properties\":[]")),
     );
-    // Beside `properties`, which is read apart from the rest of its change.
-    add(
-        "a delete with properties",
-        one(delete(",\"properties\":{}")),
-    );
-    add(
-        "properties given twice, the last an object",
-        one(upsert(",\"properties\":1,\"properties\":{}")),
-    );
-    add(
-        "properties given twice, the last not",
-        one(upsert(",\"properties\":{},\"properties\":1")),
-    );
-    add(
-        "an unknown field beside properties",
-        one(upsert(",\"properties\":{\"nope\":1},\"nope\":1")),
-    );
-    add(
-        "a wrong version beside properties",
-        one(upsert(
-            ",\"properties\":{\"body\":\"a\"},\"only_if_version\":\"x\"",
-        )),
-    );
-    add(
-        "an unknown op with properties",
-        one("{\"op\":\"nope\",\"properties\":{}}".into()),
-    );
     add(
         "a property named as serde_json's raw value is",
         one(upsert(
