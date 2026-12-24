@@ -13,48 +13,42 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
-  # Each check is shown to fail: one row dropped before a comparison or a count.
+  # Each new check is shown to fail on a planted fault.
   can-fail:
-    name: "Can fail: ${{ matrix.test }}, ${{ matrix.how }}"
+    name: "Can fail: sched, ${{ matrix.how }}"
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {test: wayback, how: row, wanted: "missing=1 "}
-          - {test: restore, how: row, wanted: "missing=1 "}
-          - {test: memory, how: row, wanted: "holds 2999"}
-          - {test: memory, how: kill, wanted: "THE NODE DIED"}
+          - {how: row, wanted: "missing=1 "}
+          - {how: "off", wanted: "NO BACKUP BY ITSELF"}
     steps:
       - uses: actions/checkout@v5
-      - run: python3 .github/dw-1160/run.py selftest
       - name: The run must fail, for the planted fault
         run: |
           status=0
-          python3 .github/dw-1160/run.py ${{ matrix.test }} --sabotage ${{ matrix.how }} > run.log 2>&1 || status=$?
+          python3 .github/dw-1160/run.py sched switch --sabotage ${{ matrix.how }} > run.log 2>&1 || status=$?
           cat run.log
           [ "$status" = 1 ]
-          grep -q "SABOTAGE" run.log
           grep -q "${{ matrix.wanted }}" run.log
       - if: always()
         uses: actions/upload-artifact@v4
-        with: {name: "can-fail-${{ matrix.test }}-${{ matrix.how }}", path: results}
+        with: {name: "can-fail-sched-${{ matrix.how }}", path: results}
 
+  # Beside the can-fail jobs, to have the results sooner: read them only if those pass.
   run:
     name: "Run: ${{ matrix.name }}"
-    needs: can-fail
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {name: wayback, args: wayback}
-          - {name: restore, args: restore}
-          - {name: production, args: memory production}
-          - {name: steady, args: memory steady}
-          - {name: backup, args: backupmem}
+          - {name: sched-switch, args: sched switch}
+          - {name: sched-full, args: sched full}
+          - {name: slowsql, args: slowsql}
     steps:
       - uses: actions/checkout@v5
       - run: nproc; free -m; uname -r

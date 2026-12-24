@@ -16,6 +16,10 @@ class NoResult(Exception):
     """The run stopped early: neither a pass nor a fail."""
 
 
+# Settings Postgres is started with, where a run wants to read its log.
+PG_ARGS = []
+
+
 class Now:
     """The names of the run's containers, and its log."""
     out = node = pg = store = net = cache = None
@@ -44,7 +48,8 @@ def services():
     Now.node, Now.pg, Now.store, Now.net, Now.cache = (f"{name}-{x}" for x in ("node", "pg", "s3", "net", "cache"))
     sh("docker", "network", "create", Now.net)
     sh("docker", "run", "-d", "--name", Now.pg, "--network", Now.net, "-e", "POSTGRES_USER=vellev",
-       "-e", "POSTGRES_PASSWORD=vellev", "-e", "POSTGRES_DB=vellev", "postgres:17")
+       "-e", "POSTGRES_PASSWORD=vellev", "-e", "POSTGRES_DB=vellev", "postgres:17",
+       *[x for a in PG_ARGS for x in ("-c", a)])
     sh("docker", "run", "-d", "--name", Now.store, "--network", Now.net, "-e",
        "COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=vellev-data,vellev-backups", S3)
     for _ in range(90):
@@ -64,6 +69,12 @@ def clean():
     if log.returncode == 0 and Now.out:
         with open(Now.out.replace(".txt", ".node.log"), "a") as f:
             f.write(f"\n===== node left by a run that stopped =====\n{log.stdout}{log.stderr}")
+    if PG_ARGS and Now.out:
+        # A statement known to be slow: the log that is read must show it.
+        sh("docker", "exec", Now.pg, "psql", "-U", "vellev", "-c", "select pg_sleep(0.6)", check=False)
+        log = subprocess.run(["docker", "logs", Now.pg], capture_output=True, text=True)
+        with open(Now.out.replace(".txt", f".pg{Now.count}.log"), "w") as f:
+            f.write(log.stdout + log.stderr)
     for name in (Now.node, Now.pg, Now.store):
         sh("docker", "rm", "-fv", name, check=False)
     sh("docker", "volume", "rm", Now.cache, check=False)

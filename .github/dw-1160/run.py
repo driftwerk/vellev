@@ -8,6 +8,8 @@ Made-up data only.
   run.py restore  [--sabotage]      A: a backup of each version restored by the other
   run.py memory   production|steady [--sabotage]     B
   run.py backupmem                  B: memory and search speed while a backup runs
+  run.py sched    switch|full [--sabotage row|off]   backups the node makes by itself
+  run.py slowsql                    the steady load, with Postgres logging slow statements
 
 Exit status: 0 pass, 1 fail, 2 no result.
 """
@@ -17,10 +19,10 @@ from common import OUT_DIR, Now, say
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("test", choices=["selftest", "wayback", "restore", "memory", "backupmem"])
-    p.add_argument("load", nargs="?", choices=["production", "steady"])
+    p.add_argument("test", choices=["selftest", "wayback", "restore", "memory", "backupmem", "sched", "slowsql"])
+    p.add_argument("load", nargs="?", choices=["production", "steady", "switch", "full"])
     # row: one dropped before a comparison or count. kill: the node killed under load (memory).
-    p.add_argument("--sabotage", choices=["row", "kill"])
+    p.add_argument("--sabotage", choices=["row", "kill", "off"])
     a = p.parse_args()
     os.makedirs(OUT_DIR, exist_ok=True)
     name = "-".join(x for x in (a.test, a.load, f"sabotage-{a.sabotage}" if a.sabotage else None) if x)
@@ -38,6 +40,12 @@ if __name__ == "__main__":
         elif a.test == "memory":
             from memory import memory
             verdict, detail = memory(a.load or "production", a.sabotage)
+        elif a.test == "sched":
+            from sched import sched
+            verdict, detail = sched(a.load or "switch", a.sabotage)
+        elif a.test == "slowsql":
+            from slowsql import slowsql
+            verdict, detail = slowsql()
         else:
             from backupmem import backupmem
             verdict, detail = backupmem()
