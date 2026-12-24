@@ -52,6 +52,8 @@ struct Watch {
     ordered: bool,
     written: Mutex<Vec<String>>,
     gets: Mutex<HashMap<String, usize>>,
+    /// A key listed and gone when read, as a link may be.
+    vanish: Mutex<Option<String>>,
 }
 
 impl Watch {
@@ -61,6 +63,7 @@ impl Watch {
             ordered,
             written: Mutex::default(),
             gets: Mutex::default(),
+            vanish: Mutex::default(),
         })
     }
 
@@ -101,6 +104,11 @@ impl Blobs for Watch {
             .unwrap()
             .entry(key.to_string())
             .or_default() += 1;
+        if self.vanish.lock().unwrap().as_deref() == Some(key) {
+            return Err(StorageError::Missing {
+                key: key.to_string(),
+            });
+        }
         self.inner.get(key).await
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
@@ -547,6 +555,9 @@ async fn a_floor_that_starts_lower_than_an_earlier_plan_did_is_stopped() {
     assert!(matches!(first, Outcome::Plan(_)), "{first:?}");
     let again = plan(&store, &kept(HOUR * 40), &mut resume).await.unwrap();
     assert_eq!(again, Outcome::Stopped(Stopped::LogKeptRaised));
+    // Said once: the next plan begins again, and is not held there.
+    let next = plan(&store, &kept(HOUR * 40), &mut resume).await.unwrap();
+    assert!(matches!(next, Outcome::Plan(_)), "{next:?}");
     // Keeping less goes on.
     let mut resume = Resume::default();
     plan(&store, &kept(HOUR * 40), &mut resume).await.unwrap();
@@ -1094,4 +1105,39 @@ async fn a_gap_after_any_other_position_than_the_newest_below_is_broken() {
             "after {after}"
         );
     }
+}
+
+/// A link that is listed and gone when read, the newest below the start, is
+/// not a position the gap may be held to: the plan is not complete, however
+/// its walk is cut and taken up again.
+#[tokio::test]
+async fn a_link_that_vanishes_below_the_start_keeps_the_plan_from_claiming_the_gap() {
+    let (run, restored) = gap_run().await;
+    let records = Records::default();
+    let watch = Watch::over(run.backup.clone(), true);
+    *watch.vanish.lock().unwrap() = Some(run.timeline.link(LogPosition(5)));
+    let store = ReadOnly::new(watch);
+    let mut asked_to_the_end = 0;
+    for requests in [8, 12, 16, 20, 30, 40, 2_000] {
+        let limits = Limits {
+            requests,
+            ..Limits::default()
+        };
+        let mut resume = Resume::default();
+        for _ in 0..40 {
+            let asked = ask(&run, &records, Duration::from_secs(60), limits);
+            match plan(&store, &asked, &mut resume).await.unwrap() {
+                Outcome::Plan(found) => {
+                    assert!(
+                        !found.complete && !found.gap_checked,
+                        "{requests}: {found:?}"
+                    );
+                    asked_to_the_end += usize::from(found.start == restored);
+                }
+                Outcome::Stopped(Stopped::Budget) => break,
+                other => panic!("{requests}: {other:?}"),
+            }
+        }
+    }
+    assert!(asked_to_the_end > 3);
 }
