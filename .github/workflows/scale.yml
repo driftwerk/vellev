@@ -51,9 +51,9 @@ env:
   POSTGRES_IMAGE: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
   FIXTURE: fixture-bench-wiki1m-bge-base-v1
   # What a run is asked to do; a pull request runs the small default.
-  ENGINE: ${{ inputs.engine || 'weaviate' }}
-  ROWS: ${{ inputs.rows || '100000' }}
-  COPIES: ${{ inputs.copies || '3' }}
+  ENGINE: ${{ inputs.engine || 'vellev' }}
+  ROWS: ${{ inputs.rows || '1000000' }}
+  COPIES: ${{ inputs.copies || '1' }}
   # On a pull request github.sha is GitHub's trial merge with main, not a
   # commit of the branch: the branch's own head is built and recorded.
   WANT: ${{ inputs.commit || github.event.pull_request.head.sha || github.sha }}
