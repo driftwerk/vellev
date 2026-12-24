@@ -801,8 +801,8 @@ whole (write beside it and rename), so that none is read half-written.
   short, is asked again, as a failure of the server was, and for
   `--patience-secs` (600) rather than five times.
 - A request the node turns away (429) is asked again, waiting as long as
-  it says, for `--stall-secs` (900) before the run stops; `import
-  finalise` takes the same. The run says each minute that it is waiting.
+  it says, for `--stall-secs` (900) before the run stops. `import
+  finalise` takes the same. Either says each minute that it is waiting.
 - `--per-second` holds after a stall too, where the time lost used to be
   made up in a burst, and covers the objects a catch-up fetches one at a
   time. A rate that is not a number is refused.
@@ -865,7 +865,7 @@ New:
   how long a request turned away (`limited`, 429) goes on being asked.
   Zero unless set: a bulk writer should set minutes. `vellev import
   weaviate` does, 15 minutes for each request (`--stall-secs`).
-- `Client::times_turned_away()`.
+- `Client::times_waited()`.
 - `Client::limits()`: `Ok(None)` from a node of 0.1, which has no such
   route.
 - **How `not_served_here` is met**: as `model_unavailable` is. A read is

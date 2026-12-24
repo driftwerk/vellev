@@ -176,27 +176,27 @@ enum Import {
         classes: Vec<String>,
         /// How many seconds a request vellev turns away is asked again
         /// before this stops.
-        #[arg(long, default_value_t = 900)]
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..))]
         stall_secs: u64,
     },
 }
 
-/// `run`, saying each minute that vellev turned requests away in it, so
+/// `run`, saying each minute in which it waited on vellev that it did, so
 /// that a long wait is not a silent one.
 async fn telling_of_waits<T>(
     client: &vellev_client::Client,
     run: impl std::future::Future<Output = T>,
 ) -> T {
     let mut run = std::pin::pin!(run);
-    let mut told = client.times_turned_away();
+    let mut told = client.times_waited();
     loop {
         match tokio::time::timeout(Duration::from_secs(60), run.as_mut()).await {
             Ok(done) => return done,
             Err(_) => {
-                let times = client.times_turned_away();
+                let times = client.times_waited();
                 if times > told {
                     eprintln!(
-                        "vellev turned requests away {} times in the last minute; waiting for it to take them",
+                        "vellev did not take {} tries in the last minute, turning requests away or out of reach since it did; still waiting",
                         times - told
                     );
                     told = times;
@@ -300,7 +300,7 @@ struct ImportWeaviate {
     /// How many seconds one request vellev turns away, as a node short of
     /// memory does, is asked again before the run stops. The run goes on
     /// for as long as anything is accepted.
-    #[arg(long, default_value_t = 900)]
+    #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..))]
     stall_secs: u64,
     /// Say that nothing but an import has written, at any time since
     /// before this release first ran against them, to the collections it
@@ -720,7 +720,10 @@ async fn main() -> Result<ExitCode> {
             let patient = client
                 .tenant(&tenant)
                 .patient(Duration::from_secs(stall_secs));
-            let ended = vellev::import::finalise(&patient, &classes).await?;
+            let run = vellev::import::finalise(&patient, &classes);
+            let ended = telling_of_waits(&client, run).await.wrap_err(
+                "ending the import stopped: what was ended stays ended, and running this again ends the rest",
+            )?;
             println!("{}", serde_json::to_string_pretty(&ended)?);
             Ok(ExitCode::SUCCESS)
         }

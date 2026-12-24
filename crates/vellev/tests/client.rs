@@ -2156,7 +2156,11 @@ async fn a_patient_client_waits_as_long_as_it_is_told_and_through_other_failures
         started.elapsed() >= Duration::from_secs(2),
         "as long as told"
     );
-    assert_eq!(client.times_turned_away(), 1);
+    assert_eq!(
+        client.times_waited(),
+        4,
+        "the turning away and the failures"
+    );
 }
 
 /// A hybrid search's answer by the words alone, for the reason given.

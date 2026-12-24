@@ -771,7 +771,12 @@ fn stalled(error: eyre::Report, options: &Options) -> eyre::Report {
             "vellev was still turning a request away after {} seconds, as a node does that is short of memory, and as one does to a tenant past its rate limit or with a backlog of writes",
             options.stall.as_secs()
         ),
-        (Some(Code::Unavailable), _) | (None, Error::Http(_)) => {
+        (Some(Code::Unavailable | Code::Uncertain), _)
+        | (None, Error::Http(_) | Error::Unsettled { .. }) => {
+            "vellev stayed out of reach or unavailable".to_string()
+        }
+        // As a load balancer says of a node it cannot reach.
+        (None, Error::Status { status, .. }) if status.is_server_error() => {
             "vellev stayed out of reach or unavailable".to_string()
         }
         _ => return error,
@@ -3865,6 +3870,28 @@ mod tests {
             document_prefix: None,
             properties: vec![],
         }
+    }
+
+    #[test]
+    fn a_run_stopped_by_a_node_out_of_reach_says_how_to_go_on() {
+        let options = Options::new("kept.json".into());
+        let said = |status: u16| {
+            let error = vellev_client::Error::Status {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                body: "gateway".into(),
+            };
+            format!("{:#}", stalled(error.into(), &options))
+        };
+        assert!(said(502).contains("kept.json"), "{}", said(502));
+        assert!(!said(404).contains("kept.json"), "{}", said(404));
+    }
+
+    #[test]
+    fn a_node_is_given_some_time_to_take_a_write() {
+        let mut options = Options::new("kept.json".into());
+        assert!(options.check().is_ok());
+        options.stall = Duration::ZERO;
+        assert!(options.check().is_err());
     }
 
     #[test]

@@ -293,7 +293,9 @@ pub struct Options {
     /// fails in another way that may pass, as while a node restarts. It
     /// is the same request every time, and a node answers a try of a
     /// write it has made as it did then before it can turn it away, so a
-    /// write is not made twice.
+    /// write is not made twice. It remembers one for 15 minutes: with a
+    /// longer time than that, a write whose tries could not reach the
+    /// node for longer may be made again.
     ///
     /// Zero, the default, keeps a caller with somebody waiting from being
     /// held: such a request has its tries and no more. A bulk writer
@@ -417,8 +419,8 @@ struct Inner {
     /// That the node has said it knows base64: asked for once, and kept
     /// once yes. A no is asked again, in case it was upgraded.
     base64_known: AtomicBool,
-    /// How many tries a node has turned away.
-    turned_away: AtomicU64,
+    /// See [`Client::times_waited`].
+    waited: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -495,7 +497,7 @@ impl Client {
                 options,
                 known: Mutex::default(),
                 base64_known: AtomicBool::new(false),
-                turned_away: AtomicU64::new(0),
+                waited: AtomicU64::new(0),
             }),
         })
     }
@@ -522,11 +524,13 @@ impl Client {
         }
     }
 
-    /// How many tries this client, and those made from it, have had
-    /// turned away for asking too much: a long wait that shows no other
-    /// sign can be told of by watching it.
-    pub fn times_turned_away(&self) -> u64 {
-        self.inner.turned_away.load(Ordering::Relaxed)
+    /// How many tries have been turned away for asking too much, or have
+    /// failed while such a turning away was being waited out, of this
+    /// client and every other that shares its connections, as those made
+    /// by [`Self::patient`] do: a long wait that shows no other sign can
+    /// be told of by watching it.
+    pub fn times_waited(&self) -> u64 {
+        self.inner.waited.load(Ordering::Relaxed)
     }
 
     /// Whether the first node's process is up.
@@ -711,7 +715,7 @@ impl Client {
                     let tried = match (&failure, failure.fate(), kind) {
                         (_, Fate::Final, _) | (_, Fate::NotByThisNode, Kind::Write(_)) => None,
                         (Error::Limited { wait, .. }, ..) => {
-                            self.inner.turned_away.fetch_add(1, Ordering::Relaxed);
+                            self.inner.waited.fetch_add(1, Ordering::Relaxed);
                             let since = *turned_away.get_or_insert_with(Instant::now);
                             Some(match since.elapsed() < self.turned_away_for {
                                 true => Tried::ToldToWait(*wait),
@@ -752,6 +756,7 @@ impl Client {
                 turned_away.is_some_and(|since: Instant| since.elapsed() < self.turned_away_for);
             if waiting && matches!(tried, Tried::MayPass | Tried::Busy(_)) {
                 schedule.spare();
+                self.inner.waited.fetch_add(1, Ordering::Relaxed);
             }
             match schedule.after(tried) {
                 Next::GiveUp => return settled(kept, unsure),
