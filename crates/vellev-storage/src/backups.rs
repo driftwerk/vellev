@@ -749,6 +749,18 @@ impl Backups {
     /// written; any other, and any that cannot be read, is said and left
     /// out.
     async fn complete_under(&self, prefix: &str, tenant: &TenantId) -> Result<Vec<Backup>> {
+        let (found, _) = self.complete_found(prefix, tenant).await?;
+        Ok(found.into_iter().map(|(_, backup)| backup).collect())
+    }
+
+    /// As [`Self::complete_under`], with the key of each record, and the
+    /// keys of the complete records that could not be used, which
+    /// `complete_under` says and leaves out.
+    async fn complete_found(
+        &self,
+        prefix: &str,
+        tenant: &TenantId,
+    ) -> Result<(Vec<(String, Backup)>, Vec<String>)> {
         let listed = self.store.list(prefix).await?;
         let reads = listed
             .into_iter()
@@ -760,16 +772,45 @@ impl Backups {
                 .try_collect()
                 .await?;
         let mut found = Vec::new();
+        let mut unusable = Vec::new();
         for (key, record) in read.into_iter().flatten() {
             match record.and_then(|backup| placed(&key, tenant, backup)) {
                 Ok(backup) => found.push((key, backup)),
-                Err(unusable) => {
-                    tracing::error!(key, %unusable, "a backup record cannot be used")
+                Err(why) => {
+                    tracing::error!(key, %why, "a backup record cannot be used");
+                    unusable.push(key);
                 }
             }
         }
         found.sort_by(by_age);
-        Ok(found.into_iter().map(|(_, backup)| backup).collect())
+        unusable.sort();
+        Ok((found, unusable))
+    }
+
+    /// What the plan of a clean-up of the shipped log (DW-668) needs of the
+    /// complete backups of `owner`'s tenant: each one's id, position and
+    /// files, by the key each has in the tenant's store and by the key it is
+    /// kept under here, and the keys of the records that could not be used,
+    /// which the plan stops at where [`Self::list`] leaves them out. Reads
+    /// only.
+    pub async fn kept(&self, owner: &Owner) -> Result<crate::retention::Records> {
+        let under = of_lineage(&owner.tenant, owner.lineage);
+        let (found, unusable) = self.complete_found(&under, &owner.tenant).await?;
+        let usable = found
+            .into_iter()
+            .map(|(_, backup)| {
+                let data = backup.home().files();
+                let mut files: Vec<String> = backup.files().cloned().collect();
+                let stored: Vec<String> = files.iter().map(|key| format!("{data}{key}")).collect();
+                files.extend(stored);
+                crate::retention::Kept {
+                    id: backup.id,
+                    position: backup.position(),
+                    files,
+                }
+            })
+            .collect();
+        Ok(crate::retention::Records { usable, unusable })
     }
 
     /// The records kept in `home` whose keys end in `ending`, but those

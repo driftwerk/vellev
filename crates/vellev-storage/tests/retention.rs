@@ -1,0 +1,956 @@
+//! What a clean-up of the shipped log could delete, worked out and reported,
+//! and nothing deleted (DW-668, step 1). A real writer's history is shipped
+//! by a real shipper; the plan is compared with what the links say.
+
+mod common;
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use common::*;
+use futures::stream::BoxStream;
+use vellev_storage::backups::Held;
+use vellev_storage::coordinator::{Clock, ClusterId, Lineage, Restore, ShipBase};
+use vellev_storage::link::{self, Head, Sum, Timeline};
+use vellev_storage::restore_shipped::{assemble, Point as At};
+use vellev_storage::retention::{
+    plan, without_needed, Ask, Candidate, Kept, Limits, Outcome, Plan, ReadOnly, Records, Resume,
+    Stopped,
+};
+use vellev_storage::shipper::{replay_start, Batch, Begin, Shipper};
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+struct Always;
+
+#[async_trait]
+impl Held for Always {
+    async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    fn still(&self) -> bool {
+        true
+    }
+}
+
+fn lineage() -> Lineage {
+    Lineage(uuid::Uuid::from_u128(1))
+}
+
+fn cluster_id() -> ClusterId {
+    ClusterId(uuid::Uuid::from_u128(2))
+}
+
+fn a_backup() -> Arc<dyn Blobs> {
+    Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())))
+}
+
+/// A store that says what was asked of it, and can say it lists out of order.
+#[derive(Debug)]
+struct Watch {
+    inner: Arc<dyn Blobs>,
+    ordered: bool,
+    written: Mutex<Vec<String>>,
+    gets: Mutex<HashMap<String, usize>>,
+}
+
+impl Watch {
+    fn over(inner: Arc<dyn Blobs>, ordered: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            ordered,
+            written: Mutex::default(),
+            gets: Mutex::default(),
+        })
+    }
+
+    fn wrote(&self, how: &str, key: &str) {
+        self.written.lock().unwrap().push(format!("{how} {key}"));
+    }
+
+    fn written(&self) -> Vec<String> {
+        self.written.lock().unwrap().clone()
+    }
+
+    fn got(&self, key: &str) -> usize {
+        self.gets.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+}
+
+#[async_trait]
+impl Blobs for Watch {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.wrote("put", key);
+        self.inner.put(key, bytes).await
+    }
+    async fn put_new(
+        &self,
+        key: &str,
+        bytes: Bytes,
+    ) -> vellev_storage::Result<vellev_storage::blobs::Created> {
+        self.wrote("put_new", key);
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        *self
+            .gets
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default() += 1;
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list_from(prefix, after, limit).await
+    }
+    fn lists_from_in_key_order(&self) -> bool {
+        self.ordered
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.wrote("delete", key);
+        self.inner.delete(key).await
+    }
+    fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
+        self.inner.parts(key)
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.wrote("put_parts", key);
+        self.inner.put_parts(key, parts).await
+    }
+    async fn fetch_local(&self, key: &str) -> vellev_storage::Result<Option<Local>> {
+        self.wrote("fetch_local", key);
+        self.inner.fetch_local(key).await
+    }
+    async fn forget_local(&self, prefix: &str) -> vellev_storage::Result<()> {
+        self.wrote("forget_local", prefix);
+        self.inner.forget_local(prefix).await
+    }
+    async fn forget_damaged(&self, key: &str) {
+        self.wrote("forget_damaged", key);
+        self.inner.forget_damaged(key).await
+    }
+}
+
+struct Run {
+    cluster: Cluster,
+    backup: Arc<dyn Blobs>,
+    timeline: Timeline,
+    newest: LogPosition,
+    now: DateTime<Utc>,
+}
+
+/// A partition with notes written for `commits` hours, one an hour, with a
+/// checkpoint every `every` of them; all of it shipped from its first
+/// checkpoint, at 3.
+async fn history(commits: u64, every: u64) -> Run {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![create("notes"), upsert("notes", 1, 1)])
+        .await
+        .unwrap();
+    writer.commit(vec![upsert("notes", 2, 2)]).await.unwrap();
+    writer.flush().await.unwrap();
+    for n in 0..commits {
+        cluster.clock.advance(HOUR);
+        let object = (n % 200) as u8 + 3;
+        writer
+            .commit(vec![upsert("notes", object, n as i64)])
+            .await
+            .unwrap();
+        if (n + 1) % every == 0 {
+            writer.flush().await.unwrap();
+        }
+    }
+    let backup = a_backup();
+    let now = cluster.committed().await.incarnation;
+    let rows = cluster
+        .coordinator
+        .commits_after(&cluster.key, now, LogPosition(0), 100_000)
+        .await
+        .unwrap();
+    let first = rows
+        .iter()
+        .find(|row| row.head.0.contains("/manifest/"))
+        .expect("a checkpoint")
+        .clone();
+    let c = &cluster.coordinator;
+    c.hold_for_shipping(&cluster.key, now, first.position)
+        .await
+        .unwrap();
+    let base = ShipBase {
+        position: first.position,
+        checkpoint: first.head.clone(),
+        checkpoint_at: first.position,
+    };
+    c.record_base(&cluster.key, now, &base).await.unwrap();
+    let shipper = Shipper::new(
+        cluster.blobs.clone(),
+        backup.clone(),
+        cluster.coordinator.clone(),
+        cluster.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    let batch = shipper.ship_batch(now, 100_000).await.unwrap();
+    assert!(
+        matches!(batch, Batch::Shipped { stalled: None, .. }),
+        "{batch:?}"
+    );
+    let newest = cluster.committed().await.log_position;
+    Run {
+        timeline: shipper.timeline(now),
+        newest,
+        now: cluster.clock.now() + chrono::Duration::hours(1),
+        backup,
+        cluster,
+    }
+}
+
+async fn header(run: &Run, position: u64) -> Option<link::Header> {
+    let key = run.timeline.link(LogPosition(position));
+    let bytes = run.backup.get(&key).await.ok()?;
+    Some(link::decode(&key, &bytes).unwrap().header)
+}
+
+async fn headers(run: &Run) -> Vec<link::Header> {
+    let mut found = Vec::new();
+    for position in 1..=run.newest.0 {
+        found.extend(header(run, position).await);
+    }
+    found
+}
+
+fn cutoff_of(run: &Run, keep: Duration, newest: DateTime<Utc>) -> DateTime<Utc> {
+    let keep = chrono::Duration::from_std(keep).unwrap();
+    run.now.min(newest) - keep - keep / 10
+}
+
+/// The floor, the start and the candidates, worked out from the links alone.
+async fn model(run: &Run, keep: Duration) -> (LogPosition, LogPosition, Vec<LogPosition>) {
+    let all = headers(run).await;
+    let newest = all.last().unwrap().committed_at;
+    let cutoff = cutoff_of(run, keep, newest);
+    let l = all
+        .iter()
+        .rfind(|h| h.committed_at <= cutoff)
+        .unwrap()
+        .position;
+    let floor = all
+        .iter()
+        .rfind(|h| h.position <= l && h.head == Head::Manifest)
+        .unwrap();
+    let key = run.timeline.link(floor.position);
+    let link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
+    let Ok(format::Head::Manifest(manifest)) =
+        format::decode_head(&floor.key, link.frame.as_deref().unwrap())
+    else {
+        panic!("a checkpoint is a manifest");
+    };
+    let start = replay_start(&manifest);
+    let candidates = all
+        .iter()
+        .filter(|h| h.head == Head::Log && h.position < start)
+        .map(|h| h.position)
+        .collect();
+    (floor.position, start, candidates)
+}
+
+fn ask<'a>(run: &'a Run, records: &'a Records, keep: Duration, limits: Limits) -> Ask<'a> {
+    Ask {
+        timeline: &run.timeline,
+        shipped: Some(run.newest),
+        now: run.now,
+        keep,
+        backups: records,
+        limits,
+    }
+}
+
+async fn outcome(run: &Run, keep: Duration) -> Outcome {
+    let records = Records::default();
+    let store = ReadOnly::new(run.backup.clone());
+    plan(
+        &store,
+        &ask(run, &records, keep, Limits::default()),
+        &mut Resume::default(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn planned(run: &Run, keep: Duration) -> Plan {
+    match outcome(run, keep).await {
+        Outcome::Plan(plan) => plan,
+        Outcome::Stopped(why) => panic!("stopped: {why:?}"),
+    }
+}
+
+fn positions(plan: &Plan) -> Vec<LogPosition> {
+    plan.candidates.iter().map(|c| c.position).collect()
+}
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+#[tokio::test]
+async fn the_floor_the_start_and_the_candidates_are_what_the_links_say() {
+    let run = history(60, 10).await;
+    for keep in [HOUR * 3, DAY, HOUR * 40] {
+        let (floor, start, candidates) = model(&run, keep).await;
+        let plan = planned(&run, keep).await;
+        assert_eq!(plan.floor, floor, "{keep:?}");
+        assert_eq!(plan.start, start, "{keep:?}");
+        assert_eq!(positions(&plan), candidates, "{keep:?}");
+        assert!(plan.complete && plan.gap_checked, "{keep:?}");
+        assert!(!plan.files_checked);
+        assert_eq!(
+            plan.bytes,
+            plan.candidates.iter().map(|c| c.size).sum::<u64>()
+        );
+        assert!(!candidates.is_empty(), "{keep:?}: something to find");
+    }
+}
+
+#[tokio::test]
+async fn no_link_old_enough_is_no_floor() {
+    let run = history(20, 5).await;
+    let nothing = outcome(&run, HOUR * 24 * 30).await;
+    assert_eq!(nothing, Outcome::Stopped(Stopped::NothingOldEnough));
+}
+
+#[tokio::test]
+async fn nothing_shipped_is_nothing_to_plan() {
+    let run = history(10, 5).await;
+    let records = Records::default();
+    let store = ReadOnly::new(run.backup.clone());
+    let mut asked = ask(&run, &records, DAY, Limits::default());
+    asked.shipped = None;
+    let got = plan(&store, &asked, &mut Resume::default()).await.unwrap();
+    assert_eq!(got, Outcome::Stopped(Stopped::NothingShipped));
+}
+
+#[tokio::test]
+async fn a_checkpoint_whose_link_is_damaged_is_not_the_floor() {
+    let run = history(60, 10).await;
+    let first = planned(&run, DAY).await;
+    let key = run.timeline.link(first.floor);
+    run.backup
+        .put(&key, Bytes::from_static(b"damaged"))
+        .await
+        .unwrap();
+    let second = planned(&run, DAY).await;
+    assert!(second.floor < first.floor, "an older checkpoint");
+    let header = header(&run, second.floor.0).await.unwrap();
+    assert_eq!(header.head, Head::Manifest);
+    assert!(second.candidates.len() < first.candidates.len() + 1000);
+
+    // Every checkpoint within reach damaged: no floor.
+    let all = headers(&run).await;
+    let reach = all
+        .iter()
+        .filter(|h| h.head == Head::Manifest && h.position <= second.floor)
+        .map(|h| h.position)
+        .collect::<Vec<_>>();
+    for position in reach {
+        run.backup
+            .put(&run.timeline.link(position), Bytes::from_static(b"damaged"))
+            .await
+            .unwrap();
+    }
+    let none = outcome(&run, DAY).await;
+    assert_eq!(none, Outcome::Stopped(Stopped::NoVerifiedFloor));
+}
+
+/// The first candidate of a plan, and the plan.
+async fn first_candidate(run: &Run) -> (LogPosition, Plan) {
+    let plan = planned(run, DAY).await;
+    (plan.candidates[0].position, plan)
+}
+
+#[tokio::test]
+async fn a_candidate_that_is_not_a_log_stops_the_plan_at_its_position() {
+    let run = history(60, 10).await;
+    let (p, whole) = first_candidate(&run).await;
+    let key = run.timeline.link(p);
+    let original = run.backup.get(&key).await.unwrap();
+    let stopped = Outcome::Stopped(Stopped::Unreadable { position: Some(p) });
+
+    // Damaged.
+    run.backup
+        .put(&key, Bytes::from_static(b"damaged"))
+        .await
+        .unwrap();
+    assert_eq!(outcome(&run, DAY).await, stopped, "damaged");
+
+    // A link of another position under its key.
+    let other = run.timeline.link(LogPosition(p.0 + 1));
+    let next = run.backup.get(&other).await.unwrap();
+    run.backup.put(&key, next).await.unwrap();
+    assert_eq!(outcome(&run, DAY).await, stopped, "another position");
+
+    // A link of another timeline under its key.
+    let mut elsewhere = link::decode(&key, &original).unwrap();
+    elsewhere.header.lineage = Lineage(uuid::Uuid::from_u128(77));
+    let bytes = link::encode(&elsewhere.header, elsewhere.frame.as_deref()).unwrap();
+    run.backup.put(&key, bytes).await.unwrap();
+    assert_eq!(outcome(&run, DAY).await, stopped, "another timeline");
+
+    // A log whose frame is a checkpoint's.
+    let checkpoint = run.timeline.link(LogPosition(3));
+    let manifest = link::decode(&checkpoint, &run.backup.get(&checkpoint).await.unwrap()).unwrap();
+    let frame = manifest.frame.clone().unwrap();
+    let mut header = link::decode(&key, &original).unwrap().header;
+    header.size = frame.len() as u64;
+    header.sum = Sum::of(&frame);
+    run.backup
+        .put(&key, link::encode(&header, Some(&frame)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(outcome(&run, DAY).await, stopped, "a checkpoint's frame");
+
+    // A key under links/ that no link is put under.
+    run.backup.put(&key, original.clone()).await.unwrap();
+    let junk = format!("{}links/junk.link", run.timeline.prefix());
+    run.backup
+        .put(&junk, Bytes::from_static(b"x"))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome(&run, DAY).await,
+        Outcome::Stopped(Stopped::Unreadable { position: None }),
+        "a junk key"
+    );
+    run.backup.delete(&junk).await.unwrap();
+
+    // Missing is the one thing skipped.
+    run.backup.delete(&key).await.unwrap();
+    let skipped = planned(&run, DAY).await;
+    let expected: Vec<_> = positions(&whole).into_iter().filter(|q| *q != p).collect();
+    assert_eq!(positions(&skipped), expected);
+}
+
+#[tokio::test]
+async fn a_time_that_went_back_stops_the_plan() {
+    let run = history(60, 10).await;
+    let (p, _) = first_candidate(&run).await;
+    let key = run.timeline.link(p);
+    let mut link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
+    link.header.committed_at = run.now;
+    run.backup
+        .put(
+            &key,
+            link::encode(&link.header, link.frame.as_deref()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome(&run, DAY).await,
+        Outcome::Stopped(Stopped::TimeWentBack { position: p })
+    );
+}
+
+#[tokio::test]
+async fn a_budget_stops_a_plan_and_the_next_goes_on_from_it() {
+    let run = history(60, 10).await;
+    let whole = planned(&run, DAY).await;
+    let watch = Watch::over(run.backup.clone(), true);
+    let store = ReadOnly::new(watch.clone());
+    let records = Records::default();
+    let limits = Limits {
+        requests: 30,
+        ..Limits::default()
+    };
+    let mut resume = Resume::default();
+    let mut rounds = 0;
+    let last = loop {
+        rounds += 1;
+        assert!(rounds < 60, "it does not get on");
+        let got = plan(&store, &ask(&run, &records, DAY, limits), &mut resume)
+            .await
+            .unwrap();
+        let Outcome::Plan(got) = got else {
+            panic!("{got:?}")
+        };
+        if got.complete {
+            break got;
+        }
+        assert!(got.candidates.len() < whole.candidates.len());
+    };
+    assert!(rounds > 1, "the first plan was cut short");
+    assert_eq!(positions(&last), positions(&whole));
+    assert_eq!(last.bytes, whole.bytes);
+
+    // A checkpoint below the floor is read once, however many plans.
+    let all = headers(&run).await;
+    let below: Vec<_> = all
+        .iter()
+        .filter(|h| h.head == Head::Manifest && h.position < whole.floor)
+        .collect();
+    assert!(!below.is_empty());
+    for checkpoint in below {
+        let key = run.timeline.link(checkpoint.position);
+        assert!(watch.got(&key) <= 1, "{key} read {}", watch.got(&key));
+    }
+}
+
+#[tokio::test]
+async fn candidates_are_counted_and_not_reads() {
+    // A checkpoint every second commit: most links are checkpoints.
+    let run = history(40, 2).await;
+    let whole = planned(&run, DAY).await;
+    let n = whole.candidates.len();
+    assert!(n > 2);
+    let records = Records::default();
+    let store = ReadOnly::new(run.backup.clone());
+    for (cap, complete) in [(n, true), (n - 1, false)] {
+        let limits = Limits {
+            candidates: cap,
+            ..Limits::default()
+        };
+        let got = plan(
+            &store,
+            &ask(&run, &records, DAY, limits),
+            &mut Resume::default(),
+        )
+        .await
+        .unwrap();
+        let Outcome::Plan(got) = got else {
+            panic!("{got:?}")
+        };
+        assert_eq!(got.complete, complete, "cap {cap}");
+        assert_eq!(got.candidates.len(), cap);
+    }
+}
+
+fn kept(files: Vec<String>) -> Kept {
+    Kept {
+        id: uuid::Uuid::from_u128(5),
+        position: LogPosition(3),
+        files,
+    }
+}
+
+#[tokio::test]
+async fn a_kept_backup_is_reported_and_none_of_what_it_holds_is_a_candidate() {
+    let run = history(60, 10).await;
+    let without = planned(&run, DAY).await;
+    let files: Vec<String> = (0..4)
+        .map(|n| format!("tenant-a/0/segment/{n:020}.segment"))
+        .collect();
+    let records = Records {
+        usable: vec![kept(files.clone())],
+        unusable: vec![],
+    };
+    let store = ReadOnly::new(run.backup.clone());
+    let got = plan(
+        &store,
+        &ask(&run, &records, DAY, Limits::default()),
+        &mut Resume::default(),
+    )
+    .await
+    .unwrap();
+    let Outcome::Plan(got) = got else {
+        panic!("{got:?}")
+    };
+    assert_eq!(positions(&got), positions(&without));
+    assert_eq!(got.kept.len(), 1);
+    assert_eq!(got.kept[0].files, 4);
+    assert_eq!(got.kept[0].shipped_keys, 0);
+}
+
+#[tokio::test]
+async fn a_backup_that_lists_what_a_candidate_is_stops_the_plan_listing_nothing() {
+    let run = history(60, 10).await;
+    let (p, whole) = first_candidate(&run).await;
+    let candidate: &Candidate = &whole.candidates[0];
+    let tenant = &run.timeline.tenant;
+    let named = [
+        run.timeline.link(p),
+        candidate.key.clone(),
+        run.timeline.frame(&candidate.key),
+        format!("_backups/{tenant}/ship/anything"),
+    ];
+    for key in named {
+        let records = Records {
+            usable: vec![kept(vec![key.clone()])],
+            unusable: vec![],
+        };
+        let store = ReadOnly::new(run.backup.clone());
+        let got = plan(
+            &store,
+            &ask(&run, &records, DAY, Limits::default()),
+            &mut Resume::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&got, Outcome::Stopped(Stopped::BackupNeeds { key: k, .. }) if *k == key),
+            "{key}: {got:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_backup_record_that_cannot_be_read_stops_the_plan() {
+    let run = history(20, 5).await;
+    let records = Records {
+        usable: vec![],
+        unusable: vec!["_backups/tenant-a/records/x.backup.json".into()],
+    };
+    let store = ReadOnly::new(run.backup.clone());
+    let got = plan(
+        &store,
+        &ask(&run, &records, DAY, Limits::default()),
+        &mut Resume::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        got,
+        Outcome::Stopped(Stopped::BackupUnreadable { .. })
+    ));
+}
+
+/// Candidates of generated positions, and backups that list names drawn from
+/// the candidates' keys in every form, and from others.
+#[test]
+fn what_a_backup_lists_is_never_among_the_candidates_returned() {
+    let timeline = Timeline {
+        tenant: TenantId::new("tenant-a").unwrap(),
+        lineage: lineage(),
+        cluster: cluster_id(),
+        incarnation: Incarnation(1),
+        partition: PartitionNumber::DEFAULT,
+    };
+    let candidates: Vec<Candidate> = (1..=12)
+        .map(|n| Candidate {
+            position: LogPosition(n),
+            key: format!("tenant-a/0/log/{n:020}.log"),
+            spilled: n % 3 == 0,
+            size: n,
+        })
+        .collect();
+    let universe: Vec<String> = candidates
+        .iter()
+        .flat_map(|c| {
+            [
+                timeline.link(c.position),
+                c.key.clone(),
+                timeline.frame(&c.key),
+            ]
+        })
+        .chain((0..8).map(|n| format!("tenant-a/0/segment/{n}.segment")))
+        .collect();
+    let mut random = Random(7);
+    let (mut with_hit, mut without_hit) = (0, 0);
+    for _ in 0..400 {
+        let files: Vec<String> = universe
+            .iter()
+            .filter(|_| random.unit() < 0.04)
+            .cloned()
+            .collect();
+        let backups = [kept(files.clone())];
+        let (left, hit) = without_needed(&timeline, candidates.clone(), &backups);
+        for c in &left {
+            assert!(!files.contains(&timeline.link(c.position)), "{c:?}");
+            assert!(!files.contains(&c.key), "{c:?}");
+            assert!(
+                !c.spilled || !files.contains(&timeline.frame(&c.key)),
+                "{c:?}"
+            );
+        }
+        match hit {
+            Some(_) => with_hit += 1,
+            None => without_hit += 1,
+        }
+        assert!(left.len() <= candidates.len());
+    }
+    assert!(
+        with_hit > 20 && without_hit > 20,
+        "{with_hit} {without_hit}"
+    );
+}
+
+async fn everything(store: &Arc<dyn Blobs>) -> Vec<(String, Bytes)> {
+    let mut all = Vec::new();
+    for listed in store.list("").await.unwrap() {
+        let bytes = store.get(&listed.key).await.unwrap();
+        all.push((listed.key, bytes));
+    }
+    all.sort();
+    all
+}
+
+#[tokio::test]
+async fn a_plan_writes_and_deletes_nothing_and_cannot() {
+    let run = history(60, 10).await;
+    let before = everything(&run.backup).await;
+    let watch = Watch::over(run.backup.clone(), true);
+    let store = ReadOnly::new(watch.clone());
+    let records = Records::default();
+    let got = plan(
+        &store,
+        &ask(&run, &records, DAY, Limits::default()),
+        &mut Resume::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(got, Outcome::Plan(_)), "{got:?}");
+    assert_eq!(watch.written(), Vec::<String>::new());
+    assert_eq!(everything(&run.backup).await, before);
+
+    // Every way the view is asked to write or delete is refused, or
+    // nothing, and none reaches the store.
+    let view = store.blobs();
+    let key = "_backups/tenant-a/ship/x";
+    assert!(view.put(key, Bytes::from_static(b"x")).await.is_err());
+    assert!(view.put_new(key, Bytes::from_static(b"x")).await.is_err());
+    assert!(view.delete(&before[0].0).await.is_err());
+    let none = futures::stream::once(async { Ok(Bytes::from_static(b"x")) });
+    assert!(view.put_parts(key, Box::pin(none)).await.is_err());
+    let _ = view.fetch_local(key).await;
+    let _ = view.forget_local("_backups/").await;
+    view.forget_damaged(key).await;
+    assert_eq!(watch.written(), Vec::<String>::new(), "nothing got through");
+    assert_eq!(everything(&run.backup).await, before);
+}
+
+#[tokio::test]
+async fn a_store_that_does_not_list_in_key_order_is_not_planned() {
+    let run = history(20, 5).await;
+    let unordered = Watch::over(run.backup.clone(), false);
+    let store = ReadOnly::new(unordered);
+    let records = Records::default();
+    let got = plan(
+        &store,
+        &ask(&run, &records, DAY, Limits::default()),
+        &mut Resume::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, Outcome::Stopped(Stopped::Unsupported));
+}
+
+#[test]
+fn the_module_has_no_call_that_writes_or_deletes() {
+    let source = include_str!("../src/retention.rs");
+    for call in [
+        ".delete(",
+        ".put(",
+        ".put_new(",
+        ".put_parts(",
+        ".create(",
+        ".rename(",
+    ] {
+        assert!(!source.contains(call), "retention.rs calls {call}");
+    }
+}
+
+/// Where the notes of a partition restored from `assembled` stand.
+async fn restored_notes(
+    assembled: &vellev_storage::restore_shipped::Assembled,
+) -> Vec<Option<i64>> {
+    let lost = Cluster {
+        blobs: a_backup(),
+        ..Cluster::new().await
+    };
+    let writer = lost.writer().await;
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = writer
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    ready.commit().await.unwrap();
+    let committed = lost.committed().await;
+    let follower = Follower::open(lost.key.clone(), lost.blobs.clone(), &committed)
+        .await
+        .unwrap();
+    let objects: Vec<u8> = (1..=70).collect();
+    follower.partition().read(|state| {
+        objects
+            .iter()
+            .map(|object| n_of(state, "notes", *object))
+            .collect()
+    })
+}
+
+/// The test deletes what the plan lists, on a copy, and every point at or
+/// above the floor restores as it did.
+#[tokio::test]
+async fn every_point_at_or_above_the_floor_restores_as_before_the_candidates_go() {
+    let run = history(60, 10).await;
+    let plan = planned(&run, DAY).await;
+    let copy = a_backup();
+    for (key, bytes) in everything(&run.backup).await {
+        copy.put(&key, bytes).await.unwrap();
+    }
+    for c in &plan.candidates {
+        copy.delete(&run.timeline.link(c.position)).await.unwrap();
+        if c.spilled {
+            copy.delete(&run.timeline.frame(&c.key)).await.unwrap();
+        }
+    }
+    assert!(!plan.candidates.is_empty());
+    let mut checked = 0;
+    for position in plan.floor.0..=run.newest.0 {
+        let point = At::Position(LogPosition(position));
+        let (Ok(whole), Ok(left)) = (
+            assemble(&run.backup, &run.timeline, point).await,
+            assemble(&copy, &run.timeline, point).await,
+        ) else {
+            panic!("position {position} no longer restores");
+        };
+        assert_eq!(left.position, whole.position);
+        assert_eq!(left.committed_at, whole.committed_at);
+        assert_eq!(left.checkpoint, whole.checkpoint);
+        if position % 7 == 0 || position == plan.floor.0 || position == run.newest.0 {
+            assert_eq!(
+                restored_notes(&left).await,
+                restored_notes(&whole).await,
+                "{position}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 3);
+}
+
+/// The one gap a restore leaves: positions 7 and 8 were committed and lost,
+/// the restore's checkpoint at 9 says so. The link at 6, which it says was
+/// the last shipped before it, is not a candidate.
+#[tokio::test]
+async fn the_link_a_gap_is_declared_after_is_not_a_candidate() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![create("notes"), upsert("notes", 1, 1)])
+        .await
+        .unwrap();
+    writer.commit(vec![upsert("notes", 2, 2)]).await.unwrap();
+    writer.flush().await.unwrap();
+    for object in 3..=5 {
+        cluster.clock.advance(Duration::from_secs(10));
+        writer
+            .commit(vec![upsert("notes", object, i64::from(object))])
+            .await
+            .unwrap();
+    }
+    let backup = a_backup();
+    let now = cluster.committed().await.incarnation;
+    let c = &cluster.coordinator;
+    let rows = c
+        .commits_after(&cluster.key, now, LogPosition(0), 1_000)
+        .await
+        .unwrap();
+    let row = rows
+        .into_iter()
+        .rfind(|row| row.head.0.contains("/manifest/"))
+        .unwrap();
+    c.hold_for_shipping(&cluster.key, now, row.position)
+        .await
+        .unwrap();
+    let base = ShipBase {
+        position: row.position,
+        checkpoint: row.head.clone(),
+        checkpoint_at: row.position,
+    };
+    c.record_base(&cluster.key, now, &base).await.unwrap();
+    let shipper = Shipper::new(
+        cluster.blobs.clone(),
+        backup.clone(),
+        cluster.coordinator.clone(),
+        cluster.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    shipper.ship_batch(now, 100).await.unwrap();
+    let timeline = shipper.timeline(now);
+    // Two commits never shipped, and the store is lost.
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    writer.commit(vec![upsert("notes", 7, 7)]).await.unwrap();
+    let lost = Cluster {
+        key: cluster.key.clone(),
+        blobs: a_backup(),
+        clock: cluster.clock.clone(),
+        coordinator: cluster.coordinator.clone(),
+    };
+    let (lease, at) = lost.lease().await;
+    let reopened = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
+        .await
+        .unwrap();
+    let assembled = assemble(&backup, &timeline, At::Latest).await.unwrap();
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = reopened
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    let restored = ready.commit().await.unwrap();
+    let shipper = Shipper::new(
+        lost.blobs.clone(),
+        backup.clone(),
+        lost.coordinator.clone(),
+        lost.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    assert!(matches!(
+        shipper.rebase(now, restored).await.unwrap(),
+        Begin::Based(_)
+    ));
+    cluster.clock.advance(HOUR);
+    reopened.commit(vec![upsert("notes", 8, 8)]).await.unwrap();
+    shipper.ship_batch(now, 100).await.unwrap();
+
+    let newest = lost.committed().await.log_position;
+    let run = Run {
+        cluster: lost,
+        backup,
+        timeline,
+        newest,
+        now: cluster.clock.now() + chrono::Duration::hours(1),
+    };
+    let got = planned(&run, Duration::from_secs(60)).await;
+    assert_eq!(got.floor, restored);
+    assert_eq!(got.start, restored);
+    // 4, 5 and 6 are the logs below it; 6 is where the gap says it was
+    // declared after, and is kept.
+    assert_eq!(positions(&got), [LogPosition(4), LogPosition(5)]);
+    assert!(got.complete && got.gap_checked);
+}
