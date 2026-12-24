@@ -1120,7 +1120,9 @@ async fn a_link_that_vanishes_below_the_start_keeps_the_plan_from_claiming_the_g
     *watch.vanish.lock().unwrap() = Some(run.timeline.link(LogPosition(4)));
     let store = ReadOnly::new(watch);
     let mut cut_and_taken_up = 0;
-    for requests in [8, 10, 12, 14, 16, 18, 20, 24, 30, 40, 2_000] {
+    // Every budget in reach, so that one of them cuts the walk just after the
+    // link that vanishes, whatever the floor search costs.
+    for requests in (6..=60).chain([2_000]) {
         let limits = Limits {
             requests,
             ..Limits::default()
