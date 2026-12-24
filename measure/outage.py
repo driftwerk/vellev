@@ -37,9 +37,23 @@ def text(length):
 def ident(n):
     return str(uuid.UUID(int=n + 1))
 
+DISTINCT = os.environ.get("DISTINCT") == "1"
+
+def properties(n, pool):
+    """The pool's row, or with DISTINCT its words in an order of row n's own: no two
+    texts alike, so each has a vector made for it; the same words and length."""
+    row = pool[n % len(pool)]
+    if not DISTINCT:
+        return row
+    head, _, tail = row.partition('{"body": "')
+    body, _, rest = tail.partition('"')
+    words = body.split(" ")
+    random.Random(n).shuffle(words)
+    return head + '{"body": "' + " ".join(words) + '"' + rest
+
 def changes(first, count, pool):
     return ('{"changes":[' + ",".join(
-        '{"op":"upsert","collection":"docs","id":"%s","properties":%s}' % (ident(n), pool[n % len(pool)])
+        '{"op":"upsert","collection":"docs","id":"%s","properties":%s}' % (ident(n), properties(n, pool))
         for n in range(first, first + count)) + ']}').encode()
 
 def gauges():
