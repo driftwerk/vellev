@@ -247,6 +247,16 @@ pub struct Config {
     /// Needs `VELLEV_BACKUP_STORE`. Off unless set.
     #[arg(long, env = "VELLEV_BACKUP_SHIPPING", default_value_t = false, action = clap::ArgAction::Set)]
     pub backup_shipping: bool,
+    /// Work out what a clean-up of the shipped log could delete, and report
+    /// it in metrics and the log, keeping points restorable at least this
+    /// long, in seconds (DW-668, step 1). **Nothing is deleted**: this is a
+    /// report. Needs shipping and a backup store; at least twice
+    /// `VELLEV_BACKUP_EVERY_SECS`. Off unless set.
+    #[arg(long, env = "VELLEV_BACKUP_LOG_PLAN_SECS")]
+    pub backup_log_plan_secs: Option<u64>,
+    /// How often one tenant is planned, in seconds: at least 300.
+    #[arg(long, env = "VELLEV_BACKUP_LOG_PLAN_EVERY_SECS", default_value_t = 3600, value_parser = clap::value_parser!(u64).range(300..=7 * 24 * 60 * 60))]
+    pub backup_log_plan_every_secs: u64,
     /// How long a node's claim to back a tenant up or restore it lasts
     /// unless renewed, in seconds: a node that dies holding one blocks the
     /// tenant's backups and restores for no longer. A third of it must
@@ -865,6 +875,8 @@ impl Config {
                 .unwrap_or_default(),
             backups_scheduled: self.backups_scheduled,
             shipping: self.backup_shipping,
+            log_plan: self.backup_log_plan_secs.map(Duration::from_secs),
+            log_plan_every: Duration::from_secs(self.backup_log_plan_every_secs),
             backup_claim: Duration::from_secs(self.backup_claim_secs),
             purge_after: Duration::from_secs(self.purge_after_secs),
             transfers: self.store_client().transfers(),

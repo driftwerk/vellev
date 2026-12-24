@@ -922,7 +922,7 @@ impl Inner {
 
     /// Which tenant `tenant` is now, and as the backups this cluster takes
     /// of it know it, if there is one.
-    async fn known(&self, tenant: &TenantId) -> Result<Option<(Identity, Owner)>> {
+    pub(crate) async fn known(&self, tenant: &TenantId) -> Result<Option<(Identity, Owner)>> {
         let Some(now) = self.coordinator.identity(tenant).await? else {
             return Ok(None);
         };

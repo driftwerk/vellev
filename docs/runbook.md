@@ -417,6 +417,113 @@ not delay; the seconds a real backup store adds to a commit were not
 measured here. Measure them with the lag metric when shipping is turned on,
 and state the recovery point of the cluster from that, not from this.
 
+### The plan of the log clean-up (DW-668, step 1)
+
+`VELLEV_BACKUP_LOG_PLAN_SECS` (off unless set) makes each node work out, for
+the tenants it serves, which shipped log links and spilled log frames a
+clean-up could delete, and report it. **It deletes nothing, writes nothing
+and takes no claim; it is not the clean-up, and there is no setting here that
+turns the clean-up on.** Needs shipping and a backup store, and a value of at
+least twice `VELLEV_BACKUP_EVERY_SECS`. The plan keeps the larger of it and
+the tenant's restore window. One tenant is planned every
+`VELLEV_BACKUP_LOG_PLAN_EVERY_SECS` (3600, at least 300), by rotation, its
+default partition and current incarnation only, and only while its shipping
+is `ok`.
+
+**It reads, so it costs requests to the backup store, and needs Kingsley's
+word before it is set on a node that ships in production.** A plan reads the
+newest link, about as many links as halving finds the floor in, the floor's
+chain and every frame it needs, then every log link below the start once (up
+to 8 MiB each; a checkpoint's link is read once for good). Its budget is 256
+MiB and 2,000 requests; one cut short goes on at the tenant's next turn, in
+memory only, so a restart begins again. Each node plans the tenants it
+serves, so N nodes read N times what one would.
+
+The kept backups' records are read apart from that, with a budget of their
+own: one listing a turn, and a read of each record that is new, was written
+again or could not be used, at most 4,000 reads a turn and 8 at a time (the
+plan is one tenant at a time in one task, so that is the node's whole). A
+node keeps what it learned of each tenant's records in memory, for up to 16
+tenants (about 350 bytes a record, about 1.2 MB for a backup every fifteen
+minutes kept thirty-five days), so a steady turn is the listing and a read of
+each backup taken since. The first turn after a start reads them all: more
+than 4,000 records take several turns, and the plan says
+`backup_records_incomplete` and lists nothing until all are read. A list
+that is still being filled is never dropped for another tenant's; above 16
+tenants the ones that are done are dropped (the one planned longest ago
+first), and a tenant that finds all 16 still filling is not kept and reads
+its records again at its next turn, until a slot is free. So 16 tenants with
+more than 4,000 records each, or whose records keep failing to read, all at
+once, can hold the others back: look at `backup_records_incomplete` in the
+stops and at `vellev_log_plans_failed_total`.
+A list is dropped, filling or not, when its tenant is no longer served by the
+node, or has not been planned for two rotations of the tenants planned (a
+tenant deleted, or whose shipping is paused or stalled), so that it cannot
+hold a slot for ever.
+
+- `vellev_log_plan_candidate_links`, `_candidate_frames`, `_candidate_bytes`:
+  what the last plans of the tenants found, added up. They say what a
+  clean-up could free, never that anything was.
+- `vellev_log_plan_complete_tenants` against `vellev_log_plan_tenants`: how
+  many of those looked at every link below their start. A plan that is
+  not complete was cut short by its budget, hit the candidate cap (frozen
+  until the floor moves, about daily), or found a link listed and gone when
+  read (until the next plan, which reads again). The plan does not say which
+  of the three it was. The `_candidate_*` figures are meaningful only summed
+  over complete tenants: a tenant whose walk is longer than one plan's budget
+  shows a part of its candidates, then all of them once, then a part again. A tenant that stays
+  incomplete (capped, or still walking) keeps its resume, up to 16 tenants'
+  worth, which can keep newer incomplete tenants from resuming: a matter of
+  throughput, bounded.
+- `vellev_log_plans_stopped_total{reason}`: plans that listed nothing, by
+  reason, which carries no tenant, position or key. The log line has them.
+  `backup_records_incomplete` means some backup record is not known yet: more
+  records than one turn reads, a listing of them that failed (what is kept
+  stands, nothing is dropped), or a record listed and gone when read (pruned
+  between; it is not `backup_unreadable`). The next turns settle it; if it
+  stays, look at the backup store and at how many records there are.
+  `vellev_log_plan_last_reads` counts a plan's own requests and not the
+  reads of the backup records, which have their own budget.
+  `backup_needs` means a kept backup lists a link or spilled frame of the
+  shipped timeline by its key in the backup store, or any key under it (no
+  record this release writes does). A record lists the logs after its
+  checkpoint, and those the checkpoint replays, by their keys in the tenant's
+  store; that is its own copy's name, and does not stop a plan, `unreadable` a link that is not one
+  of the timeline or a key under `links/` that no link is put under (look
+  at it), `no_verified_floor` no checkpoint within reach with its whole
+  history, `time_went_back` a link below the floor committed after it, any link: a log,
+  a checkpoint or the one a gap is declared after (the database's clock went
+  back across a restore).
+- The candidates are an upper bound on what a clean-up may delete, not a
+  list to act on. The plan assumes, and does not check, that no checkpoint
+  above the floor replays from a start below the plan's start (it reads no
+  link at or above it). The step that deletes must read those checkpoints,
+  take the least start, and stop where it cannot; it does not run without
+  that and its tests.
+- A walk cut by its budget goes on over the next turns, and a link read in an
+  early one may be gone by the last: the plan is as old as its first read. A
+  walk that came to its end is thrown away, and the next plan reads again.
+  If the tenant's floor moves between turns (a new checkpoint becomes old
+  enough), a cut walk starts again, so a tenant with more below its start
+  than one plan can read, and a floor that moves faster than the walk, may
+  never be complete: look at `vellev_log_plan_complete_tenants` and the
+  `budget` stops.
+- A checkpoint that replays more logs than half a plan's request budget is
+  passed over for an older one, and one that does not fit what is left of the
+  plan's budget stops it at `budget`; the bytes of what that checkpoint's
+  history then reads are counted after it is read, so a plan can pass its
+  byte budget by that much.
+- `vellev_log_plans_failed_total`: plans that failed on a read that did not
+  answer. The tenant goes on from where it was.
+- The plan does not check that the floor's checkpoint files exist
+  (`files_checked` is false in the log): the store has no existence check
+  cheaper than reading a part. The clean-up, a later step, must settle it.
+- Not planned, and said so rather than guessed: a store that lists out of
+  order (local disk), the default partition's older incarnations, and
+  orphan frames of a shipper that lost a race.
+- Not guarded: that a backup pass is running on the node. The plan takes no
+  claim, so it can read beside one; it reads only.
+
 ## What a backup pass costs (DW-667)
 
 Measured on made-up data with `crates/vellev-storage/tests/backup_scale.rs`
