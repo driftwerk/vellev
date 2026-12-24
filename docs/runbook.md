@@ -453,8 +453,9 @@ that is still being filled is never dropped for another tenant's; above 16
 tenants the ones that are done are dropped (the one planned longest ago
 first), and a tenant that finds all 16 still filling is not kept and reads
 its records again at its next turn, until a slot is free. So 16 tenants with
-more than 4,000 records each, all at once, can hold the others back: look at
-`backup_records_incomplete` in the stops.
+more than 4,000 records each, or whose records keep failing to read, all at
+once, can hold the others back: look at `backup_records_incomplete` in the
+stops and at `vellev_log_plans_failed_total`.
 
 - `vellev_log_plan_candidate_links`, `_candidate_frames`, `_candidate_bytes`:
   what the last plans of the tenants found, added up. They say what a
