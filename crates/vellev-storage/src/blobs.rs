@@ -3083,6 +3083,26 @@ impl Blobs for CachedBlobs {
 
 #[cfg(test)]
 mod tests {
+    /// A file read for a load is marked pending once, for the one buffer it
+    /// comes in, and that buffer is moved onto the books and off them each as
+    /// one move.
+    #[tokio::test]
+    async fn a_file_read_is_marked_once_and_moved_whole() {
+        const BYTES: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), vec![7u8; BYTES as usize]).unwrap();
+        let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let path = object_store::path::Path::from("a");
+        crate::account::MARKED.set(0);
+        crate::account::MOVED.set(0);
+        let account = crate::account::Account::new();
+        let read = async { super::Reading::whole().more(&store, &path, BYTES).await };
+        account.of(read).await.unwrap();
+        let marked = crate::account::MARKED.get();
+        let moved = crate::account::MOVED.get();
+        assert_eq!((marked, moved), (1, 2), "marked pending, moved");
+    }
+
     use super::*;
 
     use object_store::memory::InMemory;

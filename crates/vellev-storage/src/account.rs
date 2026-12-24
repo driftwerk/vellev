@@ -167,6 +167,10 @@ impl Pending {
     /// Of a buffer of `bytes`, at the size it is given out.
     #[must_use]
     pub fn of(bytes: usize) -> Self {
+        #[cfg(test)]
+        if bytes > 0 {
+            MARKED.set(MARKED.get() + 1);
+        }
         let pending = Self(current(), given(bytes) as isize);
         if let Some(account) = &pending.0 {
             account.pending.fetch_add(pending.1, Ordering::Relaxed);
@@ -211,10 +215,14 @@ fn between_the_two() {}
 #[cfg(test)]
 thread_local! {
     static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// The buffers this thread marked pending, and the moves it made.
+    pub(crate) static MARKED: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static MOVED: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 fn between_the_two() {
+    MOVED.set(MOVED.get() + 1);
     if let Some(look) = BETWEEN.take() {
         look();
     }
@@ -694,9 +702,10 @@ impl Loads {
     /// What the loads under way hold, each at [`FLOOR`], what is booked to it
     /// and what other threads are filling buffers with for it. None where the process's allocator books nothing.
     pub fn loading(&self) -> Option<u64> {
-        if !counting() {
-            return None;
-        }
+        counting().then(|| self.sum())
+    }
+
+    fn sum(&self) -> u64 {
         let mut accounts = self.accounts.lock().expect("accounts lock");
         let mut loading = 0;
         accounts.retain(|account| {
@@ -707,7 +716,7 @@ impl Loads {
             loading += FLOOR + u64::try_from(held + pending).unwrap_or(0);
             true
         });
-        Some(loading)
+        loading
     }
 }
 
@@ -725,49 +734,66 @@ fn counting() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        given, start_keeper, Account, Keeper, Pending, Threads, BETWEEN, FLUSHED,
+        given, start_keeper, Account, Keeper, Loads, Pending, Threads, BETWEEN, FLOOR, FLUSHED,
         KEEPER_RETRIED_AFTER,
     };
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A look taken while a buffer is on its way, in either direction, waits
-    /// for the move to end: it never sees the buffer in neither count.
+    /// A look taken while a buffer is on its way, in either direction, by an
+    /// account or through what the node reports, waits for the move to end:
+    /// it never sees the buffer in neither count.
     #[test]
     fn a_buffer_on_its_way_is_never_seen_in_neither() {
         const BYTES: usize = 1 << 20;
-        for going in [false, true] {
-            let account = Account::new();
+        for (going, reported) in [(false, false), (true, false), (false, true), (true, true)] {
+            let loads = std::sync::Arc::new(Loads::default());
+            let told = std::sync::Arc::new(std::sync::Mutex::new(None));
+            loads.watch({
+                let told = told.clone();
+                move |account| *told.lock().unwrap() = Some(account)
+            });
+            let load = loads.of(|| async {});
+            let account = told.lock().unwrap().take().unwrap();
             let (saw, seen) = std::sync::mpsc::channel();
-            let looked = account.clone();
-            let look = move || {
-                std::thread::spawn(move || saw.send(looked.covered()).unwrap());
-            };
             let seen = std::sync::Arc::new(std::sync::Mutex::new(seen));
-            let early = seen.clone();
-            let look = move || {
-                look();
-                let wait = std::time::Duration::from_millis(200);
-                let early = early.lock().unwrap().recv_timeout(wait);
-                assert!(early.is_err(), "looked in the middle of a move: {early:?}");
+            let look = {
+                let (seen, looked, loads) = (seen.clone(), account.clone(), loads.clone());
+                move || {
+                    std::thread::spawn(move || {
+                        let counted = if reported {
+                            (loads.sum() - FLOOR) as isize
+                        } else {
+                            let (held, pending) = looked.covered();
+                            held + pending
+                        };
+                        saw.send(counted).unwrap();
+                    });
+                    let wait = std::time::Duration::from_millis(200);
+                    let early = seen.lock().unwrap().recv_timeout(wait);
+                    assert!(early.is_err(), "looked in the middle of a move: {early:?}");
+                }
             };
-            account.during(|| {
+            // The buffer stays the load's until the look is in.
+            let held = account.during(|| {
+                let filled = Pending::of(BYTES);
                 if going {
-                    Pending::of(BYTES).arrived(BYTES);
+                    filled.arrived(BYTES);
                     BETWEEN.set(Some(Box::new(look)));
-                    drop(Pending::going(BYTES));
+                    Some(Pending::going(BYTES))
                 } else {
-                    let filled = Pending::of(BYTES);
                     BETWEEN.set(Some(Box::new(look)));
                     filled.arrived(BYTES);
+                    None
                 }
             });
             let wait = std::time::Duration::from_secs(10);
-            let (held, pending) = seen.lock().unwrap().recv_timeout(wait).unwrap();
+            let counted = seen.lock().unwrap().recv_timeout(wait).unwrap();
             assert!(
-                held + pending >= BYTES as isize,
-                "{held} held, {pending} pending"
+                counted >= BYTES as isize,
+                "{counted} counted, going {going}"
             );
+            drop((held, load));
         }
     }
 
