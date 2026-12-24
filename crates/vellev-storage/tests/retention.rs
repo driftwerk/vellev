@@ -904,10 +904,16 @@ async fn every_point_at_or_above_the_floor_restores_as_before_the_candidates_go(
     assert!(checked > 3);
 }
 
-/// The one gap a restore leaves: positions 7 and 8 were committed and lost,
-/// the restore's checkpoint at 9 says so. The link at 6, which it says was
-/// the last shipped before it, is not a candidate.
-async fn gap_run() -> (Run, LogPosition) {
+/// How many logs lie between the checkpoint at 3 and the gap: a walk long
+/// enough that many request budgets cut it in different places.
+const GAP_LOGS: u64 = 30;
+
+/// The one gap a restore leaves: after the last shipped log, at `last`, two
+/// positions were committed and lost, and the restore's checkpoint, the
+/// run's next link, says so. The link at `last`, which it says was the last
+/// shipped before it, is not a candidate. Returns the run, the restore's
+/// checkpoint and `last`.
+async fn gap_run() -> (Run, LogPosition, LogPosition) {
     let cluster = Cluster::new().await;
     let writer = cluster.writer().await;
     writer
@@ -916,7 +922,7 @@ async fn gap_run() -> (Run, LogPosition) {
         .unwrap();
     writer.commit(vec![upsert("notes", 2, 2)]).await.unwrap();
     writer.flush().await.unwrap();
-    for object in 3..=5 {
+    for object in 3..=(2 + GAP_LOGS as u8) {
         cluster.clock.advance(Duration::from_secs(10));
         writer
             .commit(vec![upsert("notes", object, i64::from(object))])
@@ -954,8 +960,8 @@ async fn gap_run() -> (Run, LogPosition) {
     shipper.ship_batch(now, 100).await.unwrap();
     let timeline = shipper.timeline(now);
     // Two commits never shipped, and the store is lost.
-    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
-    writer.commit(vec![upsert("notes", 7, 7)]).await.unwrap();
+    writer.commit(vec![upsert("notes", 200, 6)]).await.unwrap();
+    writer.commit(vec![upsert("notes", 201, 7)]).await.unwrap();
     let lost = Cluster {
         key: cluster.key.clone(),
         blobs: a_backup(),
@@ -1007,18 +1013,19 @@ async fn gap_run() -> (Run, LogPosition) {
         newest,
         now: cluster.clock.now() + chrono::Duration::hours(1),
     };
-    (run, restored)
+    (run, restored, LogPosition(3 + GAP_LOGS))
 }
 
 #[tokio::test]
 async fn the_link_a_gap_is_declared_after_is_not_a_candidate() {
-    let (run, restored) = gap_run().await;
+    let (run, restored, last) = gap_run().await;
     let got = planned(&run, Duration::from_secs(60)).await;
     assert_eq!(got.floor, restored);
     assert_eq!(got.start, restored);
-    // 4, 5 and 6 are the logs below it; 6 is where the gap says it was
-    // declared after, and is kept.
-    assert_eq!(positions(&got), [LogPosition(4), LogPosition(5)]);
+    // The logs from 4 to `last` are below it; `last` is where the gap says it
+    // was declared after, and is kept.
+    let logs: Vec<LogPosition> = (4..last.0).map(LogPosition).collect();
+    assert_eq!(positions(&got), logs);
     assert!(got.complete && got.gap_checked);
 
     // A gap that says another position was the last shipped before it than
@@ -1026,7 +1033,7 @@ async fn the_link_a_gap_is_declared_after_is_not_a_candidate() {
     let key = run.timeline.link(restored);
     let mut link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
     link.header.gap = Some(link::Gap {
-        after: LogPosition(5),
+        after: LogPosition(last.0 - 1),
     });
     run.backup
         .put(
@@ -1047,7 +1054,7 @@ async fn the_link_a_gap_is_declared_after_is_not_a_candidate() {
 /// sound gap broken (or, as it holds the other way, a broken one sound).
 #[tokio::test]
 async fn the_newest_link_below_the_start_is_found_however_the_walk_is_cut() {
-    let (run, restored) = gap_run().await;
+    let (run, restored, last) = gap_run().await;
     let records = Records::default();
     let store = ReadOnly::new(run.backup.clone());
     let mut got_through = 0;
@@ -1063,7 +1070,10 @@ async fn the_newest_link_below_the_start_is_found_however_the_walk_is_cut() {
             match plan(&store, &asked, &mut resume).await.unwrap() {
                 Outcome::Plan(found) if found.complete => {
                     assert_eq!(found.start, restored, "{requests}");
-                    assert_eq!(positions(&found), [LogPosition(4), LogPosition(5)]);
+                    assert_eq!(
+                        positions(&found),
+                        (4..last.0).map(LogPosition).collect::<Vec<_>>()
+                    );
                     assert!(found.gap_checked, "{requests}");
                     got_through += usize::from(cut);
                     break;
@@ -1076,7 +1086,7 @@ async fn the_newest_link_below_the_start_is_found_however_the_walk_is_cut() {
         }
     }
     assert!(
-        got_through > 0,
+        got_through > 10,
         "walks cut and taken up again: {got_through}"
     );
 }
@@ -1085,9 +1095,10 @@ async fn the_newest_link_below_the_start_is_found_however_the_walk_is_cut() {
 /// that is: a gap after any other position than the newest listed is broken.
 #[tokio::test]
 async fn a_gap_after_any_other_position_than_the_newest_below_is_broken() {
-    let (run, restored) = gap_run().await;
-    // (8 is no gap at all: a gap over no position is not a link.)
-    for after in [1, 2, 3, 4, 5, 7] {
+    let (run, restored, last) = gap_run().await;
+    // Not `last + 2`, the position before the checkpoint: that is a gap over
+    // no position, which is not a link.
+    for after in [1, 2, 3, 4, last.0 - 1, last.0 + 1] {
         let key = run.timeline.link(restored);
         let mut link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
         link.header.gap = Some(link::Gap {
@@ -1113,7 +1124,7 @@ async fn a_gap_after_any_other_position_than_the_newest_below_is_broken() {
 /// its walk is cut and taken up again.
 #[tokio::test]
 async fn a_link_that_vanishes_below_the_start_keeps_the_plan_from_claiming_the_gap() {
-    let (run, restored) = gap_run().await;
+    let (run, restored, _) = gap_run().await;
     let records = Records::default();
     let watch = Watch::over(run.backup.clone(), true);
     // The first link read below the start: a cut after it leaves the flag to
@@ -1149,5 +1160,5 @@ async fn a_link_that_vanishes_below_the_start_keeps_the_plan_from_claiming_the_g
         // up again by a plan that did not see the link that vanished.
         cut_and_taken_up += usize::from(looked_at.len() > 1);
     }
-    assert!(cut_and_taken_up > 0, "{cut_and_taken_up}");
+    assert!(cut_and_taken_up > 10, "{cut_and_taken_up}");
 }
