@@ -399,3 +399,38 @@ async fn what_a_replay_took_goes_at_the_first_flush() {
         "{replayed} bytes counted of the replay, {flushed} once flushed"
     );
 }
+
+/// A row no tenant here has yet.
+fn one() -> Mutation {
+    Mutation::Upsert {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(u128::MAX)),
+        properties: json!({ "title": "one more" }).as_object().unwrap().clone(),
+        vector: Some(vec![1.0, 2.0]),
+        only_if_version: None,
+    }
+}
+
+/// What the segments' load took is theirs, and stays past a flush.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_segments_took_stays_past_a_flush() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 5_000).await;
+    first.shutdown().await;
+    drop(first);
+
+    let writing = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = writing.tenant(&tenant).await.unwrap();
+    let opened = writing.resident();
+    writer.write(vec![one()]).await.unwrap();
+    writer.flush().await.unwrap();
+    let flushed = writing.resident();
+    assert!(
+        flushed >= opened / 10 * 9,
+        "{opened} bytes counted as opened, {flushed} after a flush of one row"
+    );
+}
