@@ -1128,7 +1128,7 @@ impl Partition {
                         let replaying = self.replaying.lock().expect("hook lock").clone();
                         // The turn to catch up is held until what is replayed is
                         // published, or this is given up and the replay ends.
-                        let (state, together, _seen) = at_once(move || {
+                        let (state, together, _seen) = blocking(move || {
                             #[cfg(test)]
                             if let Some(Hook(then)) = replaying {
                                 then();
@@ -1161,7 +1161,7 @@ impl Partition {
                 let epoch = committed.epoch;
                 #[cfg(test)]
                 let replaying = self.replaying.lock().expect("hook lock").clone();
-                let together = at_once(move || {
+                let together = blocking(move || {
                     let _seen = seen;
                     let mut most = state::Together::default();
                     for run in logs.chunks(REPLAYED_TOGETHER) {

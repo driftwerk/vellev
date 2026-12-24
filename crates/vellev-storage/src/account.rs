@@ -11,7 +11,7 @@ use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::task::{Context, Poll};
 
 /// How many counts an account is split among, a thread to one, so that the
@@ -187,6 +187,36 @@ pub(crate) fn unaccounted<F: Future>(make: impl FnOnce() -> F) -> Accounted<F> {
     }
 }
 
+/// Something another made where nothing was booked, dropped so too, however
+/// it goes: read to its end, failed, or given up.
+pub(crate) struct Theirs<T>(ManuallyDrop<T>);
+
+impl<T> Theirs<T> {
+    pub(crate) fn new(theirs: T) -> Self {
+        Self(ManuallyDrop::new(theirs))
+    }
+}
+
+impl<T> std::ops::Deref for Theirs<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for Theirs<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T> Drop for Theirs<T> {
+    fn drop(&mut self) {
+        // SAFETY: dropped once, here, and not used after.
+        unbooked(|| unsafe { ManuallyDrop::drop(&mut self.0) });
+    }
+}
+
 /// Run `f` booking nothing.
 pub fn unbooked<T>(f: impl FnOnce() -> T) -> T {
     let _nothing = Entered::of(None);
@@ -203,92 +233,114 @@ pub(crate) fn carried<T>(work: impl FnOnce() -> T + Send + 'static) -> impl FnOn
     }
 }
 
-/// How many pools are kept for the next opens once their own have ended.
+/// How many pools there are, at the most.
 const POOLS_KEPT: usize = 4;
 
-/// How many pools there are to keep, lent or not.
-static KEPT: AtomicUsize = AtomicUsize::new(0);
+/// The pools loads' parallel work runs on: made as they are first needed,
+/// [`POOLS_KEPT`] at the most, and kept for the life of the process. A thread
+/// that exits leaves memory behind it (an epoch's garbage, a couple of KiB),
+/// which no account can be told of.
+struct Pools {
+    free: Vec<rayon::ThreadPool>,
+    made: usize,
+}
 
-/// Pools no open holds.
-static POOLS: Mutex<Vec<rayon::ThreadPool>> = Mutex::new(Vec::new());
+static POOLS: Mutex<Pools> = Mutex::new(Pools {
+    free: Vec::new(),
+    made: 0,
+});
+static GIVEN_BACK: Condvar = Condvar::new();
 
 thread_local! {
     // What a lent pool's thread has entered, for as long as it is lent.
     static LENT_TO: RefCell<Option<Entered>> = const { RefCell::new(None) };
 }
 
-/// The threads an open's parallel work runs on: its alone while it holds
-/// them, where it has an account, so that no thread takes up another open's
-/// work and books it wrong; otherwise those the caller is on.
-///
-/// A pool is lent rather than made and ended for each open: a thread that
-/// exits leaves memory behind it (an epoch's garbage, a couple of KiB),
-/// which no account can be told of.
-pub(crate) struct Threads(Option<Lent>);
-
-struct Lent {
-    pool: rayon::ThreadPool,
-    /// Whether it outlasts the open it is lent to.
-    kept: bool,
+/// The threads a load's parallel work runs on. Where it has an account, each
+/// run borrows a pool for itself, so that no thread takes up another load's
+/// work and books it wrong, and gives it back as the run ends: how many there
+/// are does not grow with the loads at once. A run waits for one, so it is
+/// made off the async threads. Without an account, the caller's own threads.
+pub(crate) struct Threads {
+    account: Option<Arc<Account>>,
+    size: usize,
 }
 
-impl Threads {
-    pub(crate) fn of_the_current_account(threads: usize) -> Result<Self, String> {
-        let Some(account) = current() else {
-            return Ok(Self(None));
-        };
-        let kept = unbooked(|| {
-            let mut pools = POOLS.lock().expect("kept pools lock");
-            let at = pools
-                .iter()
-                .position(|pool| pool.current_num_threads() == threads);
-            at.map(|at| pools.swap_remove(at))
-        });
-        let lent = match kept {
-            Some(pool) => Lent { pool, kept: true },
-            None => {
-                let make = || {
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(threads)
-                        .thread_name(|_| "vellev-open".to_string())
-                        .build()
-                        .map_err(|error| error.to_string())
-                };
-                let kept = KEPT
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |kept| {
-                        (kept < POOLS_KEPT).then_some(kept + 1)
-                    })
-                    .is_ok();
-                // One that outlasts the open is no open's to hold; one that
-                // ends with it is that open's.
-                let pool = if kept { unbooked(make) } else { make() };
-                if pool.is_err() && kept {
-                    KEPT.fetch_sub(1, Ordering::Relaxed);
-                }
-                Lent { pool: pool?, kept }
-            }
-        };
-        lent.pool.broadcast(|_| LENT_TO.set(Some(account.enter())));
-        Ok(Self(Some(lent)))
-    }
+/// A pool while it is lent: given back as this goes, however the work ends.
+struct Lent(Option<rayon::ThreadPool>);
 
-    pub(crate) fn run<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
-        match &self.0 {
-            Some(lent) => lent.pool.install(work),
-            None => work(),
-        }
-    }
-}
-
-impl Drop for Threads {
+impl Drop for Lent {
     fn drop(&mut self) {
-        let Some(Lent { pool, kept }) = self.0.take() else {
+        let Some(pool) = self.0.take() else {
             return;
         };
         pool.broadcast(|_| LENT_TO.set(None));
-        if kept {
-            unbooked(|| POOLS.lock().expect("kept pools lock").push(pool));
+        // The pools are the process's: see the module's note.
+        unbooked(|| {
+            POOLS.lock().expect("pools lock").free.push(pool);
+            GIVEN_BACK.notify_one();
+        });
+    }
+}
+
+impl Threads {
+    /// Of `size` threads a run.
+    pub(crate) fn of_the_current_account(size: usize) -> Result<Self, String> {
+        let threads = Self {
+            account: current(),
+            size,
+        };
+        // One made now, where a failure to make it can be told.
+        if threads.account.is_some() {
+            unbooked(|| {
+                let mut pools = POOLS.lock().expect("pools lock");
+                if pools.made == 0 {
+                    pools.free.push(Self::made(size)?);
+                    pools.made = 1;
+                }
+                Ok::<_, String>(())
+            })?;
         }
+        Ok(threads)
+    }
+
+    fn made(size: usize) -> Result<rayon::ThreadPool, String> {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(size)
+            .thread_name(|_| "vellev-open".to_string())
+            .build()
+            .map_err(|error| error.to_string())
+    }
+
+    /// A free pool, or a new one while there may be one more, or else the
+    /// next one given back.
+    fn borrowed(&self) -> Lent {
+        unbooked(|| {
+            let mut pools = POOLS.lock().expect("pools lock");
+            loop {
+                if let Some(pool) = pools.free.pop() {
+                    return Lent(Some(pool));
+                }
+                if pools.made < POOLS_KEPT {
+                    // Where no more can be made, those there are do.
+                    if let Ok(pool) = Self::made(self.size) {
+                        pools.made += 1;
+                        return Lent(Some(pool));
+                    }
+                }
+                pools = GIVEN_BACK.wait(pools).expect("pools lock");
+            }
+        })
+    }
+
+    pub(crate) fn run<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        let Some(account) = &self.account else {
+            return work();
+        };
+        let lent = self.borrowed();
+        let pool = lent.0.as_ref().expect("lent until dropped");
+        pool.broadcast(|_| LENT_TO.set(Some(account.enter())));
+        pool.install(work)
     }
 }
 

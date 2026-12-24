@@ -1434,7 +1434,7 @@ impl Reading {
             }
         }
         // A file on local disk is read in one go; any other as it arrives.
-        let (mut arriving, filling) = crate::account::unbooked(|| match &found.payload {
+        let (arriving, filling) = crate::account::unbooked(|| match &found.payload {
             GetResultPayload::Stream(_) => (found.into_stream(), 0),
             _ => {
                 let asked = found.range.end - found.range.start;
@@ -1442,6 +1442,7 @@ impl Reading {
                 (futures::stream::once(found.bytes()).boxed(), asked)
             }
         });
+        let mut arriving = crate::account::Theirs::new(arriving);
         // Made by another thread: an open's to hold while it is here, and
         // neither its allocation nor its free the open's to book. It is noted
         // while still pending, so that no allocation between finds it neither.
@@ -1462,7 +1463,6 @@ impl Reading {
             crate::account::note(-held);
             crate::account::unbooked(|| drop(piece));
         }
-        crate::account::unbooked(|| drop(arriving));
         Ok(())
     }
 
