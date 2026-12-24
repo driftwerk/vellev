@@ -36,8 +36,8 @@
 //!    the answer in hand is not kept back for a better one that may never
 //!    come. A client of one address sends nothing more at all.
 //!
-//! So a request is sent at most as many times as it has tries and one
-//! less than there are addresses.
+//! So a request that is not being waited for as in rule 5 is sent at most
+//! as many times as it has tries and one less than there are addresses.
 //!
 //! A write a node says it cannot do is outside these rules from then on:
 //! each address not yet sent it is sent it once, at once, and no other.

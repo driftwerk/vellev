@@ -280,13 +280,13 @@ pub struct Options {
     /// times and one less than there are addresses: an address that says
     /// it cannot do the request as it is set up costs no try while
     /// another has yet to say so, and an address asked whether it can
-    /// better a search ranked by the words alone costs none. A write is
-    /// sent at most this many times, unless it is waiting out a node that
-    /// turns it away: see [`Self::turned_away_for`]. Otherwise a request
-    /// may take as long as that many tries of [`Self::timeout`] each, and
-    /// the waits between, none longer than a minute. Once a node has said
-    /// it cannot do a write, each address not yet asked is asked once,
-    /// whatever the tries, and no other, and nothing is waited out.
+    /// better a search ranked by the words alone costs none. Once a node
+    /// has said it cannot do a write, each address not yet asked is asked
+    /// once, whatever the tries, and no other, and nothing is waited out.
+    /// A request waiting out a node that turns it away is not held to its
+    /// tries: see [`Self::turned_away_for`]. Otherwise a request takes no
+    /// longer than [`Self::timeout`] for each time it is sent, and the
+    /// waits between, none longer than a minute.
     pub attempts: u32,
     /// How long to wait before an address is asked again; each wait after
     /// is twice the one before, up to five seconds. An address that turns
@@ -301,7 +301,9 @@ pub struct Options {
     /// fails in another way that may pass, as while a node restarts. It
     /// is the same request every time, and a node answers a try of a
     /// write it has made as it did then before it can turn it away, so a
-    /// write is not made twice. It remembers one for 15 minutes: with a
+    /// write is not made twice. The wait ends early if a node says it
+    /// cannot use the model for a write, when each address not yet asked
+    /// is asked once, or if a write is told its tenant is not served. It remembers one for 15 minutes: with a
     /// longer time than that, a write whose tries could not reach the
     /// node for longer may be made again.
     ///

@@ -2143,6 +2143,22 @@ async fn the_model_is_still_told_past_an_address_that_leaves_the_write_in_doubt(
 }
 
 #[tokio::test]
+async fn a_patient_client_waits_out_nothing_once_a_node_cannot_embed_the_write() {
+    let (unable, _) = modelless((200, json!(null))).await;
+    let other = Stub::answering(|_, _| (429, failure("limited"))).await;
+    let options = quick(4).turned_away_for(Duration::from_secs(30));
+    let client = Client::connect(&[&unable.url, &other.url], KEY, options).unwrap();
+    let notes = client.tenant(&tenant("acme")).collection(&notes_named());
+    let failed = notes
+        .put(oid(1), &content("fox", 1, None))
+        .await
+        .unwrap_err();
+    assert!(failed.is_model_unavailable(), "{failed}");
+    assert_eq!((unable.asked("acme"), other.asked("acme")), (1, 1));
+    assert_eq!(client.times_waited(), 0);
+}
+
+#[tokio::test]
 async fn a_strong_client_asks_for_every_read_to_be_strong() {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = asked.clone();

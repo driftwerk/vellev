@@ -890,7 +890,9 @@ New:
 - `Options::turned_away_for`, `Client::patient` and `Tenant::patient`:
   how long a request turned away (`limited`, 429) goes on being asked.
   Zero unless set: a bulk writer should set minutes. `vellev import
-  weaviate` does, 15 minutes for each request (`--stall-secs`).
+  weaviate` does, 15 minutes for each request (`--stall-secs`). The wait
+  ends early for a write a node cannot embed, or is told its tenant is not
+  served.
 - `Client::times_waited()`.
 - `Client::strong` and `Tenant::strong`: reads with
   `x-vellev-consistency: strong`.
