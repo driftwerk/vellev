@@ -987,6 +987,15 @@ impl Collector for Counted {
             let mut family = encoder.encode_descriptor(name, help, None, gauge0.metric_type())?;
             gauge_of(value).encode(family.encode_family(&[("by", "rows")])?)?;
         }
+        if let Some(loading) = node.loading() {
+            let gauge = ConstGauge::new(i64::try_from(loading).unwrap_or(i64::MAX));
+            gauge.encode(encoder.encode_descriptor(
+                "loading_bytes",
+                "About how many bytes the loads under way hold: each tenant being opened, or loading a checkpoint again, what the allocator has given out for it and not had back, and 64 KiB for what that misses; nothing once a load and the work it sent off have ended, whatever is still held of it",
+                None,
+                gauge.metric_type(),
+            )?)?;
+        }
         if let Some(budget) = node.memory_budget() {
             let gauge = gauge_of(budget);
             gauge.encode(encoder.encode_descriptor(

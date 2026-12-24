@@ -14,6 +14,8 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 
+use vellev_storage::account;
+
 /// The allocator the `vellev` binary runs on, and its tests that hold it to
 /// giving memory back.
 pub struct Allocator(tikv_jemallocator::Jemalloc);
@@ -82,23 +84,42 @@ impl Default for Allocator {
     }
 }
 
+/// Tell the account this thread works for of the `by` allocations at `at`:
+/// at the size jemalloc gave, asked only where there is one to tell (node
+/// memory note, M6b).
+unsafe fn book(at: *const u8, by: isize) {
+    if account::booking() && !at.is_null() {
+        // SAFETY: `at` is jemalloc's, and not yet freed.
+        account::note(by * unsafe { tikv_jemallocator::usable_size(at) } as isize);
+    }
+}
+
 // SAFETY: every call is jemalloc's, as `tikv_jemallocator::Jemalloc` makes
-// it, with the layout it is given.
+// it, with the layout it is given; booking it neither allocates nor frees.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { self.0.alloc(layout) }
+        let at = unsafe { self.0.alloc(layout) };
+        unsafe { book(at, 1) };
+        at
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        unsafe { self.0.alloc_zeroed(layout) }
+        let at = unsafe { self.0.alloc_zeroed(layout) };
+        unsafe { book(at, 1) };
+        at
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { book(ptr, -1) };
         unsafe { self.0.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        unsafe { self.0.realloc(ptr, layout, new_size) }
+        unsafe { book(ptr, -1) };
+        let at = unsafe { self.0.realloc(ptr, layout, new_size) };
+        // Where it could not be grown, what was there still is.
+        unsafe { book(if at.is_null() { ptr } else { at }, 1) };
+        at
     }
 }
 
