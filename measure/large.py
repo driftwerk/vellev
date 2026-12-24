@@ -20,6 +20,21 @@ def anon(pid):
     raise SystemExit("no RssAnon")
 
 
+def serving():
+    """The node's own process: the container's first is tini, whose child it is."""
+    tini = int(sh("docker", "inspect", "-f", "{{.State.Pid}}", run.NODE))
+    with open(f"/proc/{tini}/task/{tini}/children") as f:
+        children = [int(child) for child in f.read().split()]
+    named = {}
+    for child in children:
+        with open(f"/proc/{child}/comm") as f:
+            named[child] = f.read().strip()
+    found = [child for child, name in named.items() if name == "vellev"]
+    if len(found) != 1:
+        raise SystemExit(f"no one vellev under {tini}: {named}")
+    return found[0]
+
+
 def load(port, mport, rounds, rows, flushed, tenant="one"):
     r = random.Random(1)
     pool = [", ".join(str(round(r.uniform(-1, 1), 4)) for _ in range(760)) for _ in range(400)]
@@ -56,7 +71,7 @@ def main(image, backlog):
                      VELLEV_MEMORY_MB="4096", VELLEV_MERGE_BUILD_BYTES="100000000", VELLEV_LOCAL_MODELS="1",
                      VELLEV_FLUSH_ROWS="200000" if backlog else "50000")
     mport = int(sh("docker", "port", run.NODE, "9464").rsplit(":", 1)[1])
-    pid = int(sh("docker", "inspect", "-f", "{{.State.Pid}}", run.NODE))
+    pid = serving()
     ask(port, "PUT", "/v1/tenants/one")
     ask(port, "PUT", "/v1/tenants/one/collections/notes", {
         "name": "notes", "embedding": {"provider": "none", "model": "client", "dimensions": 768},
@@ -90,6 +105,8 @@ def main(image, backlog):
     else:
         raise SystemExit("never still")
     baseline = sorted(held[-10:])[5]
+    if baseline < 100 << 20:
+        raise SystemExit(f"a baseline of {baseline >> 20} MiB is not the node's")
 
     peak, done = [baseline], threading.Event()
 
