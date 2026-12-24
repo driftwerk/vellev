@@ -1,9 +1,9 @@
 # Scratch: never merged. #299 at cb32598a: a burst of bulk writes in 2 GiB,
-# then the node is left running for twenty minutes and watched.
-name: DW-1052 recover
+# then what merging each tenant's segments takes and gives back, with room.
+name: DW-1052 merge
 on:
   push:
-    branches: [dw-1052-recover]
+    branches: [dw-1052-merge]
 permissions:
   contents: read
 jobs:
@@ -30,13 +30,9 @@ jobs:
           name: image-${{ matrix.name }}
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
           retention-days: 1
-  recover:
+  merge:
     needs: build
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        after: [quiet, searched]
     timeout-minutes: 300
     steps:
       - name: Room on the disk
@@ -56,15 +52,10 @@ jobs:
           docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: Burst, then watch for twenty minutes, ${{ matrix.after }}
-        env:
-          AFTER: 1200
-          AFTER_SEARCH: ${{ matrix.after == 'searched' && '1' || '0' }}
-        run: |
-          set -o pipefail
-          measure/run.sh vellev:head burst 300 ${{ matrix.after }} 2>&1 | tee measure/${{ matrix.after }}.out
+      - name: Burst, then merge with room
+        run: measure/merge.sh vellev:head
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dw-1052-recover-${{ matrix.after }}
+          name: dw-1052-merge
           path: measure/
