@@ -294,6 +294,9 @@ pub struct Copied {
     pub budget: Option<u64>,
     /// Objects vellev cannot hold, passed over: why, by id.
     pub refused: BTreeMap<String, String>,
+    /// How many of those the ledger has an entry for.
+    #[serde(skip)]
+    entered: u64,
     /// How many objects Weaviate held at the end, how many of Weaviate's
     /// the ledger had accounted for, those withheld aside, and how many
     /// the collection held. An entry of an id Weaviate does not hold,
@@ -339,7 +342,9 @@ impl Copied {
     /// not if Weaviate was written to behind the catch-up; another run
     /// catches up.
     pub fn caught_up(&self) -> bool {
-        let accounted = self.imported + self.withheld + self.refused.len() as u64;
+        // One refused that has an entry is among those already.
+        let refused = (self.refused.len() as u64).saturating_sub(self.entered);
+        let accounted = self.imported + self.withheld + refused;
         self.weaviate + self.pending == accounted
     }
 
@@ -380,6 +385,16 @@ impl Copied {
     }
 
     fn count(&mut self, id: ObjectId, settled: Settled) {
+        // Refused earlier in the run and settled now as stored, or as
+        // gone from Weaviate, it is refused no longer. Another writer's
+        // or withheld, it was not stored.
+        let kept_out = matches!(
+            settled,
+            Settled::Refused(_) | Settled::Foreign | Settled::Withheld
+        );
+        if !kept_out {
+            self.refused.remove(&id.to_string());
+        }
         match settled {
             Settled::Stored => self.stored += 1,
             Settled::Replaced => self.changed += 1,
@@ -768,6 +783,7 @@ pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Re
             let mut copied = Copied::default();
             let (verified, stale) = copying.verify(pages, &mut copied).await?;
             copied.verified = Some(verified);
+            copied.entered = copying.entered(&copied).await?;
             copied.weaviate = weaviate.count(&plan.class).await?;
             // An entry the next run that copies forgets accounts for
             // nothing of Weaviate's.
@@ -838,6 +854,7 @@ pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Re
             state.class(name).caught_up_to = Some(begun);
             state.save(&options.state)?;
         }
+        copied.entered = copying.entered(copied).await?;
         copied.weaviate = weaviate.count(&plan.class).await?;
         copied.imported = plan.ledger.count(None).await? - copied.unvouched();
         copied.vellev = plan.records.count(None).await?;
@@ -1604,6 +1621,7 @@ impl<'a> Copying<'a> {
                     entries.get_or_insert_with(|| Entries::new(&plan.ledger, options.page, from));
                 self.adopt(from, Some(object_id(&last)?), items, entries, copied)
                     .await?;
+                self.withhold_refused(&page, copied).await?;
             } else {
                 self.store(items, copied).await?;
             }
@@ -2477,11 +2495,6 @@ impl<'a> Copying<'a> {
     /// list. Whether every one of those was seen to: if not, the
     /// catch-up is to be made again from where the last one began.
     async fn catch_up(&self, since: i64, copied: &mut Copied) -> Result<bool> {
-        // What the walk was refused is not the last word: the catch-up
-        // tries each again unless the ledger says it was stored after
-        // all, and one gone from Weaviate meanwhile is nothing to list.
-        // What is refused here is listed anew.
-        copied.refused.clear();
         let class = &self.plan.class;
         let ledgered = self.plan.ledger.count(None).await?;
         let held = self.plan.records.count(None).await?;
@@ -2524,7 +2537,10 @@ impl<'a> Copying<'a> {
                 }
                 let entry = entries.at(id).await?;
                 let before = seen.updated.unwrap_or(i64::MAX) < since;
-                if !(before && self.passed(entry.as_ref(), seen.updated, copied)) {
+                // What this run was refused is never passed over: the
+                // entry may have Weaviate's time and another content.
+                let refused = copied.refused.contains_key(&seen.id);
+                if refused || !(before && self.passed(entry.as_ref(), seen.updated, copied)) {
                     wanted.push((id, entry));
                 }
             }
@@ -2554,7 +2570,81 @@ impl<'a> Copying<'a> {
         // A class made again while it was walked is not gone on from, and
         // one that is not ready is not asked what it does not hold.
         self.forget_unlisted(&mut gone).await?;
-        self.remove(gone, copied).await
+        let removed = self.remove(gone, copied).await?;
+        self.unrefuse_gone(copied).await?;
+        Ok(removed)
+    }
+
+    /// Take off the list what was refused and Weaviate no longer holds:
+    /// as for a delete, only what it says twice, a pause apart, that it
+    /// does not hold, being ready and the class the one imported. One
+    /// answer of not found is not believed.
+    async fn unrefuse_gone(&self, copied: &mut Copied) -> Result<()> {
+        let class = &self.plan.class;
+        let mut absent = Vec::new();
+        for id in copied.refused.keys() {
+            if !self.weaviate.held_by_all(class, object_id(id)?).await? {
+                absent.push(id.clone());
+            }
+        }
+        if absent.is_empty() {
+            return Ok(());
+        }
+        tokio::time::sleep(self.options.confirm).await;
+        self.weaviate.steady(class, &self.plan.binding).await?;
+        let mut gone = Vec::new();
+        for id in absent {
+            if !self.weaviate.held_by_all(class, object_id(&id)?).await? {
+                gone.push(id);
+            }
+        }
+        self.weaviate.steady(class, &self.plan.binding).await?;
+        for id in gone {
+            copied.refused.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// How many of those refused the ledger has an entry for: counted
+    /// by it already.
+    async fn entered(&self, copied: &Copied) -> Result<u64> {
+        let mut entered = 0;
+        for id in copied.refused.keys() {
+            entered += u64::from(self.entry(object_id(id)?).await?.is_some());
+        }
+        Ok(entered)
+    }
+
+    /// Give each object of a page being taken up that was refused, and
+    /// that the collection holds something under, an entry that keeps it
+    /// unvouched for. Without one a catch-up, or a later run, would take
+    /// what is held there for another writer's.
+    async fn withhold_refused(&self, page: &[Object], copied: &Copied) -> Result<()> {
+        let mut notes = Vec::new();
+        for object in page {
+            if !copied.refused.contains_key(&object.id) {
+                continue;
+            }
+            let id = object.object_id()?;
+            if self.entry(id).await?.is_some() {
+                continue;
+            }
+            let Some(stored) = self.plan.records.get(id).await? else {
+                continue;
+            };
+            // Of no time and no content, so that it is settled anew.
+            let withheld = Entry {
+                id,
+                at: None,
+                updated: None,
+                hash: String::new(),
+                mark: Mark::Withheld,
+                found: self.plan.hash(&stored),
+                gone: false,
+            };
+            notes.push(self.note(&withheld, None));
+        }
+        self.noted(notes).await
     }
 
     /// Fetch what Weaviate holds now under the ids `wanted` of one page
