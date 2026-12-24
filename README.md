@@ -504,9 +504,10 @@ The rows not yet flushed are bounded in bytes too, and writes are refused
 with 429 and a `retry-after` past that bound or near the memory limit
 (`vellev_writes_held_for_memory_total`). Deletes and changes to collections,
 which add no rows, are always taken. **This does not bound the node's
-memory: many large requests arriving together can still get it killed**,
-since a request being read and parsed is not counted. In a test, 20 requests
-of about 30 MiB at once killed a 2 GiB node (DW-1052). The two limits:
+memory: large writes can still get it killed, even one sender at a time**,
+since a request being read and parsed is not counted. In tests on 2 GiB, 20
+requests of about 30 MiB at once killed the node, and so did one sender of
+33 MiB writes back to back (DW-1052). The two limits:
 
 - `VELLEV_UNFLUSHED_MB` bounds the rows not yet flushed, across all
   tenants; unset, it is an eighth of the cgroup's `memory.max`, and 0 is no

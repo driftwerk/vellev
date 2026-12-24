@@ -618,8 +618,9 @@ whole (write beside it and rename), so that none is read half-written.
   does. `VELLEV_UNFLUSHED_MB=0` turns off the bound, not the memory line. New:
   `vellev_writes_held_for_memory_total` and
   `vellev_merges_skipped_total{reason="no_room_in_memory"}`. This does not
-  bound a node's memory: many large requests arriving together can still get
-  it killed (in a test, 20 of about 30 MiB at once on 2 GiB).
+  bound a node's memory: large writes can still get it killed, even one sender
+  at a time (in tests on 2 GiB, 20 of about 30 MiB at once, and one sender of
+  33 MiB writes back to back).
 - **A write that would by itself hold more than `VELLEV_UNFLUSHED_MB` is
   refused** with 413 and the new code `too_large`, naming the new limit
   `held_bytes`. A client of an earlier release reads both as `unknown` and
