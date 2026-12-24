@@ -679,9 +679,6 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
         // Said once: the next plan begins again from what it finds, keeping
         // only which links are known to be checkpoints, as the stop is a
         // report and not a state a tenant is held in.
-        let known = std::mem::take(&mut resume.checkpoints);
-        *resume = Resume::default();
-        resume.checkpoints = known;
         return stopped(Stopped::LogKeptRaised);
     }
     let gap_after = walked
@@ -727,7 +724,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                     return stopped(Stopped::TimeWentBack { position });
                 }
                 resume.below += 1;
-                resume.newest_below = Some(position);
+                resume.newest_below.get_or_insert(position);
                 resume.after = Some(listed.key.clone());
                 continue;
             }
@@ -790,7 +787,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 });
             }
             resume.below += 1;
-            resume.newest_below = Some(position);
+            resume.newest_below.get_or_insert(position);
             resume.after = Some(listed.key.clone());
         }
         if page.len() < PAGE {
