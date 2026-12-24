@@ -151,15 +151,20 @@ async fn read(node: &Node, names: &[&str]) {
 
 /// Wait for `node` to have opened as many copies as it is going to.
 async fn settled(node: &Node) {
-    let mut seen = node.opens();
-    loop {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let now = node.opens();
-        if now == seen && !node.warming_now() {
-            return;
+    let still = async {
+        let mut seen = node.opens();
+        loop {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let now = node.opens();
+            if now == seen && !node.warming_now() {
+                return;
+            }
+            seen = now;
         }
-        seen = now;
-    }
+    };
+    tokio::time::timeout(Duration::from_secs(30), still)
+        .await
+        .expect("warming never settled");
 }
 
 #[tokio::test]
@@ -238,6 +243,11 @@ async fn a_tenant_gone_since_or_a_list_unreadable_is_passed_over() {
     let again = shared.node(16);
     again.warming();
     assert!(soon(|| again.copies() == 1).await, "{}", again.copies());
+    // A copy is counted while it is still opening, beta's too: settle, and
+    // hold that the one left is open.
+    settled(&again).await;
+    assert_eq!(again.copies(), 1, "beta is passed over");
+    assert_eq!(again.opens().copies, 1, "acme is open");
     again.shutdown().await;
     // A list that cannot be read is no list, and no failure.
     std::fs::write(shared.list(), b"not a list").unwrap();
@@ -259,6 +269,8 @@ async fn a_node_stopping_remembers_what_it_served() {
     let again = shared.node(16);
     again.warming();
     assert!(soon(|| again.copies() == 1).await, "{}", again.copies());
+    settled(&again).await;
+    assert_eq!(again.opens().copies, 1, "acme is open");
 }
 
 #[tokio::test]
