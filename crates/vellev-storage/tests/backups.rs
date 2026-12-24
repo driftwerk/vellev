@@ -3513,13 +3513,13 @@ async fn a_mend_puts_back_the_files_it_can_beside_a_damaged_one() {
 /// A tenant's store in which the file under `key` goes once two pieces of it
 /// have been read: more than a part, so that its upload has begun.
 #[derive(Debug)]
-struct Vanishing {
+struct GoneHalfway {
     inner: Arc<dyn Blobs>,
     key: String,
 }
 
 #[async_trait]
-impl Blobs for Vanishing {
+impl Blobs for GoneHalfway {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
@@ -3608,7 +3608,7 @@ async fn a_large_file_gone_half_way_is_lacking_only_if_the_tenants_store_says_so
         "{refused:?}"
     );
 
-    let primary: Arc<dyn Blobs> = Arc::new(Vanishing {
+    let primary: Arc<dyn Blobs> = Arc::new(GoneHalfway {
         inner: cluster.blobs.clone(),
         key: file.clone(),
     });
