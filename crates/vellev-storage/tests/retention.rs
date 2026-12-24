@@ -906,6 +906,12 @@ async fn every_point_at_or_above_the_floor_restores_as_before_the_candidates_go(
 
 /// How many logs lie between the checkpoint at 3 and the gap: a walk long
 /// enough that many request budgets cut it in different places.
+///
+/// Tied to this number: the objects 200, 201 and 250 must not be among the
+/// loop's (so GAP_LOGS stays under about 190, and under 253 for the `u8`), and
+/// the links 20, 28 and 32 that the floor search reads by halving 3..37, which
+/// `links_listed_and_gone_are_held_to_the_budget` keeps readable, are to be
+/// found again if it changes.
 const GAP_LOGS: u64 = 30;
 
 /// The one gap a restore leaves: after the last shipped log, at `last`, two
@@ -1016,6 +1022,10 @@ async fn gap_run() -> (Run, LogPosition, LogPosition) {
         newest,
         now: cluster.clock.now() + chrono::Duration::hours(1),
     };
+    // The run's last link is a log of its own, written an hour after the
+    // restore's checkpoint: a commit that changed nothing would leave the
+    // checkpoint the newest and the cutoff in the middle of the logs.
+    assert_eq!(run.newest.0, restored.0 + 1, "the last commit is a log");
     (run, restored, LogPosition(3 + GAP_LOGS))
 }
 
