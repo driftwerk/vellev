@@ -196,8 +196,10 @@ whole (write beside it and rename), so that none is read half-written.
   a node lets the least recently used tenants go sooner than before;
   raise it by as much if the node has the memory to spare.
 - **A tenant is now counted at what opening it took**, where that is more
-  than its rows come to by size, and less where it is less; what tenants
-  being opened hold counts too. With `VELLEV_MEMORY_MB` unchanged a node can
+  than its rows come to by size; where it is less, the reported figure is
+  lower but the rows still decide what is let go. What tenants being opened
+  hold counts too. Segments that a flush or merge writes afterwards count
+  by their rows alone until the tenant is opened again. With `VELLEV_MEMORY_MB` unchanged a node can
   let tenants go much sooner than before; raise it if the node has the
   memory to spare. What loads and that correction alone put over the budget
   lets go no tenant used in the last 30 seconds (longer for one slow to

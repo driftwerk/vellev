@@ -4372,20 +4372,22 @@ impl Inner {
             .fetch_add(taken.for_budget, Ordering::Relaxed);
         if let Some(budget) = self.settings.memory {
             // Only what was taken out comes off: what something else held
-            // is held still.
-            let left = total.saturating_sub(taken.freed);
+            // is held still. Over by either figure is over: what opening took
+            // may have put the total under what is reckoned.
+            let reckoned_left = reckoned.saturating_sub(taken.freed_reckoned);
+            let left = total.saturating_sub(taken.freed).max(reckoned_left);
             let over = left.saturating_sub(budget);
             let before = self.over_budget.swap(over as u64, Ordering::Relaxed);
             // Over by charges and loads alone, tenants are kept on purpose,
             // and it is said once, not at every sweep.
-            let by_reckoning = reckoned.saturating_sub(taken.freed_reckoned) > budget;
+            let by_reckoning = reckoned_left > budget;
             if left > budget && (by_reckoning || before == 0) {
                 tracing::warn!(
                     budget,
                     held = left,
                     abandoned,
                     spared = self.spared_bytes(),
-                    "over the memory budget with nothing more that can be let go now"
+                    "over the memory budget with nothing more that will be let go now"
                 );
             }
         }

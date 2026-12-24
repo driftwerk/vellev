@@ -1299,33 +1299,40 @@ impl Partition {
         // so that what each takes is told apart.
         let mut held = held;
         let mut again = 0;
+        // Which lack an index is looked at in one piece of work, not one for
+        // each segment held.
+        let asked = catalog.clone();
+        let (returned, lacking) = blocking(move || {
+            let lacking: Vec<_> = held
+                .iter()
+                .filter(|(_, loaded)| loaded.to_index_again(&asked))
+                .map(|(key, _)| key.clone())
+                .collect();
+            (held, lacking)
+        })
+        .await?;
+        held = returned;
         for meta in &manifest.segments {
+            if !lacking.contains(&meta.key) {
+                continue;
+            }
             let Some(loaded) = held.remove(&meta.key) else {
                 continue;
             };
-            let asked = catalog.clone();
-            let (mut loaded, lacks) = blocking(move || {
-                let lacks = loaded.to_index_again(&asked);
-                (loaded, lacks)
+            let slot = decodes
+                .slot(open)
+                .await
+                .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
+            let (key, catalog) = (meta.key.clone(), catalog.clone());
+            let (threads, working) = (threads.clone(), decodes.clone());
+            let (indexed, took) = blocking(move || {
+                let _slot = slot;
+                working.held_here();
+                threads.run(move || loaded.indexed_again(&key, &catalog))
             })
-            .await?;
-            if lacks {
-                let slot = decodes
-                    .slot(open)
-                    .await
-                    .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
-                let (key, catalog) = (meta.key.clone(), catalog.clone());
-                let (threads, working) = (threads.clone(), decodes.clone());
-                let (indexed, took) = blocking(move || {
-                    let _slot = slot;
-                    working.held_here();
-                    threads.run(move || loaded.indexed_again(&key, &catalog))
-                })
-                .await??;
-                loaded = indexed;
-                again += took;
-            }
-            held.insert(meta.key.clone(), loaded);
+            .await??;
+            again += took;
+            held.insert(meta.key.clone(), indexed);
         }
         // What the load holds before it reads a segment: the manifest and
         // the log tails, which are not the segments' to be charged with.
