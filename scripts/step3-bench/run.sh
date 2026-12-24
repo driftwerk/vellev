@@ -25,6 +25,10 @@ fixture=$(realpath "$1")
 out=$(realpath -m "$2")
 data=$(realpath -m "$3")
 shift 3
+# The sources built are the script's own checkout's, wherever it is run from:
+# the commit stamped below is that checkout's (DW-1094).
+repo=$(git -C "$(dirname "$(realpath "$0")")" rev-parse --show-toplevel)
+cd "$repo"
 arms=("${@:-a b c d b2}")
 read -r -a arms <<< "${arms[*]}"
 
@@ -63,17 +67,29 @@ steal() { awk '/^cpu /{print $9}' /proc/stat; }
 steal_before=$(steal)
 # The commit the bench is built from, stamped into every arm's reports:
 # arms built from different commits are not compared.
-sha=$(git -C "$(dirname "$0")" rev-parse HEAD)
-if ! git -C "$(dirname "$0")" diff --quiet HEAD; then sha="$sha-dirty"; fi
+sha=$(git rev-parse HEAD)
+# Any tracked change, and untracked files among the sources.
+if ! git diff --quiet HEAD ||
+  [ -n "$(git ls-files --others --exclude-standard -- crates .cargo)" ]; then
+  sha="$sha-dirty"
+fi
 echo "## commit: $sha" >> "$out/machine.txt"
 
-# The bench, built once, optimised, as the image is.
-export CARGO_INCREMENTAL=0
+# The bench, built once, optimised, as the image is, from nothing, in a
+# target directory of this run's own: cargo goes by file times, and in one
+# that another build has used it can take these sources for already built
+# (DW-1094). The node refuses to run unless it was built as this commit.
+export CARGO_INCREMENTAL=0 VELLEV_COMMIT="$sha"
+mkdir -p "$repo/target"
+CARGO_TARGET_DIR=$(mktemp -d "$repo/target/step3.XXXXXX")
+export CARGO_TARGET_DIR
+trap 'rm -rf "$CARGO_TARGET_DIR"' EXIT
 bin=$(cargo test --release --locked -p vellev --test step3_bench --no-run --message-format=json \
   | jq -r 'select(.reason == "compiler-artifact" and .target.name == "step3_bench" and .executable != null) | .executable' \
   | tail -1)
 test -x "$bin"
 cp "$bin" "$out/step3_bench"
+rm -rf "$CARGO_TARGET_DIR"
 chmod a+rx "$out/step3_bench"
 as_root chown -R 10001:10001 "$out"
 

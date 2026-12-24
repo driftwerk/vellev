@@ -7,10 +7,11 @@
 //! from the `PG*` variables and `~/.pgpass`, and lets the URL override them.
 
 use std::borrow::Cow;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
 
 use eyre::{bail, eyre, Result};
+use percent_encoding::percent_decode_str;
 use sqlx::postgres::PgConnectOptions;
 use url::Url;
 use zeroize::Zeroize;
@@ -128,12 +129,8 @@ pub fn for_driver(url: &str) -> Result<Cow<'_, str>> {
 /// Refuses what sqlx would fail on only once connecting, and be retried
 /// with for ever. Its error is dropped, so that nothing of the URL is in ours.
 fn usable(url: &str) -> Result<()> {
-    let options = PgConnectOptions::from_str(url).map_err(|_| {
-        eyre!(
-            "VELLEV_DATABASE_URL has a port, hostaddr or statement-cache-capacity \
-             that can't be read, or percent-encoding that isn't UTF-8"
-        )
-    })?;
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| eyre!("VELLEV_DATABASE_URL can't be read by the database driver"))?;
     // libpq takes a list of hosts; sqlx looks the whole of it up as one name.
     if many_hosts(&options) {
         bail!("VELLEV_DATABASE_URL (or PGHOST) names more than one host; the node takes one");
@@ -142,6 +139,121 @@ fn usable(url: &str) -> Result<()> {
         bail!("VELLEV_DATABASE_URL's port is 0");
     }
     Ok(())
+}
+
+/// Refuses a part of `url` that sqlx (0.9.1) can't read, or reads as other
+/// than what was written, naming the part and repeating none of it. It takes
+/// a query's percent-encoding that isn't UTF-8 with U+FFFD in its place,
+/// never decodes a host's, and ends a setting sent to Postgres at a NUL, so
+/// each would be retried with for ever. A parameter given twice is judged
+/// each time, though sqlx goes by the last.
+fn readable(url: &Url, var: impl Fn(&str) -> Option<String>) -> Result<()> {
+    let text = |part: &str, raw: &str| match percent_decode_str(raw).decode_utf8() {
+        Ok(decoded) if decoded.contains('\0') => {
+            Err(eyre!("VELLEV_DATABASE_URL's {part} has a NUL character"))
+        }
+        Ok(_) => Ok(()),
+        Err(_) => Err(eyre!(
+            "VELLEV_DATABASE_URL's {part} has percent-encoding that isn't UTF-8"
+        )),
+    };
+    text("user name", url.username())?;
+    text("password", url.password().unwrap_or_default())?;
+    text("database name", url.path())?;
+    // With an address to connect to, no TLS and a password, the host's name
+    // is not used: it is otherwise looked up, checked or matched in
+    // `~/.pgpass`.
+    let parameter = |wanted: &[&str]| {
+        url.query_pairs()
+            .filter(|(name, _)| wanted.contains(&&**name))
+            .last()
+            .map(|(_, value)| value.into_owned())
+    };
+    // sqlx drops a `PGHOSTADDR` that is no IP address.
+    let addressed = parameter(&["hostaddr"])
+        .or_else(|| var("PGHOSTADDR").filter(|address| address.parse::<IpAddr>().is_ok()));
+    let tls = parameter(&["sslmode", "ssl-mode"]).or_else(|| var("PGSSLMODE"));
+    let password = url.password().is_some()
+        || parameter(&["password"]).is_some()
+        || var("PGPASSWORD").is_some();
+    let host_unused = addressed.is_some()
+        && password
+        && tls.is_some_and(|mode| {
+            mode.eq_ignore_ascii_case("disable") || mode.eq_ignore_ascii_case("allow")
+        });
+    if let Some(host) = url.host_str() {
+        // A socket's directory is the one host sqlx decodes.
+        if percent_decode_str(host).next() == Some(b'/') {
+            text("host", host)?;
+        } else if host.contains('%') && !host_unused && parameter(&["host"]).is_none() {
+            bail!(
+                "VELLEV_DATABASE_URL's host has percent-encoding or letters outside ASCII, \
+                 which the driver doesn't decode: write it in plain ASCII"
+            );
+        }
+    }
+    for pair in url.query().unwrap_or_default().split('&') {
+        let Some((name, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() else {
+            continue;
+        };
+        if !read(&name) {
+            continue;
+        }
+        // An `options[name]` is named without the name, which is the URL's.
+        let part = READ.into_iter().find(|known| *known == name);
+        let part = part.unwrap_or("options");
+        let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        text(part, raw_name)?;
+        text(part, raw_value)?;
+        let empty = value.is_empty() && (part == "user" || part == "host" && !host_unused);
+        if empty {
+            bail!("VELLEV_DATABASE_URL's {part} is empty");
+        }
+        // A `host` parameter that is no socket's directory is looked up as
+        // it reads once decoded: no port is taken from it, and it isn't
+        // converted to ASCII.
+        if part == "host" && !value.starts_with('/') && !host_unused {
+            // A ':' or '%' is an IPv6 address's, the '%' before its zone.
+            if !value.is_ascii() || value.contains('%') && !value.contains(':') {
+                bail!(
+                    "VELLEV_DATABASE_URL's host has percent-encoding or letters outside ASCII, \
+                     which the driver doesn't decode: write it in plain ASCII"
+                );
+            }
+            // A list of hosts is left to be refused as one.
+            if value.contains(':') && !value.contains(',') && !is_ipv6(&value) {
+                bail!(
+                    "VELLEV_DATABASE_URL's host has a ':' and is no IPv6 address: \
+                     a port goes in port, and a zone after '%' can't be empty"
+                );
+            }
+        }
+        let parsed = match part {
+            "port" => value.parse::<u16>().is_ok(),
+            "hostaddr" => value.parse::<IpAddr>().is_ok(),
+            "statement-cache-capacity" => value.parse::<usize>().is_ok(),
+            _ => true,
+        };
+        if !parsed {
+            bail!("VELLEV_DATABASE_URL's {part} can't be read");
+        }
+    }
+    Ok(())
+}
+
+/// Whether `host` is an IPv6 address, bracketed or not, with or without a
+/// zone.
+fn is_ipv6(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'));
+    let bare = bare.unwrap_or(host);
+    let (address, zone) = match bare.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (bare, None),
+    };
+    let zoned = |zone: &str| !zone.is_empty() && !zone.contains('%');
+    address.parse::<Ipv6Addr>().is_ok() && zone.is_none_or(zoned)
 }
 
 /// sqlx looks a URL's `[address]` up in `~/.pgpass` with its brackets, which
@@ -195,6 +307,7 @@ fn only_what_is_read(url: &str) -> Result<Cow<'_, str>> {
              a '/', '?' or '#' in a user name or password must be percent-encoded"
         );
     }
+    readable(&parsed, |name| std::env::var(name).ok())?;
     address_named(url, |name| std::env::var(name).ok())?;
     let Some(query) = parsed.query() else {
         return Ok(Cow::Borrowed(url));
@@ -374,6 +487,162 @@ mod tests {
         ] {
             let refused = format!("{:#}", for_driver(url).expect_err(url));
             assert!(!refused.contains("pw-fixture"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn what_the_driver_cannot_use_is_named() {
+        for (url, part) in [
+            ("postgres://u:pw-fixture@h/db?port=", "port"),
+            ("postgres://u:pw-fixture@h/db?port=pw-fixture", "port"),
+            ("postgres://u:pw-fixture@h/db?port=70000", "port"),
+            ("postgres://u:pw-fixture@h/db?port=5432&port=x", "port"),
+            (
+                "postgres://u:pw-fixture@h/db?hostaddr=pw-fixture",
+                "hostaddr",
+            ),
+            ("postgres:///db?hostaddr=pw-fixture", "hostaddr"),
+            (
+                "postgres://u:pw-fixture@h/db?statement-cache-capacity=pw-fixture",
+                "statement-cache-capacity",
+            ),
+            (
+                "postgres://u:pw-fixture@h/db?statement-cache-capacity=-1",
+                "statement-cache-capacity",
+            ),
+            ("postgres://pw-fixture%ff@h/db", "user name"),
+            ("postgres://u:pw-fixture%ff@h/db", "password"),
+            ("postgres://u:pw-fixture@h/pw-fixture%ff", "database name"),
+            ("postgres://u:pw-fixture@pw-fixture%ff/db", "host"),
+            ("postgres://u:pw-fixture@%2Fpw-fixture%ff/db", "host"),
+            // The driver looks an encoded host up as it is written.
+            ("postgres://u:pw-fixture@h1%2Ch2/db", "host"),
+            ("postgres://u:pw-fixture@bücher.example/db", "host"),
+            (
+                "postgres://u:pw-fixture@h%31/db?hostaddr=10.0.0.5&sslmode=require",
+                "host",
+            ),
+            ("postgres:///db?password=pw-fixture&host=", "host"),
+            (
+                "postgres:///db?password=pw-fixture&host=b%C3%BCcher.example",
+                "host",
+            ),
+            ("postgres:///db?password=pw-fixture&host=h%2531", "host"),
+            (
+                "postgres:///db?password=pw-fixture&host=db.internal:5432",
+                "host",
+            ),
+            (
+                "postgres:///db?password=pw-fixture&host=db%2531:5432",
+                "host",
+            ),
+            ("postgres:///db?password=pw-fixture&host=fe80::1%25", "host"),
+            ("postgres://u:pw-fixture@h/db?user=", "user"),
+            ("postgres://pw-fixture%00@h/db", "user name"),
+            ("postgres://u:pw-fixture%00@h/db", "password"),
+            ("postgres://u:pw-fixture@h/pw-fixture%00", "database name"),
+            ("postgres://u:pw-fixture@h/db?user=a%00b", "user"),
+            (
+                "postgres://u:pw-fixture@h/db?application_name=a%00b",
+                "application_name",
+            ),
+            (
+                "postgres://u:pw-fixture@h/db?options[search_path]=a%00b",
+                "options",
+            ),
+            ("postgres://u:pw-fixture@h:0/db", "port"),
+            ("postgres://u:pw-fixture@h/db?port=0", "port"),
+            // sqlx reads each of these with U+FFFD for what isn't UTF-8.
+            ("postgres://u@h/db?password=pw-fixture%ff", "password"),
+            ("postgres://u:pw-fixture@h/db?user=%ff", "user"),
+            ("postgres://u:pw-fixture@h/db?dbname=%ff", "dbname"),
+            ("postgres://u:pw-fixture@h/db?host=%ff", "host"),
+            (
+                "postgres://u:pw-fixture@h/db?sslrootcert=%ff",
+                "sslrootcert",
+            ),
+            (
+                "postgres://u:pw-fixture@h/db?options=pw-fixture%ff",
+                "options",
+            ),
+            (
+                "postgres://u:pw-fixture@h/db?options[search_path]=%ff",
+                "options",
+            ),
+            (
+                "postgres://u:pw-fixture@h/db?options[pw-fixture%ff]=a",
+                "options",
+            ),
+        ] {
+            let refused = format!("{:#}", for_driver(url).expect_err(url));
+            let named = format!("VELLEV_DATABASE_URL's {part} ");
+            assert!(refused.starts_with(&named), "{url}: {refused}");
+            assert!(!refused.contains("pw-fixture"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_encoded_host_is_taken_only_where_nothing_goes_by_it() {
+        let url = |text: &str| Url::parse(text).unwrap();
+        let unused = url("postgres://u:p@h%31/db?sslmode=disable");
+        let variable = |name: &'static str, value: &'static str| {
+            move |asked: &str| (asked == name).then(|| value.to_owned())
+        };
+        assert!(readable(&unused, variable("PGHOSTADDR", "10.0.0.5")).is_ok());
+        // sqlx drops these, and goes by the name.
+        for dropped in ["", "db.internal"] {
+            assert!(readable(&unused, variable("PGHOSTADDR", dropped)).is_err());
+        }
+        // With no password, `~/.pgpass` is matched by the host.
+        let none = |_: &str| None;
+        let bare = url("postgres://u@h%31/db?hostaddr=10.0.0.5&sslmode=disable");
+        assert!(readable(&bare, none).is_err());
+        assert!(readable(&bare, variable("PGPASSWORD", "p")).is_ok());
+    }
+
+    #[test]
+    fn a_list_of_hosts_is_named_as_such() {
+        for url in [
+            "postgres://u:pw-fixture@h1,h2/db",
+            "postgres://u:pw-fixture@h/db?host=h1,h2",
+            "postgres:///db?password=pw-fixture&host=h1:5432,h2:5432",
+            "postgres:///db?password=pw-fixture&host=[::1],[::2]",
+        ] {
+            let refused = format!("{:#}", for_driver(url).expect_err(url));
+            assert!(refused.contains("more than one host"), "{refused}");
+            assert!(!refused.contains("pw-fixture"), "{refused}");
+        }
+    }
+
+    /// The kinds of URL the README and the docs give.
+    #[test]
+    fn a_good_url_still_passes() {
+        for url in [
+            "postgres://vellev:vellev@127.0.0.1:54329/vellev",
+            "postgres://vellev:vellev@postgres:5432/vellev",
+            "postgresql://u:p%40ss%2F%3F%23@db.internal/db",
+            "postgres://u:caf%C3%A9@db.internal/caf%C3%A9",
+            "postgres://u@db.internal/db?password=caf%C3%A9",
+            "postgres://u:p@[fd00::1]:5432/db?sslmode=verify-full",
+            "postgres://u:p@db.internal/db?sslmode=verify-ca&sslrootcert=/etc/ca.pem",
+            "postgres://u:p@db.internal/db?hostaddr=10.0.0.5",
+            "postgres:///db?host=db.internal&hostaddr=fd00::1&port=6432",
+            "postgres:///db?host=/var/run/postgresql&user=u",
+            "postgres://u@%2Fvar%2Frun%2Fpostgresql/db",
+            "postgres://u:p@h/db?options[search_path]=a%20b&statement-cache-capacity=0",
+            // With an address to go to, no TLS and a password, the host's
+            // name is not used.
+            "postgres://u:p@b%C3%BCcher.example/db?hostaddr=10.0.0.5&sslmode=disable",
+            // An IPv6 address as a parameter, bracketed, bare or with a zone.
+            "postgres:///db?user=u&password=p&host=[fd00::1]",
+            "postgres:///db?user=u&password=p&host=fd00::1",
+            "postgres:///db?user=u&password=p&host=fe80::1%25eth0",
+            // A host named as a parameter is gone by, not the one before it.
+            "postgres://u:p@%ff/db?host=db.internal",
+            // What the node doesn't read is ignored, not judged.
+            "postgres://u:p@h/db?connect_timeout=%ff",
+        ] {
+            assert!(for_driver(url).is_ok(), "{url}");
         }
     }
 

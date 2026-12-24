@@ -83,6 +83,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: VELLEV_COMMIT=${{ github.sha }}
           push: false
           load: true
           tags: vellev:bench
@@ -168,6 +169,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: VELLEV_COMMIT=${{ github.sha }}
           push: false
           load: true
           tags: vellev:bench
@@ -239,6 +241,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: VELLEV_COMMIT=${{ github.sha }}
           push: false
           load: true
           tags: vellev:bench

@@ -464,13 +464,18 @@ impl Inner {
             .committed(&key(tenant))
             .await?
             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
-        let follower = Follower::open_through(
-            key(tenant),
-            self.blobs.clone(),
-            self.coordinator.clone(),
-            &committed,
-        )
-        .await?;
+        let follower = self
+            .loads
+            .of(|| {
+                Box::pin(Follower::open_through(
+                    key(tenant),
+                    self.blobs.clone(),
+                    self.coordinator.clone(),
+                    &committed,
+                ))
+            })
+            .await?;
+        follower.loading_into(self.loads.clone());
         self.copies_opened.fetch_add(1, Ordering::Relaxed);
         let followed = Arc::new(Followed {
             follower,
