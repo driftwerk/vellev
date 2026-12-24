@@ -705,6 +705,16 @@ impl Framed {
         Some(length.saturating_add(HEADER as u64))
     }
 
+    /// Whether what came is one whole frame, of whatever kind its header
+    /// says: [`Self::came`] without a kind to hold it to.
+    pub fn came_whole(self, key: &str) -> Result<()> {
+        if self.header.len() < HEADER {
+            return Err(StorageError::corrupt(key, "shorter than a frame header"));
+        }
+        let kind = kind(key, &self.header)?;
+        self.came(key, kind).map(|_| ())
+    }
+
     /// What the file came to, if it is one whole frame of `expected`, of
     /// a format this release reads; a failure saying how it is not
     /// otherwise.

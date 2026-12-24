@@ -3,12 +3,14 @@
 mod common;
 
 use common::*;
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use vellev_storage::backups::{
-    Backup, Backups, Held, Owner, Retention, Tier, DELETED_AT_ONCE, RECORD_VERSION,
+    Backup, Backups, Choices, Held, Owner, Places, Retention, Tier, DELETED_AT_ONCE, RECORD_VERSION,
 };
 use vellev_storage::blobs::unanswered;
 use vellev_storage::coordinator::{ClusterId, Lineage, Restore};
-use vellev_storage::{Merging, Transfers};
+use vellev_storage::{Merging, Query, Transfers};
 
 /// The right to delete backup files, held or not, as a claim would say.
 struct Claimed(bool);
@@ -488,6 +490,8 @@ async fn a_backup_starts_again_when_a_file_goes_while_it_copies() {
 struct Counted {
     inner: Arc<dyn Blobs>,
     puts: AtomicUsize,
+    /// The part size it says it takes files in; its own store's if none.
+    part: Option<usize>,
 }
 
 #[async_trait]
@@ -495,6 +499,19 @@ impl Blobs for Counted {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.put(key, bytes).await
+    }
+    fn spilled_up_in_parts_of(&self) -> Option<usize> {
+        self.part.or_else(|| self.inner.spilled_up_in_parts_of())
+    }
+    /// An upload in parts is counted once it lands.
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.inner.put_parts(key, parts).await?;
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await
@@ -513,6 +530,7 @@ async fn a_backup_writes_only_the_files_no_backup_has_copied_yet() {
     let counted = Arc::new(Counted {
         inner: memory(),
         puts: AtomicUsize::new(0),
+        part: None,
     });
     let backups = Backups::new(counted.clone());
     let writer = written(&cluster).await;
@@ -861,6 +879,7 @@ async fn nothing_is_written_once_the_claim_is_lost() {
     let counted = Arc::new(Counted {
         inner: memory(),
         puts: AtomicUsize::new(0),
+        part: None,
     });
     let backups = Backups::new(counted.clone());
     let unheld = |taken: vellev_storage::Result<Option<Backup>>| {
@@ -887,6 +906,39 @@ async fn nothing_is_written_once_the_claim_is_lost() {
         keys(&counted.inner, &records).await.is_empty(),
         "nor a pending one"
     );
+}
+
+#[tokio::test]
+async fn no_upload_in_parts_lands_once_the_claim_is_lost() {
+    let cluster = Cluster::new().await;
+    written(&cluster).await;
+    let files = take(&Backups::new(memory()), &cluster)
+        .await
+        .files()
+        .count();
+    let counted = Arc::new(Counted {
+        inner: memory(),
+        puts: AtomicUsize::new(0),
+        part: Some(32),
+    });
+    let backups = Backups::new(counted.clone());
+    let owner = owner(&cluster).await;
+    let unheld = |taken: vellev_storage::Result<Option<Backup>>| {
+        matches!(taken, Err(StorageError::Unheld(_)))
+    };
+
+    // Lost once one upload has begun: none lands, only the pending record.
+    assert!(unheld(
+        taken_while(&backups, &cluster, &Expiring::after(2)).await
+    ));
+    assert_eq!(counted.puts.load(Ordering::SeqCst), 1, "the pending record");
+    assert!(keys(&counted.inner, &self::files(&owner)).await.is_empty());
+    // Held to the last part of the last file: every one lands, in parts.
+    counted.puts.store(0, Ordering::SeqCst);
+    let lasting = Expiring::after(1 + 2 * files);
+    assert!(unheld(taken_while(&backups, &cluster, &lasting).await));
+    assert_eq!(counted.puts.load(Ordering::SeqCst), 1 + files);
+    assert_eq!(backups.list(&owner).await.unwrap(), []);
 }
 
 /// A tenant's store that takes so long to read a file from, once a backup
@@ -2430,4 +2482,1237 @@ async fn a_purge_deletes_what_its_cluster_shipped_of_the_tenant_and_nothing_else
         "only what this cluster shipped of this tenant went"
     );
     assert!(!backups.any_kept(&gone).await.unwrap());
+}
+
+/// Bytes handed out and not yet dropped, and the most there were at once.
+#[derive(Debug, Default)]
+struct Live {
+    now: AtomicUsize,
+    most: AtomicUsize,
+    /// The largest file that went to the backup store in parts.
+    largest_in_parts: AtomicUsize,
+    /// What was read whole, by key and size.
+    read_whole: std::sync::Mutex<Vec<(String, usize)>>,
+    /// How much had been read whole, and the most held, before the first
+    /// write to the backup store: planning the backup.
+    planned: std::sync::Mutex<Option<(usize, usize)>>,
+}
+
+/// A piece of a file, counted as held until the last of it is dropped.
+struct Piece(Vec<u8>, Arc<Live>);
+
+impl AsRef<[u8]> for Piece {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        self.1.now.fetch_sub(self.0.len(), Ordering::SeqCst);
+    }
+}
+
+impl Live {
+    fn handed(self: &Arc<Self>, bytes: &[u8]) -> Bytes {
+        let now = self.now.fetch_add(bytes.len(), Ordering::SeqCst) + bytes.len();
+        self.most.fetch_max(now, Ordering::SeqCst);
+        Bytes::from_owner(Piece(bytes.to_vec(), self.clone()))
+    }
+}
+
+/// How much of a file one part is, as [`Weighed`] gives it.
+const PIECE: usize = 64;
+
+/// A tenant's store that counts what is read of it and still held.
+#[derive(Debug)]
+struct Weighed {
+    inner: Arc<dyn Blobs>,
+    live: Arc<Live>,
+}
+
+#[async_trait]
+impl Blobs for Weighed {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        let file = self.inner.get(key).await?;
+        let whole = (key.to_string(), file.len());
+        self.live.read_whole.lock().unwrap().push(whole);
+        Ok(self.live.handed(&file))
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
+        let read = async move {
+            let file = self.inner.get(key).await?;
+            let pieces = (0..file.len()).step_by(PIECE).map(move |from| {
+                let to = file.len().min(from + PIECE);
+                Ok(self.live.handed(&file[from..to]))
+            });
+            Ok::<_, vellev_storage::StorageError>(stream::iter(pieces))
+        };
+        stream::once(read).try_flatten().boxed()
+    }
+}
+
+/// A backup store that keeps a copy of what it is given and drops what came,
+/// as one across a network does.
+#[derive(Debug)]
+struct Copying(Arc<dyn Blobs>, Arc<Live>);
+
+#[async_trait]
+impl Blobs for Copying {
+    fn spilled_up_in_parts_of(&self) -> Option<usize> {
+        Some(PIECE)
+    }
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        let read = self.1.read_whole.lock().unwrap().len();
+        self.1.planned.lock().unwrap().get_or_insert_with(|| {
+            let now = self.1.now.load(Ordering::SeqCst);
+            (read, self.1.most.swap(now, Ordering::SeqCst))
+        });
+        self.0.put(key, Bytes::copy_from_slice(&bytes)).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.0.delete(key).await
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        mut parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        let mut whole = Vec::new();
+        while let Some(part) = parts.try_next().await? {
+            whole.extend_from_slice(&part);
+        }
+        self.1
+            .largest_in_parts
+            .fetch_max(whole.len(), Ordering::SeqCst);
+        self.0.put(key, whole.into()).await
+    }
+}
+
+#[tokio::test]
+async fn a_backup_holds_a_part_of_each_file_it_copies_however_large_the_file() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    for round in 0..8 {
+        let changes = (1..=40)
+            .map(|object| upsert("notes", object, round))
+            .collect();
+        writer.commit(changes).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    let live = Arc::new(Live::default());
+    let primary: Arc<dyn Blobs> = Arc::new(Weighed {
+        inner: cluster.blobs.clone(),
+        live: live.clone(),
+    });
+    let store = memory();
+    let backups = Backups::new(Arc::new(Copying(store.clone(), live.clone())));
+    let copied = backups
+        .copy(
+            &primary,
+            cluster.coordinator.as_ref(),
+            &owner(&cluster).await,
+            std::slice::from_ref(&cluster.key),
+            &Claimed(true),
+        )
+        .await
+        .unwrap()
+        .expect("a partition that committed is backed up");
+    let backup = backups.complete(copied, &Claimed(true)).await.unwrap();
+
+    // Four files at once, a piece of each held and one more coming.
+    let bound = 4 * 2 * PIECE;
+    let largest = live.largest_in_parts.load(Ordering::SeqCst);
+    let most = live.most.load(Ordering::SeqCst);
+    let (read, planning) = live.planned.lock().unwrap().expect("a write");
+    let read_whole = live.read_whole.lock().unwrap().clone();
+    println!("held at most {most} bytes copying, {planning} planning; largest file copied in parts {largest}");
+    println!("read whole: {read_whole:?}, {read} of them planning");
+    assert_eq!(read_whole.len(), read, "no file is read whole to copy it");
+    assert!(most <= bound, "held {most} bytes at once, over {bound}");
+    assert!(largest > bound, "a file larger than the bound: {largest}");
+
+    for file in backup.partitions[0].files.iter() {
+        let kept = format!("{}{file}", files(&owner(&cluster).await));
+        assert_eq!(
+            store.get(&kept).await.unwrap(),
+            cluster.blobs.get(file).await.unwrap(),
+            "{file} is copied byte for byte"
+        );
+    }
+}
+
+/// A tenant's store that gives each file `piece` bytes at a time, and after
+/// `whole` of them either fails, once, or gives nothing more ever.
+#[derive(Debug)]
+struct Cut {
+    inner: Arc<dyn Blobs>,
+    piece: usize,
+    whole: usize,
+    stalls: bool,
+    cut: AtomicBool,
+    reached: tokio::sync::Notify,
+}
+
+impl Cut {
+    fn new(inner: Arc<dyn Blobs>, piece: usize, whole: usize, stalls: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            piece,
+            whole,
+            stalls,
+            cut: AtomicBool::new(false),
+            reached: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Blobs for Cut {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
+        let read = async move {
+            let file = self.inner.get(key).await?;
+            let pieces = file.len().div_ceil(self.piece);
+            let given = stream::iter(0..pieces).then(move |at| {
+                let from = at * self.piece;
+                let part = file.slice(from..file.len().min(from + self.piece));
+                async move {
+                    if at == self.whole && !self.cut.swap(true, Ordering::SeqCst) {
+                        self.reached.notify_one();
+                        if self.stalls {
+                            std::future::pending::<()>().await;
+                        }
+                        return Err(unanswered(key, Duration::from_secs(1)));
+                    }
+                    Ok(part)
+                }
+            });
+            Ok::<_, vellev_storage::StorageError>(given)
+        };
+        stream::once(read).try_flatten().boxed()
+    }
+}
+
+/// One object of `bytes` bytes, in a segment of its own.
+async fn one_large(cluster: &Cluster, bytes: usize) {
+    let writer = written(cluster).await;
+    let large = Mutation::Upsert {
+        collection: name("notes"),
+        id: id(3),
+        properties: json!({ "title": "x".repeat(bytes), "n": 3 })
+            .as_object()
+            .unwrap()
+            .clone(),
+        vector: Some(vec![3.0, 0.5]),
+        only_if_version: None,
+    };
+    writer.commit(vec![large]).await.unwrap();
+    writer.flush().await.unwrap();
+}
+
+/// A backup of `cluster` out of `primary`, into `backups`.
+async fn backed_up(
+    backups: &Backups,
+    primary: &Arc<dyn Blobs>,
+    cluster: &Cluster,
+) -> vellev_storage::Result<Backup> {
+    let copied = backups
+        .copy(
+            primary,
+            cluster.coordinator.as_ref(),
+            &owner(cluster).await,
+            std::slice::from_ref(&cluster.key),
+            &Claimed(true),
+        )
+        .await?
+        .expect("a partition that committed is backed up");
+    backups.complete(copied, &Claimed(true)).await
+}
+
+async fn assert_copied_whole(store: &Arc<dyn Blobs>, cluster: &Cluster, backup: &Backup) {
+    let under = files(&owner(cluster).await);
+    for file in backup.partitions[0].files.iter() {
+        assert_eq!(
+            store.get(&format!("{under}{file}")).await.unwrap(),
+            cluster.blobs.get(file).await.unwrap(),
+            "{file} is copied byte for byte"
+        );
+    }
+}
+
+/// A node killed with a file part way up: nothing is under the file's key
+/// but what is whole, there is no backup, and the next one finishes it.
+async fn killed_part_way(store: Arc<dyn Blobs>, bytes: usize, piece: usize, whole: usize) {
+    let cluster = Cluster::new().await;
+    one_large(&cluster, bytes).await;
+    let backups = Backups::new(store.clone());
+    let cut = Cut::new(cluster.blobs.clone(), piece, whole, true);
+    let primary: Arc<dyn Blobs> = cut.clone();
+    let mut copying = Box::pin(backed_up(&backups, &primary, &cluster));
+    tokio::select! {
+        done = &mut copying => panic!("it never stopped part way: {done:?}"),
+        () = cut.reached.notified() => {}
+    }
+    // As a kill leaves it: nothing of it runs again, to abort or tidy.
+    std::mem::forget(copying);
+
+    let owner = owner(&cluster).await;
+    let after = Backups::new(store.clone());
+    assert_eq!(after.list(&owner).await.unwrap(), []);
+    for key in keys(&store, &files(&owner)).await {
+        let file = key.strip_prefix(&files(&owner)).unwrap();
+        assert_eq!(
+            store.get(&key).await.unwrap(),
+            cluster.blobs.get(file).await.unwrap(),
+            "{file} is there, so it is whole"
+        );
+    }
+    let backup = backed_up(&after, &cluster.blobs, &cluster).await.unwrap();
+    assert_eq!(
+        after.list(&owner).await.unwrap(),
+        std::slice::from_ref(&backup)
+    );
+    assert_copied_whole(&store, &cluster, &backup).await;
+}
+
+fn in_parts_of(part_bytes: usize, store: ObjectBlobs) -> Arc<dyn Blobs> {
+    Arc::new(store.transferring(Transfers {
+        part_bytes,
+        ..Transfers::default()
+    }))
+}
+
+#[tokio::test]
+async fn a_backup_killed_part_way_into_a_multipart_upload_is_not_one_and_is_finished() {
+    let store = in_parts_of(256, ObjectBlobs::new(Arc::new(InMemory::new())));
+    killed_part_way(store, 4_000, 64, 8).await;
+}
+
+#[tokio::test]
+async fn a_backup_killed_part_way_on_local_disk_is_not_one_and_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let store = in_parts_of(256, ObjectBlobs::on_disk(Arc::new(local), dir.path()));
+    killed_part_way(store, 4_000, 64, 8).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VELLEV_TEST_S3_ENDPOINT and VELLEV_TEST_S3_BUCKET"]
+async fn a_backup_killed_part_way_on_s3_is_not_one_and_is_finished() {
+    let from = |name: &str| std::env::var(name).expect(name);
+    let s3 = object_store::aws::AmazonS3Builder::new()
+        .with_endpoint(from("VELLEV_TEST_S3_ENDPOINT"))
+        .with_allow_http(true)
+        .with_bucket_name(from("VELLEV_TEST_S3_BUCKET"))
+        .with_region("us-east-1")
+        .with_access_key_id("made-up")
+        .with_secret_access_key("made-up")
+        .build()
+        .unwrap();
+    // S3 takes no part under 5 MiB but the last.
+    let part = 5 * 1024 * 1024;
+    let store = in_parts_of(part, ObjectBlobs::new(Arc::new(s3)));
+    killed_part_way(store, 12 * 1024 * 1024, 1024 * 1024, 7).await;
+}
+
+#[tokio::test]
+async fn a_copy_that_fails_gives_its_place_back() {
+    let cluster = Cluster::new().await;
+    one_large(&cluster, 4_000).await;
+    let other = Cluster::new().await;
+    one_large(&other, 4_000).await;
+    let store = memory();
+    let places = Places::new(1);
+    let backups = Backups::new(store.clone()).copying_in(places);
+    let failing: Arc<dyn Blobs> = Cut::new(cluster.blobs.clone(), 64, 8, false);
+    backed_up(&backups, &failing, &cluster)
+        .await
+        .expect_err("a file that stops coming fails the backup");
+
+    let both = async {
+        tokio::join!(
+            backed_up(&backups, &cluster.blobs, &cluster),
+            backed_up(&backups, &other.blobs, &other),
+        )
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .expect("the one place is given back and taken in turn");
+    assert_copied_whole(&store, &cluster, &first.unwrap()).await;
+    assert_copied_whole(&store, &other, &second.unwrap()).await;
+}
+
+/// A cluster whose store keeps copies under `dir`, and what is read of the
+/// store beneath them.
+async fn caching(dir: &std::path::Path) -> (Cluster, Arc<Live>) {
+    let mut cluster = Cluster::new().await;
+    let live = Arc::new(Live::default());
+    let beneath = Arc::new(Weighed {
+        inner: cluster.blobs.clone(),
+        live: live.clone(),
+    });
+    cluster.blobs = Arc::new(CachedBlobs::open(beneath, dir).await);
+    (cluster, live)
+}
+
+#[tokio::test]
+async fn a_backup_copies_from_the_local_copy_and_not_from_a_damaged_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, live) = caching(dir.path()).await;
+    one_large(&cluster, 4_000).await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = backed_up(&backups, &cluster.blobs, &cluster).await.unwrap();
+    assert_eq!(live.most.load(Ordering::SeqCst), 0, "the store is not read");
+    assert_copied_whole(&store, &cluster, &backup).await;
+
+    let file = backup.partitions[0]
+        .files
+        .iter()
+        .find(|file| file.ends_with(".segment"))
+        .expect("a segment");
+    let whole = cluster.blobs.get(file).await.unwrap();
+    let mut damaged = std::fs::read(dir.path().join(file)).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(dir.path().join(file), damaged).unwrap();
+    let again = memory();
+    let backups = Backups::new(again.clone());
+    assert!(dir.path().join(file).exists());
+    let backup = backed_up(&backups, &cluster.blobs, &cluster).await.unwrap();
+    assert!(live.most.load(Ordering::SeqCst) > 0, "the store is read");
+    assert!(
+        !dir.path().join(file).exists(),
+        "the damaged copy is dropped"
+    );
+    let kept = format!("{}{file}", files(&owner(&cluster).await));
+    assert_eq!(again.get(&kept).await.unwrap(), whole);
+    assert_eq!(
+        backup.partitions[0].files.len(),
+        keys(&again, &files(&owner(&cluster).await)).await.len()
+    );
+}
+
+/// A backup store that notes whose file each one written is, and gives the
+/// other tasks a turn while it writes.
+#[derive(Debug)]
+struct Turns {
+    inner: Arc<dyn Blobs>,
+    written: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Blobs for Turns {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/data/") {
+            self.written.lock().unwrap().push(key.to_string());
+        }
+        tokio::task::yield_now().await;
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn a_copy_dropped_part_way_gives_its_place_back() {
+    let cluster = Cluster::new().await;
+    one_large(&cluster, 4_000).await;
+    let store = memory();
+    let backups = Backups::new(store.clone()).copying_in(Places::new(1));
+    let cut = Cut::new(cluster.blobs.clone(), 64, 8, true);
+    let primary: Arc<dyn Blobs> = cut.clone();
+    let mut copying = Box::pin(backed_up(&backups, &primary, &cluster));
+    tokio::select! {
+        done = &mut copying => panic!("it never stopped part way: {done:?}"),
+        () = cut.reached.notified() => {}
+    }
+    drop(copying);
+
+    let again = backed_up(&backups, &cluster.blobs, &cluster);
+    let backup = tokio::time::timeout(Duration::from_secs(30), again)
+        .await
+        .expect("the one place was given back")
+        .unwrap();
+    assert_copied_whole(&store, &cluster, &backup).await;
+}
+
+#[tokio::test]
+async fn a_tenant_with_many_files_to_copy_does_not_hold_another_out() {
+    let large = Cluster::new().await;
+    let writer = written(&large).await;
+    for round in 0..20 {
+        let change = upsert("notes", 1, round);
+        writer.commit(vec![change]).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    let small = Cluster::new().await;
+    written(&small).await;
+    let turns = Arc::new(Turns {
+        inner: memory(),
+        written: Default::default(),
+    });
+    let backups = Backups::new(turns.clone()).copying_in(Places::new(1));
+    let (first, second) = tokio::join!(
+        backed_up(&backups, &large.blobs, &large),
+        backed_up(&backups, &small.blobs, &small),
+    );
+    first.unwrap();
+    second.unwrap();
+
+    let of_small = files(&owner(&small).await);
+    let written = turns.written.lock().unwrap();
+    let first_of_small = written.iter().position(|key| key.starts_with(&of_small));
+    let last_of_large = written.iter().rposition(|key| !key.starts_with(&of_small));
+    assert!(
+        first_of_small < last_of_large,
+        "{first_of_small:?} of {}, the large one's last at {last_of_large:?}",
+        written.len()
+    );
+}
+
+/// The plan of a backup is what it was when every commit's rows were held:
+/// its files in their order, and which collections it leaves out, whatever
+/// the logs since the checkpoint made and dropped.
+#[tokio::test]
+async fn a_backup_is_planned_by_every_commit_since_the_checkpoint() {
+    for (checkpoint, choose) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("checkpoint {checkpoint}, choices {choose}");
+        let cluster = Cluster::new().await;
+        // Leaving a collection out takes format 3.
+        let format = std::sync::atomic::AtomicU16::new(vellev_storage::format::FORMAT_VERSION);
+        let writer = cluster.writer().await.writing_format(Arc::new(format));
+        let without = |collection: &str| {
+            let mut schema = schema(collection);
+            schema.backup = false;
+            Mutation::CreateCollection(Box::new(schema))
+        };
+        let commits = [
+            vec![create("a"), without("b")],
+            vec![upsert("a", 1, 1), upsert("b", 2, 2)],
+            vec![create("c")],
+            vec![upsert("c", 3, 3)],
+            vec![Mutation::DropCollection(name("c"))],
+            vec![without("c")],
+            vec![upsert("c", 4, 4), Mutation::DropCollection(name("b"))],
+        ];
+        let mut heads = Vec::new();
+        for (at, changes) in commits.into_iter().enumerate() {
+            writer.commit(changes).await.unwrap();
+            if checkpoint && at == 1 {
+                writer.flush().await.unwrap();
+                heads.clear();
+            }
+            let committed = cluster.coordinator.committed(&cluster.key).await;
+            let head = committed.unwrap().unwrap().manifest.unwrap().0;
+            heads.push(head);
+        }
+        let mut choices = Choices::new();
+        if choose {
+            choices.insert(name("a"), false);
+        }
+        let backups = Backups::new(memory());
+        let copied = backups
+            .copy_choosing(
+                &cluster.blobs,
+                cluster.coordinator.as_ref(),
+                &owner(&cluster).await,
+                std::slice::from_ref(&cluster.key),
+                &choices,
+                &Claimed(true),
+            )
+            .await
+            .unwrap()
+            .expect("a partition that committed is backed up");
+        let backup = backups.complete(copied, &Claimed(true)).await.unwrap();
+
+        let out: &[&str] = if choose { &["a", "c"] } else { &["c"] };
+        let out: Vec<_> = out.iter().map(|collection| name(collection)).collect();
+        assert_eq!(backup.left_out, out, "{case}");
+        assert_eq!(backup.partial, choose, "{case}");
+        let taken = &backup.partitions[0];
+        // b and the second c, and a if it is chosen out.
+        assert_eq!(taken.left_out.len(), 2 + usize::from(choose), "{case}");
+
+        // The logs since the checkpoint, oldest first, last.
+        let logs = &heads[usize::from(checkpoint)..];
+        let before = taken.files.len() - logs.len();
+        for (file, log) in taken.files[before..].iter().zip(logs) {
+            assert!(file.starts_with(log.as_str()), "{case}: {file} for {log}");
+        }
+        match checkpoint {
+            true => {
+                assert!(before > 1, "{case}: a checkpoint and what it lists");
+                assert!(taken.files[0].starts_with(&heads[0]), "{case}");
+            }
+            false => assert_eq!(before, 0, "{case}"),
+        }
+        // Marked as copies made under the settings, or under these choices.
+        for file in &taken.files {
+            let mark = &file[file.rfind(".lean").expect("a mark")..];
+            assert_eq!(mark == ".lean", !choose, "{case}: {file}");
+        }
+    }
+}
+
+/// A backup store that answers a write of a file with "not found", as one
+/// whose upload was aborted under it does.
+#[derive(Debug)]
+struct NotThere(Arc<dyn Blobs>);
+
+#[async_trait]
+impl Blobs for NotThere {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/data/") {
+            let key = key.to_string();
+            return Err(StorageError::Missing { key });
+        }
+        self.0.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.0.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn a_file_the_backup_store_answers_not_found_for_is_not_taken_as_gone() {
+    let cluster = Cluster::new().await;
+    written(&cluster).await;
+    let store = memory();
+    let backup = take(&Backups::new(store.clone()), &cluster).await;
+    let under = files(&owner(&cluster).await);
+    let lost = format!("{under}{}", backup.partitions[0].files[0]);
+    store.delete(&lost).await.unwrap();
+
+    let mended = Backups::new(Arc::new(NotThere(store)))
+        .mended(&cluster.blobs, &backup, &Claimed(true))
+        .await;
+    // Told as lacking, the node would forget the backup.
+    assert!(
+        matches!(mended, Err(StorageError::Missing { .. })),
+        "{mended:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_damaged_index_file_does_not_stop_a_backup() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await.merging_with(Merging {
+        clustered_above: 4_000,
+        ..Merging::default()
+    });
+    writer.commit(vec![create("notes")]).await.unwrap();
+    let rows: Vec<u32> = (0..4_100).collect();
+    for batch in rows.chunks(500) {
+        let row = |n: &u32| Mutation::Upsert {
+            collection: name("notes"),
+            id: ObjectId(uuid::Uuid::from_u128(u128::from(*n) + 1)),
+            properties: json!({ "n": n }).as_object().unwrap().clone(),
+            vector: Some(vec![(*n as f32).cos(), (*n as f32).sin()]),
+            only_if_version: None,
+        };
+        writer
+            .commit(batch.iter().map(row).collect())
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    let whole = take(&Backups::new(memory()), &cluster).await;
+    let index = whole.partitions[0]
+        .files
+        .iter()
+        .find(|file| file.ends_with(".index"))
+        .expect("an index file");
+    let mut damaged = cluster.blobs.get(index).await.unwrap().to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    let damaged = Bytes::from(damaged);
+    cluster.blobs.put(index, damaged.clone()).await.unwrap();
+
+    let store = memory();
+    let backup = take(&Backups::new(store.clone()), &cluster).await;
+    let kept = format!("{}{index}", files(&owner(&cluster).await));
+    assert_eq!(
+        backup.partitions[0].files.len(),
+        whole.partitions[0].files.len()
+    );
+    assert_eq!(
+        store.get(&kept).await.unwrap(),
+        damaged,
+        "as the store has it"
+    );
+
+    // Restored, every row is there and a search by vector answers.
+    let lost = Cluster {
+        blobs: memory(),
+        ..Cluster::new().await
+    };
+    let backups = Backups::new(store);
+    let committed = restored_from(&backups, &backup, &lost, &Claimed(true));
+    let committed = committed.await.unwrap();
+    let follower = Follower::open(lost.key.clone(), lost.blobs.clone(), &committed)
+        .await
+        .unwrap();
+    follower.partition().read(|state| {
+        for n in 1..=4_100 {
+            let id = ObjectId(uuid::Uuid::from_u128(n));
+            assert!(state.get(&name("notes"), id).is_some(), "row {n}");
+        }
+        let query = Query::nearest(&[1.0, 0.0], 5);
+        let hits = state.search(&name("notes"), &query).unwrap();
+        assert_eq!(hits.len(), 5);
+    });
+}
+
+/// A backup store that counts the writes of files under way at once.
+#[derive(Debug)]
+struct AtOnce {
+    inner: Arc<dyn Blobs>,
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+#[async_trait]
+impl Blobs for AtOnce {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if !key.contains("/data/") {
+            return self.inner.put(key, bytes).await;
+        }
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.now.fetch_sub(1, Ordering::SeqCst);
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn four_files_are_copied_at_once_by_every_backup_together_and_no_more() {
+    let mut clusters = Vec::new();
+    for _ in 0..2 {
+        let cluster = Cluster::new().await;
+        let writer = written(&cluster).await;
+        for round in 0..10 {
+            let change = upsert("notes", 1, round);
+            writer.commit(vec![change]).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+        clusters.push(cluster);
+    }
+    let store = Arc::new(AtOnce {
+        inner: memory(),
+        now: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+    });
+    let places = Places::default();
+    let first = Backups::new(store.clone()).copying_in(places.clone());
+    let second = Backups::new(store.clone()).copying_in(places);
+    let (one, other) = tokio::join!(
+        backed_up(&first, &clusters[0].blobs, &clusters[0]),
+        backed_up(&second, &clusters[1].blobs, &clusters[1]),
+    );
+    one.unwrap();
+    other.unwrap();
+    assert_eq!(store.most.load(Ordering::SeqCst), 4);
+}
+
+/// A backup store that never answers a write of a file, and says it was
+/// asked.
+#[derive(Debug)]
+struct Stuck {
+    inner: Arc<dyn Blobs>,
+    reached: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Blobs for Stuck {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/data/") {
+            self.reached.notify_one();
+            std::future::pending::<()>().await;
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+fn stuck() -> Arc<Stuck> {
+    Arc::new(Stuck {
+        inner: memory(),
+        reached: tokio::sync::Notify::new(),
+    })
+}
+
+/// A cluster with a collection backups hold and one they leave out.
+async fn leaving_out() -> Cluster {
+    let cluster = Cluster::new().await;
+    let format = std::sync::atomic::AtomicU16::new(vellev_storage::format::FORMAT_VERSION);
+    let writer = cluster.writer().await.writing_format(Arc::new(format));
+    let mut code = schema("code");
+    code.backup = false;
+    let changes = vec![
+        create("notes"),
+        Mutation::CreateCollection(Box::new(code)),
+        upsert("notes", 1, 1),
+        upsert("code", 2, 2),
+    ];
+    writer.commit(changes).await.unwrap();
+    writer.flush().await.unwrap();
+    cluster
+}
+
+#[tokio::test]
+async fn a_copy_leaving_collections_out_takes_every_place() {
+    let lean = leaving_out().await;
+    let other = Cluster::new().await;
+    one_large(&other, 100).await;
+    let held = stuck();
+    let places = Places::default();
+    let first = Backups::new(held.clone()).copying_in(places.clone());
+    let mut copying = Box::pin(backed_up(&first, &lean.blobs, &lean));
+    tokio::select! {
+        done = &mut copying => panic!("its store never answers: {done:?}"),
+        () = held.reached.notified() => {}
+    }
+
+    let store = memory();
+    let second = Backups::new(store.clone()).copying_in(places);
+    let mut waiting = Box::pin(backed_up(&second, &other.blobs, &other));
+    tokio::select! {
+        biased;
+        done = &mut copying => panic!("its store never answers: {done:?}"),
+        done = &mut waiting => panic!("copied beside a lean copy: {done:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    drop(copying);
+    let done = tokio::time::timeout(Duration::from_secs(30), waiting).await;
+    done.expect("the places were given back").unwrap();
+}
+
+#[tokio::test]
+async fn a_lean_copy_reads_no_manifest_before_it_has_the_places() {
+    let lean = leaving_out().await;
+    let other = Cluster::new().await;
+    one_large(&other, 100).await;
+    let store = memory();
+    let backup = take(&Backups::new(store.clone()), &lean).await;
+    let under = files(&owner(&lean).await);
+    let lost = format!("{under}{}", backup.partitions[0].files[0]);
+    store.delete(&lost).await.unwrap();
+
+    let held = stuck();
+    let places = Places::default();
+    let holder = Backups::new(held.clone()).copying_in(places.clone());
+    let mut holding = Box::pin(backed_up(&holder, &other.blobs, &other));
+    tokio::select! {
+        done = &mut holding => panic!("its store never answers: {done:?}"),
+        () = held.reached.notified() => {}
+    }
+    // Places are held, and a lean copy waits for them all.
+    let live = Arc::new(Live::default());
+    let primary: Arc<dyn Blobs> = Arc::new(Weighed {
+        inner: lean.blobs.clone(),
+        live: live.clone(),
+    });
+    let backups = Backups::new(store).copying_in(places);
+    let claimed = Claimed(true);
+    let mut mending = Box::pin(backups.mended(&primary, &backup, &claimed));
+    tokio::select! {
+        biased;
+        done = &mut holding => panic!("its store never answers: {done:?}"),
+        done = &mut mending => panic!("mended beside a copy: {done:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    assert_eq!(
+        live.read_whole.lock().unwrap().len(),
+        0,
+        "nothing is read yet"
+    );
+    drop(holding);
+    let done = tokio::time::timeout(Duration::from_secs(30), mending).await;
+    assert!(done
+        .expect("the places were given back")
+        .unwrap()
+        .is_empty());
+}
+
+/// A backup store that notes in a list shared with others each file written
+/// to it, and takes a while over it.
+#[derive(Debug)]
+struct Noted {
+    inner: Arc<dyn Blobs>,
+    who: &'static str,
+    written: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    reached: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Blobs for Noted {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/data/") {
+            self.written.lock().unwrap().push(self.who);
+            self.reached.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn a_backup_that_asks_beside_a_lean_copy_waits_for_few_of_its_files() {
+    let lean = leaving_out().await;
+    let format = std::sync::atomic::AtomicU16::new(vellev_storage::format::FORMAT_VERSION);
+    let writer = lean.writer().await.writing_format(Arc::new(format));
+    for round in 0..10 {
+        let change = upsert("notes", 1, round);
+        writer.commit(vec![change]).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    let other = Cluster::new().await;
+    one_large(&other, 100).await;
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = |who| {
+        Arc::new(Noted {
+            inner: memory(),
+            who,
+            written: written.clone(),
+            reached: tokio::sync::Notify::new(),
+        })
+    };
+    let (large, small) = (noted("lean"), noted("other"));
+    let places = Places::default();
+    let first = Backups::new(large.clone()).copying_in(places.clone());
+    let second = Backups::new(small).copying_in(places);
+    let (one, two) = tokio::join!(backed_up(&first, &lean.blobs, &lean), async {
+        large.reached.notified().await;
+        backed_up(&second, &other.blobs, &other).await
+    });
+    one.unwrap();
+    two.unwrap();
+    let written = written.lock().unwrap();
+    let before = written.iter().take_while(|who| **who == "lean").count();
+    assert!(written.len() > 8, "files enough to queue: {written:?}");
+    // The one being written when it asked, and one more while it planned.
+    assert!(before <= 2, "{before} lean files went first: {written:?}");
+}
+
+/// A mend puts back every file it can: one the tenant's store has damaged
+/// does not keep the others out, and the damage is still said.
+#[tokio::test]
+async fn a_mend_puts_back_the_files_it_can_beside_a_damaged_one() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    for round in 0..3 {
+        let change = upsert("notes", 1, round);
+        writer.commit(vec![change]).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    let store = memory();
+    let backup = take(&Backups::new(store.clone()), &cluster).await;
+    let under = files(&owner(&cluster).await);
+    let gone: Vec<&String> = backup.partitions[0]
+        .files
+        .iter()
+        .filter(|file| file.ends_with(".segment"))
+        .take(3)
+        .collect();
+    assert_eq!(gone.len(), 3);
+    for file in &gone {
+        store.delete(&format!("{under}{file}")).await.unwrap();
+    }
+    let mut damaged = cluster.blobs.get(gone[0]).await.unwrap().to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    cluster.blobs.put(gone[0], damaged.into()).await.unwrap();
+
+    // Slow to write, so the damaged one is found while the others go up.
+    let slow = Arc::new(AtOnce {
+        inner: store.clone(),
+        now: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+    });
+    let mended = Backups::new(slow)
+        .mended(&cluster.blobs, &backup, &Claimed(true))
+        .await;
+    assert!(
+        matches!(mended, Err(StorageError::Corrupt { .. })),
+        "{mended:?}"
+    );
+    for file in &gone[1..] {
+        let whole = cluster.blobs.get(file).await.unwrap();
+        let put = store.get(&format!("{under}{file}")).await;
+        assert!(
+            matches!(&put, Ok(bytes) if *bytes == whole),
+            "{file} is not put back: {put:?}"
+        );
+    }
+}
+
+/// A tenant's store in which the file under `key` goes once two pieces of it
+/// have been read: more than a part, so that its upload has begun.
+#[derive(Debug)]
+struct GoneHalfway {
+    inner: Arc<dyn Blobs>,
+    key: String,
+}
+
+#[async_trait]
+impl Blobs for GoneHalfway {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
+        let read = async move {
+            let file = self.inner.get(key).await?;
+            let goes = key == self.key;
+            let pieces = (0..file.len()).step_by(PIECE).map(move |from| {
+                if goes && from > PIECE {
+                    let key = key.to_string();
+                    return Err(StorageError::Missing { key });
+                }
+                Ok(file.slice(from..file.len().min(from + PIECE)))
+            });
+            Ok::<_, vellev_storage::StorageError>(stream::iter(pieces))
+        };
+        stream::once(read).try_flatten().boxed()
+    }
+}
+
+/// A backup store that takes a file a part at a time and answers "not
+/// found" to it, as one whose upload was aborted under it does.
+#[derive(Debug)]
+struct NoUpload(Arc<dyn Blobs>);
+
+#[async_trait]
+impl Blobs for NoUpload {
+    fn spilled_up_in_parts_of(&self) -> Option<usize> {
+        Some(PIECE)
+    }
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.0.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.0.delete(key).await
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        mut parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        parts.try_next().await?;
+        let key = key.to_string();
+        Err(StorageError::Missing { key })
+    }
+}
+
+/// A file of more than one part that goes from the tenant's store half way
+/// is told as lacking; the same answer from the backup store is a failure,
+/// not a file the tenant no longer has.
+#[tokio::test]
+async fn a_large_file_gone_half_way_is_lacking_only_if_the_tenants_store_says_so() {
+    let cluster = Cluster::new().await;
+    one_large(&cluster, 4_000).await;
+    let store = in_parts_of(PIECE, ObjectBlobs::new(Arc::new(InMemory::new())));
+    let backup = take(&Backups::new(store.clone()), &cluster).await;
+    let file = backup.partitions[0]
+        .files
+        .iter()
+        .find(|file| file.ends_with(".segment"))
+        .expect("a segment");
+    assert!(cluster.blobs.get(file).await.unwrap().len() > 2 * PIECE);
+    let kept = format!("{}{file}", files(&owner(&cluster).await));
+    store.delete(&kept).await.unwrap();
+
+    let refused = Backups::new(Arc::new(NoUpload(store.clone())))
+        .mended(&cluster.blobs, &backup, &Claimed(true))
+        .await;
+    assert!(
+        matches!(refused, Err(StorageError::Missing { .. })),
+        "{refused:?}"
+    );
+
+    let primary: Arc<dyn Blobs> = Arc::new(GoneHalfway {
+        inner: cluster.blobs.clone(),
+        key: file.clone(),
+    });
+    let lacking = Backups::new(store.clone())
+        .mended(&primary, &backup, &Claimed(true))
+        .await;
+    assert!(
+        matches!(&lacking, Ok(told) if told == std::slice::from_ref(&kept)),
+        "not told as lacking: {lacking:?}"
+    );
+    assert!(matches!(
+        store.get(&kept).await,
+        Err(StorageError::Missing { .. })
+    ));
+}
+
+/// Two backups leaving collections out copy one after the other, so the node
+/// holds one manifest read for it at a time.
+#[tokio::test]
+async fn two_lean_copies_are_made_one_after_the_other() {
+    let mut clusters = Vec::new();
+    for _ in 0..2 {
+        let cluster = leaving_out().await;
+        let format = std::sync::atomic::AtomicU16::new(vellev_storage::format::FORMAT_VERSION);
+        let writer = cluster.writer().await.writing_format(Arc::new(format));
+        for round in 0..5 {
+            let change = upsert("notes", 1, round);
+            writer.commit(vec![change]).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+        clusters.push(cluster);
+    }
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let places = Places::default();
+    let into = |who| {
+        Backups::new(Arc::new(Noted {
+            inner: memory(),
+            who,
+            written: written.clone(),
+            reached: tokio::sync::Notify::new(),
+        }))
+        .copying_in(places.clone())
+    };
+    let (first, second) = (into("first"), into("second"));
+    let (one, two) = tokio::join!(
+        backed_up(&first, &clusters[0].blobs, &clusters[0]),
+        backed_up(&second, &clusters[1].blobs, &clusters[1]),
+    );
+    one.unwrap();
+    two.unwrap();
+    let written = written.lock().unwrap();
+    let turns = written.windows(2).filter(|two| two[0] != two[1]).count();
+    assert!(written.len() > 8, "files enough to take turns: {written:?}");
+    assert_eq!(turns, 1, "{written:?}");
+}
+
+/// A tenant's store that counts the files read from it in parts.
+#[derive(Debug)]
+struct Opened(Arc<dyn Blobs>, AtomicUsize);
+
+#[async_trait]
+impl Blobs for Opened {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.0.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.0.delete(key).await
+    }
+    fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.parts(key)
+    }
+}
+
+#[tokio::test]
+async fn a_mend_whose_claim_is_lost_reads_no_further_files() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    for round in 0..12 {
+        let change = upsert("notes", 1, round);
+        writer.commit(vec![change]).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    let store = memory();
+    let backup = take(&Backups::new(store.clone()), &cluster).await;
+    let under = files(&owner(&cluster).await);
+    for file in &backup.partitions[0].files {
+        store.delete(&format!("{under}{file}")).await.unwrap();
+    }
+    let opened = Arc::new(Opened(cluster.blobs.clone(), AtomicUsize::new(0)));
+    let primary: Arc<dyn Blobs> = opened.clone();
+    let mended = Backups::new(store)
+        .mended(&primary, &backup, &Claimed(false))
+        .await;
+    assert!(matches!(mended, Err(StorageError::Unheld(_))), "{mended:?}");
+    // Those that had a place when the first was refused, and no more.
+    let read = opened.1.load(Ordering::SeqCst);
+    let lacking = backup.partitions[0].files.len();
+    assert!(lacking > 12 && read <= 8, "{read} of {lacking} files read");
 }
