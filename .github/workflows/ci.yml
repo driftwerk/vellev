@@ -310,6 +310,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: VELLEV_COMMIT=${{ github.sha }}
           push: false
           load: true
           tags: vellev:ci
@@ -336,6 +337,8 @@ jobs:
             -e VELLEV_STORE=file:///var/lib/vellev/store \
             -e VELLEV_API_KEYS=ci-key \
             vellev:ci
+          # It is this commit's program that is tried (DW-1094).
+          [ "$(docker run --rm vellev:ci commit)" = "$GITHUB_SHA" ]
           for _ in $(seq 1 60); do
             status=$(docker inspect -f '{{.State.Health.Status}}' vellev)
             [ "$status" = healthy ] && break
@@ -384,6 +387,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p vellev --test weaviate --test import --locked -- --nocapture
 
+  # Two versions built on one machine are two programs (DW-1094).
+  two-builds:
+    name: Two builds
+    uses: ./.github/workflows/two-builds.yml
+
   # The image every gate above passed is pushed for the commit it was built
   # from, so a deployment pins `sha-<commit>` and never moves by accident.
   # Not on a pull request: a fork's has no secrets, and nothing should pin
@@ -391,7 +399,7 @@ jobs:
   push-image:
     name: Push image
     if: github.event_name == 'push'
-    needs: [fmt, package, publish-script, clippy, test, cluster, onnxruntime, deny, image, weaviate]
+    needs: [fmt, package, publish-script, clippy, test, cluster, onnxruntime, deny, image, weaviate, two-builds]
     runs-on: ubuntu-latest
     env:
       IMAGE: ${{ vars.IMAGE_REPOSITORY || 'kingsleyh/vellev' }}
@@ -407,6 +415,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: VELLEV_COMMIT=${{ github.sha }}
           push: true
           tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
           labels: |

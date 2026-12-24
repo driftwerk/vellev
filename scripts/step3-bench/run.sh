@@ -67,8 +67,12 @@ sha=$(git -C "$(dirname "$0")" rev-parse HEAD)
 if ! git -C "$(dirname "$0")" diff --quiet HEAD; then sha="$sha-dirty"; fi
 echo "## commit: $sha" >> "$out/machine.txt"
 
-# The bench, built once, optimised, as the image is.
-export CARGO_INCREMENTAL=0
+# The bench, built once, optimised, as the image is. A target directory of
+# the commit's own: cargo goes by file times, and in one shared with another
+# checkout it can take these sources for already built (DW-1094). The node
+# refuses to run unless it was built as this commit.
+export CARGO_INCREMENTAL=0 VELLEV_COMMIT="$sha"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel)/target}/step3/$sha"
 bin=$(cargo test --release --locked -p vellev --test step3_bench --no-run --message-format=json \
   | jq -r 'select(.reason == "compiler-artifact" and .target.name == "step3_bench" and .executable != null) | .executable' \
   | tail -1)
