@@ -1095,6 +1095,27 @@ async fn a_refusal_that_no_other_writer_explains_stops_the_run() {
 }
 
 #[tokio::test]
+async fn a_page_the_node_cannot_hold_at_once_is_stored_an_object_at_a_time() {
+    let Some(importing) = Importing::new("VellevImportHeld", 10).await else {
+        return;
+    };
+    let large = json!({ "error": {
+        "code": "too_large",
+        "message": "this write would hold more than the node takes at once",
+        "limit": { "name": "held_bytes", "max": 1 },
+    } });
+    // The first request to change the tenant, which sees to its
+    // collections, is let through.
+    let changes = ["POST", "/changes"];
+    importing
+        .front
+        .answer(1, &changes, StatusCode::PAYLOAD_TOO_LARGE, large);
+    importing.run().await.unwrap();
+    assert!(importing.front.spent(), "no page was refused");
+    importing.assert_same().await;
+}
+
+#[tokio::test]
 async fn a_class_that_gained_a_property_goes_on_being_imported_with_it() {
     let Some(importing) = Importing::new("VellevImportGrown", 10).await else {
         return;
