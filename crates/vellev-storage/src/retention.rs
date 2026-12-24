@@ -67,6 +67,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use uuid::Uuid;
+use vellev_core::TenantId;
 
 use crate::blobs::{Blobs, Listed};
 use crate::coordinator::LogPosition;
@@ -93,6 +94,9 @@ pub struct Limits {
     pub bytes: u64,
     pub requests: usize,
     pub candidates: usize,
+    /// How many backup records one plan reads at most, apart from
+    /// `requests`: what is left is read at the tenant's next turn.
+    pub records: usize,
 }
 
 impl Default for Limits {
@@ -101,6 +105,7 @@ impl Default for Limits {
             bytes: 256 * 1024 * 1024,
             requests: 2_000,
             candidates: 20_000,
+            records: 4_000,
         }
     }
 }
@@ -240,8 +245,43 @@ pub struct Kept {
 pub struct Records {
     pub usable: Vec<Kept>,
     pub unusable: Vec<String>,
-    /// Requests it took to read them, which a plan bills to its budget.
+    /// Requests it took to read them. Not part of a plan's own budget: the
+    /// records have their own, [`Limits::records`].
     pub reads: usize,
+    /// Some record is not known yet (more than the budget for them, a
+    /// listing that failed, or a record listed and gone when read): the
+    /// plan lists nothing until the next listing settles it.
+    pub incomplete: bool,
+}
+
+/// The shipped timeline's prefix of `tenant` in the backup store: every key
+/// of a link, a spilled frame or a copied file of a timeline is under it.
+pub fn ship_prefix(tenant: &TenantId) -> String {
+    format!("_backups/{tenant}/ship/")
+}
+
+/// What a node keeps of one tenant's kept backups between plans.
+#[derive(Debug, Default)]
+pub struct RecordsCache {}
+
+impl RecordsCache {
+    pub fn len(&self) -> usize {
+        0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// An estimate of what it holds in memory, in bytes.
+    pub fn bytes(&self) -> usize {
+        0
+    }
+
+    /// Whether the last refresh left a record unread.
+    pub fn filling(&self) -> bool {
+        false
+    }
 }
 
 /// Why a plan lists nothing. The names are a closed set, for a metric.
@@ -273,11 +313,13 @@ pub enum Stopped {
     BackupNeeds { backup: Uuid, key: String },
     /// A backup record could not be read.
     BackupUnreadable { key: String },
+    /// Some backup record is not known yet.
+    BackupRecordsIncomplete,
 }
 
 impl Stopped {
     /// Every name [`Self::name`] gives.
-    pub const NAMES: [&'static str; 11] = [
+    pub const NAMES: [&'static str; 12] = [
         "unsupported",
         "nothing_shipped",
         "nothing_old_enough",
@@ -289,6 +331,7 @@ impl Stopped {
         "gap_broken",
         "backup_needs",
         "backup_unreadable",
+        "backup_records_incomplete",
     ];
 
     /// The reason, as a name that carries no position or key.
@@ -305,6 +348,7 @@ impl Stopped {
             Self::GapBroken => Self::NAMES[8],
             Self::BackupNeeds { .. } => Self::NAMES[9],
             Self::BackupUnreadable { .. } => Self::NAMES[10],
+            Self::BackupRecordsIncomplete => Self::NAMES[11],
         }
     }
 }

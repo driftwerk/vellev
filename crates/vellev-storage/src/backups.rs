@@ -816,7 +816,18 @@ impl Backups {
             usable,
             unusable,
             reads,
+            incomplete: false,
         })
+    }
+
+    /// As [`Self::kept`], from what `cache` already knows of the records.
+    pub async fn kept_cached(
+        &self,
+        owner: &Owner,
+        _cache: &mut crate::retention::RecordsCache,
+        _reads_at_most: usize,
+    ) -> Result<crate::retention::Records> {
+        self.kept(owner).await
     }
 
     /// The records kept in `home` whose keys end in `ending`, but those

@@ -9,13 +9,13 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use common::*;
 use futures::stream::BoxStream;
-use vellev_storage::backups::Held;
+use vellev_storage::backups::{Backup, Backups, Held, Owner, Taken};
 use vellev_storage::coordinator::{Clock, ClusterId, Lineage, Restore, ShipBase};
 use vellev_storage::link::{self, Head, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point as At};
 use vellev_storage::retention::{
-    plan, without_needed, Ask, Candidate, Kept, Limits, Outcome, Plan, ReadOnly, Records, Resume,
-    Stopped,
+    plan, ship_prefix, without_needed, Ask, Candidate, Kept, Limits, Outcome, Plan, ReadOnly,
+    Records, RecordsCache, Resume, Stopped,
 };
 use vellev_storage::shipper::{replay_start, Batch, Begin, Shipper};
 
@@ -54,6 +54,8 @@ struct Watch {
     gets: Mutex<HashMap<String, usize>>,
     /// Keys listed and gone when read, as a link may be.
     vanish: Mutex<Vec<String>>,
+    /// A listing that fails, as one of its pages may.
+    list_fails: std::sync::atomic::AtomicBool,
 }
 
 impl Watch {
@@ -64,6 +66,7 @@ impl Watch {
             written: Mutex::default(),
             gets: Mutex::default(),
             vanish: Mutex::default(),
+            list_fails: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -112,6 +115,12 @@ impl Blobs for Watch {
         self.inner.get(key).await
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        if self.list_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StorageError::Blob {
+                key: prefix.to_string(),
+                source: "a page of the listing did not come".into(),
+            });
+        }
         self.inner.list(prefix).await
     }
     async fn list_from(
@@ -614,6 +623,7 @@ async fn a_kept_backup_is_reported_and_none_of_what_it_holds_is_a_candidate() {
         usable: vec![kept(files.clone())],
         unusable: vec![],
         reads: 0,
+        incomplete: false,
     };
     let store = ReadOnly::new(run.backup.clone());
     let got = plan(
@@ -649,6 +659,7 @@ async fn a_backup_that_lists_what_a_candidate_is_stops_the_plan_listing_nothing(
             usable: vec![kept(vec![key.clone()])],
             unusable: vec![],
             reads: 0,
+            incomplete: false,
         };
         let store = ReadOnly::new(run.backup.clone());
         let got = plan(
@@ -684,6 +695,7 @@ async fn a_backup_listing_the_logs_by_their_keys_in_the_tenants_store_does_not_s
         usable: vec![kept(files)],
         unusable: vec![],
         reads: 0,
+        incomplete: false,
     };
     let store = ReadOnly::new(run.backup.clone());
     let got = plan(
@@ -706,6 +718,7 @@ async fn a_backup_record_that_cannot_be_read_stops_the_plan() {
         usable: vec![],
         unusable: vec!["_backups/tenant-a/records/x.backup.json".into()],
         reads: 0,
+        incomplete: false,
     };
     let store = ReadOnly::new(run.backup.clone());
     let got = plan(
@@ -1439,4 +1452,400 @@ async fn the_requests_that_read_the_backup_records_are_part_of_the_plans() {
     })
     .await;
     assert_eq!(some, none + 7);
+}
+
+// ---- The backup records: their own budget, and kept between plans ----
+
+fn the_tenant() -> TenantId {
+    TenantId::new("tenant-a").unwrap()
+}
+
+fn owner() -> Owner {
+    Owner {
+        tenant: the_tenant(),
+        lineage: lineage(),
+        cluster: cluster_id(),
+    }
+}
+
+/// The backup number `n`, as a record: taken `n` minutes after the history
+/// began, listing `files`.
+fn backup_of(n: u64, files: Vec<String>) -> Backup {
+    Backup {
+        version: vellev_storage::backups::RECORD_VERSION,
+        id: uuid::Uuid::from_u128(1_000 + n as u128),
+        tenant: the_tenant(),
+        lineage: lineage(),
+        cluster: cluster_id(),
+        taken_at: "2026-10-05T09:00:00Z".parse::<DateTime<Utc>>().unwrap()
+            + chrono::Duration::minutes(n as i64),
+        partitions: vec![Taken {
+            partition: PartitionNumber::DEFAULT,
+            incarnation: Incarnation(1),
+            position: LogPosition(n),
+            head: None,
+            files,
+            left_out: vec![],
+        }],
+        left_out: vec![],
+        partial: false,
+        keys: vec![],
+        restore_window: None,
+    }
+}
+
+fn record_key(backup: &Backup) -> String {
+    format!(
+        "_backups/tenant-a/records/{}/{}/{:020}-{}.backup.json",
+        lineage(),
+        cluster_id(),
+        backup.taken_at.timestamp_millis(),
+        backup.id.simple()
+    )
+}
+
+async fn put_backup(store: &Arc<dyn Blobs>, n: u64, files: Vec<String>) -> String {
+    let backup = backup_of(n, files);
+    let key = record_key(&backup);
+    store
+        .put(&key, Bytes::from(serde_json::to_vec(&backup).unwrap()))
+        .await
+        .unwrap();
+    key
+}
+
+async fn put_backups(store: &Arc<dyn Blobs>, count: u64) {
+    for n in 0..count {
+        let files = vec![format!("tenant-a/0/segment/{n:020}.segment")];
+        put_backup(store, n, files).await;
+    }
+}
+
+const MANY: Limits = Limits {
+    bytes: 256 * 1024 * 1024,
+    requests: 2_000,
+    candidates: 20_000,
+    records: 4_000,
+};
+
+#[tokio::test]
+async fn the_records_of_backups_every_fifteen_minutes_do_not_use_up_the_plans_requests() {
+    // Thirty-five days of a backup every fifteen minutes.
+    let run = history(60, 10).await;
+    let records_store = a_backup();
+    put_backups(&records_store, 3_360).await;
+    let backups = Backups::new(records_store);
+    let mut cache = RecordsCache::default();
+    let records = backups
+        .kept_cached(&owner(), &mut cache, MANY.records)
+        .await
+        .unwrap();
+    assert!(!records.incomplete);
+    assert_eq!(records.usable.len(), 3_360);
+    let store = ReadOnly::new(run.backup.clone());
+    let ask = Ask {
+        timeline: &run.timeline,
+        shipped: Some(run.newest),
+        now: run.now,
+        keep: Duration::from_secs(DAY_SECS),
+        backups: &records,
+        limits: MANY,
+    };
+    match plan(&store, &ask, &mut Resume::default()).await.unwrap() {
+        Outcome::Plan(found) => assert!(found.reads < 100, "{}", found.reads),
+        other => panic!("{other:?}"),
+    }
+}
+
+const DAY_SECS: u64 = 24 * 3600;
+
+#[tokio::test]
+async fn a_refresh_reads_what_is_new_and_nothing_else() {
+    let inner = a_backup();
+    let watch = Watch::over(inner.clone(), true);
+    let store: Arc<dyn Blobs> = watch.clone();
+    put_backups(&inner, 5).await;
+    let backups = Backups::new(store);
+    let mut cache = RecordsCache::default();
+    let gets = || {
+        watch
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.ends_with(".backup.json"))
+            .map(|(_, n)| *n)
+            .sum::<usize>()
+    };
+    let first = backups
+        .kept_cached(&owner(), &mut cache, 4_000)
+        .await
+        .unwrap();
+    assert_eq!((first.usable.len(), cache.len(), gets()), (5, 5, 5));
+    assert_eq!(first.reads, 1 + 5);
+    let again = backups
+        .kept_cached(&owner(), &mut cache, 4_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.usable.len(), gets()),
+        (5, 5),
+        "nothing new, nothing read"
+    );
+    assert_eq!(again.reads, 1);
+    put_backup(&inner, 5, vec![]).await;
+    let added = backups
+        .kept_cached(&owner(), &mut cache, 4_000)
+        .await
+        .unwrap();
+    assert_eq!((added.usable.len(), cache.len(), gets()), (6, 6, 6));
+    let gone = record_key(&backup_of(2, vec![]));
+    inner.delete(&gone).await.unwrap();
+    let removed = backups
+        .kept_cached(&owner(), &mut cache, 4_000)
+        .await
+        .unwrap();
+    assert_eq!((removed.usable.len(), cache.len(), gets()), (5, 5, 6));
+    assert!(!removed.incomplete && !cache.filling());
+}
+
+#[tokio::test]
+async fn a_rewritten_record_is_read_again() {
+    let inner = a_backup();
+    let backups = Backups::new(inner.clone());
+    let mut cache = RecordsCache::default();
+    let key = put_backup(&inner, 1, vec!["tenant-a/0/segment/old.segment".into()]).await;
+    let first = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert!(
+        first.usable[0].files.is_empty(),
+        "no key under the shipped prefix"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let shipped = format!("{}links/{:020}.link", ship_prefix(&the_tenant()), 3);
+    let backup = backup_of(1, vec![shipped.clone()]);
+    inner
+        .put(&key, Bytes::from(serde_json::to_vec(&backup).unwrap()))
+        .await
+        .unwrap();
+    let again = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert!(
+        again.usable[0].files.contains(&shipped),
+        "{:?}",
+        again.usable
+    );
+}
+
+#[tokio::test]
+async fn an_unusable_record_is_read_every_turn_and_stops_stopping_when_repaired() {
+    let inner = a_backup();
+    let watch = Watch::over(inner.clone(), true);
+    let backups = Backups::new(watch.clone());
+    let mut cache = RecordsCache::default();
+    let good = backup_of(1, vec![]);
+    let key = record_key(&good);
+    inner
+        .put(&key, Bytes::from_static(b"{ not a record"))
+        .await
+        .unwrap();
+    let first = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert_eq!(first.unusable, vec![key.clone()]);
+    let second = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert_eq!(second.unusable, vec![key.clone()]);
+    assert_eq!(
+        watch.got(&key),
+        2,
+        "an unusable record is read again each turn"
+    );
+    inner
+        .put(&key, Bytes::from(serde_json::to_vec(&good).unwrap()))
+        .await
+        .unwrap();
+    let repaired = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert!(repaired.unusable.is_empty());
+    assert_eq!(repaired.usable.len(), 1);
+}
+
+#[tokio::test]
+async fn more_records_than_the_budget_are_read_over_turns_and_the_plan_waits() {
+    let inner = a_backup();
+    let backups = Backups::new(inner.clone());
+    put_backups(&inner, 10).await;
+    let mut cache = RecordsCache::default();
+    let mut seen = vec![];
+    for _ in 0..3 {
+        let records = backups.kept_cached(&owner(), &mut cache, 4).await.unwrap();
+        assert_eq!(records.usable.len(), cache.len());
+        seen.push((cache.len(), records.incomplete, cache.filling()));
+    }
+    assert_eq!(
+        seen,
+        vec![(4, true, true), (8, true, true), (10, false, false)]
+    );
+
+    let run = history(60, 10).await;
+    let store = ReadOnly::new(run.backup.clone());
+    let incomplete = Records {
+        incomplete: true,
+        ..Records::default()
+    };
+    let ask = Ask {
+        timeline: &run.timeline,
+        shipped: Some(run.newest),
+        now: run.now,
+        keep: Duration::from_secs(DAY_SECS),
+        backups: &incomplete,
+        limits: MANY,
+    };
+    let outcome = plan(&store, &ask, &mut Resume::default()).await.unwrap();
+    assert_eq!(outcome, Outcome::Stopped(Stopped::BackupRecordsIncomplete));
+    assert_eq!(
+        Stopped::BackupRecordsIncomplete.name(),
+        "backup_records_incomplete"
+    );
+    assert!(Stopped::NAMES.contains(&"backup_records_incomplete"));
+}
+
+#[tokio::test]
+async fn a_listing_that_fails_part_way_drops_nothing_and_says_incomplete() {
+    let inner = a_backup();
+    let watch = Watch::over(inner.clone(), true);
+    let backups = Backups::new(watch.clone());
+    put_backups(&inner, 5).await;
+    let mut cache = RecordsCache::default();
+    backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    // One goes, and the listing that would say so fails on a later page.
+    inner
+        .delete(&record_key(&backup_of(3, vec![])))
+        .await
+        .unwrap();
+    watch
+        .list_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert!(failed.incomplete);
+    assert_eq!(
+        failed.usable.len(),
+        5,
+        "nothing is dropped from what is kept"
+    );
+    assert_eq!(cache.len(), 5);
+    watch
+        .list_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let settled = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert!(!settled.incomplete);
+    assert_eq!((settled.usable.len(), cache.len()), (4, 4));
+}
+
+#[tokio::test]
+async fn a_record_listed_and_gone_when_read_is_not_unusable_and_the_next_listing_settles_it() {
+    let inner = a_backup();
+    let watch = Watch::over(inner.clone(), true);
+    let backups = Backups::new(watch.clone());
+    put_backups(&inner, 3).await;
+    let gone = record_key(&backup_of(1, vec![]));
+    watch.vanish.lock().unwrap().push(gone.clone());
+    let mut cache = RecordsCache::default();
+    let records = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert!(records.unusable.is_empty(), "{:?}", records.unusable);
+    assert!(records.incomplete, "the plan waits for the next listing");
+    assert_eq!(records.usable.len(), 2);
+    // Pruned meanwhile: the next listing does not have it.
+    inner.delete(&gone).await.unwrap();
+    watch.vanish.lock().unwrap().clear();
+    let settled = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert!(!settled.incomplete);
+    assert_eq!(settled.usable.len(), 2);
+}
+
+#[tokio::test]
+async fn a_record_listing_a_key_of_the_timeline_stops_the_plan_from_the_list_kept() {
+    let run = history(60, 10).await;
+    let candidate = run.timeline.link(LogPosition(5));
+    let frame = run
+        .timeline
+        .frame("tenant-a/0/log/00000000000000000005.log");
+    let inner = a_backup();
+    put_backup(&inner, 1, vec![candidate.clone(), frame.clone()]).await;
+    let backups = Backups::new(inner);
+    let mut cache = RecordsCache::default();
+    backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    // The second turn answers from the list kept, reading nothing.
+    let records = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert_eq!(records.reads, 1);
+    let store = ReadOnly::new(run.backup.clone());
+    let ask = Ask {
+        timeline: &run.timeline,
+        shipped: Some(run.newest),
+        now: run.now,
+        keep: Duration::from_secs(DAY_SECS),
+        backups: &records,
+        limits: MANY,
+    };
+    match plan(&store, &ask, &mut Resume::default()).await.unwrap() {
+        Outcome::Stopped(Stopped::BackupNeeds { key, .. }) => {
+            assert!(key == candidate || key == frame, "{key}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn every_key_a_candidate_has_is_under_the_shipped_prefix() {
+    let timeline = Timeline {
+        tenant: the_tenant(),
+        lineage: lineage(),
+        cluster: cluster_id(),
+        incarnation: Incarnation(7),
+        partition: PartitionNumber::DEFAULT,
+    };
+    let prefix = ship_prefix(&the_tenant());
+    // The only keys a candidate has: its link and its spilled frame (the
+    // file of a checkpoint is copied under it too).
+    for key in [
+        timeline.link(LogPosition(3)),
+        timeline.frame("tenant-a/0/log/x.log"),
+        timeline.file("tenant-a/0/segment/x.segment"),
+        timeline.prefix(),
+    ] {
+        assert!(key.starts_with(&prefix), "{key} is not under {prefix}");
+    }
+}
+
+#[tokio::test]
+async fn the_list_kept_for_thirty_three_sixty_records_is_within_a_stated_size() {
+    // A backup every fifteen minutes for thirty-five days. Records, by
+    // their keys and times, and the keys they list under the shipped prefix:
+    // at most 1 MiB, estimated as the keys, a time, an id and a position,
+    // and a node of the tree each.
+    const LIMIT: usize = 1024 * 1024;
+    let inner = a_backup();
+    put_backups(&inner, 3_360).await;
+    let backups = Backups::new(inner.clone());
+    let mut cache = RecordsCache::default();
+    backups
+        .kept_cached(&owner(), &mut cache, 4_000)
+        .await
+        .unwrap();
+    let keys: usize = (0..3_360)
+        .map(|n| record_key(&backup_of(n, vec![])).len())
+        .sum();
+    let bytes = cache.bytes();
+    assert!(
+        bytes >= keys + 3_360 * 12,
+        "{bytes} does not count keys and times"
+    );
+    assert!(bytes <= LIMIT, "{bytes} is over {LIMIT}");
+    // The keys it lists under the shipped prefix are counted too.
+    let long = format!("{}links/{:020}.link", ship_prefix(&the_tenant()), 9);
+    put_backup(&inner, 4_000, vec![long.clone(); 50]).await;
+    backups
+        .kept_cached(&owner(), &mut cache, 4_000)
+        .await
+        .unwrap();
+    assert!(
+        cache.bytes() >= bytes + 50 * long.len(),
+        "{}",
+        cache.bytes()
+    );
 }
