@@ -277,6 +277,13 @@ pub(crate) struct Threads {
     size: usize,
 }
 
+/// Give back to the arenas what this thread keeps cached of what it freed.
+fn flush_this_threads_cache() {}
+
+/// The threads that have flushed their cache.
+#[cfg(test)]
+static FLUSHED: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+
 /// A pool while it is lent: given back as this goes, however the work ends.
 struct Lent {
     pool: Option<rayon::ThreadPool>,
@@ -288,7 +295,10 @@ impl Drop for Lent {
         let Some(pool) = self.pool.take() else {
             return;
         };
-        pool.broadcast(|_| LENT_TO.set(None));
+        pool.broadcast(|_| {
+            LENT_TO.set(None);
+            flush_this_threads_cache();
+        });
         // The pools are the process's: see the module's note.
         unbooked(|| {
             let mut pools = POOLS.lock().expect("pools lock");
@@ -514,7 +524,7 @@ fn counting() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{given, Account, Threads};
+    use super::{given, Account, Threads, FLUSHED};
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -573,6 +583,35 @@ mod tests {
             }
         });
         assert_eq!(together.load(Ordering::SeqCst), SLOTS, "ran at once");
+    }
+
+    /// A pool given back keeps nothing cached of what was freed on it, on
+    /// any of its threads: an idle pool's cache is flushed by nothing else.
+    #[test]
+    fn a_pool_given_back_keeps_no_thread_cache() {
+        use rayon::prelude::*;
+        let threads = Account::new().during(|| Threads::of_the_current_account(3));
+        let on: Vec<_> = threads.unwrap().run(|| {
+            (0..rayon::current_num_threads())
+                .into_par_iter()
+                .map(|_| rayon::broadcast(|_| std::thread::current().id()))
+                .collect()
+        });
+        let flushed = FLUSHED.lock().unwrap();
+        for id in on.into_iter().flatten() {
+            assert!(flushed.contains(&id), "a thread kept its cache");
+        }
+    }
+
+    /// A pool's threads do not grow with the decode slots past four, so the
+    /// threads there can be grow with the slots and not with their square.
+    #[test]
+    fn a_pool_has_no_more_than_four_threads() {
+        for (slots, most) in [(2, 2), (4, 4), (16, 4)] {
+            let threads = Account::new().during(|| Threads::of_the_current_account(slots));
+            let ran_on = threads.unwrap().run(rayon::current_num_threads);
+            assert_eq!(ran_on, most, "of {slots} slots");
+        }
     }
 
     #[test]
