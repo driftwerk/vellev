@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # After the run: that the server, its disks and its address are really gone
 # (DW-638), asked of the cloud API, not assumed from a delete. Run from
-# somewhere that is not the server, with a read token in TOKEN_FILE.
+# somewhere that is not the server, with a read token in READ_TOKEN_FILE.
+#   verify-gone.sh SERVER_ID LABEL [KIND/ID ...]  (the ids armed.sh recorded, from
+#                                        WORK/resources.txt: each must be not found too)
 #   verify-gone.sh SERVER_ID LABEL      LABEL as key=value, the one the server,
 #                                        volumes and addresses were made with
 # Exits 0 only if the server is not found and no server, volume, primary IP
@@ -11,11 +13,31 @@ id="${1:?server id}"
 label="${2:?label key=value}"
 api="${API:-https://api.hetzner.cloud/v1}"
 curl_bin="${CURL:-curl}"
-token_file="${TOKEN_FILE:-$HOME/.config/bench/read-token}"
+token_file="${READ_TOKEN_FILE:-$HOME/.config/bench/read-token}"
 token="$(cat "$token_file" 2> /dev/null || true)"
 [ -n "$token" ] || { echo "verify-gone: no token in $token_file" >&2; exit 2; }
 ask() { "$curl_bin" -sS --max-time 30 -H "Authorization: Bearer $token" "$api/$1"; }
 failed=0
+shift 2
+# What the run recorded before it started, by id: a resource that was never
+# labelled is still caught. A token for the wrong project answers "not found"
+# to everything, so one thing must be found first: the project's server list
+# must answer with a list (a token that cannot see the project is refused).
+ask "servers" | python3 -I -c 'import json,sys; json.loads(sys.stdin.read())["servers"]' 2> /dev/null \
+  || { echo "verify-gone: this token cannot list the project's servers" >&2; exit 2; }
+for ref in "$@"; do
+  case "$ref" in
+    servers/* | volumes/* | primary_ips/* | floating_ips/*) ;;
+    *) echo "verify-gone: not a KIND/ID: $ref" >&2; exit 2 ;;
+  esac
+  body="$(ask "$ref")" || { echo "verify-gone: the API did not answer for $ref" >&2; exit 2; }
+  if python3 -I -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if d.get("error",{}).get("code")=="not_found" else 1)' <<< "$body" 2> /dev/null; then
+    echo "$ref: not found"
+  else
+    echo "$ref still exists, or the answer was not 'not found'"
+    failed=1
+  fi
+done
 body="$(ask "servers/$id")" || { echo "verify-gone: the API did not answer" >&2; exit 2; }
 if python3 -I -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if d.get("error",{}).get("code")=="not_found" else 1)' <<< "$body" 2> /dev/null; then
   echo "server $id: not found"

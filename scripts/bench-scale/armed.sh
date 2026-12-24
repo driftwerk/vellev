@@ -1,29 +1,56 @@
 #!/usr/bin/env bash
-# Whether this server will delete itself in time (DW-638); run.sh refuses to
-# start unless it does. Its deadline is in HOURS_FILE (install-reaper.sh) and
-# must be within what budget.sh allows; its timer must be active; the token
-# must be there.
+# Whether this server will delete itself in time, and the project is this run's
+# alone (DW-638); run.sh refuses to start unless it is. Checks, against the
+# files install-reaper.sh wrote and the API as it is now:
+#   the timer is running, the token and the deadline are there;
+#   the deadline has not passed, is within budget.sh's hours of creation, and
+#   leaves NEED_HOURS (4) for the run;
+#   the project holds no server but this one and no volume but this run's own
+#   (the label): the token can delete anything in its project, so the project
+#   must be one made for this test alone. An API that does not answer is a no.
+#   BENCH_DIR CURL API SYSTEMCTL NOW NEED_HOURS
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
+dir="${BENCH_DIR:-/etc/bench}"
+curl_bin="${CURL:-curl}"
+api="${API:-https://api.hetzner.cloud/v1}"
 systemctl_bin="${SYSTEMCTL:-systemctl}"
-hours_file="${HOURS_FILE:-/etc/bench/deadline-hours}"
-token_file="${TOKEN_FILE:-/etc/bench/token}"
-if [ ! -s "$token_file" ]; then
-  echo "armed.sh: no token at $token_file: the server cannot delete itself" >&2
-  exit 1
-fi
-if [ ! -s "$hours_file" ]; then
-  echo "armed.sh: no deadline in $hours_file: the server was not armed" >&2
-  exit 1
-fi
-if [ "$("$systemctl_bin" is-active bench-reaper.timer 2> /dev/null || true)" != active ]; then
-  echo "armed.sh: bench-reaper.timer is not active" >&2
-  exit 1
-fi
-hours="$(cat "$hours_file")"
+now="${NOW:-$(date +%s)}"
+need="${NEED_HOURS:-4}"
+no() { echo "armed.sh: $*" >&2; exit 1; }
+for file in token auth-header server-id created-epoch deadline-epoch label; do
+  [ -s "$dir/$file" ] || no "no $file in $dir: the server was not armed, or cannot delete itself"
+done
+[ "$("$systemctl_bin" is-active bench-reaper.timer 2> /dev/null || true)" = active ] || no "bench-reaper.timer is not active"
+created="$(cat "$dir/created-epoch")"
+deadline="$(cat "$dir/deadline-epoch")"
+[ "$now" -lt "$deadline" ] || no "this server is past its deadline"
 allowed="$("$here/budget.sh")"
-if awk -v h="$hours" -v a="$allowed" 'BEGIN { exit !(h > a) }'; then
-  echo "armed.sh: the deadline is $hours h, over the budget of $allowed h" >&2
-  exit 1
-fi
-echo "armed.sh: this server deletes itself after $hours h (budget $allowed h)"
+awk -v c="$created" -v d="$deadline" -v a="$allowed" 'BEGIN { exit !((d - c) / 3600 > a) }' \
+  && no "the deadline is $(awk -v c="$created" -v d="$deadline" 'BEGIN { printf "%.2f", (d - c) / 3600 }') h after creation, over the budget of $allowed h"
+awk -v n="$now" -v d="$deadline" -v need="$need" 'BEGIN { exit !((d - n) / 3600 < need) }' \
+  && no "only $(awk -v n="$now" -v d="$deadline" 'BEGIN { printf "%.2f", (d - n) / 3600 }') h left before the deadline, the run needs $need"
+header="@$dir/auth-header"
+id="$(cat "$dir/server-id")"
+label="$(cat "$dir/label")"
+key="${label%%=*}"; value="${label#*=}"
+servers="$("$curl_bin" -fsS --max-time 20 -H "$header" "$api/servers" 2> /dev/null)" || no "the API did not answer: the project cannot be checked"
+volumes="$("$curl_bin" -fsS --max-time 20 -H "$header" "$api/volumes" 2> /dev/null)" || no "the API did not answer: the project cannot be checked"
+others="$(python3 -I -c '
+import json, sys
+mine = sys.argv[1]
+print(",".join(str(s["id"]) for s in json.loads(sys.stdin.read())["servers"] if str(s["id"]) != mine))
+' "$id" <<< "$servers")" || no "the API's server list could not be read"
+[ -z "$others" ] || no "other server(s) in this project: $others: it must be made for this test alone"
+strange="$(python3 -I -c '
+import json, sys
+k, v = sys.argv[1], sys.argv[2]
+print(",".join("volume " + str(x["id"]) for x in json.loads(sys.stdin.read())["volumes"] if x.get("labels", {}).get(k) != v))
+' "$key" "$value" <<< "$volumes")" || no "the API's volume list could not be read"
+[ -z "$strange" ] || no "$strange is not this run's (label $label): the project must be made for this test alone"
+ids="servers/$id $(python3 -I -c '
+import json, sys
+print(" ".join("volumes/" + str(x["id"]) for x in json.loads(sys.stdin.read())["volumes"]))
+' <<< "$volumes")"
+echo "resources: $ids"
+echo "armed.sh: server $id deletes itself at epoch $deadline, $(awk -v n="$now" -v d="$deadline" 'BEGIN { printf "%.1f", (d - n) / 3600 }') h from now (budget $allowed h); the project is this run's alone"

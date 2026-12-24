@@ -21,13 +21,14 @@ SH
 chmod +x "$tmp/curl"
 answers() {
   rm -rf "$tmp/a"; mkdir -p "$tmp/a"
+  echo '{"servers":[]}' > "$tmp/a/servers"
   echo "$1" > "$tmp/a/servers_4242"        # a 404 body, or a server
   echo "$2" > "$tmp/a/servers_label_selector_bench_dw-638"
   echo "$3" > "$tmp/a/volumes_label_selector_bench_dw-638"
   echo "$4" > "$tmp/a/primary_ips_label_selector_bench_dw-638"
   echo "$5" > "$tmp/a/floating_ips_label_selector_bench_dw-638"
 }
-run() { env CURL="$tmp/curl" ANSWERS="$tmp/a" API=https://api.invalid/v1 TOKEN_FILE="$tmp/token" "$here/verify-gone.sh" 4242 bench=dw-638 2>&1; }
+run() { env CURL="$tmp/curl" ANSWERS="$tmp/a" API=https://api.invalid/v1 READ_TOKEN_FILE="$tmp/token" "$here/verify-gone.sh" 4242 bench=dw-638 2>&1; }
 echo tok > "$tmp/token"
 answers '{"error":{"code":"not_found"}}' '{"servers":[]}' '{"volumes":[]}' '{"primary_ips":[]}' '{"floating_ips":[]}'
 run > "$tmp/out" || fail "a clean account was not accepted: $(cat "$tmp/out")"
@@ -43,6 +44,17 @@ grep -q "volumes" "$tmp/out" || fail "the volume was not named"
 answers '{"error":{"code":"not_found"}}' '{"servers":[]}' '{"volumes":[]}' '{"primary_ips":[{"id":7}]}' '{"floating_ips":[]}'
 run > "$tmp/out" && fail "an address left behind was accepted"
 grep -q "primary_ips" "$tmp/out" || fail "the address was not named"
+answers '{"error":{"code":"not_found"}}' '{"servers":[]}' '{"volumes":[]}' '{"primary_ips":[]}' '{"floating_ips":[{"id":3}]}'
+run > "$tmp/out" && fail "a floating IP left behind was accepted"
+grep -q "floating_ips" "$tmp/out" || fail "the floating IP was not named"
+# Recorded ids are checked though no label was ever put on them.
+answers '{"error":{"code":"not_found"}}' '{"servers":[]}' '{"volumes":[]}' '{"primary_ips":[]}' '{"floating_ips":[]}'
+echo '{"volume":{"id":99}}' > "$tmp/a/volumes_99"
+env CURL="$tmp/curl" ANSWERS="$tmp/a" API=https://api.invalid/v1 READ_TOKEN_FILE="$tmp/token" "$here/verify-gone.sh" 4242 bench=dw-638 volumes/99 > "$tmp/out" 2>&1 && fail "an unlabelled volume that is still there was accepted"
+grep -q "volumes/99 still exists" "$tmp/out" || fail "the recorded volume was not named"
+# A token that cannot see the project is not 'gone'.
+echo '{"error":{"code":"unauthorized"}}' > "$tmp/a/servers"
+run > "$tmp/out" && fail "a token that cannot list servers was taken for gone"
 # An API that does not answer is not "gone".
 rm -rf "$tmp/a"; mkdir "$tmp/a"
 run > "$tmp/out" && fail "no answer from the API was taken for gone"

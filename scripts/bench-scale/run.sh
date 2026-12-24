@@ -77,15 +77,34 @@ q() { printf '%q' "$1"; }
 
 # The server deletes itself before the money is spent, or nothing starts.
 sh "$(q "$here")/armed.sh"
-# Results leave as they are made, and once more however the run ends.
+[ "${DRY_RUN:-}" = 1 ] || { mkdir -p "$WORK"; "$here/armed.sh" | grep "^resources: " > "$WORK/resources.txt"; }
+# Results leave as they are made, and once more however the run ends; DEST
+# must take a file now, not turn out not to after hours.
+sh "$(q "$here")/ship.sh check $(q "$DEST")"
 sh "mkdir -p $(q "$WORK")"
+[ "${DRY_RUN:-}" = 1 ] || { echo "run.sh: started $(date -u +%FT%TZ) commit $COMMIT engine $ENGINE" >> "$WORK/run.log"; cat "$WORK/resources.txt" >> "$WORK/run.log" 2>/dev/null || true; }
 if [ "${DRY_RUN:-}" = 1 ]; then
   echo "+ $here/ship.sh loop $WORK $DEST &"
-  echo "+ trap: $here/ship.sh once $WORK $DEST"
+  echo "+ trap: $here/ship.sh once $WORK $DEST, then reaper.sh now unless KEEP_SERVER=1"
 else
-  "$here/ship.sh" loop "$WORK" "$DEST" &
+  setsid "$here/ship.sh" loop "$WORK" "$DEST" &
   shipper=$!
-  trap 'kill "$shipper" 2> /dev/null; "$here/ship.sh" once "$WORK" "$DEST"' EXIT
+  # However it ends: stop the loop, copy the last time (the run's own exit
+  # status is kept), and, the figures being safe, delete the server: it is
+  # paid by the hour and idle. Only if the last copy worked: otherwise it
+  # stays for its deadline, and the figures can still be fetched.
+  finish() {
+    local status=$?
+    trap - EXIT
+    kill -- "-$shipper" 2> /dev/null || kill "$shipper" 2> /dev/null || true
+    if "$here/ship.sh" once "$WORK" "$DEST"; then
+      [ "${KEEP_SERVER:-}" = 1 ] || "$here/reaper.sh" now || echo "run.sh: the server did not delete itself; its timer will" >&2
+    else
+      echo "run.sh: the results are NOT off the server; it stays until its deadline" >&2
+    fi
+    exit "$status"
+  }
+  trap finish EXIT
 fi
 
 # The program under test is the commit asked for, from a checkout nobody
@@ -122,5 +141,5 @@ fi
 sh "taskset -c $client_cpuset $(q "$root")/target/release/vellev-bench --fixture $(q "$fixture") --truth $(q "$truth") --rows $total \
   --out $(q "$WORK")/results --data $(q "$WORK")/engines --vellev-image vellev:bench --weaviate-image $weaviate --postgres-image $postgres \
   --cpuset $engine_cpuset --cpus $engine_cpus --memory-mb $memory_mb \
-  --settle-within-secs 6480 --vellev-commit $COMMIT --only $ENGINE --matched-only --disk-report --limits 10 2>&1 | tee $(q "$WORK")/run.log"
+  --settle-within-secs 6480 --vellev-commit $COMMIT --only $ENGINE --matched-only --disk-report --limits 10 2>&1 | tee -a $(q "$WORK")/run.log"
 echo "after the server is gone, from another machine: $here/verify-gone.sh SERVER_ID LABEL"

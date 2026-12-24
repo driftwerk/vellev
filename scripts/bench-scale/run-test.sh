@@ -5,6 +5,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 failed=0
+fail() { echo "$1" >&2; failed=1; }
 # `refused REASON SCRIPT ENV...`: run.sh really exits non-zero and says REASON on stderr.
 refused() {
   local reason="$1" script="$2" err
@@ -70,8 +71,19 @@ refused "no truth is published for 500000 rows" "$here/run.sh" DRY_RUN=1 SERVER_
 # No place to copy the results to, no run: they would die with the server.
 refused "DEST" "$here/run.sh" DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate \
   SOURCE=/src ROWS=1000000 COPIES=2 WORK=/work COMMIT=0123456789abcdef0123456789abcdef01234567
+# An armed server, as armed.sh sees one.
+printf '#!/usr/bin/env bash\necho active\n' > "$tmp/systemctl"
+chmod +x "$tmp/systemctl"
+now=1800000000
+mkdir -p "$tmp/api" "$tmp/bench"
+echo '{"server":{"id":4242}}' > "$tmp/api/server.json"
+echo '{"servers":[{"id":4242}]}' > "$tmp/api/servers.json"
+for f in token auth-header; do echo secret > "$tmp/bench/$f"; done
+echo 4242 > "$tmp/bench/server-id"; echo bench=dw-638 > "$tmp/bench/label"
+echo $((now - 600)) > "$tmp/bench/created-epoch"; echo $((now - 600 + 6 * 3600 - 600)) > "$tmp/bench/deadline-epoch"
+armed=(RSYNC=true SYSTEMCTL="$tmp/systemctl" BENCH_DIR="$tmp/bench" CURL="$here/fake-api.sh" API_DIR="$tmp/api" API=https://api.invalid/v1 NOW="$now")
 # A server that will not delete itself in time is not run on.
-refused "armed.sh: no token" "$here/run.sh" SYSTEMCTL="$tmp/systemctl" TOKEN_FILE="$tmp/none" HOURS_FILE="$tmp/hours" \
+refused "armed.sh: no token" "$here/run.sh" "${armed[@]}" BENCH_DIR="$tmp/nobench" \
   SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=2 WORK="$tmp/w2" \
   DEST=bench@keep.invalid:/keep/run1 COMMIT=0123456789abcdef0123456789abcdef01234567
 # A server too small for the pinning stops the script before anything is planned.
@@ -81,12 +93,6 @@ refused "sizes.sh: 2 CPUs" "$here/run.sh" DRY_RUN=1 SERVER_CPUS=2 SERVER_MEMORY_
 env DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE="/my src" ROWS=1000000 COPIES=1 \
   WORK="/my work" DEST=bench@keep.invalid:/keep/run1 COMMIT=0123456789abcdef0123456789abcdef01234567 "$here/run.sh" > "$tmp/plan"
 must "--fixture /my\\ src"
-# An armed server, as armed.sh sees one.
-printf '#!/usr/bin/env bash\necho active\n' > "$tmp/systemctl"
-chmod +x "$tmp/systemctl"
-echo secret > "$tmp/token"
-echo 6 > "$tmp/hours"
-armed=(SYSTEMCTL="$tmp/systemctl" TOKEN_FILE="$tmp/token" HOURS_FILE="$tmp/hours")
 # Really run, in a clean repository of its own at another commit than asked: it stops at the commit check.
 repo="$tmp/repo"
 mkdir -p "$repo/scripts" "$repo/.github/workflows"
@@ -101,6 +107,14 @@ refused "rev-parse HEAD" "$repo/scripts/bench-scale/run.sh" "${armed[@]}" SERVER
 echo "# changed" >> "$repo/scripts/bench-scale/sizes.sh"
 refused "status --porcelain" "$repo/scripts/bench-scale/run.sh" "${armed[@]}" SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
   WORK="$tmp/w" DEST=bench@keep.invalid:/keep/run1 COMMIT="$(git -C "$repo" rev-parse HEAD)"
+# A destination that cannot take a file stops the run before it starts.
+cat > "$tmp/rsync-fails" <<'SH'
+#!/usr/bin/env bash
+exit 23
+SH
+chmod +x "$tmp/rsync-fails"
+refused "cannot be written to" "$repo/scripts/bench-scale/run.sh" "${armed[@]}" RSYNC="$tmp/rsync-fails" SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
+  WORK="$tmp/w3" DEST=bench@keep.invalid:/keep/run1 COMMIT=0123456789abcdef0123456789abcdef01234567
 # Refused: a commit that is not a full hash; an engine that is neither.
 if env DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=vellev SOURCE=/src ROWS=1 COPIES=2 WORK=/w COMMIT=abc \
   IMAGE_TAR=/i BUILT_SHA256=aa "$here/run.sh" > /dev/null 2>&1; then
@@ -112,4 +126,39 @@ if env DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=both SOURCE=/src R
   echo "both engines were accepted" >&2
   failed=1
 fi
+
+# The real exit path: a run that fails after the shipper started still copies
+# the last time, keeps its own exit status, and deletes the server.
+repo2="$tmp/repo2"
+cp -r "$repo" "$repo2"
+git -C "$repo2" checkout -q -- . 2> /dev/null || true
+cat > "$tmp/rsync-log" <<'SH'
+#!/usr/bin/env bash
+echo "$*" >> "$RLOG"
+SH
+chmod +x "$tmp/rsync-log"
+mkdir -p "$tmp/stubbin"; printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/stubbin/cargo"; chmod +x "$tmp/stubbin/cargo"
+head="$(git -C "$repo2" rev-parse HEAD)"
+set +e
+env "${armed[@]}" RSYNC="$tmp/rsync-log" RLOG="$tmp/rlog" SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
+  WORK="$tmp/w4" DEST=bench@keep.invalid:/keep/run1 COMMIT="$head" PATH="$tmp/stubbin:$PATH" \
+  "$repo2/scripts/bench-scale/run.sh" > "$tmp/out4" 2>&1
+status=$?
+set -e
+[ "$status" != 0 ] || fail "a run that cannot build reported success"
+grep -q "run.log" "$tmp/rlog" || fail "no last copy of the log after a failed run"
+grep -q "^DELETE .*servers/4242" "$tmp/api/calls" || fail "the server was not deleted after the results were shipped"
+# A last copy that fails keeps the server (the figures are not safe).
+rm -f "$tmp/api/calls"
+cat > "$tmp/rsync-bad" <<'SH'
+#!/usr/bin/env bash
+[ "$1" = -a ] && [[ "$*" == *ship-check* ]] && exit 0
+exit 23
+SH
+chmod +x "$tmp/rsync-bad"
+set +e
+env "${armed[@]}" RSYNC="$tmp/rsync-bad" TRIES=1 PAUSE=0 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
+  WORK="$tmp/w5" DEST=bench@keep.invalid:/keep/run1 COMMIT="$head" PATH="$tmp/stubbin:$PATH" "$repo2/scripts/bench-scale/run.sh" > "$tmp/out5" 2>&1
+set -e
+grep -q "^DELETE .*servers/4242" "$tmp/api/calls" 2> /dev/null && fail "the server was deleted though the results were not off it"
 exit "$failed"
