@@ -52,9 +52,11 @@ async fn a_spared_tenant_s_round_stopped_at_the_line_does_not_clean_up() {
 /// What a round stopped at the line is waited for until.
 #[derive(Clone, Copy)]
 enum Wait {
-    /// Its rows pass is counted, for as long as it takes (30 s at most):
-    /// the tenant's next round is a minute off at the soonest, so a pass
-    /// counted is this round's.
+    /// Its rows pass is counted, for as long as it takes (30 s at most).
+    /// No pass is made before the stop, and the tenant's next round is a
+    /// minute off at the soonest unless a flush told of is still waiting
+    /// to start one; the four flushes are waited for, so only a flush
+    /// landing as the round before the stop's begins could do it.
     ForPass,
     /// Its clean has listed (30 s at most), and a while longer, for the
     /// pass that follows the clean at once to have been tried. Meant for a
