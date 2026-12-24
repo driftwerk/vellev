@@ -1,0 +1,31 @@
+# Scratch: never merged. Who holds the heap at the peak of one refused request.
+name: DW-1052 parse
+on:
+  push:
+    branches: [dw-1052-parse]
+permissions:
+  contents: read
+jobs:
+  peak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: docker build -q -t vellev:scratch .
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker volume create models
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Measure
+        timeout-minutes: 45
+        run: measure/atpeak.sh vellev:scratch
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dw-1052-parse
+          path: measure/

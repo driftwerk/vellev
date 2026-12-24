@@ -840,11 +840,22 @@ fn scratch_jemalloc() {
         let get = |name: &[u8]| unsafe { raw::read::<usize>(name) }.unwrap_or(0);
         let _ = std::fs::create_dir_all("/data/prof");
         let (mut peak, mut ticks) = (0usize, 0u64);
+        // The heap as it stood at the highest, dumped over itself as that rises.
+        let at_peak = std::env::var_os("SCRATCH_PEAK").is_some();
+        let mut dumped = 64usize << 20;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(if at_peak { 1 } else { 10 }));
             let _ = epoch::advance();
             let allocated = get(b"stats.allocated\0");
             peak = peak.max(allocated);
+            if at_peak && allocated > dumped + (8 << 20) {
+                let name = b"/data/prof/peak.heap\0";
+                let pointer = name.as_ptr().cast::<std::ffi::c_char>();
+                if unsafe { raw::write(b"prof.dump\0", pointer) }.is_ok() {
+                    eprintln!("JE dumped at allocated={allocated}");
+                }
+                dumped = allocated;
+            }
             ticks += 1;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
