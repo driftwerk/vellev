@@ -207,9 +207,30 @@ async fn measured(
     queries: &[Query],
     warmup: &[Query],
 ) -> Result<(Phases, Vec<Measured>, run::Floor, Value)> {
+    let dirs = sampler.dirs.as_slice();
     engine.create().await?;
     sampler.phase("load");
-    let load_seconds = run::load(engine.clone(), fixture, plan).await?;
+    // A run that cannot report its disk fails at once, not after hours: the
+    // directories must be there and measurable within 45 s of the load
+    // starting, or when it ends if that is sooner.
+    let load = run::load(engine.clone(), fixture, plan);
+    tokio::pin!(load);
+    let load_seconds = match plan.disk_report {
+        true => {
+            tokio::select! {
+                loaded = &mut load => {
+                    let loaded = loaded?;
+                    require_directories(dirs, false).await?;
+                    loaded
+                }
+                () = tokio::time::sleep(Duration::from_secs(45)) => {
+                    require_directories(dirs, false).await?;
+                    load.await?
+                }
+            }
+        }
+        false => load.await?,
+    };
     sampler.phase("settle");
     let settle_seconds = run::settle(engine.as_ref(), plan.settle_within).await?;
     eprintln!(
@@ -219,7 +240,11 @@ async fn measured(
     let settled = engine.layout().await?;
     let mut disk = serde_json::Map::new();
     if plan.disk_report {
-        disk.insert("after_settle".into(), directories(sampler.disk()).await?);
+        // Settled, every directory holds something: before the long part.
+        disk.insert(
+            "after_settle".into(),
+            require_directories(dirs, true).await?,
+        );
     }
     sampler.phase("warmup");
     let (warmup_seconds, warmup_refused) = run::warm(engine.as_ref(), warmup).await?;
@@ -234,7 +259,10 @@ async fn measured(
         floor.p99_ms.median
     );
     if plan.disk_report {
-        disk.insert("after_measure".into(), directories(sampler.disk()).await?);
+        disk.insert(
+            "after_measure".into(),
+            require_directories(dirs, true).await?,
+        );
     }
     Ok((
         Phases {
@@ -252,11 +280,19 @@ async fn measured(
     ))
 }
 
-/// What the engine's directories hold (`--disk-report`), logged too.
-async fn directories(data: &std::path::Path) -> Result<Value> {
-    let data = data.to_path_buf();
-    let found = tokio::task::spawn_blocking(move || sample::directories(&data)).await?;
+/// What the engine's directories hold (`--disk-report`), logged, and an
+/// error naming every directory that is missing, unmeasurable or (with
+/// `filled`) empty: a run does not go on without its disk figures.
+async fn require_directories(dirs: &[(String, std::path::PathBuf)], filled: bool) -> Result<Value> {
+    let dirs = dirs.to_vec();
+    let found = tokio::task::spawn_blocking(move || sample::directories(&dirs)).await?;
     eprintln!("disk report: {found}");
+    let problems = sample::unmeasured(&found, filled);
+    ensure!(
+        problems.is_empty(),
+        "--disk-report: {}",
+        problems.join("; ")
+    );
     Ok(found)
 }
 
@@ -357,12 +393,17 @@ async fn vellev(
         // is loaded, or the run fails.
         Vellev::threads_as_set(&engine.metrics().await?, pinning.cpus)?;
         let cgroups = vec![up.vellev.cgroup()?, up.postgres.cgroup()?];
-        let sampler = Sampler::start(
+        let mut sampler = Sampler::start(
             cgroups.clone(),
             args.data.clone(),
             "create",
             Some(format!("http://127.0.0.1:{}/metrics", docker::VELLEV_METRICS_PORT)),
         );
+        sampler.dirs = vec![
+            ("store".to_string(), up.store.clone()),
+            ("cache".to_string(), up.cache.clone()),
+            ("postgres".to_string(), data.join("postgres")),
+        ];
         let (phases, measured, floor, settled) =
             measured(engine.clone(), &sampler, fixture, truth, plan, queries, warmup).await?;
         let at_rest = steady(&cgroups, &args.data).await?;
@@ -493,7 +534,8 @@ async fn weaviate(
         };
         let engine = Arc::new(Weaviate::new(&url, index)?);
         let cgroups = vec![container.cgroup()?];
-        let sampler = Sampler::start(cgroups.clone(), args.data.clone(), "create", None);
+        let mut sampler = Sampler::start(cgroups.clone(), args.data.clone(), "create", None);
+        sampler.dirs = vec![("weaviate".to_string(), data.clone())];
         let (phases, measured, floor, _) =
             measured(engine.clone(), &sampler, fixture, truth, plan, queries, warmup).await?;
         let at_rest = steady(&cgroups, &args.data).await?;

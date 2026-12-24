@@ -133,16 +133,15 @@ pub fn du(dir: &Path) -> Result<u64> {
     ))
 }
 
-/// What the engine's directories hold now (DW-638): per directory under
-/// `data`, `du`'s bytes and, where this user can read it, the walk of it
-/// (files and the largest twelve). A directory that cannot be measured
-/// says why, in place of its figures.
-pub fn directories(data: &Path) -> serde_json::Value {
+/// What the engine's directories hold now (DW-638): per `(name, path)`,
+/// `du`'s bytes and, where this user can read it, the walk of it (files and
+/// the largest twelve). A directory that cannot be measured says why, in
+/// place of its figures.
+pub fn directories(dirs: &[(String, PathBuf)]) -> serde_json::Value {
     let mut out = serde_json::Map::new();
-    for name in ["store", "cache", "postgres"] {
-        let dir = data.join(name);
+    for (name, dir) in dirs {
         let mut one = serde_json::Map::new();
-        match du(&dir) {
+        match du(dir) {
             Ok(bytes) => {
                 one.insert("du_bytes".into(), bytes.into());
             }
@@ -150,7 +149,7 @@ pub fn directories(data: &Path) -> serde_json::Value {
                 one.insert("du_error".into(), format!("{error:#}").into());
             }
         }
-        match tree(&dir, 12) {
+        match tree(dir, 12) {
             Ok(tree) => {
                 one.insert("walk".into(), serde_json::json!(tree));
             }
@@ -158,9 +157,40 @@ pub fn directories(data: &Path) -> serde_json::Value {
                 one.insert("walk_error".into(), format!("{error:#}").into());
             }
         }
-        out.insert(name.into(), one.into());
+        out.insert(name.clone(), one.into());
     }
     out.into()
+}
+
+/// Why a report from `directories` cannot be trusted, one line for each
+/// directory that fails: it has no `du` figure, or (with `filled`) holds
+/// nothing, by its walk's file count or, where the walk was refused, by
+/// `du` at or under 64 KiB. Empty when every directory is fine.
+pub fn unmeasured(report: &serde_json::Value, filled: bool) -> Vec<String> {
+    let mut problems = Vec::new();
+    let Some(dirs) = report.as_object() else {
+        return vec!["no report".into()];
+    };
+    if dirs.is_empty() {
+        return vec!["no directories".into()];
+    }
+    for (name, one) in dirs {
+        let Some(du) = one["du_bytes"].as_u64() else {
+            problems.push(format!("{name}: no du figure ({})", one["du_error"]));
+            continue;
+        };
+        if !filled {
+            continue;
+        }
+        let empty = match one["walk"]["files"].as_u64() {
+            Some(files) => files == 0,
+            None => du <= 65536,
+        };
+        if empty {
+            problems.push(format!("{name}: holds nothing"));
+        }
+    }
+    problems
 }
 
 /// Read the containers' cgroups and the disk once.
@@ -186,7 +216,8 @@ pub fn read(cgroups: &[PathBuf], disk: &Path) -> Result<Reading> {
 /// Samples taken every second, each counted towards the phase the run is
 /// in when it is taken.
 pub struct Sampler {
-    disk: PathBuf,
+    /// The engine's directories, named, for `--disk-report`.
+    pub dirs: Vec<(String, PathBuf)>,
     phase: Arc<Mutex<String>>,
     phases: Arc<Mutex<BTreeMap<String, PhaseMemory>>>,
     last: Arc<Mutex<Reading>>,
@@ -215,7 +246,6 @@ impl Sampler {
         let phase = Arc::new(Mutex::new(phase.to_string()));
         let phases: Arc<Mutex<BTreeMap<String, PhaseMemory>>> = Arc::default();
         let last: Arc<Mutex<Reading>> = Arc::default();
-        let kept = disk.clone();
         let task = {
             let (phase, phases, last) = (phase.clone(), phases.clone(), last.clone());
             tokio::spawn(async move {
@@ -265,17 +295,12 @@ impl Sampler {
             })
         };
         Sampler {
-            disk: kept,
+            dirs: Vec::new(),
             phase,
             phases,
             last,
             task,
         }
-    }
-
-    /// Where the engine's directories are.
-    pub fn disk(&self) -> &Path {
-        &self.disk
     }
 
     pub fn phase(&self, name: &str) {
@@ -357,5 +382,47 @@ mod tests {
         {
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn a_missing_directory_is_named_and_an_empty_one_only_when_it_should_be_full() {
+        let dirs = vec![
+            ("store".to_string(), scratch("nostore")),
+            ("cache".to_string(), PathBuf::from("/nonexistent/cache")),
+        ];
+        std::fs::remove_dir_all(&dirs[0].1).unwrap();
+        let report = directories(&dirs);
+        let problems = unmeasured(&report, false);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("cache") && problems[1].starts_with("store"));
+    }
+
+    #[test]
+    fn an_empty_directory_passes_until_it_is_asked_to_be_full() {
+        let dir = scratch("emptyreport");
+        let report = directories(&[("store".to_string(), dir.clone())]);
+        assert!(unmeasured(&report, false).is_empty());
+        assert_eq!(
+            unmeasured(&report, true),
+            vec!["store: holds nothing".to_string()]
+        );
+        std::fs::write(dir.join("segment"), vec![1u8; 100_000]).unwrap();
+        let report = directories(&[("store".to_string(), dir.clone())]);
+        assert!(unmeasured(&report, true).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_walk_refused_is_judged_by_du_alone() {
+        let refused = serde_json::json!({
+            "postgres": { "du_bytes": 4096, "walk_error": "denied" },
+            "other": { "du_bytes": 90_000_000u64, "walk_error": "denied" },
+        });
+        assert_eq!(
+            unmeasured(&refused, true),
+            vec!["postgres: holds nothing".to_string()]
+        );
+        assert!(unmeasured(&serde_json::json!({}), false).len() == 1);
+        assert!(unmeasured(&serde_json::Value::Null, false).len() == 1);
     }
 }
