@@ -4,10 +4,13 @@ outage.py BASE METRICS EMBED CONTAINER KIND IMAGE
 KIND: made (the largest write, its vectors still to be made) | supplied (the largest
 body, its vectors with it).
 """
+import datetime
 import base64, json, random, struct, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
 
 BASE, METRICS, EMBED, CONTAINER, KIND, IMAGE, STORE = sys.argv[1:8]
 import os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from judge import judge
 TENANTS, OUTAGE = int(os.environ.get("SENDERS", "20")), int(os.environ.get("OUTAGE", "300"))
 BODY_MIB = int(os.environ.get("BODY_MIB", "32"))
 rng = random.Random(1)
@@ -72,9 +75,17 @@ timeline = []
 flying = {}
 statuses = {}
 died = threading.Event()
+lives = []
+
+def finished_at():
+    said = subprocess.run(["docker", "inspect", "-f", "{{.State.FinishedAt}}", CONTAINER], capture_output=True, text=True).stdout.strip()
+    return datetime.datetime.fromisoformat(said[:26].rstrip("Z") + "+00:00").timestamp()
+
 def sample():
     global peak_anon
-    began, shown = time.time(), 0.0
+    began = time.time()
+    life = {"rows": [], "ran": 0.0, "died": False}
+    lives.append(life)
     while not done.is_set():
         anon = 0
         for line in cgroup("memory.stat").splitlines():
@@ -87,8 +98,11 @@ def sample():
             stat = dict(l.split() for l in cgroup("memory.stat").splitlines() if len(l.split()) == 2)
             row = (round(time.time() - began, 2), anon >> 20, held, {"file_mib": int(stat.get("file", 0)) >> 20, "kernel_mib": int(stat.get("kernel", 0)) >> 20, "current_mib": int(cgroup("memory.current") or 0) >> 20, "in_flight": sorted(flying.values()), "answered": dict(statuses)})
             timeline.append(row)
+            life["rows"].append(row)
             print("ROW", json.dumps(row), flush=True)
+        life["ran"] = time.time() - began
         if "running=false" in state():
+            life["died"], life["ran"] = True, finished_at() - began
             died.set()
             print(f"NODE DIED {state()} after {time.time() - began:.1f}s of load; the last samples (s, anon MiB, gauges):", flush=True)
             for row in timeline[-12:]:
@@ -132,25 +146,8 @@ blocks = [d.rsplit("/", 1)[0] + "/segment" for d in dirs]
 if STORE == "refusing":
     inside("; ".join(f"test ! -e {b} && touch {b}" for b in blocks))
 
-def unsound(rows, ended, crashed):
-    """Why the samples cannot be used, or None: (t, anon MiB, gauges) each, ended = how long the load ran."""
-    if crashed:
-        return f"the sampler crashed: {crashed[0]}"
-    if not rows:
-        return "no sample was taken"
-    times = [r[0] for r in rows]
-    gap = max(b - a for a, b in zip([0.0] + times, times + [ended]))
-    if gap > 15:
-        return f"{gap:.0f}s of the load went unsampled"
-    if max(r[1] for r in rows) < 100:
-        return "anonymous memory never read above 100 MiB"
-    if not any(r[2] for r in rows):
-        return "the node's metrics were never read"
-
 crashed = []
 def sampled():
-    global sampled_from
-    sampled_from = time.time()
     try:
         sample()
     except BaseException as e:
@@ -214,7 +211,6 @@ while time.time() < until and not died.is_set():
     died.wait(30)
     print(f"outage: anon peak {peak_anon >> 20}MiB writes {statuses} {gauges()}", flush=True)
 for th in threads: th.join()
-loaded_for = time.time() - sampled_from
 during = peak_anon
 if STORE == "refusing":
     print(f"segment blocks still plain files: {inside('; '.join(f'test -f {b} && echo y' for b in blocks)).split().count('y')}/{TENANTS}")
@@ -251,6 +247,9 @@ time.sleep(60)
 done.set()
 after = gauges()
 segments = inside("find /data/store -path '*/segment/*' -type f | wc -l").strip()
+
+for n, life in enumerate(lives, 1):
+    print(f"LIFE {n} killed={life['died']} watched={life['ran']:.1f}s peak_anon={max((r[1] for r in life['rows']), default=0)}MiB", flush=True)
 
 def missing():
     lost = 0
@@ -291,10 +290,11 @@ print(f"OUTAGE store={STORE} kind={KIND} acked_rows={sum(c for spans in acked.va
       f"peak_anon_in_outage={during >> 20}MiB peak_anon={peak_anon >> 20}MiB memory_peak={peak >> 20}MiB spare={int(os.environ.get("NODE_GB", "2")) * 1024 - (peak >> 20)}MiB {running}")
 print(f"OUTAGE store={STORE} kind={KIND} after_restore: tenants_taking_writes={len(taken)}/{TENANTS} last_after={max(taken.values(), default=-1):.0f}s segment_files={segments} {after}")
 ok = (lost == 0 and len(taken) == TENANTS and "oomkilled=false running=true restarts=0" == running and int(segments) > 0
-      and not died.is_set() and 0 not in statuses and set(reads) == {200})
+      and not died.is_set() and not any(life["died"] for life in lives) and 0 not in statuses and set(reads) == {200})
 print("OUTAGE", "PASS" if ok else "LOOK", f"store={STORE} kind={KIND}")
-# A node that was killed stops being sampled at its death, which the sampler itself saw.
-why = unsound(timeline, timeline[-1][0] if died.is_set() and timeline else loaded_for, crashed)
+why, notes = judge(lives, crashed)
+for note in notes:
+    print(f"SAMPLER {note}", flush=True)
 if why:
     print(f"OUTAGE VOID: {why}", flush=True)
     sys.exit(2)
