@@ -85,7 +85,7 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
     let vector = "AACAPwAA".repeat(512);
     let long = "word ".repeat(200_000);
     let many = |n: usize| (0..n).map(|_| "\"ab\"").collect::<Vec<_>>().join(",");
-    let shapes: [(&str, Vec<u8>, Option<f64>); 5] = [
+    let shapes: [(&str, Vec<u8>, u16, Option<f64>); 6] = [
         (
             "deletes",
             batch(|n| {
@@ -94,6 +94,7 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
                     id(n)
                 )
             }),
+            404,
             Some(9.0),
         ),
         (
@@ -104,16 +105,19 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
                     &format!("\"properties\":{{\"body\":\"{text}\"}},\"vector\":\"{vector}\""),
                 )
             }),
+            404,
             Some(4.0),
         ),
         (
             "vectors to be made",
             batch(|n| upsert(n, &format!("\"properties\":{{\"body\":\"{text}{text}\"}}"))),
+            404,
             Some(5.0),
         ),
         (
             "long text",
             batch(|n| upsert(n, &format!("\"properties\":{{\"body\":\"{long}\"}}"))),
+            404,
             Some(4.5),
         ),
         // One change that is the whole body: checked whole, so not helped.
@@ -125,12 +129,20 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
                     &format!("\"properties\":{{\"tags\":[{}]}}", many(ABOUT / 5)),
                 )
             }),
+            404,
             None,
+        ),
+        // Refused at the first: nothing is to be reserved for the rest.
+        (
+            "numbers for changes",
+            batch(|_| "1".into()),
+            400,
+            Some(30.0),
         ),
     ];
 
     let mut over = Vec::new();
-    for (shape, body, bound) in shapes {
+    for (shape, body, expected, bound) in shapes {
         let body = bytes::Bytes::from(body);
         let size = body.len();
         // No such collection: read and checked, then refused.
@@ -153,7 +165,7 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
             "COST {shape}: {cost:.1} bytes held for each of {size}"
         )
         .unwrap();
-        assert_eq!(status.as_u16(), 404, "{shape}: {said}");
+        assert_eq!(status.as_u16(), expected, "{shape}: {said}");
         if let Some(bound) = bound.filter(|bound| cost > *bound) {
             over.push(format!("{shape}: {cost:.1}, over {bound}"));
         }
