@@ -90,7 +90,7 @@ def sample():
         done.wait(0.2)
 
 names = [f"t{t}" for t in range(TENANTS)]
-embedding = ({"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536} if KIND == "made"
+embedding = ({"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536, "properties": ["body"]} if KIND == "made"
              else {"provider": "none", "model": "client", "dimensions": 768})
 vector = base64.b64encode(struct.pack("<768f", *(rng.uniform(-1, 1) for _ in range(768)))).decode()
 if KIND == "made":
@@ -113,6 +113,11 @@ for name in names:
     assert status == 200, (status, said)
     acked[name].append((0, 10))
 
+def asked():
+    with urllib.request.urlopen(EMBED + "/state", timeout=10) as r:
+        return json.loads(r.read())["seen"]
+
+asked_before = asked()
 # A plain file where each partition's segments would go: every flush fails, the log is still written.
 dirs = [d for d in inside("find /data/store -type d -name log").split() if d.split("/")[3] in names]
 assert len(dirs) == TENANTS, dirs
@@ -130,6 +135,9 @@ while True:
     count -= 500
 if status == 200:
     acked[names[0]].append((1000, count))
+if KIND == "made" and asked() == asked_before:
+    print("OUTAGE VOID: vectors were to be made and the embedding server was never asked", flush=True)
+    sys.exit(2)
 
 statuses, slowest, reads, slowest_read = {}, 0.0, {}, 0.0
 lock = threading.Lock()

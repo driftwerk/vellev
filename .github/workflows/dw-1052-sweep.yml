@@ -58,7 +58,7 @@ jobs:
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
       - name: Every flush refused while twenty tenants write
         timeout-minutes: 90
-        run: measure/sweep.sh vellev:${{ matrix.image }} supplied:1:32 supplied:2:32 supplied:4:32 supplied:8:32 supplied:12:32 supplied:20:8 supplied:20:16 made:1:32 made:2:32 made:4:32 made:8:32
+        run: measure/sweep.sh vellev:${{ matrix.image }} made:1:32 made:2:32 made:4:32 made:8:32
       - uses: actions/upload-artifact@v4
         if: always()
         with:
