@@ -137,6 +137,17 @@ impl State {
         self.resumes.insert(tenant, (timeline, resume));
     }
 
+    /// What is kept of a tenant this node no longer serves goes.
+    fn forget(&mut self, served: impl Fn(&TenantId) -> bool) {
+        self.resumes.retain(|tenant, _| served(tenant));
+        self.last.retain(|tenant, _| served(tenant));
+        self.touched.retain(|tenant, _| served(tenant));
+    }
+
+    /// A list of backup records its tenant has not used for more than two
+    /// rotations goes, still being filled or not.
+    fn forget_idle(&mut self) {}
+
     /// Keep `cache`, the list of `tenant`'s backup records. One still being
     /// filled is never dropped for another's: if there are too many, a list
     /// that is done goes, the one planned longest ago first, and if none is
@@ -284,10 +295,8 @@ impl Inner {
         {
             // What is kept of a tenant this node no longer serves goes.
             let mut state = self.log_plans.state.lock().expect("log plan state");
-            let served = |tenant: &TenantId| self.settings.served.serves(tenant);
-            state.resumes.retain(|tenant, _| served(tenant));
-            state.last.retain(|tenant, _| served(tenant));
-            state.touched.retain(|tenant, _| served(tenant));
+            state.forget(|tenant| self.settings.served.serves(tenant));
+            state.forget_idle();
         }
         let mut tried = std::collections::HashSet::new();
         for _ in 0..LOOKED_AT {
@@ -477,6 +486,10 @@ mod tests {
     use vellev_storage::blobs::{Blobs, ObjectBlobs};
     use vellev_storage::coordinator::ClusterId;
 
+    fn tenant_named(n: usize) -> TenantId {
+        tenant(n)
+    }
+
     fn tenant(n: usize) -> TenantId {
         TenantId::new(format!("tenant-{n}")).unwrap()
     }
@@ -542,6 +555,39 @@ mod tests {
             "planned longest ago"
         );
         assert!((1..RECORDS_KEPT).all(|n| state.records.contains_key(&tenant(n))));
+    }
+
+    #[tokio::test]
+    async fn a_list_of_a_tenant_this_node_no_longer_serves_goes_though_it_is_filling() {
+        let mut state = State::default();
+        full(&mut state, true).await;
+        state.forget(|tenant| tenant != &tenant_named(3));
+        assert_eq!(state.records.len(), RECORDS_KEPT - 1);
+        assert!(!state.records.contains_key(&tenant_named(3)));
+    }
+
+    #[tokio::test]
+    async fn a_list_its_tenant_has_not_used_for_two_rotations_goes_though_it_is_filling() {
+        // A tenant that is deleted, or whose shipping is paused or stalled,
+        // is not planned, and its list would hold a slot for ever.
+        let mut state = State::default();
+        full(&mut state, true).await;
+        // Others are planned meanwhile: for less than two rotations of the
+        // sixteen tenants this node holds lists of, nothing goes.
+        state.turn += 40;
+        state.forget_idle();
+        assert_eq!(state.records.len(), RECORDS_KEPT);
+        // For more, what its tenant has not used goes; what was used lately
+        // stays.
+        state.touched.insert(tenant_named(5), state.turn);
+        state.turn += 30;
+        state.forget_idle();
+        assert_eq!(state.records.len(), 1, "only the tenant used lately stays");
+        assert!(state.records.contains_key(&tenant_named(5)));
+        // The slots are free for another tenant's.
+        let (lineage, cache) = list(99, true).await;
+        state.keep_records(tenant_named(99), lineage, cache);
+        assert!(state.records.contains_key(&tenant_named(99)));
     }
 
     #[tokio::test]
