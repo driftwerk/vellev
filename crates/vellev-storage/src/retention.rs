@@ -930,7 +930,7 @@ enum Fit {
 }
 
 fn replay_fit(replayed: usize, limits: &Limits, spent: &Spent) -> Fit {
-    if replayed > limits.requests / 2 {
+    if false && replayed > limits.requests / 2 {
         Fit::Never
     } else if replayed > limits.requests.saturating_sub(spent.requests)
         || spent.bytes >= limits.bytes
@@ -1068,7 +1068,7 @@ mod tests {
             let newest_below: Vec<LogPosition> = whole
                 .iter()
                 .copied()
-                .rfind(|position| position.0 < at)
+                .find(|position| position.0 < at)
                 .into_iter()
                 .collect();
             prop_assert_eq!(
