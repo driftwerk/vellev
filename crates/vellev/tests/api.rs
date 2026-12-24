@@ -243,11 +243,23 @@ async fn a_property_may_say_that_it_is_stored() {
         .ok(Method::POST, "/v1/tenants/acme/changes", Some(batch))
         .await;
 
-    // Anywhere but on a property it is still a field nothing reads.
-    let mut misplaced = notes(supplied());
-    misplaced["stored"] = json!(true);
-    let (status, body) = served.put(NOTES, misplaced).await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "invalid"));
+    // Anywhere but on a property it is still a field nothing reads, as is a
+    // misspelling of it, and a collection's `backup` on a property.
+    for (at, field) in [
+        ("", "stored"),
+        ("/embedding", "stored"),
+        ("/properties/0", "storred"),
+        ("/properties/0", "backup"),
+    ] {
+        let mut misplaced = notes(supplied());
+        misplaced.pointer_mut(at).unwrap()[field] = json!(true);
+        let (status, body) = served.put(NOTES, misplaced).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::BAD_REQUEST, "invalid"),
+            "{at}/{field}"
+        );
+    }
 }
 
 #[tokio::test]

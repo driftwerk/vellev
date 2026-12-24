@@ -128,17 +128,8 @@ fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<S
                         not_understood(value, kept).map(|rest| deeper(Step::Field(name), rest))
                     }
                     None if value.is_null() => None,
-                    // A collection's `backup` is not written back when it
-                    // is true, its default: sent so, it is understood.
-                    None if name == "backup" && *value == Document::Bool(true) => None,
-                    // Nor is a property's `stored`, likewise. A property is
-                    // what is written back with a `data_type`.
-                    None if name == "stored"
-                        && *value == Document::Bool(true)
-                        && understood.contains_key("data_type") =>
-                    {
-                        None
-                    }
+                    // Sent as its default, which is not written back.
+                    None if *value == Document::Bool(true) && left_out(name, understood) => None,
                     None => Some(vec![Step::Field(name)]),
                 })
         }
@@ -150,6 +141,16 @@ fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<S
                 not_understood(value, kept).map(|rest| deeper(Step::Item(at), rest))
             }),
         _ => None,
+    }
+}
+
+/// Whether `name` is a field of `understood` that is not written back when
+/// true, its default: a collection's `backup`, or a property's `stored`.
+fn left_out(name: &str, understood: &serde_json::Map<String, Document>) -> bool {
+    match name {
+        "backup" => understood.contains_key("embedding"),
+        "stored" => understood.contains_key("data_type"),
+        _ => false,
     }
 }
 
