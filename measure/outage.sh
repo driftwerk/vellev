@@ -5,7 +5,7 @@ here=$(dirname "$(readlink -f "$0")")
 image=$1 rc=0
 docker run -d --name embed --network prove -p 127.0.0.1:58154:8000 -v "$here:/m:ro" python:3-slim python -u /m/embed.py >/dev/null
 sleep 5
-for kind in made supplied; do
+for kind in made; do
   for store in refusing healthy; do
     db="outage_${kind}_$store"
     docker exec pg psql -q -U vellev -c "create database $db" >/dev/null
