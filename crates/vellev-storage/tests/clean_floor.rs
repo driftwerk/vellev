@@ -257,8 +257,9 @@ async fn a_clean_that_cannot_read_the_cap_fails_and_deletes_nothing() {
     assert!(writer.clean(Duration::ZERO).await.unwrap() > 0);
 }
 
-/// A walk that goes below where an earlier clean deleted ends at the last
-/// checkpoint it could read, which becomes its base.
+/// A walk that goes below where an earlier clean deleted ends there: the
+/// clean succeeds, having met one deleted checkpoint, and the rows are all
+/// still read. What it then deletes below is not tested here.
 #[tokio::test]
 async fn a_walk_ends_where_an_earlier_clean_deleted() {
     let mut cluster = Cluster::new().await;
