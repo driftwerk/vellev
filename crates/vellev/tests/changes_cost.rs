@@ -75,7 +75,6 @@ fn upsert(n: usize, rest: &str) -> String {
 }
 
 #[tokio::test]
-#[ignore = "until the pins have been read from today's code"]
 async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
     let served = Cluster::new().taking(2 * ABOUT).serve().await;
     served.put("/v1/tenants/t", serde_json::json!({})).await;
