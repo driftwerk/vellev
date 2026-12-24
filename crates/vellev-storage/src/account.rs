@@ -613,21 +613,32 @@ mod tests {
         assert_eq!(together.load(Ordering::SeqCst), SLOTS, "ran at once");
     }
 
-    /// A pool given back keeps nothing cached of what was freed on it, on
-    /// any of its threads: an idle pool's cache is flushed by nothing else.
+    /// A pool is flushed once it has sat idle, on every thread of it, and not
+    /// as it is given back: a flush between one load and the next leaves more
+    /// freed pages resident while loads go on, and an idle pool's cache is
+    /// flushed by nothing else.
     #[test]
-    fn a_pool_given_back_keeps_no_thread_cache() {
+    fn a_pool_is_flushed_once_it_sits_idle_and_not_before() {
         use rayon::prelude::*;
-        let threads = Account::new().during(|| Threads::of_the_current_account(3));
-        let on: Vec<_> = threads.unwrap().run(|| {
+        // A size no other test asks for: these pools are this test's alone.
+        let threads = Account::new().during(|| Threads::of_the_current_account(5));
+        let on: Vec<std::thread::ThreadId> = threads.unwrap().run(|| {
             (0..rayon::current_num_threads())
                 .into_par_iter()
                 .map(|_| rayon::broadcast(|_| std::thread::current().id()))
+                .flatten_iter()
                 .collect()
         });
-        let flushed = FLUSHED.lock().unwrap();
-        for id in on.into_iter().flatten() {
-            assert!(flushed.contains(&id), "a thread kept its cache");
+        let flushed = || {
+            let flushed = FLUSHED.lock().unwrap();
+            on.iter().filter(|id| flushed.contains(id)).count()
+        };
+        assert_eq!(flushed(), 0, "flushed as it was given back");
+        let given_back = std::time::Instant::now();
+        while flushed() < on.len() {
+            let waited = given_back.elapsed().as_secs();
+            assert!(waited < 30, "a thread kept its cache");
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 
