@@ -1,9 +1,8 @@
-# Scratch: never merged. #299 at cb32598a against main: a burst of bulk writes in 2 GiB,
-# the production-sized load for an hour and a quiet end, and the burst.
-name: DW-1052 one
+# Scratch: never merged. One sender of large writes, main against #338.
+name: DW-1052 burst
 on:
   push:
-    branches: [dw-1052-one]
+    branches: [dw-1052-burst]
 permissions:
   contents: read
 jobs:
@@ -13,8 +12,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - {name: head, ref: 3621255ce83ee87387ee90e4d86a09b9d92ae8e1}
-          - {name: main, ref: 55d177eedbc038b664ad9e3910020636e6750a44}
+          - {name: head, ref: f0d9079a9cd15637d1417d0de1679a0bbf9038bb}
+          - {name: main, ref: 8c82fee1d1a8b4bd68b64c881e16f8962398acfc}
     steps:
       # A runner to itself: two builds in one job share /src/target, and the second
       # can come out as the first (DW-1094).
