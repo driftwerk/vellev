@@ -79,6 +79,14 @@ fn upsert(n: usize, rest: &str) -> String {
 async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
     let served = Cluster::new().taking(2 * ABOUT).serve().await;
     served.put("/v1/tenants/t", serde_json::json!({})).await;
+    // One with the collection, so that a write is made there.
+    served.put("/v1/tenants/w", serde_json::json!({})).await;
+    let schema = serde_json::json!({
+        "name": "docs",
+        "properties": [{"name": "tags", "data_type": "text[]"}],
+        "embedding": {"provider": "none", "model": "client", "dimensions": 2},
+    });
+    served.put("/v1/tenants/w/collections/docs", schema).await;
 
     let text = "word ".repeat(140);
     // 768 numbers of four bytes, as base64.
@@ -151,14 +159,26 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
         ),
     ];
 
+    let large = batch(|_| {
+        upsert(
+            0,
+            &format!("\"properties\":{{\"tags\":[{}]}}", many(ABOUT / 5)),
+        )
+    });
+    let shapes = shapes
+        .into_iter()
+        .map(|(shape, body, expected, bound)| ("t", shape, body, expected, bound))
+        // Last, as what it writes stays held.
+        .chain([("w", "one large change, written", large, 200, None)]);
+
     let mut over = Vec::new();
-    for (shape, body, expected, bound) in shapes {
+    for (tenant, shape, body, expected, bound) in shapes {
         let body = bytes::Bytes::from(body);
         let size = body.len();
-        // No such collection: read and checked, then refused.
+        // Where there is no such collection: read and checked, then refused.
         let request = served
             .http
-            .post(format!("{}/v1/tenants/t/changes", served.url))
+            .post(format!("{}/v1/tenants/{tenant}/changes", served.url))
             .bearer_auth(KEY)
             .header("content-type", "application/json")
             .body(body.clone());
