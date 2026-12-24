@@ -7,7 +7,7 @@
 //! from the `PG*` variables and `~/.pgpass`, and lets the URL override them.
 
 use std::borrow::Cow;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
 
 use eyre::{bail, eyre, Result};
@@ -209,14 +209,23 @@ fn readable(url: &Url, var: impl Fn(&str) -> Option<String>) -> Result<()> {
         if empty {
             bail!("VELLEV_DATABASE_URL's {part} is empty");
         }
-        // Looked up as it reads once decoded, with no conversion to ASCII.
-        // A `%` in an IPv6 address names its zone.
-        let unresolved = !value.is_ascii() || value.contains('%') && !value.contains(':');
-        if part == "host" && unresolved && !value.starts_with('/') && !host_unused {
-            bail!(
-                "VELLEV_DATABASE_URL's host has percent-encoding or letters outside ASCII, \
-                 which the driver doesn't decode: write it in plain ASCII"
-            );
+        // A `host` parameter that is no socket's directory is looked up as
+        // it reads once decoded: no port is taken from it, and it isn't
+        // converted to ASCII.
+        if part == "host" && !value.starts_with('/') && !host_unused {
+            // A ':' or '%' is an IPv6 address's, the '%' before its zone.
+            if !value.is_ascii() || value.contains('%') && !value.contains(':') {
+                bail!(
+                    "VELLEV_DATABASE_URL's host has percent-encoding or letters outside ASCII, \
+                     which the driver doesn't decode: write it in plain ASCII"
+                );
+            }
+            if value.contains(':') && !is_ipv6(&value) {
+                bail!(
+                    "VELLEV_DATABASE_URL's host has a ':' and is no IPv6 address: \
+                     a port goes in port"
+                );
+            }
         }
         let parsed = match part {
             "port" => value.parse::<u16>().is_ok(),
@@ -229,6 +238,17 @@ fn readable(url: &Url, var: impl Fn(&str) -> Option<String>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `host` is an IPv6 address, bracketed or not, with or without a
+/// zone.
+fn is_ipv6(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'));
+    let bare = bare.unwrap_or(host);
+    let (address, zone) = bare.split_once('%').unwrap_or((bare, ""));
+    address.parse::<Ipv6Addr>().is_ok() && !zone.contains('%')
 }
 
 /// sqlx looks a URL's `[address]` up in `~/.pgpass` with its brackets, which
@@ -503,6 +523,14 @@ mod tests {
                 "host",
             ),
             ("postgres:///db?password=pw-fixture&host=h%2531", "host"),
+            (
+                "postgres:///db?password=pw-fixture&host=db.internal:5432",
+                "host",
+            ),
+            (
+                "postgres:///db?password=pw-fixture&host=db%2531:5432",
+                "host",
+            ),
             ("postgres://u:pw-fixture@h/db?user=", "user"),
             ("postgres://pw-fixture%00@h/db", "user name"),
             ("postgres://u:pw-fixture%00@h/db", "password"),
@@ -597,7 +625,9 @@ mod tests {
             // With an address to go to, no TLS and a password, the host's
             // name is not used.
             "postgres://u:p@b%C3%BCcher.example/db?hostaddr=10.0.0.5&sslmode=disable",
-            // An IPv6 address's zone, a parameter.
+            // An IPv6 address as a parameter, bracketed, bare or with a zone.
+            "postgres:///db?user=u&password=p&host=[fd00::1]",
+            "postgres:///db?user=u&password=p&host=fd00::1",
             "postgres:///db?user=u&password=p&host=fe80::1%25eth0",
             // A host named as a parameter is gone by, not the one before it.
             "postgres://u:p@%ff/db?host=db.internal",
