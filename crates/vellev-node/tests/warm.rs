@@ -151,15 +151,20 @@ async fn read(node: &Node, names: &[&str]) {
 
 /// Wait for `node` to have opened as many copies as it is going to.
 async fn settled(node: &Node) {
-    let mut seen = node.opens();
-    loop {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let now = node.opens();
-        if now == seen && !node.warming_now() {
-            return;
+    let still = async {
+        let mut seen = node.opens();
+        loop {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let now = node.opens();
+            if now == seen && !node.warming_now() {
+                return;
+            }
+            seen = now;
         }
-        seen = now;
-    }
+    };
+    tokio::time::timeout(Duration::from_secs(30), still)
+        .await
+        .expect("warming never settled");
 }
 
 #[tokio::test]
@@ -177,6 +182,14 @@ async fn a_node_started_again_opens_what_it_lately_read_before_anyone_reads_it()
         "copies of the tenants it served opened as it starts: {}",
         again.copies()
     );
+    // A copy is counted from when its opening begins: warming ends only
+    // once each it began is open.
+    assert!(
+        soon(|| !again.warming_now()).await,
+        "warming never ended: {:?}",
+        again.opens()
+    );
+    assert_eq!(again.opens().copies, 3, "all three are open");
     let opens = again.opens();
     for name in ["acme", "beta", "gamma"] {
         let reader = again
@@ -230,6 +243,11 @@ async fn a_tenant_gone_since_or_a_list_unreadable_is_passed_over() {
     let again = shared.node(16);
     again.warming();
     assert!(soon(|| again.copies() == 1).await, "{}", again.copies());
+    // A copy is counted while it is still opening, beta's too: settle, and
+    // hold that the one left is open.
+    settled(&again).await;
+    assert_eq!(again.copies(), 1, "beta is passed over");
+    assert_eq!(again.opens().copies, 1, "acme is open");
     again.shutdown().await;
     // A list that cannot be read is no list, and no failure.
     std::fs::write(shared.list(), b"not a list").unwrap();
@@ -251,6 +269,8 @@ async fn a_node_stopping_remembers_what_it_served() {
     let again = shared.node(16);
     again.warming();
     assert!(soon(|| again.copies() == 1).await, "{}", again.copies());
+    settled(&again).await;
+    assert_eq!(again.opens().copies, 1, "acme is open");
 }
 
 #[tokio::test]
@@ -483,6 +503,10 @@ async fn the_list_a_node_writes_as_it_stops_is_the_last_written() {
     written(&writer, &["acme", "beta"]).await;
     let first = shared.node(16);
     first.warming();
+    // A node stopped before it has read its old list writes none over it
+    // (as `a_node_stopped_before_it_has_read_its_list_keeps_the_list`
+    // holds), so wait for that here.
+    settled(&first).await;
     read(&first, &["beta", "acme"]).await;
     first.shutdown().await;
     assert_eq!(shared.listed(), ["acme", "beta"]);
