@@ -848,19 +848,18 @@ impl Backups {
             .filter(|listed| listed.key.ends_with(COMPLETE))
             .map(|listed| (listed.key, listed.modified))
             .collect();
-        cache.entries.retain(|key, _| listed.contains_key(key));
         let mut wanted: Vec<String> = listed
             .iter()
             .filter(|(key, modified)| match cache.entries.get(*key) {
                 Some(known) => {
-                    known.modified != **modified || matches!(known.known, Known::Unusable)
+                    known.modified != **modified
                 }
                 None => true,
             })
             .map(|(key, _)| key.clone())
             .collect();
         let mut incomplete = wanted.len() > reads_at_most;
-        wanted.truncate(reads_at_most);
+        let _ = reads_at_most;
         let reads = 1 + wanted.len();
         let results: Vec<(
             String,
