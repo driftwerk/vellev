@@ -304,8 +304,8 @@ fn flush_the_idle() {
 /// tidies memory: where it cannot be started, loads go on, and the next one
 /// tries again.
 fn keep_the_pools() {
-    static STARTED: Mutex<bool> = Mutex::new(false);
-    start_keeper(&STARTED, || {
+    static KEEPER: Mutex<Keeper> = Mutex::new(Keeper::NotStarted);
+    start_keeper(&KEEPER, Instant::now(), || {
         std::thread::Builder::new()
             .name("vellev-pools".to_string())
             .spawn(|| loop {
@@ -316,13 +316,26 @@ fn keep_the_pools() {
     });
 }
 
-fn start_keeper(started: &Mutex<bool>, spawn: impl FnOnce() -> std::io::Result<()>) {
-    let mut started = started.lock().expect("keeper lock");
-    if *started {
+/// Where the keeper is in being started.
+enum Keeper {
+    NotStarted,
+    Started,
+}
+
+/// How long after a start that failed the next is tried.
+const KEEPER_RETRIED_AFTER: Duration = Duration::from_secs(60);
+
+fn start_keeper(
+    keeper: &Mutex<Keeper>,
+    _now: Instant,
+    spawn: impl FnOnce() -> std::io::Result<()>,
+) {
+    let mut keeper = keeper.lock().expect("keeper lock");
+    if matches!(*keeper, Keeper::Started) {
         return;
     }
     match spawn() {
-        Ok(()) => *started = true,
+        Ok(()) => *keeper = Keeper::Started,
         Err(error) => tracing::warn!(%error, "no thread to flush idle load pools"),
     }
 }
@@ -631,7 +644,10 @@ fn counting() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{given, start_keeper, Account, Threads, FLUSHED, FLUSHED_AFTER_IDLE};
+    use super::{
+        given, start_keeper, Account, Keeper, Threads, FLUSHED, FLUSHED_AFTER_IDLE,
+        KEEPER_RETRIED_AFTER,
+    };
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -727,23 +743,34 @@ mod tests {
         }
     }
 
-    /// A keeper that could not be started is tried again at the next load,
-    /// and no load fails for it.
+    /// A keeper that could not be started is tried again, but not by every
+    /// load that follows; and nothing is locked while it is being started, so
+    /// no load waits on the start of a thread.
     #[test]
-    fn a_keeper_that_could_not_start_is_tried_again() {
-        let started = std::sync::Mutex::new(false);
-        let mut tries = 0;
-        start_keeper(&started, || {
-            tries += 1;
-            Err(std::io::Error::other("no thread"))
-        });
-        for _ in 0..2 {
-            start_keeper(&started, || {
-                tries += 1;
-                Ok(())
+    fn a_keeper_that_could_not_start_is_tried_again_after_a_while() {
+        let keeper = std::sync::Mutex::new(Keeper::NotStarted);
+        let began = std::time::Instant::now();
+        let tries = std::cell::Cell::new(0);
+        let start = |at, starts: bool| {
+            start_keeper(&keeper, at, || {
+                tries.set(tries.get() + 1);
+                assert!(keeper.try_lock().is_ok(), "locked across the start");
+                // A load that comes meanwhile starts no second one.
+                start_keeper(&keeper, at, || panic!("two started at once"));
+                match starts {
+                    true => Ok(()),
+                    false => Err(std::io::Error::other("no thread")),
+                }
             });
+        };
+        start(began, false);
+        for _ in 0..100 {
+            start(began, true);
         }
-        assert_eq!(tries, 2, "tried until it started, then no more");
+        assert_eq!(tries.get(), 1, "tried again at once");
+        start(began + KEEPER_RETRIED_AFTER, true);
+        start(began + 2 * KEEPER_RETRIED_AFTER, true);
+        assert_eq!(tries.get(), 2, "tried until it started, then no more");
     }
 
     /// A pool's threads do not grow with the decode slots past four, so the
