@@ -2363,7 +2363,7 @@ async fn an_object_refused_in_a_walk_whose_run_then_stopped_is_listed_by_the_nex
     importing
         .proxy
         .answer(0, &strs(&importing.first()), failed, json!({}));
-    importing.run_as(&other).await.unwrap_err();
+    let _ = importing.run_as(&other).await.unwrap_err();
     assert!(importing.proxy.spent());
 
     let report = importing.run_as(&other).await.unwrap();
