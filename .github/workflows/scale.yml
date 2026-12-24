@@ -6,7 +6,7 @@ name: Scale
 # each of the engine's directories holds recorded (--disk-report). On demand,
 # and on a pull request that touches this workflow, scripts/bench-scale or
 # scale.py (a small run of the defaults below). A small run here proves the harness; the 10M run itself is
-# scripts/bench-scale/run.sh on a rented server, never a production one.
+# scripts/bench-scale/run.sh on a rented server, never one that anything else uses.
 #
 # Each Vellev image is built in a job of its own on a fresh runner (DW-1094:
 # the Dockerfile's build cache for /src/target is shared by every image built

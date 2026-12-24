@@ -11,7 +11,7 @@ expect() {
     failed=1
   fi
 }
-# The engine keeps production's three CPUs, the client the rest; the engine's
+# The engine keeps its usual three CPUs, the client the rest; the engine's
 # memory is three quarters of the machine in whole GiB, never under the 1M
 # run's 10 GiB.
 expect "engine_cpuset=0-2 engine_cpus=3 memory_mb=12288 client_cpuset=3-3" 4 16384

@@ -6,7 +6,7 @@
 # WORK holds run.log (every figure the bench makes is logged as it is made:
 # each recall pass, timed point, disk report) and results/ (results.json and
 # the summary, written when an engine's run ends). DEST is where to, as rsync
-# takes it: a host that is NOT this server and NOT a production host,
+# takes it: a host that is NOT this server and NOT one that anything else depends on,
 # arranged by the owner, with a directory of its own for this run (a second run
 # into the same one would overwrite the first). ship.sh check proves it can be
 # written to before the run starts.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # DW-638: one engine, alone, on a server of the size it is given, at a scale
-# made from the 1M fixture. Never on a production server and never with a
-# production login. Environment:
+# made from the 1M fixture. Never on a server that anything else uses and
+# never with a login that anything else uses. Environment:
 #
 #   ENGINE      vellev or weaviate: one, never both
 #   SOURCE      the unpacked 1M fixture (text/, vectors/, truth/)
@@ -39,7 +39,7 @@ if [ "$ENGINE" = vellev ]; then
 fi
 # Results must go to ANOTHER host: a path here, or this machine under its own
 # name, would be deleted with the server and "shipped" would mean nothing. (That
-# it is not a production host is for the owner to guarantee.)
+# nothing else depends on the host is for the owner to guarantee.)
 : "${DEST:?DEST: somewhere off this server to copy the results to}"
 case "$DEST" in
   [!/]*:*) [[ "${DEST%%:*}" != */* ]] || { echo "run.sh: DEST ($DEST) must be on another host, as host:path (a path with a colon is still a local path)" >&2; exit 2; } ;;

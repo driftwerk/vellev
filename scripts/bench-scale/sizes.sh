@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The run's pinning from the server it is given (DW-638): sizes.sh CPUS MEMORY_MB.
-# The engine keeps production's three CPUs (0-2) and the client the rest;
+# The engine keeps its usual three CPUs (0-2) and the client the rest;
 # the engine's memory limit is three quarters of the machine in whole GiB,
 # never under the 10 GiB of the 1M run. Prints key=value words, on one line.
 set -euo pipefail
