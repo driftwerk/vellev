@@ -22,6 +22,23 @@ jobs:
       - name: Build
         run: |
           set -euo pipefail
+          # jemalloc's figures, four times a second, into the node's log.
+          line='        tracing_subscriber::fmt().json().init();'
+          grep -qxF "$(printf '    %s' "$line")" crates/vellev/src/main.rs
+          cat > /tmp/jem.rs <<'RS'
+          std::thread::spawn(|| loop {
+              use tikv_jemalloc_ctl::{epoch, stats};
+              let _ = epoch::advance();
+              let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
+              println!("JEM {at} allocated={} active={} metadata={} resident={} retained={}",
+                  stats::allocated::read().unwrap_or(0), stats::active::read().unwrap_or(0),
+                  stats::metadata::read().unwrap_or(0), stats::resident::read().unwrap_or(0),
+                  stats::retained::read().unwrap_or(0));
+              std::thread::sleep(std::time::Duration::from_millis(250));
+          });
+          RS
+          sed -i '/^            tracing_subscriber::fmt().json().init();$/r /tmp/jem.rs' crates/vellev/src/main.rs
+          grep -c 'JEM {at}' crates/vellev/src/main.rs
           docker build -q -t vellev:${{ matrix.name }} .
           docker save vellev:${{ matrix.name }} | gzip -1 > "$RUNNER_TEMP/${{ matrix.name }}.tar.gz"
       - uses: actions/upload-artifact@v4
@@ -35,7 +52,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        decay: [asis, none]
+        include:
+          - {decay: asis, sizes: "32", set: ""}
+          - {decay: none, sizes: "32", set: "dirty_decay_ms:0,muzzy_decay_ms:0"}
+          - {decay: sizes, sizes: "16 8", set: ""}
     timeout-minutes: 300
     steps:
       - name: Room on the disk
@@ -56,9 +76,13 @@ jobs:
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
       - name: Every flush refused while twenty tenants write
         timeout-minutes: 90
-        run: measure/one.sh vellev:main
+        run: |
+          void=0
+          for size in ${{ matrix.sizes }}; do BODY_MIB=$size measure/one.sh vellev:main || void=1; done
+          exit $void
         env:
-          MALLOC_SET: ${{ matrix.decay == 'none' && 'dirty_decay_ms:0,muzzy_decay_ms:0' || '' }}
+          OUTAGE: "300"
+          MALLOC_SET: ${{ matrix.set }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

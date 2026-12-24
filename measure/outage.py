@@ -85,7 +85,7 @@ def sample():
         if anon:
             held = gauges()
             stat = dict(l.split() for l in cgroup("memory.stat").splitlines() if len(l.split()) == 2)
-            row = (round(time.time() - began, 2), anon >> 20, held, {"file_mib": int(stat.get("file", 0)) >> 20, "kernel_mib": int(stat.get("kernel", 0)) >> 20, "in_flight": sorted(flying.values()), "answered": dict(statuses)})
+            row = (round(time.time() - began, 2), anon >> 20, held, {"file_mib": int(stat.get("file", 0)) >> 20, "kernel_mib": int(stat.get("kernel", 0)) >> 20, "current_mib": int(cgroup("memory.current") or 0) >> 20, "in_flight": sorted(flying.values()), "answered": dict(statuses)})
             timeline.append(row)
             print("ROW", json.dumps(row), flush=True)
         if "running=false" in state():
