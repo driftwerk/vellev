@@ -24,7 +24,7 @@ static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 async fn a_round_whose_merge_the_line_stops_leaves_its_tenant_unsettled() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let (listed, rows_passes) =
-        a_round_stopped_at_the_line(Duration::from_secs(60 * 60), false, false).await;
+        a_round_stopped_at_the_line(Duration::from_secs(60 * 60), false, Wait::Grace).await;
     assert_eq!((listed, rows_passes), (0, 0), "cleaned up all the same");
 }
 
@@ -33,7 +33,8 @@ async fn a_round_whose_merge_the_line_stops_leaves_its_tenant_unsettled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_round_whose_merge_the_line_stops_cleans_up_if_overdue() {
     let _alone = ONE_AT_A_TIME.lock().await;
-    let (listed, rows_passes) = a_round_stopped_at_the_line(Duration::ZERO, false, true).await;
+    let (listed, rows_passes) =
+        a_round_stopped_at_the_line(Duration::ZERO, false, Wait::ForPass).await;
     assert!(listed > 0, "never cleaned up");
     assert!(rows_passes > 0, "no rows pass");
 }
@@ -43,17 +44,32 @@ async fn a_round_whose_merge_the_line_stops_cleans_up_if_overdue() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spared_tenant_s_round_stopped_at_the_line_does_not_clean_up() {
     let _alone = ONE_AT_A_TIME.lock().await;
-    let (listed, rows_passes) = a_round_stopped_at_the_line(Duration::ZERO, true, false).await;
+    let (listed, rows_passes) =
+        a_round_stopped_at_the_line(Duration::ZERO, true, Wait::Grace).await;
     assert_eq!((listed, rows_passes), (0, 0), "cleaned up all the same");
+}
+
+/// What a round stopped at the line is waited for until.
+#[derive(Clone, Copy)]
+enum Wait {
+    /// Its rows pass is counted, for as long as it takes (30 s at most):
+    /// the tenant's next round is a minute off at the soonest, so a pass
+    /// counted is this round's.
+    ForPass,
+    /// Its clean has listed (30 s at most), and a while longer, for the
+    /// pass that follows the clean at once to have been tried. Meant for a
+    /// round that makes no pass: a wait too short can only read too few.
+    ForClean,
+    /// A while, for a round that does nothing to have ended. Meant for a
+    /// round that makes no clean or pass: a wait too short can only read
+    /// too few.
+    Grace,
 }
 
 /// The listings and rows passes of a round from the line's stop of its
 /// merge on, the tenant held, and spared if `spared`, on a node that cleans
-/// at least every `every`. With `passes` told, waits for the round's rows
-/// pass, as long as it takes: the next round of the tenant is a minute off at
-/// the soonest, so a pass counted is this round's. Otherwise waits a while
-/// for a round that makes none to end, which can only read too few.
-async fn a_round_stopped_at_the_line(every: Duration, spared: bool, passes: bool) -> (u64, u64) {
+/// at least every `every`, waited for as `wait` says.
+async fn a_round_stopped_at_the_line(every: Duration, spared: bool, wait: Wait) -> (u64, u64) {
     let measure = Arc::new(Measure::default());
     let store = HeldPuts::new();
     let node = node_with(
@@ -83,14 +99,21 @@ async fn a_round_stopped_at_the_line(every: Duration, spared: bool, passes: bool
         node.merge_builds().under_way() == 0
     })
     .await;
-    if passes {
-        until(30, "the stopped round never made its rows pass", || {
-            kept.rows_passes() > rows_passes
-        })
-        .await;
-    } else {
-        // Long enough for the round to end.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    match wait {
+        Wait::ForPass => {
+            until(30, "the stopped round never made its rows pass", || {
+                kept.rows_passes() > rows_passes
+            })
+            .await;
+        }
+        Wait::ForClean => {
+            until(30, "the stopped round never cleaned up", || {
+                store.listings.load(Ordering::SeqCst) > listed
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Wait::Grace => tokio::time::sleep(Duration::from_millis(500)).await,
     }
     assert!(segments(&kept) > 1, "merged after all");
     assert_eq!(node.unsettled(), 1, "counted as having no merge due");
@@ -106,7 +129,8 @@ async fn a_round_stopped_at_the_line(every: Duration, spared: bool, passes: bool
 async fn a_round_makes_no_rows_pass_while_another_tenants_is_under_way() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let passing = vellev_node::hold_rows_passes().await;
-    let (listed, rows_passes) = a_round_stopped_at_the_line(Duration::ZERO, false, false).await;
+    let (listed, rows_passes) =
+        a_round_stopped_at_the_line(Duration::ZERO, false, Wait::ForClean).await;
     assert!(listed > 0, "never cleaned up");
     assert_eq!(rows_passes, 0, "a pass made while another's was under way");
     drop(passing);
