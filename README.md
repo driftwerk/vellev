@@ -548,7 +548,9 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   `vellev_writes_held_for_memory_total` rising.
 
 The client crate asks again after a 429, up to its `attempts` (4); a bulk
-load is to keep waiting and asking past that.
+load is to keep waiting and asking past that, which it does with
+`Options::turned_away_for`. `vellev import weaviate` waits so for
+`--stall-secs` (900).
 
 The node runs on jemalloc rather than the system's malloc. A flush or merge
 copies a run's vectors and frees the copies among what it keeps; glibc's
