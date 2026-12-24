@@ -5,8 +5,8 @@
 //! node, as long as that cannot make a change twice. A read a node cannot
 //! do as it is set up is asked of every other address first, and then
 //! tried again like any other: behind one address there may be another
-//! node. A write it cannot do fails at once: one node makes a tenant's
-//! writes, whichever address is asked. Each write is named,
+//! node. A write it cannot do is asked of each address not yet asked, and
+//! fails once every one has been. Each write is named,
 //! the same on every try, and a node answers a try of a write it has
 //! already made as it did then, so a write whose fate is unknown is sent
 //! again like a read. A change given up after a try that may have made it
@@ -129,8 +129,8 @@ impl Error {
 
     /// Whether the node that answered last cannot use the collection's
     /// embedding model as it is set up: for a read, after every address
-    /// was asked and the tries were spent; for a write, the node that
-    /// holds the tenant, asked once. Nothing was done, unless
+    /// was asked and the tries were spent; for a write, once every
+    /// address was asked. Nothing was done, unless
     /// [`Error::is_unknown_outcome`] says an earlier try may have. Keep the
     /// request, and send it again once a node has been put right; do not drop it.
     /// [`Error::reason`] says where the fault lies.
@@ -273,8 +273,9 @@ pub struct Options {
     /// times and one less than there are addresses: an address that says
     /// it cannot do the request as it is set up costs no try while
     /// another has yet to say so, and an address asked whether it can
-    /// better a search ranked by the words alone costs none. A write is
-    /// sent at most this many times. A request may so take as long as
+    /// better a search ranked by the words alone costs none. A write a
+    /// node cannot do is not sent again once every address has been
+    /// asked. A request may so take as long as
     /// that many tries of [`Self::timeout`] each, and the waits between,
     /// none longer than a minute.
     pub attempts: u32,
@@ -567,9 +568,11 @@ impl Client {
     /// answer is given, and failing one the answer kept, never a failure.
     /// Only a whole answer teaches the client which node to ask first.
     ///
-    /// A write a node cannot do as it is set up fails there and then: it
-    /// is made by the one node that holds its tenant whichever address is
-    /// asked, so every address would say the same.
+    /// A write a node cannot do as it is set up was refused before any of
+    /// it was applied, so it is asked of each address not yet asked: the
+    /// tenant may be nobody's yet, or an address may serve on its own. It
+    /// fails once every address has been asked, with no wait to ask one
+    /// again.
     async fn ask_for<T: DeserializeOwned>(
         &self,
         kind: Kind,
@@ -633,6 +636,8 @@ impl Client {
         let mut asking = self.clone();
         // Whether a try of a change may have made it.
         let mut unsure = false;
+        // Whether a node has said it cannot use the model.
+        let mut modelless = false;
         loop {
             let (after, request) = match kind {
                 Kind::Read => (tenant.and_then(|tenant| self.after(tenant)), None),
@@ -654,8 +659,17 @@ impl Client {
                 Err(_) if kept.is_ok() => Tried::MayPass,
                 Err(failure) => {
                     unsure |= kind != Kind::Read && failure.fate() == Fate::Unknown;
+                    modelless |= failure.code() == Some(Code::ModelUnavailable);
                     let tried = match (&failure, failure.fate(), kind) {
-                        (_, Fate::Final, _) | (_, Fate::NotByThisNode, Kind::Write(_)) => None,
+                        (_, Fate::Final, _) => None,
+                        // A write is not asked of an address a second time
+                        // to hear that it cannot. One told only that the
+                        // tenant is not served there ends at once.
+                        (_, Fate::NotByThisNode, Kind::Write(_))
+                            if !modelless || schedule.asked_every_address() =>
+                        {
+                            None
+                        }
                         (Error::Limited { wait, .. }, ..) => Some(Tried::TurnedAway(*wait)),
                         (
                             Error::Api {

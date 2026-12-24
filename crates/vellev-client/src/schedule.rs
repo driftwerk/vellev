@@ -121,6 +121,11 @@ impl Schedule {
         }
     }
 
+    /// Whether every address has been sent this request.
+    pub fn asked_every_address(&self) -> bool {
+        !self.sent.contains(&false)
+    }
+
     /// What follows a try of the address asked last that ended as `tried`.
     pub fn after(&mut self, tried: Tried) -> Next {
         self.bettering |= tried == Tried::Less;

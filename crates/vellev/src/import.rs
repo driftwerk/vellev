@@ -2072,6 +2072,27 @@ impl<'a> Copying<'a> {
         }
     }
 
+    /// Whether a write of the item that failed with `error` was made all
+    /// the same, by a try whose answer was lost: what refused the last try
+    /// says nothing of the ones before. Told by the ledger's entry, which
+    /// is written in one step with the object, saying what the write would
+    /// have had it say.
+    async fn landed(
+        &self,
+        error: &vellev_client::Error,
+        now: Now<'_>,
+        settled: &Settled,
+    ) -> Result<bool> {
+        let Now::Holds(item) = now else {
+            return Ok(false);
+        };
+        let stores = matches!(settled, Settled::Stored | Settled::Replaced);
+        if !(stores && error.is_unknown_outcome()) {
+            return Ok(false);
+        }
+        Ok(self.entry(item.id).await? == Some(Entry::of(item, Mark::Stored)))
+    }
+
     /// Settle one object: the item Weaviate holds now, or an id Weaviate
     /// has been found not to hold. A step refused because
     /// the object or its entry is not as it was read is made again from
@@ -2114,6 +2135,7 @@ impl<'a> Copying<'a> {
             let versioned = changes.iter().any(conditional);
             let refused = match self.tenant.apply(changes).await {
                 Ok(_) => return Ok(settled),
+                Err(error) if self.landed(&error, now, &settled).await? => return Ok(settled),
                 Err(error) => (refusal(&error), error),
             };
             match refused {
@@ -2186,6 +2208,11 @@ impl<'a> Copying<'a> {
                 Some(error) if refusal(&error).is_some() => {
                     for step in batch {
                         let id = step.item.id;
+                        let now = Now::Holds(&step.item);
+                        if self.landed(&error, now, &step.settled).await? {
+                            made.push((id, step.settled));
+                            continue;
+                        }
                         let entry = self.entry(id).await?;
                         if let Some(noted) = &step.noted {
                             Self::alone(id, noted.as_ref(), entry.as_ref())?;
