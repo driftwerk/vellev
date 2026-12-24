@@ -447,23 +447,42 @@ serves, so N nodes read N times what one would.
   not complete was cut short by its budget, hit the candidate cap, or found a
   link listed and gone when read; the last keeps it so until the floor
   moves, about daily. The plan does not say which of the three it was. A tenant that stays
-  incomplete (capped, or a vanished link) keeps its resume, up to 64 tenants'
+  incomplete (capped, or a vanished link) keeps its resume, up to 16 tenants'
   worth, which can keep newer incomplete tenants from resuming: a matter of
   throughput, bounded.
 - `vellev_log_plans_stopped_total{reason}`: plans that listed nothing, by
   reason, which carries no tenant, position or key. The log line has them.
-  `backup_needs` means a kept backup lists a key the shipped timeline holds
-  (no record this release writes does), `unreadable` a link that is not one
+  `backup_needs` means a kept backup lists a link or spilled frame of the
+  shipped timeline by its key in the backup store, or any key under it (no
+  record this release writes does). A record lists the logs after its
+  checkpoint, and those the checkpoint replays, by their keys in the tenant's
+  store; that is its own copy's name, and does not stop a plan, `unreadable` a link that is not one
   of the timeline or a key under `links/` that no link is put under (look
   at it), `no_verified_floor` no checkpoint within reach with its whole
-  history, `time_went_back` a link below the floor committed after it (the
-  database's clock went back across a restore).
+  history, `time_went_back` a link below the floor committed after it, any link: a log,
+  a checkpoint or the one a gap is declared after (the database's clock went
+  back across a restore).
 - The candidates are an upper bound on what a clean-up may delete, not a
   list to act on. The plan assumes, and does not check, that no checkpoint
   above the floor replays from a start below the plan's start (it reads no
   link at or above it). The step that deletes must read those checkpoints,
   take the least start, and stop where it cannot; it does not run without
   that and its tests.
+- A walk cut by its budget goes on over the next turns, and a link read in an
+  early one may be gone by the last: the plan is as old as its first read. A
+  walk that came to its end is thrown away, and the next plan reads again.
+  If the tenant's floor moves between turns (a new checkpoint becomes old
+  enough), a cut walk starts again, so a tenant with more below its start
+  than one plan can read, and a floor that moves faster than the walk, may
+  never be complete: look at `vellev_log_plan_complete_tenants` and the
+  `budget` stops.
+- A checkpoint that replays more logs than half a plan's request budget is
+  passed over for an older one, and one that does not fit what is left of the
+  plan's budget stops it at `budget`; the bytes of what that checkpoint's
+  history then reads are counted after it is read, so a plan can pass its
+  byte budget by that much.
+- `vellev_log_plans_failed_total`: plans that failed on a read that did not
+  answer. The tenant goes on from where it was.
 - The plan does not check that the floor's checkpoint files exist
   (`files_checked` is false in the log): the store has no existence check
   cheaper than reading a part. The clean-up, a later step, must settle it.

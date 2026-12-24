@@ -613,6 +613,7 @@ async fn a_kept_backup_is_reported_and_none_of_what_it_holds_is_a_candidate() {
     let records = Records {
         usable: vec![kept(files.clone())],
         unusable: vec![],
+        reads: 0,
     };
     let store = ReadOnly::new(run.backup.clone());
     let got = plan(
@@ -637,9 +638,9 @@ async fn a_backup_that_lists_what_a_candidate_is_stops_the_plan_listing_nothing(
     let (p, whole) = first_candidate(&run).await;
     let candidate: &Candidate = &whole.candidates[0];
     let tenant = &run.timeline.tenant;
+    // What a clean-up would delete, which is in the backup store.
     let named = [
         run.timeline.link(p),
-        candidate.key.clone(),
         run.timeline.frame(&candidate.key),
         format!("_backups/{tenant}/ship/anything"),
     ];
@@ -647,6 +648,7 @@ async fn a_backup_that_lists_what_a_candidate_is_stops_the_plan_listing_nothing(
         let records = Records {
             usable: vec![kept(vec![key.clone()])],
             unusable: vec![],
+            reads: 0,
         };
         let store = ReadOnly::new(run.backup.clone());
         let got = plan(
@@ -663,12 +665,47 @@ async fn a_backup_that_lists_what_a_candidate_is_stops_the_plan_listing_nothing(
     }
 }
 
+/// A real backup lists the logs after its checkpoint, and those the
+/// checkpoint replays, by the keys they have in the tenant's store, and keeps
+/// its own copy of them: they are the keys of the candidates' heads, and
+/// listing them is no reason to keep a link in the shipped timeline.
+#[tokio::test]
+async fn a_backup_listing_the_logs_by_their_keys_in_the_tenants_store_does_not_stop_the_plan() {
+    let run = history(60, 10).await;
+    let without = planned(&run, DAY).await;
+    let tenant = run.timeline.tenant.clone();
+    let mut files = Vec::new();
+    for candidate in &without.candidates {
+        files.push(candidate.key.clone());
+        files.push(format!("_backups/{tenant}/files/{}", candidate.key));
+    }
+    assert!(!files.is_empty());
+    let records = Records {
+        usable: vec![kept(files)],
+        unusable: vec![],
+        reads: 0,
+    };
+    let store = ReadOnly::new(run.backup.clone());
+    let got = plan(
+        &store,
+        &ask(&run, &records, DAY, Limits::default()),
+        &mut Resume::default(),
+    )
+    .await
+    .unwrap();
+    let Outcome::Plan(got) = got else {
+        panic!("{got:?}")
+    };
+    assert_eq!(positions(&got), positions(&without));
+}
+
 #[tokio::test]
 async fn a_backup_record_that_cannot_be_read_stops_the_plan() {
     let run = history(20, 5).await;
     let records = Records {
         usable: vec![],
         unusable: vec!["_backups/tenant-a/records/x.backup.json".into()],
+        reads: 0,
     };
     let store = ReadOnly::new(run.backup.clone());
     let got = plan(
@@ -731,7 +768,6 @@ fn what_a_backup_lists_is_never_among_the_candidates_returned() {
         let (left, hit) = without_needed(&timeline, candidates.clone(), &backups);
         for c in &left {
             assert!(!files.contains(&timeline.link(c.position)), "{c:?}");
-            assert!(!files.contains(&c.key), "{c:?}");
             assert!(
                 !c.spilled || !files.contains(&timeline.frame(&c.key)),
                 "{c:?}"
@@ -1260,4 +1296,117 @@ async fn a_second_plan_on_the_same_resume_still_holds_the_gap() {
             "round {round}"
         );
     }
+}
+
+/// The link at `position` of the gap run, its header changed by `change`.
+async fn rewrite(run: &Run, position: u64, change: impl FnOnce(&mut link::Header)) {
+    let key = run.timeline.link(LogPosition(position));
+    let mut link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
+    change(&mut link.header);
+    run.backup
+        .put(
+            &key,
+            link::encode(&link.header, link.frame.as_deref()).unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+/// Every link below the start is held to the cutoff and to the floor's time,
+/// not the logs only: a clock that stepped back across a restore leaves a
+/// checkpoint or the link a gap is declared after newer than what is kept.
+#[tokio::test]
+async fn the_time_of_a_checkpoint_or_the_gap_guard_below_the_start_is_held_to_the_cutoff() {
+    let (run, restored, last) = gap_run().await;
+    let floor_at = header(&run, restored.0).await.unwrap().committed_at;
+    let later = floor_at + chrono::Duration::seconds(1);
+    // Untouched, the plan goes through.
+    assert!(matches!(
+        outcome(&run, Duration::from_secs(60)).await,
+        Outcome::Plan(_)
+    ));
+    // The link the gap is declared after, a log, is newer than the floor.
+    rewrite(&run, last.0, |header| header.committed_at = later).await;
+    assert_eq!(
+        outcome(&run, Duration::from_secs(60)).await,
+        Outcome::Stopped(Stopped::TimeWentBack { position: last })
+    );
+    rewrite(&run, last.0, |header| header.committed_at = floor_at).await;
+    // The checkpoint at 3 is.
+    rewrite(&run, 3, |header| header.committed_at = later).await;
+    assert_eq!(
+        outcome(&run, Duration::from_secs(60)).await,
+        Outcome::Stopped(Stopped::TimeWentBack {
+            position: LogPosition(3)
+        })
+    );
+}
+
+/// What an earlier plan read is read again once its walk has come to the
+/// end: a link gone since makes the next plan stop, and not say complete.
+#[tokio::test]
+async fn a_plan_after_a_finished_one_on_the_same_resume_reads_the_links_again() {
+    let (run, _, last) = gap_run().await;
+    let records = Records::default();
+    let store = ReadOnly::new(run.backup.clone());
+    let mut resume = Resume::default();
+    let asked = ask(&run, &records, Duration::from_secs(60), Limits::default());
+    match plan(&store, &asked, &mut resume).await.unwrap() {
+        Outcome::Plan(found) => assert!(found.complete && found.gap_checked, "{found:?}"),
+        other => panic!("{other:?}"),
+    }
+    // The link the gap is declared after is removed behind its back.
+    run.backup.delete(&run.timeline.link(last)).await.unwrap();
+    assert_eq!(
+        plan(&store, &asked, &mut resume).await.unwrap(),
+        Outcome::Stopped(Stopped::GapBroken)
+    );
+}
+
+/// A link gone while the floor is searched for stops the plan there.
+#[tokio::test]
+async fn a_link_that_vanishes_while_the_floor_is_searched_for_stops_the_plan_there() {
+    let (run, _, _) = gap_run().await;
+    let records = Records::default();
+    let watch = Watch::over(run.backup.clone(), true);
+    // Read by the halving between the lowest link and the newest: 20, then 28.
+    *watch.vanish.lock().unwrap() = vec![run.timeline.link(LogPosition(28))];
+    let store = ReadOnly::new(watch);
+    let asked = ask(&run, &records, Duration::from_secs(60), Limits::default());
+    assert_eq!(
+        plan(&store, &asked, &mut Resume::default()).await.unwrap(),
+        Outcome::Stopped(Stopped::Unreadable {
+            position: Some(LogPosition(28))
+        })
+    );
+}
+
+/// What it took to read the backup records is spent from the plan's budget.
+#[tokio::test]
+async fn the_requests_that_read_the_backup_records_are_part_of_the_plans() {
+    let run = history(20, 5).await;
+    let store = ReadOnly::new(run.backup.clone());
+    let reads = |records: Records| {
+        let (store, run) = (&store, &run);
+        async move {
+            match plan(
+                store,
+                &ask(run, &records, HOUR * 2, Limits::default()),
+                &mut Resume::default(),
+            )
+            .await
+            .unwrap()
+            {
+                Outcome::Plan(found) => found.reads,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let none = reads(Records::default()).await;
+    let some = reads(Records {
+        reads: 7,
+        ..Records::default()
+    })
+    .await;
+    assert_eq!(some, none + 7);
 }

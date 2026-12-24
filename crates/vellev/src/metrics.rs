@@ -574,17 +574,17 @@ fn log_plan(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt
         ),
         (
             "log_plan_candidate_links",
-            "Log links that a clean-up of the shipped log could delete, by the last plan of each tenant, added up. Nothing is deleted",
+            "Log links the plan of the log clean-up lists below the start, by the last plan of each tenant, added up: an upper bound, not safe to delete from. Nothing is deleted",
             report.candidate_links,
         ),
         (
             "log_plan_candidate_frames",
-            "Spilled log frames that a clean-up could delete, by the last plan of each tenant, added up",
+            "Spilled log frames the plan lists below the start, by the last plan of each tenant, added up: an upper bound, not safe to delete from",
             report.candidate_frames,
         ),
         (
             "log_plan_candidate_bytes",
-            "Bytes of the frames that a clean-up could delete, by the last plan of each tenant, added up",
+            "Bytes of the frames the plan lists below the start, by the last plan of each tenant, added up: an upper bound, not safe to delete from",
             report.candidate_bytes,
         ),
         (
@@ -610,6 +610,13 @@ fn log_plan(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt
     counter.encode(encoder.encode_descriptor(
         "log_plans",
         "Plans of the log clean-up made, since the node started",
+        None,
+        counter.metric_type(),
+    )?)?;
+    let counter = ConstCounter::new(report.failed);
+    counter.encode(encoder.encode_descriptor(
+        "log_plans_failed",
+        "Plans of the log clean-up that failed on a read that did not answer, since the node started",
         None,
         counter.metric_type(),
     )?)?;

@@ -13564,3 +13564,38 @@ async fn a_log_plan_reports_and_writes_and_claims_nothing() {
     let other = planning_node(&cluster, backup.clone(), None);
     other.back_up(&tenant("acme")).await.expect("not claimed");
 }
+
+/// A real backup, taken while the head is a log, lists the logs after its
+/// checkpoint by the keys they have in the tenant's store, and holds its own
+/// copy of them; the plan lists the same logs as candidates, and is not
+/// stopped by it.
+#[tokio::test]
+async fn a_real_backup_taken_while_the_head_is_a_log_does_not_stop_the_plan() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let day = Settings::new(NodeId::generate("node")).backup_every;
+    let node = planning_node(&cluster, backup.clone(), Some(day * 2));
+    let acme = written_acme(&node).await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    acme.write(vec![note(2, "owl", None)]).await.unwrap();
+    acme.write(vec![note(3, "hen", None)]).await.unwrap();
+    // The head is a log, and the backup lists the logs after the checkpoint.
+    let taken = node.back_up(&tenant("acme")).await.unwrap();
+    assert!(
+        taken.partitions.iter().any(|taken| !taken.files.is_empty()),
+        "{taken:?}"
+    );
+    acme.flush().await.unwrap();
+    node.ship_due().await.unwrap();
+    cluster
+        .clock
+        .advance(Duration::from_secs(20 * 24 * 60 * 60));
+    acme.write(vec![note(4, "elk", None)]).await.unwrap();
+    node.ship_due().await.unwrap();
+    assert!(node.log_plan_next().await.unwrap());
+    let report = node.log_plan_report();
+    assert_eq!(report.stopped["backup_needs"], 0, "{report:?}");
+    assert_eq!(report.stopped.values().sum::<u64>(), 0, "{report:?}");
+    assert!(report.candidate_links >= 2, "{report:?}");
+}

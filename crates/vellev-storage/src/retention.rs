@@ -47,10 +47,18 @@
 //! `Limits::candidates` are counted up to it and the plan says it was capped.
 //!
 //! A kept backup holds its files in its own copy, so none is under the
-//! shipped prefix; if a record says otherwise, or names a key a candidate
-//! has, the plan stops and lists nothing ([`Stopped::BackupNeeds`]).
+//! shipped prefix; if a record says otherwise, or names the key of a
+//! candidate's link or spilled frame in the backup store, the plan stops and
+//! lists nothing ([`Stopped::BackupNeeds`]). The keys a record lists by their
+//! names in the tenant's store (the logs after its checkpoint, those it
+//! replays) are its own copy's, and are not compared.
+//!
+//! **Not safe to delete from.** What a plan lists is an upper bound, read
+//! without a claim and without the links at or above `S`; a walk cut by its
+//! budget and finished over several turns is as old as its first read. The
+//! step that deletes works it all out again under a claim.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +79,9 @@ use crate::{Result, StorageError};
 /// How many checkpoints older than the first are tried when one does not
 /// hold.
 pub const OLDER_FLOORS: usize = 3;
+
+/// How many checkpoints a resume remembers (the rest are read each time).
+const CHECKPOINTS_KEPT: usize = 4096;
 
 /// How many link keys are asked for in one listing.
 const PAGE: usize = 1000;
@@ -229,6 +240,8 @@ pub struct Kept {
 pub struct Records {
     pub usable: Vec<Kept>,
     pub unusable: Vec<String>,
+    /// Requests it took to read them, which a plan bills to its budget.
+    pub reads: usize,
 }
 
 /// Why a plan lists nothing. The names are a closed set, for a metric.
@@ -299,6 +312,8 @@ impl Stopped {
 /// A log link, and its frame if spilled, that a clean-up could delete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
+    /// A log link, below the start, that a clean-up could delete: **an upper
+    /// bound, not a list to delete from** (see [`Plan`]).
     pub position: LogPosition,
     /// The head's key in the primary, which names a spilled frame.
     pub key: String,
@@ -319,7 +334,12 @@ pub struct KeptReport {
     pub shipped_keys: usize,
 }
 
-/// What a clean-up could delete.
+/// What a clean-up could delete: **an upper bound, and not safe to delete
+/// from.** It is worked out without a claim, without the links at or above the
+/// start (a checkpoint above the floor that replays from below the start is
+/// not looked for), and, for a walk cut by its budget, over several turns, so
+/// a link read in an early one may be gone. Whatever deletes works it out
+/// again under a claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub floor: LogPosition,
@@ -375,8 +395,10 @@ pub enum Outcome {
 pub struct Resume {
     floor: Option<LogPosition>,
     start: Option<LogPosition>,
-    /// Links known to be checkpoints, which never become anything else.
-    checkpoints: BTreeSet<LogPosition>,
+    /// Links known to be checkpoints, which never become anything else, and
+    /// when each was committed, which is held to the cutoff every plan. At
+    /// most [`CHECKPOINTS_KEPT`]: the rest are read again.
+    checkpoints: BTreeMap<LogPosition, DateTime<Utc>>,
     after: Option<String>,
     candidates: Vec<Candidate>,
     /// Whether the candidates are at the cap: the plan goes on no further.
@@ -449,12 +471,14 @@ fn is_broken(error: &StorageError) -> bool {
     )
 }
 
-/// The keys a candidate is known by: its link in the backup store, its head's
-/// key in the primary, and, if spilled, its frame in the backup store.
-fn keys_of(timeline: &Timeline, candidate: &Candidate) -> [Option<String>; 3] {
+/// The keys of a candidate that a clean-up would delete, which are in the
+/// backup store: its link and, if spilled, its frame. Its head's key in the
+/// tenant's store is not one of them: a backup lists the logs after its
+/// checkpoint by that key, and holds its own copy under its own prefix, which
+/// a clean-up of the shipped timeline does not touch.
+fn keys_of(timeline: &Timeline, candidate: &Candidate) -> [Option<String>; 2] {
     [
         Some(timeline.link(candidate.position)),
-        Some(candidate.key.clone()),
         candidate.spilled.then(|| timeline.frame(&candidate.key)),
     ]
 }
@@ -535,7 +559,11 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
         return stopped(Stopped::NothingShipped);
     };
     let limits = &ask.limits;
-    let mut spent = Spent::default();
+    // What reading the backup records took is part of what this plan spent.
+    let mut spent = Spent {
+        requests: ask.backups.reads,
+        bytes: 0,
+    };
     let links = format!("{}links/", timeline.prefix());
 
     // The cutoff, from the newest link's time and not the clock alone.
@@ -558,6 +586,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     };
 
     // `L`, the newest link at or before the cutoff, by halving.
+    spent.requests += 1;
     let Some(lowest) = link_after(&**blobs, timeline, &links, LogPosition(0)).await? else {
         return stopped(Stopped::NothingShipped);
     };
@@ -617,10 +646,13 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
         }
         if link.header.head == Head::Manifest {
             tried += 1;
-            let position = link.header.position;
-            match verified(blobs, timeline, position, &mut spent).await {
-                Ok(found) => break (link, found.0, found.1),
-                Err(error) if is_broken(&error) => {}
+            match verified(blobs, timeline, &link, limits, &mut spent).await {
+                Ok(Some(found)) => break (link, found.0, found.1),
+                Ok(None) => return stopped(Stopped::Budget),
+                Err(error) if is_broken(&error) => {
+                    // What it read before it failed is a request too.
+                    spent.requests += 1;
+                }
                 Err(error) => return Err(error),
             }
             if tried > OLDER_FLOORS {
@@ -685,7 +717,15 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 gap_checked = true;
                 break 'pages;
             }
-            if resume.checkpoints.contains(&position) || Some(position) == gap_after {
+            // The time of every link below the start is held to the cutoff and
+            // to the floor's, a checkpoint's and the gap's included: a clock
+            // that stepped back across a restore makes links that a point
+            // inside the window needs look old.
+            let too_new = |at: DateTime<Utc>| at > cutoff || at > floor_at;
+            if let Some(at) = resume.checkpoints.get(&position) {
+                if too_new(*at) {
+                    return stopped(Stopped::TimeWentBack { position });
+                }
                 resume.below += 1;
                 resume.newest_below = Some(position);
                 resume.after = Some(listed.key.clone());
@@ -712,7 +752,17 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
             };
             let header = &read.header;
             if header.head == Head::Manifest {
-                resume.checkpoints.insert(position);
+                if too_new(header.committed_at) {
+                    return stopped(Stopped::TimeWentBack { position });
+                }
+                if resume.checkpoints.len() < CHECKPOINTS_KEPT {
+                    resume.checkpoints.insert(position, header.committed_at);
+                }
+            } else if Some(position) == gap_after {
+                // Kept, not a candidate; its time is held all the same.
+                if too_new(header.committed_at) {
+                    return stopped(Stopped::TimeWentBack { position });
+                }
             } else {
                 if header.body == Body::Inline {
                     let frame = read.frame.as_deref().unwrap_or_default();
@@ -722,7 +772,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                         });
                     }
                 }
-                if header.committed_at > cutoff || header.committed_at > floor_at {
+                if too_new(header.committed_at) {
                     return stopped(Stopped::TimeWentBack { position });
                 }
                 if resume.candidates.len() >= limits.candidates {
@@ -751,18 +801,43 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
             resume.after = Some(last.key.clone());
         }
     }
-    let complete = complete && gap_checked && !resume.vanished;
+    // A walk that came to the end is over: what it read is taken, and the
+    // next plan walks again, so that "complete" is never said of what an
+    // earlier plan read and the store has since lost. A walk cut by its budget
+    // goes on from where it was.
+    let (found, below, newest_below, capped, vanished) = if gap_checked {
+        let taken = (
+            std::mem::take(&mut resume.candidates),
+            resume.below,
+            resume.newest_below.take(),
+            resume.capped,
+            resume.vanished,
+        );
+        resume.after = None;
+        resume.below = 0;
+        resume.capped = false;
+        resume.vanished = false;
+        taken
+    } else {
+        (
+            resume.candidates.clone(),
+            resume.below,
+            resume.newest_below,
+            resume.capped,
+            resume.vanished,
+        )
+    };
+    let complete = complete && gap_checked && !vanished;
     if complete {
         // The same rule a restore holds the link at its start to, given the
         // one position it looks at: the newest listed below it.
-        let below: Vec<LogPosition> = resume.newest_below.into_iter().collect();
+        let below: Vec<LogPosition> = newest_below.into_iter().collect();
         if gap_holds(&walked.lowest, &below).is_err() {
             return stopped(Stopped::GapBroken);
         }
     }
 
-    let (candidates, hit) =
-        without_needed(timeline, resume.candidates.clone(), &ask.backups.usable);
+    let (candidates, hit) = without_needed(timeline, found, &ask.backups.usable);
     if let Some((backup, key)) = hit {
         return stopped(Stopped::BackupNeeds { backup, key });
     }
@@ -776,11 +851,11 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
         cutoff,
         bytes: candidates.iter().map(|c| c.size).sum(),
         candidates,
-        links_below_start: resume.below,
+        links_below_start: below,
         complete,
         gap_checked: complete,
         files_checked: false,
-        capped: resume.capped,
+        capped,
         reads: spent.requests,
         kept: ask
             .backups
@@ -819,7 +894,10 @@ async fn read_link(
             spent.link(&link);
             Ok(Read::Found(Box::new(link)))
         }
-        Ok(_) => Ok(Read::Unreadable),
+        Ok(_) => {
+            spent.requests += 1;
+            Ok(Read::Unreadable)
+        }
         // A read that finds nothing is still a request: a long run of links
         // listed and gone is held to the budget like any other.
         Err(StorageError::Missing { .. }) => {
@@ -829,20 +907,76 @@ async fn read_link(
         Err(error)
             if is_broken(&error) || matches!(error, StorageError::UnsupportedVersion { .. }) =>
         {
+            spent.requests += 1;
             Ok(Read::Unreadable)
         }
         Err(error) => Err(error),
     }
 }
 
-/// The checkpoint at `floor` with the whole of its history: the links it
-/// rests on, each needed frame read and summed.
+/// Whether a checkpoint's replay of `replayed` logs can be read by the plan
+/// that has spent `spent` of `limits`.
+#[derive(Debug, PartialEq, Eq)]
+enum Fit {
+    Yes,
+    /// More than half the request budget: no plan could read it and the
+    /// walk below it as well.
+    Never,
+    /// More than what is left of this plan's budget.
+    NotNow,
+}
+
+fn replay_fit(replayed: usize, limits: &Limits, spent: &Spent) -> Fit {
+    if replayed > limits.requests / 2 {
+        Fit::Never
+    } else if replayed > limits.requests.saturating_sub(spent.requests)
+        || spent.bytes >= limits.bytes
+    {
+        Fit::NotNow
+    } else {
+        Fit::Yes
+    }
+}
+
+/// The checkpoint `link` with the whole of its history: the links it rests
+/// on, each needed frame read and summed. Its manifest is read first, and a
+/// replay longer than the plan can read is not walked: `down` has no limit of
+/// its own, and bills nothing until it is done. A replay longer than half the
+/// request budget is a history this plan cannot verify (the checkpoint is
+/// passed over for an older one); one that does not fit what is left stops the
+/// plan at its budget, to go on at the next turn. The bytes of what `down`
+/// then reads are billed after it, so one checkpoint's replay can take a plan
+/// past its byte budget, by no more than that replay.
 async fn verified(
     blobs: &Arc<dyn Blobs>,
     timeline: &Timeline,
-    floor: LogPosition,
+    link: &Link,
+    limits: &Limits,
     spent: &mut Spent,
-) -> Result<(crate::restore_shipped::Down, crate::chain::Restorable)> {
+) -> Result<Option<(crate::restore_shipped::Down, crate::chain::Restorable)>> {
+    let floor = link.header.position;
+    let frame = frame_of(blobs, timeline, link).await?;
+    spent.requests += 1;
+    spent.bytes += frame.len() as u64;
+    let replayed = match decode_head(&link.header.key, &frame)? {
+        Stored::Manifest(manifest) => manifest.replay.len(),
+        Stored::Log(_) => {
+            return Err(StorageError::corrupt(
+                &link.header.key,
+                "a log where a checkpoint is",
+            ))
+        }
+    };
+    match replay_fit(replayed, limits, spent) {
+        Fit::Yes => {}
+        Fit::Never => {
+            return Err(StorageError::corrupt(
+                &link.header.key,
+                "it replays more logs than a plan can read",
+            ))
+        }
+        Fit::NotNow => return Ok(None),
+    }
     let walked = down(blobs, timeline, floor).await?;
     // What `down` read: each link, and the frame of the checkpoint.
     for link in walked.links.values() {
@@ -855,7 +989,7 @@ async fn verified(
         spent.requests += 1;
         spent.bytes += frame.len() as u64;
     }
-    Ok((walked, needed))
+    Ok(Some((walked, needed)))
 }
 
 #[cfg(test)]
@@ -890,6 +1024,26 @@ mod tests {
                 after: LogPosition(after),
             }),
         }
+    }
+
+    #[test]
+    fn a_replay_longer_than_the_budget_allows_is_not_walked() {
+        let limits = Limits {
+            requests: 100,
+            bytes: 1000,
+            ..Limits::default()
+        };
+        let spent = |requests, bytes| Spent { requests, bytes };
+        assert_eq!(replay_fit(0, &limits, &spent(99, 0)), Fit::Yes);
+        assert_eq!(replay_fit(10, &limits, &spent(20, 0)), Fit::Yes);
+        // More than half of everything a plan may ask: never.
+        assert_eq!(replay_fit(51, &limits, &spent(0, 0)), Fit::Never);
+        assert_eq!(replay_fit(50, &limits, &spent(0, 0)), Fit::Yes);
+        // Not more than what is left of this plan's: at its next turn.
+        assert_eq!(replay_fit(40, &limits, &spent(70, 0)), Fit::NotNow);
+        assert_eq!(replay_fit(30, &limits, &spent(70, 0)), Fit::Yes);
+        // Bytes already used up.
+        assert_eq!(replay_fit(1, &limits, &spent(0, 1000)), Fit::NotNow);
     }
 
     proptest! {

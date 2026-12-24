@@ -35,7 +35,7 @@ const PAGE: usize = 256;
 const LOOKED_AT: usize = 32;
 /// How many tenants' resumes a node keeps, each of up to the cap of
 /// candidates: more are dropped, and begin again at their turn.
-const RESUMES_KEPT: usize = 64;
+const RESUMES_KEPT: usize = 16;
 
 /// What the plans found, as of the node's last ones.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +54,9 @@ pub struct LogPlanReport {
     pub stopped: BTreeMap<&'static str, u64>,
     /// How many plans ran, since the node started.
     pub plans: u64,
+    /// How many plans failed on a read that did not answer, since the node
+    /// started: the tenant's plan goes on from where it was.
+    pub failed: u64,
     /// Requests the last plan made, and how long it took.
     pub last_reads: u64,
     pub last_took: Duration,
@@ -69,6 +72,7 @@ impl Default for LogPlanReport {
             complete: 0,
             stopped: Stopped::NAMES.iter().map(|name| (*name, 0)).collect(),
             plans: 0,
+            failed: 0,
             last_reads: 0,
             last_took: Duration::ZERO,
         }
@@ -109,15 +113,20 @@ impl Node {
     pub fn log_plan_report(&self) -> LogPlanReport {
         let state = self.0.log_plans.state.lock().expect("log plan state");
         let mut report = state.report.clone();
-        report.tenants = state
-            .last
-            .values()
-            .filter(|last| last.stopped.is_none())
-            .count() as u64;
-        report.candidate_links = state.last.values().map(|last| last.links).sum();
-        report.candidate_frames = state.last.values().map(|last| last.frames).sum();
-        report.candidate_bytes = state.last.values().map(|last| last.bytes).sum();
-        report.complete = state.last.values().filter(|last| last.complete).count() as u64;
+        // Of the tenants this node serves now: one it no longer serves is
+        // not counted while it waits to be dropped at the next tick.
+        let last = || {
+            state
+                .last
+                .iter()
+                .filter(|(tenant, _)| self.0.settings.served.serves(tenant))
+                .map(|(_, last)| last)
+        };
+        report.tenants = last().filter(|last| last.stopped.is_none()).count() as u64;
+        report.candidate_links = last().map(|last| last.links).sum();
+        report.candidate_frames = last().map(|last| last.frames).sum();
+        report.candidate_bytes = last().map(|last| last.bytes).sum();
+        report.complete = last().filter(|last| last.complete).count() as u64;
         report
     }
 
@@ -298,7 +307,17 @@ impl Inner {
         };
         let outcome = plan(&store, &ask, &mut resume).await;
         let took = started.elapsed();
-        let outcome = outcome?;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // A read that did not answer: counted, and the tenant goes on
+                // from where it was at its next turn, not from the start.
+                let mut state = self.log_plans.state.lock().expect("log plan state");
+                state.report.failed += 1;
+                state.resumes.insert(tenant.clone(), (timeline, resume));
+                return Err(error.into());
+            }
+        };
 
         // Without a claim: what it read may have changed under it, and a
         // result of another tenant, or another run, is not this one's.
@@ -376,7 +395,7 @@ impl Inner {
                     bytes = found.bytes,
                     complete = found.complete,
                     files_checked = found.files_checked,
-                    "a clean-up of the shipped log could delete this much (nothing is deleted)"
+                    "the plan of the log clean-up lists this much below the start: an upper bound, not safe to delete from (nothing is deleted)"
                 ),
                 Outcome::Stopped(why) => tracing::warn!(
                     %tenant,

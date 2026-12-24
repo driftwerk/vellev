@@ -796,6 +796,8 @@ impl Backups {
     pub async fn kept(&self, owner: &Owner) -> Result<crate::retention::Records> {
         let under = of_lineage(&owner.tenant, owner.lineage);
         let (found, unusable) = self.complete_found(&under, &owner.tenant).await?;
+        // The listing, and a read of each record.
+        let reads = 1 + found.len() + unusable.len();
         let usable = found
             .into_iter()
             .map(|(_, backup)| {
@@ -810,7 +812,11 @@ impl Backups {
                 }
             })
             .collect();
-        Ok(crate::retention::Records { usable, unusable })
+        Ok(crate::retention::Records {
+            usable,
+            unusable,
+            reads,
+        })
     }
 
     /// The records kept in `home` whose keys end in `ending`, but those
