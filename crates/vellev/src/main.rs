@@ -368,6 +368,7 @@ async fn main() -> Result<ExitCode> {
                 mut config,
             } = *serve;
             tracing_subscriber::fmt().json().init();
+            scratch_jemalloc();
             if let Some(fd) = secrets_fd {
                 // SAFETY: nothing in this process has taken an inherited
                 // descriptor yet, and no other thread is opening one: every
@@ -829,4 +830,44 @@ mod tests {
         let all = ["--sole-writer", "--delete-unknown", "--other-writers"];
         assert!(import(&all).is_err());
     }
+}
+
+/// Scratch, never merged: what jemalloc holds, printed twice a second with the
+/// most allocated since the last line, and a heap dump every five seconds.
+fn scratch_jemalloc() {
+    std::thread::spawn(|| {
+        use tikv_jemalloc_ctl::{epoch, raw};
+        let get = |name: &[u8]| unsafe { raw::read::<usize>(name) }.unwrap_or(0);
+        let _ = std::fs::create_dir_all("/data/prof");
+        let (mut peak, mut ticks) = (0usize, 0u64);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = epoch::advance();
+            let allocated = get(b"stats.allocated\0");
+            peak = peak.max(allocated);
+            ticks += 1;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64());
+            if ticks % 50 == 0 {
+                eprintln!(
+                    "JE t={now:.2} allocated={allocated} peak={peak} active={} resident={} metadata={} retained={} pdirty={} pmuzzy={}",
+                    get(b"stats.active\0"),
+                    get(b"stats.resident\0"),
+                    get(b"stats.metadata\0"),
+                    get(b"stats.retained\0"),
+                    get(b"stats.arenas.4096.pdirty\0"),
+                    get(b"stats.arenas.4096.pmuzzy\0"),
+                );
+                peak = 0;
+            }
+            if ticks % 500 == 0 && std::env::var_os("SCRATCH_PROF").is_some() {
+                let name = format!("/data/prof/{}.heap\0", now as u64);
+                let pointer = name.as_ptr().cast::<std::ffi::c_char>();
+                if let Err(error) = unsafe { raw::write(b"prof.dump\0", pointer) } {
+                    eprintln!("JE prof.dump failed: {error}");
+                }
+            }
+        }
+    });
 }

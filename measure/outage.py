@@ -1,0 +1,291 @@
+"""Every flush refused by the store while many tenants keep writing (DW-1052).
+
+outage.py BASE METRICS EMBED CONTAINER KIND IMAGE
+KIND: made (the largest write, its vectors still to be made) | supplied (the largest
+body, its vectors with it).
+"""
+import base64, json, random, struct, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
+
+BASE, METRICS, EMBED, CONTAINER, KIND, IMAGE, STORE = sys.argv[1:8]
+import os
+TENANTS, OUTAGE = int(os.environ.get("SENDERS", "20")), int(os.environ.get("OUTAGE", "300"))
+BODY_MIB = int(os.environ.get("BODY_MIB", "32"))
+rng = random.Random(1)
+WORDS = [f"w{i}" for i in range(20000)]
+
+def call(method, path, body=None, timeout=600, named=None):
+    headers = {"authorization": "Bearer dev-key", "content-type": "application/json",
+               "x-vellev-request": named or str(uuid.uuid4())}
+    req = urllib.request.Request(BASE + path, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except OSError as e:
+        return 0, str(e).encode()
+
+def text(length):
+    words = []
+    while sum(len(w) + 1 for w in words) < length:
+        words.append(rng.choice(WORDS))
+    return " ".join(words)[:length]
+
+def ident(n):
+    return str(uuid.UUID(int=n + 1))
+
+def changes(first, count, pool):
+    return ('{"changes":[' + ",".join(
+        '{"op":"upsert","collection":"docs","id":"%s","properties":%s}' % (ident(n), pool[n % len(pool)])
+        for n in range(first, first + count)) + ']}').encode()
+
+def gauges():
+    out = {}
+    try:
+        with urllib.request.urlopen(METRICS + "/metrics", timeout=5) as r:
+            for line in r.read().decode().splitlines():
+                if line.startswith(("vellev_allocator", "vellev_process_resident", "vellev_memory", "vellev_merge", "vellev_tenants", "vellev_unflushed_bytes", "vellev_writes_held", "vellev_flush", "vellev_segments")) and "_bucket" not in line:
+                    name, value = line.rsplit(" ", 1)
+                    if not name.startswith("vellev_process_resident"):
+                        name = name.split("{")[0]
+                    out[name] = out.get(name, 0) + float(value)
+    except OSError:
+        pass
+    return {k: int(v) for k, v in out.items()}
+
+def inside(command):
+    """As root on the node's data volume."""
+    got = subprocess.run(["docker", "run", "--rm", "-u", "0", "-v", "data:/data", "--entrypoint", "sh", IMAGE, "-c", command],
+                         capture_output=True, text=True)
+    assert got.returncode == 0, got.stderr
+    return got.stdout
+
+def cgroup(name):
+    return subprocess.run(["docker", "exec", CONTAINER, "cat", "/sys/fs/cgroup/" + name], capture_output=True, text=True).stdout
+
+peak_anon = 0
+done = threading.Event()
+def state():
+    return subprocess.run(["docker", "inspect", "-f", "oomkilled={{.State.OOMKilled}} running={{.State.Running}} restarts={{.RestartCount}}", CONTAINER], capture_output=True, text=True).stdout.strip()
+
+timeline = []
+flying = {}
+statuses = {}
+died = threading.Event()
+def sample():
+    global peak_anon
+    began, shown = time.time(), 0.0
+    while not done.is_set():
+        anon = 0
+        for line in cgroup("memory.stat").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "anon":
+                anon = int(parts[1])
+        peak_anon = max(peak_anon, anon)
+        if anon:
+            held = gauges()
+            stat = dict(l.split() for l in cgroup("memory.stat").splitlines() if len(l.split()) == 2)
+            row = (round(time.time() - began, 2), anon >> 20, held, {"file_mib": int(stat.get("file", 0)) >> 20, "kernel_mib": int(stat.get("kernel", 0)) >> 20, "in_flight": sorted(flying.values()), "answered": dict(statuses)})
+            timeline.append(row)
+            print("ROW", json.dumps(row), flush=True)
+        if "running=false" in state():
+            died.set()
+            print(f"NODE DIED {state()} after {time.time() - began:.1f}s of load; the last samples (s, anon MiB, gauges):", flush=True)
+            for row in timeline[-12:]:
+                print("sample", row, flush=True)
+            return
+        done.wait(0.2)
+
+names = [f"t{t}" for t in range(TENANTS)]
+embedding = ({"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536, "properties": ["body"]} if KIND == "made"
+             else {"provider": "none", "model": "client", "dimensions": 768})
+vector = base64.b64encode(struct.pack("<768f", *(rng.uniform(-1, 1) for _ in range(768)))).decode()
+if KIND == "made":
+    pool, count = [json.dumps({"body": text(940)}) for _ in range(500)], 30500
+else:
+    pool, count = [json.dumps({"body": text(700)}) + ',"vector":"' + vector + '"' for _ in range(500)], 7000
+# Bodies of about BODY_MIB, the largest being just under the 32 MiB the node takes.
+count = max(100, count * BODY_MIB // 32)
+print(f"SWEEP senders={TENANTS} body_mib={len(changes(0, count, pool)) / 2**20:.1f} rows={count} kind={KIND} store={STORE}", flush=True)
+small = [json.dumps({"body": text(100)}) + ("" if KIND == "made" else ',"vector":"' + vector + '"') for _ in range(10)]
+
+acked = {name: [] for name in names}
+for name in names:
+    status, said = call("PUT", f"/v1/tenants/{name}")
+    assert status < 300, (status, said)
+    schema = {"name": "docs", "properties": [{"name": "body", "data_type": "text", "searchable": True}], "embedding": embedding}
+    status, said = call("PUT", f"/v1/tenants/{name}/collections/docs", json.dumps(schema).encode())
+    assert status < 300, (status, said)
+    status, said = call("POST", f"/v1/tenants/{name}/changes", changes(0, 10, small))
+    assert status == 200, (status, said)
+    acked[name].append((0, 10))
+
+def asked():
+    with urllib.request.urlopen(EMBED + "/state", timeout=10) as r:
+        return json.loads(r.read())["seen"]
+
+asked_before = asked()
+# A plain file where each partition's segments would go: every flush fails, the log is still written.
+dirs = [d for d in inside("find /data/store -type d -name log").split() if d.split("/")[3] in names]
+assert len(dirs) == TENANTS, dirs
+blocks = [d.rsplit("/", 1)[0] + "/segment" for d in dirs]
+if STORE == "refusing":
+    inside("; ".join(f"test ! -e {b} && touch {b}" for b in blocks))
+
+def unsound(rows, ended, crashed):
+    """Why the samples cannot be used, or None: (t, anon MiB, gauges) each, ended = how long the load ran."""
+    if crashed:
+        return f"the sampler crashed: {crashed[0]}"
+    if not rows:
+        return "no sample was taken"
+    times = [r[0] for r in rows]
+    gap = max(b - a for a, b in zip([0.0] + times, times + [ended]))
+    if gap > 15:
+        return f"{gap:.0f}s of the load went unsampled"
+    if max(r[1] for r in rows) < 100:
+        return "anonymous memory never read above 100 MiB"
+    if not any(r[2] for r in rows):
+        return "the node's metrics were never read"
+
+crashed = []
+def sampled():
+    global sampled_from
+    sampled_from = time.time()
+    try:
+        sample()
+    except BaseException as e:
+        crashed.append(repr(e))
+        raise
+
+sampler = threading.Thread(target=sampled, daemon=True)
+sampler.start()
+# The largest write the node accepts.
+while True:
+    status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(1000, count, pool))
+    print(f"first of {count} rows: {status} {said[:200] if status != 200 else b''!r}", flush=True)
+    if status != 413:
+        break
+    count -= 500
+if status == 200:
+    acked[names[0]].append((1000, count))
+if KIND == "made" and asked() == asked_before:
+    print("OUTAGE VOID: vectors were to be made and the embedding server was never asked", flush=True)
+    sys.exit(2)
+
+slowest, reads, slowest_read = 0.0, {}, 0.0
+lock = threading.Lock()
+until = time.time() + OUTAGE
+start = threading.Barrier(TENANTS)
+def writer(t):
+    global slowest
+    name, first = names[t], 100_000
+    body, named = changes(first, count, pool), str(uuid.uuid4())
+    start.wait()
+    while time.time() < until and not died.is_set():
+        began = time.time()
+        flying[t] = round(began, 2)
+        status, _ = call("POST", f"/v1/tenants/{name}/changes", body, named=named)
+        flying.pop(t, None)
+        with lock:
+            statuses[status] = statuses.get(status, 0) + 1
+            slowest = max(slowest, time.time() - began)
+        if status == 200:
+            acked[name].append((first, count))
+            first += count
+            if int(os.environ.get("STOP_WRITES", "0")) and statuses[200] >= int(os.environ["STOP_WRITES"]):
+                print(f"WRITES STOPPED {time.time():.2f}", flush=True)
+                break
+            body, named = changes(first, count, pool), str(uuid.uuid4())
+        else:
+            time.sleep(1)
+
+def reader():
+    global slowest_read
+    i = 0
+    while time.time() < until and not died.is_set():
+        began = time.time()
+        ask = json.dumps({"limit": 5}).encode()
+        status, _ = call("POST", f"/v1/tenants/{names[i % TENANTS]}/collections/docs/list", ask, 60)
+        reads[status] = reads.get(status, 0) + 1
+        slowest_read = max(slowest_read, time.time() - began)
+        i += 1
+        time.sleep(0.5)
+
+threads = [threading.Thread(target=writer, args=(t,), daemon=True) for t in range(TENANTS)] + [threading.Thread(target=reader, daemon=True)]
+for th in threads: th.start()
+while time.time() < until and not died.is_set():
+    died.wait(30)
+    print(f"outage: anon peak {peak_anon >> 20}MiB writes {statuses} {gauges()}", flush=True)
+for th in threads: th.join()
+loaded_for = time.time() - sampled_from
+print(f"LOAD BEGAN {sampled_from:.2f}", flush=True)
+during = peak_anon
+if STORE == "refusing":
+    print(f"segment blocks still plain files: {inside('; '.join(f'test -f {b} && echo y' for b in blocks)).split().count('y')}/{TENANTS}")
+
+if STORE == "refusing":
+    inside("; ".join(f"rm {b}" for b in blocks))
+killed = state()
+if died.is_set():
+    # Started again for the rows it had acknowledged, after its leases run out.
+    time.sleep(35)
+    subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+    for _ in range(600):
+        if call("GET", "/health/ready", timeout=5)[0] == 200:
+            break
+        time.sleep(0.5)
+restored = time.time()
+taken = {}
+next_first = 5_000_000
+while len(taken) < TENANTS and time.time() - restored < 900:
+    for name in names:
+        if name in taken:
+            continue
+        status, _ = call("POST", f"/v1/tenants/{name}/changes", changes(next_first, 10, small), 60)
+        if status == 200:
+            acked[name].append((next_first, 10))
+            taken[name] = time.time() - restored
+    time.sleep(5)
+time.sleep(60)
+done.set()
+after = gauges()
+segments = inside("find /data/store -path '*/segment/*' -type f | wc -l").strip()
+
+def missing():
+    lost = 0
+    for name in names:
+        seen, mark = set(), None
+        while True:
+            ask = {"limit": 500, **({"after": mark} if mark else {})}
+            status, said = call("POST", f"/v1/tenants/{name}/collections/docs/list", json.dumps(ask).encode())
+            if status in (429, 503):
+                time.sleep(1); continue
+            assert status == 200, (status, said[:300])
+            rows = json.loads(said)["objects"]
+            seen.update(row["id"] for row in rows)
+            if len(rows) < 500:
+                break
+            mark = rows[-1]["id"]
+        lost += len({ident(n) for first, c in acked[name] for n in range(first, first + c)} - seen)
+    return lost
+
+running = killed
+peak = int(cgroup("memory.peak") or 0)
+try:
+    lost = missing()
+except Exception as e:
+    lost = -1
+    print(f"ROWS NOT COUNTED: {e!r:.300}", flush=True)
+print(f"after counting rows: {state()}", flush=True)
+print(f"OUTAGE store={STORE} kind={KIND} rows_per_write={count} writes={statuses} slowest_write={slowest:.0f}s reads={reads} slowest_read={slowest_read:.1f}s")
+print(f"OUTAGE store={STORE} kind={KIND} acked_rows={sum(c for spans in acked.values() for _, c in spans)} missing={lost} "
+      f"peak_anon_in_outage={during >> 20}MiB peak_anon={peak_anon >> 20}MiB memory_peak={peak >> 20}MiB spare={2048 - (peak >> 20)}MiB {running}")
+print(f"OUTAGE store={STORE} kind={KIND} after_restore: tenants_taking_writes={len(taken)}/{TENANTS} last_after={max(taken.values(), default=-1):.0f}s segment_files={segments} {after}")
+ok = (lost == 0 and len(taken) == TENANTS and "oomkilled=false running=true restarts=0" == running and int(segments) > 0
+      and not died.is_set() and 0 not in statuses and set(reads) == {200})
+print("OUTAGE", "PASS" if ok else "LOOK", f"store={STORE} kind={KIND}")
+# A node that was killed stops being sampled at its death, which the sampler itself saw.
+why = unsound(timeline, timeline[-1][0] if died.is_set() and timeline else loaded_for, crashed)
+if why:
+    print(f"OUTAGE VOID: {why}", flush=True)
+    sys.exit(2)

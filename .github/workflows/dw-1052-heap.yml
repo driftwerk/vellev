@@ -1,0 +1,71 @@
+# Scratch: never merged. What the second fix's design needs measured: the heap, jemalloc's
+# pages, the cost of a request, and purge settings.
+name: DW-1052 heap
+on:
+  push:
+    branches: [dw-1052-heap]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: |
+          set -euo pipefail
+          docker build -q -t vellev:scratch .
+          docker save vellev:scratch | gzip -1 > "$RUNNER_TEMP/scratch.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-scratch
+          path: ${{ runner.temp }}/scratch.tar.gz
+          retention-days: 2
+  measure:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {what: heap, run: "measure/heap.sh vellev:scratch"}
+          - {what: parse, run: "measure/parse.sh vellev:scratch"}
+          - {what: decay-10000, run: "measure/decay.sh vellev:scratch dirty_decay_ms:10000"}
+          - {what: decay-1000, run: "measure/decay.sh vellev:scratch dirty_decay_ms:1000,muzzy_decay_ms:0"}
+          - {what: decay-0, run: "measure/decay.sh vellev:scratch dirty_decay_ms:0,muzzy_decay_ms:0"}
+          - {what: load-10000-1, run: "measure/run.sh vellev:scratch production 2400 load", decay: "dirty_decay_ms:10000"}
+          - {what: load-10000-2, run: "measure/run.sh vellev:scratch production 2400 load", decay: "dirty_decay_ms:10000"}
+          - {what: load-1000-1, run: "measure/run.sh vellev:scratch production 2400 load", decay: "dirty_decay_ms:1000,muzzy_decay_ms:0"}
+          - {what: load-1000-2, run: "measure/run.sh vellev:scratch production 2400 load", decay: "dirty_decay_ms:1000,muzzy_decay_ms:0"}
+          - {what: load-0-1, run: "measure/run.sh vellev:scratch production 2400 load", decay: "dirty_decay_ms:0,muzzy_decay_ms:0"}
+          - {what: load-0-2, run: "measure/run.sh vellev:scratch production 2400 load", decay: "dirty_decay_ms:0,muzzy_decay_ms:0"}
+    steps:
+      - name: Room on the disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-scratch
+          path: images
+      - run: docker load -q -i images/scratch.tar.gz && rm -rf images
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker volume create models
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Measure
+        timeout-minutes: 75
+        env:
+          LIMIT: 64000
+          DECAY_CONF: ${{ matrix.decay }}
+        run: ${{ matrix.run }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dw-1052-heap-${{ matrix.what }}
+          path: measure/

@@ -18,6 +18,7 @@ RUN apt-get update \
 # would fails instead.
 COPY --from=onnxruntime /opt/onnxruntime /opt/onnxruntime
 ENV ORT_LIB_LOCATION=/opt/onnxruntime ORT_SKIP_DOWNLOAD=1
+ENV CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=false
 WORKDIR /src
 COPY . .
 # The commit the program says it is (`vellev commit`): .git is not in the
