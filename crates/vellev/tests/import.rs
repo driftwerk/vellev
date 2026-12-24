@@ -307,6 +307,13 @@ impl Proxy {
         self.rule(skip, has, nothing, false, Some((status, body)));
     }
 
+    /// Pass such a request on, and lose its answer, once.
+    fn lose(&self, skip: usize, has: &[&str]) {
+        let nothing = Box::new(|_| Box::pin(async {}) as Doing);
+        let lost = (StatusCode::BAD_GATEWAY, json!("lost"));
+        self.rule(skip, has, nothing, true, Some(lost));
+    }
+
     fn rule(
         &self,
         skip: usize,
@@ -367,9 +374,9 @@ impl Proxy {
                 None => None,
             }
         };
-        let mut later = None;
+        let (mut later, mut instead) = (None, None);
         match due {
-            Some(rule) if rule.after => later = Some(rule.act),
+            Some(rule) if rule.after => (later, instead) = (Some(rule.act), rule.answer),
             Some(rule) => {
                 (rule.act)(line.clone()).await;
                 if let Some((status, body)) = rule.answer {
@@ -394,6 +401,9 @@ impl Proxy {
         let bytes = answer.bytes().await.unwrap();
         if let Some(act) = later {
             act(line).await;
+        }
+        if let Some((status, body)) = instead {
+            return (status, axum::Json(body)).into_response();
         }
         let mut answer = (status, bytes).into_response();
         if let Some(kind) = kind {
@@ -2019,6 +2029,87 @@ async fn an_object_as_large_as_a_request_takes_is_replaced_like_any_other() {
     assert_eq!(report.outcome(false), Outcome::Settled);
     let title = importing.get(20).await.unwrap().properties["title"].clone();
     assert!(title.as_str().unwrap().starts_with("second"));
+}
+
+/// The requests of changes to the tenant, as the node is asked them.
+const APPLY: [&str; 2] = ["POST ", "/changes"];
+
+fn too_large() -> (StatusCode, Value) {
+    (StatusCode::PAYLOAD_TOO_LARGE, json!("too large"))
+}
+
+#[tokio::test]
+async fn an_object_stored_by_a_try_whose_answer_was_lost_is_not_listed_as_refused() {
+    let Some(importing) = Importing::new("VellevImportLostAnswer", 3).await else {
+        return;
+    };
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    // Past the note of where the class came from: the page is refused,
+    // so that its objects are stored one at a time, and the first of
+    // those is stored, its answer lost, and the next try refused.
+    let (status, body) = too_large();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    importing.front.lose(0, &APPLY);
+    importing.front.answer(0, &APPLY, status, body);
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.classes[importing.class].refused, BTreeMap::new());
+    assert_eq!(counts(&report, importing.class), ([3, 0, 0, 0, 0], [3; 3]));
+    importing.assert_same().await;
+}
+
+#[tokio::test]
+async fn an_object_no_try_stored_is_listed_as_refused_though_one_was_in_doubt() {
+    let Some(importing) = Importing::new("VellevImportLostRequest", 3).await else {
+        return;
+    };
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    let (status, body) = too_large();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    importing
+        .front
+        .answer(0, &APPLY, StatusCode::BAD_GATEWAY, json!("lost"));
+    // The next try; then, past the other two objects, the catch-up's page
+    // and object.
+    importing.front.answer(0, &APPLY, status, body.clone());
+    importing.front.answer(2, &APPLY, status, body.clone());
+    importing.front.answer(0, &APPLY, status, body);
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.classes[importing.class].refused.len(), 1);
+    assert_eq!(
+        counts(&report, importing.class),
+        ([2, 0, 0, 0, 0], [3, 2, 2])
+    );
+}
+
+#[tokio::test]
+async fn a_page_stored_by_a_try_whose_answer_was_lost_is_counted_as_stored_and_replaced() {
+    let Some(importing) = Importing::new("VellevImportLostPage", 3).await else {
+        return;
+    };
+    let (class, front) = (importing.class, &importing.front);
+    let (status, body) = too_large();
+    front.lose(1, &APPLY);
+    front.answer(0, &APPLY, status, body.clone());
+    let report = importing.run().await.unwrap();
+    assert!(front.spent());
+    assert_eq!(counts(&report, class), ([3, 0, 0, 0, 0], [3; 3]));
+
+    // And of a catch-up, which read the ledger before it wrote.
+    importing.weaviate.put(class, 1, changed(1)).await;
+    front.lose(1, &APPLY);
+    front.answer(0, &APPLY, status, body);
+    let report = importing.run().await.unwrap();
+    assert!(front.spent());
+    assert_eq!(counts(&report, class), ([0, 1, 0, 0, 0], [3; 3]));
+    importing.assert_same().await;
 }
 
 #[tokio::test]
