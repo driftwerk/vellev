@@ -549,6 +549,73 @@ fn shipping(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt
     Ok(())
 }
 
+/// What the plans of the log clean-up found (DW-668, step 1), which deletes
+/// nothing. Only on a node that plans, and never with a tenant's name.
+fn log_plan(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt::Error> {
+    if !node.log_plan_on() {
+        return Ok(());
+    }
+    let report = node.log_plan_report();
+    for (name, help, value) in [
+        (
+            "log_plan_tenants",
+            "Tenants whose last plan of the log clean-up found a floor",
+            report.tenants,
+        ),
+        (
+            "log_plan_candidate_links",
+            "Log links that a clean-up of the shipped log could delete, by the last plan of each tenant, added up. Nothing is deleted",
+            report.candidate_links,
+        ),
+        (
+            "log_plan_candidate_frames",
+            "Spilled log frames that a clean-up could delete, by the last plan of each tenant, added up",
+            report.candidate_frames,
+        ),
+        (
+            "log_plan_candidate_bytes",
+            "Bytes of the frames that a clean-up could delete, by the last plan of each tenant, added up",
+            report.candidate_bytes,
+        ),
+        (
+            "log_plan_complete_tenants",
+            "Tenants whose last plan looked at every link below its start; the others were cut short by their budget and go on at the tenant's next turn",
+            report.complete,
+        ),
+        (
+            "log_plan_last_reads",
+            "Requests the last plan made",
+            report.last_reads,
+        ),
+    ] {
+        gauge_of(value).encode(encoder.encode_descriptor(name, help, None, MetricType::Gauge)?)?;
+    }
+    ConstGauge::new(report.last_took.as_secs_f64()).encode(encoder.encode_descriptor(
+        "log_plan_last_took_seconds",
+        "How long the last plan took",
+        None,
+        MetricType::Gauge,
+    )?)?;
+    let counter = ConstCounter::new(report.plans);
+    counter.encode(encoder.encode_descriptor(
+        "log_plans",
+        "Plans of the log clean-up made, since the node started",
+        None,
+        counter.metric_type(),
+    )?)?;
+    let counter = ConstCounter::new(0u64);
+    let mut family = encoder.encode_descriptor(
+        "log_plans_stopped",
+        "Plans of the log clean-up that stopped and listed nothing, since the node started, by reason; none carries a tenant, a position or a key",
+        None,
+        counter.metric_type(),
+    )?;
+    for (reason, count) in &report.stopped {
+        ConstCounter::new(*count).encode(family.encode_family(&[("reason", *reason)])?)?;
+    }
+    Ok(())
+}
+
 /// How backups are going: how long tenants have gone without one, the pass
 /// that makes them and how they fail. The tenants are counted of every
 /// tenant of the cluster, overdue or not, and named only as the worst are,
@@ -713,6 +780,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     }
     backups(encoder, node)?;
     shipping(encoder, node)?;
+    log_plan(encoder, node)?;
     let stalls = vellev_storage::shipper::stalls_taken();
     let mut family = encoder.encode_descriptor(
         "shipping_stalls",

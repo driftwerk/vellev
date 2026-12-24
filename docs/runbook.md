@@ -417,6 +417,50 @@ not delay; the seconds a real backup store adds to a commit were not
 measured here. Measure them with the lag metric when shipping is turned on,
 and state the recovery point of the cluster from that, not from this.
 
+### The plan of the log clean-up (DW-668, step 1)
+
+`VELLEV_BACKUP_LOG_PLAN_SECS` (off unless set) makes each node work out, for
+the tenants it serves, which shipped log links and spilled log frames a
+clean-up could delete, and report it. **It deletes nothing, writes nothing
+and takes no claim; it is not the clean-up, and there is no setting here that
+turns the clean-up on.** Needs shipping and a backup store, and a value of at
+least twice `VELLEV_BACKUP_EVERY_SECS`. The plan keeps the larger of it and
+the tenant's restore window. One tenant is planned every
+`VELLEV_BACKUP_LOG_PLAN_EVERY_SECS` (3600, at least 300), by rotation, its
+default partition and current incarnation only, and only while its shipping
+is `ok`.
+
+**It reads, so it costs requests to the backup store, and needs Kingsley's
+word before it is set on a node that ships in production.** A plan reads the
+newest link, about as many links as halving finds the floor in, the floor's
+chain and every frame it needs, then every log link below the start once (up
+to 8 MiB each; a checkpoint's link is read once for good). Its budget is 256
+MiB and 2,000 requests; one cut short goes on at the tenant's next turn, in
+memory only, so a restart begins again. Each node plans the tenants it
+serves, so N nodes read N times what one would.
+
+- `vellev_log_plan_candidate_links`, `_candidate_frames`, `_candidate_bytes`:
+  what the last plans of the tenants found, added up. They say what a
+  clean-up could free, never that anything was.
+- `vellev_log_plan_complete_tenants` against `vellev_log_plan_tenants`: how
+  many of those looked at every link below their start.
+- `vellev_log_plans_stopped_total{reason}`: plans that listed nothing, by
+  reason, which carries no tenant, position or key. The log line has them.
+  `backup_needs` means a kept backup lists a key the shipped timeline holds
+  (no record this release writes does), `unreadable` a link that is not one
+  of the timeline or a key under `links/` that no link is put under (look
+  at it), `no_verified_floor` no checkpoint within reach with its whole
+  history, `time_went_back` a link below the floor committed after it (the
+  database's clock went back across a restore).
+- The plan does not check that the floor's checkpoint files exist
+  (`files_checked` is false in the log): the store has no existence check
+  cheaper than reading a part. The clean-up, a later step, must settle it.
+- Not planned, and said so rather than guessed: a store that lists out of
+  order (local disk), the default partition's older incarnations, and
+  orphan frames of a shipper that lost a race.
+- Not guarded: that a backup pass is running on the node. The plan takes no
+  claim, so it can read beside one; it reads only.
+
 ## What a backup pass costs (DW-667)
 
 Measured on made-up data with `crates/vellev-storage/tests/backup_scale.rs`

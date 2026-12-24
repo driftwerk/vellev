@@ -13419,3 +13419,117 @@ async fn the_backups_of_every_tenant_copy_in_the_nodes_four_places() {
     }
     assert_eq!(store.most.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
+
+async fn contents(store: &Arc<Flaky>) -> Vec<(String, Bytes)> {
+    let mut all = Vec::new();
+    for listed in store.list("").await.unwrap() {
+        all.push((listed.key.clone(), store.get(&listed.key).await.unwrap()));
+    }
+    all.sort();
+    all
+}
+
+fn planning_node(cluster: &Cluster, backup: Arc<Flaky>, log_plan: Option<Duration>) -> Node {
+    cluster.node_from(Settings {
+        backups: Some(backup),
+        backups_scheduled: false,
+        shipping: true,
+        log_plan,
+        log_plan_every: Duration::from_secs(300),
+        clock: cluster.clock.clone(),
+        ..cluster.settings()
+    })
+}
+
+#[tokio::test]
+async fn the_log_plan_is_off_unless_set() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let node = planning_node(&cluster, backup.clone(), None);
+    written_acme(&node).await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let before = contents(&backup).await;
+    node.log_plan_up();
+    assert!(!node.log_plan_started(), "no task is started");
+    assert!(!node.log_plan_on());
+    assert!(!node.log_plan_next().await.unwrap(), "nothing is planned");
+    assert_eq!(node.log_plan_report().plans, 0);
+    assert_eq!(contents(&backup).await, before);
+}
+
+#[tokio::test]
+async fn settings_refuse_a_log_plan_that_cannot_work() {
+    let base = || Settings {
+        shipping: true,
+        backups: Some(Flaky::new() as Arc<dyn Blobs>),
+        ..Settings::new(NodeId::generate("node"))
+    };
+    let day = base().backup_every;
+    let ok = Settings {
+        log_plan: Some(day * 2),
+        ..base()
+    };
+    assert!(ok.check().is_ok(), "{:?}", ok.check().err());
+    for (why, settings) in [
+        (
+            "shipping off",
+            Settings {
+                shipping: false,
+                ..ok.clone()
+            },
+        ),
+        (
+            "no backup store",
+            Settings {
+                backups: None,
+                ..ok.clone()
+            },
+        ),
+        (
+            "below twice the time between backups",
+            Settings {
+                log_plan: Some(day),
+                ..ok.clone()
+            },
+        ),
+        (
+            "planned too often",
+            Settings {
+                log_plan_every: Duration::from_secs(299),
+                ..ok.clone()
+            },
+        ),
+    ] {
+        assert!(settings.check().is_err(), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_log_plan_reports_and_writes_and_claims_nothing() {
+    let cluster = Cluster::new();
+    let backup = Flaky::new();
+    let day = Settings::new(NodeId::generate("node")).backup_every;
+    let node = planning_node(&cluster, backup.clone(), Some(day * 2));
+    written_acme(&node).await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    let before = contents(&backup).await;
+    let shipping = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    assert!(node.log_plan_on());
+    assert!(node.log_plan_next().await.unwrap(), "a tenant was planned");
+    let report = node.log_plan_report();
+    assert_eq!(report.plans, 1, "{report:?}");
+    // A single checkpoint, no older than the window: nothing to find.
+    assert_eq!(report.stopped["nothing_old_enough"], 1, "{report:?}");
+    assert_eq!(report.candidate_links, 0);
+    assert_eq!(contents(&backup).await, before, "nothing was written");
+    assert_eq!(
+        cluster.coordinator.shipping(&acme_key()).await.unwrap(),
+        shipping,
+        "the coordinator's run is as it was"
+    );
+    // No claim was taken: a node may take the backup claim at once.
+    let other = planning_node(&cluster, backup.clone(), None);
+    other.back_up(&tenant("acme")).await.expect("not claimed");
+}
