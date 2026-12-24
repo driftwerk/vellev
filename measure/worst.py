@@ -81,7 +81,7 @@ fills = []
 for c in range(CHUNKS):
     tenant(f"fill{c}", {"provider": "none", "model": "client", "dimensions": 768})
     fills.append(changes(row(n, POOL[n % 500]) for n in range(4000)))
-tenant("big", {"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536})
+tenant("big", {"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536, "properties": ["body"]})
 large = [json.dumps({"body": text(940)}) for _ in range(500)]
 
 threading.Thread(target=sample, daemon=True).start()
@@ -100,7 +100,7 @@ while True:
         break
     status, said = result[0]
     print(f"{count} rows, {len(body)} bytes: {status} {said[:200]!r}", flush=True)
-    assert status == 413 and count > 20000, "the large write was not let as far as its vectors"
+    assert status == 413 and count > 20000, f"the large write ended {status} without asking for a vector"
     count -= 500
 print(f"large write: {count} rows, {len(body) / 2**20:.1f} MiB body, waiting for its vectors", flush=True)
 
