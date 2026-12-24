@@ -12,7 +12,7 @@ use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,10 @@ pub struct Account {
     counts: [Count; COUNTS],
     /// What other threads are making for it, not yet in hand.
     pending: AtomicIsize,
+    /// Held while a buffer moves between `pending` and the counts, and while
+    /// both are looked at, so that no look sees it in neither: across those
+    /// few atomics only, never a read, a wait or an allocation.
+    moves: Mutex<()>,
 }
 
 thread_local! {
@@ -54,6 +58,7 @@ impl Account {
         Arc::new(Self {
             counts: std::array::from_fn(|_| Count::default()),
             pending: AtomicIsize::new(0),
+            moves: Mutex::new(()),
         })
     }
 
@@ -65,10 +70,23 @@ impl Account {
     }
 
     /// The bytes another thread is filling a buffer with for this account,
-    /// not yet part of [`Self::held`]: no more than the rule of what it
-    /// holds has any use for.
+    /// not yet part of [`Self::held`]. Read beside it, use
+    /// [`Self::covered`].
     pub fn pending(&self) -> isize {
         self.pending.load(Ordering::Relaxed)
+    }
+
+    /// What is booked and what is pending, as of one moment between the moves
+    /// from one to the other: a buffer is in one of them, or for a moment in
+    /// both.
+    pub fn covered(&self) -> (isize, isize) {
+        let _moves = self.moving();
+        (self.held(), self.pending())
+    }
+
+    fn moving(&self) -> std::sync::MutexGuard<'_, ()> {
+        // It guards no data, so a panic under it leaves nothing half made.
+        self.moves.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Run `f` with this thread working for the account.
@@ -142,16 +160,71 @@ pub(crate) fn given(bytes: usize) -> usize {
 }
 
 /// Bytes pending on the account this thread works for, while this is held.
-pub(crate) struct Pending(Option<Arc<Account>>, isize);
+#[doc(hidden)]
+pub struct Pending(Option<Arc<Account>>, isize);
 
 impl Pending {
     /// Of a buffer of `bytes`, at the size it is given out.
-    pub(crate) fn of(bytes: usize) -> Self {
+    #[must_use]
+    pub fn of(bytes: usize) -> Self {
+        #[cfg(test)]
+        if bytes > 0 {
+            MARKED.set(MARKED.get() + 1);
+        }
         let pending = Self(current(), given(bytes) as isize);
         if let Some(account) = &pending.0 {
             account.pending.fetch_add(pending.1, Ordering::Relaxed);
         }
         pending
+    }
+
+    /// The buffer is here, `bytes` of it: booked, and pending no longer.
+    pub(crate) fn arrived(mut self, bytes: usize) {
+        // Nothing was pending of a piece whose size no one knew: there is no
+        // move to make whole.
+        let Some(account) = (self.1 != 0).then(|| self.0.take()).flatten() else {
+            note(given(bytes) as isize);
+            return;
+        };
+        let _moves = account.moving();
+        note(given(bytes) as isize);
+        between_the_two();
+        account.pending.fetch_sub(self.1, Ordering::Relaxed);
+    }
+
+    /// A buffer of `bytes` is about to be let go: off the books, and pending
+    /// until what is given back goes, so as to be neither counted once freed
+    /// nor missed while still there.
+    #[must_use]
+    pub(crate) fn going(bytes: usize) -> Self {
+        let going = Self(current(), given(bytes) as isize);
+        if let Some(account) = &going.0 {
+            let _moves = account.moving();
+            account.pending.fetch_add(going.1, Ordering::Relaxed);
+            between_the_two();
+            note(-going.1);
+        }
+        going
+    }
+}
+
+/// For a test to look between the two halves of a buffer's move.
+#[cfg(not(test))]
+fn between_the_two() {}
+
+#[cfg(test)]
+thread_local! {
+    static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// The buffers this thread marked pending, and the moves it made.
+    pub(crate) static MARKED: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static MOVED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn between_the_two() {
+    MOVED.set(MOVED.get() + 1);
+    if let Some(look) = BETWEEN.take() {
+        look();
     }
 }
 
@@ -626,22 +699,29 @@ impl Loads {
         account.of(load)
     }
 
-    /// What the loads under way hold, each at [`FLOOR`] and what is booked
-    /// to it. None where the process's allocator books nothing.
+    /// What the loads under way hold, each at [`FLOOR`], what is booked to it
+    /// and what other threads are filling buffers with for it from a local
+    /// file. Such a buffer counts from when it is asked for, before the other
+    /// thread has made it: while a file read whole waits for that thread, it
+    /// is reported at up to twice what is held of it. A piece of a stream is
+    /// counted only once it is here. None where the process's allocator books
+    /// nothing.
     pub fn loading(&self) -> Option<u64> {
-        if !counting() {
-            return None;
-        }
+        counting().then(|| self.sum())
+    }
+
+    fn sum(&self) -> u64 {
         let mut accounts = self.accounts.lock().expect("accounts lock");
         let mut loading = 0;
         accounts.retain(|account| {
             let Some(account) = account.upgrade() else {
                 return false;
             };
-            loading += FLOOR + u64::try_from(account.held()).unwrap_or(0);
+            let (held, pending) = account.covered();
+            loading += FLOOR + u64::try_from(held + pending).unwrap_or(0);
             true
         });
-        Some(loading)
+        loading
     }
 }
 
@@ -658,9 +738,69 @@ fn counting() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{given, start_keeper, Account, Keeper, Threads, FLUSHED, KEEPER_RETRIED_AFTER};
+    use super::{
+        given, start_keeper, Account, Keeper, Loads, Pending, Threads, BETWEEN, FLOOR, FLUSHED,
+        KEEPER_RETRIED_AFTER,
+    };
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A look taken while a buffer is on its way, in either direction, by an
+    /// account or through what the node reports, waits for the move to end:
+    /// it never sees the buffer in neither count.
+    #[test]
+    fn a_buffer_on_its_way_is_never_seen_in_neither() {
+        const BYTES: usize = 1 << 20;
+        for (going, reported) in [(false, false), (true, false), (false, true), (true, true)] {
+            let loads = std::sync::Arc::new(Loads::default());
+            let told = std::sync::Arc::new(std::sync::Mutex::new(None));
+            loads.watch({
+                let told = told.clone();
+                move |account| *told.lock().unwrap() = Some(account)
+            });
+            let load = loads.of(|| async {});
+            let account = told.lock().unwrap().take().unwrap();
+            let (saw, seen) = std::sync::mpsc::channel();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(seen));
+            let look = {
+                let (seen, looked, loads) = (seen.clone(), account.clone(), loads.clone());
+                move || {
+                    std::thread::spawn(move || {
+                        let counted = if reported {
+                            (loads.sum() - FLOOR) as isize
+                        } else {
+                            let (held, pending) = looked.covered();
+                            held + pending
+                        };
+                        saw.send(counted).unwrap();
+                    });
+                    let wait = std::time::Duration::from_millis(200);
+                    let early = seen.lock().unwrap().recv_timeout(wait);
+                    assert!(early.is_err(), "looked in the middle of a move: {early:?}");
+                }
+            };
+            // The buffer stays the load's until the look is in.
+            let held = account.during(|| {
+                let filled = Pending::of(BYTES);
+                if going {
+                    filled.arrived(BYTES);
+                    BETWEEN.set(Some(Box::new(look)));
+                    Some(Pending::going(BYTES))
+                } else {
+                    BETWEEN.set(Some(Box::new(look)));
+                    filled.arrived(BYTES);
+                    None
+                }
+            });
+            let wait = std::time::Duration::from_secs(10);
+            let counted = seen.lock().unwrap().recv_timeout(wait).unwrap();
+            assert!(
+                counted >= BYTES as isize,
+                "{counted} counted, going {going}"
+            );
+            drop((held, load));
+        }
+    }
 
     /// However many loads run parallel work at once, the threads they run on
     /// are those of as many pools as there are slots, and no more.
