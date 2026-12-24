@@ -147,7 +147,6 @@ impl Blobs for Watch {
 }
 
 struct Run {
-    cluster: Cluster,
     backup: Arc<dyn Blobs>,
     timeline: Timeline,
     newest: LogPosition,
@@ -218,7 +217,6 @@ async fn history(commits: u64, every: u64) -> Run {
         newest,
         now: cluster.clock.now() + chrono::Duration::hours(1),
         backup,
-        cluster,
     }
 }
 
@@ -974,7 +972,6 @@ async fn the_link_a_gap_is_declared_after_is_not_a_candidate() {
 
     let newest = lost.committed().await.log_position;
     let run = Run {
-        cluster: lost,
         backup,
         timeline,
         newest,
