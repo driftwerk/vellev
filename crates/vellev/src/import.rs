@@ -2095,11 +2095,6 @@ impl<'a> Copying<'a> {
                 collection,
                 properties,
                 ..
-            }
-            | Change::Upsert {
-                collection,
-                properties,
-                ..
             } if collection == ledger => Some(properties),
             _ => None,
         });
