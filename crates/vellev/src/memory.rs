@@ -52,13 +52,27 @@ pub struct Memory {
 /// A climb since the last stop, as a share of the limit, that has the line act
 /// again without waiting.
 const HARD_LINE_RISE: u64 = 2;
+/// How far below the line, in percent of the limit, writes are refused.
+const WRITES_UNDER: u8 = 10;
 /// How often the node looks at its memory.
 const HARD_LINE_LOOKS_EVERY: Duration = Duration::from_secs(1);
 /// How long after a stop before the next: jemalloc's default decay, in which
 /// what was freed leaves the anonymous memory.
 const HARD_LINE_SETTLES_FOR: Duration = Duration::from_secs(10);
 
+/// The share of the cgroup's limit that unflushed rows may take, unless set:
+/// a flush needs up to twice as much again while it builds, and the node's
+/// own code and a local model take much of the rest.
+const UNFLUSHED_SHARE: u64 = 8;
+
 impl MemoryFiles {
+    /// The unflushed rows a node holds at most where nobody said: none where
+    /// the cgroup has no limit of its own.
+    pub fn unflushed_bytes(&self) -> Option<usize> {
+        let max = self.read().max?;
+        Some(usize::try_from(max / UNFLUSHED_SHARE).unwrap_or(usize::MAX))
+    }
+
     /// The hard line on anonymous memory at `percent` of the cgroup's limit:
     /// none at 0, or where the cgroup has no limit of its own.
     pub fn hard_line(self, percent: u8) -> Option<HardLine> {
@@ -67,6 +81,8 @@ impl MemoryFiles {
         let at = share(u64::from(percent));
         Some(HardLine {
             at,
+            merges_under: at,
+            writes_at: share(u64::from(percent.saturating_sub(WRITES_UNDER))),
             rise: share(HARD_LINE_RISE),
             every: HARD_LINE_LOOKS_EVERY,
             settle: HARD_LINE_SETTLES_FOR,

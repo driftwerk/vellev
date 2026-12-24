@@ -12,7 +12,7 @@ use vellev_index::filter::Predicate;
 use crate::catalog::Catalog;
 use crate::format::{CollectionId, Op, LEFT_OUT_FORMAT, UNSTORED_FORMAT};
 use crate::mutation::{Condition, Mutation, Outcome, DELETED_AT_MOST};
-use crate::state::{Live, State};
+use crate::state::{object_bytes, Live, State};
 use crate::{Capped, Over, Result, StorageError};
 
 type RowKey = (CollectionId, ObjectId);
@@ -148,6 +148,47 @@ impl<'a> Draft<'a> {
         self.pending.texts.extend(texts);
         self.pending.row_texts.extend(row_texts);
         Ok(outcomes)
+    }
+
+    /// About how many bytes the rows the ops write take in memory until
+    /// they are flushed, a code for each vector among them.
+    pub(crate) fn held_bytes(&self) -> usize {
+        // As they were before the batch, and then as it declares them: a
+        // collection dropped later in it still holds the rows written first.
+        let mut dimensions: HashMap<CollectionId, usize> = HashMap::new();
+        let before = self.state.catalog();
+        // Rows still waiting for a vector, by collection, and what each is
+        // counted as taking for it.
+        let mut waiting: HashMap<CollectionId, usize> = HashMap::new();
+        let mut total = 0;
+        for op in &self.pending.ops {
+            match op {
+                Op::CreateCollection { id, schema } => {
+                    dimensions.insert(*id, schema.embedding.dimensions as usize);
+                }
+                Op::Upsert { collection, object } => {
+                    let declared = dimensions.get(collection).copied().unwrap_or_else(|| {
+                        before
+                            .schema(*collection)
+                            .map_or(0, |schema| schema.embedding.dimensions as usize)
+                    });
+                    // One still to be given its vector is held with it.
+                    let (dimensions, unmade) = match &object.vector {
+                        Some(vector) => (vector.len(), 0),
+                        None => (declared, declared * 4),
+                    };
+                    *waiting.entry(*collection).or_default() +=
+                        unmade + if unmade > 0 { dimensions / 4 } else { 0 };
+                    total += object_bytes(object) + unmade + dimensions / 4;
+                }
+                // Dropped, they are never given one.
+                Op::DropCollection { collection } => {
+                    total -= waiting.remove(collection).unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+        total
     }
 
     /// The ops to log, and the objects they leave still to be given a

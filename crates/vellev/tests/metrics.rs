@@ -324,6 +324,17 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
     };
     assert_eq!(value("vellev_flush_failures_total"), Some(0.0), "{text}");
     assert_eq!(value("vellev_writes_backlogged_total"), Some(0.0), "{text}");
+    // What shows a node refusing at capacity (DW-1052): there before the
+    // first refusal, so that an alert on its rise has where to rise from.
+    assert_eq!(
+        value("vellev_writes_held_for_memory_total"),
+        Some(0.0),
+        "{text}"
+    );
+    assert!(
+        text.contains("Writes refused as the node had no memory for them"),
+        "{text}"
+    );
     assert_eq!(
         value("vellev_merge_turns_let_go_total"),
         Some(0.0),

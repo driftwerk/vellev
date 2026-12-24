@@ -166,6 +166,8 @@ pub fn node_on(
         flush_rows: NOTES as usize,
         tenant_idle: Duration::from_secs(60 * 60),
         hard_line: Some(HardLine {
+            writes_at: u64::MAX,
+            merges_under: u64::MAX,
             at: AT,
             rise: 500,
             every: Duration::from_secs(1),
