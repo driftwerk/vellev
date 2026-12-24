@@ -29,6 +29,11 @@ pub struct Plan {
     pub settle_within: Duration,
     /// Only each engine's default point, for the pull-request gate (§8).
     pub defaults_only: bool,
+    /// Time only the default and the first knob to reach each recall
+    /// target (`knobs_to_time`), after one recall pass of the rest.
+    pub matched_only: bool,
+    /// Record the engine's directories once settled and once measured.
+    pub disk_report: bool,
     /// Concurrent queries in a burst (§4), and bursts of each size.
     pub burst_sizes: Vec<usize>,
     pub bursts: usize,
@@ -97,6 +102,10 @@ pub struct Phases {
     pub warmup_refused: u64,
     pub measure_seconds: f64,
     pub rows_per_second_loading: f64,
+    /// `--disk-report`: what the engine's directories held once settled
+    /// and once measured (`sample::directories`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<serde_json::Value>,
 }
 
 /// One query asked and timed: its answer and milliseconds, or `None` if
@@ -213,6 +222,32 @@ async fn pass(
     Ok((answers, took, refused))
 }
 
+/// The knobs to time for one case under `--matched-only`, from the recall
+/// of each knob of `grid` (the engine's default first): the default, and
+/// for each target the first knob after it, in the grid's order, whose
+/// recall reaches the target. The matched point is the lowest p99 at or
+/// above the target; the first knob to reach it does the least work, and
+/// stands in for it without timing the rest.
+pub fn knobs_to_time(grid: &[Knob], recalls: &[Recall]) -> Vec<Knob> {
+    assert_eq!(grid.len(), recalls.len(), "a recall for every knob");
+    let Some(&default) = grid.first() else {
+        return Vec::new();
+    };
+    let mut knobs = vec![default];
+    for target in crate::report::TARGETS {
+        let first = grid
+            .iter()
+            .zip(recalls)
+            .skip(1)
+            .find(|(_, recall)| recall.at_or_above(target))
+            .map(|(knob, _)| *knob);
+        if let Some(knob) = first.filter(|knob| !knobs.contains(knob)) {
+            knobs.push(knob);
+        }
+    }
+    knobs
+}
+
 /// Every knob point of the plan, under every case, at every limit.
 pub async fn measure(
     engine: &dyn Engine,
@@ -222,69 +257,134 @@ pub async fn measure(
 ) -> Result<Vec<Measured>> {
     let mut measured = Vec::new();
     for &limit in &plan.limits {
-        for knob in points(engine, limit, plan.defaults_only) {
+        let grid = points(engine, limit, plan.defaults_only);
+        let timed: Vec<(Case, Vec<Knob>)> = if plan.matched_only {
+            // One pass of every knob for its recall; only the knobs that
+            // stand for a match are then timed.
+            let mut recalls: Vec<Vec<Recall>> = vec![Vec::new(); plan.cases.len()];
+            for &knob in &grid {
+                engine.set(knob).await?;
+                for (at, &case) in plan.cases.iter().enumerate() {
+                    let started = Instant::now();
+                    let (answers, _, _) = pass(engine, queries, case, limit, knob).await?;
+                    let found = recall_of(limit, queries, &answers, truth, case)?.0;
+                    eprintln!(
+                        "{} limit {limit} {} {}: recall {:.4} (recall pass, {:.0} s)",
+                        engine.name(),
+                        case.name(),
+                        knob.label(),
+                        found.share(),
+                        started.elapsed().as_secs_f64(),
+                    );
+                    recalls[at].push(found);
+                }
+            }
+            plan.cases
+                .iter()
+                .zip(&recalls)
+                .map(|(&case, recall)| (case, knobs_to_time(&grid, recall)))
+                .collect()
+        } else {
+            plan.cases
+                .iter()
+                .map(|&case| (case, grid.clone()))
+                .collect()
+        };
+        for &knob in &grid {
+            let cases: Vec<Case> = timed
+                .iter()
+                .filter(|(_, knobs)| knobs.contains(&knob))
+                .map(|(case, _)| *case)
+                .collect();
+            if cases.is_empty() {
+                continue;
+            }
             engine.set(knob).await?;
-            for &case in &plan.cases {
-                let started = Instant::now();
-                let (mut p50s, mut p99s) = (Vec::new(), Vec::new());
-                let (mut recall, mut same) = (Recall::default(), Recall::default());
-                let mut refused = 0;
-                for rep in 0..plan.reps {
-                    let (answers, took, turned) = pass(engine, queries, case, limit, knob).await?;
-                    refused += turned;
-                    if rep == 0 {
-                        for (query, ids) in queries.iter().zip(&answers) {
-                            let truth = truth.of(query.id, case)?;
-                            recall = recall + found_at(limit, ids, truth);
-                            same = same
-                                + Recall {
-                                    found: u64::from(crate::measure::same_top_1(ids, truth)),
-                                    of: 1,
-                                };
-                        }
-                    }
-                    let (p50, p99) = quantiles(&took, &knob.label())?;
-                    p50s.push(p50);
-                    p99s.push(p99);
-                }
-                let mut bursts = Vec::new();
-                if limit == 10 {
-                    for &size in &plan.burst_sizes {
-                        bursts.push(
-                            burst(engine, queries, case, knob, size, plan.bursts, plan.reps)
-                                .await?,
-                        );
-                    }
-                }
-                let point = Measured {
-                    limit,
-                    case,
-                    knob,
-                    label: knob.label(),
-                    recall,
-                    recall_share: recall.share(),
-                    same_top_1: same,
-                    p50_ms: Repeated::of(&p50s),
-                    p99_ms: Repeated::of(&p99s),
-                    bursts,
-                    refused,
-                };
-                eprintln!(
-                    "{} limit {limit} {} {}: recall {:.4} top-1 {:.3} p50 {:.2} ms p99 {:.2} ms ({:.0} s)",
-                    engine.name(),
-                    case.name(),
-                    point.label,
-                    point.recall_share,
-                    same.share(),
-                    point.p50_ms.median,
-                    point.p99_ms.median,
-                    started.elapsed().as_secs_f64(),
-                );
-                measured.push(point);
+            for case in cases {
+                measured.push(time_point(engine, queries, truth, plan, limit, case, knob).await?);
             }
         }
     }
     Ok(measured)
+}
+
+/// The recall, and the top-1 agreement, of `answers` to `queries`.
+fn recall_of(
+    limit: usize,
+    queries: &[Query],
+    answers: &[Vec<u64>],
+    truth: &Truth,
+    case: Case,
+) -> Result<(Recall, Recall)> {
+    let (mut recall, mut same) = (Recall::default(), Recall::default());
+    for (query, ids) in queries.iter().zip(answers) {
+        let truth = truth.of(query.id, case)?;
+        recall = recall + found_at(limit, ids, truth);
+        same = same
+            + Recall {
+                found: u64::from(crate::measure::same_top_1(ids, truth)),
+                of: 1,
+            };
+    }
+    Ok((recall, same))
+}
+
+/// One knob point under one case at one limit, with its repetitions and,
+/// at limit 10, its bursts. The engine is already at `knob`.
+async fn time_point(
+    engine: &dyn Engine,
+    queries: &[Query],
+    truth: &Truth,
+    plan: &Plan,
+    limit: usize,
+    case: Case,
+    knob: Knob,
+) -> Result<Measured> {
+    let started = Instant::now();
+    let (mut p50s, mut p99s) = (Vec::new(), Vec::new());
+    let (mut recall, mut same) = (Recall::default(), Recall::default());
+    let mut refused = 0;
+    for rep in 0..plan.reps {
+        let (answers, took, turned) = pass(engine, queries, case, limit, knob).await?;
+        refused += turned;
+        if rep == 0 {
+            (recall, same) = recall_of(limit, queries, &answers, truth, case)?;
+        }
+        let (p50, p99) = quantiles(&took, &knob.label())?;
+        p50s.push(p50);
+        p99s.push(p99);
+    }
+    let mut bursts = Vec::new();
+    if limit == 10 {
+        for &size in &plan.burst_sizes {
+            bursts.push(burst(engine, queries, case, knob, size, plan.bursts, plan.reps).await?);
+        }
+    }
+    let point = Measured {
+        limit,
+        case,
+        knob,
+        label: knob.label(),
+        recall,
+        recall_share: recall.share(),
+        same_top_1: same,
+        p50_ms: Repeated::of(&p50s),
+        p99_ms: Repeated::of(&p99s),
+        bursts,
+        refused,
+    };
+    eprintln!(
+        "{} limit {limit} {} {}: recall {:.4} top-1 {:.3} p50 {:.2} ms p99 {:.2} ms ({:.0} s)",
+        engine.name(),
+        case.name(),
+        point.label,
+        point.recall_share,
+        same.share(),
+        point.p50_ms.median,
+        point.p99_ms.median,
+        started.elapsed().as_secs_f64(),
+    );
+    Ok(point)
 }
 
 /// The fixed cost of a query (§4 beside the latencies): each measured
@@ -535,4 +635,80 @@ pub struct Opened {
     pub state: String,
     pub ready_seconds: Repeated,
     pub first_query_ms: Repeated,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recall(share: f64) -> Recall {
+        Recall {
+            found: (share * 1000.0).round() as u64,
+            of: 1000,
+        }
+    }
+
+    fn grid() -> Vec<Knob> {
+        vec![
+            Knob::VellevDefault,
+            Knob::Oversample(1),
+            Knob::Oversample(2),
+            Knob::Oversample(4),
+            Knob::Oversample(8),
+        ]
+    }
+
+    #[test]
+    fn the_default_is_timed_and_so_is_the_first_knob_to_reach_each_target() {
+        let recalls = [0.80, 0.90, 0.96, 0.97, 0.995].map(recall);
+        assert_eq!(
+            knobs_to_time(&grid(), &recalls),
+            vec![
+                Knob::VellevDefault,
+                Knob::Oversample(2),
+                Knob::Oversample(8)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_knob_that_reaches_both_targets_is_timed_once() {
+        let recalls = [0.80, 0.90, 0.995, 0.996, 0.997].map(recall);
+        assert_eq!(
+            knobs_to_time(&grid(), &recalls),
+            vec![Knob::VellevDefault, Knob::Oversample(2)]
+        );
+    }
+
+    #[test]
+    fn a_target_nothing_reaches_adds_nothing() {
+        let recalls = [0.50, 0.60, 0.70, 0.80, 0.90].map(recall);
+        assert_eq!(knobs_to_time(&grid(), &recalls), vec![Knob::VellevDefault]);
+        let recalls = [0.50, 0.60, 0.96, 0.97, 0.98].map(recall);
+        assert_eq!(
+            knobs_to_time(&grid(), &recalls),
+            vec![Knob::VellevDefault, Knob::Oversample(2)]
+        );
+    }
+
+    #[test]
+    fn the_default_reaching_a_target_does_not_stop_the_first_other_knob_being_timed() {
+        // Weaviate's dynamic ef need not be the cheapest to reach a target.
+        let recalls = [0.96, 0.90, 0.96, 0.995, 0.996].map(recall);
+        assert_eq!(
+            knobs_to_time(&grid(), &recalls),
+            vec![
+                Knob::VellevDefault,
+                Knob::Oversample(2),
+                Knob::Oversample(4)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_grid_times_nothing_and_a_short_recall_list_is_refused() {
+        assert!(knobs_to_time(&[], &[]).is_empty());
+        let result = std::panic::catch_unwind(|| knobs_to_time(&grid(), &[recall(0.5)]));
+        assert!(result.is_err());
+    }
 }

@@ -59,6 +59,110 @@ pub fn disk_used(path: &Path) -> Result<u64> {
         .ok_or_else(|| eyre!("df: {text}"))
 }
 
+/// What lies under a directory: bytes (allocated, as `du` counts them),
+/// files, and the largest few.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Tree {
+    pub bytes: u64,
+    pub files: u64,
+    /// Path under the directory and bytes, largest first.
+    pub largest: Vec<(String, u64)>,
+}
+
+/// Walk `dir`: every file's allocated bytes, the count, and the `top`
+/// largest. A file that cannot be read fails the walk, so a figure is
+/// never a partial one.
+pub fn tree(dir: &Path, top: usize) -> Result<Tree> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found = Tree::default();
+    let mut files: Vec<(String, u64)> = Vec::new();
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(next) = open.pop() {
+        for entry in std::fs::read_dir(&next).wrap_err_with(|| next.display().to_string())? {
+            let entry = entry.wrap_err_with(|| next.display().to_string())?;
+            let meta = entry
+                .path()
+                .symlink_metadata()
+                .wrap_err_with(|| entry.path().display().to_string())?;
+            if meta.is_dir() {
+                open.push(entry.path());
+            } else if meta.is_file() {
+                let bytes = meta.blocks() * 512;
+                found.bytes += bytes;
+                found.files += 1;
+                let name = entry
+                    .path()
+                    .strip_prefix(dir)
+                    .expect("below dir")
+                    .display()
+                    .to_string();
+                files.push((name, bytes));
+            }
+        }
+    }
+    files.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    files.truncate(top);
+    found.largest = files;
+    Ok(found)
+}
+
+/// `du` of `dir` in allocated bytes, as root when it is not readable
+/// as this user (Postgres keeps its files to itself).
+pub fn du(dir: &Path) -> Result<u64> {
+    let run = |sudo: bool| {
+        let mut command = std::process::Command::new(if sudo { "sudo" } else { "du" });
+        if sudo {
+            command.args(["-n", "du"]);
+        }
+        command.args(["-s", "-B1"]).arg(dir).output()
+    };
+    for sudo in [false, true] {
+        let output = run(sudo).wrap_err("du")?;
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            return text
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| eyre!("du: {text}"));
+        }
+    }
+    Err(eyre!(
+        "du of {} failed, with and without sudo",
+        dir.display()
+    ))
+}
+
+/// What the engine's directories hold now (DW-638): per directory under
+/// `data`, `du`'s bytes and, where this user can read it, the walk of it
+/// (files and the largest twelve). A directory that cannot be measured
+/// says why, in place of its figures.
+pub fn directories(data: &Path) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for name in ["store", "cache", "postgres"] {
+        let dir = data.join(name);
+        let mut one = serde_json::Map::new();
+        match du(&dir) {
+            Ok(bytes) => {
+                one.insert("du_bytes".into(), bytes.into());
+            }
+            Err(error) => {
+                one.insert("du_error".into(), format!("{error:#}").into());
+            }
+        }
+        match tree(&dir, 12) {
+            Ok(tree) => {
+                one.insert("walk".into(), serde_json::json!(tree));
+            }
+            Err(error) => {
+                one.insert("walk_error".into(), format!("{error:#}").into());
+            }
+        }
+        out.insert(name.into(), one.into());
+    }
+    out.into()
+}
+
 /// Read the containers' cgroups and the disk once.
 pub fn read(cgroups: &[PathBuf], disk: &Path) -> Result<Reading> {
     let mut reading = Reading {
@@ -82,6 +186,7 @@ pub fn read(cgroups: &[PathBuf], disk: &Path) -> Result<Reading> {
 /// Samples taken every second, each counted towards the phase the run is
 /// in when it is taken.
 pub struct Sampler {
+    disk: PathBuf,
     phase: Arc<Mutex<String>>,
     phases: Arc<Mutex<BTreeMap<String, PhaseMemory>>>,
     last: Arc<Mutex<Reading>>,
@@ -110,6 +215,7 @@ impl Sampler {
         let phase = Arc::new(Mutex::new(phase.to_string()));
         let phases: Arc<Mutex<BTreeMap<String, PhaseMemory>>> = Arc::default();
         let last: Arc<Mutex<Reading>> = Arc::default();
+        let kept = disk.clone();
         let task = {
             let (phase, phases, last) = (phase.clone(), phases.clone(), last.clone());
             tokio::spawn(async move {
@@ -159,11 +265,17 @@ impl Sampler {
             })
         };
         Sampler {
+            disk: kept,
             phase,
             phases,
             last,
             task,
         }
+    }
+
+    /// Where the engine's directories are.
+    pub fn disk(&self) -> &Path {
+        &self.disk
     }
 
     pub fn phase(&self, name: &str) {
@@ -190,5 +302,60 @@ mod tests {
         let stat = "anon_thp 5\nanon 1024\nfile_mapped 7\nfile 2048\nkernel 9\n";
         assert_eq!(memory_stat(stat).unwrap(), (1024, 2048));
         assert!(memory_stat("anon_thp 5\nfile 2\n").is_err());
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sample-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_tree_counts_every_file_below_it_and_names_the_largest() {
+        let dir = scratch("tree");
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("small"), vec![1u8; 10]).unwrap();
+        std::fs::write(dir.join("a/mid"), vec![1u8; 5000]).unwrap();
+        std::fs::write(dir.join("a/b/big"), vec![1u8; 20000]).unwrap();
+        let found = tree(&dir, 2).unwrap();
+        assert_eq!(found.files, 3);
+        assert_eq!(found.largest.len(), 2);
+        assert_eq!(found.largest[0].0, "a/b/big");
+        assert_eq!(found.largest[1].0, "a/mid");
+        // Allocated bytes: at least the written bytes, in whole blocks.
+        assert!(found.largest[0].1 >= 20000 && found.largest[0].1 < 20000 + 8192);
+        assert!(found.bytes >= 25010);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_tree_is_nothing_and_a_missing_one_is_an_error() {
+        let dir = scratch("empty");
+        assert_eq!(tree(&dir, 5).unwrap(), Tree::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(tree(&dir, 5).is_err());
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_fails_the_walk_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("denied");
+        std::fs::create_dir_all(dir.join("closed")).unwrap();
+        std::fs::write(dir.join("closed/file"), b"x").unwrap();
+        std::fs::set_permissions(dir.join("closed"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let result = tree(&dir, 5);
+        std::fs::set_permissions(dir.join("closed"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Running as root reads it all: the rule is for a user who cannot.
+        if !std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| o.stdout == b"0\n")
+            .unwrap_or(false)
+        {
+            assert!(result.is_err());
+        }
     }
 }

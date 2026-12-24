@@ -95,6 +95,17 @@ struct Args {
     /// Bursts of each size.
     #[arg(long, default_value_t = 50)]
     bursts: usize,
+    /// Time only what a match needs (DW-638, for a size where every knob
+    /// at every repetition takes hours): one recall pass of every knob,
+    /// then repetitions and bursts for the default and the first knob to
+    /// reach each target only. The matched table reads the same list.
+    #[arg(long)]
+    matched_only: bool,
+    /// Record what each of the engine's directories (store, cache,
+    /// postgres) holds once settled and once measured: bytes, files and
+    /// the largest, in results.json under the engine's settings.
+    #[arg(long)]
+    disk_report: bool,
     /// Measure only the first N queries (a smoke run); all by default.
     #[arg(long)]
     queries: Option<usize>,
@@ -206,6 +217,10 @@ async fn measured(
         engine.name()
     );
     let settled = engine.layout().await?;
+    let mut disk = serde_json::Map::new();
+    if plan.disk_report {
+        disk.insert("after_settle".into(), directories(sampler.disk()).await?);
+    }
     sampler.phase("warmup");
     let (warmup_seconds, warmup_refused) = run::warm(engine.as_ref(), warmup).await?;
     sampler.phase("measure");
@@ -218,6 +233,9 @@ async fn measured(
         floor.p50_ms.median,
         floor.p99_ms.median
     );
+    if plan.disk_report {
+        disk.insert("after_measure".into(), directories(sampler.disk()).await?);
+    }
     Ok((
         Phases {
             load_seconds,
@@ -226,11 +244,20 @@ async fn measured(
             warmup_refused,
             measure_seconds: started.elapsed().as_secs_f64(),
             rows_per_second_loading: plan.rows as f64 / load_seconds,
+            disk: plan.disk_report.then_some(Value::Object(disk)),
         },
         measured,
         floor,
         settled,
     ))
+}
+
+/// What the engine's directories hold (`--disk-report`), logged too.
+async fn directories(data: &std::path::Path) -> Result<Value> {
+    let data = data.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || sample::directories(&data)).await?;
+    eprintln!("disk report: {found}");
+    Ok(found)
 }
 
 /// The engine's anonymous memory at rest: read once settled, warmed and
@@ -341,7 +368,7 @@ async fn vellev(
         let at_rest = steady(&cgroups, &args.data).await?;
         sampler.phase("hybrid");
         let reference = run::vellev_reference(&engine, queries, truth).await?;
-        let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only).await?;
+        let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only || plan.matched_only).await?;
         let mut settings = engine.settings().await?;
         // The segments once the writes settled, beside those after
         // measuring: the gate holds them to be the same.
@@ -472,7 +499,7 @@ async fn weaviate(
         let at_rest = steady(&cgroups, &args.data).await?;
         sampler.phase("hybrid");
         let reference = run::weaviate_reference(engine.as_ref(), queries, plan.rows).await?;
-        let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only).await?;
+        let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only || plan.matched_only).await?;
         let settings = engine.settings().await?;
         sampler.phase("open");
         engine.set(engine.points(10)[0]).await?;
@@ -890,6 +917,8 @@ async fn main() -> Result<()> {
         in_flight: args.in_flight,
         settle_within: Duration::from_secs(3 * 3600),
         defaults_only: args.gate_only,
+        matched_only: args.matched_only,
+        disk_report: args.disk_report,
         burst_sizes: match args.gate_only {
             true => vec![],
             false => args.burst_sizes.clone(),
