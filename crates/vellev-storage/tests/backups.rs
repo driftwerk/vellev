@@ -2290,13 +2290,6 @@ struct GivingUp {
 
 #[async_trait]
 impl Blobs for GivingUp {
-    async fn put_parts(
-        &self,
-        key: &str,
-        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
-    ) -> vellev_storage::Result<()> {
-        self.put(key, gathered(parts).await?).await
-    }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
