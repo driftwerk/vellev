@@ -83,7 +83,7 @@ def sample():
             timeline.append((round(time.time() - began, 1), anon >> 20, gauges()))
         if "running=false" in state():
             died.set()
-            print(f"NODE DIED {state()} after {time.time() - began:.0f}s of load; the last samples (s, anon MiB, gauges):", flush=True)
+            print(f"NODE DIED {state()} after {time.time() - began:.1f}s of load; the last samples (s, anon MiB, gauges):", flush=True)
             for row in timeline[-12:]:
                 print("sample", row, flush=True)
             return
