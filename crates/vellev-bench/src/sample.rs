@@ -157,9 +157,11 @@ pub fn accept_du(stdout: &str, stderr: &str) -> Option<u64> {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .all(|line| {
-            line.trim_end().ends_with(": No such file or directory")
-                || line.trim_end().ends_with(": Not a directory")
-                || line.starts_with("sudo: ")
+            let line = line.trim_end();
+            (line.starts_with("du: cannot ")
+                && (line.ends_with(": No such file or directory")
+                    || line.ends_with(": Not a directory")))
+                || line.starts_with("sudo: unable to resolve host")
         });
     only_vanished.then(|| parse_du(stdout)).flatten()
 }
@@ -589,6 +591,27 @@ mod tests {
         assert_eq!(accept_du("8192\t/d\n", swapped), Some(8192));
         // sudo refusing is not a total (and prints nothing on stdout).
         assert_eq!(accept_du("", "sudo: a password is required\n"), None);
+        // sudo refusing is no total even if some stdout came with it; only
+        // its host-name warning is let through.
+        assert_eq!(
+            accept_du("8192\t/d\n", "sudo: a password is required\n"),
+            None
+        );
+        assert_eq!(
+            accept_du(
+                "8192\t/d\n",
+                "sudo: unable to resolve host x: Name or service not known\n"
+            ),
+            Some(8192)
+        );
+        // du's walk itself breaking is not a vanished file.
+        assert_eq!(
+            accept_du(
+                "8192\t/d\n",
+                "du: fts_read failed: No such file or directory\n"
+            ),
+            None
+        );
         // A complaint is judged by how it ends, not by a name in the path it quotes.
         assert_eq!(
             accept_du(
