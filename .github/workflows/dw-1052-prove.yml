@@ -28,19 +28,25 @@ jobs:
           docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: Burst, five minutes in 2 GiB
+      - name: Burst head-1, five minutes in 2 GiB
         run: |
-          set +e
-          failed=0
-          for name in head-1 head-2 main-1; do
-            echo "== burst $name, $(df -h --output=avail / | tail -1) free"
-            measure/run.sh "vellev:${name%-*}" burst 300 "burst-$name" 2>&1 | tee "measure/burst-$name.out"
-            rc=${PIPESTATUS[0]}
-            case $name in head-*) [ $rc = 0 ] || failed=1 ;; esac
-          done
-          exit $failed
-      - name: Steady and production-sized, main and the branch in turn
+          set -o pipefail
+          measure/run.sh vellev:head burst 300 burst-head-1 2>&1 | tee measure/burst-head-1.out
+      - uses: actions/upload-artifact@v4
         if: always()
+        with:
+          name: dw-1052-burst-head-1
+          path: measure/
+      - name: Burst head-2, five minutes in 2 GiB
+        run: |
+          set -o pipefail
+          measure/run.sh vellev:head burst 300 burst-head-2 2>&1 | tee measure/burst-head-2.out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dw-1052-burst-head-2
+          path: measure/
+      - name: Steady and production-sized, main and the branch in turn
         run: |
           set +e
           failed=0
@@ -59,4 +65,14 @@ jobs:
         if: always()
         with:
           name: dw-1052-prove
+          path: measure/
+      - name: Burst main-1, five minutes in 2 GiB
+        if: always()
+        run: |
+          set -o pipefail
+          measure/run.sh vellev:main burst 300 burst-main-1 2>&1 | tee measure/burst-main-1.out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dw-1052-burst-main-1
           path: measure/

@@ -23,18 +23,24 @@ node() {
   docker logs --tail 40 node; return 1
 }
 node || exit 1
-timeout $((seconds + 900)) python3 "$here/load.py" "$mode" http://127.0.0.1:58152 http://127.0.0.1:58153 "$seconds" node "$here/$name.json"
-loaded=$?
+timeout $((seconds + 900)) python3 -u "$here/load.py" "$mode" http://127.0.0.1:58152 http://127.0.0.1:58153 "$seconds" node "$here/$name.json" 2>&1 | tee "$here/$name.load"
+loaded=${PIPESTATUS[0]}
+took=$(sed -n 's/^mode [a-z]* took \([0-9]*\)s.*/\1/p' "$here/$name.load")
 state=$(docker inspect -f 'oomkilled={{.State.OOMKilled}} running={{.State.Running}}' node)
 docker logs node > "$here/$name.node.log" 2>&1
 docker rm -f node >/dev/null
 # The dead or removed node's leases run out.
 sleep 35
 node || exit 1
-timeout 3000 python3 "$here/load.py" verify http://127.0.0.1:58152 x 0 node "$here/$name.json"
-verified=$?
+timeout 3000 python3 -u "$here/load.py" verify http://127.0.0.1:58152 x 0 node "$here/$name.json" 2>&1 | tee "$here/$name.verified"
+verified=${PIPESTATUS[0]}
 after=$(docker inspect -f 'oomkilled={{.State.OOMKilled}} running={{.State.Running}}' node)
 docker logs node > "$here/$name.verify.log" 2>&1
 docker rm -f node >/dev/null
-echo "RESULT $name load_rc=$loaded under_load: $state ; verify_rc=$verified while_verified: $after"
+result="RESULT $name load_rc=$loaded took=${took:-none}s under_load: $state ; verify_rc=$verified while_verified: $after"
+figures=$(grep -h "^mode \|: acked \|CONTAINER STOPPED\|^VERIFY" "$here/$name.load" "$here/$name.verified")
+printf '%s\n%s\n' "$result" "$figures"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '```\n%s\n%s\n```\n' "$result" "$figures" >> "$GITHUB_STEP_SUMMARY"; fi
+# A burst that ended before its time proves nothing.
+if [ "$mode" = burst ] && [ "${took:-0}" -lt "$seconds" ]; then echo "$name lasted ${took:-0}s of $seconds"; exit 1; fi
 [ $loaded = 0 ] && [ "$state" = "oomkilled=false running=true" ] && [ $verified = 0 ] && [ "$after" = "oomkilled=false running=true" ]
