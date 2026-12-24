@@ -13,7 +13,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - {name: head, ref: 9efa3055807bc3deb7d6505db7c130a158d40fdd}
+          - {name: head, ref: 37e030ddd9bee3d97df35aac952ff6dd13481894}
     steps:
       # A runner to itself: two builds in one job share /src/target, and the second
       # can come out as the first (DW-1094).
