@@ -1,0 +1,40 @@
+# Scratch: never merged. Main against the fix, the same load and one on-demand backup, in a 2 GiB container.
+name: DW-1123 measure
+on:
+  push:
+    branches: [dw-1123-measure]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build main and the fix
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/main" "$(git merge-base origin/main HEAD)"
+          docker build -q -t vellev:main "$RUNNER_TEMP/main"
+          docker build -q -t vellev:fix .
+          docker volume create dw1021-models
+          docker run --rm -u 0 -v dw1021-models:/m --entrypoint chown vellev:fix 10001:10001 /m
+      - name: Run
+        run: |
+          set -uo pipefail
+          cd measure
+          for round in 1 2 3; do
+            for image in main fix; do
+              echo "== $image $round: $(nproc) cpus, load $(cut -d' ' -f1-3 /proc/loadavg)"
+              BACKUP_AT=290 python3 run.py memory "vellev:$image" --load steady > "$image-$round.log" 2>&1 || true
+              grep -E "backup|RESULT|NOT CHECKED|after restart" "$image-$round.log" || tail -30 "$image-$round.log"
+              f=$(ls -t memory-*.series.jsonl | head -1); cp "$f" "$image-$round.series.jsonl"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dw-1123-measure
+          path: measure/
