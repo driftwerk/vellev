@@ -85,7 +85,7 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
     let vector = "AACAPwAA".repeat(512);
     let long = "word ".repeat(200_000);
     let many = |n: usize| (0..n).map(|_| "\"ab\"").collect::<Vec<_>>().join(",");
-    let shapes: [(&str, Vec<u8>, u16, Option<f64>); 6] = [
+    let shapes: [(&str, Vec<u8>, u16, Option<f64>); 7] = [
         (
             "deletes",
             batch(|n| {
@@ -120,7 +120,7 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
             404,
             Some(4.5),
         ),
-        // One change that is the whole body: checked whole, so not helped.
+        // One change that is the whole body: its properties are read once.
         (
             "one large change",
             batch(|_| {
@@ -130,7 +130,17 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
                 )
             }),
             404,
-            None,
+            Some(18.0),
+        ),
+        // The dearest of them: two bytes sent for each value held.
+        (
+            "one large change of numbers",
+            batch(|_| {
+                let ones = vec!["1"; ABOUT / 2].join(",");
+                upsert(0, &format!("\"properties\":{{\"tags\":[{ones}]}}"))
+            }),
+            404,
+            Some(30.0),
         ),
         // Refused at the first: nothing is to be reserved for the rest.
         (
