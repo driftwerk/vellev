@@ -53,34 +53,40 @@ echo "$tag $(date +%s%N) a" > "$work/a/two-builds.run"
 echo "$tag $(date +%s%N) b" > "$work/b/two-builds.run"
 find "$work/a" "$work/b" -exec touch -h -d '2000-01-01 00:00:00' {} +
 
-# Every build here goes through this, the control's too: a flag added to
-# one is added to all.
-buildx() { docker buildx build --progress=plain --load "$@"; }
+# Every build here goes through this, the control's too. A flag for docker
+# goes in here and nowhere else, so that the control is built with it.
+# buildx TAG TREE [COMMIT]
+buildx() {
+  docker buildx build --progress=plain --load ${3:+--build-arg "VELLEV_COMMIT=$3"} -t "$1" "$2"
+}
 
 # The control. The check can see the fault only if a later build finds what
 # an earlier one left in a cache mount; where it cannot (another builder,
-# a flag that empties mounts), it would pass whatever the Dockerfile says.
-# So two small builds first: the second fails unless it finds the first's
-# file.
+# a flag that empties mounts, a mount pruned meanwhile), it would pass
+# whatever the Dockerfile says. So a small build leaves a file in a mount of
+# the faulty shape (no id) before A is built, and another must find it there
+# after B.
 mkdir "$work/control"
 cat > "$work/control/Dockerfile" <<CONTROL
 FROM debian:trixie-slim AS build
 COPY side /side
-RUN --mount=type=cache,id=$tag-$(date +%s%N),target=/left \\
-    if [ "\$(cat /side)" = first ]; then touch /left/it; else test -f /left/it; fi
+RUN --mount=type=cache,target=/left-$tag-$(date +%s%N) \\
+    set -- /left-*; if [ "\$(cat /side)" = first ]; then touch "\$1/it"; else test -f "\$1/it"; fi
 CONTROL
-for side in first second; do
-  echo "$side" > "$work/control/side"
-  if ! buildx -t "$tag:control" "$work/control"; then
-    echo "FAIL: the control: a build here does not find what the one before left in a cache mount, so this check could not see the fault" >&2
+# control SIDE MESSAGE
+control() {
+  echo "$1" > "$work/control/side"
+  if ! buildx "$tag:control" "$work/control"; then
+    echo "FAIL: the control: $2" >&2
     exit 1
   fi
-done
+}
+control first "its first build failed: see docker's error above"
 
 # build NAME TREE [COMMIT]: the image, and its program copied out.
 build() {
   SECONDS=0
-  buildx ${3:+--build-arg "VELLEV_COMMIT=$3"} -t "$tag:$1" "$work/$2" 2>&1 | tee "$work/log-$1"
+  buildx "$tag:$1" "$work/$2" "${3:-}" 2>&1 | tee "$work/log-$1"
   echo "build $1: ${SECONDS}s, Vellev crates compiled: $(grep -c 'Compiling vellev' "$work/log-$1" || true)" |
     tee -a "$work/times"
   # A compile step taken from the layer cache says nothing and shows nothing.
@@ -103,6 +109,7 @@ names() {
 }
 build a a
 build b b
+control second "a later build does not find what an earlier one left in a cache mount (or docker failed: see above), so this check cannot see the fault"
 (cd "$work" && sha256sum vellev-a vellev-b)
 if cmp -s "$work/vellev-a" "$work/vellev-b"; then
   echo "FAIL: two source trees built to the same program" >&2
