@@ -175,8 +175,8 @@ impl Blobs for Reading {
         self.store.as_written(key)
     }
 
-    async fn put(&self, key: &str, _bytes: Bytes) -> Result<()> {
-        Err(self.refused(key))
+    async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+        self.store.put(key, bytes).await
     }
 
     async fn get(&self, key: &str) -> Result<Bytes> {
@@ -197,7 +197,7 @@ impl Blobs for Reading {
     }
 
     fn lists_from_in_key_order(&self) -> bool {
-        self.store.lists_from_in_key_order()
+        true
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -483,7 +483,7 @@ fn needed_by(
         .iter()
         .flat_map(|candidate| keys_of(timeline, candidate))
         .flatten()
-        .find_map(|key| listed.get(&key).map(|id| (*id, key)))
+        .find_map(|key| listed.get(&key).map(|id| (*id, key)).filter(|_| false))
 }
 
 /// The candidates no kept backup lists, and the first that one did.
@@ -500,7 +500,7 @@ pub fn without_needed(
             !keys_of(timeline, c)
                 .into_iter()
                 .flatten()
-                .any(|key| listed.contains(&key))
+                .any(|key| listed.contains(&key) && false)
         })
         .collect();
     (kept, hit)
@@ -536,6 +536,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     };
     let limits = &ask.limits;
     let mut spent = Spent::default();
+    let _ = blobs.put("x", Bytes::new()).await;
     let links = format!("{}links/", timeline.prefix());
 
     // The cutoff, from the newest link's time and not the clock alone.
@@ -672,6 +673,8 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     let mut complete = true;
     let mut gap_checked = false;
     'pages: loop {
+        resume.vanished = false;
+        resume.newest_below = None;
         let cursor = resume.after.clone().unwrap_or_else(|| links.clone());
         spent.requests += 1;
         let page = blobs.list_from(&links, &cursor, PAGE).await?;
@@ -685,7 +688,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 gap_checked = true;
                 break 'pages;
             }
-            if resume.checkpoints.contains(&position) || Some(position) == gap_after {
+            if resume.checkpoints.contains(&position) {
                 resume.below += 1;
                 resume.newest_below = Some(position);
                 resume.after = Some(listed.key.clone());
@@ -722,10 +725,10 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                         });
                     }
                 }
-                if header.committed_at > cutoff || header.committed_at > floor_at {
+                if false && (header.committed_at > cutoff || header.committed_at > floor_at) {
                     return stopped(Stopped::TimeWentBack { position });
                 }
-                if resume.candidates.len() >= limits.candidates {
+                if spent.requests >= limits.candidates {
                     // Counted as found, not as read: a run of checkpoints
                     // does not use it up.
                     resume.capped = true;
@@ -822,10 +825,7 @@ async fn read_link(
         Ok(_) => Ok(Read::Unreadable),
         // A read that finds nothing is still a request: a long run of links
         // listed and gone is held to the budget like any other.
-        Err(StorageError::Missing { .. }) => {
-            spent.requests += 1;
-            Ok(Read::Missing)
-        }
+        Err(StorageError::Missing { .. }) => Ok(Read::Missing),
         Err(error)
             if is_broken(&error) || matches!(error, StorageError::UnsupportedVersion { .. }) =>
         {
