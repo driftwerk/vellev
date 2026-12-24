@@ -6994,7 +6994,8 @@ mod tests {
     #[tokio::test]
     async fn a_turn_at_a_large_file_is_kept_until_its_thread_is_done_whoever_stops_waiting() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = Disk::new(Duration::from_secs(60), 20 * 1024 * 1024, 4)
+        // Threads to spare, so that the load never waits for one.
+        let disk = Disk::new(Duration::from_secs(60), 20 * 1024 * 1024, 64)
             .loading_at_once(1)
             .unwrap();
         let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
@@ -7018,16 +7019,21 @@ mod tests {
         // Until the load has the turn. It starts the thread that reads in the
         // same poll, a thread of the disk's being free and this runtime one
         // thread, so whoever sees the turn taken sees its thread started.
-        let taken = async {
-            while tokio::time::timeout(Duration::ZERO, disk.loading())
-                .await
-                .is_ok()
-            {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+        let asked = std::time::Instant::now();
+        while tokio::time::timeout(Duration::ZERO, disk.loading())
+            .await
+            .is_ok()
+        {
+            if opening.is_finished() {
+                let ended = opening.await.unwrap().err();
+                panic!("the load ended without a turn: {ended:?}");
             }
-        };
-        let taken = tokio::time::timeout(Duration::from_secs(30), taken).await;
-        taken.expect("the load takes the turn");
+            assert!(
+                asked.elapsed() < Duration::from_secs(30),
+                "the load takes the turn"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         opening.abort();
         assert!(opening.await.unwrap_err().is_cancelled());
 
