@@ -38,7 +38,7 @@ metadata="${METADATA:-http://169.254.169.254/hetzner/v1/metadata}"
 udcode="$("$curl_bin" -sS --max-time 10 -o "$dir/.userdata" -w '%{http_code}' "${metadata%/metadata}/userdata" 2> /dev/null)" || udcode=000
 [[ "$udcode" =~ ^2 || "$udcode" = 404 ]] || { rm -f "$dir/.userdata"; no "the user-data could not be read (status $udcode): the token cannot be shown to be absent from it"; }
 userdata="$(cat "$dir/.userdata" 2> /dev/null || true)"; rm -f "$dir/.userdata"
-if [ -n "$userdata" ] && grep -qF -- "$(cat "$dir/token")" <<< "$userdata"; then
+if [ -n "$userdata" ] && grep -qF -f "$dir/token" <<< "$userdata"; then
   no "the token is in this server's user-data: destroy this server and make it again with the token sent over ssh"
 fi
 header="@$dir/auth-header"

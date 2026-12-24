@@ -42,7 +42,7 @@ fi
 # it is not a production host is for the owner to guarantee.)
 : "${DEST:?DEST: somewhere off this server to copy the results to}"
 case "$DEST" in
-  [!/]*:*) ;;
+  [!/]*:*) [[ "${DEST%%:*}" != */* ]] || { echo "run.sh: DEST ($DEST) must be on another host, as host:path (a path with a colon is still a local path)" >&2; exit 2; } ;;
   *) echo "run.sh: DEST ($DEST) must be on another host, as host:path" >&2; exit 2 ;;
 esac
 case "${DEST%%:*}" in

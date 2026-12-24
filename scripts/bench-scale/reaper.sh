@@ -18,11 +18,15 @@ api="${API:-https://api.hetzner.cloud/v1}"
 retry="${RETRY_SECONDS:-10}"
 poll="${POLL_SECONDS:-10}"
 now="${NOW:-$(date +%s)}"
-for file in auth-header server-id deadline-epoch label; do
+for file in auth-header deadline-epoch; do
   [ -s "$dir/$file" ] || { echo "reaper: no $file in $dir: not armed" >&2; exit 2; }
 done
 header="@$dir/auth-header"
-id="$(cat "$dir/server-id")"
+if [ -s "$dir/server-id" ]; then
+  id="$(cat "$dir/server-id")"
+else
+  id=""
+fi
 case "$mode" in
   tick) [ "$now" -ge "$(cat "$dir/deadline-epoch")" ] || exit 0 ;;
   now) ;;
@@ -33,6 +37,11 @@ trap 'rm -f "$body"' EXIT
 call() { # METHOD PATH -> status on stdout, body in $body
   "$curl_bin" -sS --max-time 30 -o "$body" -w '%{http_code}' -X "$1" -H "$header" "$api/$2" 2> /dev/null || echo 000
 }
+metadata="${METADATA:-http://169.254.169.254/hetzner/v1/metadata}"
+until [[ "$id" =~ ^[0-9]+$ ]]; do
+  id="$("$curl_bin" -fsS --max-time 10 "$metadata/instance-id" 2> /dev/null || true)"
+  [[ "$id" =~ ^[0-9]+$ ]] || { echo "reaper: the metadata service did not say who this server is" >&2; id=""; sleep "$retry"; }
+done
 echo "reaper: deadline reached ($mode): deleting server $id"
 until false; do
   code="$(call DELETE "servers/$id")"

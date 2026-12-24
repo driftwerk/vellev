@@ -48,47 +48,63 @@ try() { # try CMD...: output on stdout, up to 6 attempts
   return 1
 }
 problems=()
-id="$(try "$curl_bin" -fsS --max-time 10 "$metadata/instance-id")" || die "the metadata service did not say who this server is"
-[[ "$id" =~ ^[0-9]+$ ]] || die "the metadata service gave '$id' for an id"
-echo "$id" > "$dir/server-id"
+byhand=0
+id="$(try "$curl_bin" -fsS --max-time 10 "$metadata/instance-id")" || id=""
+if [[ "$id" =~ ^[0-9]+$ ]]; then
+  echo "$id" > "$dir/server-id"
+else
+  # No id: the reaper asks the metadata service again at the deadline.
+  rm -f "$dir/server-id"
+  id=""
+  problems+=("the metadata service did not say who this server is: the timer will ask again at the deadline, but nothing is proved")
+  byhand=1
+fi
 
 created="$(date +%s)"
 protected=no
-if body="$(try "$curl_bin" -sS --max-time 20 -H "$header" "$api/servers/$id")" \
-  && parsed="$(python3 -I -c '
+if [ -n "$id" ]; then
+  if body="$(try "$curl_bin" -fsS --max-time 20 -H "$header" "$api/servers/$id")" \
+    && parsed="$(python3 -I -c '
 import json, sys, datetime
 s = json.loads(sys.stdin.read())["server"]
 t = datetime.datetime.fromisoformat(s["created"]).timestamp()
-net = ""
-try:
-    net = s["server_type"]["prices"][0]["price_hourly"]["net"]
-except (KeyError, IndexError, TypeError):
-    pass
-print(int(t), "yes" if s.get("protection", {}).get("delete") else "no", net or "-")
+loc = s.get("datacenter", {}).get("location", {}).get("name", "")
+net = "-"
+for p in s.get("server_type", {}).get("prices", []):
+    if p.get("location") == loc and loc:
+        net = p["price_hourly"]["net"]
+print(int(t), "yes" if s.get("protection", {}).get("delete") else "no", net)
 ' <<< "$body" 2> /dev/null)"; then
-  read -r created protected net <<< "$parsed"
-  created="${CREATED_EPOCH_OVERRIDE:-$created}"
-  if [ "$net" != "-" ] && awk -v n="$net" -v p="${PRICE_EUR_HOUR:-0.7267}" 'BEGIN { exit !(n > p * 1.01) }'; then
-    problems+=("the server type costs EUR $net an hour before VAT, the budget was made for ${PRICE_EUR_HOUR:-0.7267}: set PRICE_EUR_HOUR and the hours again")
+    read -r created protected net <<< "$parsed"
+    created="${CREATED_EPOCH_OVERRIDE:-$created}"
+    if [ "$net" = "-" ]; then
+      problems+=("no hourly price for this server's location in the API's answer: the cost cannot be checked")
+    elif awk -v n="$net" -v p="${PRICE_EUR_HOUR:-0.7267}" 'BEGIN { exit !(n > p * 1.01) }'; then
+      problems+=("the server type costs EUR $net an hour before VAT, the budget was made for ${PRICE_EUR_HOUR:-0.7267}: set PRICE_EUR_HOUR and the hours again")
+    fi
+  else
+    problems+=("the token cannot read server $id (wrong project, no rights, or the API did not answer): the deadline counts from now, and the reaper's delete will fail too")
+    byhand=1
   fi
-else
-  problems+=("the token cannot read server $id (wrong project, no rights, or the API did not answer): the deadline counts from now")
-fi
-[ "$protected" = no ] || problems+=("server $id is delete-protected: it could not delete itself")
+  [ "$protected" = no ] || { problems+=("server $id is delete-protected: it could not delete itself"); byhand=1; }
 
-key="${label%%=*}"; value="${label#*=}"
-code="$(try "$curl_bin" -sS --max-time 20 -o /dev/null -w '%{http_code}' -X PUT -H "$header" -H 'Content-Type: application/json' \
-  -d "{\"labels\":{\"$key\":\"$value\"}}" "$api/servers/$id")" || code=none
-[[ "$code" =~ ^2 ]] || problems+=("the token cannot write (status $code): it could not delete the server")
+  key="${label%%=*}"; value="${label#*=}"
+  code="$(try "$curl_bin" -sS --max-time 20 -o /dev/null -w '%{http_code}' -X PUT -H "$header" -H 'Content-Type: application/json' \
+    -d "{\"labels\":{\"$key\":\"$value\"}}" "$api/servers/$id")" || code=none
+  if ! [[ "$code" =~ ^2 ]]; then
+    problems+=("the token cannot write (status $code): it could not delete the server")
+    byhand=1
+  fi
 
-if others="$(try "$curl_bin" -sS --max-time 20 -H "$header" "$api/servers" | python3 -I -c '
+  if others="$(try "$curl_bin" -sS --max-time 20 -H "$header" "$api/servers" | python3 -I -c '
 import json, sys
 mine = sys.argv[1]
 print(",".join(str(s["id"]) for s in json.loads(sys.stdin.read())["servers"] if str(s["id"]) != mine))
 ' "$id" 2> /dev/null)"; then
-  [ -z "$others" ] || problems+=("other servers in this project ($others): it must be one made for this test alone")
-else
-  problems+=("the API did not list the project's servers")
+    [ -z "$others" ] || problems+=("other servers in this project ($others): it must be one made for this test alone")
+  else
+    problems+=("the API did not list the project's servers")
+  fi
 fi
 
 deadline="$(awk -v c="$created" -v h="$hours" 'BEGIN { printf "%d", c + h * 3600 - 600 }')"
@@ -130,5 +146,6 @@ fi
 echo "install-reaper: server $id deletes itself at epoch $deadline (created $created, $hours h less 10 min)"
 if [ "${#problems[@]}" != 0 ]; then
   printf 'install-reaper: %s\n' "${problems[@]}" >&2
+  [ "$byhand" = 0 ] || echo "install-reaper: DELETE THIS SERVER BY HAND NOW: its own deletion cannot be relied on" >&2
   exit 1
 fi

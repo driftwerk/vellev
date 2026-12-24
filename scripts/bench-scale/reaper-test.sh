@@ -14,7 +14,9 @@ now=1800000000
 created=$((now - 600))
 fresh() {
   rm -rf "$API_DIR" "$BENCH_DIR"; mkdir -p "$API_DIR" "$BENCH_DIR"
-  echo "{\"server\":{\"id\":4242,\"created\":\"2027-01-15T08:00:00+00:00\",\"protection\":{\"delete\":false},\"labels\":{}}}" > "$API_DIR/server.json"
+  cat > "$API_DIR/server.json" <<'JSON'
+{"server":{"id":4242,"created":"2027-01-15T08:00:00+00:00","protection":{"delete":false},"labels":{},"datacenter":{"location":{"name":"fsn1"}},"server_type":{"prices":[{"location":"nbg1","price_hourly":{"net":"9.0000"}},{"location":"fsn1","price_hourly":{"net":"0.7267"}}]}}}
+JSON
   echo '{"servers":[{"id":4242}]}' > "$API_DIR/servers.json"
   echo secret-token > "$tmp/token-src"
 }
@@ -40,22 +42,36 @@ grep -q "secret-token" "$tmp/out" && fail "the token was printed"
 # A token that cannot write, or a protected server, or a project with another server: no timer.
 fresh; touch "$API_DIR/readonly"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "a read-only token was accepted"
+grep -q "DELETE THIS SERVER BY HAND" "$tmp/out" || fail "a token that cannot write must say the server needs deleting by hand"
 [ -s "$BENCH_DIR/deadline-epoch" ] || fail "a refused install left the server with no deadline"
 [ -s "$BENCH_DIR/refused" ] || fail "a refused install left no refusal for armed.sh"
 NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a refused install"
-fresh; sed -i 's/"delete":false/"delete":true/' "$API_DIR/server.json"
+fresh; sed -i "s/\"delete\":false/\"delete\":true/" "$API_DIR/server.json"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "a delete-protected server was accepted"
 fresh; echo '{"servers":[{"id":4242},{"id":7}]}' > "$API_DIR/servers.json"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "a project with another server was accepted"
 grep -q "other servers" "$tmp/out" || fail "install did not say why"
+grep -q "DELETE THIS SERVER BY HAND" "$tmp/out" && fail "a refusal that still deletes itself said to delete by hand"
 [ -s "$BENCH_DIR/deadline-epoch" ] || fail "a project with another server left the billing server with no deadline"
 # One blip of the API or the metadata service is survived.
 fresh; echo 1 > "$API_DIR/blips"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 || fail "one failed call stopped the install: $(cat "$tmp/out")"
 # A server type dearer than the budget was made for is refused (and still armed).
-fresh; sed -i 's/"labels":{}/"labels":{},"server_type":{"prices":[{"price_hourly":{"net":"1.5000"}}]}/' "$API_DIR/server.json"
+fresh; sed -i 's/"net":"0.7267"/"net":"1.5000"/' "$API_DIR/server.json"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "a dearer server type was accepted"
 grep -q "costs EUR" "$tmp/out" || fail "install did not say the price is wrong"
+# No price for the server's location: refused (and armed), not skipped.
+fresh; sed -i 's/"location":"fsn1"/"location":"hel1"/' "$API_DIR/server.json"
+"$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "a server with no known price was accepted"
+grep -q "price" "$tmp/out" || fail "install did not say the price is unknown"
+# The server type is read at ITS location, not the first listed (nbg1 at 9.0 is not this server's).
+fresh; "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1 || fail "the first listed price was used instead of the server's location"
+# The metadata service never answers: the timer is armed anyway (the reaper asks again at the deadline) and the install says so loudly.
+fresh; echo 99 > "$API_DIR/metadata-down"
+"$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "an install without a server id was accepted"
+grep -q "DELETE THIS SERVER BY HAND" "$tmp/out" || fail "no loud word that the server must be deleted by hand"
+[ -s "$BENCH_DIR/refused" ] || fail "no refusal recorded without a server id"
+rm -f "$API_DIR/metadata-down"
 [ -s "$BENCH_DIR/deadline-epoch" ] || fail "a dear server was left with no deadline"
 
 # --- tick: nothing before the deadline, the delete flow after it
@@ -122,6 +138,9 @@ NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted 
 echo '{"primary_ips":[{"id":6,"auto_delete":true,"assignee_id":4242}]}' > "$API_DIR/primary_ips.json"
 NOW=$((now + 60)) "$here/armed.sh" > /dev/null 2>&1 || fail "armed.sh refused a primary address that goes with the server"
 echo '{"primary_ips":[]}' > "$API_DIR/primary_ips.json"
+mkdir -p "$tmp/shim"; printf '#!/usr/bin/env bash\necho "$*" >> "%s/grep.args"\nexec /usr/bin/grep "$@"\n' "$tmp" > "$tmp/shim/grep"; chmod +x "$tmp/shim/grep"
+NOW=$((now + 60)) PATH="$tmp/shim:$PATH" "$here/armed.sh" > /dev/null 2>&1
+grep -q "secret-token" "$tmp/grep.args" 2> /dev/null && fail "the token reached grep's command line"
 echo "#cloud-config runcmd: [echo secret-token]" > "$API_DIR/userdata"
 NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a token in the user-data"
 grep -q "user-data" "$tmp/out" || fail "armed.sh did not say the token is in the user-data"
