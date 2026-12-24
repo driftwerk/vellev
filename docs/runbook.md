@@ -750,6 +750,11 @@ with the nodes stopped, `UPDATE vellev.cluster SET mark = 0` and then
 **The store.** A node needs to list, put and delete under `_database-mark/`.
 Where deletes are refused or fail, the names pile up and the listing slows,
 until openings are refused: the log says each mark not deleted.
+A round deletes only what it can list, so a backlog too large to list in
+5 seconds does not clear itself once deletes work again: delete the objects
+under `_database-mark/{cluster id}/` by hand, **keeping the greatest name**.
+Do not do it with a rule that expires them by age, which removes the greatest
+too once no node has put one for that long.
 Its listing must show every finished put (S3 and a local directory do), and
 the database read must be the primary, never a replica. On S3 this is 8,640
 listings and 8,640 puts a day for each node. On a versioned bucket, set

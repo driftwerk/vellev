@@ -5,7 +5,7 @@ mod common;
 
 use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,26 +16,46 @@ use vellev_core::{Partition, TenantId};
 use vellev_storage::blobs::{Blobs, Listed};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, PartitionKey};
 
-/// A store whose marks take a while to be put.
+/// A store whose marks take a while to be put, noting as each lands whether
+/// `key` is still held.
 #[derive(Debug)]
-struct Slow(Arc<dyn Blobs>);
+struct Slow {
+    inner: Arc<dyn Blobs>,
+    coordinator: Arc<MemoryCoordinator>,
+    key: PartitionKey,
+    held_at_put: Mutex<Vec<bool>>,
+}
 
 #[async_trait::async_trait]
 impl Blobs for Slow {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
-        if key.starts_with("_database-mark/") {
+        let mark = key.starts_with("_database-mark/");
+        if mark {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        self.0.put(key, bytes).await
+        self.inner.put(key, bytes).await?;
+        if mark {
+            let holder = self.coordinator.holder(&self.key).await.unwrap();
+            let held = holder.is_some();
+            self.held_at_put.lock().unwrap().push(held);
+        }
+        Ok(())
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
-        self.0.get(key).await
+        self.inner.get(key).await
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
-        self.0.list(prefix).await
+        self.inner.list(prefix).await
     }
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
-        self.0.delete(key).await
+        self.inner.delete(key).await
+    }
+}
+
+fn acme() -> PartitionKey {
+    PartitionKey {
+        tenant: TenantId::new("acme").unwrap(),
+        partition: Partition::DEFAULT,
     }
 }
 
@@ -104,18 +124,32 @@ async fn a_node_behind_at_its_start_is_live_not_ready_and_says_why_until_renewed
     served.stop().await;
 }
 
+/// One mark is put before the handover begins, and one after it is over, so
+/// that what was committed up to the stop is marked.
 #[tokio::test]
-async fn a_stopping_node_waits_for_its_marks_to_be_put() {
-    let cluster = Cluster::new();
-    let cluster = cluster.through(Arc::new(Slow(cluster.blobs())));
-    let served = cluster.unstarted_marking().await;
+async fn a_stopping_node_marks_before_and_after_it_hands_over() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let cluster = Cluster::new().coordinated_through(coordinator.clone());
+    let slow = Arc::new(Slow {
+        inner: cluster.blobs(),
+        coordinator: coordinator.clone(),
+        key: acme(),
+        held_at_put: Mutex::default(),
+    });
+    let served = cluster.through(slow.clone()).unstarted_marking().await;
     vellev::server::start_once_sound(&served.app, served.node.clone()).await;
-    let marks = || cluster.blobs();
-    let before = marks().list("_database-mark/").await.unwrap().len();
+    served.node.hold_marking();
+    served
+        .with_notes(serde_json::json!({ "provider": "none", "model": "m", "dimensions": 2 }))
+        .await;
+    served
+        .node
+        .tenant(&acme().tenant)
+        .await
+        .expect("held by this node");
+    slow.held_at_put.lock().unwrap().clear();
     served.stop().await;
-    // One begun at the signal and one after the handover.
-    let after = marks().list("_database-mark/").await.unwrap().len();
-    assert_eq!(after, before + 2);
+    assert_eq!(*slow.held_at_put.lock().unwrap(), [true, false]);
 }
 
 /// Behind, the node stops with its lease left to run out; renewed, it
@@ -130,10 +164,7 @@ async fn a_node_that_must_end_stops_serving_releasing_only_if_renewed() {
         served
             .with_notes(serde_json::json!({ "provider": "none", "model": "m", "dimensions": 2 }))
             .await;
-        let key = PartitionKey {
-            tenant: TenantId::new("acme").unwrap(),
-            partition: Partition::DEFAULT,
-        };
+        let key = acme();
         served
             .node
             .tenant(&key.tenant)
