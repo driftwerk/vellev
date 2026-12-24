@@ -23,7 +23,7 @@ node() {
   docker logs --tail 40 node; return 1
 }
 node || exit 1
-timeout $((seconds + 900)) python3 -u "$here/load.py" "$mode" http://127.0.0.1:58152 http://127.0.0.1:58153 "$seconds" node "$here/$name.json" 2>&1 | tee "$here/$name.load"
+timeout $((seconds + 900 + ${AFTER:-0})) python3 -u "$here/load.py" "$mode" http://127.0.0.1:58152 http://127.0.0.1:58153 "$seconds" node "$here/$name.json" 2>&1 | tee "$here/$name.load"
 loaded=${PIPESTATUS[0]}
 took=$(sed -n 's/^mode [a-z]* took \([0-9]*\)s.*/\1/p' "$here/$name.load")
 state=$(docker inspect -f 'oomkilled={{.State.OOMKilled}} running={{.State.Running}}' node)
@@ -38,7 +38,7 @@ after=$(docker inspect -f 'oomkilled={{.State.OOMKilled}} running={{.State.Runni
 docker logs node > "$here/$name.verify.log" 2>&1
 docker rm -f node >/dev/null
 result="RESULT $name load_rc=$loaded took=${took:-none}s under_load: $state ; verify_rc=$verified while_verified: $after"
-figures=$(grep -h "^mode \|: acked \|CONTAINER STOPPED\|^VERIFY" "$here/$name.load" "$here/$name.verified")
+figures=$(grep -h "^RECOVERED \|^AFTER \|^after \|^mode \|: acked \|CONTAINER STOPPED\|^VERIFY" "$here/$name.load" "$here/$name.verified")
 printf '%s\n%s\n' "$result" "$figures"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '```\n%s\n%s\n```\n' "$result" "$figures" >> "$GITHUB_STEP_SUMMARY"; fi
 # A burst that ended before its time proves nothing.

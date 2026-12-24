@@ -119,10 +119,15 @@ def writer(t):
         else:
             stats["errors"] += 1; print("write", status, reply[:200]); stop.wait(1)
 
+# After the burst: the writers stop, the node is left running and watched.
+AFTER = float(__import__("os").environ.get("AFTER", "0"))
+AFTER_SEARCH = __import__("os").environ.get("AFTER_SEARCH") == "1"
+done = threading.Event()
+
 def searcher():
     body = ('{"text":"w1 w2 w3","vector":"%s","limit":10}' % QUERY).encode()
     i = 0
-    while not stop.is_set():
+    while not (done if AFTER_SEARCH else stop).is_set():
         i += 1
         began = time.time()
         try:
@@ -131,7 +136,7 @@ def searcher():
             if status == 200: stats["search_latency"].append(time.time() - began)
         except (OSError, http.client.HTTPException):
             stats["search_errors"] += 1
-        stop.wait(max(0, 1 / search_rate - (time.time() - began)))
+        (done if AFTER_SEARCH else stop).wait(max(0, 1 / search_rate - (time.time() - began)))
 
 def embedder():
     n = 0
@@ -150,7 +155,7 @@ samples = []
 def sample():
     began = time.time()
     keep = ("unflushed", "memory", "writes_", "flush_build", "resident", "hard_line", "merge", "segment", "cache", "segments", "allocator", "tenants", "shadow")
-    while not stop.is_set():
+    while not done.is_set():
         row = {"t": round(time.time() - began, 1)}
         try:
             with urllib.request.urlopen(METRICS + "/metrics", timeout=2) as r:
@@ -166,8 +171,8 @@ def sample():
                 row["cg_" + line.split()[0]] = int(line.split()[1])
         samples.append(row)
         if subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER], capture_output=True, text=True).stdout.strip() != "true":
-            print("CONTAINER STOPPED at", row["t"]); stop.set()
-        stop.wait(1)
+            print("CONTAINER STOPPED at", row["t"]); stop.set(); done.set()
+        done.wait(1)
 
 threads = [threading.Thread(target=writer, args=(t,)) for t in range(1, tenants + 1)]
 threads += [threading.Thread(target=f) for f in (searcher, embedder, sample)]
@@ -178,6 +183,39 @@ while time.time() - began < SECONDS and not stop.is_set() and any(w.is_alive() f
     time.sleep(0.5)
 took = time.time() - began
 stop.set()
+for th in writers: th.join()
+
+def probe(tenant, n):
+    """One row written once, not retried: whether the node takes writes."""
+    try:
+        status, _, _ = call("POST", f"/v1/tenants/{tenant}/changes", batch(n, 10**9 + probe.count, 1), 30, str(uuid.uuid4()))
+    except (OSError, http.client.HTTPException) as error:
+        return type(error).__name__
+    return status
+
+probe.count = 0
+if AFTER:
+    print("LOAD STOPPED", flush=True)
+    assert call("PUT", "/v1/tenants/probe")[0] < 300
+    s, b, _ = call("PUT", "/v1/tenants/probe/collections/docs", json.dumps(SCHEMA).encode())
+    print("probe collection", s, b[:200], flush=True)
+    stopped, first, last_said = time.time(), {}, -60
+    while time.time() - stopped < AFTER and not done.is_set():
+        probe.count += 1
+        at = round(time.time() - stopped)
+        got = {"probe": probe("probe", 4), "t1": probe("t1", 1)}
+        for name, status in got.items():
+            if status == 200 and name not in first:
+                first[name] = at
+                print(f"RECOVERED {name} accepts a write {at}s after the load stopped", flush=True)
+        if at - last_said >= 30 and samples:
+            last_said = at
+            x = samples[-1]
+            print(f"after {at}s: anon {x.get('cg_anon', 0) >> 20}MiB allocated {int(x.get('allocator_allocated_bytes', 0)) >> 20}MiB "
+                  f"rows {int(x.get('tenants_resident_bytes{by=\"rows\"}', 0)) >> 20}MiB probe {got['probe']} t1 {got['t1']}", flush=True)
+        time.sleep(5)
+    print(f"AFTER watched {time.time() - stopped:.0f}s, first accepted: {first or 'never'}", flush=True)
+done.set()
 for th in threads: th.join()
 
 def pct(values, p):
