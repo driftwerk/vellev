@@ -23,6 +23,6 @@ jobs:
             cargo test --release --locked -p vellev-storage --test write_instructions --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"
             bin=$(sed -n 's/.*Executable .*(\(.*write_instructions-[0-9a-f]*\))/\1/p' "$RUNNER_TEMP/build.log")
             for rounds in 0 200 200; do
-              ROUNDS=$rounds valgrind --tool=callgrind --callgrind-out-file=/dev/null "$bin" 2>&1 | sed -n "s/.*Collected : /INSTR $ref rounds=$rounds /p"
+              ROUNDS=$rounds valgrind --tool=callgrind --callgrind-out-file=/dev/null "$bin" 2>&1 | sed -n "s|.*Collected : |INSTR $ref rounds=$rounds |p"
             done
           done
