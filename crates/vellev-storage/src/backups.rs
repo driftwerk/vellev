@@ -451,7 +451,8 @@ impl Backups {
                 .await
             {
                 Err(StorageError::Missing { key }) if attempt < ATTEMPTS => {
-                    tracing::info!(tenant = %owner.tenant, key, "a file went while it was copied; starting again");
+                    // Either store's answer: see `copy_file` for which.
+                    tracing::info!(tenant = %owner.tenant, key, "a file was not found while backing up; starting again");
                     attempt += 1;
                 }
                 copied => return copied,
@@ -532,7 +533,9 @@ impl Backups {
         held: &dyn Held,
     ) -> Result<()> {
         let present = self.keys(&backup.home().files()).await?;
-        self.copy_missing(primary, backup, held, &present).await?;
+        // The first file that cannot be copied ends it: there is no backup.
+        self.copy_missing(primary, backup, held, &present, false)
+            .await?;
         // Listed again: a file put may have gone from the store since, as
         // one a prune under a claim that ran out takes.
         match self.missing(backup).await?.into_iter().next() {
@@ -552,12 +555,15 @@ impl Backups {
     /// Copy from `primary` the files of `backup` that are not among
     /// `present`, the keys listed under its files prefix, each while `held`
     /// still is. A file `primary` no longer has is left out, and returned.
+    /// With `every`, one that fails does not keep the others from being
+    /// copied; the first failure is returned once they are.
     async fn copy_missing(
         &self,
         primary: &Arc<dyn Blobs>,
         backup: &Backup,
         held: &dyn Held,
         present: &HashSet<String>,
+        every: bool,
     ) -> Result<Vec<String>> {
         let prefix = &backup.home().files();
         let lacking: HashSet<String> = lacking(backup, prefix, present).into_iter().collect();
@@ -623,10 +629,14 @@ impl Backups {
                 }
             }
         });
-        let left_out: Vec<Option<String>> = stream::iter(copies)
-            .buffer_unordered(AT_ONCE)
-            .try_collect()
-            .await?;
+        let copies = stream::iter(copies).buffer_unordered(AT_ONCE);
+        let left_out: Vec<Option<String>> = match every {
+            true => {
+                let copied: Vec<Result<_>> = copies.collect().await;
+                copied.into_iter().collect::<Result<_>>()?
+            }
+            false => copies.try_collect().await?,
+        };
         Ok(left_out.into_iter().flatten().collect())
     }
 
@@ -662,6 +672,10 @@ impl Backups {
         let parts = checked(primary.parts(kept), kept, whole, &unread);
         match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
             Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),
+            Err(error @ StorageError::Missing { .. }) => {
+                tracing::warn!(key = copied, %error, "the backup store answered not found to a write");
+                Err(error)
+            }
             put => put.map(|()| true),
         }
     }
@@ -692,7 +706,8 @@ impl Backups {
         }
         tracing::error!(tenant = %backup.tenant, backup = %backup.id, ?lacking, "a backup lacks files; copying them again");
         *self.listed.lock().expect("listing lock") = None;
-        self.copy_missing(primary, backup, held, &present).await
+        self.copy_missing(primary, backup, held, &present, true)
+            .await
     }
 
     /// The complete backups of `owner`'s tenant, oldest first: those of its
