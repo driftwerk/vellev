@@ -2107,29 +2107,39 @@ async fn one_address_with_a_node_behind_it_that_can_answers_on_a_later_try() {
     assert_eq!(unable.asked("acme"), 4);
 }
 
+/// A write to a node that cannot embed it, then to one that fails it as
+/// `status` and `code` say.
+async fn written_past_an_address_that_fails(status: u16, code: &'static str) {
+    let (unable, _) = modelless((200, json!(null))).await;
+    let other = Stub::answering(move |_, _| (status, failure(code))).await;
+    let client = Client::connect(&[&unable.url, &other.url], KEY, quick(4)).unwrap();
+    let notes = client.tenant(&tenant("acme")).collection(&notes_named());
+    let failed = notes
+        .put(oid(1), &content("fox", 1, None))
+        .await
+        .unwrap_err();
+    assert!(failed.is_model_unavailable(), "{code}: {failed}");
+    assert_eq!(failed.is_unknown_outcome(), code == "uncertain", "{code}");
+    assert_eq!(
+        (unable.asked("acme"), other.asked("acme")),
+        (1, 1),
+        "{code}"
+    );
+}
+
 #[tokio::test]
-async fn an_address_that_fails_another_way_is_asked_the_write_once_and_the_model_is_still_told() {
-    for (status, code) in [
-        (503, "unavailable"),
-        (421, "not_served_here"),
-        (503, "uncertain"),
-    ] {
-        let (unable, _) = modelless((200, json!(null))).await;
-        let other = Stub::answering(move |_, _| (status, failure(code))).await;
-        let client = Client::connect(&[&unable.url, &other.url], KEY, quick(4)).unwrap();
-        let notes = client.tenant(&tenant("acme")).collection(&notes_named());
-        let failed = notes
-            .put(oid(1), &content("fox", 1, None))
-            .await
-            .unwrap_err();
-        assert!(failed.is_model_unavailable(), "{code}: {failed}");
-        assert_eq!(failed.is_unknown_outcome(), code == "uncertain", "{code}");
-        assert_eq!(
-            (unable.asked("acme"), other.asked("acme")),
-            (1, 1),
-            "{code}"
-        );
-    }
+async fn the_model_is_still_told_past_an_unavailable_address() {
+    written_past_an_address_that_fails(503, "unavailable").await;
+}
+
+#[tokio::test]
+async fn the_model_is_still_told_past_an_address_that_does_not_serve_the_tenant() {
+    written_past_an_address_that_fails(421, "not_served_here").await;
+}
+
+#[tokio::test]
+async fn the_model_is_still_told_past_an_address_that_leaves_the_write_in_doubt() {
+    written_past_an_address_that_fails(503, "uncertain").await;
 }
 
 #[tokio::test]
