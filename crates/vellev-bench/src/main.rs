@@ -100,6 +100,24 @@ struct Args {
     /// Bursts of each size.
     #[arg(long, default_value_t = 50)]
     bursts: usize,
+    /// Time only what a match needs (DW-638, for a size where every knob
+    /// at every repetition takes hours): one recall pass of every knob,
+    /// then repetitions and bursts for the default and the first knob to
+    /// reach each target only. The matched table reads the same list. The
+    /// hybrid measure is the default point only, so its `matched_0_99` is
+    /// "not reached" whenever the default is under 0.99: not a result.
+    #[arg(long)]
+    matched_only: bool,
+    /// Record what each of the engine's directories (store, cache,
+    /// postgres) holds once settled and once measured: bytes, files and
+    /// the largest, in results.json under the engine's settings.
+    #[arg(long)]
+    disk_report: bool,
+    /// The longest a load may take to settle, in seconds: the run stops
+    /// with an error when it does not (DW-638: a rented server is paid by the
+    /// hour, so run.sh gives 1.8 h, 6480).
+    #[arg(long, default_value_t = 3 * 3600, value_parser = clap::value_parser!(u64).range(60..))]
+    settle_within_secs: u64,
     /// Measure only the first N queries (a smoke run); all by default.
     #[arg(long)]
     queries: Option<usize>,
@@ -202,9 +220,43 @@ async fn measured(
     queries: &[Query],
     warmup: &[Query],
 ) -> Result<(Phases, Vec<Measured>, run::Floor, Value)> {
+    let dirs = sampler.dirs.as_slice();
     engine.create().await?;
     sampler.phase("load");
-    let load_seconds = run::load(engine.clone(), fixture, plan).await?;
+    // A run that cannot report its disk fails at once, not after hours: the
+    // directories must be there and measurable within 45 s of the load
+    // starting, or when it ends if that is sooner.
+    let load = run::load(engine.clone(), fixture, plan);
+    tokio::pin!(load);
+    let load_seconds = match plan.disk_report {
+        true => {
+            tokio::select! {
+                loaded = &mut load => {
+                    let loaded = loaded?;
+                    require_directories(dirs, false).await?;
+                    loaded
+                }
+                () = tokio::time::sleep(Duration::from_secs(45)) => {
+                    // The check runs beside the load, which is polled all
+                    // the while: it is not paused for the walk.
+                    let check = require_directories(dirs, false);
+                    tokio::pin!(check);
+                    tokio::select! {
+                        loaded = &mut load => {
+                            let loaded = loaded?;
+                            check.await?;
+                            loaded
+                        }
+                        checked = &mut check => {
+                            checked?;
+                            load.await?
+                        }
+                    }
+                }
+            }
+        }
+        false => load.await?,
+    };
     sampler.phase("settle");
     let settle_seconds = run::settle(engine.as_ref(), plan.settle_within).await?;
     eprintln!(
@@ -212,6 +264,14 @@ async fn measured(
         engine.name()
     );
     let settled = engine.layout().await?;
+    let mut disk = serde_json::Map::new();
+    if plan.disk_report {
+        // Settled, every directory holds something: before the long part.
+        disk.insert(
+            "after_settle".into(),
+            require_directories(dirs, true).await?,
+        );
+    }
     sampler.phase("warmup");
     let (warmup_seconds, warmup_refused) = run::warm(engine.as_ref(), warmup).await?;
     sampler.phase("measure");
@@ -224,6 +284,11 @@ async fn measured(
         floor.p50_ms.median,
         floor.p99_ms.median
     );
+    if plan.disk_report {
+        // Hours of measure are never thrown away for a figure: a problem now
+        // is recorded in the report under "problems", not raised.
+        disk.insert("after_measure".into(), recorded_directories(dirs).await?);
+    }
     Ok((
         Phases {
             load_seconds,
@@ -232,11 +297,45 @@ async fn measured(
             warmup_refused,
             measure_seconds: started.elapsed().as_secs_f64(),
             rows_per_second_loading: plan.rows as f64 / load_seconds,
+            disk: plan.disk_report.then_some(Value::Object(disk)),
         },
         measured,
         floor,
         settled,
     ))
+}
+
+/// What the engine's directories hold (`--disk-report`), logged, and an
+/// error naming every directory that is missing, unmeasurable or (with
+/// `filled`) empty: a run does not go on without its disk figures.
+async fn require_directories(dirs: &[(String, std::path::PathBuf)], filled: bool) -> Result<Value> {
+    let dirs = dirs.to_vec();
+    let found = tokio::task::spawn_blocking(move || sample::directories(&dirs)).await?;
+    eprintln!("disk report: {found}");
+    let problems = sample::unmeasured(&found, filled);
+    ensure!(
+        problems.is_empty(),
+        "--disk-report: {}",
+        problems.join("; ")
+    );
+    Ok(found)
+}
+
+/// The same report, never an error for what it finds: the directories'
+/// problems, if any, are in it under "problems" and on stderr.
+async fn recorded_directories(dirs: &[(String, std::path::PathBuf)]) -> Result<Value> {
+    let dirs = dirs.to_vec();
+    let mut found = tokio::task::spawn_blocking(move || sample::directories(&dirs)).await?;
+    eprintln!("disk report: {found}");
+    let problems = sample::unmeasured(&found, true);
+    if !problems.is_empty() {
+        eprintln!(
+            "--disk-report (not fatal, the run is measured): {}",
+            problems.join("; ")
+        );
+        found["problems"] = json!(problems);
+    }
+    Ok(found)
 }
 
 /// The engine's anonymous memory at rest: read once settled, warmed and
@@ -336,18 +435,23 @@ async fn vellev(
         // is loaded, or the run fails.
         Vellev::threads_as_set(&engine.metrics().await?, pinning.cpus)?;
         let cgroups = vec![up.vellev.cgroup()?, up.postgres.cgroup()?];
-        let sampler = Sampler::start(
+        let mut sampler = Sampler::start(
             cgroups.clone(),
             args.data.clone(),
             "create",
             Some(format!("http://127.0.0.1:{}/metrics", docker::VELLEV_METRICS_PORT)),
         );
+        sampler.dirs = vec![
+            ("store".to_string(), up.store.clone()),
+            ("cache".to_string(), up.cache.clone()),
+            ("postgres".to_string(), data.join("postgres")),
+        ];
         let (phases, measured, floor, settled) =
             measured(engine.clone(), &sampler, fixture, truth, plan, queries, warmup).await?;
         let at_rest = steady(&cgroups, &args.data).await?;
         sampler.phase("hybrid");
         let reference = run::vellev_reference(&engine, queries, truth).await?;
-        let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only).await?;
+        let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only || plan.matched_only).await?;
         let mut settings = engine.settings().await?;
         // The segments once the writes settled, beside those after
         // measuring: the gate holds them to be the same.
@@ -472,13 +576,14 @@ async fn weaviate(
         };
         let engine = Arc::new(Weaviate::new(&url, index)?);
         let cgroups = vec![container.cgroup()?];
-        let sampler = Sampler::start(cgroups.clone(), args.data.clone(), "create", None);
+        let mut sampler = Sampler::start(cgroups.clone(), args.data.clone(), "create", None);
+        sampler.dirs = vec![("weaviate".to_string(), data.clone())];
         let (phases, measured, floor, _) =
             measured(engine.clone(), &sampler, fixture, truth, plan, queries, warmup).await?;
         let at_rest = steady(&cgroups, &args.data).await?;
         sampler.phase("hybrid");
         let reference = run::weaviate_reference(engine.as_ref(), queries, plan.rows).await?;
-        let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only).await?;
+        let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only || plan.matched_only).await?;
         let settings = engine.settings().await?;
         sampler.phase("open");
         engine.set(engine.points(10)[0]).await?;
@@ -894,8 +999,10 @@ async fn main() -> Result<()> {
         reps: args.reps,
         batch: args.batch,
         in_flight: args.in_flight,
-        settle_within: Duration::from_secs(3 * 3600),
+        settle_within: Duration::from_secs(args.settle_within_secs),
         defaults_only: args.gate_only,
+        matched_only: args.matched_only,
+        disk_report: args.disk_report,
         burst_sizes: match args.gate_only {
             true => vec![],
             false => args.burst_sizes.clone(),
@@ -1070,4 +1177,46 @@ async fn main() -> Result<()> {
     println!("{summary}");
     ensure!(gate.passed, "the hard gate failed: see summary.md");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
+        let mut argv = vec![
+            "vellev-bench",
+            "--fixture",
+            "f",
+            "--truth",
+            "t",
+            "--rows",
+            "1",
+            "--out",
+            "o",
+            "--data",
+            "d",
+            "--vellev-image",
+            "v",
+            "--weaviate-image",
+            "w",
+            "--postgres-image",
+            "p",
+        ];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv)
+    }
+
+    #[test]
+    fn a_settle_may_take_three_hours_unless_the_run_says_less() {
+        assert_eq!(parse(&[]).unwrap().settle_within_secs, 3 * 3600);
+        assert_eq!(
+            parse(&["--settle-within-secs", "6480"])
+                .unwrap()
+                .settle_within_secs,
+            6480
+        );
+        assert!(parse(&["--settle-within-secs", "0"]).is_err());
+        assert!(parse(&["--settle-within-secs", "soon"]).is_err());
+    }
 }
