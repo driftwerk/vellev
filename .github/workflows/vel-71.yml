@@ -1,0 +1,46 @@
+# Temporary (VEL-71): taken out before merging.
+name: VEL-71
+
+on:
+  push:
+    branches: [vel-71]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  cause:
+    name: "Cause: ${{ matrix.case }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [warm, embed, turn-not-taken, thread-not-at-open]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 .github/vel-71/inject.py ${{ matrix.case }}
+      - if: matrix.case == 'warm'
+        run: cargo test --locked -p vellev-node --test warm
+      - if: matrix.case == 'embed'
+        run: >-
+          cargo test --locked -p vellev --test api -- --exact
+          a_collection_that_embeds_takes_text_and_falls_back_to_words_when_it_cannot
+          a_read_turned_away_after_something_costly_was_done_for_it_stays_counted
+      # DW-1030 is not fixed here (partition.rs waits): the job passes when
+      # the delay makes the test fail, and says on which of its checks.
+      - if: matrix.case == 'turn-not-taken' || matrix.case == 'thread-not-at-open'
+        env:
+          WANTED: ${{ matrix.case == 'turn-not-taken' && 'the turn is kept' || 'the turn is let go' }}
+        run: |
+          if cargo test --locked -p vellev-storage --lib a_turn_at_a_large_file >out.log 2>&1; then
+            cat out.log; echo "the test passed with the delay"; exit 1
+          fi
+          cat out.log
+          grep -A3 "panicked at" out.log | grep "$WANTED"
