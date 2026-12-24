@@ -1133,7 +1133,7 @@ impl Partition {
                             if let Some(Hook(then)) = replaying {
                                 then();
                             }
-                            let together = threads.run(|| state.apply_together(&logs))?;
+                            let together = threads.replay(|| state.apply_together(&logs))?;
                             Ok::<_, StorageError>((state, together, seen))
                         })
                         .await??;
@@ -1171,7 +1171,7 @@ impl Partition {
                         }
                         let prepared: Vec<state::Prepared> = published.read(|state| {
                             let (prepared, tokenized) =
-                                threads.run(|| state.prepared_together(run));
+                                threads.replay(|| state.prepared_together(run));
                             most.tokenized_on = most.tokenized_on.max(tokenized);
                             if state.coding_anything() {
                                 most.coded_on = most.coded_on.max(tokenized);
@@ -1359,7 +1359,7 @@ impl Partition {
         let key = key.to_string();
         let (state, together) = blocking(move || {
             let (position, after) = (manifest.position, manifest.replay_after);
-            threads.run(move || {
+            threads.replay(move || {
                 State::from_manifest(&key, manifest, segments)?
                     .replayed(&key, position, after, &replay)
             })

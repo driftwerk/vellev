@@ -7,6 +7,7 @@
 //! make, which this one only frees, are dropped [`unbooked`].
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
@@ -233,22 +234,31 @@ pub(crate) fn carried<T>(work: impl FnOnce() -> T + Send + 'static) -> impl FnOn
     }
 }
 
-/// How many pools there are, at the most.
-const POOLS_KEPT: usize = 4;
+/// How many pools replays share, whatever the decode slots are.
+const REPLAY_POOLS: usize = 4;
 
-/// The pools loads' parallel work runs on: made as they are first needed,
-/// [`POOLS_KEPT`] at the most, and kept for the life of the process. A thread
-/// that exits leaves memory behind it (an epoch's garbage, a couple of KiB),
-/// which no account can be told of.
+/// What a run is for, each with pools of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Work {
+    /// A segment's decode, under a decode slot: as many pools as a pool has
+    /// threads, which is as many as there are slots, so that no decode ever
+    /// waits here and the slots alone say who goes next.
+    Decode,
+    /// A replay of logs, under no slot: [`REPLAY_POOLS`], which no decode
+    /// waits behind.
+    Replay,
+}
+
+/// The pools of one kind and size: made as they are first needed, and kept
+/// for the life of the process. A thread that exits leaves memory behind it
+/// (an epoch's garbage, a couple of KiB), which no account can be told of.
+#[derive(Default)]
 struct Pools {
     free: Vec<rayon::ThreadPool>,
     made: usize,
 }
 
-static POOLS: Mutex<Pools> = Mutex::new(Pools {
-    free: Vec::new(),
-    made: 0,
-});
+static POOLS: Mutex<BTreeMap<(Work, usize), Pools>> = Mutex::new(BTreeMap::new());
 static GIVEN_BACK: Condvar = Condvar::new();
 
 thread_local! {
@@ -258,45 +268,55 @@ thread_local! {
 
 /// The threads a load's parallel work runs on. Where it has an account, each
 /// run borrows a pool for itself, so that no thread takes up another load's
-/// work and books it wrong, and gives it back as the run ends: how many there
-/// are does not grow with the loads at once. A run waits for one, so it is
-/// made off the async threads. Without an account, the caller's own threads.
+/// work and books it wrong, and gives it back as the run ends: how many
+/// threads there are does not grow with the loads at once. A run may wait for
+/// a pool, so it is made off the async threads. Without an account, the
+/// caller's own threads.
 pub(crate) struct Threads {
     account: Option<Arc<Account>>,
     size: usize,
 }
 
 /// A pool while it is lent: given back as this goes, however the work ends.
-struct Lent(Option<rayon::ThreadPool>);
+struct Lent {
+    pool: Option<rayon::ThreadPool>,
+    of: (Work, usize),
+}
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        let Some(pool) = self.0.take() else {
+        let Some(pool) = self.pool.take() else {
             return;
         };
         pool.broadcast(|_| LENT_TO.set(None));
         // The pools are the process's: see the module's note.
         unbooked(|| {
-            POOLS.lock().expect("pools lock").free.push(pool);
-            GIVEN_BACK.notify_one();
+            let mut pools = POOLS.lock().expect("pools lock");
+            pools.entry(self.of).or_default().free.push(pool);
+            // Waiters for other pools are woken too, and look again.
+            GIVEN_BACK.notify_all();
         });
     }
 }
 
 impl Threads {
-    /// Of `size` threads a run.
+    /// Of `size` threads a run: the decode slots there are.
     pub(crate) fn of_the_current_account(size: usize) -> Result<Self, String> {
         let threads = Self {
             account: current(),
             size,
         };
-        // One made now, where a failure to make it can be told.
+        // One of each made now, where a failure to make it can be told: no
+        // run then waits for a pool that never comes.
         if threads.account.is_some() {
             unbooked(|| {
                 let mut pools = POOLS.lock().expect("pools lock");
-                if pools.made == 0 {
-                    pools.free.push(Self::made(size)?);
-                    pools.made = 1;
+                for work in [Work::Decode, Work::Replay] {
+                    let of = pools.entry((work, size)).or_default();
+                    if of.made == 0 {
+                        of.free.push(Self::made(size)?);
+                        of.made = 1;
+                    }
                 }
                 Ok::<_, String>(())
             })?;
@@ -314,18 +334,30 @@ impl Threads {
 
     /// A free pool, or a new one while there may be one more, or else the
     /// next one given back.
-    fn borrowed(&self) -> Lent {
+    fn borrowed(&self, work: Work) -> Lent {
+        let of = (work, self.size);
+        let most = match work {
+            Work::Decode => self.size,
+            Work::Replay => REPLAY_POOLS,
+        };
         unbooked(|| {
             let mut pools = POOLS.lock().expect("pools lock");
             loop {
-                if let Some(pool) = pools.free.pop() {
-                    return Lent(Some(pool));
+                let kept = pools.entry(of).or_default();
+                if let Some(pool) = kept.free.pop() {
+                    return Lent {
+                        pool: Some(pool),
+                        of,
+                    };
                 }
-                if pools.made < POOLS_KEPT {
+                if kept.made < most {
                     // Where no more can be made, those there are do.
                     if let Ok(pool) = Self::made(self.size) {
-                        pools.made += 1;
-                        return Lent(Some(pool));
+                        kept.made += 1;
+                        return Lent {
+                            pool: Some(pool),
+                            of,
+                        };
                     }
                 }
                 pools = GIVEN_BACK.wait(pools).expect("pools lock");
@@ -333,12 +365,22 @@ impl Threads {
         })
     }
 
+    /// A segment's decode, made under a decode slot.
     pub(crate) fn run<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        self.on(Work::Decode, work)
+    }
+
+    /// A replay of logs.
+    pub(crate) fn replay<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        self.on(Work::Replay, work)
+    }
+
+    fn on<T: Send>(&self, kind: Work, work: impl FnOnce() -> T + Send) -> T {
         let Some(account) = &self.account else {
             return work();
         };
-        let lent = self.borrowed();
-        let pool = lent.0.as_ref().expect("lent until dropped");
+        let lent = self.borrowed(kind);
+        let pool = lent.pool.as_ref().expect("lent until dropped");
         pool.broadcast(|_| LENT_TO.set(Some(account.enter())));
         pool.install(work)
     }
@@ -472,12 +514,12 @@ fn counting() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{given, Account, Threads, POOLS_KEPT};
+    use super::{given, Account, Threads};
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// However many loads run parallel work at once, the threads they run on
-    /// are those of [`POOLS_KEPT`] pools and no more.
+    /// are those of as many pools as a pool has threads, and no more.
     #[test]
     fn loads_at_once_run_on_a_bounded_set_of_threads() {
         use rayon::prelude::*;
@@ -503,7 +545,7 @@ mod tests {
             }
         });
         let ran_on = ran_on.lock().unwrap().len();
-        assert!(ran_on <= POOLS_KEPT * SIZE, "{ran_on} threads ran");
+        assert!(ran_on <= SIZE * SIZE, "{ran_on} threads ran");
     }
 
     /// As many loads decode at once as there are decode slots, which is the
