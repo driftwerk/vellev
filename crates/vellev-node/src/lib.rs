@@ -3372,7 +3372,7 @@ impl Node {
     }
 
     /// How many bytes over its memory budget the last sweep left the node,
-    /// with nothing more it could let go: 0 within it.
+    /// with nothing more it would let go: 0 within it.
     pub fn over_budget(&self) -> u64 {
         self.0.over_budget.load(Ordering::Relaxed)
     }
@@ -4551,9 +4551,10 @@ impl Inner {
         writers + copies
     }
 
-    /// The larger of what the tenants and copies held are counted at and
-    /// what their rows are reckoned at: a sweep lets go by either, so
-    /// warming stops by either.
+    /// The larger of the two figures a sweep lets go by, as they stand: what
+    /// the tenants and copies held are counted at, with the loads under way,
+    /// and what their rows are reckoned at, each with abandoned merges.
+    /// Warming stops by either.
     fn held_by_either(&self) -> usize {
         let open = self.opened();
         let writers = (open.tenants.values())
@@ -4567,7 +4568,13 @@ impl Inner {
             .fold((0, 0), |(counted, reckoned), held| {
                 (counted + held.counted(), reckoned + held.resident)
             });
-        counted.max(reckoned)
+        let loading = self.loads.loading().unwrap_or(0);
+        let loading = usize::try_from(loading).unwrap_or(usize::MAX);
+        let abandoned = self.merge_builds.abandoned();
+        counted
+            .saturating_add(loading)
+            .max(reckoned)
+            .saturating_add(abandoned)
     }
 
     /// Call `f` with each tenant written for, under the node's lock and
@@ -4690,7 +4697,9 @@ impl Inner {
                     if total.saturating_sub(taken.freed) <= budget {
                         break;
                     }
-                    if held.unused < held.keep_for || Some(held.unused) == latest {
+                    // A copy warming opened that nobody has read was not used.
+                    let used_of_late = held.unused < held.keep_for || Some(held.unused) == latest;
+                    if !held.warmed && used_of_late {
                         continue;
                     }
                 }

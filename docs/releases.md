@@ -521,6 +521,9 @@ whole (write beside it and rename), so that none is read half-written.
 - **A restarted node opens what it lately served before it is read**
   (`VELLEV_WARM_TENANTS`, 16; 0 for none): it keeps a list of those
   tenants in its cache directory and opens copies of them as it starts.
+  It stops for good, until the next start, once its share of the memory budget
+  is filled, counting the tenants being opened at that moment: one large open
+  while the node starts can end it early for the rest of the list.
   Opening a tenant fetches the logs it replays sixteen at a time, named by
   the commits the coordinator records, rather than one after another.
 - **Metrics for Prometheus**, on a listener of their own: set

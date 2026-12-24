@@ -532,22 +532,33 @@ async fn the_node_is_over_by_its_rows_where_its_loads_took_less() {
     first.shutdown().await;
     drop(first);
     let tenant = TenantId::new(TENANTS[0]).unwrap();
+    // What it comes to by its rows, and what it is counted at.
+    let unsaid = Understated::unsaid();
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&tenant).await.unwrap());
+    let rows = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+    drop(unsaid);
     let _understated = Understated::now();
-
     let probe = node(&coordinator, &blobs, None);
     drop(probe.tenant(&tenant).await.unwrap());
     let counted = probe.resident();
     probe.shutdown().await;
     drop(probe);
 
-    let node = node(&coordinator, &blobs, Some(counted + 64 * 1024));
+    // More than a load under way counts at the least, so that one that
+    // lingered would not put the node over by itself.
+    let budget = counted + 512 * 1024;
+    let node = node(&coordinator, &blobs, Some(budget));
     drop(node.tenant(&tenant).await.unwrap());
     // Just used, so kept.
     node.sweep_now().await;
-    assert!(node.resident() <= counted + 64 * 1024, "counted within");
+    assert!(node.resident() <= budget, "counted within");
+    let (over, by_rows) = (node.over_budget(), (rows - budget) as u64);
     assert!(
-        node.over_budget() > 0,
-        "over by its rows, and said to be within"
+        over.abs_diff(by_rows) < 100_000,
+        "said to be {over} over, {by_rows} by its rows"
     );
 }
 
@@ -609,9 +620,10 @@ async fn warming_stops_by_the_rows_where_its_loads_took_less() {
     );
 
     // Room by their rows for one copy within the share and not for two, and
-    // then not for one at all. As counted there is room for two either way.
+    // then not for one at all. As counted there is room for two in the first
+    // and for one in the second, so that neither stops as counted.
     for (memory, kept) in [(rows * 2, 1), (rows / 2, 0)] {
-        assert!(counted * 2 <= memory / 4 * 3 || kept == 0);
+        assert!(counted * if kept == 1 { 2 } else { 1 } <= memory / 4 * 3);
         // The same list each time.
         std::fs::write(&list, &listed).unwrap();
         let again = warming(Some(memory));
@@ -628,6 +640,151 @@ async fn warming_stops_by_the_rows_where_its_loads_took_less() {
         assert_eq!(again.copies(), kept, "budget {memory}: copies kept");
         again.shutdown().await;
     }
+}
+
+/// M6-R7: a copy warming opened that nobody has read was not used: a load under
+/// way lets it go within the window, and keeps the tenant that was used. One
+/// that has been read is kept, as any tenant used within the window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warmed_copy_nobody_read_is_not_kept_as_used_of_late() {
+    let _alone = ALONE.lock().await;
+    for read in [false, true] {
+        warmed_then(read).await;
+    }
+}
+
+/// A copy warmed, `read` or not, then another tenant used, then an open.
+async fn warmed_then(read: bool) {
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 10).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [warmed, used, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("warm.json");
+    let reading = warming_node(&coordinator, &blobs, &list, None);
+    drop(reading.reader(&warmed, Freshness::Eventual).await.unwrap());
+    reading.shutdown().await;
+    drop(reading);
+
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.reader(&warmed, Freshness::Eventual).await.unwrap());
+    drop(probe.tenant(&used).await.unwrap());
+    let two = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    let node = warming_node(&coordinator, &blobs, &list, Some(two + 1024));
+    node.warming();
+    warming_ended(&node).await;
+    assert_eq!(node.copies(), 1, "the copy was warmed");
+    if read {
+        drop(node.reader(&warmed, Freshness::Eventual).await.unwrap());
+    }
+    // Past the second any tenant is kept, well within the window.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    drop(node.tenant(&used).await.unwrap());
+
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.sweep_now().await;
+    assert_eq!(node.copies(), usize::from(read), "read: {read}");
+    if read {
+        assert!(
+            node.over_budget() > 0,
+            "over, so the read copy was looked at"
+        );
+    }
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+}
+
+/// Warming counts the loads under way, as a sweep does.
+#[tokio::test(flavor = "multi_thread")]
+async fn warming_counts_the_loads_under_way() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 10).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [warmed, _, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("warm.json");
+    let reading = warming_node(&coordinator, &blobs, &list, None);
+    drop(reading.reader(&warmed, Freshness::Eventual).await.unwrap());
+    reading.shutdown().await;
+    drop(reading);
+
+    // A budget a load under way is past the share of by itself.
+    let node = warming_node(&coordinator, &blobs, &list, Some(FLOOR as usize));
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.warming();
+    warming_ended(&node).await;
+    assert_eq!(
+        node.opens().copies,
+        0,
+        "warmed beside a load over its share"
+    );
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+}
+
+/// A node keeping its warm list at `list`.
+fn warming_node(
+    coordinator: &Arc<dyn Coordinator>,
+    blobs: &Arc<Watched>,
+    list: &std::path::Path,
+    memory: Option<usize>,
+) -> Node {
+    Node::new(
+        coordinator.clone(),
+        blobs.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            lease: Duration::from_secs(30),
+            memory,
+            tenant_idle: Duration::from_secs(3600),
+            warm: Some(list.to_path_buf()),
+            ..Settings::new(NodeId::generate("node"))
+        },
+    )
+}
+
+/// Wait until `node`, told to warm, has read its list and ended.
+async fn warming_ended(node: &Node) {
+    let ended = async {
+        // Warming may end having opened nothing: given time to begin first.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while node.warming_now() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), ended)
+        .await
+        .expect("warming never ended");
 }
 
 /// What a writer's replay took is counted until the first flush, and no longer.
