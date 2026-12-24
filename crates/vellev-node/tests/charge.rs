@@ -566,24 +566,41 @@ async fn a_restore_keeps_the_share_of_what_it_reuses() {
 }
 
 /// A restore that brings a dropped collection back has the indexes of the
-/// segments it reuses built again, and they are counted as they are held.
+/// segments it reuses built again, and they are counted as they are held, by
+/// the writer and by a copy from the first time it catches up: once each,
+/// whether or not the segment holds a collection that stayed.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_restore_indexes_again_is_counted() {
     let _alone = ALONE.lock().await;
+    // What is dropped, and whether a second collection shares the segment.
+    for (dropped, shared) in [("notes", false), ("notes", true), ("other", true)] {
+        indexed_again(dropped, shared).await;
+    }
+}
+
+async fn indexed_again(dropped: &str, shared: bool) {
     let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
     let blobs = Watched::new();
     let first = node(&coordinator, &blobs, None);
-    written(&first, TENANTS[0], 5_000).await;
-    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = logged(&first, TENANTS[0], 5_000).await;
+    if shared {
+        writer
+            .write(vec![schema("other"), one_in("other")])
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    drop(writer);
     first.shutdown().await;
     drop(first);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
     let first = node(&coordinator, &blobs, None);
     let writer = first.tenant(&tenant).await.unwrap();
     let at = writer.flush().await.unwrap();
     let held = first.resident();
-    let notes = CollectionName::new("notes").unwrap();
+    let name = CollectionName::new(dropped).unwrap();
     writer
-        .write(vec![Mutation::DropCollection(notes)])
+        .write(vec![Mutation::DropCollection(name)])
         .await
         .unwrap();
     writer.flush().await.unwrap();
@@ -602,18 +619,24 @@ async fn what_a_restore_indexes_again_is_counted() {
     let writer = writing.tenant(&tenant).await.unwrap();
     let restored = writing.resident();
     drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
+    let first_caught_up = reading.resident();
     // And past the next checkpoint, which builds nothing again.
     writer
-        .write(vec![schema("other"), one_in("other")])
+        .write(vec![schema("third"), one_in("third")])
         .await
         .unwrap();
     writer.flush().await.unwrap();
     drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
     let caught_up = reading.resident();
-    for (who, counted) in [("the writer", restored), ("the copy", caught_up)] {
+    for (who, counted) in [
+        ("the writer", restored),
+        ("the copy", first_caught_up),
+        ("the copy past a checkpoint", caught_up),
+    ] {
         assert!(
-            counted >= held / 10 * 9 && counted <= held / 10 * 12,
-            "{held} bytes counted before the drop, {counted} by {who} after the restore"
+            counted.abs_diff(held) < 1_500_000,
+            "{dropped} dropped, shared {shared}: {held} bytes counted before, \
+             {counted} by {who} after the restore"
         );
     }
 }

@@ -508,24 +508,32 @@ impl Loaded {
         }
     }
 
-    /// A segment held already, its indexes built again if `catalog` has back
-    /// a collection they have nothing of, and then charged with what that
-    /// took: it was charged for those it had. Only with nothing else being
-    /// booked to the account meanwhile.
-    pub(crate) fn indexed_again(self, key: &str, catalog: &Catalog) -> Result<Self> {
-        let lacks = (self.indexes.as_ref()).is_some_and(|held| self.lacking(held, catalog));
-        if !lacks {
-            return Ok(self);
-        }
+    /// Whether this is a segment held already whose indexes `catalog` has
+    /// back a collection they have nothing of.
+    pub(crate) fn to_index_again(&self, catalog: &Catalog) -> bool {
+        (self.indexes.as_ref()).is_some_and(|held| self.lacking(held, catalog))
+    }
+
+    /// A segment held already, its indexes built again under `catalog`, and
+    /// what that took. Where it had none of any collection, what they come
+    /// to beyond their reckoning is added to its charge. Where it had some,
+    /// those are made again too, and its charge was for them: it is charged
+    /// afresh for the indexes alone, what its file takes beyond its
+    /// reckoning left out. Only with nothing else being booked to the
+    /// account meanwhile.
+    pub(crate) fn indexed_again(self, key: &str, catalog: &Catalog) -> Result<(Self, isize)> {
+        let had = (self.indexes.as_ref()).is_some_and(|held| !held.is_empty());
         let before = crate::account::net();
         let mut again = self.indexed_now(key, catalog)?;
         let took = before.zip(crate::account::net());
+        let took = took.map(|(before, now)| now - before);
         let reckoned = again.indexes.as_deref().map_or(0, indexes_bytes)
             + again.parts.as_ref().map_or(0, Parts::resident);
-        if let (Some(charged), Some((before, now))) = (again.charged, took) {
-            again.charged = Some(charged + now - before - reckoned as isize);
+        if let (Some(charged), Some(took)) = (again.charged, took) {
+            let kept = if had { 0 } else { charged };
+            again.charged = Some(kept + took - reckoned as isize);
         }
-        Ok(again)
+        Ok((again, took.unwrap_or(0)))
     }
 
     /// The segment with its indexes built, under the collections of
@@ -2499,8 +2507,10 @@ impl State {
     /// Charge the segments a load has just read with what it took for them,
     /// `took`, beyond what they are reckoned at, each by its size.
     /// What building the state over them all took is `built`.
-    pub(crate) fn charge_segments(&mut self, took: isize, built: isize) {
-        self.segments_took = took;
+    /// What segments held already took to be indexed again is `again`,
+    /// charged to them already.
+    pub(crate) fn charge_segments(&mut self, took: isize, built: isize, again: isize) {
+        self.segments_took = took + again;
         self.built_took = built;
         let unread = |segment: &&mut Segment| segment.charged.is_none();
         let read: usize = (self.segments.iter_mut().filter(unread))

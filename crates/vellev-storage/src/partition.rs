@@ -1293,23 +1293,43 @@ impl Partition {
         let decodes = Decodes::shared();
         let threads = account::Threads::of_the_current_account(decodes.slots());
         let threads = Arc::new(threads.map_err(StorageError::Background)?);
-        // Before any segment is read, one at a time, so that what each takes
-        // to be indexed again is told apart.
+        let open = decodes.open();
+        // Segments held whose indexes a collection brought back is missing
+        // from are indexed again before any segment is read, one at a time,
+        // so that what each takes is told apart.
         let mut held = held;
+        let mut again = 0;
         for meta in &manifest.segments {
-            if let Some(loaded) = held.remove(&meta.key) {
+            let Some(loaded) = held.remove(&meta.key) else {
+                continue;
+            };
+            let asked = catalog.clone();
+            let (mut loaded, lacks) = blocking(move || {
+                let lacks = loaded.to_index_again(&asked);
+                (loaded, lacks)
+            })
+            .await?;
+            if lacks {
+                let slot = decodes
+                    .slot(open)
+                    .await
+                    .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
                 let (key, catalog) = (meta.key.clone(), catalog.clone());
-                let threads = threads.clone();
-                let loaded =
-                    blocking(move || threads.run(move || loaded.indexed_again(&key, &catalog)))
-                        .await??;
-                held.insert(meta.key.clone(), loaded);
+                let (threads, working) = (threads.clone(), decodes.clone());
+                let (indexed, took) = blocking(move || {
+                    let _slot = slot;
+                    working.held_here();
+                    threads.run(move || loaded.indexed_again(&key, &catalog))
+                })
+                .await??;
+                loaded = indexed;
+                again += took;
             }
+            held.insert(meta.key.clone(), loaded);
         }
         // What the load holds before it reads a segment: the manifest and
         // the log tails, which are not the segments' to be charged with.
         let before = account::net();
-        let open = decodes.open();
         let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
         let segment = |meta: &SegmentMeta| {
             let (decodes, own) = (decodes.clone(), &own);
@@ -1414,7 +1434,7 @@ impl Partition {
         .await??;
         let mut state = state;
         if let (Some(took), Some(built)) = (took, built) {
-            state.charge_segments(took, built);
+            state.charge_segments(took, built, again);
         }
         self.replayed_together(together);
         Ok(state)
