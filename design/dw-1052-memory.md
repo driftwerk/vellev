@@ -1,45 +1,53 @@
-# DW-1052 design: bound what builds take, and what one tenant may hold
-Draft 2 for review. No product code yet. Code read at `8c82fee1`.
+# DW-1052 design: what one tenant may hold, and what builds may take
+Draft 3, under independent check. No product code. Code at `8c82fee1`. One run each (51670572868, 2 GiB, one sender, vectors to be made): a direction, not a limit's exact size.
 
-## Measured (run 51670572868, one run each, `main` plus counters, 2 GiB, one sender)
+## What was held at the last count before each kill
 | | 8 MiB bodies | 30 MiB bodies |
 |---|---|---|
-| Killed after | 98 s | 32 s |
-| Finished text index, at the last count | 497 MiB, 282,135 rows (≈ every acknowledged row, once) | 197 MiB, 122,010 rows |
-| Rows in unfinished indexes | 22,875 | 63,268 |
-| Text allocations in the last dump | 534 MiB (finished then 454) | 412 MiB (finished 196) |
-| So, being built (difference) | ≈ 80 MiB | ≈ 216 MiB |
-| Merge / flush row allocations | 316 / 152 MiB | 106 / 191 MiB |
-| Tenant's gauge (budget 512) | 805 MiB | 467 MiB, 2 s earlier |
+| Published rows (their text index) | 259,260 (455 MiB) | 91,510 (147 MiB) |
+| In a finished flush build, not yet published | 22,875 | 30,500 |
+| The same rows, live until then | 22,875 | 30,500 |
+| Text being built (a merge, probably) | none | 32,768 rows |
+| In neither the tenant nor the flush-build gauge | ≈ 468 MiB | ≈ 385 MiB |
+| Held by the allocator, not in use | ≈ 314 MiB | ≈ 504 MiB |
 
-At 8 MiB what is already published is most of it: bounding builds alone only delays the kill. At 30 MiB builds landing together matter. **Both bounds are needed.** The counters and dumps are up to 2 s apart. Vectors-supplied writes were not profiled.
+## Why the 1,741 MiB line did not save it
+| | 8 MiB | 30 MiB |
+|---|---|---|
+| Write line (1,536) first passed | 35 s | 24 s |
+| Hard line first sampled past | 97 s (a merge stop was logged at about 64 s, a spike between samples) | 29 s |
+| Killed | 98 s | 32 s |
+| Resident added after the hard line | ≈ 275 MiB | ≈ 214 MiB |
+| Allocated added after it | ≈ 30 MiB | ≈ 55 MiB |
 
-## How much one tenant can hold (estimate)
-Published rows cost ≈ 2.9 KiB each here (text index 1.8, the row and the rest ≈ 1.1; 940 bytes of text a row, 1536-dim vectors on disk). Room = hard line 1,741 − baseline 30 − unflushed 256 − a flush ≈ 350 − one merge build of 217 to 547 MiB = **560 to 890 MiB, about 200,000 to 300,000 rows**, less whatever freed pages are not returned. One sender writes that in 1 to 2 minutes. **Beyond it, 2 GiB is not enough: this needs a bigger node**, and the pass bar's "writes still going through" cannot hold for 5 minutes on one tenant.
+The line refuses new writes and stops one merge. It does not stop what was accepted: its flush, its indexing, its publishing. It acts when the room is already gone. So the limits below are taken **before** work is accepted, from figures the node computes, with the line left as the backstop.
 
-At the limit a write that adds rows gets a new, not-to-be-retried error (proposed 507, `tenant_full`): "this node has no room for more rows of tenant X (it holds N); delete rows, or use a node with more memory". Deletes and reads go on. **This changes behaviour and needs a yes.**
+## 1. A busy tenant whose published index keeps growing
+Keeping the index out of memory is a far larger change. **Proposed: refuse its writes at a stated size**, in bytes of the tenant's resident figure (published + unflushed; bytes, not rows, so it holds for any shape, and for heap vectors where there is no cache directory). At 2 GiB, provisionally **600 MiB** (about 200,000 rows of this shape): 1,741 − 30 baseline − a flush ≈ 350 − a merge ≈ 550 − slack for freed pages. The answer is new and not to be retried (proposed 507 `tenant_full`): "tenant X holds as much as this node has memory for; use a node with more memory, or delete rows". Deletes free nothing until a merge rewrites the segment, which is why the merge's room is kept out of the 600. **It changes behaviour and needs a yes.** A second tenant counts against the same room.
 
-## The design: one ledger, computed from what is known, not from `anon`
-`room = hard line − baseline − tenants (published + unflushed, asked of the state at adoption, not the last sweep) − reservations`. `anon` stays as the last backstop; counting it in the sum would count a running job twice.
+## 2. Limits on builds, in bytes, flush and merge apart
+**Flush: its room is taken when the write is accepted.** A write is admitted only if `tenants + flush peak of everything unflushed, this write included` fits under the line less the merge room. A flush therefore never waits for memory, nor does the flush a merge or a curve commit makes first: it is already paid for. No pool, so no flush can starve or deadlock on another. A stuck upload keeps its rows and their room, and writes are refused (429, as now).
+**Merge: whole or not at all, never waiting.** Before it is planned it reserves its whole peak: the gathered rows and the new index and vectors. The old ones it holds beside them are already in the tenants' figure, so both are counted. Too big for what is free: not planned, counted and logged, tried again at the next plan; segments stay more numerous. One that gathers more than it reserved is given up. One merge at a time at this size. No default cap on `VELLEV_MERGE_BUILD_BYTES`: a quarter of the line would end clustering; **a tight room has the same effect, and that is a cost to measure.**
+Reservations are guards inside the blocking work: released on error, cancel and panic. Writes slow before the line because the flush room is reached first.
 
-1. **Whole peak, once.** A job reserves rows, index and vectors before it starts and never asks for more while holding. A merge that gathers more than it reserved is given up.
-2. **A flush can run.** A flush pool apart from everything else, sized for the early flushes at once (2) plus one. Merges, writes and the cleaner cannot use it. A flush holds no reservation while it waits and waits only for another flush's, which needs nothing more to end. A merge must not wait for the building lock while a flush that holds it waits for the pool: the separate pools make that so. A flush still waits on the locks it waits on today.
-3. **Too big a job.** A merge whose estimate is over what could ever be free is not planned (as `merge_cap_short` today), counted and logged; segments stay more numerous. It never waits. It is skipped, not run alone or in pieces: building in pieces changes the segment format. One merge builds at a time on a node this size.
-4. **Release** is a guard moved into the blocking work, as `FlushShare` and `MergeBuild` are, so error, cancel and panic release it, and an async caller going away does not release early.
-5. **Opens and restores.** An open reserves from the log it must replay and the segments it loads (#332's charge). Restore and `restore_from` hold a second state and are reserved or refused. **Backups (DW-1123's limit): not yet read; to be settled before this part is built.**
-6. **Slowing before the line.** A write is admitted only while its rows fit beside the flush pool, which is reached well below the line; else the retryable 429 there is now, with a longer wait the nearer the tenant limit.
-7. **Freed pages** (measured: up to 0.9 GiB; returned at once, the gap was 81 MiB): after a build ends the allocator is asked to purge, and before anything is refused on `anon`. Cost to measure.
-8. **#332** counts a tenant's load cost beside its estimate: the ledger uses that figure. **#334** keeps a busy tenant at the line: unaffected, and with a tenant limit it should matter less.
-9. **Swaps and copies.** A merge holds old and new indexes: the old are inside the tenant's figure, the new inside its reservation. A read copy beside a writer is summed with it, and counts.
+## 3. The memory in neither gauge
+From the heap profiles' last dumps, by where it was allocated (a site is not proof of the present owner; the gauges are up to 2 s older):
+- **Merge's copies of rows** (`Run::merged`): 316 / 101 MiB. A running merge has no gauge of what it holds now.
+- **Text of a merge being tokenized and indexed**: 0 / 82 MiB and its postings.
+- **The live index of unflushed rows** (`apply_prepared`): 36 / 53 MiB, only part of it counted.
+- **Encode and serialise buffers**: 40 / 32 MiB; map growth 38 / 21; cleaner 8 / 4; answers 8 / 4.
+Not reconciled to the MiB.
 
-## Not proposed now
-Sharing row properties (the row "copies" largely become the published segment; the dumps do not split source from copy). Any cap on `VELLEV_MERGE_BUILD_BYTES` by default (a quarter of the line would stop merges reaching the clustered size).
+**The unflushed limit counts rows and codes, not the live index at its size.** 8,620 bytes a row: vector 6,144; text 940 × 2 = 1,880, the second 940 being the allowance for the filter and keyword indexes; 224 a row; 84 a property; about 200 of binary codes. A published row's text index costs ≈ 1,840, so the allowance is about 900 short. The admission sum above must use the index's real size.
 
-## Cost to write speed (none measured)
-Admission is one sum per write. Merges held back: more segments, slower search. One build at a time: flushes and merges may queue, writes get 429 sooner. Purging: CPU. Each part is measured by instruction counts, the production-sized load and the burst.
+## Flushing sooner, in smaller lots
+The same rows are held live and again in the build until published, so a smaller lot cuts both. 8 MiB case: three writes to a lot now; one to a lot would save about 300 MiB (estimated, linearly). 30 MiB: one write is already the lot; no gain unless a flush takes part of the memtable. Cost: three times the segments, more merges, each holding old and new. **Not proposed until that cost is measured.**
 
-## Saves, against the last dumps
-Ledger: the build overlap (≈ 80 to 216 MiB of text index, plus running flush and merge work) is bounded, not removed. Tenant limit: stops growth at about 300,000 rows. Purge: the unreturned pages. #342: the cleaner.
+## Must also be covered before building
+Opens and replays, `restore` and `restore_from` (a second state), backups (DW-1123's limit, **not yet read**), request bodies. #332's load charge is part of the tenant figure; #334 (keep a busy tenant at the line) is unaffected. A read copy beside a writer counts. Freed pages: purge after a build and before refusing on measured memory (cost unmeasured).
 
-## Order, each with a failing test first
-1. #342. 2. Tenant limit (the refusal). 3. Flush pool and ledger. 4. Purge. **Proof:** every burst case (8, 15, 30 MiB; vectors to be made and supplied; one sender then several), 5 minutes each: no kill, no acknowledged row missing, refusals counted and only as above.
+## To measure before the sizes are set
+Three runs of each case, with supplied vectors and 15 MiB bodies; longer and shorter text; each build's reserved bytes against what it took; the tenant figure against the heap (it looks low); merge sizes with and without the limit; the line sampled every 100 ms.
+
+## Proof
+Every burst case, one sender then several, at least 5 minutes: never killed, no acknowledged row missing, every refusal one of the two above. One tenant at full speed will reach its limit within minutes: "writes still going through" cannot hold for it at 2 GiB.
