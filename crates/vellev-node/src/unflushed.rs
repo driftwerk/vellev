@@ -260,6 +260,11 @@ impl Unflushed {
         }
     }
 
+    /// The most bytes of unflushed rows held, and so the most of one write.
+    pub(crate) fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
     /// Whether `batch` is ever refused: what adds no rows is not, as deletes
     /// make room, and a client that declares its collections as it starts is
     /// not turned away.

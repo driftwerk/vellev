@@ -611,6 +611,11 @@ whole (write beside it and rename), so that none is read half-written.
   does. `VELLEV_UNFLUSHED_MB=0` turns off the bound, not the memory line. New:
   `vellev_writes_held_for_memory_total` and
   `vellev_merges_skipped_total{reason="no_room_in_memory"}`.
+- **A write that would by itself hold more than `VELLEV_UNFLUSHED_MB` is
+  refused** with 413 and the new code `too_large`, naming the new limit
+  `held_bytes`. A client of an earlier release reads both as `unknown` and
+  does not send it again. `vellev_api::Code::TooLarge` and
+  `vellev_api::Bounded::HeldBytes` are new.
 - **Merges are stopped at a hard line on measured memory.** A node whose
   cgroup has a `memory.max` watches its anonymous memory, and at
   `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),

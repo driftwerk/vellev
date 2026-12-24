@@ -513,6 +513,12 @@ changes to collections, which add no rows, are always taken:
   stop the others. Writes waiting for their vectors to be made wait within
   half the bound between them, a tenant's within a quarter; one whose way of
   embedding has nothing waiting on it is taken besides.
+  One write that would by itself hold more than the bound is refused before
+  any of its vectors are made, with 413 `too_large`, however empty the node:
+  nothing of it is stored, and sending it again changes nothing. Send it in
+  smaller batches; the refusal's `limit` is the bound, in `held_bytes`, which
+  is what the node reckons the rows will take, not the request's length. A
+  retry of a write already taken gets its first answer.
 - While anonymous memory is at or past ten points under the hard line (75%
   of `memory.max` by default) writes are refused while what a flush could
   free is a sixteenth of the bound (16 MiB at 2 GiB) or more, and it is

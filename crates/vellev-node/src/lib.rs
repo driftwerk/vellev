@@ -1485,6 +1485,22 @@ impl Tenant {
             true => self.read(|state| state.bytes_to_be_held(&batch.mutations)),
             false => 0,
         };
+        // One write over the whole bound is refused before any of its
+        // vectors are made: what others hold, or none holding anything,
+        // does not come into it. Only here, never as a log is replayed.
+        if let Some(limit) = self.unflushed.limit().filter(|limit| reckoned > *limit) {
+            // A first try of it may have been answered since it was asked.
+            if !batch
+                .request
+                .is_some_and(|request| self.read(|state| state.answered(request)))
+            {
+                return Err(given_back(NodeError::TooLarge {
+                    tenant: self.work.id.clone(),
+                    reckoned,
+                    limit,
+                }));
+            }
+        }
         // Kept with the batch until its rows are applied, and counted as
         // held by then. With vectors still to be made, only looked for now,
         // and taken once they are.
