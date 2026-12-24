@@ -1,0 +1,16 @@
+# Scratch: never merged. The tests of the limit on one write, before the fix.
+name: DW-1052 red
+on:
+  push:
+    branches: [dw-1052-red]
+permissions:
+  contents: read
+jobs:
+  red:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: The unflushed tests
+        run: cargo test --locked -p vellev-node --test unflushed
