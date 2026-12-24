@@ -26,18 +26,21 @@ jobs:
           line='        tracing_subscriber::fmt().json().init();'
           grep -qxF "$(printf '    %s' "$line")" crates/vellev/src/main.rs
           git fetch -q --depth 1 origin dw-1052-burst
-          git show FETCH_HEAD:measure/count_text.py > /tmp/count_text.py && python3 -I /tmp/count_text.py
+          for f in count_text count_write; do git show FETCH_HEAD:measure/$f.py > /tmp/$f.py && python3 -I /tmp/$f.py; done
           cat > /tmp/jem.rs <<'RS'
           std::thread::spawn(|| loop {
               use tikv_jemalloc_ctl::{epoch, stats};
               let _ = epoch::advance();
               let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
+              let memory = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").unwrap_or_default();
+              let anon: u64 = memory.lines().find_map(|l| l.strip_prefix("anon ")).and_then(|v| v.parse().ok()).unwrap_or(0);
               println!("TXT {at} {}", vellev_index::text::counted::said());
+              println!("WRT {at} anon={anon} {}", vellev_storage::dw1052::said());
               println!("JEM {at} allocated={} active={} metadata={} resident={} retained={}",
                   stats::allocated::read().unwrap_or(0), stats::active::read().unwrap_or(0),
                   stats::metadata::read().unwrap_or(0), stats::resident::read().unwrap_or(0),
                   stats::retained::read().unwrap_or(0));
-              std::thread::sleep(std::time::Duration::from_millis(250));
+              std::thread::sleep(std::time::Duration::from_millis(100));
           });
           RS
           sed -i '/^            tracing_subscriber::fmt().json().init();$/r /tmp/jem.rs' crates/vellev/src/main.rs
@@ -56,16 +59,29 @@ jobs:
   long:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    name: ${{ matrix.node }}g ${{ matrix.body }}MiB ${{ matrix.kind }} run ${{ matrix.run }}
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
+        node: [2]
+        body: [8, 15, 30]
+        kind: [made, supplied]
+        run: [1, 2, 3]
         include:
-          - {decay: heap, sizes: "8", set: "prof:true,lg_prof_interval:27,prof_prefix:/data/prof/j"}
-          - {decay: heap30, sizes: "32", set: "prof:true,lg_prof_interval:27,prof_prefix:/data/prof/j"}
-    timeout-minutes: 300
+          - {node: 4, body: 8, kind: made, run: 1}
+          - {node: 4, body: 8, kind: made, run: 2}
+          - {node: 4, body: 8, kind: made, run: 3}
+          - {node: 4, body: 30, kind: made, run: 1}
+          - {node: 4, body: 30, kind: made, run: 2}
+          - {node: 4, body: 30, kind: made, run: 3}
     steps:
-      - name: Room on the disk
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
+      - name: Room for the node and its neighbours
+        run: |
+          free -g; nproc
+          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( ${{ matrix.node }} + 4 ))
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
@@ -80,24 +96,22 @@ jobs:
           docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: Every flush refused while twenty tenants write
-        timeout-minutes: 90
+      - name: One sender
+        timeout-minutes: 25
         run: |
-          void=0
-          for size in ${{ matrix.sizes }}; do BODY_MIB=$size measure/one.sh vellev:main || void=1; done
-          sudo apt-get update -q && sudo apt-get install -yq libjemalloc-dev
-          id=$(docker create vellev:main) && docker cp "$id:/usr/local/bin/vellev" measure/vellev.bin
-          cd measure/heaps
-          best=$(for f in *.heap; do echo "$(awk '/t\*:/{split($0,a,"[:\\[ ]+"); print a[4]; exit}' "$f") $f"; done | sort -n | tail -1 | cut -d' ' -f2)
-          last=$(ls -t *.heap | head -1)
-          ls | wc -l; echo "best=$best last=$last"
-          for f in $best $last; do jeprof --collapsed ../vellev.bin "$f" > "$f.collapsed"; head -3 "$f"; done
-          exit $void
+          # The body the harness sizes by: 30 is what it calls 32.
+          BODY_MIB=$(( ${{ matrix.body }} == 30 ? 32 : ${{ matrix.body }} + (${{ matrix.body }} == 15 ? 1 : 0) )) measure/one.sh vellev:main
         env:
           OUTAGE: "300"
-          MALLOC_SET: ${{ matrix.set }}
+          KIND: ${{ matrix.kind }}
+          NODE_GB: ${{ matrix.node }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dw-1052-gap-${{ matrix.decay }}
-          path: measure/
+          name: stage1-${{ matrix.node }}g-${{ matrix.body }}-${{ matrix.kind }}-${{ matrix.run }}
+          path: measure/*.out*
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage1-log-${{ matrix.node }}g-${{ matrix.body }}-${{ matrix.kind }}-${{ matrix.run }}
+          path: measure/*.node.log

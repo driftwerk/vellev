@@ -225,7 +225,7 @@ killed = state()
 if died.is_set():
     # Started again for the rows it had acknowledged, after its leases run out.
     time.sleep(35)
-    inside("mv /data/prof/* /data/first/")
+    inside("mv /data/prof/* /data/first/ 2>/dev/null; true")
     subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
     for _ in range(600):
         if call("GET", "/health/ready", timeout=5)[0] == 200:
@@ -272,8 +272,8 @@ def missing():
 
 running = killed
 if "running=false" in state():
-    print(f"DEAD AGAIN after its restart: {state()}; given 4 GiB to count its rows", flush=True)
-    subprocess.run(["docker", "update", "--memory=4g", "--memory-swap=4g", CONTAINER], check=True, capture_output=True)
+    print(f"DEAD AGAIN after its restart: {state()}; given 8 GiB to count its rows", flush=True)
+    subprocess.run(["docker", "update", "--memory=8g", "--memory-swap=8g", CONTAINER], check=True, capture_output=True)
     subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
     for _ in range(600):
         if call("GET", "/health/ready", timeout=5)[0] == 200:
@@ -288,7 +288,7 @@ except Exception as e:
 print(f"after counting rows: {state()}", flush=True)
 print(f"OUTAGE store={STORE} kind={KIND} rows_per_write={count} writes={statuses} slowest_write={slowest:.0f}s reads={reads} slowest_read={slowest_read:.1f}s")
 print(f"OUTAGE store={STORE} kind={KIND} acked_rows={sum(c for spans in acked.values() for _, c in spans)} missing={lost} "
-      f"peak_anon_in_outage={during >> 20}MiB peak_anon={peak_anon >> 20}MiB memory_peak={peak >> 20}MiB spare={2048 - (peak >> 20)}MiB {running}")
+      f"peak_anon_in_outage={during >> 20}MiB peak_anon={peak_anon >> 20}MiB memory_peak={peak >> 20}MiB spare={int(os.environ.get("NODE_GB", "2")) * 1024 - (peak >> 20)}MiB {running}")
 print(f"OUTAGE store={STORE} kind={KIND} after_restore: tenants_taking_writes={len(taken)}/{TENANTS} last_after={max(taken.values(), default=-1):.0f}s segment_files={segments} {after}")
 ok = (lost == 0 and len(taken) == TENANTS and "oomkilled=false running=true restarts=0" == running and int(segments) > 0
       and not died.is_set() and 0 not in statuses and set(reads) == {200})
