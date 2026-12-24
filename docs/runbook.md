@@ -450,7 +450,7 @@ serves, so N nodes read N times what one would.
   of the three it was. The `_candidate_*` figures are meaningful only summed
   over complete tenants: a tenant whose walk is longer than one plan's budget
   shows a part of its candidates, then all of them once, then a part again. A tenant that stays
-  incomplete (capped, or a vanished link) keeps its resume, up to 16 tenants'
+  incomplete (capped, or still walking) keeps its resume, up to 16 tenants'
   worth, which can keep newer incomplete tenants from resuming: a matter of
   throughput, bounded.
 - `vellev_log_plans_stopped_total{reason}`: plans that listed nothing, by
