@@ -2477,6 +2477,11 @@ impl<'a> Copying<'a> {
     /// list. Whether every one of those was seen to: if not, the
     /// catch-up is to be made again from where the last one began.
     async fn catch_up(&self, since: i64, copied: &mut Copied) -> Result<bool> {
+        // What the walk was refused is not the last word: the catch-up
+        // tries each again unless the ledger says it was stored after
+        // all, and one gone from Weaviate meanwhile is nothing to list.
+        // What is refused here is listed anew.
+        copied.refused.clear();
         let class = &self.plan.class;
         let ledgered = self.plan.ledger.count(None).await?;
         let held = self.plan.records.count(None).await?;
