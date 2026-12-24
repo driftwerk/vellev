@@ -7,7 +7,9 @@ body, its vectors with it).
 import base64, json, random, struct, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
 
 BASE, METRICS, EMBED, CONTAINER, KIND, IMAGE, STORE = sys.argv[1:8]
-TENANTS, OUTAGE = 20, 300
+import os
+TENANTS, OUTAGE = int(os.environ.get("SENDERS", "20")), int(os.environ.get("OUTAGE", "300"))
+BODY_MIB = int(os.environ.get("BODY_MIB", "32"))
 rng = random.Random(1)
 WORDS = [f"w{i}" for i in range(20000)]
 
@@ -95,6 +97,9 @@ if KIND == "made":
     pool, count = [json.dumps({"body": text(940)}) for _ in range(500)], 30500
 else:
     pool, count = [json.dumps({"body": text(700)}) + ',"vector":"' + vector + '"' for _ in range(500)], 7000
+# Bodies of about BODY_MIB, the largest being just under the 32 MiB the node takes.
+count = max(100, count * BODY_MIB // 32)
+print(f"SWEEP senders={TENANTS} body_mib={len(changes(0, count, pool)) / 2**20:.1f} rows={count} kind={KIND} store={STORE}", flush=True)
 small = [json.dumps({"body": text(100)}) + ("" if KIND == "made" else ',"vector":"' + vector + '"') for _ in range(10)]
 
 acked = {name: [] for name in names}
@@ -218,7 +223,12 @@ def missing():
 
 running = killed
 peak = int(cgroup("memory.peak") or 0)
-lost = missing()
+try:
+    lost = missing()
+except Exception as e:
+    lost = -1
+    print(f"ROWS NOT COUNTED: {e!r:.300}", flush=True)
+print(f"after counting rows: {state()}", flush=True)
 print(f"OUTAGE store={STORE} kind={KIND} rows_per_write={count} writes={statuses} slowest_write={slowest:.0f}s reads={reads} slowest_read={slowest_read:.1f}s")
 print(f"OUTAGE store={STORE} kind={KIND} acked_rows={sum(c for spans in acked.values() for _, c in spans)} missing={lost} "
       f"peak_anon_in_outage={during >> 20}MiB peak_anon={peak_anon >> 20}MiB memory_peak={peak >> 20}MiB spare={2048 - (peak >> 20)}MiB {running}")
