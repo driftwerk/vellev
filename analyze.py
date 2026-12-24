@@ -22,10 +22,8 @@ total = {d: sum(s for s, _ in read(d)[0]) for d in dumps}
 order = sorted(dumps, key=lambda d: int(d.rsplit(".i", 1)[1].split(".")[0]))
 best = max(dumps, key=total.get)
 print("dumps", len(dumps), "best", best, int(total[best]) >> 20, "MiB")
-print("totals, every 25th:", [int(total[d]) >> 20 for d in order[::25]])
-# The peak, and the highest of the last fifty: what was there just before the kill.
-for path in dict.fromkeys([best, max(order[-50:], key=total.get)]):
-    stacks, base = read(path)
+
+def symbols(stacks, base):
     wanted = sorted({a - base - 1 for _, st in stacks for a in st if 0 <= a - base < 1 << 31})
     said = subprocess.run(["addr2line", "-a", "-f", "-C", "-i", "-e", sys.argv[2]], input="\n".join(map(hex, wanted)),
                           capture_output=True, text=True, check=True).stdout.split("\n")
@@ -36,26 +34,22 @@ for path in dict.fromkeys([best, max(order[-50:], key=total.get)]):
             names[at] = []
             i += 1
         elif said[i]:
-            names[at].append((said[i], re.sub(r".*/(crates/|registry/src/[^/]*/)", "", said[i + 1])))
+            names[at].append(said[i] + " " + said[i + 1])
             i += 2
         else:
             i += 1
-    groups = collections.Counter()
-    deep = collections.Counter()
+    return names
+
+KINDS = (("text", "vellev-index/src/text.rs"), ("flush_copy", "copy_rows"), ("merge_copy", "Run>::merged"),
+         ("cleaner", "Manifest"), ("cleaner", "format::Answer"), ("vector", "vellev-index/src/vector.rs"),
+         ("filter", "vellev-index/src/filter.rs"), ("apply", "apply_prepared"))
+picked = list(dict.fromkeys([best] + order[-8:]))
+read_ = {d: read(d) for d in picked}
+names = symbols([s for d in picked for s in read_[d][0]], read_[picked[0]][1])
+for d in picked:
+    stacks, base = read_[d]
+    by = collections.Counter()
     for size, st in stacks:
-        frames = [f for a in st for f in names.get(a - base - 1, [])]
-        ours = [f"{f[:110]} ({p})" for f, p in frames if "vellev" in f and "Allocator" not in f and "alloc::" not in f[:40]]
-        groups[tuple(ours[:7]) or tuple(f[:110] for f, _ in frames[:8])] += size
-        short = [f"{p}" for f, p in frames if p.startswith("vellev")]
-        for tag, mark in (("ANSWER", "format.rs:15"), ("INDEX", "text.rs:"), ("MERGE", "state.rs:841"), ("COPY", "state.rs:3937")):
-            if any(mark in p for p in short):
-                deep[(tag, " < ".join(dict.fromkeys(short)))] += size
-                break
-    print(f"\n=== {path}: {int(total[path]) >> 20} MiB")
-    for key, size in groups.most_common(30):
-        print(f"\n--- {int(size) >> 20} MiB")
-        for frame in key:
-            print("   ", frame)
-    print("\n##### callers")
-    for (tag, chain), size in deep.most_common(16):
-        print(f"DEEP {tag} {int(size) >> 20} MiB: {chain.replace('vellev-', '')}")
+        chain = " ".join(f for a in st for f in names.get(a - base - 1, []))
+        by[next((k for k, mark in KINDS if mark in chain), "rest")] += size
+    print("DUMP", d.rsplit("/", 1)[1], "total", int(total[d]) >> 20, {k: int(v) >> 20 for k, v in by.most_common()})
