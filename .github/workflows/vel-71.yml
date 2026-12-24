@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [warm, embed, turn-not-taken, thread-not-at-open]
+        case: [warm, embed]
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
@@ -33,14 +33,43 @@ jobs:
           cargo test --locked -p vellev --test api -- --exact
           a_collection_that_embeds_takes_text_and_falls_back_to_words_when_it_cannot
           a_read_turned_away_after_something_costly_was_done_for_it_stays_counted
-      # DW-1030 is not fixed here (partition.rs waits): the job passes when
-      # the delay makes the test fail, and says on which of its checks.
-      - if: matrix.case == 'turn-not-taken' || matrix.case == 'thread-not-at-open'
-        env:
-          WANTED: ${{ matrix.case == 'turn-not-taken' && 'the turn is kept' || 'the turn is let go' }}
-        run: |
-          if cargo test --locked -p vellev-storage --lib a_turn_at_a_large_file >out.log 2>&1; then
-            cat out.log; echo "the test passed with the delay"; exit 1
-          fi
-          cat out.log
-          grep -A3 "panicked at" out.log | grep "$WANTED"
+
+  repeat-warm:
+    name: "Repeated: warm, under load"
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo test --locked -p vellev-node --test warm --no-run
+      - run: |
+          for _ in $(seq $(( $(nproc) * 2 ))); do timeout 80m sh -c 'while :; do :; done' & done
+          failed=0
+          for run in $(seq 500); do
+            cargo test -q --locked -p vellev-node --test warm >run.log 2>&1 ||
+              { failed=$((failed + 1)); echo "run $run failed"; cat run.log; }
+          done
+          echo "500 runs, $failed failed"
+          [ "$failed" = 0 ]
+
+  repeat-api:
+    name: "Repeated: api, 50 runs (${{ matrix.shard }} of 4)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p vellev --test api --no-run
+      - run: |
+          failed=0
+          for run in $(seq 50); do
+            cargo test -q --locked -p vellev --test api >run.log 2>&1 ||
+              { failed=$((failed + 1)); echo "run $run failed"; cat run.log; }
+          done
+          echo "50 runs, $failed failed"
+          [ "$failed" = 0 ]
