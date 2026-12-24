@@ -1115,15 +1115,18 @@ async fn a_link_that_vanishes_below_the_start_keeps_the_plan_from_claiming_the_g
     let (run, restored) = gap_run().await;
     let records = Records::default();
     let watch = Watch::over(run.backup.clone(), true);
-    *watch.vanish.lock().unwrap() = Some(run.timeline.link(LogPosition(5)));
+    // The first link read below the start: a cut after it leaves the flag to
+    // a later plan, which does not see the link that vanished.
+    *watch.vanish.lock().unwrap() = Some(run.timeline.link(LogPosition(4)));
     let store = ReadOnly::new(watch);
-    let mut asked_to_the_end = 0;
-    for requests in [8, 12, 16, 20, 30, 40, 2_000] {
+    let mut cut_and_taken_up = 0;
+    for requests in [8, 10, 12, 14, 16, 18, 20, 24, 30, 40, 2_000] {
         let limits = Limits {
             requests,
             ..Limits::default()
         };
         let mut resume = Resume::default();
+        let mut looked_at = BTreeSet::new();
         for _ in 0..40 {
             let asked = ask(&run, &records, Duration::from_secs(60), limits);
             match plan(&store, &asked, &mut resume).await.unwrap() {
@@ -1132,12 +1135,16 @@ async fn a_link_that_vanishes_below_the_start_keeps_the_plan_from_claiming_the_g
                         !found.complete && !found.gap_checked,
                         "{requests}: {found:?}"
                     );
-                    asked_to_the_end += usize::from(found.start == restored);
+                    assert_eq!(found.start, restored);
+                    looked_at.insert(found.links_below_start);
                 }
                 Outcome::Stopped(Stopped::Budget) => break,
                 other => panic!("{requests}: {other:?}"),
             }
         }
+        // More than one count of links looked at: the walk was cut, and taken
+        // up again by a plan that did not see the link that vanished.
+        cut_and_taken_up += usize::from(looked_at.len() > 1);
     }
-    assert!(asked_to_the_end > 3);
+    assert!(cut_and_taken_up > 2, "{cut_and_taken_up}");
 }

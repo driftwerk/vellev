@@ -382,7 +382,9 @@ pub struct Resume {
     /// Whether the candidates are at the cap: the plan goes on no further.
     capped: bool,
     /// Whether a link listed below the start was gone when read: the gap is
-    /// then not claimed to be checked for as long as this timeline's run goes.
+    /// then not claimed to be checked, until the floor or the start changes
+    /// or this resume is dropped (so a link really gone keeps a tenant's plan
+    /// incomplete until its floor moves, which is about daily).
     vanished: bool,
     below: u64,
     newest_below: Option<LogPosition>,

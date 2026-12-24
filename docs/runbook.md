@@ -443,7 +443,10 @@ serves, so N nodes read N times what one would.
   what the last plans of the tenants found, added up. They say what a
   clean-up could free, never that anything was.
 - `vellev_log_plan_complete_tenants` against `vellev_log_plan_tenants`: how
-  many of those looked at every link below their start.
+  many of those looked at every link below their start. A plan that is
+  not complete was cut short by its budget, hit the candidate cap, or found a
+  link listed and gone when read; the last keeps it so until the floor
+  moves, about daily. The plan does not say which of the three it was.
 - `vellev_log_plans_stopped_total{reason}`: plans that listed nothing, by
   reason, which carries no tenant, position or key. The log line has them.
   `backup_needs` means a kept backup lists a key the shipped timeline holds

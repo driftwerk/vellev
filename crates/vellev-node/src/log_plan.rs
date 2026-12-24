@@ -224,7 +224,9 @@ impl Inner {
             }
             // Round to the one already looked at: no other is to be had.
             match key {
-                Some(key) if tried.insert(key) => {}
+                Some(key) if !tried.contains(&key) => {
+                    tried.insert(key);
+                }
                 _ => break,
             }
         }
@@ -311,10 +313,19 @@ impl Inner {
 
         let mut state = self.log_plans.state.lock().expect("log plan state");
         if state.resumes.len() >= RESUMES_KEPT && !state.resumes.contains_key(&tenant) {
+            // A plan that finished needs nothing to go on from, so those go
+            // first; then the one planned most lately, whose turn is the
+            // furthest off in a rotation, and not the one planned longest ago,
+            // whose turn is next.
+            let turn_of = |tenant: &TenantId| state.touched.get(tenant).copied().unwrap_or(0);
+            let finished =
+                |tenant: &TenantId| state.last.get(tenant).is_some_and(|last| last.complete);
             let oldest = state
                 .resumes
                 .keys()
-                .min_by_key(|tenant| state.touched.get(*tenant).copied().unwrap_or(0))
+                .filter(|tenant| finished(tenant))
+                .min_by_key(|tenant| turn_of(tenant))
+                .or_else(|| state.resumes.keys().max_by_key(|tenant| turn_of(tenant)))
                 .cloned();
             if let Some(dropped) = oldest {
                 state.resumes.remove(&dropped);
