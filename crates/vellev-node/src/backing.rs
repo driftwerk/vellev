@@ -2062,6 +2062,9 @@ async fn finished<T: Send + 'static>(
 }
 
 #[cfg(test)]
+mod listing_order_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 

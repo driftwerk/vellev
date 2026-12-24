@@ -5158,4 +5158,18 @@ mod tests {
         assert_eq!(failed(StoreOp::List, StoreFault::Timeout), 1);
         assert_eq!(failed(StoreOp::List, StoreFault::Other), 0);
     }
+
+    /// A cache lists as the store it is over does, and says so (DW-1121).
+    #[test]
+    fn a_cache_says_whether_its_store_lists_in_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let files = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let on_disk = ObjectBlobs::on_disk(Arc::new(files), dir.path());
+        let memory = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
+        for (store, ordered) in [(on_disk, false), (memory, true)] {
+            let cached = CachedBlobs::new(Arc::new(store), cache.path());
+            assert_eq!(cached.lists_from_in_key_order(), ordered);
+        }
+    }
 }
