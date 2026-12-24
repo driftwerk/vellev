@@ -1,0 +1,37 @@
+# Scratch: never merged. Ordinary write times, main against #333.
+name: DW-1052 times
+on:
+  push:
+    branches: [dw-1052-times]
+permissions:
+  contents: read
+jobs:
+  times:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          ref: 813695de628412e63852afb0536bfbb794269535
+          path: base
+      - name: Build both
+        run: |
+          docker build -q -t vellev:main base
+          rm -rf base
+          docker build -q -t vellev:branch .
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker volume create models
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Measure
+        run: measure/times.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dw-1052-times
+          path: measure/
