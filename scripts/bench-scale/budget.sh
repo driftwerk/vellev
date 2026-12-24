@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # The most hours a server may live so that what it costs, with VAT, stays
 # inside a cap (DW-638). Environment, all with the rates in force when this
-# was written (the VAT rate is assumed, the others were read; check them):
+# was written (read from Hetzner on 24 December; check them again before renting):
 #   PRICE_EUR_HOUR  EUR an hour before VAT (CCX53: 0.7267)
-#   VAT             19% as 0.19
+#   VAT             20% as 0.20 (EUR 0.8720 an hour with it, 0.7267 without)
 #   USD_PER_EUR     1.0678 (ECB, 23 December)
 #   CAP_USD         6
 #   BILLED_BY       started_hour (a started hour is paid whole: the default,
 #                   so the answer is whole hours) or minute (tenths of an hour)
 set -euo pipefail
 price="${PRICE_EUR_HOUR:-0.7267}"
-vat="${VAT:-0.19}"
+vat="${VAT:-0.20}"
 rate="${USD_PER_EUR:-1.0678}"
 cap="${CAP_USD:-6}"
 by="${BILLED_BY:-started_hour}"

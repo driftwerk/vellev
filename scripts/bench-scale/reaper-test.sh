@@ -69,6 +69,15 @@ rm -f "$API_DIR/metadata-down"
 fresh
 UPTIME_FILE="$tmp/no-such-uptime" "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1 || fail "a missing uptime file stopped the install"
 [ -s "$BENCH_DIR/deadline-epoch" ] || fail "a missing uptime file left the server with no deadline"
+# Hetzner is moving the server's location from datacenter.location to location: either is read.
+fresh; python3 -I - "$API_DIR/server.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["server"]["location"] = d["server"].pop("datacenter")["location"]
+json.dump(d, open(p, "w"))
+PY
+"$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 || fail "a server with its location at the top level was refused: $(cat "$tmp/out")"
 # One blip of the API or the metadata service is survived.
 fresh; echo 1 > "$API_DIR/blips"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 || fail "one failed call stopped the install: $(cat "$tmp/out")"
