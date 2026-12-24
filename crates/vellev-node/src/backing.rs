@@ -1114,6 +1114,7 @@ impl Inner {
             hold: self.settings.backup_claim,
             within: self.settings.request_bounds.coordinator,
             deleted: Arc::default(),
+            unanswered: Arc::default(),
             releasing: self.releasing.clone(),
         };
         let asked = self.settings.claim_clock.now();
@@ -1540,6 +1541,97 @@ impl Blobs for Deleting {
     }
 }
 
+/// Notes on drop that a delete was not answered as done.
+#[cfg(test)]
+struct NotingUnanswered<'a> {
+    to: &'a AtomicBool,
+    done: bool,
+}
+
+#[cfg(test)]
+impl Drop for NotingUnanswered<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.to.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A store that notes each delete sent through it that was not answered as
+/// done, and keeps the note: one that errors, is given up, or whose future
+/// is dropped may yet land, for the store may have it, and a later delete
+/// answered as done says nothing of it. For a claim to back up under which
+/// old log is cleared (DW-668), whose deletes go one at a time; contrast
+/// [`Deleting`], which notes any delete sent.
+#[cfg(test)]
+#[derive(Debug)]
+struct Pruning {
+    inner: Arc<dyn Blobs>,
+    unanswered: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl Blobs for Pruning {
+    fn as_written(&self, key: &str) -> bool {
+        self.inner.as_written(key)
+    }
+    fn lists_from_in_key_order(&self) -> bool {
+        self.inner.lists_from_in_key_order()
+    }
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn put_new(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<Created> {
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    fn lands_within(&self) -> Duration {
+        self.inner.lands_within()
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.inner.put_parts(key, parts).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list_from(prefix, after, limit).await
+    }
+    async fn list_within(
+        &self,
+        prefix: &str,
+        each: Duration,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list_within(prefix, each).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        // Noted when this is dropped unless the answer was that it was done:
+        // an error, a request given up, and a future dropped, all alike.
+        let mut noting = NotingUnanswered {
+            to: &self.unanswered,
+            done: false,
+        };
+        let answered = self.inner.delete(key).await;
+        noting.done = answered.is_ok();
+        answered
+    }
+}
+
 /// What a claim is the right to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Right {
@@ -1564,6 +1656,10 @@ pub(crate) struct Claimed {
     /// Whether a delete was sent under the claim, through a store that
     /// says so ([`Claim::deleting_through`]).
     pub(crate) deleted: Arc<AtomicBool>,
+    /// Whether a delete sent under the claim through a store that says so
+    /// (`Claim::pruning_through`) has not been answered as done: sent
+    /// and not answered, answered with an error, or dropped.
+    pub(crate) unanswered: Arc<AtomicBool>,
     /// The tasks that let go a claim dropped before it was let go, for
     /// whoever must wait for them ([`Inner::backing_ended`]).
     pub(crate) releasing: Releasing,
@@ -1726,14 +1822,32 @@ impl Claim {
     /// `made`. The release runs on a task of its own, as a dropped claim's
     /// does, so that whoever stops waiting here does not leave the claim
     /// to run out.
-    pub(crate) async fn let_go(mut self, made: bool) {
+    ///
+    /// **Not if a delete sent under a claim to back up through
+    /// [`Self::pruning_through`] was not answered as done:** it may yet
+    /// land, and the claim is what keeps another node from claiming the
+    /// tenant until it has (see [`Self::left_to_run_out`]), so it is
+    /// dropped, to run out, whichever way the work ends. A claim to purge
+    /// is let go as it was: its flag says only that a delete was sent, and
+    /// whoever lets it go has had every one answered. Returns whether the
+    /// claim was let go.
+    pub(crate) async fn let_go(mut self, made: bool) -> bool {
         self.renewing.abort();
+        if self.of.right == Right::BackUp && self.of.unanswered.load(Ordering::SeqCst) {
+            tracing::warn!(
+                tenant = %self.of.tenant,
+                "a claim with a delete that may yet land is left to run out"
+            );
+            // Dropped here, with `let_go` false, so `Drop` leaves it.
+            return false;
+        }
         self.let_go = true;
         let of = self.of.clone();
         let releasing = tokio::spawn(async move { of.released(made).await });
         if releasing.await.is_err() {
             tracing::warn!(tenant = %self.of.tenant, "a claim's release did not run to its end");
         }
+        true
     }
 
     /// Stop renewing a claim the coordinator has ended already, as it has
@@ -1753,10 +1867,29 @@ impl Claim {
         })
     }
 
+    /// `store`, noting on the claim each delete sent through it that was
+    /// not answered as done: so that the claim, dropped, knows whether one
+    /// may still be on its way ([`Claim::left_to_run_out`]). For deletes
+    /// sent one at a time, as clearing old log does (DW-668): not
+    /// [`Claim::deleting_through`], which notes any delete sent.
+    ///
+    /// Built for tests only until the clearing of old log is (build step 3
+    /// of the design), as nothing else uses it.
+    #[cfg(test)]
+    pub(crate) fn pruning_through(&self, store: Arc<dyn Blobs>) -> Arc<dyn Blobs> {
+        Arc::new(Pruning {
+            inner: store,
+            unanswered: self.of.unanswered.clone(),
+        })
+    }
+
     /// Whether the claim, dropped now, is to be left to run out rather
-    /// than let go: a claim to purge under which a delete was sent. The
-    /// purge it was dropped from did not end well, or it would have been
-    /// let go or ended, so the fate of its last deletes is not known: one
+    /// than let go: a claim to purge under which a delete was sent, or (from
+    /// DW-668, once clearing old log uses it) a claim to back up under which
+    /// a delete was sent through `pruning_through` that was not answered as
+    /// done. The work it was dropped from did not end well, or it would
+    /// have been let go or ended, so the fate of its last deletes is not
+    /// known: one
     /// given up unanswered, or cut short with the work, may yet land. It
     /// lands within what a request to the store may take, and was sent
     /// while the claim was taken for held, a third of a hold before it
@@ -1768,7 +1901,13 @@ impl Claim {
     /// on the very keys, if it took the old one's lineage up from a
     /// backup.
     fn left_to_run_out(&self) -> bool {
-        self.of.right == Right::Purge && self.of.deleted.load(Ordering::SeqCst)
+        match self.of.right {
+            Right::Purge => self.of.deleted.load(Ordering::SeqCst),
+            // A backup's claim under which a delete was sent that may yet
+            // land: one that errored, was given up or was dropped. Every
+            // other exit lets the claim go at once.
+            Right::BackUp => self.of.unanswered.load(Ordering::SeqCst),
+        }
     }
 }
 
@@ -1777,8 +1916,9 @@ impl Claim {
 /// own, which runs to its end whatever becomes of the one that held the
 /// claim: so a claim is not left to run out because the work under it was
 /// cut short. One that cannot be let go, the coordinator not answering,
-/// runs out by itself; and one to purge under which a delete was sent is
-/// left to ([`Claim::left_to_run_out`]).
+/// runs out by itself; and one to purge under which a delete was sent, or
+/// to back up under which one was left unanswered, is left to
+/// ([`Claim::left_to_run_out`]).
 impl Drop for Claim {
     fn drop(&mut self) {
         self.renewing.abort();
@@ -1917,9 +2057,12 @@ mod tests {
     use futures::TryStreamExt;
     use tokio::time::Instant;
 
+    use vellev_storage::coordinator::{ManualClock, MemoryCoordinator};
+
     use super::*;
 
     const WITHIN: Duration = Duration::from_secs(10);
+    const HOUR: Duration = Duration::from_secs(60 * 60);
     /// Less than the bound, and more than it by the second time.
     const EACH: Duration = Duration::from_secs(6);
 
@@ -2341,6 +2484,342 @@ mod tests {
         deleting.put_parts("file", coming(file())).await.unwrap();
         assert_eq!(*inner.kept.lock().unwrap(), file());
         assert!(!deleting.sent.load(Ordering::SeqCst));
+    }
+
+    /// A clock that stands still: a claim is never past its deadline. A test
+    /// must not advance virtual time past a hold's third with the claim
+    /// alive: its renewal would wake, find the clock unmoved and sleep again.
+    #[derive(Debug)]
+    struct Still;
+
+    impl ClaimClock for Still {
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    /// A claim to `right` on a tenant, taken as if at time zero, and the
+    /// tasks that let go claims dropped unreleased, which a claim let go
+    /// on its drop adds one to and one left to run out adds none.
+    fn claim_to(right: Right) -> (Claim, Releasing) {
+        let releasing = Releasing::default();
+        let claimed = Claimed {
+            right,
+            coordinator: Arc::new(vellev_storage::coordinator::MemoryCoordinator::new(
+                Arc::new(vellev_storage::coordinator::SystemClock),
+            )),
+            clock: Arc::new(Still),
+            tenant: TenantId::new("acme").unwrap(),
+            id: Uuid::new_v4(),
+            hold: Duration::from_secs(60),
+            within: WITHIN,
+            deleted: Arc::default(),
+            unanswered: Arc::default(),
+            releasing: releasing.clone(),
+        };
+        (claimed.renewed(Duration::ZERO), releasing)
+    }
+
+    fn released(releasing: &Releasing) -> usize {
+        releasing.lock().unwrap().len()
+    }
+
+    /// Pins what purge does with its claim, which a change to the claims
+    /// (DW-668 retention) must leave as it is: a purge that sent a delete
+    /// and was dropped leaves its claim to run out, for the delete may yet
+    /// land (see `Claim::left_to_run_out`).
+    #[tokio::test]
+    async fn a_claim_to_purge_dropped_after_a_delete_was_sent_is_left_to_run_out() {
+        let (claim, releasing) = claim_to(Right::Purge);
+        let store = claim.deleting_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        drop(claim);
+        assert_eq!(released(&releasing), 0, "let go with a delete sent");
+    }
+
+    #[tokio::test]
+    async fn a_claim_to_purge_dropped_before_any_delete_was_sent_is_let_go() {
+        let (claim, releasing) = claim_to(Right::Purge);
+        let _store = claim.deleting_through(in_memory());
+        drop(claim);
+        assert_eq!(released(&releasing), 1, "left to run out with no delete");
+    }
+
+    /// A claim to purge answers only for the deletes sent through
+    /// `deleting_through`: one noted unanswered by the other wrapper changes
+    /// nothing for it.
+    #[tokio::test]
+    async fn a_claim_to_purge_ignores_a_delete_noted_unanswered_by_the_other_wrapper() {
+        let (claim, releasing) = claim_to(Right::Purge);
+        let store = claim.pruning_through(Arc::new(Paced::default()));
+        store.delete("a-file").await.unwrap_err();
+        drop(claim);
+        assert_eq!(released(&releasing), 1, "left to run out");
+    }
+
+    /// A claim to back up is let go on its drop whatever was deleted through
+    /// `deleting_through`, today: only purge's is left to run out by it.
+    #[tokio::test]
+    async fn a_claim_to_back_up_dropped_after_a_delete_was_sent_is_let_go() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.deleting_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        drop(claim);
+        assert_eq!(released(&releasing), 1, "left to run out");
+    }
+
+    /// A store whose deletes are never answered.
+    #[derive(Debug)]
+    struct Hangs;
+
+    #[async_trait::async_trait]
+    impl Blobs for Hangs {
+        async fn put(&self, key: &str, _bytes: Bytes) -> vellev_storage::Result<()> {
+            Err(whole(key))
+        }
+        async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+            Err(whole(key))
+        }
+        async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+            Err(whole(prefix))
+        }
+        async fn delete(&self, _key: &str) -> vellev_storage::Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    /// Clearing old log deletes under a claim to back up, one at a time. A
+    /// delete that was answered as done leaves nothing on its way, so the
+    /// claim is let go at once.
+    #[tokio::test]
+    async fn a_claim_to_back_up_dropped_after_its_deletes_were_answered_is_let_go() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.pruning_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        store.delete("another").await.unwrap();
+        drop(claim);
+        assert_eq!(released(&releasing), 1, "left to run out");
+    }
+
+    /// One answered with an error, or given up, may yet land: the claim is
+    /// left to run out, as a claim to purge is, so that no other node
+    /// claims the tenant under a delete still to land.
+    #[tokio::test]
+    async fn a_claim_to_back_up_dropped_after_a_delete_failed_is_left_to_run_out() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.pruning_through(Arc::new(Paced::default()));
+        store.delete("a-file").await.unwrap_err();
+        drop(claim);
+        assert_eq!(released(&releasing), 0, "let go with a delete in doubt");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_claim_to_back_up_dropped_after_a_delete_was_cut_short_is_left_to_run_out() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let store = claim.pruning_through(Arc::new(Hangs));
+        tokio::time::timeout(Duration::from_secs(5), store.delete("a-file"))
+            .await
+            .unwrap_err();
+        drop(claim);
+        assert_eq!(released(&releasing), 0, "let go with a delete in doubt");
+    }
+
+    /// A claim to back up taken on a coordinator, and a second node's way
+    /// of asking that coordinator for the same tenant: what is given to it
+    /// is told by the coordinator, not by anything this node counts. The
+    /// coordinator runs on a clock that moves only when told to.
+    async fn taken_by_a_node() -> (
+        Claim,
+        impl Fn(Option<Duration>) -> BoxClaim,
+        Arc<ManualClock>,
+    ) {
+        let clock = Arc::new(ManualClock::starting_at(chrono::Utc::now()));
+        let coordinator = Arc::new(MemoryCoordinator::new(clock.clone()));
+        let acme = TenantId::new("acme").unwrap();
+        coordinator.register(&crate::key(&acme)).await.unwrap();
+        let id = Uuid::new_v4();
+        let held = coordinator
+            .claim_backup(&acme, id, None, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert!(held, "the first node was not given the claim");
+        let claimed = Claimed {
+            right: Right::BackUp,
+            coordinator: coordinator.clone(),
+            clock: Arc::new(Still),
+            tenant: acme.clone(),
+            id,
+            hold: Duration::from_secs(60),
+            within: WITHIN,
+            deleted: Arc::default(),
+            unanswered: Arc::default(),
+            releasing: Releasing::default(),
+        };
+        let second = move |due: Option<Duration>| -> BoxClaim {
+            let (coordinator, acme) = (coordinator.clone(), acme.clone());
+            Box::pin(async move {
+                coordinator
+                    .claim_backup(&acme, Uuid::new_v4(), due, Duration::from_secs(60))
+                    .await
+                    .unwrap()
+            })
+        };
+        (claimed.renewed(Duration::ZERO), second, clock)
+    }
+
+    type BoxClaim = std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
+
+    /// Clearing old log must not let another node take the tenant while a
+    /// delete sent under the claim may still land: that is what makes a
+    /// late delete safe. After a delete cut short, `let_go` leaves the
+    /// claim to run out, and the coordinator refuses a second node until
+    /// the hold has passed.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_delete_cut_short_and_let_go_a_second_node_is_refused_until_the_hold_passes() {
+        let (claim, second, clock) = taken_by_a_node().await;
+        let store = claim.pruning_through(Arc::new(Hangs));
+        tokio::time::timeout(Duration::from_secs(5), store.delete("a-file"))
+            .await
+            .unwrap_err();
+        assert!(!claim.let_go(true).await, "let_go says it released");
+        assert!(!second(None).await, "given to a second node at once");
+        clock.advance(Duration::from_secs(59));
+        assert!(
+            !second(None).await,
+            "given to a second node within the hold"
+        );
+        clock.advance(Duration::from_secs(2));
+        assert!(second(None).await, "never given, the hold has passed");
+    }
+
+    #[tokio::test]
+    async fn after_a_delete_failed_and_let_go_a_second_node_is_refused_until_the_hold_passes() {
+        let (claim, second, clock) = taken_by_a_node().await;
+        let store = claim.pruning_through(Arc::new(Paced::default()));
+        store.delete("a-file").await.unwrap_err();
+        assert!(!claim.let_go(false).await, "let_go says it released");
+        assert!(!second(None).await, "given to a second node at once");
+        clock.advance(Duration::from_secs(59));
+        assert!(
+            !second(None).await,
+            "given to a second node within the hold"
+        );
+        clock.advance(Duration::from_secs(2));
+        assert!(second(None).await, "never given, the hold has passed");
+    }
+
+    /// With every delete answered as done, or none sent, the claim is
+    /// released and a second node is given it at once.
+    #[tokio::test]
+    async fn after_answered_deletes_and_let_go_a_second_node_is_given_the_claim_at_once() {
+        let (claim, second, _) = taken_by_a_node().await;
+        let store = claim.pruning_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        store.delete("another").await.unwrap();
+        assert!(claim.let_go(false).await, "left to run out");
+        assert!(
+            second(None).await,
+            "refused after every delete was answered"
+        );
+        let (claim, second, _) = taken_by_a_node().await;
+        assert!(claim.let_go(false).await, "left to run out with no delete");
+        assert!(second(None).await, "refused with no delete sent");
+    }
+    /// A claim to purge let go once its deletes were answered is released
+    /// at once: the coordinator gives the purge to a second node without
+    /// waiting out the hold. (A claim to purge with a delete in doubt is
+    /// left to run out by `Drop`, pinned above.)
+    #[tokio::test]
+    async fn after_a_purge_whose_deletes_were_answered_and_let_go_a_second_node_is_given_it_at_once(
+    ) {
+        let clock = Arc::new(ManualClock::starting_at(chrono::Utc::now()));
+        let coordinator = Arc::new(MemoryCoordinator::new(clock.clone()));
+        let acme = TenantId::new("acme").unwrap();
+        coordinator.register(&crate::key(&acme)).await.unwrap();
+        assert!(coordinator.remove(&crate::key(&acme)).await.unwrap());
+        let hold = Duration::from_secs(60);
+        let purge = coordinator
+            .claim_purge(&acme, Duration::ZERO, hold)
+            .await
+            .unwrap()
+            .expect("the first node was not given the purge");
+        let claimed = Claimed {
+            right: Right::Purge,
+            coordinator: coordinator.clone(),
+            clock: Arc::new(Still),
+            tenant: acme.clone(),
+            id: purge.id,
+            hold,
+            within: WITHIN,
+            deleted: Arc::default(),
+            unanswered: Arc::default(),
+            releasing: Releasing::default(),
+        };
+        let claim = claimed.renewed(Duration::ZERO);
+        let store = claim.deleting_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        assert!(claim.let_go(false).await, "left to run out");
+        assert!(
+            coordinator
+                .claim_purge(&acme, Duration::ZERO, hold)
+                .await
+                .unwrap()
+                .is_some(),
+            "refused to a second node after the purge was let go"
+        );
+    }
+
+    /// A backup made (`let_go(true)`) under a claim with a delete in doubt
+    /// is not noted as done: the claim is left to run out and no release
+    /// carries `made`, so the tenant is due again, as one never backed up.
+    /// The backup itself is not touched: its record and files are in the
+    /// backup store, which prunes by what the records list, not by when the
+    /// coordinator was told a backup was made.
+    #[tokio::test]
+    async fn a_backup_made_under_a_claim_with_a_delete_in_doubt_is_not_noted_done() {
+        let (claim, second, clock) = taken_by_a_node().await;
+        let store = claim.pruning_through(Arc::new(Paced::default()));
+        store.delete("a-file").await.unwrap_err();
+        assert!(!claim.let_go(true).await, "released with a delete in doubt");
+        clock.advance(Duration::from_secs(61));
+        assert!(
+            second(Some(HOUR)).await,
+            "noted as backed up, so not due again"
+        );
+    }
+
+    /// The other way: a backup made under a claim whose deletes were all
+    /// answered is noted done, so the tenant is not due for an hour.
+    #[tokio::test]
+    async fn a_backup_made_under_a_claim_whose_deletes_were_answered_is_noted_done() {
+        let (claim, second, _) = taken_by_a_node().await;
+        let store = claim.pruning_through(in_memory());
+        store.delete("a-file").await.unwrap();
+        assert!(
+            claim.let_go(true).await,
+            "not released with every delete answered"
+        );
+        assert!(
+            !second(Some(HOUR)).await,
+            "not noted as backed up, so due at once"
+        );
+        assert!(
+            second(None).await,
+            "the claim was released but still refused"
+        );
+    }
+
+    /// A failed delete is told by its answer, whatever came before: a later
+    /// delete answered as done does not clear one that was not.
+    #[tokio::test]
+    async fn a_delete_answered_after_one_that_failed_does_not_clear_it() {
+        let (claim, releasing) = claim_to(Right::BackUp);
+        let failing = claim.pruning_through(Arc::new(Paced::default()));
+        let working = claim.pruning_through(in_memory());
+        failing.delete("a-file").await.unwrap_err();
+        working.delete("another").await.unwrap();
+        drop(claim);
+        assert_eq!(released(&releasing), 0, "the failed delete was forgotten");
     }
 
     /// A right that ran out under a store's work is told as the claim
