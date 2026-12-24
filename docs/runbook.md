@@ -444,7 +444,7 @@ own: one listing a turn, and a read of each record that is new, was written
 again or could not be used, at most 4,000 reads a turn and 8 at a time (the
 plan is one tenant at a time in one task, so that is the node's whole). A
 node keeps what it learned of each tenant's records in memory, for up to 16
-tenants (about 280 bytes a record, under 1 MiB for a backup every fifteen
+tenants (about 350 bytes a record, about 1.2 MB for a backup every fifteen
 minutes kept thirty-five days), so a steady turn is the listing and a read of
 each backup taken since. The first turn after a start reads them all: more
 than 4,000 records take several turns, and the plan says
@@ -477,6 +477,8 @@ more than 4,000 records each, all at once, can hold the others back: look at
   stands, nothing is dropped), or a record listed and gone when read (pruned
   between; it is not `backup_unreadable`). The next turns settle it; if it
   stays, look at the backup store and at how many records there are.
+  `vellev_log_plan_last_reads` counts a plan's own requests and not the
+  reads of the backup records, which have their own budget.
   `backup_needs` means a kept backup lists a link or spilled frame of the
   shipped timeline by its key in the backup store, or any key under it (no
   record this release writes does). A record lists the logs after its

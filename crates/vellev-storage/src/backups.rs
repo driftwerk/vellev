@@ -862,19 +862,19 @@ impl Backups {
         let mut incomplete = wanted.len() > reads_at_most;
         wanted.truncate(reads_at_most);
         let reads = 1 + wanted.len();
-        let results: Vec<Result<Option<(String, std::result::Result<Backup, Unusable>)>>> =
-            stream::iter(
-                wanted
-                    .iter()
-                    .cloned()
-                    .map(|key| read(self.store.as_ref(), key)),
-            )
-            .buffer_unordered(AT_ONCE)
-            .collect()
-            .await;
+        let results: Vec<(
+            String,
+            Result<Option<(String, std::result::Result<Backup, Unusable>)>>,
+        )> = stream::iter(wanted.iter().cloned().map(|key| async move {
+            let got = read(self.store.as_ref(), key.clone()).await;
+            (key, got)
+        }))
+        .buffer_unordered(AT_ONCE)
+        .collect()
+        .await;
         let prefix = ship_prefix(&owner.tenant);
         let mut failed = None;
-        for result in results {
+        for (asked, result) in results {
             match result {
                 Ok(Some((key, record))) => {
                     let modified = listed[&key];
@@ -882,14 +882,22 @@ impl Backups {
                     {
                         Ok(backup) => {
                             let data = backup.home().files();
-                            let mut files: Vec<String> = backup.files().cloned().collect();
-                            let stored: Vec<String> =
-                                files.iter().map(|key| format!("{data}{key}")).collect();
-                            files.extend(stored);
                             // Every key of a link, frame or file of a
                             // timeline is under the shipped prefix, and
-                            // only those can be a candidate's.
-                            files.retain(|file| file.starts_with(&prefix));
+                            // only those can be a candidate's: the keys
+                            // of the record, and as the backup store keeps
+                            // them, are looked at one by one and only
+                            // those are collected, to take no more room
+                            // than they need.
+                            let mut files: Vec<String> = Vec::new();
+                            for file in backup.files() {
+                                for key in [file.clone(), format!("{data}{file}")] {
+                                    if key.starts_with(&prefix) {
+                                        files.push(key);
+                                    }
+                                }
+                            }
+                            files.shrink_to_fit();
                             Known::Usable(Kept {
                                 id: backup.id,
                                 position: backup.position(),
@@ -903,19 +911,14 @@ impl Backups {
                     };
                     cache.entries.insert(key, CachedRecord { modified, known });
                 }
-                // Listed and gone when read: pruned between.
-                Ok(None) => incomplete = true,
+                // Listed and gone when read: pruned between. Not kept,
+                // whatever it was, a record written again included.
+                Ok(None) => {
+                    cache.entries.remove(&asked);
+                    incomplete = true;
+                }
                 Err(error) => failed = failed.or(Some(error)),
             }
-        }
-        // A record gone when read is not kept, whatever it was.
-        let gone: Vec<String> = wanted
-            .iter()
-            .filter(|key| !cache.entries.contains_key(*key))
-            .cloned()
-            .collect();
-        for key in &gone {
-            cache.entries.remove(key);
         }
         cache.filling = incomplete || failed.is_some();
         if let Some(error) = failed {
@@ -1564,7 +1567,6 @@ enum Unusable {
     Misplaced,
 }
 
-/// `backup`, read from a record in `home`, if it belongs there.
 /// What `cache` holds, as the plan asks for it: the usable ones and the keys
 /// of those that cannot be used, in key order.
 fn cached_records(
@@ -1587,6 +1589,7 @@ fn cached_records(
     records
 }
 
+/// `backup`, read from a record in `home`, if it belongs there.
 fn belonging(home: &Home, backup: Backup) -> std::result::Result<Backup, Unusable> {
     if backup.tenant != home.tenant {
         Err(Unusable::Tenant(backup.tenant))

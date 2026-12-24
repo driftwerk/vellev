@@ -158,6 +158,9 @@ impl State {
                 None => return,
             }
         }
+        // Planned now, for the rule that the one planned longest ago goes.
+        self.turn += 1;
+        self.touched.insert(tenant.clone(), self.turn);
         self.records.insert(tenant, (lineage, cache));
     }
 }
@@ -344,6 +347,7 @@ impl Inner {
             partition: key.partition,
         };
         let keep = floor.max(self.restore_window(&tenant).await?);
+        let backups = self.backups()?;
         // The list kept of this tenant's backup records, if of this lineage:
         // taken out while it is used, and put back, read or not.
         let mut cache = {
@@ -353,8 +357,7 @@ impl Inner {
                 _ => RecordsCache::default(),
             }
         };
-        let records = self
-            .backups()?
+        let records = backups
             .kept_cached(&owner, &mut cache, Limits::default().records)
             .await;
         self.log_plans
