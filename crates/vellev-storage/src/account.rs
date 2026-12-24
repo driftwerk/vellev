@@ -319,25 +319,35 @@ fn keep_the_pools() {
 /// Where the keeper is in being started.
 enum Keeper {
     NotStarted,
+    Starting,
+    /// When a start last failed.
+    Failed(Instant),
     Started,
 }
 
-/// How long after a start that failed the next is tried.
+/// How long after a start that failed the next is tried: a node that cannot
+/// start a thread is not asked to at every load, nor made to say so.
 const KEEPER_RETRIED_AFTER: Duration = Duration::from_secs(60);
 
-fn start_keeper(
-    keeper: &Mutex<Keeper>,
-    _now: Instant,
-    spawn: impl FnOnce() -> std::io::Result<()>,
-) {
-    let mut keeper = keeper.lock().expect("keeper lock");
-    if matches!(*keeper, Keeper::Started) {
-        return;
+/// Start the keeper, unless it has been, is being, or failed to be a moment
+/// ago. Nothing is locked while it starts.
+fn start_keeper(keeper: &Mutex<Keeper>, now: Instant, spawn: impl FnOnce() -> std::io::Result<()>) {
+    {
+        let mut keeper = keeper.lock().expect("keeper lock");
+        match *keeper {
+            Keeper::Starting | Keeper::Started => return,
+            Keeper::Failed(at) if now.duration_since(at) < KEEPER_RETRIED_AFTER => return,
+            Keeper::NotStarted | Keeper::Failed(_) => *keeper = Keeper::Starting,
+        }
     }
-    match spawn() {
-        Ok(()) => *keeper = Keeper::Started,
-        Err(error) => tracing::warn!(%error, "no thread to flush idle load pools"),
-    }
+    let became = match spawn() {
+        Ok(()) => Keeper::Started,
+        Err(error) => {
+            tracing::warn!(%error, "no thread to flush idle load pools");
+            Keeper::Failed(now)
+        }
+    };
+    *keeper.lock().expect("keeper lock") = became;
 }
 
 /// The pools of one kind and size: made as they are first needed, and kept
