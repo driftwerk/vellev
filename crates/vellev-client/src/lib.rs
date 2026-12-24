@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Method, StatusCode};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -283,6 +283,21 @@ pub struct Options {
     /// a request away for asking too much says how long itself, and so
     /// may one that cannot answer just now.
     pub backoff: Duration,
+    /// How long a request turned away for asking too much goes on being
+    /// asked, whatever [`Self::attempts`] says, counted from the first
+    /// time it was turned away. Each wait is no shorter than the node
+    /// said, up to a minute, and a try made within this time spends none
+    /// of the request's tries. It is the same request every time, so a
+    /// write is not made twice.
+    ///
+    /// Zero, the default, keeps a caller with somebody waiting from being
+    /// held: such a request has its tries and no more, a few seconds. A
+    /// bulk writer should set minutes, such as
+    /// `turned_away_for(Duration::from_secs(900))`, since a node short of
+    /// memory turns writes away until it has made room. The error once
+    /// the time is up is [`Error::Limited`], or [`Error::Unsettled`] if an
+    /// earlier try may have made the change. See also [`Client::patient`].
+    pub turned_away_for: Duration,
     /// The most objects [`Records::store_all`] sends in one request.
     pub batch_objects: usize,
     /// The most bytes, near enough, it sends in one request. Keep it under
@@ -338,6 +353,12 @@ impl Options {
     }
 
     #[must_use]
+    pub fn turned_away_for(mut self, turned_away_for: Duration) -> Self {
+        self.turned_away_for = turned_away_for;
+        self
+    }
+
+    #[must_use]
     pub fn batch_objects(mut self, batch_objects: usize) -> Self {
         self.batch_objects = batch_objects;
         self
@@ -362,6 +383,7 @@ impl Default for Options {
             timeout: Duration::from_secs(30),
             attempts: 4,
             backoff: Duration::from_millis(100),
+            turned_away_for: Duration::ZERO,
             batch_objects: 500,
             batch_bytes: 8 * 1024 * 1024,
             better_within: Duration::from_secs(2),
@@ -395,6 +417,7 @@ struct Inner {
 pub struct Client {
     inner: Arc<Inner>,
     timeout: Duration,
+    turned_away_for: Duration,
 }
 
 impl std::fmt::Debug for Client {
@@ -456,6 +479,7 @@ impl Client {
             .collect::<Result<_>>()?;
         Ok(Self {
             timeout: options.timeout,
+            turned_away_for: options.turned_away_for,
             inner: Arc::new(Inner {
                 nodes,
                 key,
@@ -472,8 +496,18 @@ impl Client {
     /// someone is waiting.
     pub fn within(&self, timeout: Duration) -> Self {
         Self {
-            inner: self.inner.clone(),
             timeout,
+            ..self.clone()
+        }
+    }
+
+    /// This client with `turned_away_for` in place of
+    /// [`Options::turned_away_for`]: for a bulk writer that shares a
+    /// client with callers who should not be kept waiting.
+    pub fn patient(&self, turned_away_for: Duration) -> Self {
+        Self {
+            turned_away_for,
+            ..self.clone()
         }
     }
 
@@ -633,6 +667,8 @@ impl Client {
         let mut asking = self.clone();
         // Whether a try of a change may have made it.
         let mut unsure = false;
+        // When the request was first turned away.
+        let mut turned_away = None;
         loop {
             let (after, request) = match kind {
                 Kind::Read => (tenant.and_then(|tenant| self.after(tenant)), None),
@@ -656,7 +692,13 @@ impl Client {
                     unsure |= kind != Kind::Read && failure.fate() == Fate::Unknown;
                     let tried = match (&failure, failure.fate(), kind) {
                         (_, Fate::Final, _) | (_, Fate::NotByThisNode, Kind::Write(_)) => None,
-                        (Error::Limited { wait, .. }, ..) => Some(Tried::TurnedAway(*wait)),
+                        (Error::Limited { wait, .. }, ..) => {
+                            let since = *turned_away.get_or_insert_with(Instant::now);
+                            Some(match since.elapsed() < self.turned_away_for {
+                                true => Tried::ToldToWait(*wait),
+                                false => Tried::TurnedAway(*wait),
+                            })
+                        }
                         (
                             Error::Api {
                                 code: Code::NotServedHere,
@@ -681,6 +723,11 @@ impl Client {
                     }
                 }
             };
+            let waited_out =
+                !self.turned_away_for.is_zero() && matches!(tried, Tried::TurnedAway(_));
+            if waited_out {
+                return settled(kept, unsure);
+            }
             match schedule.after(tried) {
                 Next::GiveUp => return settled(kept, unsure),
                 Next::Ask { address, after } => {
@@ -776,6 +823,14 @@ pub struct Tenant {
 impl Tenant {
     pub fn id(&self) -> &TenantId {
         &self.id
+    }
+
+    /// This tenant through [`Client::patient`].
+    pub fn patient(&self, turned_away_for: Duration) -> Self {
+        Self {
+            client: self.client.patient(turned_away_for),
+            id: self.id.clone(),
+        }
     }
 
     fn path(&self, rest: &str) -> String {

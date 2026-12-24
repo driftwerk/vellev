@@ -858,6 +858,10 @@ Breaking:
 
 New:
 
+- `Options::turned_away_for`, `Client::patient` and `Tenant::patient`:
+  how long a request turned away (`limited`, 429) goes on being asked.
+  Zero unless set: a bulk writer should set minutes. `vellev import
+  weaviate` does, 15 minutes for each request (`--stall-secs`).
 - `Client::limits()`: `Ok(None)` from a node of 0.1, which has no such
   route.
 - **How `not_served_here` is met**: as `model_unavailable` is. A read is

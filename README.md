@@ -35,7 +35,7 @@ cargo run -p vellev -- health --url http://127.0.0.1:8080
 vellev import weaviate --from http://weaviate:8080 --to http://vellev:8080 --tenant acme
 ```
 
-Copies every class (or each `--class`) into a collection of the same name, with ids and vectors, keeping progress in `vellev-import-TENANT.json` so a run that stops resumes. A class vellev should embed itself instead takes `--embedding CLASS=embedding.json`. `--created-as` and `--updated-as` keep Weaviate's object times as date properties, and must be the same on every run; `--per-second` limits the load on the source.
+Copies every class (or each `--class`) into a collection of the same name, with ids and vectors, keeping progress in `vellev-import-TENANT.json` so a run that stops resumes. A node short of memory turns writes away for a while: the import waits as long as the node says and goes on, and stops only when one request has been turned away for `--stall-secs` (15 minutes). The Rust client gives a turned away request only its usual tries unless `Options::turned_away_for` says how long to wait, which a bulk writer should set. A class vellev should embed itself instead takes `--embedding CLASS=embedding.json`. `--created-as` and `--updated-as` keep Weaviate's object times as date properties, and must be the same on every run; `--per-second` limits the load on the source.
 
 Writes made in Weaviate during the import are caught up at the end of
 the run, and by every run after it, so an import can follow a Weaviate

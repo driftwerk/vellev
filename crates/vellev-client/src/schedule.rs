@@ -25,7 +25,10 @@
 //!    the same longest wait: the other addresses are asked meanwhile, and
 //!    the wait that comes before any is asked a second time is no shorter
 //!    than the one it gave.
-//! 5. The request is given up when its tries are spent.
+//! 5. The request is given up when its tries are spent. A caller may wait
+//!    out an address that turns it away: for as long as it says, such a
+//!    turning away spends no try, and once that time is up the next one
+//!    ends the request.
 //! 6. An answer that is less than another address might give ends all of
 //!    the above. Each address not yet asked for this request is asked
 //!    once, at once, whatever the others answer, and nothing more is sent:
@@ -55,6 +58,9 @@ pub(crate) enum Tried {
     /// The address turned it away for asking too much, to be asked again
     /// after this long.
     TurnedAway(Duration),
+    /// As [`Self::TurnedAway`], of a request whose caller waits for room:
+    /// it spends no try.
+    ToldToWait(Duration),
     /// The address cannot do it as it is set up; another may.
     NotByThisAddress,
     /// The address does not serve the tenant, and never will in this
@@ -147,6 +153,7 @@ impl Schedule {
                 }
                 self.unable.contains(&false)
             }
+            Tried::ToldToWait(_) => true,
             Tried::MayPass | Tried::Busy(_) | Tried::TurnedAway(_) | Tried::Less => false,
         };
         if !free {
@@ -156,7 +163,9 @@ impl Schedule {
             }
         }
         let (address, least) = match tried {
-            Tried::TurnedAway(wait) => (self.address, wait.min(LONGEST_TURNED_AWAY)),
+            Tried::TurnedAway(wait) | Tried::ToldToWait(wait) => {
+                (self.address, wait.min(LONGEST_TURNED_AWAY))
+            }
             Tried::Busy(wait) => {
                 self.told_to_wait = self.told_to_wait.max(wait.min(LONGEST_TURNED_AWAY));
                 (self.following(), Duration::ZERO)

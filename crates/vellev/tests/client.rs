@@ -2076,6 +2076,50 @@ async fn one_address_with_a_node_behind_it_that_can_answers_on_a_later_try() {
     assert_eq!(unable.asked("acme"), 4);
 }
 
+#[tokio::test]
+async fn a_patient_client_waits_out_a_node_that_turns_it_away_and_an_ordinary_one_does_not() {
+    // Turned away three times, a second apart, then taken.
+    let taking = || async {
+        let sent = AtomicUsize::new(0);
+        Stub::answering(move |_, _| match sent.fetch_add(1, Ordering::SeqCst) {
+            0..=2 => (429, failure("limited")),
+            _ => (
+                200,
+                json!({ "incarnation": 3, "position": 7, "outcomes": [{ "outcome": "applied" }] }),
+            ),
+        })
+        .await
+    };
+    let fox = content("fox", 1, None);
+
+    let node = taking().await;
+    let client = Client::connect(&[&node.url], KEY, quick(2)).unwrap();
+    let acme = client.tenant(&tenant("acme"));
+    let failed = acme.collection(&notes_named()).put(oid(1), &fox).await;
+    assert!(matches!(failed, Err(Error::Limited { .. })), "{failed:?}");
+    assert_eq!(node.asked("acme"), 2, "the tries, and no more");
+
+    let node = taking().await;
+    let client = Client::connect(&[&node.url], KEY, quick(1)).unwrap();
+    let acme = client.tenant(&tenant("acme"));
+    let notes = acme.patient(Duration::from_secs(30));
+    notes
+        .collection(&notes_named())
+        .put(oid(1), &fox)
+        .await
+        .unwrap();
+    assert_eq!(node.asked("acme"), 4);
+
+    // A time that runs out ends the request, however many tries are left.
+    let node = Stub::answering(|_, _| (429, failure("limited"))).await;
+    let options = quick(10).turned_away_for(Duration::from_millis(1500));
+    let client = Client::connect(&[&node.url], KEY, options).unwrap();
+    let acme = client.tenant(&tenant("acme"));
+    let failed = acme.collection(&notes_named()).put(oid(1), &fox).await;
+    assert!(matches!(failed, Err(Error::Limited { .. })), "{failed:?}");
+    assert_eq!(node.asked("acme"), 3);
+}
+
 /// A hybrid search's answer by the words alone, for the reason given.
 fn by_words(degraded_by: &str) -> (u16, Value) {
     (

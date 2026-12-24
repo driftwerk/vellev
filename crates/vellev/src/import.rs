@@ -163,6 +163,10 @@ pub struct Options {
     /// How long a request Weaviate fails, or turns away, is asked again
     /// before the run stops: as long as a restart of it may take.
     pub patience: Duration,
+    /// How long one request vellev turns away, as a node short of memory
+    /// does, is asked again before the run stops. Each request has this
+    /// long anew, so a run goes on for as long as anything is accepted.
+    pub stall: Duration,
     /// That nothing but an import has written to a collection found
     /// without a ledger, at any time since before it was taken up: what
     /// it lacks is stored and what differs from Weaviate's is replaced,
@@ -208,6 +212,7 @@ impl Options {
             },
             confirm: Duration::from_secs(5),
             patience: Duration::from_secs(600),
+            stall: Duration::from_secs(900),
             sole_writer: false,
             delete_unknown: false,
             other_writers: false,
@@ -746,6 +751,28 @@ fn taking_up(bound: Option<&Binding>, ledgered: bool) -> (bool, bool, bool) {
 /// catch up with what changed in Weaviate meanwhile; or, asked only to
 /// verify, compare the two.
 pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Result<Report> {
+    let patient = tenant.patient(options.stall);
+    let run = copy(source, &patient, options).await;
+    run.map_err(|error| stalled(error, options))
+}
+
+/// `error`, saying, where vellev turned the run away for as long as it
+/// waits, what that means and how to go on.
+fn stalled(error: eyre::Report, options: &Options) -> eyre::Report {
+    let code = error
+        .downcast_ref::<vellev_client::Error>()
+        .and_then(vellev_client::Error::code);
+    if code != Some(Code::Limited) {
+        return error;
+    }
+    let seconds = options.stall.as_secs();
+    error.wrap_err(format!(
+        "vellev accepted nothing of a request for {seconds} seconds, turning it away each time: a node short of memory does so until it has room. What was stored stays. Once it has room, run the import again with the same arguments and the same state file, {}, and it goes on from there",
+        options.state.display()
+    ))
+}
+
+async fn copy(source: &Source, tenant: &Tenant, options: &Options) -> Result<Report> {
     options.check()?;
     let weaviate = Weaviate::new(source, options.patience)?;
     let classes = weaviate.classes(&options.classes).await?;

@@ -268,6 +268,11 @@ struct ImportWeaviate {
     /// again before the run stops: as long as a restart of it may take.
     #[arg(long, default_value_t = 600)]
     patience_secs: u64,
+    /// How many seconds one request vellev turns away, as a node short of
+    /// memory does, is asked again before the run stops. The run goes on
+    /// for as long as anything is accepted.
+    #[arg(long, default_value_t = 900)]
+    stall_secs: u64,
     /// Say that nothing but an import has written, at any time since
     /// before this release first ran against them, to the collections it
     /// found without a ledger, such as those an earlier release imported.
@@ -553,6 +558,7 @@ async fn main() -> Result<ExitCode> {
                 max_delete_fraction,
                 confirm_secs,
                 patience_secs,
+                stall_secs,
                 sole_writer,
                 delete_unknown,
                 other_writers,
@@ -606,6 +612,7 @@ async fn main() -> Result<ExitCode> {
                 deletes,
                 confirm: Duration::from_secs(confirm_secs),
                 patience: Duration::from_secs(patience_secs),
+                stall: Duration::from_secs(stall_secs),
                 sole_writer,
                 delete_unknown,
                 other_writers,
