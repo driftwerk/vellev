@@ -53,10 +53,13 @@ async fn a_spared_tenant_s_round_stopped_at_the_line_does_not_clean_up() {
 #[derive(Clone, Copy)]
 enum Wait {
     /// Its rows pass is counted, for as long as it takes (30 s at most).
-    /// No pass is made before the stop, and the tenant's next round is a
-    /// minute off at the soonest unless a flush told of is still waiting
-    /// to start one; the four flushes are waited for, so only a flush
-    /// landing as the round before the stop's begins could do it.
+    /// No pass is made while the permit is held before the stop, and the
+    /// tenant's next round is a minute off at the soonest unless a flush
+    /// told of is still waiting to start one. Two narrow windows remain
+    /// where a pass that is not the stopped round's could be counted: a
+    /// clean beside the merge already under way when the permit is let go,
+    /// and that stored flush notice. Either can only hide a fault, never
+    /// fail a round that made its pass.
     ForPass,
     /// Its clean has listed (30 s at most), and a while longer, for the
     /// pass that follows the clean at once to have been tried. Meant for a
