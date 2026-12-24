@@ -355,7 +355,10 @@ impl Proxy {
     ) -> axum::response::Response {
         let (parts, body) = request.into_parts();
         let path = parts.uri.path_and_query().map_or("", |path| path.as_str());
-        let line = format!("{} {path}", parts.method);
+        // A read asked for strongly says so after its path.
+        let strong = parts.headers.contains_key("x-vellev-consistency");
+        let strong = if strong { " strong" } else { "" };
+        let line = format!("{} {path}{strong}", parts.method);
         let now = std::time::Instant::now();
         proxy.asked.lock().unwrap().push((now, line.clone()));
         let due = {
@@ -2057,6 +2060,10 @@ async fn an_object_stored_by_a_try_whose_answer_was_lost_is_not_listed_as_refuse
     let report = importing.run_as(&skipping).await.unwrap();
     assert!(importing.front.spent());
     assert_eq!(report.classes[importing.class].refused, BTreeMap::new());
+    assert!(
+        !importing.front.asked(" strong").is_empty(),
+        "whether it was stored is read strongly"
+    );
     assert_eq!(counts(&report, importing.class), ([3, 0, 0, 0, 0], [3; 3]));
     importing.assert_same().await;
 }
@@ -2103,7 +2110,9 @@ async fn a_page_stored_by_a_try_whose_answer_was_lost_is_counted_as_stored_and_r
     assert_eq!(counts(&report, class), ([3, 0, 0, 0, 0], [3; 3]));
 
     // And of a catch-up, which read the ledger before it wrote.
+    // With one stored again as it was, whose entry alone is written.
     importing.weaviate.put(class, 1, changed(1)).await;
+    importing.weaviate.put(class, 2, object(2)).await;
     front.lose(1, &APPLY);
     front.answer(0, &APPLY, status, body);
     let report = importing.run().await.unwrap();

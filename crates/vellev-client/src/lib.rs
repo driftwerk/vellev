@@ -6,7 +6,8 @@
 //! do as it is set up is asked of every other address first, and then
 //! tried again like any other: behind one address there may be another
 //! node. A write it cannot do is asked of each address not yet asked, once
-//! and at once, and no address again. Each write is named,
+//! and at once, and again only of one that may have made it. Each write is
+//! named,
 //! the same on every try, and a node answers a try of a write it has
 //! already made as it did then, so a write whose fate is unknown is sent
 //! again like a read. A change given up after a try that may have made it
@@ -88,6 +89,8 @@ pub enum Error {
     },
     /// A change failed, and though `source`, how its last try did, says
     /// that try had no effect, an earlier one may have made the change.
+    /// For a write a node said it could not embed, `source` is that word,
+    /// though another address may have failed otherwise since.
     /// What `source` says of the failure is said here too, by
     /// [`Error::code`] and the rest.
     #[error("an earlier try may have made the change; the last failed: {source}")]
@@ -128,7 +131,8 @@ impl Error {
         self.code() == Some(Code::NotFound)
     }
 
-    /// Whether the node that answered last cannot use the collection's
+    /// Whether the node that answered last, or for a write any node asked
+    /// that none bettered, cannot use the collection's
     /// embedding model as it is set up: for a read, after every address
     /// was asked and the tries were spent; for a write, once every
     /// address was asked. Nothing was done, unless
@@ -274,12 +278,11 @@ pub struct Options {
     /// times and one less than there are addresses: an address that says
     /// it cannot do the request as it is set up costs no try while
     /// another has yet to say so, and an address asked whether it can
-    /// better a search ranked by the words alone costs none. Once a node
-    /// has said it cannot do a write, each address not yet asked is asked
-    /// once, whatever the tries, and no other. A request may so take as
-    /// long as
-    /// that many tries of [`Self::timeout`] each, and the waits between,
-    /// none longer than a minute.
+    /// better a search ranked by the words alone costs none. A request may
+    /// so take as long as that many tries of [`Self::timeout`] each, and
+    /// the waits between, none longer than a minute. Once a node has said
+    /// it cannot do a write, each address not yet asked is asked once,
+    /// whatever the tries, and no other but one that may have made it.
     pub attempts: u32,
     /// How long to wait before an address is asked again; each wait after
     /// is twice the one before, up to five seconds. An address that turns
@@ -713,7 +716,12 @@ impl Client {
                     } else {
                         kept = Err(failure);
                     }
-                    if cannot.is_some() {
+                    // An address that may have made it is asked again, by
+                    // the request's tries, until it says.
+                    let unsaid = matches!(&kept, Err(last) if last.fate() == Fate::Unknown);
+                    if cannot.is_some() && unsaid {
+                        Tried::TurnedAway(Duration::ZERO)
+                    } else if cannot.is_some() {
                         // Each address not yet asked, and then no more.
                         match schedule.unasked() {
                             Some(address) => node = address,
@@ -725,8 +733,9 @@ impl Client {
                             }
                         }
                         continue;
+                    } else {
+                        tried
                     }
-                    tried
                 }
             };
             match schedule.after(tried) {
