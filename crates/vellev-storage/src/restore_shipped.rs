@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 use crate::blobs::{Blobs, Listed};
 use crate::chain;
 use crate::coordinator::{LogPosition, ManifestRef};
-use crate::format::{decode_head, Head as Stored};
+use crate::format::{decode_head, Head as Stored, Manifest};
 use crate::link::{self, Body, Head, Header, Link, Needed, Sum, Timeline};
 use crate::{Result, StorageError};
 
@@ -273,13 +273,29 @@ fn gap_holds(header: &Header, positions: &[LogPosition]) -> Result<()> {
     }
 }
 
-async fn assembled(
+/// The links a target rests on, fetched down to where its restore starts:
+/// what [`down`] walks, before it is checked.
+#[derive(Debug)]
+pub(crate) struct Down {
+    /// Every link fetched, by position, the target's included.
+    pub(crate) links: BTreeMap<LogPosition, Link>,
+    /// The checkpoint the walk came to, if any.
+    pub(crate) manifest: Option<Manifest>,
+    /// The lowest link fetched: the one the walk stopped at, whose gap, if
+    /// it declares one, is [`gap_holds`]' to check.
+    pub(crate) lowest: Header,
+}
+
+/// Fetch what `target` rests on: down by `before` to the checkpoint, and from
+/// it to where its restore starts. Reads links and frames, never a file, and
+/// does not list the timeline. Taken out of `assembled` so that whoever must
+/// know what a point needs without the whole listing (a prune, DW-668) walks
+/// by the same rule.
+pub(crate) async fn down(
     store: &Arc<dyn Blobs>,
     timeline: &Timeline,
-    positions: &[LogPosition],
     target: LogPosition,
-    newest_shipped: LogPosition,
-) -> Result<Assembled> {
+) -> Result<Down> {
     let mut links: BTreeMap<LogPosition, Link> = BTreeMap::new();
     let first = link_at(store, timeline, target).await?;
     let mut current = first.header.clone();
@@ -334,13 +350,26 @@ async fn assembled(
             links.insert(current.position, earlier);
         }
     }
+    Ok(Down {
+        links,
+        manifest,
+        lowest: current,
+    })
+}
 
-    gap_holds(&current, positions)?;
-    let headers: BTreeMap<LogPosition, Header> = links
+/// What `target` needs of the links [`down`] fetched, by the chain's walk:
+/// the links it replays and the files it reads, or why it cannot be had.
+pub(crate) fn restorable(
+    timeline: &Timeline,
+    target: LogPosition,
+    down: &Down,
+) -> Result<chain::Restorable> {
+    let headers: BTreeMap<LogPosition, Header> = down
+        .links
         .iter()
         .map(|(position, link)| (*position, link.header.clone()))
         .collect();
-    let needed = chain::needed(&headers, target, manifest.as_ref()).map_err(|broken| {
+    chain::needed(&headers, target, down.manifest.as_ref()).map_err(|broken| {
         match broken {
             // Not damage: the positions below it were committed, and are in
             // no link, and nothing is replayed across them.
@@ -369,7 +398,20 @@ async fn assembled(
                 format!("its history is broken: {broken:?}"),
             ),
         }
-    })?;
+    })
+}
+
+async fn assembled(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    positions: &[LogPosition],
+    target: LogPosition,
+    newest_shipped: LogPosition,
+) -> Result<Assembled> {
+    let walked = down(store, timeline, target).await?;
+    gap_holds(&walked.lowest, positions)?;
+    let needed = restorable(timeline, target, &walked)?;
+    let links = walked.links;
 
     let mut kept: HashMap<String, Kept> = HashMap::new();
     for position in &needed.links {
