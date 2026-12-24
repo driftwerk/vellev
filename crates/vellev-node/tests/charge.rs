@@ -12,12 +12,13 @@ use object_store::memory::InMemory;
 use serde_json::json;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
-    ObjectId, Property, TenantId,
+    ObjectId, Property, RequestId, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{Freshness, Node, Settings, Tenant};
 use vellev_storage::account::note;
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
+use vellev_storage::coordinator::Point;
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, SystemClock};
 use vellev_storage::Mutation;
 
@@ -432,5 +433,113 @@ async fn what_the_segments_took_stays_past_a_flush() {
     assert!(
         opened.saturating_sub(flushed) < 100_000,
         "{opened} bytes counted as opened, {flushed} after a flush of one row"
+    );
+}
+
+/// `count` rows from `from` on, each with words no other has.
+fn rows(from: u128, count: u128) -> Vec<Mutation> {
+    (from..from + count)
+        .map(|n| {
+            let words: Vec<String> = (0..30).map(|word| format!("w{}", n * 30 + word)).collect();
+            Mutation::Upsert {
+                collection: CollectionName::new("notes").unwrap(),
+                id: ObjectId(uuid::Uuid::from_u128(n + 1)),
+                properties: json!({ "title": words.join(" ") })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                vector: Some(vec![1.0, n as f32]),
+                only_if_version: None,
+            }
+        })
+        .collect()
+}
+
+/// The share of segments a merge replaces goes with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_gives_back_the_share_of_the_segments_it_replaces() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 2_000).await;
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = first.tenant(&tenant).await.unwrap();
+    for from in [2_000, 4_000] {
+        writer.write(rows(from, 2_000)).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    drop(writer);
+    first.shutdown().await;
+    drop(first);
+
+    let merging = node(&coordinator, &blobs, None);
+    let writer = merging.tenant(&tenant).await.unwrap();
+    let opened = merging.resident();
+    writer.write(rows(6_000, 2_000)).await.unwrap();
+    writer.flush().await.unwrap();
+    writer.writer().merge().await.unwrap();
+    assert_eq!(
+        writer.writer().partition().read(|s| s.segments().count()),
+        1
+    );
+    let merged = merging.resident();
+    assert!(
+        merged < opened / 2,
+        "{opened} bytes counted of the segments opened, {merged} once merged away"
+    );
+}
+
+/// A copy catching up onto a checkpoint keeps the share of the segments it
+/// already holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_catching_up_keeps_the_share_of_what_it_holds() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 5_000).await;
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = first.tenant(&tenant).await.unwrap();
+
+    let reading = node(&coordinator, &blobs, None);
+    drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
+    let opened = reading.resident();
+    writer.write(vec![one()]).await.unwrap();
+    writer.flush().await.unwrap();
+    drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
+    let caught_up = reading.resident();
+    assert!(
+        caught_up >= opened / 10 * 9,
+        "{opened} bytes counted of the copy, {caught_up} once caught up"
+    );
+}
+
+/// A restore keeps the share of the segments it takes from what is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_keeps_the_share_of_what_it_reuses() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 5_000).await;
+    first.shutdown().await;
+    drop(first);
+
+    let restoring = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = restoring.tenant(&tenant).await.unwrap();
+    let at = writer.flush().await.unwrap();
+    let opened = restoring.resident();
+    writer.write(vec![one()]).await.unwrap();
+    drop(writer);
+    restoring
+        .restore(&tenant, Point::Position(at), RequestId::generate())
+        .await
+        .unwrap();
+    let restored = restoring.resident();
+    assert!(
+        restored >= opened / 10 * 9,
+        "{opened} bytes counted as opened, {restored} once restored"
     );
 }
