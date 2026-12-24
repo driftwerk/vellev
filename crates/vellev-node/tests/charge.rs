@@ -165,7 +165,7 @@ async fn written(node: &Node, tenant: &str, rows: u128) {
                 only_if_version: None,
             }
         });
-        writer.write(batch.collect()).await.unwrap();
+        writer.write(batch.collect::<Vec<_>>()).await.unwrap();
     }
     writer.flush().await.unwrap();
 }
