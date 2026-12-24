@@ -1326,7 +1326,7 @@ impl Collector for Counted {
             ),
             (
                 "writes_held_for_memory",
-                "Writes refused as the node held as many bytes unflushed as it may",
+                "Writes refused as the node had no memory for them",
                 flushing.full,
             ),
         ] {

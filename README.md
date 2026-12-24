@@ -531,6 +531,14 @@ changes to collections, which add no rows, are always taken:
   stay in memory while their tenants are in use, so a node written to faster
   than its tenants are let go reaches its capacity and stays there: give it
   more memory, or fewer tenants. 0 for the hard line turns this off too.
+- That capacity, measured: under five minutes of bulk writes a 2 GiB node (3
+  CPUs, 768-dimension vectors, about 710 bytes of text a row, three tenants)
+  held about 250,000 rows, then refused every write that adds rows for as long
+  as the load went on. Reads were answered and every acknowledged row was
+  kept. When the load stopped it took writes again within seconds, with room
+  for only some thousands of rows (worked out, not measured). A tenant's rows
+  are let go after 15 minutes with no read or write. Alert on
+  `vellev_writes_held_for_memory_total` rising.
 
 The client crate asks again after a 429, up to its `attempts` (4); a bulk
 load is to keep waiting and asking past that.

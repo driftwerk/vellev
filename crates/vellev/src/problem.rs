@@ -361,6 +361,30 @@ mod tests {
         );
     }
 
+    /// What a node at capacity says of a write (DW-1052): that it may be
+    /// sent again, and when.
+    #[test]
+    fn a_write_there_is_no_memory_for_is_refused_for_now_and_says_to_try_again() {
+        let refused = NodeError::Full {
+            tenant: TenantId::new("code").unwrap(),
+            wait: std::time::Duration::from_secs(1),
+        };
+        let ApiError {
+            status,
+            problem,
+            retry_after,
+        } = refused.into();
+        assert_eq!(
+            (status, problem.code, retry_after),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Code::Limited,
+                Some(std::time::Duration::from_secs(1))
+            )
+        );
+        assert!(problem.message.contains("try again"), "{problem:?}");
+    }
+
     #[test]
     fn a_commit_refused_for_an_adoption_is_a_conflict_and_one_by_a_lease_moved_on_is_not() {
         let tenant = || TenantId::new("acme").unwrap();
