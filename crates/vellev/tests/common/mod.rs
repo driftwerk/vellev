@@ -54,12 +54,15 @@ pub struct Cluster {
     clock: Arc<Passing>,
     coordinator: Arc<dyn Coordinator>,
     blobs: Arc<dyn Blobs>,
+    /// The largest request body its nodes take.
+    body: usize,
 }
 
 impl Cluster {
     pub fn new() -> Self {
         let clock = Arc::new(Passing::default());
         Self {
+            body: MAX_BODY,
             coordinator: Arc::new(MemoryCoordinator::new(clock.clone())),
             clock,
             blobs: memory(),
@@ -67,6 +70,12 @@ impl Cluster {
     }
 
     /// The same cluster as a node reaches it through another store.
+    /// Nodes that take a request body of up to `body` bytes.
+    pub fn taking(mut self, body: usize) -> Self {
+        self.body = body;
+        self
+    }
+
     pub fn through(&self, blobs: Arc<dyn Blobs>) -> Self {
         Self {
             blobs,
@@ -364,7 +373,7 @@ impl Cluster {
         ));
         let limits = Limits {
             results: MAX_LIMIT,
-            body: MAX_BODY,
+            body: self.body,
             embedding_urls: urls.into(),
             reads: READS,
             reads_wait: Duration::from_millis(50),
