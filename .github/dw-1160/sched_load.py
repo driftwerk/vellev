@@ -86,6 +86,11 @@ def wait_for(port, sampler, since, within, writer=None, acks=None, files=None):
     end = time.time() + within
     while time.time() < end:
         if not running():
+            state = json.loads(sh("docker", "inspect", "-f", "{{json .State}}", Now.node))
+            last = sampler.samples[-1][0] if sampler.samples else 0
+            say(f"  THE NODE DIED: exit={state['ExitCode']} oom_killed={state['OOMKilled']} events={sampler.events} "
+                f"highest unreclaimable in its last minute={sampler.highest(since=last - 60)}MiB "
+                f"rows written={writer.acked.value if writer else None}")
             raise RuntimeError("the node died")
         if writer:
             acks.append((time.time(), writer.acked.value))

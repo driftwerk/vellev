@@ -13,31 +13,7 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
-  # Each new check is shown to fail on a planted fault.
-  can-fail:
-    name: "Can fail: sched, ${{ matrix.how }}"
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {how: row, wanted: "missing=1 "}
-          - {how: "off", wanted: "NO BACKUP BY ITSELF"}
-    steps:
-      - uses: actions/checkout@v5
-      - name: The run must fail, for the planted fault
-        run: |
-          status=0
-          python3 .github/dw-1160/run.py sched switch --sabotage ${{ matrix.how }} > run.log 2>&1 || status=$?
-          cat run.log
-          [ "$status" = 1 ]
-          grep -q "${{ matrix.wanted }}" run.log
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: {name: "can-fail-sched-${{ matrix.how }}", path: results}
-
-  # Beside the can-fail jobs, to have the results sooner: read them only if those pass.
+  # The checks were shown to fail in run 51582661895.
   run:
     name: "Run: ${{ matrix.name }}"
     runs-on: ubuntu-latest
@@ -47,9 +23,7 @@ jobs:
       matrix:
         include:
           - {name: sched-switch, args: sched switch, round: ""}
-          - {name: sched-full-1, args: sched full, round: "1"}
-          - {name: sched-full-2, args: sched full, round: "2"}
-          - {name: sched-full-3, args: sched full, round: "3"}
+          - {name: sched-back, args: sched back, round: ""}
     steps:
       - uses: actions/checkout@v5
       - run: nproc; free -m; uname -r

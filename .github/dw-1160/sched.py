@@ -24,6 +24,9 @@ LOOK = {"old": 600, "new": 90}
 SLACK = 60
 
 
+# Rows a second while backups are waited for. "back" writes fewer, so that the tenant the old image
+# comes back to is near the size measured, and restores nothing.
+TRICKLE = [50]
 # "off": the planted fault, a node that makes no backup by itself.
 PLANTED = set()
 
@@ -63,7 +66,7 @@ class Phase:
             prepare(self.port, self.mport)
         self.sampler = Sampler(every=0.1)
         self.clients = Clients(self.port, tag, ["one"], 20, 1, 10)
-        self.writer = Writer(self.port, first, 50)
+        self.writer = Writer(self.port, first, TRICKLE[0])
         self.began, self.acks, self.files = time.time(), [], backup_files()
         self.backups, self.counts, self.clients_lasted = [], [], None
 
@@ -167,7 +170,7 @@ def restored_whole(phase, backup, sabotage):
     return out
 
 
-def switch(rows, sabotage):
+def switch(rows, sabotage, restore=True):
     say(f"switch: old, new, old on the same stores, a backup every {EVERY} s, {rows} rows")
     services()
     small = {"VELLEV_FLUSH_ROWS": "1000"} if sabotage else {}
@@ -185,8 +188,8 @@ def switch(rows, sabotage):
         if sabotage and not ok:
             return {"all_made": False, "restored": None, "phases": phases}
         phase = Phase("new", "switch-new", written, **small)
-        ok &= phase.backups_made(2 if not sabotage else 1)
-        restored = restored_whole(phase, phase.backups[-1], sabotage) if ok else None
+        ok &= phase.backups_made(2 if restore and not sabotage else 1)
+        restored = restored_whole(phase, phase.backups[-1], sabotage) if ok and restore else None
         written = phase.stop()
         phases.append(phase.report())
         if not sabotage:  # the planted faults stop here
@@ -240,9 +243,12 @@ def sched(leg, sabotage):
     fetch_model()
     if sabotage == "off":
         PLANTED.add("off")
-    if leg == "switch":
-        r = switch(3_000 if sabotage else ROWS, sabotage)
-        ok = r["all_made"] and r["restored"] and r["restored"]["whole"] and all(map(healthy, r["phases"]))
+    if leg in ("switch", "back"):
+        if leg == "back":
+            TRICKLE[0] = 10
+        r = switch(3_000 if sabotage else ROWS, sabotage, restore=leg == "switch")
+        ok = r["all_made"] and all(map(healthy, r["phases"])) and (
+            leg == "back" or r["restored"] and r["restored"]["whole"])
         return ("pass" if ok else "fail"), r
     pairs = [int(os.environ["ROUND"])] if os.environ.get("ROUND") else [1, 2, 3]
     rounds = [full_round(v, f"full-{n}-{v}") for n in pairs for v in ("old", "new")]
