@@ -177,6 +177,14 @@ async fn a_node_started_again_opens_what_it_lately_read_before_anyone_reads_it()
         "copies of the tenants it served opened as it starts: {}",
         again.copies()
     );
+    // A copy is counted from when its opening begins: warming ends only
+    // once each it began is open.
+    assert!(
+        soon(|| !again.warming_now()).await,
+        "warming never ended: {:?}",
+        again.opens()
+    );
+    assert_eq!(again.opens().copies, 3, "all three are open");
     let opens = again.opens();
     for name in ["acme", "beta", "gamma"] {
         let reader = again
