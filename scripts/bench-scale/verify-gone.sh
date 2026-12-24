@@ -9,14 +9,27 @@
 # Exits 0 only if the server is not found and no server, volume, primary IP
 # or floating IP carries the label. An API that does not answer is not "gone".
 set -uo pipefail
-id="${1:?server id}"
-label="${2:?label key=value}"
+id="${1:?server id, or probe}"
+label="${2:-}"
+[ "$id" = probe ] || : "${2:?label key=value}"
 api="${API:-https://api.hetzner.cloud/v1}"
 curl_bin="${CURL:-curl}"
 token_file="${READ_TOKEN_FILE:-$HOME/.config/bench/read-token}"
 token="$(cat "$token_file" 2> /dev/null || true)"
 [ -n "$token" ] || { echo "verify-gone: no token in $token_file" >&2; exit 2; }
-ask() { "$curl_bin" -sS --max-time 30 -H "Authorization: Bearer $token" "$api/$1"; }
+# The token goes to curl in a file, not on a command line.
+header="$(mktemp)"; trap 'rm -f "$header"' EXIT
+chmod 600 "$header"; printf 'Authorization: Bearer %s\n' "$token" > "$header"; unset token
+ask() { "$curl_bin" -sS --max-time 30 -H "@$header" "$api/$1"; }
+# verify-gone.sh probe SERVER_ID, BEFORE the run: a token of another project
+# would answer "not found" to everything, so first see the live server with it.
+if [ "$id" = probe ]; then
+  id="${2:?server id}"
+  body="$(ask "servers/$id")" || { echo "verify-gone: the API did not answer" >&2; exit 2; }
+  python3 -I -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if d.get("server",{}).get("id")==int(sys.argv[1]) else 1)' "$id" <<< "$body" 2> /dev/null \
+    && { echo "probe: this token sees server $id"; exit 0; }
+  echo "probe: this token cannot see server $id: it is not for this project" >&2; exit 1
+fi
 failed=0
 shift 2
 # What the run recorded before it started, by id: a resource that was never

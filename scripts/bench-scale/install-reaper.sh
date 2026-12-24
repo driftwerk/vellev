@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Arm the server's own deletion (DW-638): run as root by cloud-init, the first
-# thing, when the server is made: install-reaper.sh HOURS TOKEN_FILE
+# Arm the server's own deletion (DW-638): run as root over ssh as soon as the
+# server is made: install-reaper.sh HOURS TOKEN_FILE
 #
 # HOURS is budget.sh's answer. The deadline is a clock time, the server's
 # creation time (from the API) plus HOURS less ten minutes, fixed here: a
@@ -9,8 +9,8 @@
 # real write (the label put on the server), the server must not be
 # delete-protected, and the project must hold no other server. The token goes
 # to BENCH_DIR (/etc/bench, root only) and the file it came from is removed;
-# curl is given it as `-H @file`, never in a command line. Docker containers
-# are cut off from the metadata service (user-data may hold the token).
+# curl is given it as `-H @file`, never in a command line. Containers on the
+# docker bridge are cut off from the metadata service (a --network host one is not).
 #   BENCH_DIR CURL API METADATA LABEL (bench=dw-638) NO_IPTABLES NO_SYSTEMD SYSTEMD_DIR
 set -euo pipefail
 hours="${1:?hours}"
@@ -34,38 +34,70 @@ shred -u "$source_token" 2> /dev/null || rm -f "$source_token"
 unset token
 header="@$dir/auth-header"
 
-id="$("$curl_bin" -fsS --max-time 10 "$metadata/instance-id")" || die "the metadata service did not say who this server is"
+# One blip must not leave a billing server with no timer: every call is tried
+# again, and a refusal below (other servers, protection, a write that fails, a
+# dearer server type) still arms the timer; it is recorded in $dir/refused,
+# which armed.sh refuses to start on, and this script exits 1.
+pause="${RETRY_SECONDS:-5}"
+try() { # try CMD...: output on stdout, up to 6 attempts
+  local out
+  for _ in 1 2 3 4 5 6; do
+    out="$("$@" 2> /dev/null)" && { printf '%s' "$out"; return 0; }
+    sleep "$pause"
+  done
+  return 1
+}
+problems=()
+id="$(try "$curl_bin" -fsS --max-time 10 "$metadata/instance-id")" || die "the metadata service did not say who this server is"
 [[ "$id" =~ ^[0-9]+$ ]] || die "the metadata service gave '$id' for an id"
 echo "$id" > "$dir/server-id"
 
-body="$("$curl_bin" -sS --max-time 20 -H "$header" "$api/servers/$id")" || die "the API did not answer"
-read -r created protected < <(python3 -I -c '
+created="$(date +%s)"
+protected=no
+if body="$(try "$curl_bin" -sS --max-time 20 -H "$header" "$api/servers/$id")" \
+  && parsed="$(python3 -I -c '
 import json, sys, datetime
-d = json.loads(sys.stdin.read())
-s = d["server"]
+s = json.loads(sys.stdin.read())["server"]
 t = datetime.datetime.fromisoformat(s["created"]).timestamp()
-print(int(t), "yes" if s.get("protection", {}).get("delete") else "no")
-' <<< "$body" 2> /dev/null) || die "the token cannot read server $id (wrong project, or no rights)"
-created="${CREATED_EPOCH_OVERRIDE:-$created}"
-[ "$protected" = no ] || die "server $id is delete-protected: it could not delete itself"
+net = ""
+try:
+    net = s["server_type"]["prices"][0]["price_hourly"]["net"]
+except (KeyError, IndexError, TypeError):
+    pass
+print(int(t), "yes" if s.get("protection", {}).get("delete") else "no", net or "-")
+' <<< "$body" 2> /dev/null)"; then
+  read -r created protected net <<< "$parsed"
+  created="${CREATED_EPOCH_OVERRIDE:-$created}"
+  if [ "$net" != "-" ] && awk -v n="$net" -v p="${PRICE_EUR_HOUR:-0.7267}" 'BEGIN { exit !(n > p * 1.01) }'; then
+    problems+=("the server type costs EUR $net an hour before VAT, the budget was made for ${PRICE_EUR_HOUR:-0.7267}: set PRICE_EUR_HOUR and the hours again")
+  fi
+else
+  problems+=("the token cannot read server $id (wrong project, no rights, or the API did not answer): the deadline counts from now")
+fi
+[ "$protected" = no ] || problems+=("server $id is delete-protected: it could not delete itself")
 
 key="${label%%=*}"; value="${label#*=}"
-code="$("$curl_bin" -sS --max-time 20 -o /dev/null -w '%{http_code}' -X PUT -H "$header" -H 'Content-Type: application/json' \
-  -d "{\"labels\":{\"$key\":\"$value\"}}" "$api/servers/$id")" || die "the API did not answer a write"
-[[ "$code" =~ ^2 ]] || die "the token cannot write (status $code): it could not delete the server"
+code="$(try "$curl_bin" -sS --max-time 20 -o /dev/null -w '%{http_code}' -X PUT -H "$header" -H 'Content-Type: application/json' \
+  -d "{\"labels\":{\"$key\":\"$value\"}}" "$api/servers/$id")" || code=none
+[[ "$code" =~ ^2 ]] || problems+=("the token cannot write (status $code): it could not delete the server")
 
-others="$("$curl_bin" -sS --max-time 20 -H "$header" "$api/servers" | python3 -I -c '
+if others="$(try "$curl_bin" -sS --max-time 20 -H "$header" "$api/servers" | python3 -I -c '
 import json, sys
 mine = sys.argv[1]
 print(",".join(str(s["id"]) for s in json.loads(sys.stdin.read())["servers"] if str(s["id"]) != mine))
-' "$id")" || die "the API did not list the project's servers"
-[ -z "$others" ] || die "other servers in this project ($others): it must be one made for this test alone"
+' "$id" 2> /dev/null)"; then
+  [ -z "$others" ] || problems+=("other servers in this project ($others): it must be one made for this test alone")
+else
+  problems+=("the API did not list the project's servers")
+fi
 
 deadline="$(awk -v c="$created" -v h="$hours" 'BEGIN { printf "%d", c + h * 3600 - 600 }')"
 echo "$created" > "$dir/created-epoch"
 echo "$deadline" > "$dir/deadline-epoch"
 echo "$hours" > "$dir/deadline-hours"
 echo "$label" > "$dir/label"
+rm -f "$dir/refused"
+[ "${#problems[@]}" = 0 ] || printf '%s\n' "${problems[@]}" > "$dir/refused"
 
 if [ -z "${NO_IPTABLES:-}" ]; then
   iptables -I DOCKER-USER -d 169.254.169.254 -j DROP 2> /dev/null \
@@ -85,6 +117,7 @@ UNIT
 [Unit]
 Description=Look at the deadline every minute
 [Timer]
+OnActiveSec=60
 OnBootSec=60
 OnUnitActiveSec=60
 AccuracySec=1s
@@ -95,3 +128,7 @@ UNIT
   systemctl enable --now bench-reaper.timer
 fi
 echo "install-reaper: server $id deletes itself at epoch $deadline (created $created, $hours h less 10 min)"
+if [ "${#problems[@]}" != 0 ]; then
+  printf 'install-reaper: %s\n' "${problems[@]}" >&2
+  exit 1
+fi

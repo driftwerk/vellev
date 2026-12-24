@@ -9,6 +9,7 @@ fail() { echo "$1" >&2; failed=1; }
 # A curl that answers by the path asked: JSON from files named for it.
 cat > "$tmp/curl" <<'SH'
 #!/usr/bin/env bash
+echo "$*" >> "$ANSWERS/../curl.args"
 url="${@: -1}"
 name="$(echo "$url" | sed 's#.*/v1/##; s#[/?=&]#_#g')"
 if [ -f "$ANSWERS/$name" ]; then
@@ -55,6 +56,13 @@ grep -q "volumes/99 still exists" "$tmp/out" || fail "the recorded volume was no
 # A token that cannot see the project is not 'gone'.
 echo '{"error":{"code":"unauthorized"}}' > "$tmp/a/servers"
 run > "$tmp/out" && fail "a token that cannot list servers was taken for gone"
+# The project probe: a read token that cannot see the live server is refused.
+answers '{"server":{"id":4242,"status":"running"}}' '{"servers":[]}' '{"volumes":[]}' '{"primary_ips":[]}' '{"floating_ips":[]}'
+env CURL="$tmp/curl" ANSWERS="$tmp/a" API=https://api.invalid/v1 READ_TOKEN_FILE="$tmp/token" "$here/verify-gone.sh" probe 4242 > "$tmp/out" 2>&1 || fail "the probe refused a token that sees the server"
+answers '{"error":{"code":"not_found"}}' '{"servers":[]}' '{"volumes":[]}' '{"primary_ips":[]}' '{"floating_ips":[]}'
+env CURL="$tmp/curl" ANSWERS="$tmp/a" API=https://api.invalid/v1 READ_TOKEN_FILE="$tmp/token" "$here/verify-gone.sh" probe 4242 > "$tmp/out" 2>&1 && fail "the probe accepted a token that cannot see the server"
+# The token is not in a command line.
+grep -q "Bearer" "$tmp/curl.args" 2> /dev/null && fail "the token reached a command line"
 # An API that does not answer is not "gone".
 rm -rf "$tmp/a"; mkdir "$tmp/a"
 run > "$tmp/out" && fail "no answer from the API was taken for gone"

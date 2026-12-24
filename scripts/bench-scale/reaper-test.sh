@@ -40,11 +40,23 @@ grep -q "secret-token" "$tmp/out" && fail "the token was printed"
 # A token that cannot write, or a protected server, or a project with another server: no timer.
 fresh; touch "$API_DIR/readonly"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "a read-only token was accepted"
+[ -s "$BENCH_DIR/deadline-epoch" ] || fail "a refused install left the server with no deadline"
+[ -s "$BENCH_DIR/refused" ] || fail "a refused install left no refusal for armed.sh"
+NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a refused install"
 fresh; sed -i 's/"delete":false/"delete":true/' "$API_DIR/server.json"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "a delete-protected server was accepted"
 fresh; echo '{"servers":[{"id":4242},{"id":7}]}' > "$API_DIR/servers.json"
 "$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "a project with another server was accepted"
 grep -q "other servers" "$tmp/out" || fail "install did not say why"
+[ -s "$BENCH_DIR/deadline-epoch" ] || fail "a project with another server left the billing server with no deadline"
+# One blip of the API or the metadata service is survived.
+fresh; echo 1 > "$API_DIR/blips"
+"$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 || fail "one failed call stopped the install: $(cat "$tmp/out")"
+# A server type dearer than the budget was made for is refused (and still armed).
+fresh; sed -i 's/"labels":{}/"labels":{},"server_type":{"prices":[{"price_hourly":{"net":"1.5000"}}]}/' "$API_DIR/server.json"
+"$here/install-reaper.sh" 6 "$tmp/token-src" > "$tmp/out" 2>&1 && fail "a dearer server type was accepted"
+grep -q "costs EUR" "$tmp/out" || fail "install did not say the price is wrong"
+[ -s "$BENCH_DIR/deadline-epoch" ] || fail "a dear server was left with no deadline"
 
 # --- tick: nothing before the deadline, the delete flow after it
 fresh; "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1
@@ -56,7 +68,6 @@ grep -q '^DELETE .*servers/4242' "$API_DIR/calls" || fail "the server was not de
 [ ! -e "$API_DIR/server.json" ] || fail "the server is still there"
 grep -q "secret-token" "$API_DIR/calls" "$tmp/out" && fail "the token reached a log or command line"
 # It does not ask the metadata service at fire time (the id was kept).
-NOW=$((created + 6 * 3600 - 600)) true
 # --- the delete is retried on a 500, and a 422 (protected) is loud and goes on trying
 fresh; "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1
 FAIL_FIRST_DELETE=1 NOW=$((created + 7 * 3600)) "$here/reaper.sh" tick > "$tmp/out" 2>&1 || fail "gave up after one 500"
@@ -106,7 +117,9 @@ echo '{"floating_ips":[]}' > "$API_DIR/floating_ips.json"
 echo '{"primary_ips":[{"id":6,"auto_delete":false}]}' > "$API_DIR/primary_ips.json"
 NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a primary address that is kept"
 grep -q "primary_ip 6" "$tmp/out" || fail "armed.sh did not name the primary address"
-echo '{"primary_ips":[{"id":6,"auto_delete":true}]}' > "$API_DIR/primary_ips.json"
+echo '{"primary_ips":[{"id":6,"auto_delete":true,"assignee_id":9}]}' > "$API_DIR/primary_ips.json"
+NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a primary address of another server"
+echo '{"primary_ips":[{"id":6,"auto_delete":true,"assignee_id":4242}]}' > "$API_DIR/primary_ips.json"
 NOW=$((now + 60)) "$here/armed.sh" > /dev/null 2>&1 || fail "armed.sh refused a primary address that goes with the server"
 echo '{"primary_ips":[]}' > "$API_DIR/primary_ips.json"
 echo "#cloud-config runcmd: [echo secret-token]" > "$API_DIR/userdata"
@@ -114,6 +127,9 @@ NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted 
 grep -q "user-data" "$tmp/out" || fail "armed.sh did not say the token is in the user-data"
 grep -q "secret-token" "$tmp/out" && fail "armed.sh printed the token"
 rm -f "$API_DIR/userdata"
+touch "$API_DIR/userdata-down"
+NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh took an unanswered user-data check for clean"
+rm -f "$API_DIR/userdata-down"
 rm "$BENCH_DIR/token"
 NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted no token"
 # An API that does not answer is not an empty project.

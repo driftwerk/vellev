@@ -37,7 +37,18 @@ fi
 if [ "$ENGINE" = vellev ]; then
   : "${IMAGE_TAR:?IMAGE_TAR}" "${BUILT_SHA256:?BUILT_SHA256}"
 fi
+# Results must go to ANOTHER host: a path here, or this machine under its own
+# name, would be deleted with the server and "shipped" would mean nothing. (That
+# it is not a production host is for the owner to guarantee.)
 : "${DEST:?DEST: somewhere off this server to copy the results to}"
+case "$DEST" in
+  [!/]*:*) ;;
+  *) echo "run.sh: DEST ($DEST) must be on another host, as host:path" >&2; exit 2 ;;
+esac
+case "${DEST%%:*}" in
+  localhost | 127.* | ::1 | "$(hostname)" | "$(hostname -f 2> /dev/null || echo -)" | *@localhost | *@127.* | *@"$(hostname)")
+    echo "run.sh: DEST ($DEST) must be on another host, not this one" >&2; exit 2 ;;
+esac
 
 cpus="${SERVER_CPUS:-$(nproc)}"
 mem="${SERVER_MEMORY_MB:-$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)}"

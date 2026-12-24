@@ -86,6 +86,12 @@ armed=(RSYNC=true SYSTEMCTL="$tmp/systemctl" BENCH_DIR="$tmp/bench" CURL="$here/
 refused "armed.sh: no token" "$here/run.sh" "${armed[@]}" BENCH_DIR="$tmp/nobench" \
   SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=2 WORK="$tmp/w2" \
   DEST=bench@keep.invalid:/keep/run1 COMMIT=0123456789abcdef0123456789abcdef01234567
+# A DEST on this very machine is no place to keep results from a server that will be deleted.
+for d in /keep/run1 localhost:/keep/run1 127.0.0.1:/keep/run1 "$(hostname):/keep/run1"; do
+  refused "must be on another host" "$here/run.sh" "${armed[@]}" DRY_RUN=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
+    WORK="$tmp/w6" DEST="$d" COMMIT=0123456789abcdef0123456789abcdef01234567
+done
+# A server that stops here, before the build.
 # A server too small for the pinning stops the script before anything is planned.
 refused "sizes.sh: 2 CPUs" "$here/run.sh" DRY_RUN=1 SERVER_CPUS=2 SERVER_MEMORY_MB=64000 ENGINE=weaviate \
   SOURCE=/src ROWS=1000000 COPIES=2 WORK=/work DEST=bench@keep.invalid:/keep/run1 COMMIT=0123456789abcdef0123456789abcdef01234567
@@ -161,4 +167,18 @@ env "${armed[@]}" RSYNC="$tmp/rsync-bad" TRIES=1 PAUSE=0 SERVER_CPUS=16 SERVER_M
   WORK="$tmp/w5" DEST=bench@keep.invalid:/keep/run1 COMMIT="$head" PATH="$tmp/stubbin:$PATH" "$repo2/scripts/bench-scale/run.sh" > "$tmp/out5" 2>&1
 set -e
 grep -q "^DELETE .*servers/4242" "$tmp/api/calls" 2> /dev/null && fail "the server was deleted though the results were not off it"
+# KEEP_SERVER=1 keeps it.
+rm -f "$tmp/api/calls"; echo '{"server":{"id":4242}}' > "$tmp/api/server.json"
+set +e
+env "${armed[@]}" RSYNC="$tmp/rsync-log" RLOG="$tmp/rlog2" KEEP_SERVER=1 SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
+  WORK="$tmp/w7" DEST=bench@keep.invalid:/keep/run1 COMMIT="$head" PATH="$tmp/stubbin:$PATH" "$repo2/scripts/bench-scale/run.sh" > "$tmp/out7" 2>&1
+set -e
+grep -q "^DELETE .*servers/4242" "$tmp/api/calls" 2> /dev/null && fail "KEEP_SERVER=1 did not keep the server"
+# A destination that cannot take a probe file stops the run BEFORE the build.
+rm -f "$tmp/cargo-ran"; printf '#!/usr/bin/env bash\ntouch "%s"\nexit 1\n' "$tmp/cargo-ran" > "$tmp/stubbin/cargo"
+set +e
+env "${armed[@]}" RSYNC="$tmp/rsync-fails" SERVER_CPUS=16 SERVER_MEMORY_MB=64000 ENGINE=weaviate SOURCE=/src ROWS=1000000 COPIES=1 \
+  WORK="$tmp/w8" DEST=bench@keep.invalid:/keep/run1 COMMIT="$head" PATH="$tmp/stubbin:$PATH" "$repo2/scripts/bench-scale/run.sh" > "$tmp/out8" 2>&1
+set -e
+[ ! -e "$tmp/cargo-ran" ] || fail "the build started though DEST cannot take a file"
 exit "$failed"
