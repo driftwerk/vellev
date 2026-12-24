@@ -17,7 +17,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::*;
 use serde_json::{Map, Value as JsonValue};
-use vellev_storage::backups::{Backups, Held, Owner};
+use vellev_storage::backups::{Backups, Held, Owner, Places};
 
 /// The system allocator, counting what is held now and at most since the
 /// peak was last reset.
@@ -1693,4 +1693,87 @@ async fn planning_a_backup_holds_the_rows_of_one_unflushed_commit_at_a_time() {
         more < fewer + 4 * 1024 * 1024,
         "planning holds more the more is unflushed: {fewer} then {more}"
     );
+}
+
+/// A tenant's store that counts what is asked of it, and may never answer.
+#[derive(Debug)]
+struct Asking {
+    inner: Arc<dyn Blobs>,
+    answers: bool,
+    asked: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Blobs for Asking {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if !self.answers {
+            std::future::pending::<()>().await;
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn a_backup_being_planned_holds_a_place() {
+    let _alone = ALONE.lock().await;
+    let mut clusters = Vec::new();
+    for answers in [false, true] {
+        let cluster = Cluster::new().await;
+        let writer = cluster.writer().await;
+        writer.commit(vec![create("notes")]).await.unwrap();
+        let identity = cluster.coordinator.identity(&cluster.key.tenant).await;
+        let owner = Owner::new(
+            &cluster.key.tenant,
+            identity.unwrap().unwrap(),
+            cluster.coordinator.cluster().await.unwrap(),
+        );
+        let asking = Arc::new(Asking {
+            inner: cluster.blobs.clone(),
+            answers,
+            asked: AtomicUsize::new(0),
+        });
+        clusters.push((cluster, owner, asking));
+    }
+    let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let backups = Backups::new(store).copying_in(Places::new(1));
+    let copy = |at: usize| {
+        let (cluster, owner, asking) = &clusters[at];
+        let primary: Arc<dyn Blobs> = asking.clone();
+        let backups = &backups;
+        async move {
+            backups
+                .copy(
+                    &primary,
+                    cluster.coordinator.as_ref(),
+                    owner,
+                    std::slice::from_ref(&cluster.key),
+                    &Holding,
+                )
+                .await
+        }
+    };
+    let mut stuck = Box::pin(copy(0));
+    let mut waiting = Box::pin(copy(1));
+    tokio::select! {
+        biased;
+        done = &mut stuck => panic!("its store never answers: {done:?}"),
+        done = &mut waiting => panic!("planned beside another, with one place: {done:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    assert_eq!(clusters[1].2.asked.load(Ordering::SeqCst), 0);
+    drop(stuck);
+    let done = tokio::time::timeout(Duration::from_secs(30), waiting).await;
+    assert!(done.expect("the place was given back").unwrap().is_some());
 }

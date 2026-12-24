@@ -6,7 +6,7 @@ use common::*;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use vellev_storage::backups::{
-    Backup, Backups, Held, Owner, Places, Retention, Tier, DELETED_AT_ONCE, RECORD_VERSION,
+    Backup, Backups, Choices, Held, Owner, Places, Retention, Tier, DELETED_AT_ONCE, RECORD_VERSION,
 };
 use vellev_storage::blobs::unanswered;
 use vellev_storage::coordinator::{ClusterId, Lineage, Restore};
@@ -2997,4 +2997,86 @@ async fn a_tenant_with_many_files_to_copy_does_not_hold_another_out() {
         "{first_of_small:?} of {}, the large one's last at {last_of_large:?}",
         written.len()
     );
+}
+
+/// The plan of a backup is what it was when every commit's rows were held:
+/// its files in their order, and which collections it leaves out, whatever
+/// the logs since the checkpoint made and dropped.
+#[tokio::test]
+async fn a_backup_is_planned_by_every_commit_since_the_checkpoint() {
+    for (checkpoint, choose) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("checkpoint {checkpoint}, choices {choose}");
+        let cluster = Cluster::new().await;
+        let writer = cluster.writer().await;
+        let without = |collection: &str| {
+            let mut schema = schema(collection);
+            schema.backup = false;
+            Mutation::CreateCollection(Box::new(schema))
+        };
+        let commits = [
+            vec![create("a"), without("b")],
+            vec![upsert("a", 1, 1), upsert("b", 2, 2)],
+            vec![create("c")],
+            vec![upsert("c", 3, 3)],
+            vec![Mutation::DropCollection(name("c"))],
+            vec![without("c")],
+            vec![upsert("c", 4, 4), Mutation::DropCollection(name("b"))],
+        ];
+        let mut heads = Vec::new();
+        for (at, changes) in commits.into_iter().enumerate() {
+            writer.commit(changes).await.unwrap();
+            if checkpoint && at == 1 {
+                writer.flush().await.unwrap();
+                heads.clear();
+            }
+            let committed = cluster.coordinator.committed(&cluster.key).await;
+            let head = committed.unwrap().unwrap().manifest.unwrap().0;
+            heads.push(head);
+        }
+        let mut choices = Choices::new();
+        if choose {
+            choices.insert(name("a"), false);
+        }
+        let backups = Backups::new(memory());
+        let copied = backups
+            .copy_choosing(
+                &cluster.blobs,
+                cluster.coordinator.as_ref(),
+                &owner(&cluster).await,
+                std::slice::from_ref(&cluster.key),
+                &choices,
+                &Claimed(true),
+            )
+            .await
+            .unwrap()
+            .expect("a partition that committed is backed up");
+        let backup = backups.complete(copied, &Claimed(true)).await.unwrap();
+
+        let out: &[&str] = if choose { &["a", "c"] } else { &["c"] };
+        let out: Vec<_> = out.iter().map(|collection| name(collection)).collect();
+        assert_eq!(backup.left_out, out, "{case}");
+        assert_eq!(backup.partial, choose, "{case}");
+        let taken = &backup.partitions[0];
+        // b and the second c, and a if it is chosen out.
+        assert_eq!(taken.left_out.len(), 2 + usize::from(choose), "{case}");
+
+        // The logs since the checkpoint, oldest first, last.
+        let logs = &heads[usize::from(checkpoint)..];
+        let before = taken.files.len() - logs.len();
+        for (file, log) in taken.files[before..].iter().zip(logs) {
+            assert!(file.starts_with(log.as_str()), "{case}: {file} for {log}");
+        }
+        match checkpoint {
+            true => {
+                assert!(before > 1, "{case}: a checkpoint and what it lists");
+                assert!(taken.files[0].starts_with(&heads[0]), "{case}");
+            }
+            false => assert_eq!(before, 0, "{case}"),
+        }
+        // Marked as copies made under the settings, or under these choices.
+        for file in &taken.files {
+            let mark = &file[file.rfind(".lean").expect("a mark")..];
+            assert_eq!(mark == ".lean", !choose, "{case}: {file}");
+        }
+    }
 }
