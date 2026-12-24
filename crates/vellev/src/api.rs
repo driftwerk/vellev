@@ -1503,10 +1503,11 @@ mod tests {
 
     #[test]
     fn a_collection_saying_it_is_backed_up_is_understood() {
-        let kept = serde_json::json!({ "name": "code" });
-        let sent = serde_json::json!({ "name": "code", "backup": true });
+        // A collection is what is written back with an `embedding`.
+        let kept = serde_json::json!({ "name": "code", "embedding": {} });
+        let sent = serde_json::json!({ "name": "code", "embedding": {}, "backup": true });
         assert!(not_understood(&sent, &kept).is_none());
-        let misspelt = serde_json::json!({ "name": "code", "bakcup": true });
+        let misspelt = serde_json::json!({ "name": "code", "embedding": {}, "bakcup": true });
         assert!(not_understood(&misspelt, &kept).is_some());
     }
 }
