@@ -90,6 +90,19 @@ impl Source {
         self.attempt.local_at_fault()
     }
 
+    /// Read the file through to see that it is one whole frame, holding only
+    /// the part that has come, and give its format. Asked before anything is
+    /// decoded from it: a value is gathered to the length it says it has, so
+    /// a damaged length would have all the rest of the file held before the
+    /// sum at its end told of the damage. No limit on a length would do, as
+    /// none holds of every row.
+    pub fn checked(&mut self) -> Result<u16> {
+        self.read(|input, version| {
+            input.skip_rest()?;
+            Ok(version)
+        })
+    }
+
     /// Read the file through, giving `read` its body and format, and see
     /// that it was one whole frame. From its copy on local disk if the try
     /// reads those and there is one, and from the store if not.

@@ -21,11 +21,16 @@
 //! A copy is made a piece at a time (DW-1125): of a file, what is held is a
 //! part of it as read, one row or operation, and a piece of the copy,
 //! however large the file, and to copy vectors a few bytes a row of the
-//! segment besides. A frame's header says how long its body is and
-//! what it sums to, so a file is read once to learn that and again to make
-//! the copy, and vectors and logs once more before, for how wide each row's
-//! vector is and how many operations are kept. The checkpoint's manifest
-//! alone is held whole, as it is to plan any backup.
+//! segment besides. The checkpoint's manifest alone is held whole, as it is
+//! to plan any backup.
+//!
+//! So a file is read several times. A frame's header says how long its body
+//! is and what it sums to, so each copy is measured and then made. A
+//! segment, an index or a log is read through before that, to see that it is
+//! whole before anything is decoded from it; an index and a log once more,
+//! to count what is kept. To copy vectors, the segment is read twice for
+//! which rows are left out, and the vectors file once for how wide each
+//! row's vector is.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -245,10 +250,7 @@ enum Copy {
 
 impl Copy {
     fn segment(mut source: Source, out: Arc<BTreeSet<CollectionId>>) -> Result<Self> {
-        let version = source.read(|input, version| {
-            input.skip_rest()?;
-            Ok(version)
-        })?;
+        let version = source.checked()?;
         Ok(Self::Segment(source, version, out))
     }
 
@@ -259,6 +261,7 @@ impl Copy {
         out: Arc<BTreeSet<CollectionId>>,
     ) -> Result<Self> {
         // Which rows are left out.
+        segment.checked()?;
         let (rows, segment_version) = segment.read(|input, version| {
             let mut rows = Vec::new();
             for _ in 0..input.map()? {
@@ -322,22 +325,24 @@ impl Copy {
         segment: String,
         out: Arc<BTreeSet<CollectionId>>,
     ) -> Result<Self> {
-        let read = source.read(|input, version| {
-            let mut kept = 0;
-            for _ in 0..input.map()? {
-                if input.value::<String>()? != "vectors" {
-                    input.skip_value()?;
-                    continue;
-                }
-                for _ in 0..input.array()? {
-                    if input.array()? != 2 {
-                        return Err(input.said("not an index"));
+        let read = source.checked().and_then(|_| {
+            source.read(|input, version| {
+                let mut kept = 0;
+                for _ in 0..input.map()? {
+                    if input.value::<String>()? != "vectors" {
+                        input.skip_value()?;
+                        continue;
                     }
-                    kept += u32::from(!out.contains(&input.value()?));
-                    input.skip_value()?;
+                    for _ in 0..input.array()? {
+                        if input.array()? != 2 {
+                            return Err(input.said("not an index"));
+                        }
+                        kept += u32::from(!out.contains(&input.value()?));
+                        input.skip_value()?;
+                    }
                 }
-            }
-            Ok((version, kept))
+                Ok((version, kept))
+            })
         });
         match read {
             Ok((version, kept)) => Ok(Self::Index(source, version, kept, out)),
@@ -352,6 +357,7 @@ impl Copy {
     }
 
     fn log(mut source: Source, out: Arc<BTreeSet<CollectionId>>) -> Result<Self> {
+        source.checked()?;
         let (version, ops) = source.read(|input, version| {
             let mut ops = 0;
             for _ in 0..input.map()? {
