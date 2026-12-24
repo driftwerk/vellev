@@ -289,6 +289,9 @@ impl From<NodeError> for ApiError {
             | NodeError::OlderNode { .. }
             | NodeError::Outdated { .. }
             | NodeError::Stopped
+            | NodeError::DatabaseBehind
+            | NodeError::DatabaseRenewed
+            | NodeError::DatabaseUnchecked(_)
             | NodeError::Busy
             | NodeError::Lost(_)
             | NodeError::MergeStopped(_)
