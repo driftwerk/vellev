@@ -5,7 +5,7 @@
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -327,7 +327,7 @@ async fn rounds_leave_the_greatest_marks_and_ignore_other_names() {
     let local = object_store::local::LocalFileSystem::new_with_prefix(directory.path()).unwrap();
     let store = Store::over(ObjectBlobs::on_disk(
         Arc::new(local),
-        directory.path().into(),
+        directory.path().to_path_buf(),
     ));
     let coordinator = Arc::new(MemoryCoordinator::default());
     let node = node_over(coordinator.clone(), store.clone(), |_| {});
