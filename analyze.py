@@ -41,12 +41,21 @@ for path in dict.fromkeys([best, max(order[-50:], key=total.get)]):
         else:
             i += 1
     groups = collections.Counter()
+    deep = collections.Counter()
     for size, st in stacks:
         frames = [f for a in st for f in names.get(a - base - 1, [])]
         ours = [f"{f[:110]} ({p})" for f, p in frames if "vellev" in f and "Allocator" not in f and "alloc::" not in f[:40]]
         groups[tuple(ours[:7]) or tuple(f[:110] for f, _ in frames[:8])] += size
+        short = [f"{p}" for f, p in frames if p.startswith("vellev")]
+        for tag, mark in (("ANSWER", "format.rs:15"), ("INDEX", "text.rs:"), ("MERGE", "state.rs:841"), ("COPY", "state.rs:3937")):
+            if any(mark in p for p in short):
+                deep[(tag, " < ".join(dict.fromkeys(short)))] += size
+                break
     print(f"\n=== {path}: {int(total[path]) >> 20} MiB")
     for key, size in groups.most_common(30):
         print(f"\n--- {int(size) >> 20} MiB")
         for frame in key:
             print("   ", frame)
+    print("\n##### callers")
+    for (tag, chain), size in deep.most_common(16):
+        print(f"DEEP {tag} {int(size) >> 20} MiB: {chain.replace('vellev-', '')}")
