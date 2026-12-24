@@ -2122,6 +2122,83 @@ async fn a_page_stored_by_a_try_whose_answer_was_lost_is_counted_as_stored_and_r
 }
 
 #[tokio::test]
+async fn an_object_refused_in_the_walk_and_taken_in_the_catch_up_is_not_listed_as_refused() {
+    let Some(importing) = Importing::new("VellevImportRefusedThenTaken", 3).await else {
+        return;
+    };
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    // The page, and then the first of its objects alone.
+    let (status, body) = too_large();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    importing.front.answer(0, &APPLY, status, body);
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.classes[importing.class].refused, BTreeMap::new());
+    assert_eq!(counts(&report, importing.class), ([3, 0, 0, 0, 0], [3; 3]));
+    assert_eq!(report.outcome(false), Outcome::Settled);
+    importing.assert_same().await;
+}
+
+#[tokio::test]
+async fn an_object_whose_write_was_made_after_it_was_listed_as_refused_is_not_listed() {
+    let Some(importing) = Importing::new("VellevImportLateCommit", 3).await else {
+        return;
+    };
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    // The first object's write is made, its answer lost and the next try
+    // refused; the read that looks whether it was stored finds nothing,
+    // as of a write still waiting to be committed. The first read of its
+    // entry is the one before it is settled.
+    let (status, body) = too_large();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    importing.front.lose(0, &APPLY);
+    importing.front.answer(0, &APPLY, status, body);
+    let entry = format!("vellev_imported_{}/objects/", importing.class);
+    let missing = json!({ "error": { "code": "not_found", "message": "not yet" } });
+    importing
+        .front
+        .answer(1, &["GET ", &entry], StatusCode::NOT_FOUND, missing);
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.classes[importing.class].refused, BTreeMap::new());
+    // Which try stored it is not known, so the run does not count it.
+    assert_eq!(counts(&report, importing.class), ([2, 0, 0, 0, 0], [3; 3]));
+    assert_eq!(report.outcome(false), Outcome::Settled);
+    importing.assert_same().await;
+}
+
+#[tokio::test]
+async fn an_object_refused_in_the_walk_and_gone_before_the_catch_up_is_not_listed_as_refused() {
+    let Some(importing) = Importing::new("VellevImportRefusedThenGone", 3).await else {
+        return;
+    };
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    // The page, and then the first of its objects alone, which Weaviate
+    // deletes as the next is stored.
+    let (status, body) = too_large();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    importing.front.answer(0, &APPLY, status, body);
+    let (weaviate, class) = (importing.weaviate.clone(), importing.class);
+    importing.front.before(0, &APPLY, move |_| async move {
+        weaviate.delete(class, 0).await;
+    });
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.classes[class].refused, BTreeMap::new());
+    assert_eq!(counts(&report, class), ([2, 0, 0, 0, 0], [2; 3]));
+    assert_eq!(report.outcome(false), Outcome::Settled);
+}
+
+#[tokio::test]
 async fn a_change_is_caught_up_with_however_far_behind_weaviates_clock_is() {
     let Some(importing) = Importing::new("VellevImportBehind", 10).await else {
         return;
