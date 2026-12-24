@@ -911,7 +911,6 @@ impl Backups {
                 // Listed and gone when read: pruned between. Not kept,
                 // whatever it was, a record written again included.
                 Ok(None) => {
-                    cache.entries.remove(&asked);
                     incomplete = true;
                 }
                 Err(error) => failed = failed.or(Some(error)),
