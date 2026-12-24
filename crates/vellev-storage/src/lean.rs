@@ -26,7 +26,7 @@
 //! vector is and how many operations are kept. The checkpoint's manifest
 //! alone is held whole, as it is to plan any backup.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -42,7 +42,7 @@ use crate::format::{
     LEFT_OUT_FORMAT,
 };
 use crate::piecewise::{
-    made, put_array, put_map, put_value, stamped, unwritten, Body, Input, Source,
+    made, put_array, put_map, put_value, stamped, unwritten, Attempt, Body, Input, Source,
 };
 use crate::{Result, StorageError};
 
@@ -119,7 +119,11 @@ impl Lean {
     /// [`StorageError::Missing`] if the primary no longer has what it is made
     /// from. One that cannot be made to its end ends in a failure, so that a
     /// put of it never completes.
-    pub async fn copy_of(&self, key: &str) -> Result<BoxStream<'static, Result<Bytes>>> {
+    pub async fn copy_of(
+        &self,
+        key: &str,
+        attempt: &Arc<Attempt>,
+    ) -> Result<BoxStream<'static, Result<Bytes>>> {
         let out = self.out.clone();
         if let Some((checkpoint, manifest)) = &self.checkpoint {
             if checkpoint == key {
@@ -128,37 +132,38 @@ impl Lean {
             }
             for meta in &manifest.segments {
                 if meta.key == key {
-                    let source = self.source(key, Kind::Segment);
+                    let source = self.source(key, Kind::Segment, attempt);
                     return made(move || Copy::segment(source, out)).await;
                 }
                 if meta.index.as_deref() == Some(key) {
-                    let source = self.source(key, Kind::Index);
+                    let source = self.source(key, Kind::Index, attempt);
                     let segment = meta.key.clone();
                     return made(move || Copy::index(source, segment, out)).await;
                 }
                 if meta.vectors.as_deref() == Some(key) {
-                    return self.vectors(meta, key).await;
+                    return self.vectors(meta, key, attempt).await;
                 }
             }
         }
         if !key.ends_with(".log") {
             return Err(StorageError::Missing { key: key.into() });
         }
-        let source = self.source(key, Kind::Log);
+        let source = self.source(key, Kind::Log, attempt);
         made(move || Copy::log(source, out)).await
     }
 
-    fn source(&self, key: &str, kind: Kind) -> Source {
-        Source::new(self.primary.clone(), key, kind)
+    fn source(&self, key: &str, kind: Kind, attempt: &Arc<Attempt>) -> Source {
+        Source::new(self.primary.clone(), key, kind, attempt.clone())
     }
 
     async fn vectors(
         &self,
         meta: &SegmentMeta,
         key: &str,
+        attempt: &Arc<Attempt>,
     ) -> Result<BoxStream<'static, Result<Bytes>>> {
-        let segment = self.source(&meta.key, Kind::Segment);
-        let source = self.source(key, Kind::Vectors);
+        let segment = self.source(&meta.key, Kind::Segment, attempt);
+        let source = self.source(key, Kind::Vectors, attempt);
         let out = self.out.clone();
         made(move || Copy::vectors(segment, source, out)).await
     }
@@ -178,28 +183,57 @@ impl Lean {
     }
 }
 
-/// Items of which neighbours are alike, held as how many of each in turn.
-fn add<T: PartialEq>(runs: &mut Vec<(T, u64)>, item: T) {
-    match runs.last_mut() {
-        Some((last, count)) if *last == item => *count += 1,
-        _ => runs.push((item, 1)),
-    }
-}
-
 /// What of a row says whether it is left out.
 #[derive(Deserialize)]
 struct Of {
     collection: CollectionId,
 }
 
+/// How many values each row of a vectors file has and whether they are
+/// kept. A row costs two bytes, in whatever order the rows lie: an index
+/// into the few kinds of row there are.
+#[derive(Default)]
+struct Widths {
+    kinds: Vec<(u64, bool)>,
+    found: BTreeMap<(u64, bool), u16>,
+    rows: Vec<u16>,
+}
+
+impl Widths {
+    /// `false` if there are more kinds of row than any segment has.
+    fn add(&mut self, kind: (u64, bool)) -> bool {
+        let at = match self.found.get(&kind) {
+            Some(&at) => at,
+            None => {
+                let Ok(at) = u16::try_from(self.kinds.len()) else {
+                    return false;
+                };
+                self.kinds.push(kind);
+                self.found.insert(kind, at);
+                at
+            }
+        };
+        self.rows.push(at);
+        true
+    }
+
+    /// Each run of rows alike: the values of each, whether they are kept and
+    /// how many rows they are.
+    fn runs(&self) -> impl Iterator<Item = (u64, bool, u64)> + '_ {
+        self.rows.chunk_by(|a, b| a == b).map(|run| {
+            let (width, kept) = self.kinds[usize::from(run[0])];
+            (width, kept, run.len() as u64)
+        })
+    }
+}
+
 /// How one copy is made, with what was to be learnt first.
 enum Copy {
     /// The segment, its rows left out emptied.
     Segment(Source, u16, Arc<BTreeSet<CollectionId>>),
-    /// The vectors, without those of rows left out: for each run of rows,
-    /// how many values each has and whether they are kept. No source where
-    /// every row is left out.
-    Vectors(Option<Source>, u16, Vec<((u64, bool), u64)>),
+    /// The vectors, without those of rows left out. No source where every
+    /// row is left out.
+    Vectors(Option<Source>, u16, Widths),
     /// The indexes of the collections kept, of which there are so many.
     Index(Source, u16, u32, Arc<BTreeSet<CollectionId>>),
     /// The log, of so many operations.
@@ -223,7 +257,7 @@ impl Copy {
         mut source: Source,
         out: Arc<BTreeSet<CollectionId>>,
     ) -> Result<Self> {
-        // Which rows are left out, in runs.
+        // Which rows are left out.
         let (rows, segment_version) = segment.read(|input, version| {
             let mut rows = Vec::new();
             for _ in 0..input.map()? {
@@ -233,15 +267,18 @@ impl Copy {
                 }
                 for _ in 0..input.array()? {
                     let row: Of = input.value()?;
-                    add(&mut rows, out.contains(&row.collection));
+                    rows.push(out.contains(&row.collection));
                 }
             }
             Ok((rows, version))
         })?;
-        let count: u64 = rows.iter().map(|(_, count)| count).sum();
+        let count = rows.len() as u64;
         // With every row left out the file is not read: it is what costs.
-        if rows.iter().all(|(out, _)| *out) {
-            let none = vec![((0, false), count)];
+        if rows.iter().all(|&out| out) {
+            let mut none = Widths::default();
+            rows.iter().for_each(|_| {
+                none.add((0, false));
+            });
             return Ok(Self::Vectors(None, segment_version, none));
         }
         let (widths, version) = source.read(|input, version| {
@@ -254,18 +291,16 @@ impl Copy {
                 .filter(|values| values % 4 == 0)
                 .ok_or_else(|| input.said("it is of other rows"))?;
             input.pass(PADDING as u64 + values, &mut std::io::sink())?;
-            let mut widths = Vec::new();
+            let mut widths = Widths::default();
             let mut start = u64::from_le_bytes(input.next_bytes()?);
             let first = start;
-            for &(out, run) in &rows {
-                for _ in 0..run {
-                    let end = u64::from_le_bytes(input.next_bytes()?);
-                    let width = end
-                        .checked_sub(start)
-                        .ok_or_else(|| input.said("offsets do not fit the values"))?;
-                    add(&mut widths, (width, !out));
-                    start = end;
+            for &out in &rows {
+                let end = u64::from_le_bytes(input.next_bytes()?);
+                let width = end.checked_sub(start);
+                if !width.is_some_and(|width| widths.add((width, !out))) {
+                    return Err(input.said("offsets do not fit the values"));
                 }
+                start = end;
             }
             if first != 0 || start != values / 4 {
                 return Err(input.said("offsets do not fit the values"));
@@ -307,7 +342,7 @@ impl Copy {
             Ok((version, kept)) => Ok(Self::Index(source, version, kept, out)),
             Err(
                 error @ (StorageError::Corrupt { .. } | StorageError::UnsupportedVersion { .. }),
-            ) => {
+            ) if !source.local_at_fault() => {
                 tracing::warn!(key = source.key, %error, "a segment's index file is not backed up");
                 Ok(Self::NoIndex(segment))
             }
@@ -409,16 +444,12 @@ fn write_segment(
     }
 }
 
-fn write_vectors(
-    source: Option<&mut Source>,
-    widths: &[((u64, bool), u64)],
-    to: &mut dyn Write,
-) -> Result<()> {
+fn write_vectors(source: Option<&mut Source>, widths: &Widths, to: &mut dyn Write) -> Result<()> {
     to.write_all(&[0; PADDING]).map_err(unwritten)?;
     if let Some(source) = source {
         source.read(|input, _| {
             input.pass(PADDING as u64, &mut std::io::sink())?;
-            for &((width, kept), rows) in widths {
+            for (width, kept, rows) in widths.runs() {
                 let bytes = width * rows * 4;
                 match kept {
                     true => input.pass(bytes, to)?,
@@ -430,7 +461,7 @@ fn write_vectors(
     }
     let (mut at, mut count) = (0u64, 0u64);
     to.write_all(&at.to_le_bytes()).map_err(unwritten)?;
-    for &((width, kept), rows) in widths {
+    for (width, kept, rows) in widths.runs() {
         for _ in 0..rows {
             at += if kept { width } else { 0 };
             to.write_all(&at.to_le_bytes()).map_err(unwritten)?;
@@ -491,6 +522,7 @@ fn write_log(
     to: &mut dyn Write,
 ) -> Result<()> {
     put_map(to, 4)?;
+    let mut written = 0;
     for _ in 0..input.map()? {
         let field: String = input.value()?;
         match field.as_str() {
@@ -507,8 +539,16 @@ fn write_log(
                 put_value(to, &field)?;
                 input.pass_value(to)?;
             }
-            _ => input.skip_value()?,
+            _ => {
+                input.skip_value()?;
+                continue;
+            }
         }
+        written += 1;
+    }
+    // Its position, what it was made on and its operations.
+    if written != 3 {
+        return Err(input.said("not a log"));
     }
     put_value(to, "answered")?;
     put_array(to, 0)

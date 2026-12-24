@@ -645,3 +645,44 @@ async fn a_damaged_segment_fails_the_backup_and_leaves_no_copy_of_it() {
     let kept = kept(&store).await;
     assert!(kept.keys().all(|key| !key.contains(&segment)), "{kept:?}");
 }
+
+/// A copy on local disk found damaged as a copy is made of it is passed
+/// over for the store's, and the backup is made.
+#[tokio::test]
+async fn a_damaged_copy_on_local_disk_is_read_from_the_store_instead() {
+    fn damage(dir: &std::path::Path) -> usize {
+        let mut damaged = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                damaged += damage(&path);
+                continue;
+            }
+            if !path.components().any(|part| part.as_os_str() == "segment") {
+                continue;
+            }
+            let mut file = std::fs::read(&path).unwrap();
+            if let Some(last) = file.last_mut() {
+                *last ^= 1;
+                std::fs::write(&path, file).unwrap();
+                damaged += 1;
+            }
+        }
+        damaged
+    }
+    let mut cluster = Cluster::new().await;
+    let cache = tempfile::tempdir().unwrap();
+    cluster.blobs = Arc::new(CachedBlobs::new(cluster.blobs.clone(), cache.path()));
+    let writer = written(&cluster).await;
+    writer.flush().await.unwrap();
+    assert!(damage(cache.path()) > 0, "there are copies on local disk");
+
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    let files = kept(&store).await;
+    assert_holds_nothing_left_out(&files);
+    assert_encoded_as_whole(&files);
+    restore(&backups, &backup, &cluster, &writer).await;
+    assert_restored(&cluster).await;
+}

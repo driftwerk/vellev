@@ -7,6 +7,7 @@ mod made;
 pub(crate) use made::{made, Body};
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
@@ -25,44 +26,91 @@ pub(crate) fn stamped(frame: &[u8]) -> u16 {
     stamp(frame).unwrap_or(FORMAT_VERSION)
 }
 
+/// One try at one copy, shared by the files it is made from.
+#[derive(Debug)]
+pub(crate) struct Attempt {
+    /// Whether to read the copies on local disk, where there are any.
+    local: bool,
+    at_fault: AtomicBool,
+    given_up: AtomicBool,
+}
+
+impl Attempt {
+    pub fn reading_local(local: bool) -> Arc<Self> {
+        Arc::new(Self {
+            local,
+            at_fault: AtomicBool::new(false),
+            given_up: AtomicBool::new(false),
+        })
+    }
+
+    /// Whether a copy on local disk did not read: the try is then to be made
+    /// again from the store. It is not gone back on here, as part of the
+    /// copy may be written by then.
+    pub fn local_at_fault(&self) -> bool {
+        self.at_fault.load(Ordering::SeqCst)
+    }
+
+    /// Stops the reading when dropped, as whoever waits for the copy is:
+    /// the places it was made in are free from then.
+    pub fn while_wanted(self: &Arc<Self>) -> Wanted {
+        Wanted(self.clone())
+    }
+}
+
+pub(crate) struct Wanted(Arc<Attempt>);
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        self.0.given_up.store(true, Ordering::SeqCst);
+    }
+}
+
 /// A file to be read through as often as it takes.
 pub(crate) struct Source {
     primary: Arc<dyn Blobs>,
     pub key: String,
     kind: Kind,
-    /// Whether to read the copy on local disk, if there is one.
-    local: bool,
+    attempt: Arc<Attempt>,
 }
 
 impl Source {
-    pub fn new(primary: Arc<dyn Blobs>, key: &str, kind: Kind) -> Self {
+    pub fn new(primary: Arc<dyn Blobs>, key: &str, kind: Kind, attempt: Arc<Attempt>) -> Self {
         Self {
             primary,
             key: key.to_string(),
             kind,
-            local: true,
+            attempt,
         }
     }
 
+    /// Whether a copy on local disk did not read, in this file or another
+    /// of the same try.
+    pub fn local_at_fault(&self) -> bool {
+        self.attempt.local_at_fault()
+    }
+
     /// Read the file through, giving `read` its body and format, and see
-    /// that it was one whole frame. From its copy on local disk if there is
-    /// one, and from the store from then on if that copy does not read so.
+    /// that it was one whole frame. From its copy on local disk if the try
+    /// reads those and there is one, and from the store if not.
     /// Waits where it stands: for a blocking thread.
     pub fn read<T>(&mut self, mut read: impl FnMut(&mut Input<'_>, u16) -> Result<T>) -> Result<T> {
-        if self.local {
+        if self.attempt.local {
             let local = Handle::current().block_on(self.primary.local(&self.key));
             if let Ok(Some(local)) = local {
-                match self.through(local_parts(local, &self.key), &mut read) {
-                    Err(error) => {
+                let done = self.through(local_parts(local, &self.key), &mut read);
+                // A failure to write is not the file's.
+                if let Err(error) = &done {
+                    if !matches!(error, StorageError::Background(_)) {
                         tracing::warn!(key = self.key, %error, "a cache entry could not be read; reading the store");
+                        self.attempt.at_fault.store(true, Ordering::SeqCst);
                         if matches!(error, StorageError::Corrupt { .. }) {
                             Handle::current().block_on(self.primary.forget_damaged(&self.key));
                         }
                     }
-                    read => return read,
                 }
+                return done;
             }
-            self.local = false;
         }
         self.through(self.primary.parts(&self.key), &mut read)
     }
@@ -78,6 +126,7 @@ impl Source {
             part: Bytes::new(),
             framed: Framed::default(),
             failed: None,
+            given_up: &self.attempt.given_up,
         };
         let header = input.next_bytes::<BODY>()?;
         if kind_of_header(&self.key, &header)? != self.kind {
@@ -101,6 +150,7 @@ pub(crate) struct Input<'a> {
     framed: Framed,
     /// Why no more came, kept for [`Self::said`] to say.
     failed: Option<StorageError>,
+    given_up: &'a AtomicBool,
 }
 
 impl Input<'_> {
@@ -113,6 +163,11 @@ impl Input<'_> {
     /// Whether anything is left to read, waiting for the next part if so.
     fn more(&mut self) -> std::io::Result<bool> {
         while self.part.is_empty() {
+            if self.given_up.load(Ordering::SeqCst) {
+                let unwanted = "the copy is no longer wanted";
+                self.failed = Some(StorageError::Background(unwanted.into()));
+                return Err(std::io::Error::other(unwanted));
+            }
             match Handle::current().block_on(self.parts.next()) {
                 Some(Ok(part)) => {
                     self.framed.update(&part);

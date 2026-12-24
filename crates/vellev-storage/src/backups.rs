@@ -74,6 +74,7 @@ use crate::coordinator::{
 use crate::format::{CollectionId, Framed};
 use crate::lean::{self, Lean};
 use crate::partition::Partition;
+use crate::piecewise::Attempt;
 use crate::{Result, StorageError};
 
 /// How many times a backup starts again when a file it needs is deleted
@@ -693,7 +694,30 @@ impl Backups {
         held: &dyn Held,
         tenant: &TenantId,
     ) -> Result<bool> {
-        let parts = match lean.copy_of(lean::original(kept)).await {
+        let attempt = Attempt::reading_local(true);
+        let put = self.put_lean(lean, kept, copied, held, tenant, &attempt);
+        match put.await {
+            Err(_) if attempt.local_at_fault() => {
+                let attempt = Attempt::reading_local(false);
+                self.put_lean(lean, kept, copied, held, tenant, &attempt)
+                    .await
+            }
+            put => put,
+        }
+    }
+
+    /// One try at [`Self::copy_lean`].
+    async fn put_lean(
+        &self,
+        lean: &Lean,
+        kept: &str,
+        copied: &str,
+        held: &dyn Held,
+        tenant: &TenantId,
+        attempt: &Arc<Attempt>,
+    ) -> Result<bool> {
+        let _wanted = attempt.while_wanted();
+        let parts = match lean.copy_of(lean::original(kept), attempt).await {
             Ok(parts) => parts,
             Err(StorageError::Missing { .. }) => return Ok(false),
             Err(error) => return Err(error),
