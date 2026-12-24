@@ -116,7 +116,10 @@ impl<T: DeserializeOwned + Serialize + Default> FromRequest<App> for IfSent<T> {
 
 /// The first field of `sent` that reading it into `understood` dropped,
 /// as the steps to it from the outside in. A null is as good as absent.
-pub(crate) fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<Step<'a>>> {
+pub(crate) fn not_understood<'a>(
+    sent: &'a Document,
+    understood: &Document,
+) -> Option<Vec<Step<'a>>> {
     let deeper = |step: Step<'a>, mut rest: Vec<Step<'a>>| {
         rest.insert(0, step);
         rest

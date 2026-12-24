@@ -51,7 +51,7 @@ async fn readable(request: Request, app: &App) -> Result<Bytes, JsonRejection> {
         return Err(refused);
     }
     let body = Bytes::from_request(Request::from_parts(parts, body), app).await?;
-    Json::<Readable>::from_bytes(&body)?;
+    let _ = Json::<Readable>::from_bytes(&body)?;
     Ok(body)
 }
 
