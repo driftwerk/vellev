@@ -786,7 +786,8 @@ async fn a_write_is_reckoned_and_made_as_it_was_before() {
         delete(7),
         Mutation::DeleteWhere {
             collection: name(NOTES),
-            filter: serde_json::from_value(json!({ "property": "n", "equal": 8 })).unwrap(),
+            filter: serde_json::from_value(json!({ "eq": { "property": "n", "value": 8 } }))
+                .unwrap(),
             limit: None,
         },
         note(2, json!({ "title": "hen", "n": 4 }), None),

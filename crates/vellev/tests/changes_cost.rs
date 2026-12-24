@@ -169,7 +169,7 @@ async fn reading_a_request_holds_a_few_bytes_for_each_of_its_body() {
         .into_iter()
         .map(|(shape, body, expected, bound)| ("t", shape, body, expected, bound))
         // Last, as what it writes stays held.
-        .chain([("w", "one large change, written", large, 200, None)]);
+        .chain([("w", "one large change, written", large, 200, Some(20.0))]);
 
     let mut over = Vec::new();
     for (tenant, shape, body, expected, bound) in shapes {
