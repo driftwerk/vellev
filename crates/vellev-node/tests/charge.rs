@@ -40,6 +40,13 @@ impl Understated {
         DIVIDE.store(64, Ordering::SeqCst);
         Self
     }
+
+    /// Told nothing at all: nothing is charged, and a tenant counts at what
+    /// its rows come to.
+    fn unsaid() -> Self {
+        DIVIDE.store(isize::MAX, Ordering::SeqCst);
+        Self
+    }
 }
 
 impl Drop for Understated {
@@ -545,7 +552,7 @@ async fn the_node_is_over_by_its_rows_where_its_loads_took_less() {
 }
 
 /// M6-R7: warming stops by the rows too where its loads took less, as a sweep
-/// lets go by them.
+/// lets go by them: at its share of the budget, and past the whole of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn warming_stops_by_the_rows_where_its_loads_took_less() {
     let _alone = ALONE.lock().await;
@@ -580,28 +587,47 @@ async fn warming_stops_by_the_rows_where_its_loads_took_less() {
     }
     reading.shutdown().await;
     drop(reading);
-    let _understated = Understated::now();
+    let listed = std::fs::read(&list).unwrap();
 
-    let probe = node(&coordinator, &blobs, None);
+    // What one copy comes to by its rows, and what it is counted at.
     let tenant = TenantId::new(TENANTS[0]).unwrap();
-    drop(probe.reader(&tenant, Freshness::Eventual).await.unwrap());
-    let one = probe.resident();
-    probe.shutdown().await;
-    drop(probe);
-
-    // Room, as counted, for two copies and more; by their rows, not for one.
-    let again = warming(Some(one * 3));
-    again.warming();
-    let ended = async {
-        while again.opens().copies == 0 || again.warming_now() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    let copy_of_one = || async {
+        let probe = node(&coordinator, &blobs, None);
+        drop(probe.reader(&tenant, Freshness::Eventual).await.unwrap());
+        let held = probe.resident();
+        probe.shutdown().await;
+        held
     };
-    tokio::time::timeout(Duration::from_secs(30), ended)
-        .await
-        .expect("warming never ended");
-    assert_eq!(again.opens().copies, 1, "warming went on past the rows");
-    assert_eq!(again.copies(), 0, "the copy over the budget was kept");
+    let unsaid = Understated::unsaid();
+    let rows = copy_of_one().await;
+    drop(unsaid);
+    let _understated = Understated::now();
+    let counted = copy_of_one().await;
+    assert!(
+        counted * 3 < rows,
+        "counted {counted}, {rows} by its rows: not far enough apart"
+    );
+
+    // Room by their rows for one copy within the share and not for two, and
+    // then not for one at all. As counted there is room for two either way.
+    for (memory, kept) in [(rows * 2, 1), (rows / 2, 0)] {
+        assert!(counted * 2 <= memory / 4 * 3 || kept == 0);
+        // The same list each time.
+        std::fs::write(&list, &listed).unwrap();
+        let again = warming(Some(memory));
+        again.warming();
+        let ended = async {
+            while again.opens().copies == 0 || again.warming_now() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), ended)
+            .await
+            .expect("warming never ended");
+        assert_eq!(again.opens().copies, 1, "budget {memory}: went on");
+        assert_eq!(again.copies(), kept, "budget {memory}: copies kept");
+        again.shutdown().await;
+    }
 }
 
 /// What a writer's replay took is counted until the first flush, and no longer.
