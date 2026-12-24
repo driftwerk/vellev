@@ -45,13 +45,18 @@ fi
 mkdir "$work/a" "$work/b"
 git archive "$a" | tar -x -C "$work/a"
 git archive "$b" | tar -x -C "$work/b"
+# A file no build reads, new in each run: the compile step is run again on a
+# machine that has built these trees before, not taken from the layer cache.
+# Not --no-cache or --no-cache-filter: with them the second build here got
+# nothing of the first's cache mounts, and the check passed the very fault.
+echo "$tag $(date +%s%N) a" > "$work/a/two-builds.run"
+echo "$tag $(date +%s%N) b" > "$work/b/two-builds.run"
 find "$work/a" "$work/b" -exec touch -h -d '2000-01-01 00:00:00' {} +
 
 # build NAME TREE [COMMIT]: the image, and its program copied out.
 build() {
   SECONDS=0
-  # The compile stage is run every time, never taken from the layer cache.
-  docker buildx build --load --no-cache-filter build ${3:+--build-arg "VELLEV_COMMIT=$3"} -t "$tag:$1" "$work/$2"
+  docker buildx build --load ${3:+--build-arg "VELLEV_COMMIT=$3"} -t "$tag:$1" "$work/$2"
   echo "build $1: ${SECONDS}s" | tee -a "$work/times"
   container=$(docker create "$tag:$1")
   docker cp "$container:/usr/local/bin/vellev" "$work/vellev-$1"
