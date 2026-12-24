@@ -227,7 +227,12 @@ async fn pass(
 /// for each target the first knob after it, in the grid's order, whose
 /// recall reaches the target. The matched point is the lowest p99 at or
 /// above the target; the first knob to reach it does the least work, and
-/// stands in for it without timing the rest.
+/// stands in for it without timing the rest. It relies on a grid that runs
+/// from the least work to the most (the engines' `OVERSAMPLES` and `EFS`,
+/// ascending, which a test holds); a knob that reaches a target in the
+/// recall pass is timed, and its recall in the timed pass is the same
+/// (both engines answer the same question the same way), so the match is
+/// never lost between the two.
 pub fn knobs_to_time(grid: &[Knob], recalls: &[Recall]) -> Vec<Knob> {
     assert_eq!(grid.len(), recalls.len(), "a recall for every knob");
     let Some(&default) = grid.first() else {
@@ -656,6 +661,13 @@ mod tests {
             Knob::Oversample(4),
             Knob::Oversample(8),
         ]
+    }
+
+    #[test]
+    fn the_grids_are_cheapest_first_which_the_first_knob_to_match_relies_on() {
+        use crate::engine::{EFS, OVERSAMPLES};
+        assert!(OVERSAMPLES.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(EFS.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

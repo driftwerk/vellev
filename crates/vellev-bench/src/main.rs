@@ -103,7 +103,9 @@ struct Args {
     /// Time only what a match needs (DW-638, for a size where every knob
     /// at every repetition takes hours): one recall pass of every knob,
     /// then repetitions and bursts for the default and the first knob to
-    /// reach each target only. The matched table reads the same list.
+    /// reach each target only. The matched table reads the same list. The
+    /// hybrid measure is the default point only, so its `matched_0_99` is
+    /// "not reached" whenever the default is under 0.99: not a result.
     #[arg(long)]
     matched_only: bool,
     /// Record what each of the engine's directories (store, cache,

@@ -59,6 +59,8 @@ def main(src, dst, copies, noise, seed, rows=None):
         rows = have
     if not 1 <= rows <= have:
         raise ValueError(f"{rows} rows asked of a source with {have}")
+    if (dst / "text" / "passages.jsonl").exists() or any((dst / "vectors" / "passages").glob("*.f32")):
+        raise ValueError(f"{dst} already holds a fixture: use a new directory")
     (dst / "text").mkdir(parents=True, exist_ok=True)
     (dst / "vectors" / "passages").mkdir(parents=True, exist_ok=True)
     written = []

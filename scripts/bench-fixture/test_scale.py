@@ -140,6 +140,13 @@ class ScaleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             scale.main(self.src, self.dst, copies=2, noise=0.3, seed=5, rows=31)
 
+    def test_a_destination_that_already_holds_a_fixture_is_refused(self):
+        scale.main(self.src, self.dst, copies=3, noise=0.3, seed=5)
+        with self.assertRaises(ValueError):
+            scale.main(self.src, self.dst, copies=2, noise=0.3, seed=5)
+        # What was there is untouched.
+        self.assertEqual(len(vectors(self.dst)), 3 * ROWS)
+
     def test_noise_must_be_positive_and_copies_at_least_one(self):
         with self.assertRaises(ValueError):
             scale.main(self.src, self.dst, copies=0, noise=0.3, seed=5)

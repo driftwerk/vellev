@@ -32,7 +32,10 @@ fi
 
 cpus="${SERVER_CPUS:-$(nproc)}"
 mem="${SERVER_MEMORY_MB:-$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)}"
-read -r w_cpuset w_cpus w_memory w_client <<< "$("$here/sizes.sh" "$cpus" "$mem")"
+# A server too small stops the script here: sizes.sh's failure is not
+# hidden inside the here-string of a `read`.
+sized="$("$here/sizes.sh" "$cpus" "$mem")"
+read -r w_cpuset w_cpus w_memory w_client <<< "$sized"
 engine_cpuset="${w_cpuset#*=}" engine_cpus="${w_cpus#*=}" memory_mb="${w_memory#*=}" client_cpuset="${w_client#*=}"
 
 weaviate="$(sed -n 's/^  WEAVIATE_IMAGE: //p' "$root/.github/workflows/scale.yml")"
@@ -52,21 +55,34 @@ sh() {
     echo "+ $1"
   else
     echo "+ $1" >&2
-    bash -c "$1"
+    bash -o pipefail -c "$1"
   fi
 }
 
+# A word quoted for the shell that `sh` hands it to.
+q() { printf '%q' "$1"; }
+
 # The program under test is the commit asked for.
-sh "test \"\$(git -C $root rev-parse HEAD)\" = $COMMIT   # git rev-parse HEAD"
+sh "test \"\$(git -C $(q "$root") rev-parse HEAD)\" = $COMMIT"
 if [ "$ENGINE" = vellev ]; then
-  sh "zstd -dc $IMAGE_TAR | docker load"
-  sh "test \"\$(docker run --rm --entrypoint sha256sum vellev:bench /usr/local/bin/vellev | cut -d' ' -f1)\" = $BUILT_SHA256   # sha256sum"
+  sh "zstd -dc $(q "$IMAGE_TAR") | docker load"
+  sh "test \"\$(docker run --rm --entrypoint sha256sum vellev:bench /usr/local/bin/vellev | cut -d' ' -f1)\" = $BUILT_SHA256"
 fi
 run cargo build --release --locked -p vellev-bench --manifest-path "$root/Cargo.toml"
 
 fixture="$SOURCE"
-truth="$SOURCE/truth/truth.jsonl"
 total="$ROWS"
+# The source as it is has the truth published for its size: the full one, or
+# the first 100,000 rows'; no other slice has one.
+case "$ROWS" in
+  1000000) truth="$SOURCE/truth/truth.jsonl" ;;
+  100000) truth="$SOURCE/truth/truth-100000.jsonl" ;;
+  *) truth="" ;;
+esac
+if [ -z "$truth" ] && [ "$COPIES" = 1 ]; then
+  echo "run.sh: no truth is published for $ROWS rows: use 100000 or 1000000, or COPIES above 1 (its truth is computed)" >&2
+  exit 2
+fi
 if [ "$COPIES" != 1 ]; then
   run python3 "$root/scripts/bench-fixture/scale.py" "$SOURCE" "$WORK/scaled" --copies "$COPIES" --rows "$ROWS"
   run python3 "$root/scripts/bench-fixture/truth.py" "$WORK/scaled/text" "$WORK/scaled/vectors" "$WORK/scaled/truth"
@@ -75,7 +91,7 @@ if [ "$COPIES" != 1 ]; then
   total=$(( ROWS * COPIES ))
 fi
 
-sh "taskset -c $client_cpuset $root/target/release/vellev-bench --fixture $fixture --truth $truth --rows $total \
-  --out $WORK/results --data $WORK/engines --vellev-image vellev:bench --weaviate-image $weaviate --postgres-image $postgres \
+sh "taskset -c $client_cpuset $(q "$root")/target/release/vellev-bench --fixture $(q "$fixture") --truth $(q "$truth") --rows $total \
+  --out $(q "$WORK")/results --data $(q "$WORK")/engines --vellev-image vellev:bench --weaviate-image $weaviate --postgres-image $postgres \
   --cpuset $engine_cpuset --cpus $engine_cpus --memory-mb $memory_mb \
-  --vellev-commit $COMMIT --only $ENGINE --matched-only --disk-report --limits 10 2>&1 | tee $WORK/run.log"
+  --vellev-commit $COMMIT --only $ENGINE --matched-only --disk-report --limits 10 2>&1 | tee $(q "$WORK")/run.log"
