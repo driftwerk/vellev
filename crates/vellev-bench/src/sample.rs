@@ -149,14 +149,16 @@ pub fn parse_du(text: &str) -> Option<u64> {
 /// resolve host"; sudo refusing leaves no total to take). Any other complaint
 /// (a directory refused, an I/O error, too many open files) means it printed
 /// only what it could see, a few KiB for a store it cannot open.
-/// `du` is run with `LC_ALL=C`, so the words are the English ones.
+/// `du` is run with `LC_ALL=C`, so the words are the English ones (a sudoers
+/// that resets the environment would translate them: the walk then fails
+/// closed, with an error, never with a partial total).
 pub fn accept_du(stdout: &str, stderr: &str) -> Option<u64> {
     let only_vanished = stderr
         .lines()
         .filter(|line| !line.trim().is_empty())
         .all(|line| {
-            line.contains("No such file or directory")
-                || line.contains(": Not a directory")
+            line.trim_end().ends_with(": No such file or directory")
+                || line.trim_end().ends_with(": Not a directory")
                 || line.starts_with("sudo: ")
         });
     only_vanished.then(|| parse_du(stdout)).flatten()
@@ -587,6 +589,22 @@ mod tests {
         assert_eq!(accept_du("8192\t/d\n", swapped), Some(8192));
         // sudo refusing is not a total (and prints nothing on stdout).
         assert_eq!(accept_du("", "sudo: a password is required\n"), None);
+        // A complaint is judged by how it ends, not by a name in the path it quotes.
+        assert_eq!(
+            accept_du(
+                "8192\t/d\n",
+                "du: cannot read directory '/d/No such file or directory': Permission denied\n"
+            ),
+            None
+        );
+        // Whatever sudo says, a total is only taken from `du`'s stdout, and a du line is still judged.
+        assert_eq!(
+            accept_du(
+                "8192\t/d\n",
+                "sudo: unable to resolve host x\ndu: cannot read directory '/d/p': Permission denied\n"
+            ),
+            None
+        );
         assert_eq!(
             accept_du(
                 "8192\t/d\n",
