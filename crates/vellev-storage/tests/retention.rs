@@ -1003,7 +1003,10 @@ async fn gap_run() -> (Run, LogPosition, LogPosition) {
         Begin::Based(_)
     ));
     cluster.clock.advance(HOUR);
-    reopened.commit(vec![upsert("notes", 8, 8)]).await.unwrap();
+    reopened
+        .commit(vec![upsert("notes", 250, 8)])
+        .await
+        .unwrap();
     shipper.ship_batch(now, 100).await.unwrap();
 
     let newest = lost.committed().await.log_position;
@@ -1171,7 +1174,10 @@ async fn links_listed_and_gone_are_held_to_the_budget() {
     let (run, _, last) = gap_run().await;
     let records = Records::default();
     let watch = Watch::over(run.backup.clone(), true);
+    // All the candidates but the three the search for the floor reads by
+    // halving (20, 28 and 32): a link gone there stops the plan unreadable.
     let gone: Vec<String> = (4..last.0)
+        .filter(|position| ![20, 28, 32].contains(position))
         .map(|position| run.timeline.link(LogPosition(position)))
         .collect();
     *watch.vanish.lock().unwrap() = gone;
