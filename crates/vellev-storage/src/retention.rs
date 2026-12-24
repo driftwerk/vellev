@@ -437,9 +437,272 @@ fn position_of(timeline: &Timeline, links: &str, key: &str) -> Option<LogPositio
 }
 
 /// What a clean-up of the timeline could delete.
-pub async fn plan(_store: &ReadOnly, _ask: &Ask<'_>, _resume: &mut Resume) -> Result<Outcome> {
-    // A stub: the tests are pushed first and seen to fail.
-    Ok(Outcome::Stopped(Stopped::Unsupported))
+pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Result<Outcome> {
+    let stopped = |why| Ok(Outcome::Stopped(why));
+    let blobs = store.blobs();
+    let timeline = ask.timeline;
+    if !blobs.lists_from_in_key_order() {
+        return stopped(Stopped::Unsupported);
+    }
+    if let Some(key) = ask.backups.unusable.first() {
+        return stopped(Stopped::BackupUnreadable { key: key.clone() });
+    }
+    if let Some((backup, key)) = needed_by(timeline, &[], &ask.backups.usable) {
+        return stopped(Stopped::BackupNeeds { backup, key });
+    }
+    let Some(shipped) = ask.shipped else {
+        return stopped(Stopped::NothingShipped);
+    };
+    let limits = &ask.limits;
+    let mut spent = Spent::default();
+    let links = format!("{}links/", timeline.prefix());
+
+    // The cutoff, from the newest link's time and not the clock alone.
+    let newest = match read_link(blobs, timeline, shipped, &mut spent).await? {
+        Read::Found(link) => link,
+        Read::Missing => return stopped(Stopped::NothingShipped),
+        Read::Unreadable => {
+            return stopped(Stopped::Unreadable {
+                position: Some(shipped),
+            })
+        }
+    };
+    let keep = chrono::Duration::from_std(ask.keep).unwrap_or(chrono::Duration::MAX / 2);
+    let cutoff = ask
+        .now
+        .min(newest.header.committed_at)
+        .checked_sub_signed(keep)
+        .and_then(|at| at.checked_sub_signed(keep / 10));
+    let Some(cutoff) = cutoff else {
+        return stopped(Stopped::NothingOldEnough);
+    };
+
+    // `L`, the newest link at or before the cutoff, by halving.
+    let Some(lowest) = link_after(&**blobs, timeline, &links, LogPosition(0)).await? else {
+        return stopped(Stopped::NothingShipped);
+    };
+    let first = match read_link(blobs, timeline, lowest, &mut spent).await? {
+        Read::Found(link) => link,
+        Read::Missing | Read::Unreadable => {
+            return stopped(Stopped::Unreadable {
+                position: Some(lowest),
+            })
+        }
+    };
+    if first.header.committed_at > cutoff {
+        return stopped(Stopped::NothingOldEnough);
+    }
+    let at;
+    if newest.header.committed_at <= cutoff {
+        at = shipped;
+    } else {
+        let (mut low, mut high) = (lowest, shipped);
+        while high.0.saturating_sub(low.0) > 1 {
+            if spent.out(limits) {
+                return stopped(Stopped::Budget);
+            }
+            let mid = LogPosition(low.0 + (high.0 - low.0) / 2);
+            spent.requests += 1;
+            match link_after(&**blobs, timeline, &links, LogPosition(mid.0 - 1)).await? {
+                Some(next) if next < high => {
+                    let link = match read_link(blobs, timeline, next, &mut spent).await? {
+                        Read::Found(link) => link,
+                        Read::Missing | Read::Unreadable => {
+                            return stopped(Stopped::Unreadable {
+                                position: Some(next),
+                            })
+                        }
+                    };
+                    match link.header.committed_at <= cutoff {
+                        true => low = next,
+                        false => high = next,
+                    }
+                }
+                _ => high = mid,
+            }
+        }
+        at = low;
+    }
+
+    // `F`, the newest checkpoint at or below `L` whose history is whole.
+    let mut link = match read_link(blobs, timeline, at, &mut spent).await? {
+        Read::Found(link) => link,
+        Read::Missing | Read::Unreadable => {
+            return stopped(Stopped::Unreadable { position: Some(at) })
+        }
+    };
+    let mut tried = 0;
+    let (floor, walked, needed) = loop {
+        if spent.out(limits) {
+            return stopped(Stopped::Budget);
+        }
+        if link.header.head == Head::Manifest {
+            tried += 1;
+            let position = link.header.position;
+            match verified(blobs, timeline, position, &mut spent).await {
+                Ok(found) => break (link, found.0, found.1),
+                Err(error) if is_broken(&error) => {}
+                Err(error) => return Err(error),
+            }
+            if tried > OLDER_FLOORS {
+                return stopped(Stopped::NoVerifiedFloor);
+            }
+        }
+        let Some(before) = link.header.before.clone() else {
+            return stopped(Stopped::NoVerifiedFloor);
+        };
+        link = match read_link(blobs, timeline, before.position, &mut spent).await? {
+            Read::Found(link) => link,
+            Read::Missing | Read::Unreadable => return stopped(Stopped::NoVerifiedFloor),
+        };
+    };
+    let floor_at = floor.header.committed_at;
+    let floor = floor.header.position;
+    if floor_at > cutoff {
+        return stopped(Stopped::TimeWentBack { position: floor });
+    }
+    if resume.start.is_some_and(|before| floor < before) {
+        return stopped(Stopped::LogKeptRaised);
+    }
+    let start = needed.links.first().copied().unwrap_or(floor);
+    let gap_after = walked
+        .links
+        .get(&start)
+        .and_then(|link| link.header.gap)
+        .map(|gap| gap.after);
+
+    // The links below `start`, in pages, each read once for its kind.
+    if (resume.floor, resume.start) != (Some(floor), Some(start)) {
+        resume.floor = Some(floor);
+        resume.start = Some(start);
+        resume.after = None;
+        resume.candidates.clear();
+        resume.bytes = 0;
+        resume.below = 0;
+        resume.newest_below = None;
+    }
+    let mut complete = true;
+    let mut gap_checked = false;
+    'pages: loop {
+        let cursor = resume.after.clone().unwrap_or_else(|| links.clone());
+        spent.requests += 1;
+        let page = blobs.list_from(&links, &cursor, PAGE).await?;
+        let mut keys: Vec<&Listed> = page.iter().collect();
+        keys.sort_by(|a, b| a.key.cmp(&b.key));
+        for listed in &keys {
+            let Some(position) = position_of(timeline, &links, &listed.key) else {
+                return stopped(Stopped::Unreadable { position: None });
+            };
+            if position >= start {
+                gap_checked = true;
+                break 'pages;
+            }
+            if resume.checkpoints.contains(&position) || Some(position) == gap_after {
+                resume.below += 1;
+                resume.newest_below = Some(position);
+                resume.after = Some(listed.key.clone());
+                continue;
+            }
+            if spent.out(limits) {
+                complete = false;
+                break 'pages;
+            }
+            let read = match read_link(blobs, timeline, position, &mut spent).await? {
+                Read::Found(link) => link,
+                Read::Missing => {
+                    // Gone since it was listed: not a candidate.
+                    resume.after = Some(listed.key.clone());
+                    continue;
+                }
+                Read::Unreadable => {
+                    return stopped(Stopped::Unreadable {
+                        position: Some(position),
+                    })
+                }
+            };
+            let header = &read.header;
+            if header.head == Head::Manifest {
+                resume.checkpoints.insert(position);
+            } else {
+                if header.body == Body::Inline {
+                    let frame = read.frame.as_deref().unwrap_or_default();
+                    if !matches!(decode_head(&header.key, frame), Ok(Stored::Log(_))) {
+                        return stopped(Stopped::Unreadable {
+                            position: Some(position),
+                        });
+                    }
+                }
+                if header.committed_at > cutoff || header.committed_at > floor_at {
+                    return stopped(Stopped::TimeWentBack { position });
+                }
+                if resume.candidates.len() >= limits.candidates {
+                    // Counted as found, not as read: a run of checkpoints
+                    // does not use it up.
+                    complete = false;
+                    break 'pages;
+                }
+                resume.bytes += header.size;
+                resume.candidates.push(Candidate {
+                    position,
+                    key: header.key.clone(),
+                    spilled: header.body == Body::Spilled,
+                    size: header.size,
+                });
+            }
+            resume.below += 1;
+            resume.newest_below = Some(position);
+            resume.after = Some(listed.key.clone());
+        }
+        if page.len() < PAGE {
+            gap_checked = true;
+            break;
+        }
+        if let Some(last) = keys.last() {
+            resume.after = Some(last.key.clone());
+        }
+    }
+    let complete = complete && gap_checked;
+    if complete {
+        // The same rule a restore holds the link at its start to, given the
+        // one position it looks at: the newest listed below it.
+        let below: Vec<LogPosition> = resume.newest_below.into_iter().collect();
+        if gap_holds(&walked.lowest, &below).is_err() {
+            return stopped(Stopped::GapBroken);
+        }
+    }
+
+    let (candidates, hit) =
+        without_needed(timeline, resume.candidates.clone(), &ask.backups.usable);
+    if let Some((backup, key)) = hit {
+        return stopped(Stopped::BackupNeeds { backup, key });
+    }
+    let shipped_keys = |kept: &Kept| {
+        let prefix = format!("_backups/{}/ship/", timeline.tenant);
+        kept.files.iter().filter(|f| f.starts_with(&prefix)).count()
+    };
+    Ok(Outcome::Plan(Plan {
+        floor,
+        start,
+        cutoff,
+        bytes: candidates.iter().map(|c| c.size).sum(),
+        candidates,
+        links_below_start: resume.below,
+        complete,
+        gap_checked: complete,
+        files_checked: false,
+        reads: spent.requests,
+        kept: ask
+            .backups
+            .usable
+            .iter()
+            .map(|kept| KeptReport {
+                id: kept.id,
+                position: kept.position,
+                files: kept.files.len(),
+                shipped_keys: shipped_keys(kept),
+            })
+            .collect(),
+    }))
 }
 
 /// What reading the link at a position found.
