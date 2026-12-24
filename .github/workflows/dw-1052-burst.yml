@@ -2,80 +2,21 @@
 name: DW-1052 burst
 on:
   push:
-    branches: [dw-1052-burst]
+    branches: [dw-1052-stage2]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
+  long:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    strategy:
-      matrix:
-        include:
-          - {name: main, ref: 8c82fee1d1a8b4bd68b64c881e16f8962398acfc}
-    steps:
-      # A runner to itself: two builds in one job share /src/target, and the second
-      # can come out as the first (DW-1094).
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ matrix.ref }}
-      - name: Build
-        run: |
-          set -euo pipefail
-          # jemalloc's figures, four times a second, into the node's log.
-          line='        tracing_subscriber::fmt().json().init();'
-          grep -qxF "$(printf '    %s' "$line")" crates/vellev/src/main.rs
-          git fetch -q --depth 1 origin dw-1052-burst
-          for f in count_text count_write; do git show FETCH_HEAD:measure/$f.py > /tmp/$f.py && python3 -I /tmp/$f.py; done
-          cat > /tmp/jem.rs <<'RS'
-          std::thread::spawn(|| loop {
-              use tikv_jemalloc_ctl::{epoch, stats};
-              let _ = epoch::advance();
-              let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
-              let memory = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").unwrap_or_default();
-              let anon: u64 = memory.lines().find_map(|l| l.strip_prefix("anon ")).and_then(|v| v.parse().ok()).unwrap_or(0);
-              println!("TXT {at} {}", vellev_index::text::counted::said());
-              println!("WRT {at} anon={anon} {}", vellev_storage::dw1052::said());
-              println!("JEM {at} allocated={} active={} metadata={} resident={} retained={}",
-                  stats::allocated::read().unwrap_or(0), stats::active::read().unwrap_or(0),
-                  stats::metadata::read().unwrap_or(0), stats::resident::read().unwrap_or(0),
-                  stats::retained::read().unwrap_or(0));
-              std::thread::sleep(std::time::Duration::from_millis(100));
-          });
-          RS
-          sed -i '/^            tracing_subscriber::fmt().json().init();$/r /tmp/jem.rs' crates/vellev/src/main.rs
-          grep -c 'JEM {at}' crates/vellev/src/main.rs
-          # Heap profiles, with names to read them by.
-          sed -i 's/^tikv-jemallocator = "0.6"$/tikv-jemallocator = { version = "0.6", features = ["profiling"] }/' crates/vellev/Cargo.toml
-          grep -q '"profiling"' crates/vellev/Cargo.toml
-          printf '\n[profile.release]\ndebug = 1\nstrip = false\n' >> Cargo.toml
-          docker build -q -t vellev:${{ matrix.name }} .
-          docker save vellev:${{ matrix.name }} | gzip -1 > "$RUNNER_TEMP/${{ matrix.name }}.tar.gz"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: image-${{ matrix.name }}
-          path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
-          retention-days: 1
-  long:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
     name: ${{ matrix.node }}g ${{ matrix.body }}MiB ${{ matrix.kind }} run ${{ matrix.run }}
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        node: [2]
-        body: [8, 15, 30]
-        kind: [made, supplied]
-        run: [1, 2, 3]
         include:
-          - {node: 4, body: 8, kind: made, run: 1}
-          - {node: 4, body: 8, kind: made, run: 2}
-          - {node: 4, body: 8, kind: made, run: 3}
-          - {node: 4, body: 30, kind: made, run: 1}
-          - {node: 4, body: 30, kind: made, run: 2}
-          - {node: 4, body: 30, kind: made, run: 3}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 5}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -87,6 +28,8 @@ jobs:
         with:
           name: image-main
           path: images
+          run-id: 51676427875
+          github-token: ${{ github.token }}
       - run: docker load -q -i images/main.tar.gz && rm -rf images
       - name: Node's neighbours
         run: |
@@ -97,7 +40,7 @@ jobs:
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
       - name: One sender
-        timeout-minutes: 25
+        timeout-minutes: 50
         run: |
           # The body the harness sizes by: 30 is what it calls 32.
           BODY_MIB=$(( ${{ matrix.body }} == 30 ? 32 : ${{ matrix.body }} + (${{ matrix.body }} == 15 ? 1 : 0) )) measure/one.sh vellev:main
@@ -105,6 +48,8 @@ jobs:
           OUTAGE: "300"
           KIND: ${{ matrix.kind }}
           NODE_GB: ${{ matrix.node }}
+          RESTARTS: ${{ matrix.restarts }}
+          LIMIT: "2700"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

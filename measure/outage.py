@@ -81,12 +81,12 @@ def finished_at():
     said = subprocess.run(["docker", "inspect", "-f", "{{.State.FinishedAt}}", CONTAINER], capture_output=True, text=True).stdout.strip()
     return datetime.datetime.fromisoformat(said[:26].rstrip("Z") + "+00:00").timestamp()
 
-def sample():
+def sample(stop=None):
     global peak_anon
     began = time.time()
     life = {"rows": [], "ran": 0.0, "died": False}
     lives.append(life)
-    while not done.is_set():
+    while not done.is_set() and not (stop and stop.is_set()):
         anon = 0
         for line in cgroup("memory.stat").splitlines():
             parts = line.split()
@@ -112,10 +112,13 @@ def sample():
 
 names = [f"t{t}" for t in range(TENANTS)]
 embedding = ({"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536, "properties": ["body"]} if KIND == "made"
-             else {"provider": "none", "model": "client", "dimensions": 768})
+             else {"provider": "none", "model": "client", "dimensions": 1536 if KIND == "supplied-wide" else 768})
 vector = base64.b64encode(struct.pack("<768f", *(rng.uniform(-1, 1) for _ in range(768)))).decode()
 if KIND == "made":
     pool, count = [json.dumps({"body": text(940)}) for _ in range(500)], 30500
+elif KIND == "supplied-wide":
+    vector = base64.b64encode(struct.pack("<1536f", *(rng.uniform(-1, 1) for _ in range(1536)))).decode()
+    pool, count = [json.dumps({"body": text(940)}) + ',"vector":"' + vector + '"' for _ in range(500)], 3400
 else:
     pool, count = [json.dumps({"body": text(700)}) + ',"vector":"' + vector + '"' for _ in range(500)], 7000
 # Bodies of about BODY_MIB, the largest being just under the 32 MiB the node takes.
@@ -218,10 +221,48 @@ if STORE == "refusing":
 if STORE == "refusing":
     inside("; ".join(f"rm {b}" for b in blocks))
 killed = state()
+# How many times to start a killed node again, one after another, with no sender.
+RESTARTS, WATCH = int(os.environ.get("RESTARTS", "0")), 120
+next_first = 5_000_000
+
+def restarts():
+    """Each start is a life. Nothing warms a tenant the node writes for, so one
+    write of 10 rows opens it; no other load."""
+    global next_first
+    for n in range(1, RESTARTS + 1):
+        died.clear()
+        stop = threading.Event()
+        subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+        watched = threading.Thread(target=sample, args=(stop,), daemon=True)
+        watched.start()
+        began, opened, first = time.time(), None, next_first
+        next_first += 10
+        while time.time() - began < WATCH and not died.is_set():
+            if opened is None and call("GET", "/health/ready", timeout=5)[0] == 200:
+                status, _ = call("POST", f"/v1/tenants/{names[0]}/changes", changes(first, 10, small), 60)
+                if status == 200:
+                    opened = time.time() - began
+                    acked[names[0]].append((first, 10))
+            died.wait(2)
+        stop.set()
+        watched.join()
+        life = lives[-1]
+        peak = max((r[1] for r in life["rows"]), default=0)
+        took = "never" if opened is None else f"after {opened:.1f}s"
+        said = f"killed after {life['ran']:.1f}s" if life["died"] else f"still up after {life['ran']:.1f}s"
+        print(f"RESTART {n}: {said}, peak anon {peak}MiB, write taken {took}; {state()}", flush=True)
+        if not life["died"]:
+            subprocess.run(["docker", "kill", CONTAINER], check=True, capture_output=True)
+        # Its leases run out.
+        time.sleep(35)
+
 if died.is_set():
     # Started again for the rows it had acknowledged, after its leases run out.
     time.sleep(35)
     inside("mv /data/prof/* /data/first/ 2>/dev/null; true")
+if died.is_set() and RESTARTS:
+    restarts()
+elif died.is_set():
     subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
     for _ in range(600):
         if call("GET", "/health/ready", timeout=5)[0] == 200:
@@ -233,8 +274,7 @@ if died.is_set():
     threading.Thread(target=sample, daemon=True).start()
 restored = time.time()
 taken = {}
-next_first = 5_000_000
-while len(taken) < TENANTS and time.time() - restored < 900:
+while not RESTARTS and len(taken) < TENANTS and time.time() - restored < 900:
     for name in names:
         if name in taken:
             continue
