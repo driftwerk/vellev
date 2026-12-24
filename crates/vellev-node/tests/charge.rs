@@ -243,9 +243,6 @@ async fn an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     node.sweep_now().await;
-    blobs.released.store(true, Ordering::SeqCst);
-    blobs.release.notify_waiters();
-    opening.await.unwrap();
 
     let before = [blobs.fetched(0), blobs.fetched(1)];
     drop(node.tenant(&used).await.unwrap());
@@ -256,6 +253,9 @@ async fn an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used() {
     );
     drop(node.tenant(&idle).await.unwrap());
     assert!(blobs.fetched(1) > before[1], "the idle tenant was kept");
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
 }
 
 /// What replaying logs took is counted too, for a copy as for a writer.
@@ -318,13 +318,13 @@ async fn an_open_under_way_never_lets_go_the_tenant_used_last() {
     }
     node.sweep_now().await;
     assert!(node.over_budget() > 0, "over with nothing more to let go");
-    blobs.released.store(true, Ordering::SeqCst);
-    blobs.release.notify_waiters();
-    opening.await.unwrap();
 
     let before = blobs.fetched(1);
     drop(node.tenant(&last).await.unwrap());
     assert_eq!(blobs.fetched(1), before, "the tenant used last was let go");
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
 }
 
 /// M6-R7: a tenant used within the window is kept, though another was used
@@ -364,9 +364,6 @@ async fn an_open_under_way_keeps_a_tenant_used_within_the_window() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     node.sweep_now().await;
-    blobs.released.store(true, Ordering::SeqCst);
-    blobs.release.notify_waiters();
-    opening.await.unwrap();
 
     let before = blobs.fetched(0);
     drop(node.tenant(&older).await.unwrap());
@@ -375,6 +372,9 @@ async fn an_open_under_way_keeps_a_tenant_used_within_the_window() {
         before,
         "a tenant within the window was let go"
     );
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
 }
 
 /// What a writer's replay took is counted until the first flush, and no longer.
@@ -430,7 +430,7 @@ async fn what_the_segments_took_stays_past_a_flush() {
     writer.flush().await.unwrap();
     let flushed = writing.resident();
     assert!(
-        flushed >= opened / 10 * 9,
+        opened.saturating_sub(flushed) < 100_000,
         "{opened} bytes counted as opened, {flushed} after a flush of one row"
     );
 }

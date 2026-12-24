@@ -195,6 +195,14 @@ whole (write beside it and rename), so that none is read half-written.
   200,000 vectors about 140 B a row. With `VELLEV_MEMORY_MB` unchanged,
   a node lets the least recently used tenants go sooner than before;
   raise it by as much if the node has the memory to spare.
+- **A tenant is now counted at what opening it took**, where that is more
+  than its rows come to by size, and less where it is less; what tenants
+  being opened hold counts too. With `VELLEV_MEMORY_MB` unchanged a node can
+  let tenants go much sooner than before; raise it if the node has the
+  memory to spare. What loads and that correction alone put over the budget
+  lets go no tenant used in the last 30 seconds (longer for one slow to
+  open), nor the one used last, so the node can be over its budget:
+  `vellev_memory_over_budget` says by how many bytes.
 - **A new code, `model_unavailable` (501)**, where a node used to answer
   `unavailable` (503): it cannot use the collection's embedding model as
   it is set up, and will not until someone puts that right. Nothing was

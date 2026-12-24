@@ -975,7 +975,7 @@ impl Collector for Counted {
         for (name, help, value) in [
             (
                 "tenants_resident_bytes",
-                "About how many bytes the tenants this node holds take in memory together, as the node reckons them for its memory budget, by how it reckons them (rows: from each row's size), as the last sweep found them: the figure it held to the budget",
+                "About how many bytes the tenants this node holds take in memory together, as the node reckons them for its memory budget, by how it reckons them (rows: from each row's size, put right by what opening each took), as the last sweep found them: with what tenants being opened held, the figure it held to the budget",
                 holding.resident,
             ),
             (

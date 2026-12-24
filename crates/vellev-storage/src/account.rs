@@ -636,6 +636,14 @@ pub struct Accounted<F> {
     account: Option<Arc<Account>>,
 }
 
+impl<F> Accounted<F> {
+    /// The account, for whoever has yet to publish what the load made: the
+    /// load is counted for as long as this is held.
+    pub fn account(&self) -> Option<Arc<Account>> {
+        self.account.clone()
+    }
+}
+
 impl<F: Future> Future for Accounted<F> {
     type Output = F::Output;
 

@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, watch, Notify, OnceCell, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use vellev_core::{Embedding, ModelFault, NodeId, Partition, RequestId, TenantId};
 use vellev_embed::{EmbedError, Embedders};
-use vellev_storage::account::Loads;
+use vellev_storage::account::{Account, Loads};
 use vellev_storage::blobs::{Blobs, SpillFigures};
 use vellev_storage::coordinator::{
     Acquired, Clock, Coordinator, CoordinatorError, Generation, Lease, Lineage, LogPosition,
@@ -858,6 +858,8 @@ pub struct Tenant {
     used: Mutex<Instant>,
     /// How long it took to open.
     opened_in: Duration,
+    /// Its load's account, held until the node has it among its tenants.
+    handover: Mutex<Option<Arc<Account>>>,
     limits: Arc<Limits>,
     /// The restore running here, if any.
     running: Mutex<Option<Running>>,
@@ -2625,7 +2627,7 @@ impl Taken {
                 if same && Arc::strong_count(following) == 2 && Arc::strong_count(copy) == 2 {
                     open.followers.remove(&held.id);
                     self.freed += held.size;
-        self.freed_reckoned += held.reckoned;
+                    self.freed_reckoned += held.reckoned;
                     return true;
                 } else if same {
                     self.kept_by.count(KeptFor::Held);
@@ -3920,6 +3922,9 @@ impl Node {
             let dies = held.await.is_ok_and(|held| *held == OpeningHeld::Dies);
             assert!(!dies, "an opening's task ends, as a test asks");
             let opened = shared.get_or_try_init(|| inner.opening(&id, false)).await;
+            if let Ok(tenant) = &opened {
+                tenant.handover.lock().expect("handover lock").take();
+            }
             if opened.is_ok() {
                 inner.opened().followers.remove(&id);
             }
@@ -4254,6 +4259,8 @@ impl Inner {
     async fn sweep(&self) {
         self.sweeps_begun.fetch_add(1, Ordering::Relaxed);
         *self.last_swept.lock().expect("last swept lock") = Some(Instant::now());
+        // Before what is held: a load ending meanwhile is then in both.
+        let loading = self.loads.loading().unwrap_or(0);
         let held = self.held_now();
         *self.census.lock().expect("census lock") = Census {
             swept_at: Some(Instant::now()),
@@ -4264,11 +4271,12 @@ impl Inner {
         // What is reckoned to be held, and beyond it what the tenants' loads
         // took and what the loads under way hold (node memory note, M6b).
         let reckoned = held.iter().map(|held| held.reckoned).sum::<usize>() + abandoned;
-        let loading = usize::try_from(self.loads.loading().unwrap_or(0)).unwrap_or(usize::MAX);
+        let loading = usize::try_from(loading).unwrap_or(usize::MAX);
         let total = held.iter().map(|held| held.size).sum::<usize>() + abandoned;
         let total = total.saturating_add(loading);
         // Within the budget, no tenant in use need be spared any longer.
-        if self.settings.memory.is_none_or(|budget| total <= budget) {
+        let within = |budget: usize| total <= budget && reckoned <= budget;
+        if self.settings.memory.is_none_or(within) {
             for held in held.iter().filter(|held| held.unused < idle) {
                 if let Kind::Writer(_, tenant) = &held.kind {
                     tenant.work.end_spare();
@@ -4296,7 +4304,9 @@ impl Inner {
         if let Some(hold) = hold {
             hold.reached_here().await;
         }
-        let latest = held.iter().map(|held| held.unused).min();
+        // A copy warming opened that nobody has read was not used.
+        let used = held.iter().filter(|held| !held.warmed);
+        let latest = used.map(|held| held.unused).min();
         let taken = self.taken_out(&idle, &older, total, reckoned, latest);
         self.kept_by_sweeps
             .lock()
@@ -4311,8 +4321,11 @@ impl Inner {
             // is held still.
             let left = total.saturating_sub(taken.freed);
             let over = left.saturating_sub(budget);
-            self.over_budget.store(over as u64, Ordering::Relaxed);
-            if left > budget {
+            let before = self.over_budget.swap(over as u64, Ordering::Relaxed);
+            // Over by charges and loads alone, tenants are kept on purpose,
+            // and it is said once, not at every sweep.
+            let by_reckoning = reckoned.saturating_sub(taken.freed_reckoned) > budget;
+            if left > budget && (by_reckoning || before == 0) {
                 tracing::warn!(
                     budget,
                     held = left,
@@ -4698,7 +4711,10 @@ impl Inner {
             }
         };
         let begun = Instant::now();
-        let opened = self.loads.of(|| Box::pin(opening)).await;
+        let mut load = self.loads.of(|| Box::pin(opening));
+        let account = load.account();
+        let opened = (&mut load).await;
+        drop(load);
         let opened_in = begun.elapsed();
         let still_held =
             !hold.is_lost() && Instant::now() < *deadline.lock().expect("deadline lock");
@@ -4780,6 +4796,7 @@ impl Inner {
             unflushed: self.unflushed.clone(),
             used: Mutex::new(Instant::now()),
             opened_in,
+            handover: Mutex::new(account),
             limits: self.limits.clone(),
             running: Mutex::default(),
         }))

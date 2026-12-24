@@ -10,6 +10,7 @@ use tokio::time::Instant;
 use tokio::sync::OnceCell;
 use vellev_core::{CollectionName, Embedding, TenantId};
 use vellev_embed::Embedders;
+use vellev_storage::account::Account;
 use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogPosition};
 use vellev_storage::format::FORMAT_VERSION;
 use vellev_storage::{Figures, Follower, Mutation, Observer, Partition, State, StorageError};
@@ -176,6 +177,8 @@ pub struct Followed {
     embedders: Arc<Embedders>,
     /// How long it took to open.
     pub(crate) opened_in: Duration,
+    /// Its load's account, held until the node has it among its copies.
+    handover: Mutex<Option<Arc<Account>>>,
     used: Mutex<Instant>,
     /// Where on the warm list the copy stood, while it was opened by
     /// warming and nobody has read it since (see [`Node::warming`]); else
@@ -397,6 +400,9 @@ impl Node {
                 inner.following(&id, warmed)
             };
             let opened = following.copy.get_or_try_init(open).await.cloned();
+            if let Ok(copy) = &opened {
+                copy.handover.lock().expect("handover lock").take();
+            }
             inner.asked(&id, &following);
             opened
         })
@@ -473,17 +479,17 @@ impl Inner {
             .await?
             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
         let begun = Instant::now();
-        let follower = self
-            .loads
-            .of(|| {
-                Box::pin(Follower::open_through(
-                    key(tenant),
-                    self.blobs.clone(),
-                    self.coordinator.clone(),
-                    &committed,
-                ))
-            })
-            .await?;
+        let mut load = self.loads.of(|| {
+            Box::pin(Follower::open_through(
+                key(tenant),
+                self.blobs.clone(),
+                self.coordinator.clone(),
+                &committed,
+            ))
+        });
+        let account = load.account();
+        let follower = (&mut load).await?;
+        drop(load);
         follower.loading_into(self.loads.clone());
         self.copies_opened.fetch_add(1, Ordering::Relaxed);
         let followed = Arc::new(Followed {
@@ -491,6 +497,7 @@ impl Inner {
             embedders: self.embedders.clone(),
             used: Mutex::new(Instant::now()),
             opened_in: begun.elapsed(),
+            handover: Mutex::new(account),
             warmed: AtomicUsize::new(warmed.unwrap_or(NOT_WARMED)),
         });
         self.bound_followers();
