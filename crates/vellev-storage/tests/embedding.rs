@@ -833,7 +833,10 @@ async fn a_later_request_of_a_commit_sees_what_an_earlier_one_wrote() {
             limit: None,
         },
     ];
-    let outcomes = writer.commit_group(vec![before, first, second]).await.unwrap();
+    let outcomes = writer
+        .commit_group(vec![before, first, second])
+        .await
+        .unwrap();
     assert_eq!(
         outcomes[2].as_ref().unwrap().outcomes,
         [Outcome::Applied, Outcome::Applied, Outcome::Deleted(1)]
