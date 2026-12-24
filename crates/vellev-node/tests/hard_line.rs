@@ -676,6 +676,8 @@ async fn a_tenant_just_used_is_kept_at_the_line_and_not_loaded_again() {
 async fn a_tenant_kept_at_the_line_has_its_merge_stopped_and_its_writes_refused() {
     let (node, kept) = one_busy_tenant_at_the_line().await;
     assert_eq!(line_stops(&node), 1);
+    // Past the time a write goes by the memory last read.
+    tokio::time::sleep(Duration::from_millis(150)).await;
     // A row not there yet: one already stored adds nothing and is taken.
     let written = kept.write(vec![note(4 * NOTES)]).await;
     assert!(
