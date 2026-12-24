@@ -936,3 +936,17 @@ async fn rows_written_again_as_they_are_are_reckoned_at_nothing() {
     let again: Vec<_> = (0..10).map(note).collect();
     assert_eq!(reckoned(&acme, &again), 0);
 }
+
+/// Rows written to a collection the same write then drops are held until the
+/// next flush all the same, and are reckoned.
+#[tokio::test]
+async fn rows_of_a_collection_dropped_in_the_same_write_are_reckoned() {
+    let node = node_with(|_| {});
+    let acme = tenant(&node, "acme").await;
+    let mut batch: Vec<_> = (0..10).map(note).collect();
+    let rows = reckoned(&acme, &batch);
+    batch.push(Mutation::DropCollection(
+        CollectionName::new("notes").unwrap(),
+    ));
+    assert_eq!(reckoned(&acme, &batch), rows);
+}

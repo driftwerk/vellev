@@ -2709,7 +2709,9 @@ impl State {
         format: u16,
     ) -> (Vec<(Embedding, String)>, usize) {
         let mut draft = Draft::new(self, format);
-        // One that cannot be made adds nothing: its commit refuses it.
+        // One that cannot be made now adds nothing: its commit refuses it,
+        // unless another write makes it possible in between, and then it is
+        // taken uncounted.
         let _ = draft.batch(mutations.to_vec());
         let bytes = draft.held_bytes();
         let (_, wanted) = draft.finish();
