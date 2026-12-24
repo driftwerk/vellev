@@ -15,7 +15,7 @@ use vellev_core::{
     ObjectId, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{Node, Settings};
+use vellev_node::{Freshness, Node, Settings, Tenant};
 use vellev_storage::account::note;
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, SystemClock};
@@ -130,6 +130,11 @@ fn node(coordinator: &Arc<dyn Coordinator>, blobs: &Arc<Watched>, memory: Option
 
 /// A tenant of `rows` rows, each with words no other row has, flushed.
 async fn written(node: &Node, tenant: &str, rows: u128) {
+    logged(node, tenant, rows).await.flush().await.unwrap();
+}
+
+/// As [`written`], the rows left in the logs, and the writer given back.
+async fn logged(node: &Node, tenant: &str, rows: u128) -> Arc<Tenant> {
     let tenant = TenantId::new(tenant).unwrap();
     let notes = CollectionName::new("notes").unwrap();
     node.create_tenant(&tenant).await.unwrap();
@@ -167,7 +172,7 @@ async fn written(node: &Node, tenant: &str, rows: u128) {
         });
         writer.write(batch.collect::<Vec<_>>()).await.unwrap();
     }
-    writer.flush().await.unwrap();
+    writer
 }
 
 /// M6-R2b: the sweep's total does not fall as an open ends. What the node
@@ -251,4 +256,73 @@ async fn an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used() {
     );
     drop(node.tenant(&idle).await.unwrap());
     assert!(blobs.fetched(1) > before[1], "the idle tenant was kept");
+}
+
+/// What replaying logs took is counted too, for a copy as for a writer.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_replay_took_is_counted() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    let writer = logged(&first, TENANTS[0], 5_000).await;
+
+    let reading = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = HELD.load(Ordering::Relaxed);
+    drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+    let counted = reading.resident();
+    assert!(
+        counted >= took / 10 * 8 && counted <= took / 10 * 13,
+        "the node counts {counted} bytes of a copy whose replay took {took}"
+    );
+    drop(writer);
+}
+
+/// M6-R7: an open under way lets the tenant used last stay, past the window
+/// too, and says how far over the budget that leaves the node.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_under_way_never_lets_go_the_tenant_used_last() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 10).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [_, last, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+
+    // What the one holds, to set a budget it is within and a load is not.
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&last).await.unwrap());
+    let one = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    let node = node(&coordinator, &blobs, Some(one + 1024));
+    drop(node.tenant(&last).await.unwrap());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.sweep_now().await;
+    assert!(node.over_budget() > 0, "over with nothing more to let go");
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+
+    let before = blobs.fetched(1);
+    drop(node.tenant(&last).await.unwrap());
+    assert_eq!(blobs.fetched(1), before, "the tenant used last was let go");
 }
