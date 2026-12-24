@@ -154,7 +154,8 @@ fn environment() -> Value {
         "docker": shell("docker version --format '{{json .Server}}'"),
         "runner_image": std::env::var("ImageVersion").ok(),
         "runner_os": std::env::var("ImageOS").ok(),
-        "commit": std::env::var("GITHUB_SHA").ok(),
+        // The harness's own run, not the image measured: see the image's.
+        "harness_commit": std::env::var("GITHUB_SHA").ok(),
         "run": std::env::var("GITHUB_RUN_ID").ok(),
         "client_cpus": shell("taskset -pc $$ 2>/dev/null"),
     })

@@ -3,8 +3,13 @@
 //! returning whole objects, against the exact answer.
 //!
 //!   VELLEV_URL=http://127.0.0.1:8080 VELLEV_KEY=dev-key \
+//!   VELLEV_METRICS_URL=http://127.0.0.1:9464 VELLEV_COMMIT_MEANT=<sha> \
 //!   WEAVIATE_URL=http://127.0.0.1:58080 \
 //!   cargo run --release -p vellev --example versus_weaviate
+//!
+//! Nothing is loaded unless the node's metrics name the commit meant
+//! (`VELLEV_COMMIT_MEANT`): so the node is built with `VELLEV_COMMIT` set and
+//! serves its metrics (`VELLEV_METRICS_LISTEN`).
 //!
 //! Environment: OBJECTS (1000000), DIMS (768), GROUPS (1000), QUERIES (200),
 //! SETTLE (seconds to wait after loading, for vellev to flush and merge and
@@ -132,6 +137,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vellev_url = std::env::var("VELLEV_URL")?;
     let key = std::env::var("VELLEV_KEY")?;
     let weaviate_url = std::env::var("WEAVIATE_URL")?;
+    let meant = std::env::var("VELLEV_COMMIT_MEANT")?;
+    let metrics = std::env::var("VELLEV_METRICS_URL")?;
+    let metrics = format!("{}/metrics", metrics.trim_end_matches('/'));
+    let said = reqwest::get(metrics)
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let built = format!("vellev_build_info{{commit=\"{meant}\"}} 1");
+    if meant == "unknown" || !said.lines().any(|line| line == built) {
+        return Err(format!("the node does not say it is commit {meant}").into());
+    }
     println!("{objects} objects of {dims} dims in {groups} groups, {queries} queries");
 
     let data = vectors(objects, dims, groups, 7);
