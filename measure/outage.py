@@ -230,6 +230,10 @@ if died.is_set():
         if call("GET", "/health/ready", timeout=5)[0] == 200:
             break
         time.sleep(0.5)
+    print(f"RESTARTED {state()}", flush=True)
+    # Watched again: whether it lives through opening what it was killed with.
+    died.clear()
+    threading.Thread(target=sample, daemon=True).start()
 restored = time.time()
 taken = {}
 next_first = 5_000_000
@@ -266,6 +270,14 @@ def missing():
     return lost
 
 running = killed
+if "running=false" in state():
+    print(f"DEAD AGAIN after its restart: {state()}; given 4 GiB to count its rows", flush=True)
+    subprocess.run(["docker", "update", "--memory=4g", "--memory-swap=4g", CONTAINER], check=True, capture_output=True)
+    subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+    for _ in range(600):
+        if call("GET", "/health/ready", timeout=5)[0] == 200:
+            break
+        time.sleep(0.5)
 peak = int(cgroup("memory.peak") or 0)
 try:
     lost = missing()

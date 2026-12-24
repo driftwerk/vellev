@@ -6,14 +6,14 @@ image=$1
 docker run -d --name embed --network prove -p 127.0.0.1:58154:8000 -v "$here:/m:ro" python:3-slim python -u /m/embed.py >/dev/null
 sleep 5
 void=0
-for kind in supplied made; do
+for kind in made; do
   db="one_$kind" out="$here/one-$kind"
   docker exec pg psql -q -U vellev -c "create database $db" >/dev/null
   docker rm -f node >/dev/null 2>&1; docker volume rm data >/dev/null 2>&1; docker volume create data >/dev/null
   docker run --rm -u 0 -v data:/data -v models:/models --entrypoint chown "$image" 10001:10001 /data /models
   docker run -d --name node --network prove --memory=2g --memory-swap=2g --cpus=3 \
     -p 127.0.0.1:58152:8080 -p 127.0.0.1:58153:9464 -v data:/data -v models:/var/lib/vellev/models \
-    -e VELLEV_DATABASE_URL=postgres://vellev:vellev@pg:5432/$db -e VELLEV_STORE=file:///data/store \
+    -e _RJEM_MALLOC_CONF="${MALLOC_SET:-}" -e VELLEV_DATABASE_URL=postgres://vellev:vellev@pg:5432/$db -e VELLEV_STORE=file:///data/store \
     -e VELLEV_CACHE_DIR=/data/cache -e VELLEV_API_KEYS=dev-key -e VELLEV_MEMORY_MB=512 \
     -e VELLEV_EMBEDDING_URLS=http://embed:8000 -e VELLEV_METRICS_LISTEN=0.0.0.0:9464 "$image" >/dev/null
   for _ in $(seq 600); do curl -sf http://127.0.0.1:58152/health/ready >/dev/null && break; sleep 0.5; done

@@ -1,4 +1,4 @@
-# Scratch: never merged. One sender of large writes, main against #338.
+# Scratch: never merged. One sender of large writes on main, freed pages kept 10 s or not at all.
 name: DW-1052 burst
 on:
   push:
@@ -12,7 +12,6 @@ jobs:
     strategy:
       matrix:
         include:
-          - {name: head, ref: f0d9079a9cd15637d1417d0de1679a0bbf9038bb}
           - {name: main, ref: 8c82fee1d1a8b4bd68b64c881e16f8962398acfc}
     steps:
       # A runner to itself: two builds in one job share /src/target, and the second
@@ -36,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [head, main]
+        decay: [asis, none]
     timeout-minutes: 300
     steps:
       - name: Room on the disk
@@ -44,9 +43,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: image-${{ matrix.image }}
+          name: image-main
           path: images
-      - run: docker load -q -i images/${{ matrix.image }}.tar.gz && rm -rf images
+      - run: docker load -q -i images/main.tar.gz && rm -rf images
       - name: Node's neighbours
         run: |
           set -euo pipefail
@@ -57,9 +56,11 @@ jobs:
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
       - name: Every flush refused while twenty tenants write
         timeout-minutes: 90
-        run: measure/one.sh vellev:${{ matrix.image }}
+        run: measure/one.sh vellev:main
+        env:
+          MALLOC_SET: ${{ matrix.decay == 'none' && 'dirty_decay_ms:0,muzzy_decay_ms:0' || '' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dw-1052-one-${{ matrix.image }}
+          name: dw-1052-gap-${{ matrix.decay }}
           path: measure/
