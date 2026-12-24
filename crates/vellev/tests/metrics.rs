@@ -77,6 +77,7 @@ async fn a_search_by_text_is_timed_whole_and_in_every_stage() {
     let text = served.app.metrics().encoded();
     let built = [("commit", vellev::COMMIT)];
     assert_eq!(sample(&text, "vellev_build_info", &built), Some(1.0));
+    assert!(text.contains("# TYPE vellev_build_info gauge\n"), "{text}");
     for stage in Stage::ALL {
         assert_eq!(stage_count(&text, HYBRID, stage), 1.0, "{stage:?}\n{text}");
     }

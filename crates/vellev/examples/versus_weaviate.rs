@@ -52,6 +52,23 @@ fn normalised(mut vector: Vec<f32>) -> Vec<f32> {
     vector
 }
 
+async fn scraped(metrics: &str) -> Result<String, reqwest::Error> {
+    reqwest::get(metrics)
+        .await?
+        .error_for_status()?
+        .text()
+        .await
+}
+
+/// How many requests the node's metrics say it has answered.
+fn requests(metrics: &str) -> f64 {
+    metrics
+        .lines()
+        .filter(|line| line.starts_with("vellev_request_seconds_count"))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum()
+}
+
 /// Vectors around `groups` centres, as embeddings of related text are.
 fn vectors(objects: usize, dims: usize, groups: usize, seed: u64) -> Vec<Vec<f32>> {
     let mut random = Random(seed);
@@ -140,11 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let meant = std::env::var("VELLEV_COMMIT_MEANT")?;
     let metrics = std::env::var("VELLEV_METRICS_URL")?;
     let metrics = format!("{}/metrics", metrics.trim_end_matches('/'));
-    let said = reqwest::get(metrics)
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let said = scraped(&metrics).await?;
     let built = format!("vellev_build_info{{commit=\"{meant}\"}} 1");
     if meant == "unknown" || !said.lines().any(|line| line == built) {
         return Err(format!("the node does not say it is commit {meant}").into());
@@ -170,6 +183,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tenant = client.tenant(&TenantId::new("versus")?);
     let _ = tenant.drop().await;
     tenant.create().await?;
+    // The metrics are of the node that was just asked, not of another one
+    // on a port beside it.
+    if requests(&scraped(&metrics).await?) <= requests(&said) {
+        return Err("VELLEV_METRICS_URL is not of the node at VELLEV_URL".into());
+    }
     let schema: Collection = serde_json::from_value(json!({
         "name": "objects",
         "properties": [

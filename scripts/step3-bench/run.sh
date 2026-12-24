@@ -68,8 +68,9 @@ steal_before=$(steal)
 # The commit the bench is built from, stamped into every arm's reports:
 # arms built from different commits are not compared.
 sha=$(git rev-parse HEAD)
-# Untracked files among the sources are changes too.
-if [ -n "$(git status --porcelain -- crates Cargo.toml Cargo.lock rust-toolchain.toml .cargo)" ]; then
+# Any tracked change, and untracked files among the sources.
+if ! git diff --quiet HEAD ||
+  [ -n "$(git ls-files --others --exclude-standard -- crates .cargo)" ]; then
   sha="$sha-dirty"
 fi
 echo "## commit: $sha" >> "$out/machine.txt"

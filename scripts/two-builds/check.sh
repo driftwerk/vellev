@@ -50,7 +50,8 @@ find "$work/a" "$work/b" -exec touch -h -d '2000-01-01 00:00:00' {} +
 # build NAME TREE [COMMIT]: the image, and its program copied out.
 build() {
   SECONDS=0
-  docker buildx build --load ${3:+--build-arg "VELLEV_COMMIT=$3"} -t "$tag:$1" "$work/$2"
+  # The compile stage is run every time, never taken from the layer cache.
+  docker buildx build --load --no-cache-filter build ${3:+--build-arg "VELLEV_COMMIT=$3"} -t "$tag:$1" "$work/$2"
   echo "build $1: ${SECONDS}s" | tee -a "$work/times"
   container=$(docker create "$tag:$1")
   docker cp "$container:/usr/local/bin/vellev" "$work/vellev-$1"

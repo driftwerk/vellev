@@ -1,8 +1,8 @@
 name: Two builds
 
 # Two versions built on one machine are two programs, each naming its own
-# commit (DW-1094). Both are compiled from nothing on purpose: a build taken
-# from the layer cache would not put anything where the other could find it.
+# commit (DW-1094). Each build compiles from nothing on purpose: one taken
+# from the layer cache would not put anything where another could find it.
 on:
   workflow_call:
   workflow_dispatch:
