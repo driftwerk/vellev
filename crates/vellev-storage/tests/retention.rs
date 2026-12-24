@@ -1127,8 +1127,9 @@ async fn a_link_that_vanishes_below_the_start_keeps_the_plan_from_claiming_the_g
     let (run, restored, _) = gap_run().await;
     let records = Records::default();
     let watch = Watch::over(run.backup.clone(), true);
-    // The first link read below the start: a cut after it leaves the flag to
-    // a later plan, which does not see the link that vanished.
+    // The first link read below the start: a walk cut after it, at any of the
+    // links that follow, leaves the flag to a later plan, which does not see
+    // the link that vanished.
     *watch.vanish.lock().unwrap() = Some(run.timeline.link(LogPosition(4)));
     let store = ReadOnly::new(watch);
     let mut cut_and_taken_up = 0;

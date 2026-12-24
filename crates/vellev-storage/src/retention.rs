@@ -820,7 +820,12 @@ async fn read_link(
             Ok(Read::Found(Box::new(link)))
         }
         Ok(_) => Ok(Read::Unreadable),
-        Err(StorageError::Missing { .. }) => Ok(Read::Missing),
+        // A read that finds nothing is still a request: a long run of links
+        // listed and gone is held to the budget like any other.
+        Err(StorageError::Missing { .. }) => {
+            spent.requests += 1;
+            Ok(Read::Missing)
+        }
         Err(error)
             if is_broken(&error) || matches!(error, StorageError::UnsupportedVersion { .. }) =>
         {
