@@ -53,3 +53,16 @@ for d in picked:
         chain = " ".join(f for a in st for f in names.get(a - base - 1, []))
         by[next((k for k, mark in KINDS if mark in chain), "rest")] += size
     print("DUMP", d.rsplit("/", 1)[1], "total", int(total[d]) >> 20, {k: int(v) >> 20 for k, v in by.most_common()})
+
+# The last dump, every owner by its innermost frames of ours.
+import re as _re
+last = order[-1]
+stacks, base = read_[last]
+groups = collections.Counter()
+for size, st in stacks:
+    frames = [f for a in st for f in names.get(a - base - 1, [])]
+    ours = [_re.sub(r"<[^<>]*>", "", _re.sub(r"<[^<>]*>", "", f.split(" /")[0]))[:70] + " " + f.rsplit("/", 1)[-1]
+            for f in frames if "vellev" in f and "allocator.rs" not in f and "/rustc/" not in f]
+    groups[" < ".join(ours[:4]) or frames[0][:150]] += size
+for key, size in groups.most_common(22):
+    print(f"OWNER {int(size) >> 20} MiB | {key}")
