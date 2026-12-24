@@ -1,0 +1,82 @@
+# Temporary (DW-1030): this branch is never merged.
+name: DW-1030
+
+on:
+  push:
+    branches: [dw-1030-runs]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  TEST: a_turn_at_a_large_file_is_kept_until_its_thread_is_done_whoever_stops_waiting
+
+jobs:
+  cause:
+    name: "Cause: ${{ matrix.inject }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {inject: before-turn, old: "the turn is kept", new: pass}
+          - {inject: before-open, old: "the turn is let go", new: pass}
+          - {inject: turn-with-waiter, old: "the turn is kept", new: "the turn is kept"}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      - name: The test as it was
+        run: |
+          git show origin/main:crates/vellev-storage/src/partition.rs > crates/vellev-storage/src/partition.rs
+          python3 .github/dw-1030/inject.py ${{ matrix.inject }}
+          if cargo test --locked -p vellev-storage --lib "$TEST" >out.log 2>&1; then
+            cat out.log; echo "the old test passed"; exit 1
+          fi
+          cat out.log
+          grep -A3 "panicked at" out.log | grep "${{ matrix.old }}"
+      - name: The test as fixed
+        run: |
+          git checkout -- crates/vellev-storage/src/partition.rs
+          python3 .github/dw-1030/inject.py ${{ matrix.inject }}
+          status=0
+          cargo test --locked -p vellev-storage --lib "$TEST" >out.log 2>&1 || status=$?
+          cat out.log
+          if [ "${{ matrix.new }}" = pass ]; then
+            [ "$status" = 0 ] && grep "1 passed" out.log
+          else
+            [ "$status" != 0 ] && grep -A3 "panicked at" out.log | grep "${{ matrix.new }}"
+          fi
+
+  repeat:
+    name: "Repeated, under load: ${{ matrix.which }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        which: [fixed, as-it-was]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      - if: matrix.which == 'as-it-was'
+        run: git show origin/main:crates/vellev-storage/src/partition.rs > crates/vellev-storage/src/partition.rs
+      - if: matrix.which == 'fixed'
+        run: cargo fmt --all --check
+      - run: cargo test --locked -p vellev-storage --lib --no-run
+      - run: |
+          for _ in $(seq $(( $(nproc) * 4 ))); do timeout 90m sh -c 'while :; do :; done' & done
+          failed=0
+          for run in $(seq 500); do
+            cargo test -q --locked -p vellev-storage --lib "$TEST" >run.log 2>&1 && grep -q "1 passed" run.log ||
+              { failed=$((failed + 1)); echo "run $run failed"; grep -A3 "panicked at" run.log; }
+          done
+          echo "500 runs, $failed failed"
+          [ "${{ matrix.which }}" = as-it-was ] || [ "$failed" = 0 ]
