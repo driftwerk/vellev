@@ -3502,10 +3502,11 @@ async fn a_mend_puts_back_the_files_it_can_beside_a_damaged_one() {
         "{mended:?}"
     );
     for file in &gone[1..] {
-        assert_eq!(
-            store.get(&format!("{under}{file}")).await.unwrap(),
-            cluster.blobs.get(file).await.unwrap(),
-            "{file} is put back"
+        let whole = cluster.blobs.get(file).await.unwrap();
+        let put = store.get(&format!("{under}{file}")).await;
+        assert!(
+            matches!(&put, Ok(bytes) if *bytes == whole),
+            "{file} is not put back: {put:?}"
         );
     }
 }
@@ -3615,7 +3616,10 @@ async fn a_large_file_gone_half_way_is_lacking_only_if_the_tenants_store_says_so
     let lacking = Backups::new(store.clone())
         .mended(&primary, &backup, &Claimed(true))
         .await;
-    assert_eq!(lacking.unwrap(), std::slice::from_ref(&kept));
+    assert!(
+        matches!(&lacking, Ok(told) if told == std::slice::from_ref(&kept)),
+        "not told as lacking: {lacking:?}"
+    );
     assert!(matches!(
         store.get(&kept).await,
         Err(StorageError::Missing { .. })
