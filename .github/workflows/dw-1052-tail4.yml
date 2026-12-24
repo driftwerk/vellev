@@ -1,5 +1,5 @@
-# Scratch: never merged. #299 at cb32598a against main: a burst of bulk writes in 2 GiB,
-# the production-sized load for an hour and a quiet end, and the burst.
+# Scratch: never merged. #299 and main one after the other on one machine, at 4 GiB,
+# #299 held to a 256 MiB bound; three machines, the order swapped on the second.
 name: DW-1052 tail 4g
 on:
   push:
@@ -30,26 +30,28 @@ jobs:
         with:
           name: image-${{ matrix.name }}
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
-          retention-days: 1
-  long:
+          retention-days: 2
+  pair:
     needs: build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        image: [head, main]
-        rows: [240000]
-        time: [1]
-    timeout-minutes: 300
+        include:
+          - {machine: 1, order: "head main"}
+          - {machine: 2, order: "main head"}
+          - {machine: 3, order: "head main"}
+    timeout-minutes: 180
     steps:
       - name: Room on the disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: image-${{ matrix.image }}
+          pattern: image-*
           path: images
-      - run: docker load -q -i images/${{ matrix.image }}.tar.gz && rm -rf images
+          merge-multiple: true
+      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done && rm -rf images
       - name: Node's neighbours
         run: |
           set -euo pipefail
@@ -58,18 +60,22 @@ jobs:
           docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: The same rows loaded, then ten quiet minutes
-        timeout-minutes: 75
+      - name: The same load on both, one after the other
+        timeout-minutes: 150
         env:
-          LIMIT: ${{ matrix.rows }}
+          LIMIT: 240000
           MEM: 4g
-          UNFLUSHED: ${{ matrix.image == 'head' && '256' || '' }}
-          QUIET: 0
         run: |
-          set -o pipefail
-          measure/run.sh vellev:${{ matrix.image }} production 2400 quiet 2>&1 | tee measure/quiet.out
+          echo "MACHINE ${{ matrix.machine }} order ${{ matrix.order }}: $(nproc) CPUs, $(lscpu | sed -n 's/^Model name: *//p'), $(hostname)" | tee measure/machine.txt
+          failed=0
+          for side in ${{ matrix.order }}; do
+            unflushed=""; [ "$side" = head ] && unflushed=256
+            UNFLUSHED=$unflushed measure/run.sh vellev:$side production 2400 "$side" 2>&1 | tee "measure/$side.out"
+            [ "${PIPESTATUS[0]}" = 0 ] || failed=1
+          done
+          exit $failed
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dw-1052-tail4-${{ matrix.image }}-${{ matrix.time }}
+          name: dw-1052-tail4-machine-${{ matrix.machine }}
           path: measure/
