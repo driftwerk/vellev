@@ -62,15 +62,13 @@ fresh; "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1
 FAIL_FIRST_DELETE=1 NOW=$((created + 7 * 3600)) "$here/reaper.sh" tick > "$tmp/out" 2>&1 || fail "gave up after one 500"
 [ "$(grep -c '^DELETE .*servers/4242' "$API_DIR/calls")" -ge 2 ] || fail "no second delete after a 500"
 grep -q "500" "$tmp/out" || fail "the status was not logged"
-# --- it also removes what the run labelled: volumes and addresses
+# --- it deletes the server and nothing else: it runs on that server, so
+# whatever it did after the server is gone would never run.
 fresh; "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1
 echo '{"volumes":[{"id":11}]}' > "$API_DIR/volumes_label.json"
-echo '{"primary_ips":[{"id":12}]}' > "$API_DIR/primary_ips_label.json"
-echo '{"floating_ips":[{"id":13}]}' > "$API_DIR/floating_ips_label.json"
 NOW=$((created + 7 * 3600)) "$here/reaper.sh" tick > "$tmp/out" 2>&1 || fail "the delete flow failed"
-grep -q '^DELETE .*volumes/11' "$API_DIR/calls" || fail "the volume was left"
-grep -q '^DELETE .*primary_ips/12' "$API_DIR/calls" || fail "the primary IP was left"
-grep -q '^DELETE .*floating_ips/13' "$API_DIR/calls" || fail "the floating IP was left"
+grep -q '^DELETE .*servers/4242' "$API_DIR/calls" || fail "the server was not deleted"
+grep -q '^DELETE .*\(volumes\|primary_ips\|floating_ips\)' "$API_DIR/calls" && fail "the reaper deleted something that is not the server"
 # `now` deletes before the deadline (a run that has finished).
 fresh; "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1
 NOW=$((now + 60)) "$here/reaper.sh" now > "$tmp/out" 2>&1 || fail "reaper now failed"
@@ -79,6 +77,7 @@ grep -q '^DELETE .*servers/4242' "$API_DIR/calls" || fail "reaper now did not de
 # --- armed.sh
 fresh; "$here/install-reaper.sh" 6 "$tmp/token-src" > /dev/null 2>&1
 NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 || fail "armed.sh refused an armed server: $(cat "$tmp/out")"
+grep -q "^resources: servers/4242" "$tmp/out" || fail "armed.sh did not record the ids"
 TIMER=inactive NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a stopped timer"
 NOW=$((created + 6 * 3600)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a server past its deadline"
 grep -q "past its deadline" "$tmp/out" || fail "armed.sh did not say past its deadline"
@@ -93,11 +92,23 @@ echo '{"servers":[{"id":4242},{"id":8}]}' > "$API_DIR/servers.json"
 NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a project with another server"
 grep -q "other server" "$tmp/out" || fail "armed.sh did not name the other server"
 echo '{"servers":[{"id":4242}]}' > "$API_DIR/servers.json"
-echo '{"volumes":[{"id":99,"labels":{}}]}' > "$API_DIR/volumes.json"
-NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a volume that is not the run's"
-grep -q "volume 99" "$tmp/out" || fail "armed.sh did not name the volume"
-echo '{"volumes":[{"id":99,"labels":{"bench":"dw-638"}}]}' > "$API_DIR/volumes.json"
-NOW=$((now + 60)) "$here/armed.sh" > /dev/null 2>&1 || fail "armed.sh refused the run's own volume"
+# The test needs no volume, floating address or kept primary address: any is refused, labelled or not.
+for v in '{"id":99,"labels":{}}' '{"id":99,"labels":{"bench":"dw-638"}}'; do
+  echo "{\"volumes\":[$v]}" > "$API_DIR/volumes.json"
+  NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a volume: $v"
+  grep -q "volume 99" "$tmp/out" || fail "armed.sh did not name the volume"
+done
+echo '{"volumes":[]}' > "$API_DIR/volumes.json"
+echo '{"floating_ips":[{"id":5}]}' > "$API_DIR/floating_ips.json"
+NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a floating address"
+grep -q "floating_ip 5" "$tmp/out" || fail "armed.sh did not name the floating address"
+echo '{"floating_ips":[]}' > "$API_DIR/floating_ips.json"
+echo '{"primary_ips":[{"id":6,"auto_delete":false}]}' > "$API_DIR/primary_ips.json"
+NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a primary address that is kept"
+grep -q "primary_ip 6" "$tmp/out" || fail "armed.sh did not name the primary address"
+echo '{"primary_ips":[{"id":6,"auto_delete":true}]}' > "$API_DIR/primary_ips.json"
+NOW=$((now + 60)) "$here/armed.sh" > /dev/null 2>&1 || fail "armed.sh refused a primary address that goes with the server"
+echo '{"primary_ips":[]}' > "$API_DIR/primary_ips.json"
 echo "#cloud-config runcmd: [echo secret-token]" > "$API_DIR/userdata"
 NOW=$((now + 60)) "$here/armed.sh" > "$tmp/out" 2>&1 && fail "armed.sh accepted a token in the user-data"
 grep -q "user-data" "$tmp/out" || fail "armed.sh did not say the token is in the user-data"

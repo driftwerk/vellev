@@ -32,6 +32,8 @@ case "$method $path" in
     elif [ -f "$API_DIR/protected" ]; then reply 422 '{"error":{"code":"protected"}}'
     else rm -f "$API_DIR/server.json"; body='{"action":{}}'; fi ;;
   "GET /v1/servers") body="$(cat "$API_DIR/servers.json" 2> /dev/null || echo '{"servers":[]}')" ;;
+  "GET /v1/primary_ips") body="$(cat "$API_DIR/primary_ips.json" 2> /dev/null || echo '{"primary_ips":[]}')" ;;
+  "GET /v1/floating_ips") body="$(cat "$API_DIR/floating_ips.json" 2> /dev/null || echo '{"floating_ips":[]}')" ;;
   "GET /v1/volumes") body="$(cat "$API_DIR/volumes.json" 2> /dev/null || echo '{"volumes":[]}')" ;;
   "GET /v1/servers?label_selector="*) body="$(cat "$API_DIR/servers_label.json" 2> /dev/null || echo '{"servers":[]}')" ;;
   "GET /v1/volumes?label_selector="*) body="$(cat "$API_DIR/volumes_label.json" 2> /dev/null || echo '{"volumes":[]}')" ;;

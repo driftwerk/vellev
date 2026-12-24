@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Delete this server, and what the run labelled, once its deadline has passed
+# Delete this server once its deadline has passed
 # (DW-638): reaper.sh tick (the systemd timer, every minute: nothing before the
 # deadline) or reaper.sh now (the run has finished and shipped its results).
 # It uses the server id and the deadline fixed at install, needs neither the
 # devbox nor the session that started the run, and goes on until the API says
-# the server is gone. Status codes are logged, never the token.
+# the server is gone. It deletes the server and nothing else: it runs on that
+# server, so whatever it did after the server is gone would never run. The
+# test therefore has no volume or floating address (armed.sh refuses them) and
+# a primary address that goes with the server; verify-gone.sh, from outside,
+# confirms nothing is left. Status codes are logged, never the token.
 #   BENCH_DIR CURL API RETRY_SECONDS (10) POLL_SECONDS (10) NOW (epoch)
 set -uo pipefail
 mode="${1:-tick}"
@@ -19,7 +23,6 @@ for file in auth-header server-id deadline-epoch label; do
 done
 header="@$dir/auth-header"
 id="$(cat "$dir/server-id")"
-label="$(cat "$dir/label")"
 case "$mode" in
   tick) [ "$now" -ge "$(cat "$dir/deadline-epoch")" ] || exit 0 ;;
   now) ;;
@@ -45,12 +48,3 @@ until false; do
   sleep "$retry"
 done
 echo "reaper: server $id is gone"
-for kind in volumes primary_ips floating_ips; do
-  code="$(call GET "$kind?label_selector=$label")"
-  [[ "$code" =~ ^2 ]] || { echo "reaper: listing $kind -> $code" >&2; continue; }
-  for item in $(python3 -I -c 'import json,sys; print(" ".join(str(x["id"]) for x in json.loads(sys.stdin.read())[sys.argv[1]]))' "$kind" < "$body"); do
-    code="$(call DELETE "$kind/$item")"
-    echo "reaper: DELETE $kind/$item -> $code"
-  done
-done
-echo "reaper: done"

@@ -5,8 +5,8 @@
 #   the timer is running, the token and the deadline are there;
 #   the deadline has not passed, is within budget.sh's hours of creation, and
 #   leaves NEED_HOURS (4) for the run;
-#   the project holds no server but this one and no volume but this run's own
-#   (the label): the token can delete anything in its project, so the project
+#   the project holds no server but this one, no volume or floating address,
+#   and no primary address without auto_delete: the token can delete anything in its project, so the project
 #   must be one made for this test alone. An API that does not answer is a no.
 #   BENCH_DIR CURL API SYSTEMCTL NOW NEED_HOURS
 set -euo pipefail
@@ -40,25 +40,31 @@ if [ -n "$userdata" ] && grep -qF -- "$(cat "$dir/token")" <<< "$userdata"; then
 fi
 header="@$dir/auth-header"
 id="$(cat "$dir/server-id")"
-label="$(cat "$dir/label")"
-key="${label%%=*}"; value="${label#*=}"
 servers="$("$curl_bin" -fsS --max-time 20 -H "$header" "$api/servers" 2> /dev/null)" || no "the API did not answer: the project cannot be checked"
 volumes="$("$curl_bin" -fsS --max-time 20 -H "$header" "$api/volumes" 2> /dev/null)" || no "the API did not answer: the project cannot be checked"
+floating="$("$curl_bin" -fsS --max-time 20 -H "$header" "$api/floating_ips" 2> /dev/null)" || no "the API did not answer: the project cannot be checked"
+primary="$("$curl_bin" -fsS --max-time 20 -H "$header" "$api/primary_ips" 2> /dev/null)" || no "the API did not answer: the project cannot be checked"
 others="$(python3 -I -c '
 import json, sys
 mine = sys.argv[1]
 print(",".join(str(s["id"]) for s in json.loads(sys.stdin.read())["servers"] if str(s["id"]) != mine))
 ' "$id" <<< "$servers")" || no "the API's server list could not be read"
 [ -z "$others" ] || no "other server(s) in this project: $others: it must be made for this test alone"
+# The reaper runs on the server it deletes, so it cannot clean up after it:
+# the test uses the server's own disk and no volume or floating address at
+# all (labelled or not), and a primary address only if it goes with the server.
 strange="$(python3 -I -c '
 import json, sys
-k, v = sys.argv[1], sys.argv[2]
-print(",".join("volume " + str(x["id"]) for x in json.loads(sys.stdin.read())["volumes"] if x.get("labels", {}).get(k) != v))
-' "$key" "$value" <<< "$volumes")" || no "the API's volume list could not be read"
-[ -z "$strange" ] || no "$strange is not this run's (label $label): the project must be made for this test alone"
+vol, flo, pri = (json.loads(x) for x in sys.argv[1:4])
+out = ["volume " + str(v["id"]) for v in vol["volumes"]]
+out += ["floating_ip " + str(f["id"]) for f in flo["floating_ips"]]
+out += ["primary_ip " + str(p["id"]) for p in pri["primary_ips"] if not p.get("auto_delete")]
+print(",".join(out))
+' "$volumes" "$floating" "$primary")" || no "the API's lists could not be read"
+[ -z "$strange" ] || no "$strange: the test needs no volume or floating address, and a primary address only with auto_delete: the project must be made for this test alone"
 ids="servers/$id $(python3 -I -c '
 import json, sys
-print(" ".join("volumes/" + str(x["id"]) for x in json.loads(sys.stdin.read())["volumes"]))
-' <<< "$volumes")"
+print(" ".join("primary_ips/" + str(x["id"]) for x in json.loads(sys.stdin.read())["primary_ips"]))
+' <<< "$primary")"
 echo "resources: $ids"
 echo "armed.sh: server $id deletes itself at epoch $deadline, $(awk -v n="$now" -v d="$deadline" 'BEGIN { printf "%.1f", (d - n) / 3600 }') h from now (budget $allowed h); the project is this run's alone"
