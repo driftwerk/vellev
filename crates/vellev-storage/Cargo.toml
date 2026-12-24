@@ -27,6 +27,8 @@ sha2.workspace = true
 sqlx.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 thiserror.workspace = true
+# A load pool that sits idle flushes its threads' caches.
+tikv-jemalloc-sys = "0.6"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 uuid.workspace = true
@@ -43,6 +45,8 @@ proptest.workspace = true
 vellev-index = { workspace = true, features = ["scoring-way"] }
 serde_bytes.workspace = true
 tempfile.workspace = true
+# The rule of what an open holds counts at the sizes a node's allocator gives.
+tikv-jemallocator = "0.6"
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 

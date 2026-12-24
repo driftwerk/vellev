@@ -13,7 +13,7 @@ use crate::merge_builds::MergeBuild;
 /// lock that other work waits for, or may be past waiting for anything.
 pub(crate) fn off_the_async_threads(free: impl FnOnce() + Send + 'static) {
     match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => drop(runtime.spawn_blocking(free)),
+        Ok(runtime) => drop(runtime.spawn_blocking(crate::account::carried(free))),
         Err(_) => free(),
     }
 }
