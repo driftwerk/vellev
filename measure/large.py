@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DW-1123: what a backup of a tenant with large files takes in memory and time.
 
-  large.py IMAGE [backlog]
+  large.py IMAGE [backlog|queue]
 
 With backlog, the rows are all left unflushed. Exits 1 if any figure is missing,
 or the tenant has not the four files over 64 MiB or the backlog it was to have.
@@ -20,7 +20,7 @@ def anon(pid):
     raise SystemExit("no RssAnon")
 
 
-def load(port, mport, rounds, rows, flushed):
+def load(port, mport, rounds, rows, flushed, tenant="one"):
     r = random.Random(1)
     pool = [", ".join(str(round(r.uniform(-1, 1), 4)) for _ in range(760)) for _ in range(400)]
     letters = "abcdefghijklmnopqrstuvwxyz "
@@ -32,7 +32,7 @@ def load(port, mport, rounds, rows, flushed):
                 head = ", ".join(str(round(r.uniform(-1, 1), 4)) for _ in range(8))
                 changes.append('{"op":"upsert","collection":"notes","id":"%s","properties":{"text":"%s"},"vector":[%s, %s]}'
                                % (run.oid(n), r.choice(texts), head, r.choice(pool)))
-            ask(port, "POST", "/v1/tenants/one/changes", ('{"changes":[' + ",".join(changes) + "]}").encode(), tries=600)
+            ask(port, "POST", f"/v1/tenants/{tenant}/changes", ('{"changes":[' + ",".join(changes) + "]}").encode(), tries=600)
         for _ in range(600):
             m = run.metrics(mport)
             if m and (not flushed or run.metric(m, "vellev_unflushed_rows") < 1000):
@@ -127,8 +127,61 @@ def main(image, backlog):
         raise SystemExit(f"only {len(large)} files over 64 MiB")
 
 
+def create(port, tenant):
+    ask(port, "PUT", f"/v1/tenants/{tenant}")
+    ask(port, "PUT", f"/v1/tenants/{tenant}/collections/notes", {
+        "name": "notes", "embedding": {"provider": "none", "model": "client", "dimensions": 768},
+        "properties": [{"name": "text", "data_type": "text"}]})
+
+
+def queue(image):
+    """How long a small tenant's backup takes, alone and behind four large ones."""
+    run.OUT = f"{run.HERE}/large-{run.RUN}.txt"
+    run.services()
+    port = run.start(image, VELLEV_CACHE_MAX="64GiB", VELLEV_BACKUPS_SCHEDULED="false",
+                     VELLEV_MEMORY_MB="4096", VELLEV_MERGE_BUILD_BYTES="100000000", VELLEV_LOCAL_MODELS="0")
+    mport = int(sh("docker", "port", run.NODE, "9464").rsplit(":", 1)[1])
+    bigs = ["big1", "big2", "big3", "big4"]
+    for tenant in bigs + ["small", "alone"]:
+        create(port, tenant)
+    for tenant in bigs:
+        load(port, mport, 1, ROUND, True, tenant)
+    for tenant in ["small", "alone"]:
+        load(port, mport, 1, 1_000, False, tenant)
+    time.sleep(30)
+    took = {}
+
+    def back_up(tenant):
+        asked = time.time()
+        status, answer = ask(port, "POST", f"/v1/tenants/{tenant}/backups", raw=True)[:2]
+        if status not in (200, 201):
+            print(f"backup of {tenant} answered {status}: {answer[:600]}", flush=True)
+            return
+        took[tenant] = (asked, time.time())
+    back_up("alone")
+    large = [threading.Thread(target=back_up, args=(tenant,)) for tenant in bigs]
+    for thread in large:
+        thread.start()
+    time.sleep(0.5)
+    back_up("small")
+    for thread in large:
+        thread.join()
+    if len(took) != 6:
+        raise SystemExit(f"backups made: {sorted(took)}")
+    secs = {tenant: round(ended - asked, 2) for tenant, (asked, ended) in took.items()}
+    still = [t for t in bigs if took[t][1] > took["small"][0]]
+    run.say("FIGURES", json.dumps({"image": image, "case": "queue", "small_alone_secs": secs["alone"],
+                                   "small_behind_four_secs": secs["small"], "large_secs": [secs[t] for t in bigs],
+                                   "large_under_way_when_small_asked": len(still)}))
+    if len(still) < 4:
+        raise SystemExit(f"only {len(still)} large backups under way")
+
+
 if __name__ == "__main__":
     try:
-        main(sys.argv[1], sys.argv[2:] == ["backlog"])
+        if sys.argv[2:] == ["queue"]:
+            queue(sys.argv[1])
+        else:
+            main(sys.argv[1], sys.argv[2:] == ["backlog"])
     finally:
         run.clean()
