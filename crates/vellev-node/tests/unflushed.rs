@@ -892,13 +892,47 @@ async fn a_write_already_taken_is_loaded_and_answered_under_a_smaller_bound() {
     let again = acme.write(batch.clone()).await.unwrap();
     assert_eq!(again.outcomes, taken.outcomes);
     assert_eq!(acme.read(State::unflushed), 100);
+    // Other rows: the same ones written again change nothing and hold nothing.
     let afresh = Batch {
         request: Some(RequestId::generate()),
-        ..batch
+        mutations: (100..200).map(note).collect(),
     };
     let refused = acme.write(afresh).await;
     assert!(
         matches!(refused, Err(NodeError::TooLarge { .. })),
         "{refused:?}"
     );
+}
+
+/// A row changed many times in one write is held once a change, at what it
+/// then is: not at all its sizes before added up.
+#[tokio::test]
+async fn many_changes_of_one_row_in_a_write_are_each_reckoned_once() {
+    let node = node_with(|_| {});
+    let acme = tenant(&node, "acme").await;
+    written(&acme, 0..1).await;
+    let patch = |n: usize| Mutation::Patch {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(0)),
+        properties: serde_json::json!({ "title": format!("{n:0>1000}") })
+            .as_object()
+            .unwrap()
+            .clone(),
+        vector: None,
+        only_if: None,
+        only_if_version: None,
+    };
+    let once = reckoned(&acme, &[patch(1)]);
+    let often: Vec<_> = (1..=100).map(patch).collect();
+    assert_eq!(reckoned(&acme, &often), 100 * once);
+}
+
+/// Rows written again as they are add nothing, and are not reckoned.
+#[tokio::test]
+async fn rows_written_again_as_they_are_are_reckoned_at_nothing() {
+    let node = node_with(|_| {});
+    let acme = tenant(&node, "acme").await;
+    written(&acme, 0..10).await;
+    let again: Vec<_> = (0..10).map(note).collect();
+    assert_eq!(reckoned(&acme, &again), 0);
 }
