@@ -3,6 +3,8 @@
 mod common;
 
 use common::*;
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use vellev_storage::backups::{
     Backup, Backups, Held, Owner, Retention, Tier, DELETED_AT_ONCE, RECORD_VERSION,
 };
@@ -2430,4 +2432,160 @@ async fn a_purge_deletes_what_its_cluster_shipped_of_the_tenant_and_nothing_else
         "only what this cluster shipped of this tenant went"
     );
     assert!(!backups.any_kept(&gone).await.unwrap());
+}
+
+/// Bytes handed out and not yet dropped, and the most there were at once.
+#[derive(Debug, Default)]
+struct Live {
+    now: AtomicUsize,
+    most: AtomicUsize,
+    largest_file: AtomicUsize,
+}
+
+/// A piece of a file, counted as held until the last of it is dropped.
+struct Piece(Vec<u8>, Arc<Live>);
+
+impl AsRef<[u8]> for Piece {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        self.1.now.fetch_sub(self.0.len(), Ordering::SeqCst);
+    }
+}
+
+impl Live {
+    fn handed(self: &Arc<Self>, bytes: &[u8]) -> Bytes {
+        let now = self.now.fetch_add(bytes.len(), Ordering::SeqCst) + bytes.len();
+        self.most.fetch_max(now, Ordering::SeqCst);
+        Bytes::from_owner(Piece(bytes.to_vec(), self.clone()))
+    }
+}
+
+/// How much of a file one part is, as [`Weighed`] gives it.
+const PIECE: usize = 64;
+
+/// A tenant's store that counts what is read of it and still held.
+#[derive(Debug)]
+struct Weighed {
+    inner: Arc<dyn Blobs>,
+    live: Arc<Live>,
+}
+
+#[async_trait]
+impl Blobs for Weighed {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        let file = self.inner.get(key).await?;
+        self.live
+            .largest_file
+            .fetch_max(file.len(), Ordering::SeqCst);
+        Ok(self.live.handed(&file))
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
+        let read = async move {
+            let file = self.inner.get(key).await?;
+            self.live
+                .largest_file
+                .fetch_max(file.len(), Ordering::SeqCst);
+            let pieces = (0..file.len()).step_by(PIECE).map(move |from| {
+                let to = file.len().min(from + PIECE);
+                Ok(self.live.handed(&file[from..to]))
+            });
+            Ok::<_, vellev_storage::StorageError>(stream::iter(pieces))
+        };
+        stream::once(read).try_flatten().boxed()
+    }
+}
+
+/// A backup store that keeps a copy of what it is given and drops what came,
+/// as one across a network does.
+#[derive(Debug)]
+struct Copying(Arc<dyn Blobs>);
+
+#[async_trait]
+impl Blobs for Copying {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.0.put(key, Bytes::copy_from_slice(&bytes)).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.0.delete(key).await
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        mut parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        let mut whole = Vec::new();
+        while let Some(part) = parts.try_next().await? {
+            whole.extend_from_slice(&part);
+        }
+        self.0.put(key, whole.into()).await
+    }
+}
+
+#[tokio::test]
+async fn a_backup_holds_a_part_of_each_file_it_copies_however_large_the_file() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    for round in 0..8 {
+        let changes = (1..=40)
+            .map(|object| upsert("notes", object, round))
+            .collect();
+        writer.commit(changes).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    let live = Arc::new(Live::default());
+    let primary: Arc<dyn Blobs> = Arc::new(Weighed {
+        inner: cluster.blobs.clone(),
+        live: live.clone(),
+    });
+    let store = memory();
+    let backups = Backups::new(Arc::new(Copying(store.clone())));
+    let copied = backups
+        .copy(
+            &primary,
+            cluster.coordinator.as_ref(),
+            &owner(&cluster).await,
+            std::slice::from_ref(&cluster.key),
+            &Claimed(true),
+        )
+        .await
+        .unwrap()
+        .expect("a partition that committed is backed up");
+    let backup = backups.complete(copied, &Claimed(true)).await.unwrap();
+
+    // Four files at once, a piece of each held and one more coming.
+    let bound = 4 * 2 * PIECE;
+    let largest = live.largest_file.load(Ordering::SeqCst);
+    let most = live.most.load(Ordering::SeqCst);
+    println!("held at most {most} bytes; largest file {largest}");
+    assert!(largest > bound, "a file larger than the bound: {largest}");
+    assert!(most <= bound, "held {most} bytes at once, over {bound}");
+
+    for file in backup.partitions[0].files.iter() {
+        let kept = format!("{}{file}", files(&owner(&cluster).await));
+        assert_eq!(
+            store.get(&kept).await.unwrap(),
+            cluster.blobs.get(file).await.unwrap(),
+            "{file} is copied byte for byte"
+        );
+    }
 }
