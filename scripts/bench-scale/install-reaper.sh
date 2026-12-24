@@ -36,7 +36,8 @@ header="@$dir/auth-header"
 
 # One blip must not leave a billing server with no timer: every call is tried
 # again, and a refusal below (other servers, protection, a write that fails, a
-# dearer server type) still arms the timer; it is recorded in $dir/refused,
+# dearer server type) still arms the timer (which deletes the server only if the
+# token can: the by-hand refusals below cannot); it is recorded in $dir/refused,
 # which armed.sh refuses to start on, and this script exits 1.
 pause="${RETRY_SECONDS:-5}"
 try() { # try CMD...: output on stdout, up to 6 attempts
@@ -146,7 +147,11 @@ UNIT
   systemctl daemon-reload
   systemctl enable --now bench-reaper.timer
 fi
-echo "install-reaper: server $id deletes itself at epoch $deadline (created $created, $hours h less 10 min)"
+if [ "$byhand" = 0 ]; then
+  echo "install-reaper: server ${id:-?} deletes itself at epoch $deadline (created $created, $hours h less 10 min)"
+else
+  echo "install-reaper: a timer is armed for epoch $deadline, but the delete is not proved to work: the server may never delete itself" >&2
+fi
 if [ "${#problems[@]}" != 0 ]; then
   printf 'install-reaper: %s\n' "${problems[@]}" >&2
   [ "$byhand" = 0 ] || echo "install-reaper: DELETE THIS SERVER BY HAND NOW: its own deletion cannot be relied on" >&2
