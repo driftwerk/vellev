@@ -13,7 +13,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - {name: head, ref: 37e030ddd9bee3d97df35aac952ff6dd13481894}
+          - {name: head, ref: 3621255ce83ee87387ee90e4d86a09b9d92ae8e1}
     steps:
       # A runner to itself: two builds in one job share /src/target, and the second
       # can come out as the first (DW-1094).
@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [long, burst]
+        run: [long, burst, worst]
     timeout-minutes: 300
     steps:
       - name: Room on the disk
@@ -68,6 +68,9 @@ jobs:
         run: |
           set -o pipefail
           measure/run.sh vellev:head burst 300 burst 2>&1 | tee measure/burst.out
+      - name: The largest write on a full node
+        if: matrix.run == 'worst'
+        run: measure/worst.sh vellev:head
       - uses: actions/upload-artifact@v4
         if: always()
         with:
