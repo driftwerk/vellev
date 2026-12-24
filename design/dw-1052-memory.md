@@ -1,5 +1,54 @@
 # DW-1052 design: what one tenant may hold, and what builds may take
-Draft 5. No product code. **Result: on 2 GiB, with writes of 30 MiB, the sum below leaves no useful tenant limit.** Code at `8c82fee1`. One run each (51670572868, 2 GiB, one sender, vectors to be made): a direction, not a limit's exact size.
+Draft 6. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`), else marked. All MiB.
+
+## Where it stands
+- **Today's code is killed:** 18 of 18 runs at 2 GiB (40 to 146 s), **5 of 6 at 4 GiB** (150 to 283 s). No acknowledged row missing in any. **4 GiB alone is no fix.**
+- **Recovery alone can kill it:** 4 of 18 at 2 GiB were killed again 13 to 16 s after the restart, with no burst running: loading the published index, replaying the log, then flushing. None of the 5 at 4 GiB. A fix has to bound recovery as well as writes.
+- **On 2 GiB the limits below do not hold 15 or 30 MiB writes**, and hold 8 MiB writes only with three changes, together: **freed pages handed back** (a short decay), **merges capped**, and the **write line moved** (all below).
+
+## The sum
+`hard line − everything that can be taken at once − allocator = what all tenants may hold`
+
+| Term | 2 GiB, 8 | 2 GiB, 15 | 2 GiB, 30 | 4 GiB, 8 | 4 GiB, 15 | 4 GiB, 30 |
+|---|---|---|---|---|---|---|
+| hard line (85%) | 1,741 | 1,741 | 1,741 | 3,482 | 3,482 | 3,482 |
+| baseline (vectors over HTTP; a local model is **not** in it) | 30 | 30 | 30 | 30 | 30 | 30 |
+| one flush, its gauge | 282 | 347 | 347 | 433 | 560 (est.) | 690 |
+| second live index | 83 | 83 | 167 | 167 | 167 | 167 |
+| merge reservation (assumed cap), with what it replaced | 550 | 550 | 550 | 550 | 550 | 550 |
+| one write's copies, counted | 123 | 243 | 483 | 123 | 243 | 483 |
+| distinct texts' vectors (est.: the test had 500 texts) | 47 | 95 | 180 | 47 | 95 | 180 |
+| the log's second encode buffer (not counted; est.) | 52 | 104 | 208 | 52 | 104 | 208 |
+| writes waiting for vectors, counted | 63 | 126 | 253 | 63 | 126 | 253 |
+| fragmentation + metadata | 220 | 220 | 220 | 230 | 230 | 230 |
+| **left for tenants** | **291** | **−57** | **−697** | **1,787** | **1,377** | **691** |
+| left if writes are still refused at 75% | 86 | −262 | −902 | 1,377 | 967 | 281 |
+
+Column heads are node memory and largest write. A row of the test's shape costs about 3 KiB held, so 291 is about 100,000 rows. Columns headed 4 GiB are a sum, **not tested**: no limit exists yet.
+
+How far to trust it:
+- "Counted" copies are the request, the vectors made, the log's rows and the log file: each counted until the commit ends, even if freed sooner, and each the largest in its 100 ms. An upper figure for those four.
+- The second encode buffer: the log is encoded into one buffer and then copied into the file's (`format.rs:415-450`). Short-lived buffers up to 256 MiB were seen in the earlier heap dumps; not attributed.
+- With vectors supplied, the copies are far smaller (rows and file about 15 at 8 MiB, 52 at 30). The table is the case with vectors made.
+- **One write at a time.** Several tenants commit at once, each with its own copies; admission has to count every one.
+- Not in it: the curve pass, the cleaner, answers; a flush's replaced state (the freeing gauge reached 296 at 2 GiB and 543 at 4).
+- **Freed pages** are taken as handed back. Kept as now they add 300 to 525 (up to 800, earlier runs).
+- **Merge cap:** uncapped, merges reckoned 354 to 618 at 2 GiB and 704 to 1,404 at 4, and twice that is reserved. A 550 reservation is a reckoned peak of 275 (`partition.rs:4397`), about 137,000 rows: **clustered search (200,000 rows) ends** for rows like these, at either size.
+- Per-build peaks: not measured.
+
+## The write line
+Today, past 75% of memory (1,536 on 2 GiB; `memory.rs:56`) writes are refused when there is enough to flush, and always to a tenant with nothing held or a stuck one (`unflushed.rs:396-415`). The sum runs to the hard line. **Proposed: move that refusal up to the hard line, not remove it.** Below it, what protects the node is the reservation (a computed figure); at it, writes are refused and a merge is stopped. **That is less margin:** if the computed figure is wrong, 205 MiB of measured slack is gone. A change of behaviour.
+
+## Large writes: ways to make them fit
+| Way | Gain at 2 GiB, 30 MiB writes | Cost | What a caller sees |
+|---|---|---|---|
+| **A. Hold fewer copies:** drop the request before encoding (#338 does), move vectors into the rows, encode once, move rows into memory instead of copying | up to about 420 (est.), leaving the rows and one file. Still −276 | code in the commit path | nothing |
+| **B. Smaller largest write on small nodes** (`VELLEV_MAX_BODY_BYTES`) | 8 MiB leaves 291 | none to build | a 413: "this node takes writes of at most 8 MiB; send your rows in smaller requests" |
+| **C. Work a large write in pieces** | potentially that of B (est.) | large: a request is one log and all or nothing; pieces need several files under one commit, a format change. As separate commits they would show a half-done write | nothing, if it stays all or nothing |
+| **D. Refuse early** what cannot fit, from its size | none by itself; it is what makes B, or a limit, answer cleanly | small | retryable 429 if it does not fit now; 413 if it never would on this node |
+| **E. Smaller unflushed bound or merge cap** on small nodes | not measured; one 30 MiB write already exceeds a 128 bound | more segments, slower search | nothing |
+
+**I would choose B with D first** (8 MiB on 2 GiB, the node saying so), **then A** for margin and for 15 MiB (with A, 2 GiB: 8 → about 400, 15 → about 160, 30 → still negative; est.). B is no fix by itself: today's code was killed with 8 MiB writes. None of A to D bounds recovery: that takes the tenant limit, admission of replayed rows, and freed pages handed back.
 
 ## What was held at the last count before each kill
 | | 8 MiB bodies | 30 MiB bodies |
@@ -23,41 +72,7 @@ Draft 5. No product code. **Result: on 2 GiB, with writes of 30 MiB, the sum bel
 The line refuses new writes and stops one merge. It does not stop what was accepted: its flush, its indexing, its publishing. It acts when the room is already gone. So the limits below are taken **before** work is accepted, from figures the node computes, with the line left as the backstop.
 
 ## 1. A busy tenant whose published index keeps growing
-**Proposed: refuse its writes at a stated size** of the tenant's resident figure (published + unflushed; bytes, not rows, so it holds for any shape). On 2 GiB there is a limit worth stating only with a smaller largest write: **about 300 MiB (roughly 100,000 rows of this shape), for all tenants on the node together, at 8 MiB writes.** Drafts 3 and 4 said 600 MiB; that sum left out what is below. The answer is final, not to be retried (proposed 507 `tenant_full`): "tenant X holds as much as this node has memory for; delete rows (the room comes back once they are cleared out), or use a node with more memory". Deletes and reads go on; deletes have a small reserve of their own for their tombstones and flush. **It changes behaviour and needs a yes** (choices at the end).
-
-### The sum (MiB), freed pages handed back at once
-`hard line − what one write, one flush and one merge need − allocator overhead = tenants`
-
-| | largest write 30 MiB | largest write 8 MiB |
-|---|---|---|
-| hard line | 1,741 | 1,741 |
-| baseline (the runs embedded over HTTP; **a local model is not in this**) | 30 | 30 |
-| one flush at its peak (gauge: 348) | 350 | 350 |
-| second live index, for rows arriving during the flush (`state.rs:4127`) | 55 | 55 |
-| merge **reservation**, and what it replaced until freed | 550 | 550 |
-| a committing write's own copies | 360 | 100 |
-| writes waiting for their vectors (half the unflushed limit, and one that may pass it) | 160 | 136 |
-| fragmentation + metadata (worst seen 138 + 82) | 220 | 220 |
-| **left for tenants** | **16** | **300** |
-
-With freed pages kept as the allocator is set now (300 to 525 more, up to 800), **nothing is left in either column.**
-
-What the figures rest on:
-- **A write's copies** (`partition.rs:2497-2638`: vectors made, the log's rows, the encoded file, then the rows in memory; only the last is reserved). The stored heap dumps show one extra set of vectors beside the rows in memory, **up to 181 MiB** at 30 MiB writes and 53 at 8, gone by the kill. They also show short-lived buffers of up to 256 MiB that I have not attributed. 360 is the channel's estimate (two vector copies); 100 is mine. Dumps come every 128 MiB allocated and can miss a peak.
-- **Waiting writes** hold their bodies, not vectors, so 160 is an upper figure. Under admission they could be let in only from free room, which would return most of it; unproven.
-- **Second live index:** estimated from the unflushed bound and the live index's real size.
-- **Replaced rows and segments** leave the tenant figure at commit for `tenants_freeing_bytes`. A merge's are charged to the merge allowance (`state.rs:1887`), a flush's are not: both must stay in the sum until freed.
-- **Not counted at all:** the pass that makes missing curves, the cleaner, answers.
-
-The two changes the table assumes:
-- **Freed pages handed back** (a short decay on a small node; decay 0 left none). CPU cost unmeasured.
-- **Merges capped** at a 550 reservation: a reckoned peak of 275, as `partition.rs:4397` reserves twice (`VELLEV_MERGE_BUILD_BYTES`). The largest reckoned peaks seen were 548 and 704. **A 275 cap ends clustering on 2 GiB for rows like these** (rows with little text and small vectors might still reach it): it is about 137,000 rows, and clustering needs segments of 200,000 (`state.rs:49`).
-
-**The sum runs to the hard line, so the write line has to go.** Today, past 1,536 MiB of measured memory (`memory.rs:56`), writes are refused when there is enough to flush, and always to a tenant with nothing held or a stuck one (`unflushed.rs:396-415`), which would turn away loads the sum admits. Proposed: with the budget in place, drop that refusal and keep the hard line. **A change of behaviour, and less margin.** If the write line stays, the sum ends at 1,536: **95 MiB at 8 MiB writes, nothing at 30.**
-
-The tenant figure must also count the first live index at its real size, about 900 bytes a row more than today.
-
-A smaller unflushed bound on a small node would shrink the flush, the second index and the waiting rows (at half, perhaps 250 more); not measured, and it makes more segments.
+**Proposed: refuse its writes at a stated size** of the tenant's resident figure (published + unflushed; bytes, not rows). The answer is final, not to be retried (proposed 507 `tenant_full`): "tenant X holds as much as this node has memory for; delete rows (the room comes back once they are cleared out), or use a node with more memory". Deletes and reads go on; deletes have a small reserve for their tombstones and flush. The size is the sum's last line at most. **It changes behaviour and needs a yes.** The tenant figure must count the first live index at its real size, about 900 bytes a row more than today.
 
 **Tenant and node are two checks.** The stated size is per tenant and can be no more than the node's room; past it the answer is the final 507 above. A tenant under it can be refused because **others** fill the node: idle ones are let go first; while something can still be let go or flushed, a retryable 429 ("this node is out of memory for writes; try again"); when the room is all published data of busy tenants, a final 507 saying the **node** is full, not "delete your rows".
 
@@ -107,34 +122,26 @@ The same rows are held live and again in the build until published, so a smaller
 ## Must also be covered before building
 Backups (DW-1123's limit, **not yet read**) and request bodies. #334 (keep a busy tenant at the line) is unaffected.
 
-## To measure before the sizes are set
-Three runs of each case, with supplied vectors and 15 MiB bodies; longer and shorter text; each build's reservation against what it took; the tenant figure and a replay's reservation against the heap (both may be low); rows under the merge cap; the cost of a short decay; the line sampled every 100 ms. First: name the short-lived buffers and vector copies in the dumps already stored (no node run). A measuring plan goes to Desk before any run.
+## What stage 2 measures, to choose
+- With distinct texts: kills and copies with merges capped, with a short decay, and with the write line moved to the hard line (the case for what protects 1,536 to 1,741).
+- Between A and B: the second encode buffer counted, each copy counted until it is really freed, and the largest total held at once. Counters only, in the same jobs.
+- Supplied vectors of 1,536 numbers and 940-byte text (is the second kill about row size?).
+- Recovery: the same state restarted 5 times with no sender.
+- The production-sized load, for the decay's CPU cost.
+- Not in stage 2: longer and shorter text.
 
 ## Proof
-Every burst case, one sender then several, at least 5 minutes: never killed, no acknowledged row missing, every refusal one of those above; a restart in the middle of one; delete 30% at the limit and write again. One tenant at full speed reaches its limit within a minute or two: "writes still going through" cannot hold for it at 2 GiB.
+Every burst case, one sender then several, at least 5 minutes: never killed, no acknowledged row missing, every refusal one of those above; **after a kill the node comes back and stays up in the same memory**; a restart in the middle of a burst; delete 30% at the limit and write again. One tenant at full speed reaches its limit within a minute or two: "writes still going through" cannot hold for it at 2 GiB.
 
 ## The choice, for Kingsley
-One sender can write faster than a 2 GiB node can hold, and then the node is killed. Something has to give.
+One sender can write faster than a node can hold, and then it is killed, at 2 GiB and at 4. Something has to give.
 
-**(a) Refuse writes at a stated size.** Nothing acknowledged is lost; reads and deletes work; past the size a customer is told to delete rows or move to a bigger node. **On 2 GiB it needs (d):** with 30 MiB writes there is no useful size. With (d), and the write line dropped, it is about 300 MiB for the whole node, roughly 100,000 rows of the test's kind (about 940 bytes of text and a 1,536-number vector each). **Its price:** capped merges, which end clustered vector search on 2 GiB (searches over a large collection stay exhaustive, so they get slower as it grows; how much is not measured); freed memory handed back at once, at a CPU cost not yet measured; several busy tenants can leave another unable to open. Whether the node then stays up is what the burst test has to show.
+**(a) Refuse writes at a stated size.** Nothing acknowledged is lost; reads and deletes work; past the size a customer is told to delete rows or move to a bigger node. **On 2 GiB it needs (d) and all three changes:** freed pages handed back (CPU cost not measured), merges capped, the write line moved to the hard line (less margin). Then about 290 MiB for the whole node, roughly 100,000 rows of the test's kind. With the write line left where it is, about 86: **then a 2 GiB node cannot take this load.** Capped merges end clustered vector search (searches over a large collection stay exhaustive and slow as it grows; how much is not measured). Several busy tenants can leave another unable to open.
 
-**(b) A bigger node.** Very rough, **not measured**: the 30 MiB-write sum taken from each size's hard line, with the unflushed bound held at 256 MiB (`VELLEV_UNFLUSHED_MB`; left alone it is an eighth of memory, and the figures would be lower) and merges held at 550.
+**(b) A bigger node, with (a).** 4 GiB **alone is no fix** (5 of 6 died). With (a) and the changes, the sum gives about 690 MiB at 30 MiB writes (about 230,000 rows) to 1,790 at 8 MiB (about 600,000). Untested; 8 and 16 GiB not worked out here.
 
-| Node memory | Held by all tenants | Rows of this kind |
-|---|---|---|
-| 2 GiB | none useful | |
-| 4 GiB | about 1.7 GiB | 600,000 |
-| 8 GiB | about 5.1 GiB | 1,800,000 |
-| 16 GiB | about 11.9 GiB | 4,200,000 |
+**(c) Keep the published search index on disk.** The text index is about two thirds of what a row costs, so a node might hold two to three times the rows (estimate). Much the largest job: a new on-disk format and new search, merge and load paths, with old data to carry across. It moves the limit and does not remove it.
 
-It also holds fragmentation and metadata at the 220 MiB seen on 2 GiB; they will likely grow with what is held, so the larger rows are optimistic.
+**(d) A smaller largest write on a small node:** 8 MiB instead of 32 on 2 GiB. A client sending more is told to send smaller requests; nothing is lost, but clients that send large batches must change.
 
-With merges held at 550, **clustered search stays off at every size**. Bringing it back needs a reservation of roughly 800 MiB or more (an estimate), about 250 MiB off each row of the table.
-
-This is not instead of (a): without a limit a bigger node is killed too, only later.
-
-**(d) A smaller largest write on a small node.** 8 MiB instead of 32 on 2 GiB (`VELLEV_MAX_BODY_BYTES` exists). A client sending more gets a 413 that must say: "this node takes writes of at most 8 MiB; send your rows in smaller requests". Nothing is lost, but clients that send large batches must change. **It is no fix by itself:** one sender still killed today's code at 8 MiB.
-
-**(c) Keep the published search index on disk, not in memory.** The text index is about two thirds of what a row costs, so a node might hold two to three times the rows. Much the largest job: a new on-disk format for the text index, and new search, merge and load paths over it, with old data to carry across. It moves the limit and does not remove it, so (a) is still needed.
-
-**Recommended: (a) with (d) if 2 GiB nodes must be offered, holding about 100,000 rows; otherwise say that this load needs 4 GiB or more, with (a) there. (c) only if rows per node matters enough.**
+**Recommended: 4 GiB as the smallest node for large writes, with (a). Offer 2 GiB only with (a) and (d), holding about 100,000 rows, and only if the burst test then passes. (c) only if rows per node matters enough.**
