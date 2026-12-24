@@ -67,6 +67,13 @@ env:
   POSTGRES_IMAGE: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
   FIXTURE: fixture-bench-wiki1m-bge-base-v1
 
+# A pull request's older runs are cancelled when a newer head is pushed; a run
+# started by hand, by the schedule or on main is never cancelled (its group is
+# its own run id).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # The harness end to end on a synthetic 5,000-row fixture made on the
   # runner: that it brings both engines up, loads, settles, measures and
