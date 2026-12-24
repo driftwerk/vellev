@@ -2,7 +2,7 @@
 name: DW-1052 cost
 on:
   push:
-    branches: [dw-1052-cost2]
+    branches: [dw-1052-cost3]
 permissions:
   contents: read
 env:
