@@ -123,6 +123,23 @@ class ScaleTest(unittest.TestCase):
                          (self.src / "text" / "queries.jsonl").read_text())
         self.assertTrue((self.dst / "vectors" / "queries" / "00000.f32").exists())
 
+    def test_a_source_row_count_takes_the_first_rows_only_cutting_a_shard(self):
+        # 25 of 30: shard 0 whole (20), shard 1 cut to 5.
+        scale.main(self.src, self.dst, copies=2, noise=0.3, seed=5, rows=25)
+        got = passages(self.dst)
+        self.assertEqual([r["id"] for r in got], list(range(50)))
+        self.assertEqual(passages(self.dst)[:25], passages(self.src)[:25])
+        self.assertEqual(len(vectors(self.dst)), 50)
+        self.assertTrue(np.array_equal(vectors(self.dst)[:25], self.v[:25]))
+        # Copy 1's row 0 is near the source's row 0, not row 25.
+        self.assertGreater(float(vectors(self.dst)[25] @ self.v[0]), 0.9)
+        said = json.loads((self.dst / "scale.json").read_text())
+        self.assertEqual((said["source_rows"], said["rows"]), (25, 50))
+
+    def test_more_rows_than_the_source_has_is_refused(self):
+        with self.assertRaises(ValueError):
+            scale.main(self.src, self.dst, copies=2, noise=0.3, seed=5, rows=31)
+
     def test_noise_must_be_positive_and_copies_at_least_one(self):
         with self.assertRaises(ValueError):
             scale.main(self.src, self.dst, copies=0, noise=0.3, seed=5)

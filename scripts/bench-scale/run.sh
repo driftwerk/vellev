@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# DW-638: one engine, alone, on a server of the size it is given, at a scale
+# made from the 1M fixture. Never on a production server and never with a
+# production login. Environment:
+#
+#   ENGINE      vellev or weaviate: one, never both
+#   SOURCE      the unpacked 1M fixture (text/, vectors/, truth/)
+#   ROWS        rows of it to use as the source
+#   COPIES      copies of it (1 is the source and its published truth)
+#   WORK        where the scaled fixture, the engine's data and the results go
+#   COMMIT      the full hash this checkout must be at
+#   IMAGE_TAR   (vellev) the image scale.yml's "Vellev image" job built, zstd-compressed docker save
+#   BUILT_SHA256 (vellev) the sha256 that job recorded for /usr/local/bin/vellev
+#   SERVER_CPUS, SERVER_MEMORY_MB   the server's size; its own by default
+#   DRY_RUN=1   print the plan, run nothing
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../.." && pwd)"
+
+: "${ENGINE:?ENGINE}" "${SOURCE:?SOURCE}" "${ROWS:?ROWS}" "${COPIES:?COPIES}" "${WORK:?WORK}" "${COMMIT:?COMMIT}"
+case "$ENGINE" in
+  vellev | weaviate) ;;
+  *) echo "run.sh: ENGINE is vellev or weaviate, one at a time, not '$ENGINE'" >&2; exit 2 ;;
+esac
+if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "run.sh: COMMIT must be a full hash" >&2
+  exit 2
+fi
+if [ "$ENGINE" = vellev ]; then
+  : "${IMAGE_TAR:?IMAGE_TAR}" "${BUILT_SHA256:?BUILT_SHA256}"
+fi
+
+cpus="${SERVER_CPUS:-$(nproc)}"
+mem="${SERVER_MEMORY_MB:-$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)}"
+read -r w_cpuset w_cpus w_memory w_client <<< "$("$here/sizes.sh" "$cpus" "$mem")"
+engine_cpuset="${w_cpuset#*=}" engine_cpus="${w_cpus#*=}" memory_mb="${w_memory#*=}" client_cpuset="${w_client#*=}"
+
+weaviate="$(sed -n 's/^  WEAVIATE_IMAGE: //p' "$root/.github/workflows/scale.yml")"
+postgres="$(sed -n 's/^  POSTGRES_IMAGE: //p' "$root/.github/workflows/scale.yml")"
+
+run() {
+  if [ "${DRY_RUN:-}" = 1 ]; then
+    echo "+ $*"
+  else
+    echo "+ $*" >&2
+    "$@"
+  fi
+}
+# A command line with a pipe or a test in it, as one string.
+sh() {
+  if [ "${DRY_RUN:-}" = 1 ]; then
+    echo "+ $1"
+  else
+    echo "+ $1" >&2
+    bash -c "$1"
+  fi
+}
+
+# The program under test is the commit asked for.
+sh "test \"\$(git -C $root rev-parse HEAD)\" = $COMMIT   # git rev-parse HEAD"
+if [ "$ENGINE" = vellev ]; then
+  sh "zstd -dc $IMAGE_TAR | docker load"
+  sh "test \"\$(docker run --rm --entrypoint sha256sum vellev:bench /usr/local/bin/vellev | cut -d' ' -f1)\" = $BUILT_SHA256   # sha256sum"
+fi
+run cargo build --release --locked -p vellev-bench --manifest-path "$root/Cargo.toml"
+
+fixture="$SOURCE"
+truth="$SOURCE/truth/truth.jsonl"
+total="$ROWS"
+if [ "$COPIES" != 1 ]; then
+  run python3 "$root/scripts/bench-fixture/scale.py" "$SOURCE" "$WORK/scaled" --copies "$COPIES" --rows "$ROWS"
+  run python3 "$root/scripts/bench-fixture/truth.py" "$WORK/scaled/text" "$WORK/scaled/vectors" "$WORK/scaled/truth"
+  fixture="$WORK/scaled"
+  truth="$WORK/scaled/truth/truth.jsonl"
+  total=$(( ROWS * COPIES ))
+fi
+
+sh "taskset -c $client_cpuset $root/target/release/vellev-bench --fixture $fixture --truth $truth --rows $total \
+  --out $WORK/results --data $WORK/engines --vellev-image vellev:bench --weaviate-image $weaviate --postgres-image $postgres \
+  --cpuset $engine_cpuset --cpus $engine_cpus --memory-mb $memory_mb \
+  --only $ENGINE --matched-only --disk-report --limits 10 2>&1 | tee $WORK/run.log"

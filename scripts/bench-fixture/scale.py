@@ -1,10 +1,10 @@
 """A larger fixture made from the real one (DW-638), for a run at a size the
 published fixture does not reach:
 
-    python3 scale.py SRC DST --copies 10 [--noise 0.3] [--seed 20261224]
+    python3 scale.py SRC DST --copies 10 [--rows N] [--noise 0.3] [--seed 20261224]
 
-SRC is the unpacked fixture (text/, vectors/), DST what it writes, laid out
-the same, so that truth.py and the benchmark read it as they read SRC.
+SRC is the unpacked fixture (text/, vectors/), of which the first N rows (all
+its vectors by default) are used; DST is what it writes, laid out the same, so that truth.py and the benchmark read it as they read SRC.
 
 Copy 0 is SRC exactly. Copy k adds to each vector a gaussian vector of norm
 `noise` (drawn from a generator seeded by seed, k and the shard) and
@@ -47,15 +47,18 @@ def noised(vectors, noise, rng):
     return out.astype("<f4")
 
 
-def main(src, dst, copies, noise, seed):
+def main(src, dst, copies, noise, seed, rows=None):
     if copies < 1:
         raise ValueError("copies must be at least 1")
     if not noise > 0:
         raise ValueError("noise must be above 0")
     src, dst = Path(src), Path(dst)
     shards = sorted((src / "vectors" / "passages").glob("*.f32"))
-    sizes = [os.path.getsize(s) // (4 * DIMENSIONS) for s in shards]
-    rows = sum(sizes)
+    have = sum(os.path.getsize(s) // (4 * DIMENSIONS) for s in shards)
+    if rows is None:
+        rows = have
+    if not 1 <= rows <= have:
+        raise ValueError(f"{rows} rows asked of a source with {have}")
     (dst / "text").mkdir(parents=True, exist_ok=True)
     (dst / "vectors" / "passages").mkdir(parents=True, exist_ok=True)
     written = []
@@ -64,6 +67,8 @@ def main(src, dst, copies, noise, seed):
         for k in range(copies):
             with open(src / "text" / "passages.jsonl") as f:
                 for n, line in enumerate(f):
+                    if n == rows:
+                        break
                     row = json.loads(line)
                     if row["id"] != n:
                         raise ValueError(f"source row {n} has id {row['id']}")
@@ -74,12 +79,20 @@ def main(src, dst, copies, noise, seed):
                     out.write(json.dumps(row) + "\n")
     written.append(dst / "text" / "passages.jsonl")
 
+    # Shards up to the one holding row `rows`, the last cut to fit.
+    used, left = [], rows
+    for shard in shards:
+        if left <= 0:
+            break
+        take = min(left, os.path.getsize(shard) // (4 * DIMENSIONS))
+        used.append((shard, take))
+        left -= take
     for k in range(copies):
-        for s, shard in enumerate(shards):
-            v = np.fromfile(shard, dtype="<f4").reshape(-1, DIMENSIONS)
+        for s, (shard, take) in enumerate(used):
+            v = np.fromfile(shard, dtype="<f4", count=take * DIMENSIONS).reshape(-1, DIMENSIONS)
             if k:
                 v = noised(v, noise, np.random.default_rng([seed, k, s]))
-            path = dst / "vectors" / "passages" / f"{k * len(shards) + s:05}.f32"
+            path = dst / "vectors" / "passages" / f"{k * len(used) + s:05}.f32"
             v.tofile(path)
             written.append(path)
 
@@ -110,7 +123,8 @@ if __name__ == "__main__":
     parser.add_argument("src")
     parser.add_argument("dst")
     parser.add_argument("--copies", type=int, required=True)
+    parser.add_argument("--rows", type=int, default=None)
     parser.add_argument("--noise", type=float, default=0.3)
     parser.add_argument("--seed", type=int, default=20261224)
     args = parser.parse_args()
-    main(args.src, args.dst, args.copies, args.noise, args.seed)
+    main(args.src, args.dst, args.copies, args.noise, args.seed, args.rows)

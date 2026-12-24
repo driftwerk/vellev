@@ -106,6 +106,33 @@ jobs:
           # The gate is not held on synthetic data: only a run that did not
           # finish fails here.
           test -f "$RUNNER_TEMP/results/results.json"
+      # --matched-only and --disk-report end to end on the same fixture,
+      # small (DW-638): fewer points are timed than a full run times, every
+      # directory of the engine is reported, and nothing is lost from the
+      # matched table. Its numbers say nothing.
+      - name: Matched-only and disk report on synthetic data
+        run: |
+          set -o pipefail
+          taskset -c 3 target/release/vellev-bench \
+            --fixture "$RUNNER_TEMP/fixture" --truth "$RUNNER_TEMP/fixture/truth/truth.jsonl" \
+            --rows 5000 --out "$RUNNER_TEMP/results-matched" --data "$RUNNER_TEMP/engines-matched" \
+            --vellev-image vellev:bench --weaviate-image "$WEAVIATE_IMAGE" --postgres-image "$POSTGRES_IMAGE" \
+            --reps 1 --only vellev --matched-only --disk-report --limits 10 2>&1 | tail -30
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "results-matched", "results.json")))
+          vellev = d["engine"]
+          disk = vellev["phases"]["disk"]
+          for when in ("after_settle", "after_measure"):
+              for name in ("store", "cache", "postgres"):
+                  one = disk[when][name]
+                  assert one.get("du_bytes", 0) > 0, (when, name, one)
+          timed = [p for p in vellev["points"]]
+          # 4 cases x (default + at most 2 knobs) at limit 10.
+          assert 4 <= len(timed) <= 12, len(timed)
+          assert all(p["limit"] == 10 for p in timed)
+          print(len(timed), "points timed")
+          PY
       # F5's recheck end to end on the same fixture, small: that vellev
       # alone runs the idle phase and the two with writers, that the node
       # embeds what they write (a run whose writers wrote nothing fails),
