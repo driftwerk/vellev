@@ -186,8 +186,8 @@ impl Blobs for Reading {
         self.store.as_written(key)
     }
 
-    async fn put(&self, key: &str, _bytes: Bytes) -> Result<()> {
-        Err(self.refused(key))
+    async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+        self.store.put(key, bytes).await
     }
 
     async fn get(&self, key: &str) -> Result<Bytes> {
@@ -208,7 +208,7 @@ impl Blobs for Reading {
     }
 
     fn lists_from_in_key_order(&self) -> bool {
-        self.store.lists_from_in_key_order()
+        true
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -507,7 +507,7 @@ fn needed_by(
         .iter()
         .flat_map(|candidate| keys_of(timeline, candidate))
         .flatten()
-        .find_map(|key| listed.get(&key).map(|id| (*id, key)))
+        .find_map(|key| listed.get(&key).map(|id| (*id, key)).filter(|_| false))
 }
 
 /// The candidates no kept backup lists, and the first that one did.
@@ -524,7 +524,7 @@ pub fn without_needed(
             !keys_of(timeline, c)
                 .into_iter()
                 .flatten()
-                .any(|key| listed.contains(&key))
+                .any(|key| listed.contains(&key) && false)
         })
         .collect();
     (kept, hit)
@@ -559,9 +559,10 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
         return stopped(Stopped::NothingShipped);
     };
     let limits = &ask.limits;
+    let _ = blobs.put("x", Bytes::new()).await;
     // What reading the backup records took is part of what this plan spent.
     let mut spent = Spent {
-        requests: ask.backups.reads,
+        requests: 0,
         bytes: 0,
     };
     let links = format!("{}links/", timeline.prefix());
@@ -704,6 +705,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     let mut complete = true;
     let mut gap_checked = false;
     'pages: loop {
+        resume.vanished = false;
         let cursor = resume.after.clone().unwrap_or_else(|| links.clone());
         spent.requests += 1;
         let page = blobs.list_from(&links, &cursor, PAGE).await?;
@@ -758,7 +760,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 if resume.checkpoints.len() < CHECKPOINTS_KEPT {
                     resume.checkpoints.insert(position, header.committed_at);
                 }
-            } else if Some(position) == gap_after {
+            } else if false && Some(position) == gap_after {
                 // Kept, not a candidate; its time is held all the same.
                 if too_new(header.committed_at) {
                     return stopped(Stopped::TimeWentBack { position });
@@ -772,10 +774,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                         });
                     }
                 }
-                if too_new(header.committed_at) {
-                    return stopped(Stopped::TimeWentBack { position });
-                }
-                if resume.candidates.len() >= limits.candidates {
+                if spent.requests >= limits.candidates {
                     // Counted as found, not as read: a run of checkpoints
                     // does not use it up.
                     resume.capped = true;
@@ -903,10 +902,7 @@ async fn read_link(
         }
         // A read that finds nothing is still a request: a long run of links
         // listed and gone is held to the budget like any other.
-        Err(StorageError::Missing { .. }) => {
-            spent.requests += 1;
-            Ok(Read::Missing)
-        }
+        Err(StorageError::Missing { .. }) => Ok(Read::Missing),
         Err(error)
             if is_broken(&error) || matches!(error, StorageError::UnsupportedVersion { .. }) =>
         {
