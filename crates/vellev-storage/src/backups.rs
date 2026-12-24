@@ -451,7 +451,6 @@ impl Backups {
                 .await
             {
                 Err(StorageError::Missing { key }) if attempt < ATTEMPTS => {
-                    // Either store's answer: see `copy_file` for which.
                     tracing::info!(tenant = %owner.tenant, key, "a file was not found while backing up; starting again");
                     attempt += 1;
                 }
@@ -629,14 +628,25 @@ impl Backups {
                 }
             }
         });
-        let copies = stream::iter(copies).buffer_unordered(AT_ONCE);
-        let left_out: Vec<Option<String>> = match every {
-            true => {
-                let copied: Vec<Result<_>> = copies.collect().await;
-                copied.into_iter().collect::<Result<_>>()?
+        let mut copies = stream::iter(copies).buffer_unordered(AT_ONCE);
+        let mut left_out = Vec::new();
+        let mut failed = None;
+        while let Some(copied) = copies.next().await {
+            match copied {
+                Ok(copied) => left_out.push(copied),
+                // With the claim lost nothing more may be written.
+                Err(error) if !every || matches!(error, StorageError::Unheld(_)) => {
+                    return Err(error)
+                }
+                Err(error) => {
+                    tracing::warn!(tenant = %backup.tenant, %error, "a file could not be put back");
+                    failed.get_or_insert(error);
+                }
             }
-            false => copies.try_collect().await?,
-        };
+        }
+        if let Some(error) = failed {
+            return Err(error);
+        }
         Ok(left_out.into_iter().flatten().collect())
     }
 
@@ -672,10 +682,6 @@ impl Backups {
         let parts = checked(primary.parts(kept), kept, whole, &unread);
         match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
             Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),
-            Err(error @ StorageError::Missing { .. }) => {
-                tracing::warn!(key = copied, %error, "the backup store answered not found to a write");
-                Err(error)
-            }
             put => put.map(|()| true),
         }
     }

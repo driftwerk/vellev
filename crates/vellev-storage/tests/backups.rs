@@ -3510,8 +3510,8 @@ async fn a_mend_puts_back_the_files_it_can_beside_a_damaged_one() {
     }
 }
 
-/// A tenant's store in which the file under `key` goes once its first piece
-/// has been read.
+/// A tenant's store in which the file under `key` goes once two pieces of it
+/// have been read: more than a part, so that its upload has begun.
 #[derive(Debug)]
 struct Vanishing {
     inner: Arc<dyn Blobs>,
@@ -3537,7 +3537,7 @@ impl Blobs for Vanishing {
             let file = self.inner.get(key).await?;
             let goes = key == self.key;
             let pieces = (0..file.len()).step_by(PIECE).map(move |from| {
-                if goes && from > 0 {
+                if goes && from > PIECE {
                     let key = key.to_string();
                     return Err(StorageError::Missing { key });
                 }
@@ -3596,7 +3596,7 @@ async fn a_large_file_gone_half_way_is_lacking_only_if_the_tenants_store_says_so
         .iter()
         .find(|file| file.ends_with(".segment"))
         .expect("a segment");
-    assert!(cluster.blobs.get(file).await.unwrap().len() > PIECE);
+    assert!(cluster.blobs.get(file).await.unwrap().len() > 2 * PIECE);
     let kept = format!("{}{file}", files(&owner(&cluster).await));
     store.delete(&kept).await.unwrap();
 
@@ -3660,4 +3660,55 @@ async fn two_lean_copies_are_made_one_after_the_other() {
     let turns = written.windows(2).filter(|two| two[0] != two[1]).count();
     assert!(written.len() > 8, "files enough to take turns: {written:?}");
     assert_eq!(turns, 1, "{written:?}");
+}
+
+/// A tenant's store that counts the files read from it in parts.
+#[derive(Debug)]
+struct Opened(Arc<dyn Blobs>, AtomicUsize);
+
+#[async_trait]
+impl Blobs for Opened {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.0.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.0.delete(key).await
+    }
+    fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.parts(key)
+    }
+}
+
+#[tokio::test]
+async fn a_mend_whose_claim_is_lost_reads_no_further_files() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    for round in 0..12 {
+        let change = upsert("notes", 1, round);
+        writer.commit(vec![change]).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    let store = memory();
+    let backup = take(&Backups::new(store.clone()), &cluster).await;
+    let under = files(&owner(&cluster).await);
+    for file in &backup.partitions[0].files {
+        store.delete(&format!("{under}{file}")).await.unwrap();
+    }
+    let opened = Arc::new(Opened(cluster.blobs.clone(), AtomicUsize::new(0)));
+    let primary: Arc<dyn Blobs> = opened.clone();
+    let mended = Backups::new(store)
+        .mended(&primary, &backup, &Claimed(false))
+        .await;
+    assert!(matches!(mended, Err(StorageError::Unheld(_))), "{mended:?}");
+    // Those that had a place when the first was refused, and no more.
+    let read = opened.1.load(Ordering::SeqCst);
+    let lacking = backup.partitions[0].files.len();
+    assert!(lacking > 12 && read <= 8, "{read} of {lacking} files read");
 }
