@@ -69,13 +69,13 @@ impl Cluster {
         }
     }
 
-    /// The same cluster as a node reaches it through another store.
     /// Nodes that take a request body of up to `body` bytes.
     pub fn taking(mut self, body: usize) -> Self {
         self.body = body;
         self
     }
 
+    /// The same cluster as a node reaches it through another store.
     pub fn through(&self, blobs: Arc<dyn Blobs>) -> Self {
         Self {
             blobs,

@@ -183,15 +183,19 @@ fn cases() -> Vec<Case> {
     add("duplicate field in a change", one(delete(",\"id\":\"x\"")));
     add("unknown field in only_if", one(format!("{{\"op\":\"patch\",\"collection\":\"notes\",\"id\":\"{ID}\",\"only_if\":{{\"nope\":1}}}}")));
     add("unknown field in a filter", one("{\"op\":\"delete_where\",\"collection\":\"notes\",\"filter\":{\"property\":\"body\",\"equal\":\"a\",\"nope\":1}}".into()));
-    let schema = json!({"name": "other", "nope": 1, "properties": []});
+    let embedding = json!({"provider": "none", "model": "client", "dimensions": 2});
+    let schema = json!({"name": "other", "nope": 1, "properties": [], "embedding": embedding});
     add(
         "unknown field in a schema",
         one(format!(
             "{{\"op\":\"create_collection\",\"schema\":{schema}}}"
         )),
     );
-    let schema =
-        json!({"name": "other", "properties": [{"name": "a", "data_type": "text", "nope": 1}]});
+    let schema = json!({
+        "name": "other",
+        "properties": [{"name": "a", "data_type": "text", "nope": 1}],
+        "embedding": embedding,
+    });
     add(
         "unknown field in a property of a schema",
         one(format!(
@@ -199,6 +203,26 @@ fn cases() -> Vec<Case> {
         )),
     );
     add("unknown field in an added property", one("{\"op\":\"add_property\",\"collection\":\"notes\",\"property\":{\"name\":\"a\",\"data_type\":\"text\",\"nope\":1}}".into()));
+    // A field a change's own reading lets by, and only the writing back finds.
+    let added = |name: &str, field: &str| {
+        format!("{{\"op\":\"add_property\",\"collection\":\"notes\",\"property\":{{\"name\":\"{name}\",\"data_type\":\"text\",\"{field}\":1}}}}")
+    };
+    add(
+        "an added property with an unknown field second",
+        batch(&[delete(""), added("a", "nope")]),
+    );
+    add(
+        "two added properties with unknown fields",
+        batch(&[added("a", "y"), added("b", "x")]),
+    );
+    add(
+        "an unreadable change after an unknown field",
+        batch(&[added("a", "nope"), delete(",\"only_if_version\":\"x\"")]),
+    );
+    add(
+        "a raw value key of no JSON before a trailing comma",
+        r#"{"changes":[],"z":{"$serde_json::private::RawValue":"x"},}"#.into(),
+    );
     add("vector of the wrong type", one(upsert(",\"vector\":{}")));
     add("vector not base64", one(upsert(",\"vector\":\"!!\"")));
     add(
@@ -239,6 +263,46 @@ fn cases() -> Vec<Case> {
         cases.push((name.to_string(), kind, body));
     }
     cases
+}
+
+#[tokio::test]
+async fn what_a_changes_request_applies_is_what_was_sent() {
+    let served = Served::new().await;
+    served.put("/v1/tenants/t", json!({})).await;
+    let schema = json!({
+        "name": "notes",
+        "properties": [
+            {"name": "body", "data_type": "text"},
+            {"name": "count", "data_type": "int"},
+        ],
+        "embedding": {"provider": "none", "model": "client", "dimensions": 2},
+    });
+    let (status, body) = served.put("/v1/tenants/t/collections/notes", schema).await;
+    assert!(status.is_success(), "{body}");
+
+    let changes = batch(&[
+        upsert(",\"properties\":{\"body\":\"before \\u00e9\",\"count\":1},\"vector\":[1,0]"),
+        format!("{{\"op\":\"patch\",\"collection\":\"notes\",\"id\":\"{ID}\",\"properties\":{{\"count\":9007199254740993}}}}"),
+    ]);
+    let response = served
+        .http
+        .post(format!("{}/v1/tenants/t/changes", served.url))
+        .bearer_auth(KEY)
+        .header("content-type", "application/json")
+        .body(changes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+
+    let (status, object) = served
+        .get(&format!("/v1/tenants/t/collections/notes/objects/{ID}"))
+        .await;
+    assert!(status.is_success(), "{object}");
+    assert_eq!(
+        object["properties"],
+        json!({"body": "before é", "count": 9_007_199_254_740_993_u64}),
+    );
 }
 
 #[tokio::test]
