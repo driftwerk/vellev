@@ -196,7 +196,7 @@ async fn telling_of_waits<T>(
                 let times = client.times_waited();
                 if times > told {
                     eprintln!(
-                        "vellev did not take {} tries in the last minute, turning requests away or out of reach since it did; still waiting",
+                        "still waiting for vellev: tries in the last minute that it turned away, or that failed after it had: {}",
                         times - told
                     );
                     told = times;
@@ -721,9 +721,9 @@ async fn main() -> Result<ExitCode> {
                 .tenant(&tenant)
                 .patient(Duration::from_secs(stall_secs));
             let run = vellev::import::finalise(&patient, &classes);
-            let ended = telling_of_waits(&client, run).await.wrap_err(
-                "ending the import stopped: what was ended stays ended, and running this again ends the rest",
-            )?;
+            let ended = telling_of_waits(&client, run)
+                .await
+                .wrap_err("ending the import stopped; what was ended stays ended")?;
             println!("{}", serde_json::to_string_pretty(&ended)?);
             Ok(ExitCode::SUCCESS)
         }

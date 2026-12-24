@@ -771,8 +771,11 @@ fn stalled(error: eyre::Report, options: &Options) -> eyre::Report {
             "vellev was still turning a request away after {} seconds, as a node does that is short of memory, and as one does to a tenant past its rate limit or with a backlog of writes",
             options.stall.as_secs()
         ),
-        (Some(Code::Unavailable | Code::Uncertain), _)
-        | (None, Error::Http(_) | Error::Unsettled { .. }) => {
+        (Some(Code::Unavailable | Code::Uncertain), _) | (None, Error::Http(_)) => {
+            "vellev stayed out of reach or unavailable".to_string()
+        }
+        // A try in doubt, and the last one never reaching vellev.
+        (None, Error::Unsettled { source, .. }) if matches!(**source, Error::Http(_)) => {
             "vellev stayed out of reach or unavailable".to_string()
         }
         // As a load balancer says of a node it cannot reach.
