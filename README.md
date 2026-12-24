@@ -500,12 +500,13 @@ smaller one is made if one fits, and one passed over is counted
 (`vellev_merges_skipped_total{reason="no_room_in_memory"}`), with a warning
 when the same tenant's keeps being.
 
-Writes are held to memory too, and refused with 429 and a `retry-after`
-while there is no room (`vellev_writes_held_for_memory_total`). Deletes and
-changes to collections, which add no rows, are always taken. **Neither
-limit below is known to keep the node alive when many large writes arrive at
-once:** in a test, 20 tenants each sending a write of about 30 MiB, with the
-store refusing flushes, got a 2 GiB node killed for memory (DW-1052):
+The rows not yet flushed are bounded in bytes too, and writes are refused
+with 429 and a `retry-after` past that bound or near the memory limit
+(`vellev_writes_held_for_memory_total`). Deletes and changes to collections,
+which add no rows, are always taken. **This does not bound the node's
+memory: many large requests arriving together can still get it killed**,
+since a request being read and parsed is not counted. In a test, 20 requests
+of about 30 MiB at once killed a 2 GiB node (DW-1052). The two limits:
 
 - `VELLEV_UNFLUSHED_MB` bounds the rows not yet flushed, across all
   tenants; unset, it is an eighth of the cgroup's `memory.max`, and 0 is no

@@ -607,7 +607,7 @@ whole (write beside it and rename), so that none is read half-written.
   budget; what a store keeps of an abandoned one does.
   `vellev_merges_stopped_for_budget_total` stays at 0.
   `vellev_let_go_spares_total` and `vellev_tenants_spared_bytes` are new.
-- **A node refuses writes it has no memory for**, with 429 and a
+- **A node bounds its unflushed rows in bytes**, refusing writes with 429 and a
   `retry-after`: past `VELLEV_UNFLUSHED_MB` of unflushed rows across its
   tenants (an eighth of `memory.max` unless set), and while its anonymous
   memory is within ten points of the hard line. The last write let in can
@@ -617,9 +617,8 @@ whole (write beside it and rename), so that none is read half-written.
   does. `VELLEV_UNFLUSHED_MB=0` turns off the bound, not the memory line. New:
   `vellev_writes_held_for_memory_total` and
   `vellev_merges_skipped_total{reason="no_room_in_memory"}`. This does not
-  protect a node from many large writes arriving at once: in a test, 20
-  tenants each sending about 30 MiB, with the store refusing flushes, got a
-  2 GiB node killed.
+  bound a node's memory: many large requests arriving together can still get
+  it killed (in a test, 20 of about 30 MiB at once on 2 GiB).
 - **A write that would by itself hold more than `VELLEV_UNFLUSHED_MB` is
   refused** with 413 and the new code `too_large`, naming the new limit
   `held_bytes`. A client of an earlier release reads both as `unknown` and
