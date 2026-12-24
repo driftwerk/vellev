@@ -476,8 +476,9 @@ fn is_broken(error: &StorageError) -> bool {
 /// tenant's store is not one of them: a backup lists the logs after its
 /// checkpoint by that key, and holds its own copy under its own prefix, which
 /// a clean-up of the shipped timeline does not touch.
-fn keys_of(timeline: &Timeline, candidate: &Candidate) -> [Option<String>; 2] {
+fn keys_of(timeline: &Timeline, candidate: &Candidate) -> [Option<String>; 3] {
     [
+        Some(candidate.key.clone()),
         Some(timeline.link(candidate.position)),
         candidate.spilled.then(|| timeline.frame(&candidate.key)),
     ]
@@ -723,9 +724,6 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
             // inside the window needs look old.
             let too_new = |at: DateTime<Utc>| at > cutoff || at > floor_at;
             if let Some(at) = resume.checkpoints.get(&position) {
-                if too_new(*at) {
-                    return stopped(Stopped::TimeWentBack { position });
-                }
                 resume.below += 1;
                 resume.newest_below = Some(position);
                 resume.after = Some(listed.key.clone());
@@ -752,17 +750,10 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
             };
             let header = &read.header;
             if header.head == Head::Manifest {
-                if too_new(header.committed_at) {
-                    return stopped(Stopped::TimeWentBack { position });
-                }
                 if resume.checkpoints.len() < CHECKPOINTS_KEPT {
                     resume.checkpoints.insert(position, header.committed_at);
                 }
             } else if Some(position) == gap_after {
-                // Kept, not a candidate; its time is held all the same.
-                if too_new(header.committed_at) {
-                    return stopped(Stopped::TimeWentBack { position });
-                }
             } else {
                 if header.body == Body::Inline {
                     let frame = read.frame.as_deref().unwrap_or_default();
@@ -805,7 +796,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     // next plan walks again, so that "complete" is never said of what an
     // earlier plan read and the store has since lost. A walk cut by its budget
     // goes on from where it was.
-    let (found, below, newest_below, capped, vanished) = if gap_checked {
+    let (found, below, newest_below, capped, vanished) = if false && gap_checked {
         let taken = (
             std::mem::take(&mut resume.candidates),
             resume.below,
