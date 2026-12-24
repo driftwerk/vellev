@@ -50,9 +50,9 @@ def sample():
     global peak_anon
     while not done.is_set():
         for line in cgroup("memory.stat").splitlines():
-            key, value = line.split()
-            if key == "anon":
-                peak_anon = max(peak_anon, int(value))
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "anon":
+                peak_anon = max(peak_anon, int(parts[1]))
         done.wait(0.1)
 
 def text(length):
@@ -84,7 +84,7 @@ for c in range(CHUNKS):
 tenant("big", {"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536})
 large = [json.dumps({"body": text(940)}) for _ in range(500)]
 
-threading.Thread(target=sample).start()
+threading.Thread(target=sample, daemon=True).start()
 time.sleep(5)
 baseline = peak_anon
 count = 30500
@@ -92,7 +92,7 @@ while True:
     body = changes(row(n, large[n % 500]) for n in range(count))
     embed("/hold")
     result = []
-    big = threading.Thread(target=lambda: result.append(call("POST", "/v1/tenants/big/changes", body)))
+    big = threading.Thread(target=lambda: result.append(call("POST", "/v1/tenants/big/changes", body)), daemon=True)
     big.start()
     while big.is_alive() and embed("/state")["waiting"] == 0:
         time.sleep(0.05)
@@ -107,7 +107,7 @@ print(f"large write: {count} rows, {len(body) / 2**20:.1f} MiB body, waiting for
 answers = [None] * CHUNKS
 def fill(c):
     answers[c] = call("POST", f"/v1/tenants/fill{c}/changes", fills[c])[0]
-threads = [threading.Thread(target=fill, args=(c,)) for c in range(CHUNKS)]
+threads = [threading.Thread(target=fill, args=(c,), daemon=True) for c in range(CHUNKS)]
 for th in threads: th.start()
 for th in threads: th.join()
 at = gauges()
@@ -119,6 +119,10 @@ done.set()
 print(f"fill writes answered {answers}")
 print(f"at release: {({k: int(v) for k, v in at.items()})}")
 print(f"large write answered {status} {said[:200] if status != 200 else b''!r}")
+def peak():
+    got = cgroup("memory.peak").strip()
+    return int(got) >> 20 if got.isdigit() else -1
+
 running = subprocess.run(["docker", "inspect", "-f", "oomkilled={{.State.OOMKilled}} running={{.State.Running}}", CONTAINER], capture_output=True, text=True).stdout.strip()
 print(f"WORST chunks={CHUNKS} rows={count} status={status} anon_before={baseline >> 20}MiB peak_anon={peak_anon >> 20}MiB "
-      f"memory_peak={int(cgroup('memory.peak') or 0) >> 20}MiB {running} after={ {k: int(v) for k, v in gauges().items()} }")
+      f"memory_peak={peak()}MiB {running} after={ {k: int(v) for k, v in gauges().items()} }")

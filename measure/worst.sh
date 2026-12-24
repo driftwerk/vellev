@@ -17,7 +17,7 @@ for chunks in 0 6 12; do
       -e VELLEV_CACHE_DIR=/data/cache -e VELLEV_API_KEYS=dev-key -e VELLEV_MEMORY_MB=512 \
       -e VELLEV_EMBEDDING_URLS=http://embed:8000 -e VELLEV_METRICS_LISTEN=0.0.0.0:9464 "$image" >/dev/null
     for _ in $(seq 600); do curl -sf http://127.0.0.1:58152/health/ready >/dev/null && break; sleep 0.5; done
-    timeout 1800 python3 -u "$here/worst.py" http://127.0.0.1:58152 http://127.0.0.1:58153 http://127.0.0.1:58154 node "$chunks" 2>&1 | tee "$here/worst-$chunks-$time.out"
+    timeout 600 python3 -u "$here/worst.py" http://127.0.0.1:58152 http://127.0.0.1:58153 http://127.0.0.1:58154 node "$chunks" 2>&1 | tee "$here/worst-$chunks-$time.out"
     [ "${PIPESTATUS[0]}" = 0 ] || rc=1
     docker inspect -f "case $chunks/$time oomkilled={{.State.OOMKilled}} running={{.State.Running}}" node
     docker logs node > "$here/worst-$chunks-$time.node.log" 2>&1
