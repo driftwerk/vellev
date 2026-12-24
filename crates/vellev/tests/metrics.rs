@@ -123,6 +123,25 @@ async fn the_seconds_histograms_have_the_old_edges_and_one_at_each_stage_target(
 }
 
 #[tokio::test]
+async fn a_read_is_counted_once_as_it_is_given_its_turn_alone() {
+    let (served, key) = embedded().await;
+    let body = json!({ "text": "fox", "limit": 10 });
+    hybrid(&served, &key, body).await;
+    let text = served.app.metrics().encoded();
+    // One read, alone: one observation of 1.
+    assert_eq!(
+        sample(&text, "vellev_reads_in_flight_at_start_count", &[]),
+        Some(1.0),
+        "{text}"
+    );
+    assert_eq!(
+        sample(&text, "vellev_reads_in_flight_at_start_sum", &[]),
+        Some(1.0)
+    );
+    served.stop().await;
+}
+
+#[tokio::test]
 async fn a_search_reports_the_work_it_did_and_its_filters_selectivity() {
     let (served, key) = embedded().await;
     let filter = json!({ "eq": { "property": "n", "value": 1 } });

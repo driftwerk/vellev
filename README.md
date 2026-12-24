@@ -1641,6 +1641,13 @@ port never serves metrics. Unset, no metrics are served.
   a `copy` to read from.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a
   turn, and waiting for one, now.
+- `vellev_reads_in_flight_at_start`: a histogram with one observation for
+  each read, made when it is given its turn: how many reads had a turn
+  then, its own included (buckets 1 to 256, doubling). It shows bursts
+  that are over before a scrape. A bucket holds the reads that began
+  among that many or fewer, so the share of reads that began among more
+  than 8 is `1 - rate(vellev_reads_in_flight_at_start_bucket{le="8"}[5m])
+  / rate(vellev_reads_in_flight_at_start_count[5m])`.
 - `vellev_unauthenticated_requests_total`, `vellev_unknown_key_requests_total`:
   requests with no key, and with a key that is nobody's (see the audit log).
 - `vellev_store_errors_total{operation,kind}`: requests to the object store

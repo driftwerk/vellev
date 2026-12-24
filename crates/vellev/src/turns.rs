@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use prometheus_client::metrics::histogram::Histogram;
 use tokio::sync::Notify;
 use vellev_core::TenantId;
 
@@ -21,6 +22,10 @@ use vellev_core::TenantId;
 pub(crate) struct Turns {
     most: usize,
     taken: Mutex<Taken>,
+    /// How many reads had a turn, its own included, as each read was
+    /// given one: what a gauge read at a scrape cannot show, a burst that
+    /// is over before the next scrape.
+    at_start: Histogram,
     /// Told whenever a turn may have become one a waiting read can take:
     /// one came free, or a read stopped waiting.
     changed: Notify,
@@ -118,8 +123,14 @@ impl Turns {
         Arc::new(Self {
             most: most.max(1),
             taken: Mutex::default(),
+            at_start: Histogram::new([1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0]),
             changed: Notify::new(),
         })
+    }
+
+    /// The histogram of how many reads had a turn as each was given one.
+    pub fn at_start(&self) -> Histogram {
+        self.at_start.clone()
     }
 
     /// How many turns there are.
@@ -152,6 +163,9 @@ impl Turns {
             return None;
         }
         *taken.held.entry(tenant.clone()).or_default() += 1;
+        let held = taken.all();
+        drop(taken);
+        self.at_start.observe(held as f64);
         Some(Turn {
             turns: self.clone(),
             tenant: tenant.clone(),
@@ -214,6 +228,60 @@ mod tests {
         assert_eq!(split_for(1, 1, 0), 1);
         // Never none, even counted oddly.
         assert_eq!(split_for(0, 0, 0), 1);
+    }
+
+    /// `(observations, their sum)` of the turns' histogram.
+    fn started(turns: &Turns) -> (u64, f64) {
+        let mut registry = prometheus_client::registry::Registry::default();
+        registry.register("started", "reads", turns.at_start());
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        let value = |suffix: &str| -> f64 {
+            text.lines()
+                .find_map(|line| line.strip_prefix(&format!("started_{suffix} ")))
+                .unwrap_or_else(|| panic!("no started_{suffix} in\n{text}"))
+                .parse()
+                .unwrap()
+        };
+        (value("count") as u64, value("sum"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_read_counts_the_reads_that_had_a_turn_when_it_was_given_its_own() {
+        let turns = Turns::new(8);
+        let acme = tenant("acme");
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(given(&turns, &acme).await.unwrap());
+        }
+        // Alone, then with one, two, three: 1 + 2 + 3 + 4.
+        assert_eq!(started(&turns), (4, 10.0));
+        // One given back, another taken: three held, and its own.
+        held.pop();
+        held.push(given(&turns, &acme).await.unwrap());
+        assert_eq!(started(&turns), (5, 14.0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_waits_is_counted_when_it_is_given_a_turn_not_before() {
+        let turns = Turns::new(1);
+        let acme = tenant("acme");
+        let first = given(&turns, &acme).await.unwrap();
+        assert_eq!(started(&turns), (1, 1.0));
+        // A second finds none: not counted while it waits, nor if it gives up.
+        assert!(given(&turns, &acme).await.is_none());
+        assert_eq!(started(&turns), (1, 1.0));
+        let waiting = tokio::spawn({
+            let (turns, acme) = (turns.clone(), acme.clone());
+            async move { turns.take(&acme).await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(started(&turns), (1, 1.0));
+        drop(first);
+        let second = waiting.await.unwrap();
+        // Given its turn with none else held: its own, 1.
+        assert_eq!(started(&turns), (2, 2.0));
+        drop(second);
     }
 
     fn tenant(name: &str) -> TenantId {
