@@ -18,6 +18,7 @@ use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use tokio::time::Instant;
 use vellev_core::{Collection, CollectionName, Embedding, ModelFault, ObjectError};
 
+use crate::account;
 use crate::backups::{Choices, Held};
 use crate::blobs::{
     is_plain, Author, Blobs, Disk, Layout, Linked, Listed, Local, Spills, Transfers,
@@ -213,15 +214,21 @@ pub type Embedded = HashMap<(Embedding, String), Vec<f32>>;
 #[derive(Debug)]
 pub struct Partition {
     key: PartitionKey,
+    /// Where what it holds as it loads again is counted, if anywhere.
+    loads: std::sync::OnceLock<Arc<account::Loads>>,
     /// The partition as registered when this copy was loaded; a copy never
     /// follows it into another.
     incarnation: Incarnation,
     blobs: Arc<dyn Blobs>,
     /// The state, changed only so that what it comes to is published.
-    state: Published,
+    /// Shared with a replay under way off the async threads.
+    state: Arc<Published>,
     /// Serialises catch-up, and remembers the newest coordinator generation
     /// seen so an older reading of the committed state is recognised as stale.
-    seen: Mutex<Generation>,
+    seen: Arc<Mutex<Generation>>,
+    /// What a test has run as logs are replayed into this copy.
+    #[cfg(test)]
+    replaying: std::sync::Mutex<Option<Hook>>,
     /// Where the partition's commits are recorded, if known: so that the
     /// logs a load replays can be fetched together, named by the commits'
     /// rows, rather than one after another, each named by the next.
@@ -346,16 +353,14 @@ impl Ahead {
             return None;
         }
         let (below, window) = next_window(self.from, self.window, position);
-        let asked = commits
-            .commits_after(
-                &partition.key,
-                self.incarnation,
-                LogPosition(below),
-                (self.from - below) as usize,
-            )
-            .await;
+        let limit = (self.from - below) as usize;
+        let (of, incarnation) = (&partition.key, self.incarnation);
+        let asked = account::unaccounted(|| {
+            commits.commits_after(of, incarnation, LogPosition(below), limit)
+        })
+        .await;
         let points = match asked {
-            Ok(points) => points,
+            Ok(points) => account::taken(points),
             Err(error) => {
                 tracing::warn!(partition = %partition.key, %error, "the commits to load could not be listed; fetching them one by one");
                 self.from = 0;
@@ -392,9 +397,11 @@ impl Ahead {
                 let head = match partition.fetch(&key).await {
                     Ok(bytes) => {
                         let decoding = key.clone();
-                        tokio::task::spawn_blocking(move || decode_head(&decoding, &bytes))
-                            .await
-                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
+                        tokio::task::spawn_blocking(account::carried(move || {
+                            decode_head(&decoding, &bytes)
+                        }))
+                        .await
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
                     }
                     Err(error) => Err(error),
                 };
@@ -454,20 +461,31 @@ struct Loading<'a> {
     reloading: Option<&'a dyn Held>,
 }
 
+impl Loading<'_> {
+    /// What was made outside the load it is handed to, as that load's own.
+    fn taken(self) -> Self {
+        Self {
+            held: self.held.map(account::taken),
+            ..self
+        }
+    }
+}
+
 impl Partition {
     /// The texts `mutations` would leave to be embedded were they committed
     /// to this state, written in `format`, with how each is embedded: for a
     /// node that only follows the partition, to see what a write would need.
     pub fn wanted(&self, mutations: &[Mutation], format: u16) -> Vec<(Embedding, String)> {
-        self.read(|state| {
-            let mut draft = Draft::new(state, format);
-            let _ = draft.batch(mutations.to_vec());
-            let (_, wanted) = draft.finish();
-            wanted
-                .into_iter()
-                .map(|wanted| (wanted.embedding, wanted.text))
-                .collect()
-        })
+        self.foreseen(mutations, format).0
+    }
+
+    /// [`State::foreseen`] of the partition as it is.
+    pub fn foreseen(
+        &self,
+        mutations: &[Mutation],
+        format: u16,
+    ) -> (Vec<(Embedding, String)>, usize) {
+        self.read(|state| state.foreseen(mutations, format))
     }
 
     pub fn key(&self) -> &PartitionKey {
@@ -601,10 +619,13 @@ impl Partition {
     fn empty(key: PartitionKey, blobs: Arc<dyn Blobs>, incarnation: Incarnation) -> Self {
         Self {
             key,
+            loads: Default::default(),
             incarnation,
             blobs,
-            state: Published::default(),
-            seen: Mutex::new(Generation(0)),
+            state: Arc::default(),
+            seen: Arc::new(Mutex::new(Generation(0))),
+            #[cfg(test)]
+            replaying: std::sync::Mutex::new(None),
             commits: None,
             replayed: std::sync::Mutex::default(),
         }
@@ -1024,6 +1045,24 @@ impl Partition {
         }
     }
 
+    fn loading_into(&self, loads: Arc<account::Loads>) {
+        // Set once, as the copy is first kept.
+        let _ = self.loads.set(loads);
+    }
+
+    /// `load`, counted, unless it is already part of a load that is.
+    /// Boxed by its caller: a load's future is large, and passed by value
+    /// it overflows a thread's stack in a debug build.
+    async fn counted<F: std::future::Future>(
+        &self,
+        load: impl FnOnce() -> std::pin::Pin<Box<F>>,
+    ) -> F::Output {
+        match self.loads.get() {
+            Some(loads) if account::current().is_none() => loads.of(load).await,
+            _ => load().await,
+        }
+    }
+
     /// Generations only grow, so a reading from an older generation than one
     /// already applied is out of date whatever its position, and so is a
     /// lower position from the same generation. A reading that is not ahead
@@ -1040,7 +1079,7 @@ impl Partition {
         committed: &Committed,
         loading: Loading<'_>,
     ) -> Result<LogPosition> {
-        let mut seen = self.seen.lock().await;
+        let mut seen = self.seen.clone().lock_owned().await;
         let (position, head) = self.read(State::at);
         let target = committed.manifest.as_ref().map(|head| head.0.as_str());
         let stale = committed.generation < *seen
@@ -1069,6 +1108,9 @@ impl Partition {
         if committed.log_position <= position {
             return Err(lost());
         }
+        // Whether what is read here is read for a load already counted, as a
+        // first load is: a copy following along is not yet known to load.
+        let ours = account::booking();
         let tail = self
             .tail(committed, position, head.as_deref(), |_| {})
             .await?
@@ -1076,14 +1118,45 @@ impl Partition {
         *seen = committed.generation;
         match tail.checkpoint {
             Some((key, manifest)) => {
-                let Loading { held, reloading } = loading;
-                let held = held.unwrap_or_else(|| self.held());
-                let mut state = self.restore(&key, manifest, held, reloading).await?;
-                state.set_epoch(committed.epoch);
-                let together = state.apply_together(&tail.logs)?;
-                self.replayed_together(together);
-                let replaced = self.changing(|now| std::mem::replace(now, state));
-                off_the_async_threads(move || drop(replaced));
+                self.counted(|| {
+                    Box::pin(async {
+                        let Loading { held, reloading } = loading;
+                        let held = held.unwrap_or_else(|| self.held());
+                        let manifest = match ours {
+                            true => manifest,
+                            false => account::taken(manifest),
+                        };
+                        let mut state = self.restore(&key, manifest, held, reloading).await?;
+                        state.set_epoch(committed.epoch);
+                        let threads =
+                            account::Threads::of_the_current_account(Decodes::shared().slots());
+                        let threads = threads.map_err(StorageError::Background)?;
+                        let logs = match ours {
+                            true => tail.logs,
+                            false => account::taken(tail.logs),
+                        };
+                        #[cfg(test)]
+                        let replaying = self.replaying.lock().expect("hook lock").clone();
+                        // The turn to catch up is held until what is replayed is
+                        // published, or this is given up and the replay ends.
+                        let (state, together, _seen) = blocking(move || {
+                            #[cfg(test)]
+                            if let Some(Hook(then)) = replaying {
+                                then();
+                            }
+                            let together = threads.replay(|| state.apply_together(&logs))?;
+                            Ok::<_, StorageError>((state, together, seen))
+                        })
+                        .await??;
+                        self.replayed_together(together);
+                        let replaced = self.changing(|now| std::mem::replace(now, state));
+                        // What is replaced was not this load's to hold, and its
+                        // going is not booked to it.
+                        account::unbooked(|| off_the_async_threads(move || drop(replaced)));
+                        Ok::<_, StorageError>(())
+                    })
+                })
+                .await?;
             }
             None => {
                 // A run of logs at a time, the codes of each made together
@@ -1091,20 +1164,42 @@ impl Partition {
                 // only stored under the lock, a log at a time. A run is
                 // coded as the state is when it begins: a collection coded
                 // during it codes its rows as they are applied.
-                for run in tail.logs.chunks(REPLAYED_TOGETHER) {
-                    let prepared: Vec<state::Prepared> = self.read(|state| {
-                        let (prepared, most) = state.prepared_together(run);
-                        self.replayed_together(state::Together {
-                            tokenized_on: most,
-                            coded_on: if state.coding_anything() { most } else { 0 },
+                let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
+                let threads = threads.map_err(StorageError::Background)?;
+                // Off the async threads, holding the turn to catch up until
+                // it ends: given up or not, no other replay runs beside it.
+                let (published, logs) = (self.state.clone(), tail.logs);
+                let epoch = committed.epoch;
+                #[cfg(test)]
+                let replaying = self.replaying.lock().expect("hook lock").clone();
+                let together = blocking(move || {
+                    let _seen = seen;
+                    let mut most = state::Together::default();
+                    for run in logs.chunks(REPLAYED_TOGETHER) {
+                        #[cfg(test)]
+                        if let Some(Hook(then)) = &replaying {
+                            then();
+                        }
+                        let prepared: Vec<state::Prepared> = published.read(|state| {
+                            let (prepared, tokenized) =
+                                threads.replay(|| state.prepared_together(run));
+                            most.tokenized_on = most.tokenized_on.max(tokenized);
+                            if state.coding_anything() {
+                                most.coded_on = most.coded_on.max(tokenized);
+                            }
+                            prepared
                         });
-                        prepared
-                    });
-                    for ((key, log), prepared) in run.iter().zip(prepared) {
-                        self.applying(|state| state.apply_prepared(key, log, prepared))?;
+                        for ((key, log), prepared) in run.iter().zip(prepared) {
+                            published.applying(|state| state.apply_prepared(key, log, prepared))?;
+                        }
                     }
-                }
-                self.with_epoch(committed.epoch);
+                    if published.read(State::epoch) != epoch {
+                        published.applying(|state| state.set_epoch(epoch));
+                    }
+                    Ok::<_, StorageError>(most)
+                })
+                .await??;
+                self.replayed_together(together);
             }
         }
         Ok(committed.log_position)
@@ -1186,59 +1281,65 @@ impl Partition {
         // one of the open's own two leaves or one of the node's spare, one
         // for each slot, held until it is decoded (M6a).
         let decodes = Decodes::shared();
+        let threads = account::Threads::of_the_current_account(decodes.slots());
+        let threads = Arc::new(threads.map_err(StorageError::Background)?);
         let open = decodes.open();
         let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
-        let segment =
-            |meta: &SegmentMeta| {
-                let (decodes, own) = (decodes.clone(), &own);
-                let held = held.get(&meta.key).cloned();
-                let catalog = catalog.clone();
-                let meta = meta.clone();
-                async move {
-                    if let Some(loaded) = held {
-                        return Ok::<_, StorageError>(loaded);
+        let segment = |meta: &SegmentMeta| {
+            let (decodes, own) = (decodes.clone(), &own);
+            let held = held.get(&meta.key).cloned();
+            let catalog = catalog.clone();
+            let meta = meta.clone();
+            let threads = threads.clone();
+            async move {
+                if let Some(loaded) = held {
+                    return Ok::<_, StorageError>(loaded);
+                }
+                // Every segment's vectors are loaded at once, outside the
+                // bound on fetching ahead: a node maps them from its disk
+                // cache, and where a load fails on a slow disk, the checks
+                // under way run on and are remembered.
+                let vectors = async {
+                    match &meta.vectors {
+                        Some(key) => self.column_reloaded(key, reloading).await.map(Some),
+                        None => Ok(None),
                     }
-                    // Every segment's vectors are loaded at once, outside the
-                    // bound on fetching ahead: a node maps them from its disk
-                    // cache, and where a load fails on a slow disk, the checks
-                    // under way run on and are remembered.
-                    let vectors = async {
-                        match &meta.vectors {
-                            Some(key) => self.column_reloaded(key, reloading).await.map(Some),
-                            None => Ok(None),
-                        }
+                };
+                let files = async {
+                    let fetching = decodes
+                        .fetching(own)
+                        .await
+                        .ok_or_else(|| StorageError::Background("no leave to fetch".to_string()))?;
+                    let bytes = self.fetch(&meta.key).await?;
+                    let stored = match &meta.index {
+                        Some(index) => self.stored(index, &meta.key).await,
+                        None => Stored::default(),
                     };
-                    let files = async {
-                        let fetching = decodes.fetching(own).await.ok_or_else(|| {
-                            StorageError::Background("no leave to fetch".to_string())
-                        })?;
-                        let bytes = self.fetch(&meta.key).await?;
-                        let stored = match &meta.index {
-                            Some(index) => self.stored(index, &meta.key).await,
-                            None => Stored::default(),
-                        };
-                        Ok::<_, StorageError>((fetching, bytes, stored))
-                    };
-                    let (vectors, (fetching, bytes, stored)) = futures::try_join!(vectors, files)?;
-                    let key = meta.key.clone();
-                    let slot = decodes.slot(open).await.ok_or_else(|| {
-                        StorageError::Background("no slot to decode in".to_string())
-                    })?;
-                    let working = decodes.clone();
-                    let loaded = blocking(move || {
-                        // Held until the work ends, whoever stops waiting for it.
-                        let _slot = slot;
-                        working.held_here();
+                    Ok::<_, StorageError>((fetching, bytes, stored))
+                };
+                let (vectors, (fetching, bytes, stored)) = futures::try_join!(vectors, files)?;
+                let key = meta.key.clone();
+                let slot = decodes
+                    .slot(open)
+                    .await
+                    .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
+                let working = decodes.clone();
+                let loaded = blocking(move || {
+                    // Held until the work ends, whoever stops waiting for it.
+                    let _slot = slot;
+                    working.held_here();
+                    threads.run(move || {
                         let mut file: SegmentFile = decode(&key, Kind::Segment, &bytes)?;
                         let vectors = vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
                         Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
                     })
-                    .await?;
-                    // Held until it is decoded, unless the open ends first.
-                    drop(fetching);
-                    loaded
-                }
-            };
+                })
+                .await?;
+                // Held until it is decoded, unless the open ends first.
+                drop(fetching);
+                loaded
+            }
+        };
         let segments = match reloading {
             None => try_join_all(manifest.segments.iter().map(segment)).await?,
             Some(_) => {
@@ -1271,7 +1372,10 @@ impl Partition {
         let key = key.to_string();
         let (state, together) = blocking(move || {
             let (position, after) = (manifest.position, manifest.replay_after);
-            State::from_manifest(&key, manifest, segments)?.replayed(&key, position, after, &replay)
+            threads.replay(move || {
+                State::from_manifest(&key, manifest, segments)?
+                    .replayed(&key, position, after, &replay)
+            })
         })
         .await??;
         self.replayed_together(together);
@@ -1359,7 +1463,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 /// a commit does with its writer held, which must not wait behind
 /// whatever else is being loaded or built.
 async fn at_once<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(work)
+    tokio::task::spawn_blocking(account::carried(work))
         .await
         .map_err(|error| StorageError::Background(error.to_string()))
 }
@@ -1433,7 +1537,15 @@ impl Follower {
     pub async fn catch_up(&self, committed: &Committed) -> Result<LogPosition> {
         self.0.advance(committed).await
     }
+
+    /// Count in `loads` what this copy holds as it loads again.
+    pub fn loading_into(&self, loads: Arc<account::Loads>) {
+        self.0.loading_into(loads);
+    }
 }
+
+/// How many merges passed over in a row are said.
+const SAID_PASSED_OVER: u64 = 8;
 
 /// What a test has run at a step.
 #[cfg(test)]
@@ -1569,6 +1681,8 @@ pub struct Writer {
     merge_planned_order: AtomicU64,
     /// The stale segments found over the cap, by key, each counted once.
     over_cap: std::sync::Mutex<HashSet<String>>,
+    /// How many merges in a row have been passed over for want of room.
+    passed_over: AtomicU64,
     /// Whether the writer is being let go, so that no merge or rows pass is
     /// to begin on it: set and read only under `merge_stop`'s lock, and
     /// never cleared.
@@ -2042,6 +2156,7 @@ impl Writer {
             merge_planned_mark: AtomicBool::new(false),
             merge_planned_order: AtomicU64::new(0),
             over_cap: std::sync::Mutex::default(),
+            passed_over: AtomicU64::new(0),
             merges_closed: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             merges_spared: AtomicBool::new(false),
@@ -2108,6 +2223,13 @@ impl Writer {
     /// ([`Self::clean`]), instead of by the machine's.
     pub fn timed_by(self, clock: Arc<dyn Clock>) -> Self {
         Self { clock, ..self }
+    }
+
+    /// Count in `loads` what this writer holds as it loads again, as it is
+    /// restored.
+    pub fn loading_into(self, loads: Arc<account::Loads>) -> Self {
+        self.partition.loading_into(loads);
+        self
     }
 
     /// Time this writer's background work into `timings`, shared with the
@@ -2281,6 +2403,11 @@ impl Writer {
     /// while every other write waits.
     pub fn wanted(&self, mutations: &[Mutation]) -> Vec<(Embedding, String)> {
         self.partition.wanted(mutations, self.writes())
+    }
+
+    /// [`State::foreseen`] of a write made now.
+    pub fn foreseen(&self, mutations: &[Mutation]) -> (Vec<(Embedding, String)>, usize) {
+        self.partition.foreseen(mutations, self.writes())
     }
 
     /// As [`Self::commit_group`], using `made` for any vector the commit
@@ -2916,13 +3043,16 @@ impl Writer {
             held: Some(self.partition.held()),
             reloading: None,
         };
-        let target = Partition::load_reusing(
-            self.lease.key.clone(),
-            self.partition.blobs.clone(),
-            &at,
-            loading,
-        )
-        .await?;
+        // Not yet a copy of anyone's, so counted by the one it is for.
+        let key = self.lease.key.clone();
+        let blobs = self.partition.blobs.clone();
+        let target = self
+            .partition
+            .counted(|| {
+                let loading = loading.taken();
+                Box::pin(Partition::load_reusing(key, blobs, &at, loading))
+            })
+            .await?;
         let mut held = target.held();
         let mut staged = self.staging();
         // With writes refused and the building lock held nothing commits,
@@ -2962,7 +3092,13 @@ impl Writer {
             target.read(|target| current.restored_manifest(restored, target, segment))
         });
         let frame = self.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
-        let state = target.restore(&key, manifest, held, None).await?;
+        let state = self
+            .partition
+            .counted(|| {
+                let (manifest, held) = (account::taken(manifest), account::taken(held));
+                Box::pin(target.restore(&key, manifest, held, None))
+            })
+            .await?;
         let turn = self.turn().await?;
         // Were the partition anywhere else, what was made above would put
         // back over commits it never saw; nothing is committed, and the
@@ -3146,7 +3282,13 @@ impl Writer {
             held: Some(reused),
             reloading: Some(held),
         };
-        let target = Partition::load_reusing(key, Arc::new(overlay), &at, loading).await?;
+        let target = self
+            .partition
+            .counted(|| {
+                let (blobs, loading) = (Arc::new(overlay), loading.taken());
+                Box::pin(Partition::load_reusing(key, blobs, &at, loading))
+            })
+            .await?;
         Ok(RestoreFrom {
             writer: self,
             _restoring: restoring,
@@ -4041,19 +4183,28 @@ impl Writer {
             let spilled = spills.as_ref().map(Spills::held_going_up);
             // And what its turn takes of the allowance, if there is one.
             let limited = self.merge_builds.limited();
-            let (bytes, over_cap) = self.partition.read(|state| {
-                let (merge, over_cap) = state.merge_within(&self.merging, spilled);
-                let bytes = merge.map(|merge| match limited {
+            let merging = self.merging_in_room();
+            let ((reckoned, over_cap), passed_over) = self.partition.read(|state| {
+                let (merge, over_cap) = state.merge_within(&merging, spilled);
+                // Whether the merge due was passed over for want of room,
+                // for another or for none.
+                let passed_over = merging.room != usize::MAX
+                    && state.merge_within(&self.merging, spilled).0 != merge;
+                let reckoned = merge.map(|merge| match limited {
                     true => {
-                        let above = self.merging.clustered_above;
-                        let reckoning = state.merge_reckoning(&merge, above, spilled);
-                        reckoning.peak().saturating_mul(PLANNED_FACTOR)
+                        let above = merging.clustered_above;
+                        state.merge_reckoning(&merge, above, spilled).peak()
                     }
                     false => 0,
                 });
-                (bytes, over_cap)
+                ((reckoned, over_cap), passed_over)
             });
             self.note_over_cap(over_cap);
+            self.note_passed_over(passed_over);
+            let bytes = reckoned.map(|reckoned| match limited {
+                true => reckoned.saturating_mul(PLANNED_FACTOR),
+                false => 0,
+            });
             Ok::<_, StorageError>(bytes.ok_or(MergeOutcome::Nothing))
         };
         // Ended before it asks for its turn, however it ends: the place
@@ -4567,6 +4718,33 @@ impl Writer {
         }
     }
 
+    /// [`Self::merging`], held to the room in memory there is now.
+    fn merging_in_room(&self) -> Merging {
+        Merging {
+            room: self.merge_builds.room(),
+            ..self.merging
+        }
+    }
+
+    /// Count a merge passed over for want of room, and say so once it has
+    /// been passed over [`SAID_PASSED_OVER`] times in a row, and as often
+    /// again: it is not to be stuck unseen.
+    fn note_passed_over(&self, passed_over: bool) {
+        if !passed_over {
+            self.passed_over.store(0, Ordering::SeqCst);
+            return;
+        }
+        self.merge_builds.passed_over_for_room();
+        let times = self.passed_over.fetch_add(1, Ordering::SeqCst) + 1;
+        if times.is_multiple_of(SAID_PASSED_OVER) {
+            tracing::warn!(
+                partition = %self.lease.key,
+                times,
+                "a merge due keeps being passed over: there is no room in memory for it"
+            );
+        }
+    }
+
     /// Count and tell of each stale segment of `keys`, left over the cap,
     /// the first time it is found so.
     fn note_over_cap(&self, keys: Vec<String>) {
@@ -4590,8 +4768,9 @@ impl Writer {
     fn merge_planned(&self) -> Option<MergePlanned> {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);
+        let merging = self.merging_in_room();
         self.partition.read(|state| {
-            let merge = state.merge_within(&self.merging, spilled).0?;
+            let merge = state.merge_within(&merging, spilled).0?;
             let above = self.merging.clustered_above;
             Some(MergePlanned {
                 run: state.merge_run(&merge),
@@ -5876,7 +6055,13 @@ impl RestoreFrom<'_> {
             .read(|now| target.read(|target| now.restored_manifest(restored, target, segment)));
         kept_out(&manifest, &put, &source, rested_on.as_deref())?;
         let frame = writer.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
-        let state = target.restore(&key, manifest, held, None).await?;
+        let state = writer
+            .partition
+            .counted(|| {
+                let (manifest, held) = (account::taken(manifest), account::taken(held));
+                Box::pin(target.restore(&key, manifest, held, None))
+            })
+            .await?;
         let turn = writer.turn().await?;
         // Nothing moves the partition while the building lock is held and
         // writes are refused, and a commit that follows anything else the
@@ -6170,6 +6355,7 @@ mod tests {
         clustered_above: state::CLUSTERED_ABOVE,
         flush_rows: 50_000,
         build_at_most: usize::MAX,
+        room: usize::MAX,
     };
 
     /// A spare gives up the place or turn kept for the next merge, begins
@@ -6503,6 +6689,90 @@ mod tests {
         let on = on.lock().unwrap().clone();
         assert_eq!(on.len(), 3, "two flushes and a merge: {on:?}");
         assert!(!on.contains(&std::thread::current().id()), "{on:?}");
+    }
+
+    /// Have `follower` run `then` as it replays logs.
+    fn at_replaying(follower: &Follower, then: impl Fn() + Send + Sync + 'static) {
+        *follower.0.replaying.lock().unwrap() = Some(Hook(Arc::new(then)));
+    }
+
+    /// A writer with a collection made, and a copy that follows it.
+    async fn followed() -> (Writer, Arc<Follower>) {
+        let writer = writer().await;
+        writer.commit(vec![create()]).await.unwrap();
+        let blobs = writer.partition.blobs.clone();
+        let key = writer.lease.key.clone();
+        let committed = writer.coordinator.committed(&key).await.unwrap().unwrap();
+        let follower = Follower::open(key, blobs, &committed).await.unwrap();
+        (writer, Arc::new(follower))
+    }
+
+    async fn caught_up(writer: &Writer, follower: &Follower) {
+        let key = &writer.lease.key;
+        let committed = writer.coordinator.committed(key).await.unwrap().unwrap();
+        follower.catch_up(&committed).await.unwrap();
+    }
+
+    /// A copy catching up replays logs off the async threads, whether it
+    /// loads a checkpoint first or only follows the log (M6b, review).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_catch_up_replays_off_the_async_threads() {
+        let (writer, follower) = followed().await;
+        let on: Arc<std::sync::Mutex<Vec<_>>> = Arc::default();
+        let seen = on.clone();
+        at_replaying(&follower, move || {
+            seen.lock().unwrap().push(std::thread::current().id());
+        });
+        writer.commit(indexable(0)).await.unwrap();
+        caught_up(&writer, &follower).await;
+        writer.flush().await.unwrap();
+        writer.commit(indexable(10_000)).await.unwrap();
+        caught_up(&writer, &follower).await;
+        let on = on.lock().unwrap().clone();
+        assert_eq!(on.len(), 2, "{on:?}");
+        assert!(!on.contains(&std::thread::current().id()), "{on:?}");
+    }
+
+    /// A catch-up given up as it replays is still the one under way until
+    /// its replay ends: no other begins beside it.
+    async fn dropped_as_it_replays(from_a_checkpoint: bool) {
+        let (writer, follower) = followed().await;
+        let writer = Arc::new(writer);
+        let (reached, at_replay) = std::sync::mpsc::channel();
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        at_replaying(&follower, move || {
+            let _ = reached.send(());
+            let _ = held.lock().unwrap().recv_timeout(FREE_HELD);
+        });
+        writer.commit(indexable(0)).await.unwrap();
+        if from_a_checkpoint {
+            writer.flush().await.unwrap();
+            writer.commit(indexable(10_000)).await.unwrap();
+        }
+        let catch_up = || {
+            let (writer, follower) = (writer.clone(), follower.clone());
+            tokio::spawn(async move { caught_up(&writer, &follower).await })
+        };
+        let first = catch_up();
+        until("the replay reached", || at_replay.try_recv().is_ok()).await;
+        first.abort();
+        let second = catch_up();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!second.is_finished(), "beside a replay under way");
+        assert!(at_replay.try_recv().is_err(), "a second replay begun");
+        let_go.send(()).unwrap();
+        second.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catch_up_dropped_as_it_replays_is_waited_for() {
+        dropped_as_it_replays(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catch_up_dropped_as_it_replays_past_a_checkpoint_is_waited_for() {
+        dropped_as_it_replays(true).await;
     }
 
     /// A merge dropped as its segment is encoded holds its turn until the

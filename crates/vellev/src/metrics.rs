@@ -28,7 +28,7 @@ use prometheus_client::encoding::{DescriptorEncoder, EncodeLabelSet, EncodeMetri
 use prometheus_client::encoding::{MetricEncoder, NoLabelSet};
 use prometheus_client::metrics::counter::ConstCounter;
 use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::gauge::ConstGauge;
+use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
@@ -244,6 +244,16 @@ impl Metrics {
         let work = Histograms::new_with_constructor(counts as fn() -> Histogram);
         let selectivity = Histograms::new_with_constructor(shares as fn() -> Histogram);
         let mut registry = Registry::with_prefix("vellev");
+        // Which program is answering, for whoever measures it (DW-1094). A
+        // gauge: Prometheus' text format has no `info` type, and refuses a
+        // whole scrape that names one.
+        let build = Family::<Vec<(&str, &str)>, Gauge>::default();
+        build.get_or_create(&vec![("commit", crate::COMMIT)]).set(1);
+        registry.register(
+            "build_info",
+            "The commit the node was built from, or \"unknown\"",
+            build,
+        );
         registry.register(
             "request_seconds",
             "How long a request to a keyed route took, from its arrival to its response being made",
@@ -549,6 +559,80 @@ fn shipping(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt
     Ok(())
 }
 
+/// What the plans of the log clean-up found (DW-668, step 1), which deletes
+/// nothing. Only on a node that plans, and never with a tenant's name.
+fn log_plan(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt::Error> {
+    if !node.log_plan_on() {
+        return Ok(());
+    }
+    let report = node.log_plan_report();
+    for (name, help, value) in [
+        (
+            "log_plan_tenants",
+            "Tenants whose last plan of the log clean-up found a floor",
+            report.tenants,
+        ),
+        (
+            "log_plan_candidate_links",
+            "Log links the plan of the log clean-up lists below the start, by the last plan of each tenant, added up: an upper bound, not safe to delete from. Nothing is deleted",
+            report.candidate_links,
+        ),
+        (
+            "log_plan_candidate_frames",
+            "Spilled log frames the plan lists below the start, by the last plan of each tenant, added up: an upper bound, not safe to delete from",
+            report.candidate_frames,
+        ),
+        (
+            "log_plan_candidate_bytes",
+            "Bytes of the frames the plan lists below the start, by the last plan of each tenant, added up: an upper bound, not safe to delete from",
+            report.candidate_bytes,
+        ),
+        (
+            "log_plan_complete_tenants",
+            "Tenants whose last plan looked at every link below its start; the others were cut short by their budget (and go on at the tenant's next turn), hit the candidate cap, or found a link listed and gone when read (until its next plan)",
+            report.complete,
+        ),
+        (
+            "log_plan_last_reads",
+            "Requests the last plan made",
+            report.last_reads,
+        ),
+    ] {
+        gauge_of(value).encode(encoder.encode_descriptor(name, help, None, MetricType::Gauge)?)?;
+    }
+    ConstGauge::new(report.last_took.as_secs_f64()).encode(encoder.encode_descriptor(
+        "log_plan_last_took_seconds",
+        "How long the last plan took",
+        None,
+        MetricType::Gauge,
+    )?)?;
+    let counter = ConstCounter::new(report.plans);
+    counter.encode(encoder.encode_descriptor(
+        "log_plans",
+        "Plans of the log clean-up made, since the node started",
+        None,
+        counter.metric_type(),
+    )?)?;
+    let counter = ConstCounter::new(report.failed);
+    counter.encode(encoder.encode_descriptor(
+        "log_plans_failed",
+        "Plans of the log clean-up that failed on a read that did not answer, since the node started",
+        None,
+        counter.metric_type(),
+    )?)?;
+    let counter = ConstCounter::new(0u64);
+    let mut family = encoder.encode_descriptor(
+        "log_plans_stopped",
+        "Plans of the log clean-up that stopped and listed nothing, since the node started, by reason; none carries a tenant, a position or a key",
+        None,
+        counter.metric_type(),
+    )?;
+    for (reason, count) in &report.stopped {
+        ConstCounter::new(*count).encode(family.encode_family(&[("reason", *reason)])?)?;
+    }
+    Ok(())
+}
+
 /// How backups are going: how long tenants have gone without one, the pass
 /// that makes them and how they fail. The tenants are counted of every
 /// tenant of the cluster, overdue or not, and named only as the worst are,
@@ -713,6 +797,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     }
     backups(encoder, node)?;
     shipping(encoder, node)?;
+    log_plan(encoder, node)?;
     let stalls = vellev_storage::shipper::stalls_taken();
     let mut family = encoder.encode_descriptor(
         "shipping_stalls",
@@ -977,6 +1062,15 @@ impl Collector for Counted {
             let mut family = encoder.encode_descriptor(name, help, None, gauge0.metric_type())?;
             gauge_of(value).encode(family.encode_family(&[("by", "rows")])?)?;
         }
+        if let Some(loading) = node.loading() {
+            let gauge = ConstGauge::new(i64::try_from(loading).unwrap_or(i64::MAX));
+            gauge.encode(encoder.encode_descriptor(
+                "loading_bytes",
+                "About how many bytes the loads under way hold: each tenant being opened, or loading a checkpoint again, what the allocator has given out for it and not had back, the buffers being filled for it from local files (counted from when they are asked for), and 64 KiB for what that misses; nothing once a load and the work it sent off have ended, whatever is still held of it",
+                None,
+                gauge.metric_type(),
+            )?)?;
+        }
         if let Some(budget) = node.memory_budget() {
             let gauge = gauge_of(budget);
             gauge.encode(encoder.encode_descriptor(
@@ -1186,12 +1280,14 @@ impl Collector for Counted {
         )?)?;
         let mut family = encoder.encode_descriptor(
             "merges_skipped",
-            "Merges not started, by why: over_cap, a half-dead segment whose rewrite is reckoned over the cap on a merge's build, counted at most once for each opening of its tenant",
+            "Merges not started, by why: over_cap, a half-dead segment whose rewrite is reckoned over the cap on a merge's build, counted at most once for each opening of its tenant; no_room_in_memory, the merge due passed over as its build had no room, each time",
             None,
             ConstCounter::new(0u64).metric_type(),
         )?;
         ConstCounter::new(merges.over_cap)
             .encode(family.encode_family(&[("reason", "over_cap")])?)?;
+        ConstCounter::new(node.merge_builds().waited_for_room())
+            .encode(family.encode_family(&[("reason", "no_room_in_memory")])?)?;
         let counter = ConstCounter::new(merges.over_plan);
         counter.encode(encoder.encode_descriptor(
             "merge_reckoning_over_plan",
@@ -1321,6 +1417,11 @@ impl Collector for Counted {
                 "writes_backlogged",
                 "Writes refused as their tenant held as many rows unflushed as it may",
                 flushing.backlogged,
+            ),
+            (
+                "writes_held_for_memory",
+                "Writes refused as the node had no memory for them",
+                flushing.full,
             ),
         ] {
             let counter = ConstCounter::new(count);

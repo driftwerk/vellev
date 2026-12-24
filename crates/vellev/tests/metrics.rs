@@ -75,6 +75,9 @@ async fn a_search_by_text_is_timed_whole_and_in_every_stage() {
     let body = json!({ "text": "fox", "limit": 10, "filter": filter });
     hybrid(&served, &key, body).await;
     let text = served.app.metrics().encoded();
+    let built = [("commit", vellev::COMMIT)];
+    assert_eq!(sample(&text, "vellev_build_info", &built), Some(1.0));
+    assert!(text.contains("# TYPE vellev_build_info gauge\n"), "{text}");
     for stage in Stage::ALL {
         assert_eq!(stage_count(&text, HYBRID, stage), 1.0, "{stage:?}\n{text}");
     }
@@ -321,6 +324,17 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
     };
     assert_eq!(value("vellev_flush_failures_total"), Some(0.0), "{text}");
     assert_eq!(value("vellev_writes_backlogged_total"), Some(0.0), "{text}");
+    // What shows a node refusing at capacity (DW-1052): there before the
+    // first refusal, so that an alert on its rise has where to rise from.
+    assert_eq!(
+        value("vellev_writes_held_for_memory_total"),
+        Some(0.0),
+        "{text}"
+    );
+    assert!(
+        text.contains("Writes refused as the node had no memory for them"),
+        "{text}"
+    );
     assert_eq!(
         value("vellev_merge_turns_let_go_total"),
         Some(0.0),

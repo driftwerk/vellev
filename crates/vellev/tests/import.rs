@@ -260,9 +260,21 @@ struct Proxy {
     rules: Arc<Mutex<Vec<Rule>>>,
     /// Every request's method and path, and when it came.
     asked: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
+    /// Changes whose body holds this are answered as too large.
+    refusing: Arc<Mutex<Option<String>>>,
 }
 
 impl Proxy {
+    /// Answer every request of changes that holds `marked` as too large,
+    /// until [`Self::relent`].
+    fn refuse(&self, marked: &str) {
+        *self.refusing.lock().unwrap() = Some(marked.to_string());
+    }
+
+    fn relent(&self) {
+        *self.refusing.lock().unwrap() = None;
+    }
+
     async fn to(url: &str) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = Self {
@@ -271,6 +283,7 @@ impl Proxy {
             http: reqwest::Client::new(),
             rules: Arc::default(),
             asked: Arc::default(),
+            refusing: Arc::default(),
         };
         let router = axum::Router::new()
             .fallback(Self::relay)
@@ -305,6 +318,13 @@ impl Proxy {
     fn answer(&self, skip: usize, has: &[&str], status: StatusCode, body: Value) {
         let nothing = Box::new(|_| Box::pin(async {}) as Doing);
         self.rule(skip, has, nothing, false, Some((status, body)));
+    }
+
+    /// Pass such a request on, and lose its answer, once.
+    fn lose(&self, skip: usize, has: &[&str]) {
+        let nothing = Box::new(|_| Box::pin(async {}) as Doing);
+        let lost = (StatusCode::BAD_GATEWAY, json!("lost"));
+        self.rule(skip, has, nothing, true, Some(lost));
     }
 
     fn rule(
@@ -348,9 +368,20 @@ impl Proxy {
     ) -> axum::response::Response {
         let (parts, body) = request.into_parts();
         let path = parts.uri.path_and_query().map_or("", |path| path.as_str());
-        let line = format!("{} {path}", parts.method);
+        // A read asked for strongly says so after its path.
+        let strong = parts.headers.contains_key("x-vellev-consistency");
+        let strong = if strong { " strong" } else { "" };
+        let line = format!("{} {path}{strong}", parts.method);
         let now = std::time::Instant::now();
         proxy.asked.lock().unwrap().push((now, line.clone()));
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let marked = proxy.refusing.lock().unwrap().clone();
+        if marked.is_some_and(|marked| {
+            line.contains("/changes") && String::from_utf8_lossy(&body).contains(&marked)
+        }) {
+            let (status, body) = too_large();
+            return (status, axum::Json(body)).into_response();
+        }
         let due = {
             let mut rules = proxy.rules.lock().unwrap();
             let fits = |has: &String| match has.strip_prefix('!') {
@@ -367,9 +398,9 @@ impl Proxy {
                 None => None,
             }
         };
-        let mut later = None;
+        let (mut later, mut instead) = (None, None);
         match due {
-            Some(rule) if rule.after => later = Some(rule.act),
+            Some(rule) if rule.after => (later, instead) = (Some(rule.act), rule.answer),
             Some(rule) => {
                 (rule.act)(line.clone()).await;
                 if let Some((status, body)) = rule.answer {
@@ -378,7 +409,6 @@ impl Proxy {
             }
             None => {}
         }
-        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         let mut passed = proxy
             .http
             .request(parts.method, format!("{}{path}", proxy.to))
@@ -394,6 +424,9 @@ impl Proxy {
         let bytes = answer.bytes().await.unwrap();
         if let Some(act) = later {
             act(line).await;
+        }
+        if let Some((status, body)) = instead {
+            return (status, axum::Json(body)).into_response();
         }
         let mut answer = (status, bytes).into_response();
         if let Some(kind) = kind {
@@ -1092,6 +1125,27 @@ async fn a_refusal_that_no_other_writer_explains_stops_the_run() {
         format!("{refused:#}").contains("being purged"),
         "{refused:#}"
     );
+}
+
+#[tokio::test]
+async fn a_page_the_node_cannot_hold_at_once_is_stored_an_object_at_a_time() {
+    let Some(importing) = Importing::new("VellevImportHeld", 10).await else {
+        return;
+    };
+    let large = json!({ "error": {
+        "code": "too_large",
+        "message": "this write would hold more than the node takes at once",
+        "limit": { "name": "held_bytes", "max": 1 },
+    } });
+    // The first request to change the tenant, which sees to its
+    // collections, is let through.
+    let changes = ["POST", "/changes"];
+    importing
+        .front
+        .answer(1, &changes, StatusCode::PAYLOAD_TOO_LARGE, large);
+    importing.run().await.unwrap();
+    assert!(importing.front.spent(), "no page was refused");
+    importing.assert_same().await;
 }
 
 #[tokio::test]
@@ -2022,7 +2076,366 @@ async fn an_object_as_large_as_a_request_takes_is_replaced_like_any_other() {
 }
 
 /// The requests of changes to the tenant, as the node is asked them.
-const APPLIED: [&str; 2] = ["POST ", "/changes"];
+const APPLY: [&str; 2] = ["POST ", "/changes"];
+
+fn too_large() -> (StatusCode, Value) {
+    (StatusCode::PAYLOAD_TOO_LARGE, json!("too large"))
+}
+
+#[tokio::test]
+async fn an_object_stored_by_a_try_whose_answer_was_lost_is_not_listed_as_refused() {
+    let Some(importing) = Importing::new("VellevImportLostAnswer", 3).await else {
+        return;
+    };
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    // Past the note of where the class came from: the page is refused,
+    // so that its objects are stored one at a time, and the first of
+    // those is stored, its answer lost, and the next try refused.
+    let (status, body) = too_large();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    importing.front.lose(0, &APPLY);
+    importing.front.answer(0, &APPLY, status, body);
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.classes[importing.class].refused, BTreeMap::new());
+    assert!(
+        !importing.front.asked(" strong").is_empty(),
+        "whether it was stored is read strongly"
+    );
+    assert_eq!(counts(&report, importing.class), ([3, 0, 0, 0, 0], [3; 3]));
+    importing.assert_same().await;
+}
+
+#[tokio::test]
+async fn an_object_no_try_stored_is_listed_as_refused_though_one_was_in_doubt() {
+    let Some(importing) = Importing::new("VellevImportLostRequest", 3).await else {
+        return;
+    };
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    let (status, body) = too_large();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    importing
+        .front
+        .answer(0, &APPLY, StatusCode::BAD_GATEWAY, json!("lost"));
+    // The next try; then, past the other two objects, the catch-up's page
+    // and object.
+    importing.front.answer(0, &APPLY, status, body.clone());
+    importing.front.answer(2, &APPLY, status, body.clone());
+    importing.front.answer(0, &APPLY, status, body);
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.classes[importing.class].refused.len(), 1);
+    assert_eq!(
+        counts(&report, importing.class),
+        ([2, 0, 0, 0, 0], [3, 2, 2])
+    );
+}
+
+#[tokio::test]
+async fn a_page_stored_by_a_try_whose_answer_was_lost_is_counted_as_stored_and_replaced() {
+    let Some(importing) = Importing::new("VellevImportLostPage", 3).await else {
+        return;
+    };
+    let (class, front) = (importing.class, &importing.front);
+    let (status, body) = too_large();
+    front.lose(1, &APPLY);
+    front.answer(0, &APPLY, status, body.clone());
+    let report = importing.run().await.unwrap();
+    assert!(front.spent());
+    assert_eq!(counts(&report, class), ([3, 0, 0, 0, 0], [3; 3]));
+
+    // And of a catch-up, which read the ledger before it wrote.
+    // With one stored again as it was, whose entry alone is written.
+    importing.weaviate.put(class, 1, changed(1)).await;
+    importing.weaviate.put(class, 2, object(2)).await;
+    front.lose(1, &APPLY);
+    front.answer(0, &APPLY, status, body);
+    let report = importing.run().await.unwrap();
+    assert!(front.spent());
+    assert_eq!(counts(&report, class), ([0, 1, 0, 0, 0], [3; 3]));
+    importing.assert_same().await;
+}
+
+#[tokio::test]
+async fn an_object_refused_in_the_walk_and_taken_in_the_catch_up_is_not_listed_as_refused() {
+    let Some(importing) = Importing::new("VellevImportRefusedThenTaken", 3).await else {
+        return;
+    };
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    // The page, and then the first of its objects alone.
+    let (status, body) = too_large();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    importing.front.answer(0, &APPLY, status, body);
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.classes[importing.class].refused, BTreeMap::new());
+    assert_eq!(counts(&report, importing.class), ([3, 0, 0, 0, 0], [3; 3]));
+    assert_eq!(report.outcome(false), Outcome::Settled);
+    importing.assert_same().await;
+}
+
+#[tokio::test]
+async fn an_object_whose_write_was_made_after_it_was_listed_as_refused_is_not_listed() {
+    let Some(importing) = Importing::new("VellevImportLateCommit", 3).await else {
+        return;
+    };
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    // The first object's write is made, its answer lost and the next try
+    // refused; the read that looks whether it was stored finds nothing,
+    // as of a write still waiting to be committed. The first read of its
+    // entry is the one before it is settled.
+    let (status, body) = too_large();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    importing.front.lose(0, &APPLY);
+    importing.front.answer(0, &APPLY, status, body);
+    let entry = format!("vellev_imported_{}/objects/", importing.class);
+    let missing = json!({ "error": { "code": "not_found", "message": "not yet" } });
+    importing
+        .front
+        .answer(1, &["GET ", &entry], StatusCode::NOT_FOUND, missing);
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.classes[importing.class].refused, BTreeMap::new());
+    // Which try stored it is not known, so the run does not count it.
+    assert_eq!(counts(&report, importing.class), ([2, 0, 0, 0, 0], [3; 3]));
+    assert_eq!(report.outcome(false), Outcome::Settled);
+    importing.assert_same().await;
+}
+
+#[tokio::test]
+async fn an_object_refused_in_the_walk_and_gone_before_the_catch_up_is_not_listed_as_refused() {
+    let Some(importing) = Importing::new("VellevImportRefusedThenGone", 3).await else {
+        return;
+    };
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    // The page, and then the first of its objects alone, which Weaviate
+    // deletes as the next is stored.
+    let (status, body) = too_large();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    importing.front.answer(0, &APPLY, status, body);
+    let (weaviate, class) = (importing.weaviate.clone(), importing.class);
+    importing.front.before(0, &APPLY, move |_| async move {
+        weaviate.delete(class, 0).await;
+    });
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.classes[class].refused, BTreeMap::new());
+    assert_eq!(counts(&report, class), ([2, 0, 0, 0, 0], [2; 3]));
+    assert_eq!(report.outcome(false), Outcome::Settled);
+}
+
+/// A note whose writes [`Proxy::refuse`] can be told to refuse.
+fn oversized() -> Value {
+    json!({ "title": "oversized note", "n": 0 })
+}
+
+/// Three notes taken up without a ledger, the first changed in Weaviate
+/// since to what the node refuses, and how to run that says nothing else
+/// wrote to the collection.
+async fn taken_up_with_one_refused(class: &'static str) -> Option<(Importing, Options)> {
+    let importing = Importing::new(class, 3).await?;
+    importing.run().await.unwrap();
+    importing.unledgered().await;
+    importing.weaviate.put(class, 0, oversized()).await;
+    importing.front.refuse("oversized");
+    let told = Options {
+        skip_refused: true,
+        sole_writer: true,
+        ..importing.options.clone()
+    };
+    Some((importing, told))
+}
+
+#[tokio::test]
+async fn an_object_refused_as_a_collection_is_taken_up_stays_the_imports() {
+    let Some((importing, told)) = taken_up_with_one_refused("VellevImportTakenRefused").await
+    else {
+        return;
+    };
+    let class = importing.class;
+    for _run in 0..2 {
+        let report = importing.run_as(&told).await.unwrap();
+        let copied = &report.classes[class];
+        assert_eq!(copied.refused.keys().collect::<Vec<_>>(), [&uuid(0)]);
+        assert_eq!((copied.kept, copied.withheld), (0, 0));
+        assert!(copied.caught_up(), "{copied:?}");
+        assert_eq!(report.outcome(false), Outcome::Unsettled);
+    }
+    // A run told nothing of other writers does not take it for another's.
+    let skipping = Options {
+        sole_writer: false,
+        ..told.clone()
+    };
+    let report = importing.run_as(&skipping).await.unwrap();
+    let copied = &report.classes[class];
+    assert_eq!((copied.kept, copied.withheld), (0, 1));
+    assert!(copied.caught_up(), "{copied:?}");
+
+    importing.front.relent();
+    let report = importing.run_as(&told).await.unwrap();
+    assert_eq!(report.classes[class].changed, 1);
+    assert_eq!(report.classes[class].refused, BTreeMap::new());
+    assert_eq!(report.outcome(false), Outcome::Settled);
+    importing.assert_same().await;
+}
+
+#[tokio::test]
+async fn an_object_refused_as_a_collection_is_taken_up_and_shortened_is_replaced() {
+    let Some((importing, told)) = taken_up_with_one_refused("VellevImportTakenShortened").await
+    else {
+        return;
+    };
+    let (weaviate, class) = (importing.weaviate.clone(), importing.class);
+    importing
+        .proxy
+        .before(0, &strs(&importing.first()), move |_| async move {
+            weaviate.put(class, 0, changed(0)).await;
+        });
+    let report = importing.run_as(&told).await.unwrap();
+    assert!(importing.proxy.spent());
+    let copied = &report.classes[class];
+    assert_eq!(copied.refused, BTreeMap::new());
+    assert_eq!((copied.changed, copied.kept), (1, 0));
+    assert_eq!(report.outcome(false), Outcome::Settled);
+    importing.assert_same().await;
+}
+
+/// Three notes imported with one named vector, the state then lost, and
+/// how to run that names another of the same size, whose replacement of
+/// the first note the node refuses. None has a later time in Weaviate.
+async fn another_vector_refused(class: &'static str) -> Option<(Importing, Options)> {
+    let importing = Importing::new(class, 0).await?;
+    let weaviate = &importing.weaviate;
+    let mut schema = Weaviate::schema(class);
+    let fields = schema.as_object_mut().unwrap();
+    fields.remove("vectorizer");
+    fields.remove("vectorIndexConfig");
+    let named = json!({
+        "vectorizer": { "none": {} },
+        "vectorIndexType": "hnsw",
+        "vectorIndexConfig": { "distance": "cosine" },
+    });
+    fields.insert("vectorConfig".into(), json!({ "a": named, "b": named }));
+    weaviate.drop(class).await;
+    weaviate
+        .send(Method::POST, "/v1/schema", Some(schema))
+        .await;
+    for n in 0..3 {
+        let properties = if n == 0 { oversized() } else { object(n) };
+        let body = json!({ "class": class, "id": uuid(n), "properties": properties,
+            "vectors": { "a": vector(n), "b": vector(n + 1) } });
+        weaviate.send(Method::POST, "/v1/objects", Some(body)).await;
+    }
+    let of = |name: &str| Options {
+        vectors: [(class.to_string(), name.to_string())].into(),
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    importing.run_as(&of("a")).await.unwrap();
+
+    std::fs::remove_file(&importing.options.state).unwrap();
+    importing.front.refuse("oversized");
+    let other = of("b");
+    Some((importing, other))
+}
+
+#[tokio::test]
+async fn an_object_refused_though_the_ledger_has_its_time_is_tried_again_and_listed() {
+    let Some((importing, other)) = another_vector_refused("VellevImportOtherVector").await else {
+        return;
+    };
+    let class = importing.class;
+    // The walk replaces every object; a later run tries the refused one
+    // again, though the walk is done and the catch-up saved.
+    for changed in [2, 0] {
+        let report = importing.run_as(&other).await.unwrap();
+        let copied = &report.classes[class];
+        assert_eq!(copied.refused.keys().collect::<Vec<_>>(), [&uuid(0)]);
+        assert_eq!(copied.changed, changed);
+        assert!(copied.caught_up(), "{copied:?}");
+        assert_eq!(report.outcome(false), Outcome::Unsettled);
+    }
+}
+
+#[tokio::test]
+async fn an_object_refused_in_a_walk_whose_run_then_stopped_is_listed_by_the_next() {
+    let Some((importing, other)) = another_vector_refused("VellevImportStoppedRefused").await
+    else {
+        return;
+    };
+    let class = importing.class;
+    // Weaviate fails the catch-up, once the walk has saved its page.
+    let failed = StatusCode::BAD_REQUEST;
+    importing
+        .proxy
+        .answer(0, &strs(&importing.first()), failed, json!({}));
+    let _ = importing.run_as(&other).await.unwrap_err();
+    assert!(importing.proxy.spent());
+
+    let report = importing.run_as(&other).await.unwrap();
+    let copied = &report.classes[class];
+    assert_eq!(copied.refused.keys().collect::<Vec<_>>(), [&uuid(0)]);
+    assert_eq!(report.outcome(false), Outcome::Unsettled);
+}
+
+#[tokio::test]
+async fn a_refused_object_weaviate_once_does_not_find_stays_listed() {
+    let Some(importing) = Importing::new("VellevImportRefusedUnfound", 20).await else {
+        return;
+    };
+    let class = importing.class;
+    importing.weaviate.put(class, 0, oversized()).await;
+    importing.front.refuse("oversized");
+    // Asked for by itself, to catch up with it.
+    let missing = StatusCode::NOT_FOUND;
+    importing
+        .proxy
+        .answer(0, &[&importing.object(0)], missing, json!({}));
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    let report = importing.run_as(&skipping).await.unwrap();
+    assert!(importing.proxy.spent());
+    let copied = &report.classes[class];
+    assert_eq!(copied.refused.keys().collect::<Vec<_>>(), [&uuid(0)]);
+    assert!(copied.caught_up(), "{copied:?}");
+}
+
+#[tokio::test]
+async fn an_imported_object_whose_replacement_is_refused_is_counted_once() {
+    let Some(importing) = Importing::new("VellevImportRefusedReplacing", 3).await else {
+        return;
+    };
+    let class = importing.class;
+    importing.run().await.unwrap();
+    importing.weaviate.put(class, 0, oversized()).await;
+    importing.front.refuse("oversized");
+    let skipping = Options {
+        skip_refused: true,
+        ..importing.options.clone()
+    };
+    let report = importing.run_as(&skipping).await.unwrap();
+    let copied = &report.classes[class];
+    assert_eq!(copied.refused.keys().collect::<Vec<_>>(), [&uuid(0)]);
+    assert!(copied.caught_up(), "{copied:?}");
+    assert_eq!(report.outcome(false), Outcome::Unsettled);
+}
 
 /// A node short of memory turns a write away, saying to wait.
 fn turned_away() -> (StatusCode, Value) {
@@ -2038,9 +2451,9 @@ async fn an_import_goes_on_past_more_refusals_than_a_client_has_tries() {
     // Past the note of where the class came from: its page is turned
     // away more often than the client tries.
     let (status, body) = turned_away();
-    importing.front.answer(1, &APPLIED, status, body.clone());
+    importing.front.answer(1, &APPLY, status, body.clone());
     for _ in 0..5 {
-        importing.front.answer(0, &APPLIED, status, body.clone());
+        importing.front.answer(0, &APPLY, status, body.clone());
     }
     assert_eq!(importing.counts().await, ([3, 0, 0, 0, 0], [3; 3]));
     assert!(importing.front.spent());
@@ -2057,9 +2470,9 @@ async fn an_import_goes_on_through_spells_longer_together_than_it_waits_for_one(
     // Two pages are turned away three times each, a second or more apart,
     // with a page accepted between.
     let (status, body) = turned_away();
-    importing.front.answer(1, &APPLIED, status, body.clone());
+    importing.front.answer(1, &APPLY, status, body.clone());
     for skip in [0, 0, 1, 0, 0] {
-        importing.front.answer(skip, &APPLIED, status, body.clone());
+        importing.front.answer(skip, &APPLY, status, body.clone());
     }
     let started = std::time::Instant::now();
     assert_eq!(importing.counts().await, ([3, 0, 0, 0, 0], [3; 3]));
@@ -2075,9 +2488,9 @@ async fn an_import_into_a_node_that_never_has_room_stops_and_says_how_to_go_on()
     };
     importing.options.stall = Duration::from_secs(3);
     let (status, body) = turned_away();
-    importing.front.answer(1, &APPLIED, status, body.clone());
+    importing.front.answer(1, &APPLY, status, body.clone());
     for _ in 0..30 {
-        importing.front.answer(0, &APPLIED, status, body.clone());
+        importing.front.answer(0, &APPLY, status, body.clone());
     }
     let stopped = tokio::time::timeout(Duration::from_secs(60), importing.run())
         .await

@@ -5,8 +5,10 @@
 //! node, as long as that cannot make a change twice. A read a node cannot
 //! do as it is set up is asked of every other address first, and then
 //! tried again like any other: behind one address there may be another
-//! node. A write it cannot do fails at once: one node makes a tenant's
-//! writes, whichever address is asked. Each write is named,
+//! node. A write it cannot do is asked of each address not yet asked, once
+//! and at once, and of none again, even one whose answer leaves it unknown
+//! whether it made the write: the write then fails as
+//! [`Error::is_unknown_outcome`]. Each write is named,
 //! the same on every try, and a node answers a try of a write it has
 //! already made as it did then, so a write whose fate is unknown is sent
 //! again like a read. A change given up after a try that may have made it
@@ -24,7 +26,8 @@ use vellev_api::{
     After, Backup, BackupRequest, BackupStatus, Backups, Batch, Bounded, Change, Changes, Code,
     Collections, Content, Counted, Described, Failure, Hybrid, IssuedKey, Keyword, Limit, Limits,
     Missing, Nearest, Objects, Page, Reason, RestorePoints, RestoreTo, RestoreWindow, Restored,
-    Results, Stored, TenantKey, TenantKeys, Tenants, VectorFormat, Written, AFTER, REQUEST, ROOT,
+    Results, Stored, TenantKey, TenantKeys, Tenants, VectorFormat, Written, AFTER, CONSISTENCY,
+    REQUEST, ROOT,
 };
 use vellev_core::{Collection, CollectionName, ObjectId, Property, RequestId, TenantId, Version};
 use vellev_index::filter::Filter;
@@ -87,9 +90,11 @@ pub enum Error {
     },
     /// A change failed, and though `source`, how its last try did, says
     /// that try had no effect, an earlier one may have made the change.
+    /// For a write a node said it could not embed, `source` is that word,
+    /// though another address may have failed otherwise since.
     /// What `source` says of the failure is said here too, by
     /// [`Error::code`] and the rest.
-    #[error("an earlier try may have made the change; the last failed: {source}")]
+    #[error("an earlier try may have made the change: {source}")]
     #[non_exhaustive]
     Unsettled { source: Box<Error> },
     #[error("{0}")]
@@ -127,10 +132,11 @@ impl Error {
         self.code() == Some(Code::NotFound)
     }
 
-    /// Whether the node that answered last cannot use the collection's
+    /// Whether the node that answered last, or for a write any node asked
+    /// that none bettered, cannot use the collection's
     /// embedding model as it is set up: for a read, after every address
-    /// was asked and the tries were spent; for a write, the node that
-    /// holds the tenant, asked once. Nothing was done, unless
+    /// was asked and the tries were spent; for a write, once every
+    /// address was asked. Nothing was done, unless
     /// [`Error::is_unknown_outcome`] says an earlier try may have. Keep the
     /// request, and send it again once a node has been put right; do not drop it.
     /// [`Error::reason`] says where the fault lies.
@@ -236,6 +242,7 @@ impl Error {
                 | Code::NotFound
                 | Code::Conflict
                 | Code::Limited
+                | Code::TooLarge
                 | Code::Internal
                 | Code::Unknown => Fate::Final,
                 // A code added after this client was built. A failure that
@@ -276,9 +283,10 @@ pub struct Options {
     /// better a search ranked by the words alone costs none. A write is
     /// sent at most this many times, unless it is waiting out a node that
     /// turns it away: see [`Self::turned_away_for`]. Otherwise a request
-    /// may take as long as
-    /// that many tries of [`Self::timeout`] each, and the waits between,
-    /// none longer than a minute.
+    /// may take as long as that many tries of [`Self::timeout`] each, and
+    /// the waits between, none longer than a minute. Once a node has said
+    /// it cannot do a write, each address not yet asked is asked once,
+    /// whatever the tries, and no other, and nothing is waited out.
     pub attempts: u32,
     /// How long to wait before an address is asked again; each wait after
     /// is twice the one before, up to five seconds. An address that turns
@@ -428,6 +436,7 @@ pub struct Client {
     inner: Arc<Inner>,
     timeout: Duration,
     turned_away_for: Duration,
+    strong: bool,
 }
 
 impl std::fmt::Debug for Client {
@@ -490,6 +499,7 @@ impl Client {
         Ok(Self {
             timeout: options.timeout,
             turned_away_for: options.turned_away_for,
+            strong: false,
             inner: Arc::new(Inner {
                 nodes,
                 key,
@@ -510,6 +520,17 @@ impl Client {
     pub fn within(&self, timeout: Duration) -> Self {
         Self {
             timeout,
+            ..self.clone()
+        }
+    }
+
+    /// This client with every read answered only once the node has all
+    /// that was committed before it, this client's writes or another's,
+    /// those whose answers were lost among them. Slower than the default,
+    /// which is a read at or past this client's last answered write.
+    pub fn strong(&self) -> Self {
+        Self {
+            strong: true,
             ..self.clone()
         }
     }
@@ -623,9 +644,11 @@ impl Client {
     /// answer is given, and failing one the answer kept, never a failure.
     /// Only a whole answer teaches the client which node to ask first.
     ///
-    /// A write a node cannot do as it is set up fails there and then: it
-    /// is made by the one node that holds its tenant whichever address is
-    /// asked, so every address would say the same.
+    /// A write a node cannot do as it is set up was refused before any of
+    /// it was applied, so each address not yet asked is asked it, once and
+    /// at once: the tenant may be nobody's yet, or an address may serve on
+    /// its own. One that makes it, or refuses it for good, answers for the
+    /// request; failing that the first refusal, of the model, is given.
     async fn ask_for<T: DeserializeOwned>(
         &self,
         kind: Kind,
@@ -691,6 +714,8 @@ impl Client {
         let mut unsure = false;
         // When the request was first turned away.
         let mut turned_away = None;
+        // A node's word that it cannot use the model for this write.
+        let mut cannot = None;
         loop {
             let (after, request) = match kind {
                 Kind::Read => (tenant.and_then(|tenant| self.after(tenant)), None),
@@ -713,9 +738,23 @@ impl Client {
                 Err(failure) => {
                     unsure |= kind != Kind::Read && failure.fate() == Fate::Unknown;
                     let tried = match (&failure, failure.fate(), kind) {
-                        (_, Fate::Final, _) | (_, Fate::NotByThisNode, Kind::Write(_)) => None,
+                        (_, Fate::Final, _) => None,
+                        // A write told only that the tenant is not served
+                        // there ends at once.
+                        (
+                            Error::Api {
+                                code: Code::NotServedHere,
+                                ..
+                            },
+                            _,
+                            Kind::Write(_),
+                        ) if cannot.is_none() => None,
                         (Error::Limited { wait, .. }, ..) => {
-                            self.inner.waited.fetch_add(1, Ordering::Relaxed);
+                            // Not waited out where each address is only
+                            // being asked once for a model.
+                            if cannot.is_none() {
+                                self.inner.waited.fetch_add(1, Ordering::Relaxed);
+                            }
                             let since = *turned_away.get_or_insert_with(Instant::now);
                             Some(match since.elapsed() < self.turned_away_for {
                                 true => Tried::ToldToWait(*wait),
@@ -739,10 +778,29 @@ impl Client {
                         ) => Some(Tried::Busy(*wait)),
                         (_, Fate::NoEffect | Fate::Unknown, _) => Some(Tried::MayPass),
                     };
-                    kept = Err(failure);
-                    match tried {
-                        Some(tried) => tried,
-                        None => return settled(kept, unsure),
+                    let Some(tried) = tried else {
+                        return settled(Err(failure), unsure);
+                    };
+                    let write = matches!(kind, Kind::Write(_));
+                    if write && failure.code() == Some(Code::ModelUnavailable) {
+                        cannot.get_or_insert(failure);
+                    } else {
+                        kept = Err(failure);
+                    }
+                    if cannot.is_some() {
+                        // Each address not yet asked, and then no more.
+                        match schedule.unasked() {
+                            Some(address) => node = address,
+                            None => {
+                                if let Some(cannot) = cannot {
+                                    kept = Err(cannot);
+                                }
+                                return settled(kept, unsure);
+                            }
+                        }
+                        continue;
+                    } else {
+                        tried
                     }
                 }
             };
@@ -796,6 +854,10 @@ impl Client {
         let request = match after {
             Some(after) => request.header(AFTER, after.to_string()),
             None => request,
+        };
+        let request = match self.strong {
+            true => request.header(CONSISTENCY, "strong"),
+            false => request,
         };
         let request = match named {
             Some(named) => request.header(REQUEST, named.to_string()),
@@ -859,6 +921,14 @@ impl Tenant {
     pub fn patient(&self, turned_away_for: Duration) -> Self {
         Self {
             client: self.client.patient(turned_away_for),
+            id: self.id.clone(),
+        }
+    }
+
+    /// This tenant through [`Client::strong`].
+    pub fn strong(&self) -> Self {
+        Self {
+            client: self.client.strong(),
             id: self.id.clone(),
         }
     }

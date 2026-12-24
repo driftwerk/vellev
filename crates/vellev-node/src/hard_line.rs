@@ -29,6 +29,14 @@ pub trait AnonBytes: std::fmt::Debug + Send + Sync {
 pub struct HardLine {
     /// Merges are stopped while the measured bytes are at or past this.
     pub at: u64,
+    /// Writes are refused, [`crate::NodeError::Full`], while the measured
+    /// bytes are at or past this (DW-1052): below [`Self::at`], so that what
+    /// flushes and merges under way still take has room.
+    pub writes_at: u64,
+    /// No merge is begun whose build is reckoned to take the measured bytes
+    /// past this (DW-1052): stopped at [`Self::at`], one begun with no room
+    /// allocates faster than it is stopped.
+    pub merges_under: u64,
     /// How much more than was measured at the last stop has the line act
     /// again without waiting.
     pub rise: u64,
@@ -38,6 +46,17 @@ pub struct HardLine {
     /// must be met without a break before it acts.
     pub settle: Duration,
     pub anon: Arc<dyn AnonBytes>,
+}
+
+/// The room left under a [`HardLine`], for merges to be begun in.
+#[derive(Debug)]
+pub(crate) struct UnderTheLine(pub(crate) HardLine);
+
+impl vellev_storage::Room for UnderTheLine {
+    fn bytes(&self) -> Option<usize> {
+        let left = self.0.merges_under.saturating_sub(self.0.anon.anon()?);
+        Some(usize::try_from(left).unwrap_or(usize::MAX))
+    }
 }
 
 impl HardLine {
@@ -253,6 +272,8 @@ mod tests {
     fn line() -> HardLine {
         HardLine {
             at: 100,
+            writes_at: 90,
+            merges_under: 100,
             rise: 5,
             every: Duration::from_secs(1),
             settle: SETTLE,

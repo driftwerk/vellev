@@ -27,6 +27,7 @@ use vellev_storage::{
     Condition, Fused, Hit, Mutation, Query as VectorQuery, Receipt, Scored, State, DEFAULT_ALPHA,
 };
 
+use crate::changed::Changed;
 use crate::identity::Viewer;
 use crate::metrics::{self, Stage};
 use crate::problem::ApiError;
@@ -71,16 +72,21 @@ impl<T: DeserializeOwned + Serialize> FromRequest<App> for Strict<T> {
 
     async fn from_request(request: axum::extract::Request, app: &App) -> Result<Self, ApiError> {
         let Json(sent) = json::<Document>(request, app).await?;
-        let read = T::deserialize(&sent).map_err(|error| ApiError::invalid(error.to_string()))?;
-        let understood =
-            serde_json::to_value(&read).map_err(|error| ApiError::invalid(error.to_string()))?;
-        match not_understood(&sent, &understood) {
-            Some(steps) => Err(ApiError::invalid(format!(
-                "unknown field `{}`",
-                path(&steps)
-            ))),
-            None => Ok(Strict(read)),
-        }
+        strictly(&sent).map(Strict)
+    }
+}
+
+/// `sent` read as a `T`, refused if that drops anything of it.
+pub(crate) fn strictly<T: DeserializeOwned + Serialize>(sent: &Document) -> Result<T, ApiError> {
+    let read = T::deserialize(sent).map_err(|error| ApiError::invalid(error.to_string()))?;
+    let understood =
+        serde_json::to_value(&read).map_err(|error| ApiError::invalid(error.to_string()))?;
+    match not_understood(sent, &understood) {
+        Some(steps) => Err(ApiError::invalid(format!(
+            "unknown field `{}`",
+            path(&steps)
+        ))),
+        None => Ok(read),
     }
 }
 
@@ -115,7 +121,10 @@ impl<T: DeserializeOwned + Serialize + Default> FromRequest<App> for IfSent<T> {
 
 /// The first field of `sent` that reading it into `understood` dropped,
 /// as the steps to it from the outside in. A null is as good as absent.
-fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<Step<'a>>> {
+pub(crate) fn not_understood<'a>(
+    sent: &'a Document,
+    understood: &Document,
+) -> Option<Vec<Step<'a>>> {
     let deeper = |step: Step<'a>, mut rest: Vec<Step<'a>>| {
         rest.insert(0, step);
         rest
@@ -128,9 +137,8 @@ fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<S
                         not_understood(value, kept).map(|rest| deeper(Step::Field(name), rest))
                     }
                     None if value.is_null() => None,
-                    // A collection's `backup` is not written back when it
-                    // is true, its default: sent so, it is understood.
-                    None if name == "backup" && *value == Document::Bool(true) => None,
+                    // Sent as its default, which is not written back.
+                    None if *value == Document::Bool(true) && left_out(name, understood) => None,
                     None => Some(vec![Step::Field(name)]),
                 })
         }
@@ -145,14 +153,24 @@ fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<S
     }
 }
 
+/// Whether `name` is a field of `understood` that is not written back when
+/// true, its default: a collection's `backup`, or a property's `stored`.
+fn left_out(name: &str, understood: &serde_json::Map<String, Document>) -> bool {
+    match name {
+        "backup" => understood.contains_key("embedding"),
+        "stored" => understood.contains_key("data_type"),
+        _ => false,
+    }
+}
+
 /// One step into a JSON document.
-enum Step<'a> {
+pub(crate) enum Step<'a> {
     Field(&'a str),
     Item(usize),
 }
 
 /// Steps written as a path, `properties[0].searchable`.
-fn path(steps: &[Step<'_>]) -> String {
+pub(crate) fn path(steps: &[Step<'_>]) -> String {
     steps
         .iter()
         .enumerate()
@@ -880,13 +898,13 @@ pub async fn changes(
     Shared(app): Shared<App>,
     Named(tenant): Named<TenantId>,
     Requested(request): Requested,
-    Strict(batch): Strict<Batch>,
+    Changed(changes): Changed,
 ) -> Answer<Written> {
     write(
         &app,
         &tenant,
         request,
-        batch.changes.into_iter().map(mutation).collect(),
+        changes.into_iter().map(mutation).collect(),
     )
     .await
 }
@@ -1494,10 +1512,11 @@ mod tests {
 
     #[test]
     fn a_collection_saying_it_is_backed_up_is_understood() {
-        let kept = serde_json::json!({ "name": "code" });
-        let sent = serde_json::json!({ "name": "code", "backup": true });
+        // A collection is what is written back with an `embedding`.
+        let kept = serde_json::json!({ "name": "code", "embedding": {} });
+        let sent = serde_json::json!({ "name": "code", "embedding": {}, "backup": true });
         assert!(not_understood(&sent, &kept).is_none());
-        let misspelt = serde_json::json!({ "name": "code", "bakcup": true });
+        let misspelt = serde_json::json!({ "name": "code", "embedding": {}, "bakcup": true });
         assert!(not_understood(&misspelt, &kept).is_some());
     }
 }
