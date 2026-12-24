@@ -510,8 +510,9 @@ of about 30 MiB at once killed a 2 GiB node (DW-1052). The two limits:
 
 - `VELLEV_UNFLUSHED_MB` bounds the rows not yet flushed, across all
   tenants; unset, it is an eighth of the cgroup's `memory.max`, and 0 is no
-  bound (the memory line below still holds). The write that reaches it is
-  taken whole, so the rows can stand at the bound and one write more. Past half of it the tenants
+  bound (the memory line below still applies). The write that reaches it is
+  taken whole, so while flushes work the rows can pass the bound by less than
+  one write; while they fail, one more write per tenant can pass it. Past half of it the tenants
   holding the most are flushed early, two at a time, however few their rows.
   A tenant whose flushes are failing is refused once it holds a quarter of
   the bound, or the failing hold half of it between them, so that they do not

@@ -610,8 +610,9 @@ whole (write beside it and rename), so that none is read half-written.
 - **A node bounds its unflushed rows in bytes**, refusing writes with 429 and a
   `retry-after`: past `VELLEV_UNFLUSHED_MB` of unflushed rows across its
   tenants (an eighth of `memory.max` unless set), and while its anonymous
-  memory is within ten points of the hard line. The last write let in can
-  pass the bound, by less than itself. Tenants holding the most are
+  memory is within ten points of the hard line. While flushes work the
+  last write let in can pass the bound, by less than itself; while they fail,
+  one more write per tenant can. Tenants holding the most are
   flushed early, so there can be more, smaller segments. No merge is begun
   that does not fit under the hard line, a smaller one being made if one
   does. `VELLEV_UNFLUSHED_MB=0` turns off the bound, not the memory line. New:

@@ -7,9 +7,11 @@
 //! most are flushed early, [`AT_ONCE`] at a time. At the whole of it writes
 //! are refused, [`NodeError::Full`], until a flush frees room, and so they
 //! are while the measured memory is at the line for writes. A write is let in
-//! while what is held is under the bound, whatever its own size, so the bound
-//! can be passed by one write and by no more: what each is let in with is
-//! counted before the next is weighed, under one lock.
+//! while what is held is under the bound, whatever its own size. What each is
+//! let in with is counted before the next is weighed, under one lock, so
+//! while flushes work the bound is passed by one write and no more. While they
+//! fail one more write of each tenant can pass it: with nothing that can be
+//! freed a write is taken.
 //!
 //! A tenant is stuck while its flushes fail or its hold has run out: what it
 //! holds cannot be freed. A failing tenant takes writes only while it holds
