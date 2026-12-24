@@ -456,6 +456,10 @@ its records again at its next turn, until a slot is free. So 16 tenants with
 more than 4,000 records each, or whose records keep failing to read, all at
 once, can hold the others back: look at `backup_records_incomplete` in the
 stops and at `vellev_log_plans_failed_total`.
+A list is dropped, filling or not, when its tenant is no longer served by the
+node, or has not been planned for two rotations of the tenants planned (a
+tenant deleted, or whose shipping is paused or stalled), so that it cannot
+hold a slot for ever.
 
 - `vellev_log_plan_candidate_links`, `_candidate_frames`, `_candidate_bytes`:
   what the last plans of the tenants found, added up. They say what a

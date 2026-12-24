@@ -142,11 +142,22 @@ impl State {
         self.resumes.retain(|tenant, _| served(tenant));
         self.last.retain(|tenant, _| served(tenant));
         self.touched.retain(|tenant, _| served(tenant));
+        self.records.retain(|tenant, _| served(tenant));
     }
 
     /// A list of backup records its tenant has not used for more than two
     /// rotations goes, still being filled or not.
-    fn forget_idle(&mut self) {}
+    fn forget_idle(&mut self) {
+        // Each plan counts two turns (its list kept, then its resume), so a
+        // rotation of the tenants planned is twice their number, and two
+        // rotations four times; at least the lists a node holds.
+        let window = 4 * self.last.len().max(RECORDS_KEPT) as u64;
+        let (turn, touched) = (self.turn, &self.touched);
+        self.records.retain(|tenant, _| {
+            let used = touched.get(tenant).copied().unwrap_or(0);
+            turn.saturating_sub(used) <= window
+        });
+    }
 
     /// Keep `cache`, the list of `tenant`'s backup records. One still being
     /// filled is never dropped for another's: if there are too many, a list
