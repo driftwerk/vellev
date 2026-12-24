@@ -492,9 +492,8 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     if first.header.committed_at > cutoff {
         return stopped(Stopped::NothingOldEnough);
     }
-    let at;
-    if newest.header.committed_at <= cutoff {
-        at = shipped;
+    let at = if newest.header.committed_at <= cutoff {
+        shipped
     } else {
         let (mut low, mut high) = (lowest, shipped);
         while high.0.saturating_sub(low.0) > 1 {
@@ -521,8 +520,8 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 _ => high = mid,
             }
         }
-        at = low;
-    }
+        low
+    };
 
     // `F`, the newest checkpoint at or below `L` whose history is whole.
     let mut link = match read_link(blobs, timeline, at, &mut spent).await? {
@@ -707,7 +706,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
 
 /// What reading the link at a position found.
 enum Read {
-    Found(Link),
+    Found(Box<Link>),
     /// Not there.
     Missing,
     /// There, and not a link of this timeline at that position, or not one
@@ -726,7 +725,7 @@ async fn read_link(
     match link_at(blobs, timeline, position).await {
         Ok(link) if link.header.position == position && Timeline::of(&link.header) == *timeline => {
             spent.link(&link);
-            Ok(Read::Found(link))
+            Ok(Read::Found(Box::new(link)))
         }
         Ok(_) => Ok(Read::Unreadable),
         Err(StorageError::Missing { .. }) => Ok(Read::Missing),
@@ -807,8 +806,7 @@ mod tests {
             let newest_below: Vec<LogPosition> = whole
                 .iter()
                 .copied()
-                .filter(|position| position.0 < at)
-                .next_back()
+                .rfind(|position| position.0 < at)
                 .into_iter()
                 .collect();
             prop_assert_eq!(

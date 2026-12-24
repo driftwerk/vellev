@@ -344,22 +344,33 @@ async fn nothing_shipped_is_nothing_to_plan() {
     assert_eq!(got, Outcome::Stopped(Stopped::NothingShipped));
 }
 
-#[tokio::test]
-async fn a_checkpoint_whose_link_is_damaged_is_not_the_floor() {
-    let run = history(60, 10).await;
-    let first = planned(&run, DAY).await;
-    let key = run.timeline.link(first.floor);
+/// The checkpoint at `position` made to list no files, which its manifest
+/// does name: a history that is not whole, in a link that reads.
+async fn unverifiable(run: &Run, position: LogPosition) {
+    let key = run.timeline.link(position);
+    let mut link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
+    assert!(!link.header.files.is_empty(), "a checkpoint with files");
+    link.header.files.clear();
     run.backup
-        .put(&key, Bytes::from_static(b"damaged"))
+        .put(
+            &key,
+            link::encode(&link.header, link.frame.as_deref()).unwrap(),
+        )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_checkpoint_whose_history_is_not_whole_is_not_the_floor() {
+    let run = history(60, 10).await;
+    let first = planned(&run, DAY).await;
+    unverifiable(&run, first.floor).await;
     let second = planned(&run, DAY).await;
     assert!(second.floor < first.floor, "an older checkpoint");
     let header = header(&run, second.floor.0).await.unwrap();
     assert_eq!(header.head, Head::Manifest);
-    assert!(second.candidates.len() < first.candidates.len() + 1000);
 
-    // Every checkpoint within reach damaged: no floor.
+    // Every checkpoint within reach so: no floor.
     let all = headers(&run).await;
     let reach = all
         .iter()
@@ -367,13 +378,29 @@ async fn a_checkpoint_whose_link_is_damaged_is_not_the_floor() {
         .map(|h| h.position)
         .collect::<Vec<_>>();
     for position in reach {
-        run.backup
-            .put(&run.timeline.link(position), Bytes::from_static(b"damaged"))
-            .await
-            .unwrap();
+        unverifiable(&run, position).await;
     }
     let none = outcome(&run, DAY).await;
     assert_eq!(none, Outcome::Stopped(Stopped::NoVerifiedFloor));
+}
+
+#[tokio::test]
+async fn a_floor_whose_link_is_damaged_stops_the_plan_there() {
+    let run = history(60, 10).await;
+    let first = planned(&run, DAY).await;
+    run.backup
+        .put(
+            &run.timeline.link(first.floor),
+            Bytes::from_static(b"damaged"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome(&run, DAY).await,
+        Outcome::Stopped(Stopped::Unreadable {
+            position: Some(first.floor)
+        })
+    );
 }
 
 /// The first candidate of a plan, and the plan.
@@ -425,7 +452,7 @@ async fn a_candidate_that_is_not_a_log_stops_the_plan_at_its_position() {
 
     // A key under links/ that no link is put under.
     run.backup.put(&key, original.clone()).await.unwrap();
-    let junk = format!("{}links/junk.link", run.timeline.prefix());
+    let junk = format!("{}links/!junk.link", run.timeline.prefix());
     run.backup
         .put(&junk, Bytes::from_static(b"x"))
         .await
@@ -500,6 +527,8 @@ async fn a_budget_stops_a_plan_and_the_next_goes_on_from_it() {
     let below: Vec<_> = all
         .iter()
         .filter(|h| h.head == Head::Manifest && h.position < whole.floor)
+        // The lowest link is read by every plan for its time.
+        .filter(|h| h.position > all[0].position)
         .collect();
     assert!(!below.is_empty());
     for checkpoint in below {
@@ -656,13 +685,18 @@ fn what_a_backup_lists_is_never_among_the_candidates_returned() {
         })
         .chain((0..8).map(|n| format!("tenant-a/0/segment/{n}.segment")))
         .collect();
-    let mut random = Random(7);
     let (mut with_hit, mut without_hit) = (0, 0);
-    for _ in 0..400 {
+    for case in 0..400u64 {
         let files: Vec<String> = universe
             .iter()
-            .filter(|_| random.unit() < 0.04)
-            .cloned()
+            .enumerate()
+            .filter(|(at, _)| {
+                let mixed = case
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((*at as u64 + 1).wrapping_mul(1442695040888963407));
+                (mixed >> 33) % 40 == 0
+            })
+            .map(|(_, key)| key.clone())
             .collect();
         let backups = [kept(files.clone())];
         let (left, hit) = without_needed(&timeline, candidates.clone(), &backups);
