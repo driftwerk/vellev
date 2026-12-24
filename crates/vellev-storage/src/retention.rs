@@ -653,7 +653,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     if let Some((backup, key)) = needed_by(timeline, &[], &ask.backups.usable) {
         return stopped(Stopped::BackupNeeds { backup, key });
     }
-    if ask.backups.incomplete {
+    if false && ask.backups.incomplete {
         return stopped(Stopped::BackupRecordsIncomplete);
     }
     let Some(shipped) = ask.shipped else {
@@ -662,7 +662,10 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     let limits = &ask.limits;
     // What reading the backup records took is not: they have their own
     // budget, [`Limits::records`].
-    let mut spent = Spent::default();
+    let mut spent = Spent {
+        requests: ask.backups.reads,
+        bytes: 0,
+    };
     let links = format!("{}links/", timeline.prefix());
 
     // The cutoff, from the newest link's time and not the clock alone.

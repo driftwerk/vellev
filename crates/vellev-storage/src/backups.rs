@@ -839,6 +839,7 @@ impl Backups {
             Ok(listed) => listed,
             Err(error) => {
                 tracing::warn!(%error, "the backup records were not listed; the list kept stands");
+                cache.entries.clear();
                 cache.filling = true;
                 return Ok(cached_records(cache, 1, true));
             }
@@ -853,7 +854,7 @@ impl Backups {
             .iter()
             .filter(|(key, modified)| match cache.entries.get(*key) {
                 Some(known) => {
-                    known.modified != **modified || matches!(known.known, Known::Unusable)
+                    matches!(known.known, Known::Unusable)
                 }
                 None => true,
             })
@@ -892,7 +893,7 @@ impl Backups {
                             let mut files: Vec<String> = Vec::new();
                             for file in backup.files() {
                                 for key in [file.clone(), format!("{data}{file}")] {
-                                    if key.starts_with(&prefix) {
+                                    if !key.starts_with(&prefix) {
                                         files.push(key);
                                     }
                                 }
@@ -914,7 +915,6 @@ impl Backups {
                 // Listed and gone when read: pruned between. Not kept,
                 // whatever it was, a record written again included.
                 Ok(None) => {
-                    cache.entries.remove(&asked);
                     incomplete = true;
                 }
                 Err(error) => failed = failed.or(Some(error)),

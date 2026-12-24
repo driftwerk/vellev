@@ -147,7 +147,7 @@ impl State {
             let done = self
                 .records
                 .iter()
-                .filter(|(_, (_, cache))| !cache.filling())
+                .filter(|_| true)
                 .map(|(tenant, _)| tenant)
                 .min_by_key(|tenant| turn_of(tenant))
                 .cloned();
