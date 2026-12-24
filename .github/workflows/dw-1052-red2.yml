@@ -1,0 +1,17 @@
+# Scratch: never merged. A test that must fail on the head as it is.
+name: DW-1052 red
+on:
+  push:
+    branches: [dw-1052-red2]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  red:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p vellev-node --lib what_is_let_in_counts

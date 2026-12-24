@@ -5092,6 +5092,37 @@ mod tests {
         assert!(walks <= most, "{walks} walks, {most} expected at the most");
     }
 
+    /// What one tenant has been let in with counts against the next one's
+    /// write at once, not from the next walk (DW-1052).
+    #[tokio::test]
+    async fn what_is_let_in_counts_against_the_next_tenant_at_once() {
+        let store = object_store::memory::InMemory::new();
+        let node = Node::new(
+            Arc::new(vellev_storage::coordinator::MemoryCoordinator::default()),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                unflushed_bytes: Some(1 << 20),
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let mut tenants = Vec::new();
+        for n in 0..8 {
+            let id = TenantId::new(format!("t{n}")).unwrap();
+            node.create_tenant(&id).await.unwrap();
+            tenants.push(node.tenant(&id).await.unwrap());
+        }
+        // Nothing is awaited from here, and no walk falls due in the time.
+        let mut let_in = Vec::new();
+        for tenant in &tenants {
+            if let Ok(coming) = node.0.unflushed.admit(&tenant.work, 400 << 10) {
+                let_in.push(coming);
+            }
+        }
+        assert_eq!(let_in.len(), 3, "400 KiB each against 1 MiB");
+    }
+
     #[tokio::test]
     async fn a_collection_whose_clients_supply_the_vectors_is_never_embedded_for() {
         let supplied = Embedding {
