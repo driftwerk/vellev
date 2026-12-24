@@ -301,11 +301,12 @@ pub struct Options {
     /// fails in another way that may pass, as while a node restarts. It
     /// is the same request every time, and a node answers a try of a
     /// write it has made as it did then before it can turn it away, so a
-    /// write is not made twice. The wait ends early if a node says it
-    /// cannot use the model for a write, when each address not yet asked
-    /// is asked once, or if a write is told its tenant is not served. It remembers one for 15 minutes: with a
-    /// longer time than that, a write whose tries could not reach the
-    /// node for longer may be made again.
+    /// write is not made twice. A node remembers a write it has made for
+    /// 15 minutes: with a longer time than that, a write whose tries could
+    /// not reach the node for longer may be made again. The wait ends
+    /// early if a node says it cannot use the model for a write, when each
+    /// address not yet asked is asked once, or if a write is told its
+    /// tenant is not served.
     ///
     /// Zero, the default, keeps a caller with somebody waiting from being
     /// held: such a request has its tries and no more. A bulk writer
