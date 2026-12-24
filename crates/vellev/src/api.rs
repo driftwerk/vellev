@@ -27,6 +27,7 @@ use vellev_storage::{
     Condition, Fused, Hit, Mutation, Query as VectorQuery, Receipt, Scored, State, DEFAULT_ALPHA,
 };
 
+use crate::changed::Changed;
 use crate::identity::Viewer;
 use crate::metrics::{self, Stage};
 use crate::problem::ApiError;
@@ -115,7 +116,7 @@ impl<T: DeserializeOwned + Serialize + Default> FromRequest<App> for IfSent<T> {
 
 /// The first field of `sent` that reading it into `understood` dropped,
 /// as the steps to it from the outside in. A null is as good as absent.
-fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<Step<'a>>> {
+pub(crate) fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<Step<'a>>> {
     let deeper = |step: Step<'a>, mut rest: Vec<Step<'a>>| {
         rest.insert(0, step);
         rest
@@ -155,13 +156,13 @@ fn left_out(name: &str, understood: &serde_json::Map<String, Document>) -> bool 
 }
 
 /// One step into a JSON document.
-enum Step<'a> {
+pub(crate) enum Step<'a> {
     Field(&'a str),
     Item(usize),
 }
 
 /// Steps written as a path, `properties[0].searchable`.
-fn path(steps: &[Step<'_>]) -> String {
+pub(crate) fn path(steps: &[Step<'_>]) -> String {
     steps
         .iter()
         .enumerate()
@@ -889,13 +890,13 @@ pub async fn changes(
     Shared(app): Shared<App>,
     Named(tenant): Named<TenantId>,
     Requested(request): Requested,
-    Strict(batch): Strict<Batch>,
+    Changed(changes): Changed,
 ) -> Answer<Written> {
     write(
         &app,
         &tenant,
         request,
-        batch.changes.into_iter().map(mutation).collect(),
+        changes.into_iter().map(mutation).collect(),
     )
     .await
 }

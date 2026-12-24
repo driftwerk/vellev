@@ -8,6 +8,7 @@ pub const COMMIT: &str = match option_env!("VELLEV_COMMIT") {
 };
 
 mod admission;
+mod changed;
 pub mod allocator;
 mod api;
 pub mod audit;
