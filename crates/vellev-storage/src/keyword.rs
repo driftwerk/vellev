@@ -348,7 +348,18 @@ fn top<'a>(
             .block_at(row, parameters, clause.weight, clause.average)
     };
     loop {
-        walks.retain(|walk| walk.cursor.row().is_some());
+        // Finished walks are dropped, and the blocks below summed, by hand:
+        // by `retain` and `collect` it was left to how the crate happened to
+        // be split whether they were inlined here, and a search ran three per
+        // cent more instructions when they were not (DW-1052).
+        let mut left = 0;
+        for at in 0..walks.len() {
+            if walks[at].cursor.row().is_some() {
+                walks.swap(left, at);
+                left += 1;
+            }
+        }
+        walks.truncate(left);
         walks.sort_by_key(|walk| walk.cursor.row());
         let threshold = best.threshold();
         let mut reach = 0.0;
@@ -370,20 +381,21 @@ fn top<'a>(
                 .iter()
                 .take_while(|walk| walk.cursor.row() == Some(row))
                 .count();
-        let blocks: Vec<(u32, f32)> = match threshold {
-            Some(_) => walks[..=level]
-                .iter()
-                .filter_map(|walk| block_at(walk, row))
-                .collect(),
-            None => Vec::new(),
-        };
-        let within: f32 = blocks.iter().map(|(_, bound)| bound).sum();
+        // What the blocks holding the row could score, and the first row
+        // past the one of them that ends soonest.
+        let mut within = 0.0_f32;
+        let mut past = None;
+        if threshold.is_some() {
+            for walk in &walks[..=level] {
+                if let Some((end, bound)) = block_at(walk, row) {
+                    within += bound;
+                    let after = end.saturating_add(1);
+                    past = Some(past.map_or(after, |past: u32| past.min(after)));
+                }
+            }
+        }
         if !reaches(within, threshold, clauses.len()) {
-            let past = blocks
-                .iter()
-                .map(|(end, _)| end.saturating_add(1))
-                .min()
-                .unwrap_or(row.saturating_add(1));
+            let past = past.unwrap_or(row.saturating_add(1));
             let next = walks
                 .get(level + 1)
                 .and_then(|walk| walk.cursor.row())
