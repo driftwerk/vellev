@@ -378,6 +378,87 @@ mod tests {
     }
 
     #[test]
+    fn what_the_driver_cannot_use_is_named() {
+        for (url, part) in [
+            ("postgres://u:pw-fixture@h/db?port=", "port"),
+            ("postgres://u:pw-fixture@h/db?port=pw-fixture", "port"),
+            ("postgres://u:pw-fixture@h/db?port=70000", "port"),
+            ("postgres://u:pw-fixture@h/db?port=5432&port=x", "port"),
+            (
+                "postgres://u:pw-fixture@h/db?hostaddr=pw-fixture",
+                "hostaddr",
+            ),
+            ("postgres:///db?hostaddr=pw-fixture", "hostaddr"),
+            (
+                "postgres://u:pw-fixture@h/db?statement-cache-capacity=pw-fixture",
+                "statement-cache-capacity",
+            ),
+            (
+                "postgres://u:pw-fixture@h/db?statement-cache-capacity=-1",
+                "statement-cache-capacity",
+            ),
+            ("postgres://pw-fixture%ff@h/db", "user name"),
+            ("postgres://u:pw-fixture%ff@h/db", "password"),
+            ("postgres://u:pw-fixture@h/pw-fixture%ff", "database name"),
+            ("postgres://u:pw-fixture@pw-fixture%ff/db", "host"),
+            ("postgres://u:pw-fixture@%2Fpw-fixture%ff/db", "host"),
+            // The driver looks an encoded host up as it is written.
+            ("postgres://u:pw-fixture@h1%2Ch2/db", "host"),
+            // sqlx reads each of these with U+FFFD for what isn't UTF-8.
+            ("postgres://u@h/db?password=pw-fixture%ff", "password"),
+            ("postgres://u:pw-fixture@h/db?user=%ff", "user"),
+            ("postgres://u:pw-fixture@h/db?dbname=%ff", "dbname"),
+            ("postgres://u:pw-fixture@h/db?host=%ff", "host"),
+            (
+                "postgres://u:pw-fixture@h/db?sslrootcert=%ff",
+                "sslrootcert",
+            ),
+            (
+                "postgres://u:pw-fixture@h/db?options=pw-fixture%ff",
+                "options",
+            ),
+            (
+                "postgres://u:pw-fixture@h/db?options[search_path]=%ff",
+                "options",
+            ),
+            (
+                "postgres://u:pw-fixture@h/db?options[pw-fixture%ff]=a",
+                "options",
+            ),
+        ] {
+            let refused = format!("{:#}", for_driver(url).expect_err(url));
+            let named = format!("VELLEV_DATABASE_URL's {part} ");
+            assert!(refused.starts_with(&named), "{url}: {refused}");
+            assert!(!refused.contains("pw-fixture"), "{refused}");
+        }
+    }
+
+    /// The kinds of URL the README and the docs give.
+    #[test]
+    fn a_good_url_still_passes() {
+        for url in [
+            "postgres://vellev:vellev@127.0.0.1:54329/vellev",
+            "postgres://vellev:vellev@postgres:5432/vellev",
+            "postgresql://u:p%40ss%2F%3F%23@db.internal/db",
+            "postgres://u:caf%C3%A9@db.internal/caf%C3%A9",
+            "postgres://u@db.internal/db?password=caf%C3%A9",
+            "postgres://u:p@[fd00::1]:5432/db?sslmode=verify-full",
+            "postgres://u:p@db.internal/db?sslmode=verify-ca&sslrootcert=/etc/ca.pem",
+            "postgres://u:p@db.internal/db?hostaddr=10.0.0.5",
+            "postgres:///db?host=db.internal&hostaddr=fd00::1&port=6432",
+            "postgres:///db?host=/var/run/postgresql&user=u",
+            "postgres://u@%2Fvar%2Frun%2Fpostgresql/db",
+            "postgres://u:p@h/db?options[search_path]=a%20b&statement-cache-capacity=0",
+            // A host named as a parameter is gone by, not the one before it.
+            "postgres://u:p@%ff/db?host=db.internal",
+            // What the node doesn't read is ignored, not judged.
+            "postgres://u:p@h/db?connect_timeout=%ff",
+        ] {
+            assert!(for_driver(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
     fn a_socket_in_a_directory_with_a_comma_is_taken() {
         for url in [
             "postgres://u@%2Fvar%2Frun%2Fa,b/db",
