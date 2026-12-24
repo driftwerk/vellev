@@ -40,6 +40,21 @@ Not reconciled to the MiB.
 
 **The unflushed limit counts rows and codes, not the live index at its size.** 8,620 bytes a row: vector 6,144; text 940 × 2 = 1,880, the second 940 being the allowance for the filter and keyword indexes; 224 a row; 84 a property; about 200 of binary codes. A published row's text index costs ≈ 1,840, so the allowance is about 900 short. The admission sum above must use the index's real size.
 
+## What the allocator holds and nothing is using
+jemalloc 0.6 crate, set only with `background_thread:true`; decay is jemalloc's default, so freed pages are kept about 10 s (`allocator.rs`). Its own figures, at the last line before each kill (MiB):
+
+| | 8 MiB | 30 MiB | 30 MiB, `main`, as is (run 51659496939) | same, decay 0 |
+|---|---|---|---|---|
+| allocated | 1,548 | 1,269 | 1,125 | 1,672 (peak 1,967) |
+| fragmentation (active − allocated) | 55 | 92 | 24 | 138 |
+| its metadata | 60 | 60 | 47 | 82 |
+| freed, not yet handed back (the rest) | 301 | 351 | 526 (up to 800) | 0 |
+| resident | 1,964 | 1,772 | 1,722 | 1,891 (peak 2,135) |
+
+So the unused part is mostly freed pages, not fragmentation (under 140 MiB here). Under load it was up to 700 to 800 MiB (median about 300 to 380).
+
+**What the decay-0 run rules out:** that the node dies only because freed pages are kept. With none kept it was still killed (75 s against 28 s, one run each, not compared), with allocated alone at 1,967 MiB, past the line. It does not rule out that kept pages bring a kill forward, or that handing them back is needed for any limit to hold: a limit computed from live bytes is exceeded by up to 800 MiB if they are left out. So purging (or a shorter decay on a small node) goes with the limits, not instead of them.
+
 ## Flushing sooner, in smaller lots
 The same rows are held live and again in the build until published, so a smaller lot cuts both. 8 MiB case: three writes to a lot now; one to a lot would save about 300 MiB (estimated, linearly). 30 MiB: one write is already the lot; no gain unless a flush takes part of the memtable. Cost: three times the segments, more merges, each holding old and new. **Not proposed until that cost is measured.**
 
