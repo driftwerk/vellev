@@ -174,7 +174,36 @@ enum Import {
         /// is named.
         #[arg(long = "class")]
         classes: Vec<String>,
+        /// How many seconds a request vellev turns away is asked again
+        /// before this stops.
+        #[arg(long, default_value_t = 900)]
+        stall_secs: u64,
     },
+}
+
+/// `run`, saying each minute that vellev turned requests away in it, so
+/// that a long wait is not a silent one.
+async fn telling_of_waits<T>(
+    client: &vellev_client::Client,
+    run: impl std::future::Future<Output = T>,
+) -> T {
+    let mut run = std::pin::pin!(run);
+    let mut told = client.times_turned_away();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(60), run.as_mut()).await {
+            Ok(done) => return done,
+            Err(_) => {
+                let times = client.times_turned_away();
+                if times > told {
+                    eprintln!(
+                        "vellev turned requests away {} times in the last minute; waiting for it to take them",
+                        times - told
+                    );
+                    told = times;
+                }
+            }
+        }
+    }
 }
 
 /// What `import weaviate` exits with when Weaviate was written to behind
@@ -621,8 +650,9 @@ async fn main() -> Result<ExitCode> {
                 mode,
                 ..vellev::import::Options::new(state)
             };
-            let report =
-                vellev::import::weaviate(&source, &client.tenant(&tenant), &options).await?;
+            let tenant = client.tenant(&tenant);
+            let run = vellev::import::weaviate(&source, &tenant, &options);
+            let report = telling_of_waits(&client, run).await?;
             for (class, copied) in &report.classes {
                 for warning in &copied.warnings {
                     eprintln!("{class}: {warning}");
@@ -684,9 +714,13 @@ async fn main() -> Result<ExitCode> {
             key,
             tenant,
             classes,
+            stall_secs,
         }) => {
             let client = vellev_client::Client::connect(&[&to], &key, Default::default())?;
-            let ended = vellev::import::finalise(&client.tenant(&tenant), &classes).await?;
+            let patient = client
+                .tenant(&tenant)
+                .patient(Duration::from_secs(stall_secs));
+            let ended = vellev::import::finalise(&patient, &classes).await?;
             println!("{}", serde_json::to_string_pretty(&ended)?);
             Ok(ExitCode::SUCCESS)
         }

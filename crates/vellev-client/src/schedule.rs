@@ -25,10 +25,11 @@
 //!    the same longest wait: the other addresses are asked meanwhile, and
 //!    the wait that comes before any is asked a second time is no shorter
 //!    than the one it gave.
-//! 5. The request is given up when its tries are spent. A caller may wait
-//!    out an address that turns it away: for as long as it says, such a
-//!    turning away spends no try, and once that time is up the next one
-//!    ends the request.
+//! 5. The request is given up when its tries are spent. A caller may set
+//!    a time to wait out an address that turns the request away: within
+//!    it no failure that may pass spends a try, and once it is up the
+//!    next turning away ends the request. Rule 3 counts the tries
+//!    of a request that is not being waited for so.
 //! 6. An answer that is less than another address might give ends all of
 //!    the above. Each address not yet asked for this request is asked
 //!    once, at once, whatever the others answer, and nothing more is sent:
@@ -125,6 +126,11 @@ impl Schedule {
             told_to_wait: Duration::ZERO,
             bettering: false,
         }
+    }
+
+    /// Give back the try the next failure spends.
+    pub fn spare(&mut self) {
+        self.tries_left = self.tries_left.saturating_add(1);
     }
 
     /// What follows a try of the address asked last that ended as `tried`.
@@ -248,6 +254,30 @@ mod tests {
     const UNABLE: &[Option<Tried>] = &[Some(Tried::NotByThisAddress)];
     const DONE: &[Option<Tried>] = &[None];
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn waiting_out_an_address_that_turns_a_request_away_spends_no_try() {
+        let mut schedule = Schedule::new(2, 0, 2, BACKOFF);
+        for wait in [1_000, 1_000, 1_000] {
+            assert_eq!(
+                schedule.after(Tried::ToldToWait(MS(wait))),
+                Next::Ask {
+                    address: 0,
+                    after: MS(wait)
+                }
+            );
+        }
+        schedule.spare();
+        assert_eq!(
+            schedule.after(Tried::MayPass),
+            Next::Ask {
+                address: 1,
+                after: NONE
+            }
+        );
+        assert!(matches!(schedule.after(Tried::MayPass), Next::Ask { .. }));
+        assert_eq!(schedule.after(Tried::MayPass), Next::GiveUp);
+    }
 
     #[test]
     fn every_address_is_asked_before_any_wait_and_each_failure_that_may_pass_spends_a_try() {
@@ -503,6 +533,8 @@ mod tests {
             Tried::TurnedAway(MS(30)),
             Tried::TurnedAway(MS(10_000)),
             Tried::TurnedAway(MS(120_000)),
+            // Not `ToldToWait`, which ends nothing by itself: it has
+            // a test of its own.
         ];
         const ANSWERS: u32 = 6;
         let mut checked = 0;

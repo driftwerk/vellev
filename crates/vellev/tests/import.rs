@@ -2026,7 +2026,7 @@ const APPLIED: [&str; 2] = ["POST ", "/changes"];
 
 /// A node short of memory turns a write away, saying to wait.
 fn turned_away() -> (StatusCode, Value) {
-    let body = json!({ "error": { "code": "limited", "message": "short of memory" } });
+    let body = json!({ "error": { "code": "limited", "message": "stand-in: no room" } });
     (StatusCode::TOO_MANY_REQUESTS, body)
 }
 
@@ -2085,10 +2085,10 @@ async fn an_import_into_a_node_that_never_has_room_stops_and_says_how_to_go_on()
         .unwrap_err();
     let said = format!("{stopped:#}");
     for part in [
-        "accepted nothing",
+        "still turning",
         "state file",
         "state.json",
-        "short of memory",
+        "stand-in: no room",
     ] {
         assert!(said.contains(part), "{part}: {said}");
     }

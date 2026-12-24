@@ -675,6 +675,9 @@ impl Options {
     /// Refuse what no run can be told, before anything is asked of
     /// Weaviate or the node.
     fn check(&self) -> Result<()> {
+        if self.stall.is_zero() {
+            bail!("a node that turns a write away is given some time to take it");
+        }
         if self.page == 0 {
             bail!("a page holds at least one object");
         }
@@ -756,18 +759,25 @@ pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Re
     run.map_err(|error| stalled(error, options))
 }
 
-/// `error`, saying, where vellev turned the run away for as long as it
-/// waits, what that means and how to go on.
+/// `error`, saying, where vellev stopped taking the run's requests, what
+/// that means and how to go on.
 fn stalled(error: eyre::Report, options: &Options) -> eyre::Report {
-    let code = error
-        .downcast_ref::<vellev_client::Error>()
-        .and_then(vellev_client::Error::code);
-    if code != Some(Code::Limited) {
+    use vellev_client::Error;
+    let Some(vellev) = error.downcast_ref::<Error>() else {
         return error;
-    }
-    let seconds = options.stall.as_secs();
+    };
+    let why = match (vellev.code(), vellev) {
+        (Some(Code::Limited), _) => format!(
+            "vellev was still turning a request away after {} seconds, as a node does that is short of memory, and as one does to a tenant past its rate limit or with a backlog of writes",
+            options.stall.as_secs()
+        ),
+        (Some(Code::Unavailable), _) | (None, Error::Http(_)) => {
+            "vellev stayed out of reach or unavailable".to_string()
+        }
+        _ => return error,
+    };
     error.wrap_err(format!(
-        "vellev accepted nothing of a request for {seconds} seconds, turning it away each time: a node short of memory does so until it has room. What was stored stays. Once it has room, run the import again with the same arguments and the same state file, {}, and it goes on from there",
+        "{why}. What was stored stays. Once that is put right, run the import again with the same arguments and the same state file, {}, and it goes on from there",
         options.state.display()
     ))
 }

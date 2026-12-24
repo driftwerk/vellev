@@ -35,7 +35,7 @@ cargo run -p vellev -- health --url http://127.0.0.1:8080
 vellev import weaviate --from http://weaviate:8080 --to http://vellev:8080 --tenant acme
 ```
 
-Copies every class (or each `--class`) into a collection of the same name, with ids and vectors, keeping progress in `vellev-import-TENANT.json` so a run that stops resumes. A node short of memory turns writes away for a while: the import waits as long as the node says and goes on, and stops only when one request has been turned away for `--stall-secs` (15 minutes). The Rust client gives a turned away request only its usual tries unless `Options::turned_away_for` says how long to wait, which a bulk writer should set. A class vellev should embed itself instead takes `--embedding CLASS=embedding.json`. `--created-as` and `--updated-as` keep Weaviate's object times as date properties, and must be the same on every run; `--per-second` limits the load on the source.
+Copies every class (or each `--class`) into a collection of the same name, with ids and vectors, keeping progress in `vellev-import-TENANT.json` so a run that stops resumes. A node short of memory turns writes away for a while: the import waits as long as the node says and goes on, and stops only when one request is still being turned away after `--stall-secs` (15 minutes), saying each minute meanwhile that it is waiting. The Rust client gives a turned away request only its usual tries unless `Options::turned_away_for` says how long to wait, which a bulk writer should set. A class vellev should embed itself instead takes `--embedding CLASS=embedding.json`. `--created-as` and `--updated-as` keep Weaviate's object times as date properties, and must be the same on every run; `--per-second` limits the load on the source.
 
 Writes made in Weaviate during the import are caught up at the end of
 the run, and by every run after it, so an import can follow a Weaviate
@@ -1258,7 +1258,9 @@ longer than its timeout, with a wait before any address is asked again
 that doubles up to five seconds; a node that turns a request away with
 `Retry-After` is waited on that long, up to a minute: the same node for a
 tenant asking too much (429), and for a node too busy to answer a read
-(503) after any other address has been asked first.
+(503) after any other address has been asked first. A client given
+`Options::turned_away_for` is not held to its tries by a node that turns
+it away: within that time it goes on asking.
 
 ### How a node embeds
 

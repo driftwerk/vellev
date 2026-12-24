@@ -2120,6 +2120,45 @@ async fn a_patient_client_waits_out_a_node_that_turns_it_away_and_an_ordinary_on
     assert_eq!(node.asked("acme"), 3);
 }
 
+#[tokio::test]
+async fn a_patient_client_waits_as_long_as_it_is_told_and_through_other_failures() {
+    let applied =
+        json!({ "incarnation": 3, "position": 7, "outcomes": [{ "outcome": "applied" }] });
+    let sent = Arc::new(AtomicUsize::new(0));
+    let router = axum::Router::new().fallback(move || {
+        let (nth, applied) = (sent.fetch_add(1, Ordering::SeqCst), applied.clone());
+        async move {
+            match nth {
+                0 => (
+                    Answered::TOO_MANY_REQUESTS,
+                    [("retry-after", "2")],
+                    axum::Json(failure("limited")),
+                )
+                    .into_response(),
+                1..=3 => (
+                    Answered::SERVICE_UNAVAILABLE,
+                    axum::Json(failure("unavailable")),
+                )
+                    .into_response(),
+                _ => axum::Json(applied).into_response(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let options = quick(2).turned_away_for(Duration::from_secs(30));
+    let client = Client::connect(&[&url], KEY, options).unwrap();
+    let notes = client.tenant(&tenant("acme")).collection(&notes_named());
+    let started = Instant::now();
+    notes.put(oid(1), &content("fox", 1, None)).await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "as long as told"
+    );
+    assert_eq!(client.times_turned_away(), 1);
+}
+
 /// A hybrid search's answer by the words alone, for the reason given.
 fn by_words(degraded_by: &str) -> (u16, Value) {
     (

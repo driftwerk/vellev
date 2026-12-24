@@ -13,7 +13,7 @@
 //! says so, however the last try failed: see [`Error::is_unknown_outcome`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -274,7 +274,9 @@ pub struct Options {
     /// it cannot do the request as it is set up costs no try while
     /// another has yet to say so, and an address asked whether it can
     /// better a search ranked by the words alone costs none. A write is
-    /// sent at most this many times. A request may so take as long as
+    /// sent at most this many times, unless it is waiting out a node that
+    /// turns it away: see [`Self::turned_away_for`]. Otherwise a request
+    /// may take as long as
     /// that many tries of [`Self::timeout`] each, and the waits between,
     /// none longer than a minute.
     pub attempts: u32,
@@ -286,17 +288,21 @@ pub struct Options {
     /// How long a request turned away for asking too much goes on being
     /// asked, whatever [`Self::attempts`] says, counted from the first
     /// time it was turned away. Each wait is no shorter than the node
-    /// said, up to a minute, and a try made within this time spends none
-    /// of the request's tries. It is the same request every time, so a
+    /// said, up to a minute. Within this time no try spends one of the
+    /// request's: not one turned away, nor, once it has been, one that
+    /// fails in another way that may pass, as while a node restarts. It
+    /// is the same request every time, and a node answers a try of a
+    /// write it has made as it did then before it can turn it away, so a
     /// write is not made twice.
     ///
     /// Zero, the default, keeps a caller with somebody waiting from being
-    /// held: such a request has its tries and no more, a few seconds. A
-    /// bulk writer should set minutes, such as
+    /// held: such a request has its tries and no more. A bulk writer
+    /// should set minutes, such as
     /// `turned_away_for(Duration::from_secs(900))`, since a node short of
-    /// memory turns writes away until it has made room. The error once
-    /// the time is up is [`Error::Limited`], or [`Error::Unsettled`] if an
-    /// earlier try may have made the change. See also [`Client::patient`].
+    /// memory turns writes away until it has made room. Once the time is
+    /// up, the next turning away ends the request, with
+    /// [`Error::Limited`], or [`Error::Unsettled`] if an earlier try may
+    /// have made the change. See also [`Client::patient`].
     pub turned_away_for: Duration,
     /// The most objects [`Records::store_all`] sends in one request.
     pub batch_objects: usize,
@@ -411,6 +417,8 @@ struct Inner {
     /// That the node has said it knows base64: asked for once, and kept
     /// once yes. A no is asked again, in case it was upgraded.
     base64_known: AtomicBool,
+    /// How many tries a node has turned away.
+    turned_away: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -487,13 +495,16 @@ impl Client {
                 options,
                 known: Mutex::default(),
                 base64_known: AtomicBool::new(false),
+                turned_away: AtomicU64::new(0),
             }),
         })
     }
 
     /// This client with `timeout` for each try of its requests, in place
     /// of [`Options::timeout`]: longer for a large write, shorter where
-    /// someone is waiting.
+    /// someone is waiting. It bounds a try, not the request: where the
+    /// client waits out a node that turns it away, take
+    /// `patient(Duration::ZERO)` as well for a caller who is waiting.
     pub fn within(&self, timeout: Duration) -> Self {
         Self {
             timeout,
@@ -509,6 +520,13 @@ impl Client {
             turned_away_for,
             ..self.clone()
         }
+    }
+
+    /// How many tries this client, and those made from it, have had
+    /// turned away for asking too much: a long wait that shows no other
+    /// sign can be told of by watching it.
+    pub fn times_turned_away(&self) -> u64 {
+        self.inner.turned_away.load(Ordering::Relaxed)
     }
 
     /// Whether the first node's process is up.
@@ -693,6 +711,7 @@ impl Client {
                     let tried = match (&failure, failure.fate(), kind) {
                         (_, Fate::Final, _) | (_, Fate::NotByThisNode, Kind::Write(_)) => None,
                         (Error::Limited { wait, .. }, ..) => {
+                            self.inner.turned_away.fetch_add(1, Ordering::Relaxed);
                             let since = *turned_away.get_or_insert_with(Instant::now);
                             Some(match since.elapsed() < self.turned_away_for {
                                 true => Tried::ToldToWait(*wait),
@@ -727,6 +746,12 @@ impl Client {
                 !self.turned_away_for.is_zero() && matches!(tried, Tried::TurnedAway(_));
             if waited_out {
                 return settled(kept, unsure);
+            }
+            // Turned away and still waiting, however else a try fails.
+            let waiting =
+                turned_away.is_some_and(|since: Instant| since.elapsed() < self.turned_away_for);
+            if waiting && matches!(tried, Tried::MayPass | Tried::Busy(_)) {
+                schedule.spare();
             }
             match schedule.after(tried) {
                 Next::GiveUp => return settled(kept, unsure),
