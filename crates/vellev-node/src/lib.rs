@@ -275,8 +275,8 @@ pub struct Settings {
     /// Past it the least recently used that nobody is using go first. What
     /// only tenants' loads and the loads under way put over it lets go none
     /// used within [`Settings::churn_window`] (longer for one slow to open),
-    /// nor the one used last, but a copy warming opened that nobody has read
-    /// is not kept so: the node then stays over.
+    /// nor the one used last (a copy warming opened that nobody has read is
+    /// not kept so); what is kept can leave the node over.
     pub memory: Option<usize>,
     /// Where tenants are backed up to, if anywhere.
     pub backups: Option<Arc<dyn Blobs>>,

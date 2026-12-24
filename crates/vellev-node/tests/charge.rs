@@ -739,6 +739,9 @@ async fn warming_counts_the_loads_under_way() {
     reading.shutdown().await;
     drop(reading);
 
+    // Named on it, so that being off it later is warming's doing.
+    assert!(std::fs::read_to_string(&list).unwrap().contains(TENANTS[0]));
+
     // A budget a load under way is past the share of by itself.
     let node = warming_node(&coordinator, &blobs, &list, Some(FLOOR as usize));
     *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
@@ -752,7 +755,7 @@ async fn warming_counts_the_loads_under_way() {
     node.warming();
     // Not until warming has read the list and come to its end is what it
     // named off it: the list is not written over before it is read. Or a
-    // copy was begun, which the assertion catches.
+    // copy was opened, which the assertion catches.
     let came_to_it = async {
         while node.opens().copies == 0 {
             node.remember_warm().await;
