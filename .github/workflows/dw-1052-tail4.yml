@@ -1,9 +1,9 @@
 # Scratch: never merged. #299 at cb32598a against main: a burst of bulk writes in 2 GiB,
 # the production-sized load for an hour and a quiet end, and the burst.
-name: DW-1052 tail
+name: DW-1052 tail 4g
 on:
   push:
-    branches: [dw-1052-tail]
+    branches: [dw-1052-tail4]
 permissions:
   contents: read
 jobs:
@@ -39,7 +39,7 @@ jobs:
       matrix:
         image: [head, main]
         rows: [240000]
-        time: [1, 2, 3]
+        time: [1]
     timeout-minutes: 300
     steps:
       - name: Room on the disk
@@ -62,6 +62,8 @@ jobs:
         timeout-minutes: 75
         env:
           LIMIT: ${{ matrix.rows }}
+          MEM: 4g
+          UNFLUSHED: ${{ matrix.image == 'head' && '256' || '' }}
           QUIET: 0
         run: |
           set -o pipefail
@@ -69,5 +71,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dw-1052-tail-${{ matrix.image }}-${{ matrix.time }}
+          name: dw-1052-tail4-${{ matrix.image }}-${{ matrix.time }}
           path: measure/
