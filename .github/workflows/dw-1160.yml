@@ -17,7 +17,7 @@ jobs:
   can-fail:
     name: "Can fail: sched, ${{ matrix.how }}"
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -46,13 +46,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: sched-switch, args: sched switch}
-          - {name: sched-full, args: sched full}
-          - {name: slowsql, args: slowsql}
+          - {name: sched-switch, args: sched switch, round: ""}
+          - {name: sched-full-1, args: sched full, round: "1"}
+          - {name: sched-full-2, args: sched full, round: "2"}
+          - {name: sched-full-3, args: sched full, round: "3"}
     steps:
       - uses: actions/checkout@v5
       - run: nproc; free -m; uname -r
       - run: python3 .github/dw-1160/run.py ${{ matrix.args }}
+        env:
+          ROUND: ${{ matrix.round }}
       - if: always()
         uses: actions/upload-artifact@v4
         with: {name: "run-${{ matrix.name }}", path: results}

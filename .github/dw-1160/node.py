@@ -23,6 +23,10 @@ def start(image, **more):
        "-p", "127.0.0.1::8080", "-p", "127.0.0.1::9464",
        "-v", f"{Now.cache}:/var/lib/vellev/cache", "-v", f"{MODELS}:/var/lib/vellev/models",
        *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], image, "serve")
+    time.sleep(2)
+    if not running():
+        say(sh("docker", "logs", "--tail", "60", Now.node, check=False))
+        raise RuntimeError(f"exited at once: {image}")
     port = int(sh("docker", "port", Now.node, "8080").rsplit(":", 1)[1])
     began = time.time()
     while time.time() - began < 180:
