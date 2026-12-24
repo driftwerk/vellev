@@ -510,7 +510,6 @@ mod tests {
     async fn full(state: &mut State, filling: bool) {
         for n in 0..RECORDS_KEPT {
             let (lineage, cache) = list(n, filling).await;
-            state.touched.insert(tenant(n), n as u64);
             state.keep_records(tenant(n), lineage, cache);
         }
         assert_eq!(state.records.len(), RECORDS_KEPT);

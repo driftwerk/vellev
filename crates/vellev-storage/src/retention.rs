@@ -303,11 +303,13 @@ impl RecordsCache {
     }
 
     /// An estimate of what it holds in memory, in bytes: each record's key
-    /// and time, what a tree node and a record cost besides, and the keys it
-    /// lists. About 280 bytes a record, which is under 1 MiB for the 3,360
-    /// records of a backup every fifteen minutes for thirty-five days.
+    /// and time, what a tree node (its slack, the key's header, the record
+    /// inline) costs besides, and the keys it lists, by the room they take
+    /// and not only by what they hold. About 350 bytes a record, which is
+    /// about 1.2 MB for the 3,360 records of a backup every fifteen minutes
+    /// for thirty-five days.
     pub fn bytes(&self) -> usize {
-        const NODE: usize = 48;
+        const NODE: usize = 120;
         const TIME: usize = 12;
         const KEPT: usize = 16 + 8 + 24;
         const STRING: usize = 24;
@@ -316,7 +318,8 @@ impl RecordsCache {
             .map(|(key, record)| {
                 let listed = match &record.known {
                     Known::Usable(kept) => {
-                        KEPT + kept.files.iter().map(|f| f.len() + STRING).sum::<usize>()
+                        KEPT + kept.files.capacity() * STRING
+                            + kept.files.iter().map(|f| f.capacity()).sum::<usize>()
                     }
                     Known::Unusable => 0,
                 };
@@ -420,6 +423,9 @@ pub struct Candidate {
 pub struct KeptReport {
     pub id: Uuid,
     pub position: LogPosition,
+    /// How many keys are kept of it: of the plan's own reading of a record,
+    /// the keys under the shipped prefix, which are the only keys the plan
+    /// compares (the list kept holds no other).
     pub files: usize,
     /// How many of its files lie under the shipped prefix: none, for any
     /// record this release writes.

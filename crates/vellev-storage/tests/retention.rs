@@ -1818,9 +1818,9 @@ fn every_key_a_candidate_has_is_under_the_shipped_prefix() {
 async fn the_list_kept_for_thirty_three_sixty_records_is_within_a_stated_size() {
     // A backup every fifteen minutes for thirty-five days. Records, by
     // their keys and times, and the keys they list under the shipped prefix:
-    // at most 1 MiB, estimated as the keys, a time, an id and a position,
-    // and a node of the tree each.
-    const LIMIT: usize = 1024 * 1024;
+    // at most 1.3 MB, estimated as the keys, a time, an id and a position,
+    // and a node of the tree each, with some slack.
+    const LIMIT: usize = 1_300_000;
     let inner = a_backup();
     put_backups(&inner, 3_360).await;
     let backups = Backups::new(inner.clone());
@@ -1850,4 +1850,43 @@ async fn the_list_kept_for_thirty_three_sixty_records_is_within_a_stated_size() 
         "{}",
         cache.bytes()
     );
+}
+
+#[tokio::test]
+async fn the_list_kept_holds_no_room_for_the_files_it_left_out() {
+    // Records of a large tenant list a thousand files each, none under the
+    // shipped prefix: the list kept holds none of them, nor the room they
+    // would take.
+    let inner = a_backup();
+    for n in 0..100 {
+        let files = (0..1_000)
+            .map(|f| format!("tenant-a/0/segment/{n:010}-{f:010}.segment"))
+            .collect();
+        put_backup(&inner, n, files).await;
+    }
+    let backups = Backups::new(inner);
+    let mut cache = RecordsCache::default();
+    backups
+        .kept_cached(&owner(), &mut cache, 4_000)
+        .await
+        .unwrap();
+    assert_eq!(cache.len(), 100);
+    assert!(cache.bytes() <= 100 * 400, "{}", cache.bytes());
+}
+
+#[tokio::test]
+async fn a_rewritten_record_that_is_gone_when_read_is_not_kept() {
+    let inner = a_backup();
+    let watch = Watch::over(inner.clone(), true);
+    let backups = Backups::new(watch.clone());
+    let mut cache = RecordsCache::default();
+    let key = put_backup(&inner, 1, vec![]).await;
+    backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert_eq!(cache.len(), 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    put_backup(&inner, 1, vec!["x".into()]).await;
+    watch.vanish.lock().unwrap().push(key);
+    let records = backups.kept_cached(&owner(), &mut cache, 10).await.unwrap();
+    assert!(records.incomplete);
+    assert_eq!((records.usable.len(), cache.len()), (0, 0));
 }
