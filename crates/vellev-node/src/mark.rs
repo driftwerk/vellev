@@ -35,6 +35,9 @@ const EACH: Duration = Duration::from_secs(5);
 const KEPT: usize = 8;
 /// Under which every mark is put. No tenant's name starts with `_`.
 const UNDER: &str = "_database-mark/";
+/// The most old marks a round deletes, so that a backlog of them, as deletes
+/// refused for a while leave, holds no round long.
+const DELETED: usize = 4 * KEPT;
 /// How long a node that is to restart is given to release its leases.
 const RELEASED_WITHIN: Duration = Duration::from_secs(5);
 
@@ -218,7 +221,7 @@ impl Inner {
         }
         // The greatest there is never among these: one is deleted only by a
         // round that listed this many greater.
-        let old: Vec<u64> = stored.into_iter().skip(KEPT).collect();
+        let old: Vec<u64> = stored.into_iter().skip(KEPT).take(DELETED).collect();
         for together in old.chunks(KEPT) {
             let deletes = together.iter().map(|mark| {
                 let key = format!("{prefix}{mark:020}");
@@ -269,7 +272,11 @@ impl Inner {
             Marked::Sound => Ok(()),
             Marked::Behind => Err(NodeError::DatabaseBehind),
             Marked::Renewed => Err(NodeError::DatabaseRenewed),
-            Marked::Unread(why) => Err(NodeError::DatabaseUnchecked(why)),
+            // Why goes to the log: it may name the store.
+            Marked::Unread(why) => {
+                tracing::warn!(why, "could not check the coordinator's database");
+                Err(NodeError::DatabaseUnchecked(why))
+            }
         }
     }
 }

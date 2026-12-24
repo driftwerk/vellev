@@ -12,8 +12,9 @@ use bytes::Bytes;
 use common::*;
 use reqwest::{Method, StatusCode};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use vellev_core::{Partition, TenantId};
 use vellev_storage::blobs::{Blobs, Listed};
-use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
+use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, PartitionKey};
 
 /// A store whose marks take a while to be put.
 #[derive(Debug)]
@@ -117,29 +118,47 @@ async fn a_stopping_node_waits_for_its_marks_to_be_put() {
     assert_eq!(after, before + 2);
 }
 
+/// Behind, the node stops with its lease left to run out; renewed, it
+/// releases it first. Neither drains.
 #[tokio::test]
-async fn a_node_that_must_end_stops_serving_without_handing_over() {
-    let coordinator = Arc::new(MemoryCoordinator::default());
-    let cluster = Cluster::new().coordinated_through(coordinator.clone());
-    let served = cluster.unstarted_marking().await;
-    vellev::server::start_once_sound(&served.app, served.node.clone()).await;
-    served
-        .with_notes(serde_json::json!({ "provider": "none", "model": "m", "dimensions": 2 }))
-        .await;
-    plant(&coordinator, &cluster.blobs(), 1 << 40).await;
-    served.node.mark_round().await;
-
-    let http = reqwest::Client::new();
-    let live = format!("{}/health/live", served.url);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while http.get(&live).send().await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+async fn a_node_that_must_end_stops_serving_releasing_only_if_renewed() {
+    for renewed in [false, true] {
+        let coordinator = Arc::new(MemoryCoordinator::default());
+        let cluster = Cluster::new().coordinated_through(coordinator.clone());
+        let served = cluster.unstarted_marking().await;
+        vellev::server::start_once_sound(&served.app, served.node.clone()).await;
+        served
+            .with_notes(serde_json::json!({ "provider": "none", "model": "m", "dimensions": 2 }))
+            .await;
+        let key = PartitionKey {
+            tenant: TenantId::new("acme").unwrap(),
+            partition: Partition::DEFAULT,
+        };
+        served
+            .node
+            .tenant(&key.tenant)
+            .await
+            .expect("held by this node");
+        match renewed {
+            true => {
+                coordinator.renew_era();
+            }
+            false => plant(&coordinator, &cluster.blobs(), 1 << 40).await,
         }
-    })
-    .await
-    .expect("the port closes");
-    // Its lease was not released: it runs out.
-    assert!(served.node.ending().is_some());
+        served.node.mark_round().await;
+
+        let http = reqwest::Client::new();
+        let live = format!("{}/health/live", served.url);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while http.get(&live).send().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the port closes");
+        let holder = coordinator.holder(&key).await.unwrap();
+        assert_eq!(holder.is_none(), renewed, "{holder:?}");
+    }
 }
 
 /// The process exits with a failure once its database is put back under it.

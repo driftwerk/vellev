@@ -162,6 +162,7 @@ async fn nothing_acknowledged_while_held(
     tokio::time::sleep(Duration::from_millis(500)).await;
     let until = Instant::now() + for_;
     let mut before: Option<[u64; 3]> = None;
+    let mut compared = 0;
     while Instant::now() < until {
         // Read before the holder is, so that what is counted between two
         // looks that find the node holding was answered while it did.
@@ -173,10 +174,15 @@ async fn nothing_acknowledged_while_held(
                 &acked, before,
                 "{fault:?}: {tenant} was told of writes its holder could not store"
             );
+            compared += 1;
         }
         before = held.then(|| workload.acked(tenant));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(
+        compared > 0,
+        "{fault:?}: {tenant} was never seen held by the node cut off"
+    );
 }
 
 async fn restart(node: &mut Node) {

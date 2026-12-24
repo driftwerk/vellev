@@ -707,7 +707,7 @@ pub enum NodeError {
     DatabaseBehind,
     #[error("the coordinator's database was renewed and this node is restarting; ask again")]
     DatabaseRenewed,
-    #[error("could not check the coordinator's database against the store: {0}; ask again")]
+    #[error("could not check the coordinator's database against the store; ask again")]
     DatabaseUnchecked(String),
     #[error("the node is looking up too many keys at once")]
     Busy,
@@ -4674,6 +4674,18 @@ impl Inner {
             flush_backoff,
             ..
         } = &self.settings;
+        // Every write sent to a node that does not hold its tenant comes
+        // here, and is answered with no listing of the store: only what may
+        // take a tenant up is checked.
+        if self.settings.marks.is_some() {
+            let held = self.coordinator.holder(&key(tenant)).await?;
+            if let Some(holder) = held.filter(|holder| holder != node) {
+                return Err(NodeError::Elsewhere {
+                    tenant: tenant.clone(),
+                    holder,
+                });
+            }
+        }
         self.database_sound().await?;
         let (lease, committed) = match self.coordinator.acquire(&key(tenant), node, *lease).await {
             Ok(Acquired::Lease { lease, committed }) => {
