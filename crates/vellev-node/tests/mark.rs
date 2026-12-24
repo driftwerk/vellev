@@ -438,8 +438,9 @@ async fn a_node_that_has_had_no_sound_round_waits_rather_than_ends() {
 async fn a_renewed_era_ends_the_node_once_its_leases_are_released() {
     let (coordinator, _, a, b) = two().await;
     made(&a, "acme").await;
+    a.create_tenant(&id("other")).await.unwrap();
     coordinator.renew_era();
-    let refused = b.tenant(&id("acme")).await;
+    let refused = b.tenant(&id("other")).await;
     assert!(
         matches!(refused, Err(NodeError::DatabaseRenewed)),
         "{refused:?}"
