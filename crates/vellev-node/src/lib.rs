@@ -2712,6 +2712,20 @@ struct FlushCounts {
 /// each is a pass over a segment's vectors, and after an upgrade every
 /// clustered segment of every tenant needs one.
 static ROWS_PASSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// The node's one rows pass at a time, held: no tenant of this process
+/// makes a rows pass, nor counts one, until it is dropped. Waits for a pass
+/// under way to end first. Nothing in the node calls it. For tests that
+/// show what a round does when another tenant's pass is under way.
+#[doc(hidden)]
+pub async fn hold_rows_passes() -> RowsPassesHeld {
+    RowsPassesHeld(ROWS_PASSES.acquire().await.expect("never closed"))
+}
+
+/// The rows passes of this process held: see [`hold_rows_passes`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct RowsPassesHeld(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
 /// The segments the tenants this node writes hold: those with an index file
 /// (a clustered vector index for at least one of their collections) and the
 /// rest, each with their rows as written: rows since replaced or deleted
