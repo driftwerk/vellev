@@ -143,7 +143,8 @@ async fn a_backup_leaving_a_collection_out_holds_no_more_than_the_places_do() {
     let identity = cluster.coordinator.identity(&cluster.key.tenant).await;
     let id = cluster.coordinator.cluster().await.unwrap();
     let owner = Owner::new(&cluster.key.tenant, identity.unwrap().unwrap(), id);
-    let backups = Backups::new(on_disk(store.path()));
+    let backups_store = on_disk(store.path());
+    let backups = Backups::new(backups_store.clone());
 
     let before = COUNTING.now.load(Ordering::SeqCst);
     COUNTING.peak.store(before, Ordering::SeqCst);
@@ -179,6 +180,51 @@ async fn a_backup_leaving_a_collection_out_holds_no_more_than_the_places_do() {
         "held {held} bytes; bound {bound}; largest segment {segment}, \
          with its vectors and index {of_segment}"
     );
+
+    // A row's length damaged in the segment, as the backup is mended of its
+    // vectors alone, which reads the segment's rows: refused without what
+    // the length claims being gathered.
+    let listed = backups_store.list("_backups/").await.unwrap();
+    let vectors = listed
+        .iter()
+        .find(|file| file.key.contains("/vectors/"))
+        .expect("the vectors are kept")
+        .key
+        .clone();
+    backups_store.delete(&vectors).await.unwrap();
+    let original = backup.partitions[0]
+        .files
+        .iter()
+        .map(|file| file.split(".lean").next().unwrap())
+        .find(|file| file.ends_with(".segment"))
+        .expect("there is a segment");
+    let sound = cluster.blobs.get(original).await.unwrap();
+    let mut damaged = sound.to_vec();
+    // One bit: a string's 16-bit length marker becomes a 32-bit one, which
+    // takes the two bytes after it for length too.
+    let marker = damaged
+        .windows(2)
+        .position(|pair| pair == [0xda, 0xa0])
+        .expect("a row's text");
+    damaged[marker] = 0xdb;
+    cluster.blobs.put(original, damaged.into()).await.unwrap();
+
+    let before = COUNTING.now.load(Ordering::SeqCst);
+    COUNTING.peak.store(before, Ordering::SeqCst);
+    let mended = backups.mended(&cluster.blobs, &backup, &Holding).await;
+    let held_damaged = COUNTING.peak.load(Ordering::SeqCst) - before;
+    println!("held {held_damaged} bytes refusing a damaged length");
+    assert!(
+        matches!(mended, Err(vellev_storage::StorageError::Corrupt { .. })),
+        "{mended:?}"
+    );
+    assert!(
+        held_damaged <= bound,
+        "held {held_damaged} bytes over a damaged length, over the limit of {bound}"
+    );
+    cluster.blobs.put(original, sound).await.unwrap();
+    let lacking = backups.mended(&cluster.blobs, &backup, &Holding).await;
+    assert!(lacking.unwrap().is_empty(), "mended from the sound segment");
 
     // The rewritten backup restores: what is left out absent, every other
     // row there as it was.
