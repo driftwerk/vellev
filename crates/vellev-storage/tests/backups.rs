@@ -2489,7 +2489,8 @@ async fn a_purge_deletes_what_its_cluster_shipped_of_the_tenant_and_nothing_else
 struct Live {
     now: AtomicUsize,
     most: AtomicUsize,
-    largest_file: AtomicUsize,
+    /// The largest file that went to the backup store in parts.
+    largest_in_parts: AtomicUsize,
     /// What was read whole, by key and size.
     read_whole: std::sync::Mutex<Vec<(String, usize)>>,
     /// How much had been read whole, and the most held, before the first
@@ -2537,9 +2538,6 @@ impl Blobs for Weighed {
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         let file = self.inner.get(key).await?;
-        self.live
-            .largest_file
-            .fetch_max(file.len(), Ordering::SeqCst);
         let whole = (key.to_string(), file.len());
         self.live.read_whole.lock().unwrap().push(whole);
         Ok(self.live.handed(&file))
@@ -2553,9 +2551,6 @@ impl Blobs for Weighed {
     fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
         let read = async move {
             let file = self.inner.get(key).await?;
-            self.live
-                .largest_file
-                .fetch_max(file.len(), Ordering::SeqCst);
             let pieces = (0..file.len()).step_by(PIECE).map(move |from| {
                 let to = file.len().min(from + PIECE);
                 Ok(self.live.handed(&file[from..to]))
@@ -2602,6 +2597,9 @@ impl Blobs for Copying {
         while let Some(part) = parts.try_next().await? {
             whole.extend_from_slice(&part);
         }
+        self.1
+            .largest_in_parts
+            .fetch_max(whole.len(), Ordering::SeqCst);
         self.0.put(key, whole.into()).await
     }
 }
@@ -2639,15 +2637,15 @@ async fn a_backup_holds_a_part_of_each_file_it_copies_however_large_the_file() {
 
     // Four files at once, a piece of each held and one more coming.
     let bound = 4 * 2 * PIECE;
-    let largest = live.largest_file.load(Ordering::SeqCst);
+    let largest = live.largest_in_parts.load(Ordering::SeqCst);
     let most = live.most.load(Ordering::SeqCst);
     let (read, planning) = live.planned.lock().unwrap().expect("a write");
     let read_whole = live.read_whole.lock().unwrap().clone();
-    println!("held at most {most} bytes copying, {planning} planning; largest file {largest}");
+    println!("held at most {most} bytes copying, {planning} planning; largest file copied in parts {largest}");
     println!("read whole: {read_whole:?}, {read} of them planning");
     assert_eq!(read_whole.len(), read, "no file is read whole to copy it");
-    assert!(largest > bound, "a file larger than the bound: {largest}");
     assert!(most <= bound, "held {most} bytes at once, over {bound}");
+    assert!(largest > bound, "a file larger than the bound: {largest}");
 
     for file in backup.partitions[0].files.iter() {
         let kept = format!("{}{file}", files(&owner(&cluster).await));
@@ -2913,5 +2911,90 @@ async fn a_backup_copies_from_the_local_copy_and_not_from_a_damaged_one() {
     assert_eq!(
         backup.partitions[0].files.len(),
         keys(&again, &files(&owner(&cluster).await)).await.len()
+    );
+}
+
+/// A backup store that notes whose file each one written is, and gives the
+/// other tasks a turn while it writes.
+#[derive(Debug)]
+struct Turns {
+    inner: Arc<dyn Blobs>,
+    written: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Blobs for Turns {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/data/") {
+            self.written.lock().unwrap().push(key.to_string());
+        }
+        tokio::task::yield_now().await;
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn a_copy_dropped_part_way_gives_its_place_back() {
+    let cluster = Cluster::new().await;
+    one_large(&cluster, 4_000).await;
+    let store = memory();
+    let backups = Backups::new(store.clone()).copying_in(Places::new(1));
+    let cut = Cut::new(cluster.blobs.clone(), 64, 8, true);
+    let primary: Arc<dyn Blobs> = cut.clone();
+    let mut copying = Box::pin(backed_up(&backups, &primary, &cluster));
+    tokio::select! {
+        done = &mut copying => panic!("it never stopped part way: {done:?}"),
+        () = cut.reached.notified() => {}
+    }
+    drop(copying);
+
+    let again = backed_up(&backups, &cluster.blobs, &cluster);
+    let backup = tokio::time::timeout(Duration::from_secs(30), again)
+        .await
+        .expect("the one place was given back")
+        .unwrap();
+    assert_copied_whole(&store, &cluster, &backup).await;
+}
+
+#[tokio::test]
+async fn a_tenant_with_many_files_to_copy_does_not_hold_another_out() {
+    let large = Cluster::new().await;
+    let writer = written(&large).await;
+    for round in 0..20 {
+        let change = upsert("notes", 1, round);
+        writer.commit(vec![change]).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    let small = Cluster::new().await;
+    written(&small).await;
+    let turns = Arc::new(Turns {
+        inner: memory(),
+        written: Default::default(),
+    });
+    let backups = Backups::new(turns.clone()).copying_in(Places::new(1));
+    let (first, second) = tokio::join!(
+        backed_up(&backups, &large.blobs, &large),
+        backed_up(&backups, &small.blobs, &small),
+    );
+    first.unwrap();
+    second.unwrap();
+
+    let of_small = files(&owner(&small).await);
+    let written = turns.written.lock().unwrap();
+    let first_of_small = written.iter().position(|key| key.starts_with(&of_small));
+    let last_of_large = written.iter().rposition(|key| !key.starts_with(&of_small));
+    assert!(
+        first_of_small < last_of_large,
+        "{first_of_small:?} of {}, the large one's last at {last_of_large:?}",
+        written.len()
     );
 }
