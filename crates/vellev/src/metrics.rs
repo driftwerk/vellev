@@ -1072,7 +1072,7 @@ impl Collector for Counted {
         for (name, help, value) in [
             (
                 "tenants_resident_bytes",
-                "About how many bytes the tenants this node holds take in memory together, as the node reckons them for its memory budget, by how it reckons them (rows: from each row's size), as the last sweep found them: the figure it held to the budget",
+                "About how many bytes the tenants this node holds take in memory together, as the node reckons them for its memory budget, by how it reckons them (rows: from each row's size, put right by what opening each took), as the last sweep found them: with what tenants being opened held, the figure it held to the budget",
                 holding.resident,
             ),
             (
@@ -1262,6 +1262,14 @@ impl Collector for Counted {
         gauge.encode(encoder.encode_descriptor(
             "tenants_spared_bytes",
             "About how many bytes the tenants sweeps are keeping for a merge or a busy building lock hold",
+            None,
+            gauge.metric_type(),
+        )?)?;
+        let over = node.over_budget();
+        let gauge = ConstGauge::new(i64::try_from(over).unwrap_or(i64::MAX));
+        gauge.encode(encoder.encode_descriptor(
+            "memory_over_budget",
+            "How many bytes over its memory budget the last sweep left the node, with nothing more it could let go: 0 within it",
             None,
             gauge.metric_type(),
         )?)?;

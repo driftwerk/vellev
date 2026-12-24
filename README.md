@@ -472,9 +472,12 @@ A node lets go of a tenant nobody has used for `VELLEV_TENANT_IDLE_SECS`
 bounds what the tenants a node holds may take in memory together; past it
 the least recently used are let go. A tenant whose merge has planned is
 kept until the merge ends, and at most 15 minutes, so the node can hold more
-than that meanwhile. It counts what the tenants hold at rest,
-not what a flush or merge copies while it runs, and with one tenant there is
-nothing to let go.
+than that meanwhile. It counts each tenant at what opening it took, and what
+tenants being opened hold, not what a flush or merge copies while it runs.
+What opening alone puts over the budget lets go no tenant used in the last 30
+seconds (longer for one slow to open), nor the one used last:
+`vellev_memory_over_budget` says how far over the node is. With one tenant
+there is nothing to let go.
 
 `VELLEV_MERGE_BUILD_BYTES` is what all merge builds together may hold. A
 merge is planned to come to no more than its build's share of it, halved, so
