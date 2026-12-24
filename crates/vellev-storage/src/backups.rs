@@ -54,6 +54,7 @@
 //! for as long as it is kept.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,15 +62,16 @@ use bytes::Bytes;
 use chrono::{DateTime, SubsecRound, Utc};
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 use vellev_core::{CollectionName, Partition as PartitionNumber, TenantId};
 
-use crate::blobs::{is_plain, Blobs, Layout, Listed};
+use crate::blobs::{is_plain, Blobs, Layout, Listed, Local, Transfers};
 use crate::coordinator::{
     Clock, ClusterId, Coordinator, Identity, Incarnation, Lineage, LogPosition, PartitionKey,
     SystemClock, TenantKey,
 };
-use crate::format::CollectionId;
+use crate::format::{CollectionId, Framed};
 use crate::lean::{self, Lean};
 use crate::partition::Partition;
 use crate::{Result, StorageError};
@@ -80,6 +82,12 @@ use crate::{Result, StorageError};
 const ATTEMPTS: usize = 3;
 /// How many files are copied or read at once.
 const AT_ONCE: usize = 8;
+/// How many files are copied into a backup store at once, or backups planned,
+/// by every copy that shares [`Places`]. Each file copied holds no more than
+/// about two parts of it, however large the file is.
+pub const COPIES_AT_ONCE: usize = 4;
+/// How much of a file's copy on local disk is read at a time.
+const LOCAL_PIECE: usize = 4 * 1024 * 1024;
 /// How long a pending record is kept: longer than any backup takes.
 const PENDING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 const COMPLETE: &str = ".backup.json";
@@ -309,6 +317,51 @@ impl Home {
     }
 }
 
+/// The places files are copied in, one a file: shared by every backup of a
+/// node, so that what they hold between them is bounded.
+#[derive(Debug, Clone)]
+pub struct Places {
+    free: Arc<Semaphore>,
+    most: u32,
+    /// The one copy that leaves collections out under way: it holds its
+    /// partition's manifest from file to file, out of any place.
+    lean: Arc<Semaphore>,
+}
+
+impl Default for Places {
+    fn default() -> Self {
+        Self::new(COPIES_AT_ONCE)
+    }
+}
+
+impl Places {
+    /// `most` places, at least one.
+    pub fn new(most: usize) -> Self {
+        let most = u32::try_from(most).unwrap_or(u32::MAX).max(1);
+        Self {
+            free: Arc::new(Semaphore::new(most as usize)),
+            most,
+            lean: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// The turn to copy leaving collections out, asked for holding no
+    /// place. Whoever holds a place never asks for it, so its holder's wait
+    /// for places always ends.
+    async fn lean_turn(&self) -> SemaphorePermit<'_> {
+        let taken = self.lean.acquire().await;
+        taken.expect("the turn is never closed")
+    }
+
+    /// `count` places, or every one if there are fewer, in turn: those who
+    /// asked first are given theirs first, so no tenant's files keep
+    /// another's waiting for good. Whoever holds some asks for no more.
+    async fn take(&self, count: u32) -> SemaphorePermit<'_> {
+        let taken = self.free.acquire_many(count.min(self.most)).await;
+        taken.expect("the places are never closed")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Backups {
     store: Arc<dyn Blobs>,
@@ -319,6 +372,8 @@ pub struct Backups {
     /// them again (DW-667): a listing takes the store as long as the
     /// tenant has files, and a pass listed them four times.
     listed: Arc<std::sync::Mutex<Option<Listing>>>,
+    /// Where each file waits to be copied.
+    places: Places,
 }
 
 /// A listing of the files under `prefix`, and when it was made.
@@ -340,7 +395,13 @@ impl Backups {
             store,
             clock: Arc::new(SystemClock),
             listed: Arc::default(),
+            places: Places::default(),
         }
+    }
+
+    /// These, copying their files in `places`.
+    pub fn copying_in(self, places: Places) -> Self {
+        Self { places, ..self }
     }
 
     /// These, timed by `clock` instead.
@@ -390,7 +451,7 @@ impl Backups {
                 .await
             {
                 Err(StorageError::Missing { key }) if attempt < ATTEMPTS => {
-                    tracing::info!(tenant = %owner.tenant, key, "a file went while it was copied; starting again");
+                    tracing::info!(tenant = %owner.tenant, key, "a file was not found while backing up; starting again");
                     attempt += 1;
                 }
                 copied => return copied,
@@ -407,9 +468,14 @@ impl Backups {
         choices: &Choices,
         held: &dyn Held,
     ) -> Result<Option<Copied>> {
-        let now = self.clock.now();
-        let taking = taken(primary, coordinator, owner, partitions, choices, now);
-        let Some(backup) = taking.await? else {
+        // Planned in a place, which holds the newest checkpoint and one
+        // commit at a time, and given back before any file is copied.
+        let planned = {
+            let _place = self.places.take(1).await;
+            let now = self.clock.now();
+            taken(primary, coordinator, owner, partitions, choices, now).await?
+        };
+        let Some(backup) = planned else {
             return Ok(None);
         };
         let pending = record(&backup, PENDING);
@@ -466,7 +532,9 @@ impl Backups {
         held: &dyn Held,
     ) -> Result<()> {
         let present = self.keys(&backup.home().files()).await?;
-        self.copy_missing(primary, backup, held, &present).await?;
+        // The first file that cannot be copied ends it: there is no backup.
+        self.copy_missing(primary, backup, held, &present, false)
+            .await?;
         // Listed again: a file put may have gone from the store since, as
         // one a prune under a claim that ran out takes.
         match self.missing(backup).await?.into_iter().next() {
@@ -486,16 +554,21 @@ impl Backups {
     /// Copy from `primary` the files of `backup` that are not among
     /// `present`, the keys listed under its files prefix, each while `held`
     /// still is. A file `primary` no longer has is left out, and returned.
+    /// With `every`, one that fails does not keep the others from being
+    /// copied; the first failure is returned once they are.
     async fn copy_missing(
         &self,
         primary: &Arc<dyn Blobs>,
         backup: &Backup,
         held: &dyn Held,
         present: &HashSet<String>,
+        every: bool,
     ) -> Result<Vec<String>> {
         let prefix = &backup.home().files();
         let lacking: HashSet<String> = lacking(backup, prefix, present).into_iter().collect();
         let mut wanted = Vec::with_capacity(lacking.len());
+        // Held until the copies are made, if any is to be made lean.
+        let mut _turn = None;
         for taken in &backup.partitions {
             let missing: Vec<&String> = taken
                 .files
@@ -505,37 +578,112 @@ impl Backups {
             let lean = match missing.is_empty() || taken.left_out.is_empty() {
                 true => None,
                 false => {
+                    if _turn.is_none() {
+                        _turn = Some(self.places.lean_turn().await);
+                    }
+                    // Reading the manifest is reading a file whole too.
+                    let _places = self.places.take(u32::MAX).await;
                     let lean = Lean::new(primary.clone(), &taken.left_out, &taken.files);
                     Some(Arc::new(lean.await?))
                 }
             };
             wanted.extend(missing.into_iter().map(|key| (key.clone(), lean.clone())));
         }
+        // Of the lean files here, only one asks for places at a time.
+        let asking = tokio::sync::Mutex::new(());
+        let asking = &asking;
         let copies = wanted.into_iter().map(|(kept, lean)| {
             let copied = format!("{prefix}{kept}");
             async move {
-                let read: Result<Bytes> = match &lean {
-                    Some(lean) => lean.copy_of(lean::original(&kept)).await,
-                    None => primary.get(&kept).await,
-                };
-                let bytes = match read {
-                    Err(StorageError::Missing { .. }) => {
-                        return Ok::<_, StorageError>(Some(copied))
+                let put = match &lean {
+                    // Made whole in memory, from files read whole: one at a
+                    // time, in every place there is. Waiting for them all, it
+                    // keeps those who ask after it waiting, but only until the
+                    // files and plans that asked before it are done, and then
+                    // its own one file: one lean file asks at a time on the
+                    // node, and the next asks behind those who came meanwhile.
+                    Some(lean) => {
+                        let _one = asking.lock().await;
+                        let _places = self.places.take(u32::MAX).await;
+                        match lean.copy_of(lean::original(&kept)).await {
+                            Ok(bytes) => match still(held, &backup.tenant) {
+                                Ok(()) => self.store.put(&copied, bytes).await.map(|()| true),
+                                Err(unheld) => Err(unheld),
+                            },
+                            Err(StorageError::Missing { .. }) => Ok(false),
+                            Err(error) => Err(error),
+                        }
                     }
-                    bytes => bytes?,
+                    None => {
+                        let _place = self.places.take(1).await;
+                        self.copy_file(primary, &kept, &copied, held, &backup.tenant)
+                            .await
+                    }
                 };
-                // Asked once the file is read, which may take long, and
-                // just before it is written.
-                still(held, &backup.tenant)?;
-                self.store.put(&copied, bytes).await?;
-                Ok(None)
+                match put {
+                    Ok(true) => Ok::<_, StorageError>(None),
+                    // Gone from `primary`, not refused by the backup store.
+                    Ok(false) => Ok(Some(copied)),
+                    Err(error) => Err(error),
+                }
             }
         });
-        let left_out: Vec<Option<String>> = stream::iter(copies)
-            .buffer_unordered(AT_ONCE)
-            .try_collect()
-            .await?;
+        let mut copies = stream::iter(copies).buffer_unordered(AT_ONCE);
+        let mut left_out = Vec::new();
+        let mut failed = None;
+        while let Some(copied) = copies.next().await {
+            match copied {
+                Ok(copied) => left_out.push(copied),
+                // With the claim lost nothing more may be written.
+                Err(error) if !every || matches!(error, StorageError::Unheld(_)) => {
+                    return Err(error)
+                }
+                Err(error) => {
+                    tracing::warn!(tenant = %backup.tenant, %error, "a file could not be put back");
+                    failed.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = failed {
+            return Err(error);
+        }
         Ok(left_out.into_iter().flatten().collect())
+    }
+
+    /// Copy the file under `kept` of `primary` to `copied`, a part at a time:
+    /// from its copy on local disk if there is one there, and from the store
+    /// if not, or if that copy does not read as one whole frame. `false` if
+    /// `primary` no longer has it. An index the store holds is copied as it
+    /// is: a load or restore passes over an index it cannot read, so a
+    /// damaged one does not stop a backup.
+    async fn copy_file(
+        &self,
+        primary: &Arc<dyn Blobs>,
+        kept: &str,
+        copied: &str,
+        held: &dyn Held,
+        tenant: &TenantId,
+    ) -> Result<bool> {
+        if let Ok(Some(local)) = primary.local(kept).await {
+            let unread = AtomicBool::new(false);
+            let parts = checked(local_parts(local, kept), kept, true, &unread);
+            match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
+                Err(error) if unread.load(Ordering::SeqCst) => {
+                    tracing::warn!(key = kept, %error, "a cache entry could not be copied; reading the store");
+                    if matches!(error, StorageError::Corrupt { .. }) {
+                        primary.forget_damaged(kept).await;
+                    }
+                }
+                put => return put.map(|()| true),
+            }
+        }
+        let unread = AtomicBool::new(false);
+        let whole = !kept.ends_with(".index");
+        let parts = checked(primary.parts(kept), kept, whole, &unread);
+        match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
+            Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),
+            put => put.map(|()| true),
+        }
     }
 
     /// Put back, from `primary`, any file `backup` lists that the store
@@ -564,7 +712,8 @@ impl Backups {
         }
         tracing::error!(tenant = %backup.tenant, backup = %backup.id, ?lacking, "a backup lacks files; copying them again");
         *self.listed.lock().expect("listing lock") = None;
-        self.copy_missing(primary, backup, held, &present).await
+        self.copy_missing(primary, backup, held, &present, true)
+            .await
     }
 
     /// The complete backups of `owner`'s tenant, oldest first: those of its
@@ -938,6 +1087,104 @@ impl Blobs for Source {
             Err(unlisted) => stream::once(async { Err(unlisted) }).boxed(),
         }
     }
+}
+
+/// Put the file that comes as `parts` under `key` of `store`, if `held` still
+/// is: one no larger than a part of the store's with one plain put, a larger
+/// one as it comes, and then only if `held` still is once all of it has. A
+/// failure of `parts`, or of `held`, leaves nothing under `key`.
+async fn put_file(
+    store: &dyn Blobs,
+    key: &str,
+    mut parts: BoxStream<'_, Result<Bytes>>,
+    held: &dyn Held,
+    tenant: &TenantId,
+) -> Result<()> {
+    let part = store.spilled_up_in_parts_of();
+    let part = part.unwrap_or_else(|| Transfers::default().part_bytes);
+    let (mut came, mut size) = (Vec::new(), 0);
+    while size <= part {
+        let Some(next) = parts.try_next().await? else {
+            let file = match came.len() {
+                1 => came.remove(0),
+                _ => Bytes::from(came.concat()),
+            };
+            still(held, tenant)?;
+            return store.put(key, file).await;
+        };
+        size += next.len();
+        came.push(next);
+    }
+    still(held, tenant)?;
+    // Asked again once the last part has come, and before the put completes.
+    let last = stream::once(async move { still(held, tenant) })
+        .filter_map(|held| async move { held.err().map(Err) });
+    let came = stream::iter(came).map(Ok::<_, StorageError>);
+    store
+        .put_parts(key, came.chain(parts).chain(last).boxed())
+        .await
+}
+
+/// `parts` of the file under `key`, failing at their end, if `whole`, unless
+/// they were one whole frame, so that a put of them never completes otherwise.
+/// `unread` is set if the file did not read: the failure is not the put's.
+fn checked<'a>(
+    parts: BoxStream<'a, Result<Bytes>>,
+    key: &'a str,
+    whole: bool,
+    unread: &'a AtomicBool,
+) -> BoxStream<'a, Result<Bytes>> {
+    let going = Some((parts, Framed::default()));
+    stream::unfold(going, move |going| async move {
+        let (mut parts, mut framed) = going?;
+        match parts.next().await {
+            Some(Ok(part)) => {
+                framed.update(&part);
+                Some((Ok(part), Some((parts, framed))))
+            }
+            Some(Err(error)) => {
+                unread.store(true, Ordering::SeqCst);
+                Some((Err(error), None))
+            }
+            None => {
+                let ended = match whole {
+                    true => framed.came_whole(key),
+                    false => Ok(()),
+                };
+                let ended = ended.inspect_err(|_| unread.store(true, Ordering::SeqCst));
+                ended.err().map(|error| (Err(error), None))
+            }
+        }
+    })
+    .boxed()
+}
+
+/// The copy on local disk `local` of the file under `key`, a piece at a time.
+/// It is held open from the first, so a copy evicted meanwhile still reads.
+fn local_parts<'a>(local: Local, key: &'a str) -> BoxStream<'a, Result<Bytes>> {
+    let reading = (local, None::<std::fs::File>);
+    stream::try_unfold(reading, move |(local, file)| async move {
+        let path = local.path.clone();
+        let step = move || {
+            use std::io::Read;
+            let mut file = match file {
+                Some(file) => file,
+                None => std::fs::File::open(path)?,
+            };
+            let mut piece = Vec::new();
+            (&mut file)
+                .take(LOCAL_PIECE as u64)
+                .read_to_end(&mut piece)?;
+            Ok((piece, file))
+        };
+        let read = local.disk.run(LOCAL_PIECE, step).await;
+        let (piece, file) = read.map_err(|error| StorageError::Blob {
+            key: key.to_string(),
+            source: error.into(),
+        })?;
+        Ok((!piece.is_empty()).then(|| (Bytes::from(piece), (local, Some(file)))))
+    })
+    .boxed()
 }
 
 /// Delete `keys` of `tenant` from `store`, [`DELETED_AT_ONCE`] at a time and

@@ -128,9 +128,8 @@ fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<S
                         not_understood(value, kept).map(|rest| deeper(Step::Field(name), rest))
                     }
                     None if value.is_null() => None,
-                    // A collection's `backup` is not written back when it
-                    // is true, its default: sent so, it is understood.
-                    None if name == "backup" && *value == Document::Bool(true) => None,
+                    // Sent as its default, which is not written back.
+                    None if *value == Document::Bool(true) && left_out(name, understood) => None,
                     None => Some(vec![Step::Field(name)]),
                 })
         }
@@ -142,6 +141,16 @@ fn not_understood<'a>(sent: &'a Document, understood: &Document) -> Option<Vec<S
                 not_understood(value, kept).map(|rest| deeper(Step::Item(at), rest))
             }),
         _ => None,
+    }
+}
+
+/// Whether `name` is a field of `understood` that is not written back when
+/// true, its default: a collection's `backup`, or a property's `stored`.
+fn left_out(name: &str, understood: &serde_json::Map<String, Document>) -> bool {
+    match name {
+        "backup" => understood.contains_key("embedding"),
+        "stored" => understood.contains_key("data_type"),
+        _ => false,
     }
 }
 
@@ -1494,10 +1503,11 @@ mod tests {
 
     #[test]
     fn a_collection_saying_it_is_backed_up_is_understood() {
-        let kept = serde_json::json!({ "name": "code" });
-        let sent = serde_json::json!({ "name": "code", "backup": true });
+        // A collection is what is written back with an `embedding`.
+        let kept = serde_json::json!({ "name": "code", "embedding": {} });
+        let sent = serde_json::json!({ "name": "code", "embedding": {}, "backup": true });
         assert!(not_understood(&sent, &kept).is_none());
-        let misspelt = serde_json::json!({ "name": "code", "bakcup": true });
+        let misspelt = serde_json::json!({ "name": "code", "embedding": {}, "bakcup": true });
         assert!(not_understood(&misspelt, &kept).is_some());
     }
 }
