@@ -15,7 +15,7 @@ use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{AnonBytes, HardLine, Node, NodeError, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::MemoryCoordinator;
-use vellev_storage::{Mutation, State};
+use vellev_storage::{Batch, Mutation, RequestId, State};
 
 /// What the memory is said to be.
 #[derive(Debug, Default)]
@@ -589,7 +589,7 @@ async fn writes_waiting_on_a_slow_embedder_do_not_stop_the_others() {
         .collect::<Vec<_>>()
     };
     let waiting = tokio::spawn({
-        let (slow, rows) = (slow.clone(), unembedded(0..160));
+        let (slow, rows) = (slow.clone(), unembedded(0..140));
         async move { slow.write(rows).await }
     });
     until("the embedder was never asked", || {
@@ -736,7 +736,7 @@ async fn a_write_that_fails_to_be_embedded_waits_no_more() {
     let acme = embedding_tenant(&node, "acme", &failing).await;
     // Past the whole of what may wait: kept, it would refuse the next.
     for from in [0, 1000] {
-        let failed = acme.write(unembedded(from..from + 160)).await;
+        let failed = acme.write(unembedded(from..from + 140)).await;
         assert!(
             failed.is_err() && !matches!(failed, Err(NodeError::Full { .. })),
             "{failed:?}"
@@ -752,7 +752,7 @@ async fn a_write_whose_caller_has_gone_waits_no_more() {
     let acme = embedding_tenant(&node, "acme", &slow).await;
     let gone = tokio::spawn({
         let acme = acme.clone();
-        async move { acme.write(unembedded(0..160)).await }
+        async move { acme.write(unembedded(0..140)).await }
     });
     until("the embedder was never asked", || {
         asked.load(Ordering::SeqCst) > 0
@@ -762,7 +762,7 @@ async fn a_write_whose_caller_has_gone_waits_no_more() {
     let _ = gone.await;
     // Waits in its turn, and is not refused.
     let next =
-        tokio::time::timeout(Duration::from_secs(1), acme.write(unembedded(1000..1160))).await;
+        tokio::time::timeout(Duration::from_secs(1), acme.write(unembedded(1000..1140))).await;
     assert!(next.is_err(), "{next:?}");
 }
 
@@ -810,4 +810,94 @@ async fn at_the_line_many_small_tenants_are_flushed_and_all_get_in() {
     })
     .await
     .expect("a write never got in");
+}
+
+/// What `batch` is reckoned to be held at.
+fn reckoned(tenant: &Tenant, batch: &[Mutation]) -> usize {
+    tenant.read(|state| state.bytes_to_be_held(batch))
+}
+
+/// A write of exactly the bound is taken by a node holding nothing, and one
+/// of a byte more is refused, saying both figures.
+#[tokio::test]
+async fn one_write_is_taken_up_to_the_bound_and_no_further() {
+    let batch: Vec<_> = (0..100).map(note).collect();
+    let measured = node_with(|_| {});
+    let bytes = reckoned(&tenant(&measured, "acme").await, &batch);
+    for (bound, taken) in [(bytes, true), (bytes - 1, false)] {
+        let node = node_with(|settings| settings.unflushed_bytes = Some(bound));
+        let acme = tenant(&node, "acme").await;
+        match acme.write(batch.clone()).await {
+            Ok(_) => assert!(taken, "taken over a bound of {bound}"),
+            Err(NodeError::TooLarge {
+                reckoned, limit, ..
+            }) => {
+                assert!(!taken, "refused at a bound of {bound}");
+                assert_eq!((reckoned, limit), (bytes, bound));
+            }
+            Err(other) => panic!("{other}"),
+        }
+        assert_eq!(acme.read(State::unflushed), if taken { 100 } else { 0 });
+    }
+}
+
+/// A write over the bound whose vectors are to be made is refused before the
+/// embedder is asked for any, though nothing else waits.
+#[tokio::test]
+async fn a_write_over_the_bound_is_refused_before_its_vectors_are_made() {
+    let (slow, asked) = endpoint(None).await;
+    let node = node_with(|settings| settings.unflushed_bytes = Some(200 * 1024));
+    let acme = embedding_tenant(&node, "acme", &slow).await;
+    let write = acme.write(unembedded(0..160));
+    let refused = tokio::time::timeout(Duration::from_secs(5), write).await;
+    assert!(
+        matches!(refused, Ok(Err(NodeError::TooLarge { .. }))),
+        "{refused:?}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert_eq!(acme.read(State::unflushed), 0);
+}
+
+/// A node with less memory than the one that took a write loads it all the
+/// same, and answers a retry of it as it was first answered.
+#[tokio::test]
+async fn a_write_already_taken_is_loaded_and_answered_under_a_smaller_bound() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let on = |bound| {
+        let settings = Settings {
+            warm: None,
+            unflushed_bytes: Some(bound),
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let embedders = Arc::new(Embedders::new(EmbedSettings::default()));
+        Node::new(coordinator.clone(), store.clone(), embedders, settings)
+    };
+    let batch = Batch {
+        request: Some(RequestId::generate()),
+        mutations: (0..100).map(note).collect(),
+    };
+    let first = on(64 << 20);
+    let taken = tenant(&first, "acme")
+        .await
+        .write(batch.clone())
+        .await
+        .unwrap();
+    first.shutdown().await;
+
+    let second = on(1024);
+    let id = TenantId::new("acme").unwrap();
+    let acme = second.tenant(&id).await.unwrap();
+    let again = acme.write(batch.clone()).await.unwrap();
+    assert_eq!(again.outcomes, taken.outcomes);
+    assert_eq!(acme.read(State::unflushed), 100);
+    let afresh = Batch {
+        request: Some(RequestId::generate()),
+        ..batch
+    };
+    let refused = acme.write(afresh).await;
+    assert!(
+        matches!(refused, Err(NodeError::TooLarge { .. })),
+        "{refused:?}"
+    );
 }

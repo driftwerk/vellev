@@ -305,6 +305,12 @@ impl From<NodeError> for ApiError {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },
+            NodeError::TooLarge { limit, .. } => {
+                let message = error.to_string();
+                let mut error = Self::new(Code::TooLarge, message);
+                error.problem.limit = Some(Limit::new(Bounded::HeldBytes, limit as u64));
+                error
+            }
             NodeError::Storage(error) => error.into(),
             NodeError::KeyLookup(error) => error.as_ref().into(),
             NodeError::KeyLookupPanicked => {

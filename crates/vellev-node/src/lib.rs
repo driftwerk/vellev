@@ -681,6 +681,15 @@ pub enum NodeError {
          try again in {wait:?}"
     )]
     Full { tenant: TenantId, wait: Duration },
+    #[error(
+        "tenant {tenant}: this write would hold about {reckoned} bytes in memory, and the node \
+         takes {limit} at most in one write; send it in smaller batches"
+    )]
+    TooLarge {
+        tenant: TenantId,
+        reckoned: usize,
+        limit: usize,
+    },
     #[error("this node's hold on tenant {0} was lost; ask again")]
     Lost(TenantId),
     /// A merge asked for was stopped before it was made, as at the

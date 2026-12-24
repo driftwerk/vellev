@@ -2451,6 +2451,25 @@ async fn a_node_that_does_not_serve_the_tenant_is_not_asked_again_and_a_read_goe
 }
 
 #[tokio::test]
+async fn a_write_too_large_to_hold_is_sent_once_and_to_one_node() {
+    let large = || (413, failure("too_large"));
+    let first = Stub::answering(move |_, _| large()).await;
+    let second = Stub::answering(move |_, _| large()).await;
+    let client = Client::connect(&[&first.url, &second.url], KEY, tries(4)).unwrap();
+    let notes = client.tenant(&tenant("acme")).collection(&notes_named());
+    let failed = tokio::time::timeout(
+        Duration::from_secs(30),
+        notes.put(oid(1), &content("fox", 1, None)),
+    )
+    .await
+    .expect("failed at once, with no wait")
+    .unwrap_err();
+    assert_eq!(failed.code(), Some(Code::TooLarge), "{failed}");
+    assert!(!failed.is_unknown_outcome());
+    assert_eq!((first.asked("acme"), second.asked("acme")), (1, 0));
+}
+
+#[tokio::test]
 async fn a_read_no_address_serves_fails_after_one_request_to_each() {
     let misdirected = || (421, failure("not_served_here"));
     let only = Stub::answering(move |_, _| misdirected()).await;
