@@ -207,6 +207,10 @@ jobs:
         if: env.COPIES != '1'
         run: |
           set -euo pipefail
+          # truth.py holds every vector in memory (once): a hosted runner
+          # has 16 GB, so 3 GB of vectors a million rows, and 2.5 million rows
+          # is the most it can take with its engine's data beside.
+          test "$((ROWS * COPIES))" -le 2500000 || { echo "::error::$((ROWS * COPIES)) rows will not fit a hosted runner: use a rented server (scripts/bench-scale/run.sh)"; exit 1; }
           python3 scripts/bench-fixture/scale.py "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/scaled" --copies "$COPIES" --rows "$ROWS"
           python3 scripts/bench-fixture/truth.py "$RUNNER_TEMP/scaled/text" "$RUNNER_TEMP/scaled/vectors" "$RUNNER_TEMP/scaled/truth"
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d.pop("sha256"); print(d)' "$RUNNER_TEMP/scaled/scale.json" >> "$GITHUB_STEP_SUMMARY"

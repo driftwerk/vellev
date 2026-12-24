@@ -232,8 +232,21 @@ async fn measured(
                     loaded
                 }
                 () = tokio::time::sleep(Duration::from_secs(45)) => {
-                    require_directories(dirs, false).await?;
-                    load.await?
+                    // The check runs beside the load, which is polled all
+                    // the while: it is not paused for the walk.
+                    let check = require_directories(dirs, false);
+                    tokio::pin!(check);
+                    tokio::select! {
+                        loaded = &mut load => {
+                            let loaded = loaded?;
+                            check.await?;
+                            loaded
+                        }
+                        checked = &mut check => {
+                            checked?;
+                            load.await?
+                        }
+                    }
                 }
             }
         }
@@ -267,10 +280,9 @@ async fn measured(
         floor.p99_ms.median
     );
     if plan.disk_report {
-        disk.insert(
-            "after_measure".into(),
-            require_directories(dirs, true).await?,
-        );
+        // Hours of measure are never thrown away for a figure: a problem now
+        // is recorded in the report under "problems", not raised.
+        disk.insert("after_measure".into(), recorded_directories(dirs).await?);
     }
     Ok((
         Phases {
@@ -301,6 +313,23 @@ async fn require_directories(dirs: &[(String, std::path::PathBuf)], filled: bool
         "--disk-report: {}",
         problems.join("; ")
     );
+    Ok(found)
+}
+
+/// The same report, never an error for what it finds: the directories'
+/// problems, if any, are in it under "problems" and on stderr.
+async fn recorded_directories(dirs: &[(String, std::path::PathBuf)]) -> Result<Value> {
+    let dirs = dirs.to_vec();
+    let mut found = tokio::task::spawn_blocking(move || sample::directories(&dirs)).await?;
+    eprintln!("disk report: {found}");
+    let problems = sample::unmeasured(&found, true);
+    if !problems.is_empty() {
+        eprintln!(
+            "--disk-report (not fatal, the run is measured): {}",
+            problems.join("; ")
+        );
+        found["problems"] = json!(problems);
+    }
     Ok(found)
 }
 

@@ -127,7 +127,9 @@ jobs:
           for when in ("after_settle", "after_measure"):
               for name in ("store", "cache", "postgres"):
                   one = disk[when][name]
-                  assert one.get("du_bytes", 0) > 0, (when, name, one)
+                  # An empty directory is 4 KiB to du: a figure of one that
+                  # holds something is far above it.
+                  assert one.get("du_bytes", 0) > (1 << 20 if name == "postgres" else 65536), (when, name, one)
           timed = [p for p in vellev["points"]]
           # 4 cases x (default + at most 2 knobs) at limit 10.
           assert 4 <= len(timed) <= 12, len(timed)

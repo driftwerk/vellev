@@ -172,5 +172,20 @@ class Files(unittest.TestCase):
                 self.assertEqual(json.load(f)["owner_case"], "query_article_owner")
 
 
+class ReadRowsTest(unittest.TestCase):
+    def test_shards_are_read_in_order_without_a_second_copy_of_the_whole(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rng = np.random.default_rng(1)
+            parts = [rng.standard_normal((n, truth.DIMENSIONS)).astype("<f4") for n in (7, 5, 3)]
+            for i, part in enumerate(parts):
+                part.tofile(Path(tmp) / f"{i:05}.f32")
+            got = truth.read_rows(Path(tmp))
+            self.assertTrue(np.array_equal(got, np.concatenate(parts)))
+            self.assertTrue(np.array_equal(truth.read_rows(Path(tmp), stop=9), np.concatenate(parts)[:9]))
+            self.assertEqual(got.dtype, np.dtype("<f4"))
+            # One array of the whole, not a list of parts joined into another.
+            self.assertTrue(got.flags["OWNDATA"])
+
+
 if __name__ == "__main__":
     unittest.main()

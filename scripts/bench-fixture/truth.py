@@ -33,6 +33,7 @@ no partial sort, the filters worked out row by row from the text again.
 import argparse
 import hashlib
 import json
+import os
 import random
 import sys
 from dataclasses import dataclass
@@ -149,8 +150,15 @@ def shards(directory):
 
 
 def read_rows(directory, stop=None):
-    parts = [np.fromfile(p, "<f4").reshape(-1, DIMENSIONS) for p in shards(directory)]
-    rows = np.concatenate(parts)
+    # One array of the whole, each shard read into its place: not a list of
+    # parts joined into a second copy (twice the bytes, 61 GB at 10M rows).
+    files = shards(directory)
+    sizes = [os.path.getsize(p) // (4 * DIMENSIONS) for p in files]
+    rows = np.empty((sum(sizes), DIMENSIONS), dtype="<f4")
+    at = 0
+    for path, size in zip(files, sizes):
+        rows[at : at + size] = np.fromfile(path, "<f4").reshape(-1, DIMENSIONS)
+        at += size
     return rows if stop is None else rows[:stop]
 
 

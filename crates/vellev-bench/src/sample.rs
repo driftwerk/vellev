@@ -125,8 +125,15 @@ pub fn tree(dir: &Path, top: usize) -> Result<Tree> {
     Ok(found)
 }
 
+/// The bytes `du -s` printed, if it printed any.
+pub fn parse_du(text: &str) -> Option<u64> {
+    text.split_whitespace().next()?.parse().ok()
+}
+
 /// `du` of `dir` in allocated bytes, as root when it is not readable
-/// as this user (Postgres keeps its files to itself).
+/// as this user (Postgres keeps its files to itself). GNU `du` exits 1 when
+/// a file vanishes while it walks (a temporary file, a merged-away
+/// segment) yet prints the total: the total is taken whatever the exit.
 pub fn du(dir: &Path) -> Result<u64> {
     let run = |sudo: bool| {
         let mut command = std::process::Command::new(if sudo { "sudo" } else { "du" });
@@ -137,13 +144,8 @@ pub fn du(dir: &Path) -> Result<u64> {
     };
     for sudo in [false, true] {
         let output = run(sudo).wrap_err("du")?;
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            return text
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-                .ok_or_else(|| eyre!("du: {text}"));
+        if let Some(bytes) = parse_du(&String::from_utf8_lossy(&output.stdout)) {
+            return Ok(bytes);
         }
     }
     Err(eyre!(
@@ -184,7 +186,8 @@ pub fn directories(dirs: &[(String, PathBuf)]) -> serde_json::Value {
 /// Why a report from `directories` cannot be trusted, one line for each
 /// directory that fails: it has no `du` figure, or (with `filled`) holds
 /// nothing, by its walk's file count or, where the walk was refused, by
-/// `du` at or under 64 KiB. Empty when every directory is fine.
+/// `du` under 8 MiB; a walked directory with a file or two but 64 KiB or less
+/// is empty too. Empty when every directory is fine.
 pub fn unmeasured(report: &serde_json::Value, filled: bool) -> Vec<String> {
     let mut problems = Vec::new();
     let Some(dirs) = report.as_object() else {
@@ -201,9 +204,12 @@ pub fn unmeasured(report: &serde_json::Value, filled: bool) -> Vec<String> {
         if !filled {
             continue;
         }
+        // A walk that was refused cannot count files: Postgres, whose
+        // initdb alone is tens of MB, is judged by 8 MiB; the rest by 64 KiB
+        // and a file or more.
         let empty = match one["walk"]["files"].as_u64() {
-            Some(files) => files == 0,
-            None => du <= 65536,
+            Some(files) => files == 0 || du <= 65536,
+            None => du < 8 << 20,
         };
         if empty {
             problems.push(format!("{name}: holds nothing"));
@@ -425,6 +431,13 @@ mod tests {
             unmeasured(&report, true),
             vec!["store: holds nothing".to_string()]
         );
+        // One stray file is not a store.
+        std::fs::write(dir.join("stray"), b"x").unwrap();
+        let report = directories(&[("store".to_string(), dir.clone())]);
+        assert_eq!(
+            unmeasured(&report, true),
+            vec!["store: holds nothing".to_string()]
+        );
         std::fs::write(dir.join("segment"), vec![1u8; 100_000]).unwrap();
         let report = directories(&[("store".to_string(), dir.clone())]);
         assert!(unmeasured(&report, true).is_empty());
@@ -432,14 +445,27 @@ mod tests {
     }
 
     #[test]
+    fn du_output_is_read_even_when_du_exited_1_for_a_file_that_vanished() {
+        // GNU du prints the total and exits 1 when a file goes while it walks.
+        assert_eq!(parse_du("4096\t/data/store\n"), Some(4096));
+        assert_eq!(parse_du("12884901888\t/data/cache\n"), Some(12884901888));
+        assert_eq!(parse_du(""), None);
+        assert_eq!(parse_du("du: cannot access 'x'\n"), None);
+    }
+
+    #[test]
     fn a_walk_refused_is_judged_by_du_alone() {
         let refused = serde_json::json!({
             "postgres": { "du_bytes": 4096, "walk_error": "denied" },
+            "barely": { "du_bytes": 5_000_000u64, "walk_error": "denied" },
             "other": { "du_bytes": 90_000_000u64, "walk_error": "denied" },
         });
         assert_eq!(
             unmeasured(&refused, true),
-            vec!["postgres: holds nothing".to_string()]
+            vec![
+                "barely: holds nothing".to_string(),
+                "postgres: holds nothing".to_string()
+            ]
         );
         assert!(unmeasured(&serde_json::json!({}), false).len() == 1);
         assert!(unmeasured(&serde_json::Value::Null, false).len() == 1);

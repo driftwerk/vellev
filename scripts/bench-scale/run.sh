@@ -62,11 +62,14 @@ sh() {
 # A word quoted for the shell that `sh` hands it to.
 q() { printf '%q' "$1"; }
 
-# The program under test is the commit asked for.
+# The program under test is the commit asked for, from a checkout nobody
+# has touched.
+sh "test -z \"\$(git -C $(q "$root") status --porcelain)\""
+sh "mkdir -p $(q "$WORK")"
 sh "test \"\$(git -C $(q "$root") rev-parse HEAD)\" = $COMMIT"
 if [ "$ENGINE" = vellev ]; then
   sh "zstd -dc $(q "$IMAGE_TAR") | docker load"
-  sh "test \"\$(docker run --rm --entrypoint sha256sum vellev:bench /usr/local/bin/vellev | cut -d' ' -f1)\" = $BUILT_SHA256"
+  sh "test \"\$(docker run --rm --entrypoint sha256sum vellev:bench /usr/local/bin/vellev | cut -d' ' -f1)\" = $(q "$BUILT_SHA256")"
 fi
 run cargo build --release --locked -p vellev-bench --manifest-path "$root/Cargo.toml"
 

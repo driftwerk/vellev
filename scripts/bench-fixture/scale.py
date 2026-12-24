@@ -67,10 +67,12 @@ def main(src, dst, copies, noise, seed, rows=None):
 
     with open(dst / "text" / "passages.jsonl", "w") as out:
         for k in range(copies):
+            seen = 0
             with open(src / "text" / "passages.jsonl") as f:
                 for n, line in enumerate(f):
                     if n == rows:
                         break
+                    seen += 1
                     row = json.loads(line)
                     if row["id"] != n:
                         raise ValueError(f"source row {n} has id {row['id']}")
@@ -79,6 +81,8 @@ def main(src, dst, copies, noise, seed, rows=None):
                         row["bucket"] = row["id"] % 100
                         row["owner"] = (row["owner"] + k) % 8
                     out.write(json.dumps(row) + "\n")
+            if seen != rows:
+                raise ValueError(f"the source text has {seen} rows, not the {rows} of its vectors")
     written.append(dst / "text" / "passages.jsonl")
 
     # Shards up to the one holding row `rows`, the last cut to fit.

@@ -147,6 +147,12 @@ class ScaleTest(unittest.TestCase):
         # What was there is untouched.
         self.assertEqual(len(vectors(self.dst)), 3 * ROWS)
 
+    def test_a_source_text_shorter_than_its_vectors_is_refused(self):
+        lines = (self.src / "text" / "passages.jsonl").read_text().splitlines(keepends=True)
+        (self.src / "text" / "passages.jsonl").write_text("".join(lines[:20]))
+        with self.assertRaises(ValueError):
+            scale.main(self.src, self.dst, copies=2, noise=0.3, seed=5)
+
     def test_noise_must_be_positive_and_copies_at_least_one(self):
         with self.assertRaises(ValueError):
             scale.main(self.src, self.dst, copies=0, noise=0.3, seed=5)
