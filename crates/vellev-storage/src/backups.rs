@@ -853,7 +853,7 @@ impl Backups {
             .iter()
             .filter(|(key, modified)| match cache.entries.get(*key) {
                 Some(known) => {
-                    known.modified != **modified || matches!(known.known, Known::Unusable)
+                    matches!(known.known, Known::Unusable)
                 }
                 None => true,
             })
