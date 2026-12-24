@@ -817,6 +817,8 @@ async fn a_write_is_reckoned_and_made_as_it_was_before() {
 #[tokio::test]
 async fn a_later_request_of_a_commit_sees_what_an_earlier_one_wrote() {
     let (_cluster, writer, _lengths) = embedding().await;
+    // So that what `first` writes does not start the commit's ops.
+    let before = vec![note(9, json!({ "title": "elk", "n": 9 }), None)];
     let first = vec![
         note(1, json!({ "title": "fox", "n": 1 }), None),
         note(2, json!({ "title": "hen", "n": 2 }), None),
@@ -831,9 +833,9 @@ async fn a_later_request_of_a_commit_sees_what_an_earlier_one_wrote() {
             limit: None,
         },
     ];
-    let outcomes = writer.commit_group(vec![first, second]).await.unwrap();
+    let outcomes = writer.commit_group(vec![before, first, second]).await.unwrap();
     assert_eq!(
-        outcomes[1].as_ref().unwrap().outcomes,
+        outcomes[2].as_ref().unwrap().outcomes,
         [Outcome::Applied, Outcome::Applied, Outcome::Deleted(1)]
     );
     writer.partition().read(|state| {
