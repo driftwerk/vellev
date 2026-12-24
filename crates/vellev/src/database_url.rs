@@ -220,7 +220,8 @@ fn readable(url: &Url, var: impl Fn(&str) -> Option<String>) -> Result<()> {
                      which the driver doesn't decode: write it in plain ASCII"
                 );
             }
-            if value.contains(':') && !is_ipv6(&value) {
+            // A list of hosts is left to be refused as one.
+            if value.contains(':') && !value.contains(',') && !is_ipv6(&value) {
                 bail!(
                     "VELLEV_DATABASE_URL's host has a ':' and is no IPv6 address: \
                      a port goes in port"
@@ -247,8 +248,12 @@ fn is_ipv6(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'));
     let bare = bare.unwrap_or(host);
-    let (address, zone) = bare.split_once('%').unwrap_or((bare, ""));
-    address.parse::<Ipv6Addr>().is_ok() && !zone.contains('%')
+    let (address, zone) = match bare.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (bare, None),
+    };
+    let zoned = |zone: &str| !zone.is_empty() && !zone.contains('%');
+    address.parse::<Ipv6Addr>().is_ok() && zone.is_none_or(zoned)
 }
 
 /// sqlx looks a URL's `[address]` up in `~/.pgpass` with its brackets, which
@@ -531,6 +536,7 @@ mod tests {
                 "postgres:///db?password=pw-fixture&host=db%2531:5432",
                 "host",
             ),
+            ("postgres:///db?password=pw-fixture&host=fe80::1%25", "host"),
             ("postgres://u:pw-fixture@h/db?user=", "user"),
             ("postgres://pw-fixture%00@h/db", "user name"),
             ("postgres://u:pw-fixture%00@h/db", "password"),
@@ -599,6 +605,8 @@ mod tests {
         for url in [
             "postgres://u:pw-fixture@h1,h2/db",
             "postgres://u:pw-fixture@h/db?host=h1,h2",
+            "postgres:///db?password=pw-fixture&host=h1:5432,h2:5432",
+            "postgres:///db?password=pw-fixture&host=[::1],[::2]",
         ] {
             let refused = format!("{:#}", for_driver(url).expect_err(url));
             assert!(refused.contains("more than one host"), "{refused}");
