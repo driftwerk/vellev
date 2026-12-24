@@ -439,6 +439,23 @@ MiB and 2,000 requests; one cut short goes on at the tenant's next turn, in
 memory only, so a restart begins again. Each node plans the tenants it
 serves, so N nodes read N times what one would.
 
+The kept backups' records are read apart from that, with a budget of their
+own: one listing a turn, and a read of each record that is new, was written
+again or could not be used, at most 4,000 reads a turn and 8 at a time (the
+plan is one tenant at a time in one task, so that is the node's whole). A
+node keeps what it learned of each tenant's records in memory, for up to 16
+tenants (about 280 bytes a record, under 1 MiB for a backup every fifteen
+minutes kept thirty-five days), so a steady turn is the listing and a read of
+each backup taken since. The first turn after a start reads them all: more
+than 4,000 records take several turns, and the plan says
+`backup_records_incomplete` and lists nothing until all are read. A list
+that is still being filled is never dropped for another tenant's; above 16
+tenants the ones that are done are dropped (the one planned longest ago
+first), and a tenant that finds all 16 still filling is not kept and reads
+its records again at its next turn, until a slot is free. So 16 tenants with
+more than 4,000 records each, all at once, can hold the others back: look at
+`backup_records_incomplete` in the stops.
+
 - `vellev_log_plan_candidate_links`, `_candidate_frames`, `_candidate_bytes`:
   what the last plans of the tenants found, added up. They say what a
   clean-up could free, never that anything was.
@@ -455,6 +472,11 @@ serves, so N nodes read N times what one would.
   throughput, bounded.
 - `vellev_log_plans_stopped_total{reason}`: plans that listed nothing, by
   reason, which carries no tenant, position or key. The log line has them.
+  `backup_records_incomplete` means some backup record is not known yet: more
+  records than one turn reads, a listing of them that failed (what is kept
+  stands, nothing is dropped), or a record listed and gone when read (pruned
+  between; it is not `backup_unreadable`). The next turns settle it; if it
+  stays, look at the backup store and at how many records there are.
   `backup_needs` means a kept backup lists a link or spilled frame of the
   shipped timeline by its key in the backup store, or any key under it (no
   record this release writes does). A record lists the logs after its

@@ -46,6 +46,10 @@
 //! at [`Stopped::Budget`] every time (which says so); and more candidates than
 //! `Limits::candidates` are counted up to it and the plan says it was capped.
 //!
+//! The kept backups' records are read with a budget of their own
+//! ([`Limits::records`]) and kept between plans ([`RecordsCache`]); while some
+//! is not known the plan lists nothing ([`Stopped::BackupRecordsIncomplete`]).
+//!
 //! A kept backup holds its files in its own copy, so none is under the
 //! shipped prefix; if a record says otherwise, or names the key of a
 //! candidate's link or spilled frame in the backup store, the plan stops and
@@ -260,27 +264,71 @@ pub fn ship_prefix(tenant: &TenantId) -> String {
     format!("_backups/{tenant}/ship/")
 }
 
-/// What a node keeps of one tenant's kept backups between plans.
-#[derive(Debug, Default)]
-pub struct RecordsCache {}
+/// What a node keeps of one tenant's kept backups between plans: for each
+/// complete record, when its file was last written, and what the plan needs
+/// of it, which is the keys it lists under [`ship_prefix`] and nothing else
+/// (every key a candidate has is under it, so no other can be one).
+///
+/// A turn lists the records once, and reads only those it does not know, or
+/// that were written again, or that could not be used; what is no longer
+/// listed is dropped, but only when the whole listing came. A list kept is
+/// stale for as long as it is between turns: a backup taken since cannot
+/// list a shipped key, and one pruned since only makes a plan stop, which the
+/// next listing settles. It is never a ground to delete on.
+#[derive(Debug, Clone, Default)]
+pub struct RecordsCache {
+    pub(crate) entries: BTreeMap<String, CachedRecord>,
+    pub(crate) filling: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedRecord {
+    pub(crate) modified: DateTime<Utc>,
+    pub(crate) known: Known,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Known {
+    Usable(Kept),
+    Unusable,
+}
 
 impl RecordsCache {
     pub fn len(&self) -> usize {
-        0
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.entries.is_empty()
     }
 
-    /// An estimate of what it holds in memory, in bytes.
+    /// An estimate of what it holds in memory, in bytes: each record's key
+    /// and time, what a tree node and a record cost besides, and the keys it
+    /// lists. About 280 bytes a record, which is under 1 MiB for the 3,360
+    /// records of a backup every fifteen minutes for thirty-five days.
     pub fn bytes(&self) -> usize {
-        0
+        const NODE: usize = 48;
+        const TIME: usize = 12;
+        const KEPT: usize = 16 + 8 + 24;
+        const STRING: usize = 24;
+        self.entries
+            .iter()
+            .map(|(key, record)| {
+                let listed = match &record.known {
+                    Known::Usable(kept) => {
+                        KEPT + kept.files.iter().map(|f| f.len() + STRING).sum::<usize>()
+                    }
+                    Known::Unusable => 0,
+                };
+                NODE + key.len() + TIME + listed
+            })
+            .sum()
     }
 
-    /// Whether the last refresh left a record unread.
+    /// Whether the last turn left a record unread: it is still being filled,
+    /// and is not to be dropped for another's.
     pub fn filling(&self) -> bool {
-        false
+        self.filling
     }
 }
 
@@ -534,7 +582,7 @@ fn needed_by(
     candidates: &[Candidate],
     backups: &[Kept],
 ) -> Option<(Uuid, String)> {
-    let shipped = format!("_backups/{}/ship/", timeline.tenant);
+    let shipped = ship_prefix(&timeline.tenant);
     let mut listed: std::collections::BTreeMap<&String, Uuid> = std::collections::BTreeMap::new();
     for backup in backups {
         for file in &backup.files {
@@ -599,15 +647,16 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     if let Some((backup, key)) = needed_by(timeline, &[], &ask.backups.usable) {
         return stopped(Stopped::BackupNeeds { backup, key });
     }
+    if ask.backups.incomplete {
+        return stopped(Stopped::BackupRecordsIncomplete);
+    }
     let Some(shipped) = ask.shipped else {
         return stopped(Stopped::NothingShipped);
     };
     let limits = &ask.limits;
-    // What reading the backup records took is part of what this plan spent.
-    let mut spent = Spent {
-        requests: ask.backups.reads,
-        bytes: 0,
-    };
+    // What reading the backup records took is not: they have their own
+    // budget, [`Limits::records`].
+    let mut spent = Spent::default();
     let links = format!("{}links/", timeline.prefix());
 
     // The cutoff, from the newest link's time and not the clock alone.

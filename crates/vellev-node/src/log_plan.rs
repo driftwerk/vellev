@@ -21,9 +21,12 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use vellev_core::{Partition, TenantId};
+use vellev_storage::coordinator::Lineage;
 use vellev_storage::coordinator::PartitionKey;
 use vellev_storage::link::Timeline;
-use vellev_storage::retention::{plan, Ask, Limits, Outcome, ReadOnly, Resume, Stopped};
+use vellev_storage::retention::{
+    plan, Ask, Limits, Outcome, ReadOnly, RecordsCache, Resume, Stopped,
+};
 
 use crate::shipping::ShippingState;
 use crate::{Inner, Node, NodeError, Result};
@@ -36,6 +39,8 @@ const LOOKED_AT: usize = 32;
 /// How many tenants' resumes a node keeps, each of up to the cap of
 /// candidates: more are dropped, and begin again at their turn.
 const RESUMES_KEPT: usize = 16;
+/// How many tenants' lists of backup records a node keeps.
+const RECORDS_KEPT: usize = 16;
 
 /// What the plans found, as of the node's last ones.
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +97,8 @@ struct Last {
 #[derive(Debug, Default)]
 struct State {
     resumes: HashMap<TenantId, (Timeline, Resume)>,
+    /// What was learned of each tenant's backup records, of its lineage.
+    records: HashMap<TenantId, (Lineage, RecordsCache)>,
     /// When each tenant was last planned, as a count of plans, so that the
     /// one planned longest ago is the one dropped.
     touched: HashMap<TenantId, u64>,
@@ -128,6 +135,30 @@ impl State {
         let turn = self.turn;
         self.touched.insert(tenant.clone(), turn);
         self.resumes.insert(tenant, (timeline, resume));
+    }
+
+    /// Keep `cache`, the list of `tenant`'s backup records. One still being
+    /// filled is never dropped for another's: if there are too many, a list
+    /// that is done goes, the one planned longest ago first, and if none is
+    /// done the new list is not kept, to be read again at its turn.
+    fn keep_records(&mut self, tenant: TenantId, lineage: Lineage, cache: RecordsCache) {
+        if self.records.len() >= RECORDS_KEPT && !self.records.contains_key(&tenant) {
+            let turn_of = |tenant: &TenantId| self.touched.get(tenant).copied().unwrap_or(0);
+            let done = self
+                .records
+                .iter()
+                .filter(|(_, (_, cache))| !cache.filling())
+                .map(|(tenant, _)| tenant)
+                .min_by_key(|tenant| turn_of(tenant))
+                .cloned();
+            match done {
+                Some(dropped) => {
+                    self.records.remove(&dropped);
+                }
+                None => return,
+            }
+        }
+        self.records.insert(tenant, (lineage, cache));
     }
 }
 
@@ -313,7 +344,25 @@ impl Inner {
             partition: key.partition,
         };
         let keep = floor.max(self.restore_window(&tenant).await?);
-        let records = self.backups()?.kept(&owner).await?;
+        // The list kept of this tenant's backup records, if of this lineage:
+        // taken out while it is used, and put back, read or not.
+        let mut cache = {
+            let mut state = self.log_plans.state.lock().expect("log plan state");
+            match state.records.remove(&tenant) {
+                Some((kept, cache)) if kept == identity.lineage => cache,
+                _ => RecordsCache::default(),
+            }
+        };
+        let records = self
+            .backups()?
+            .kept_cached(&owner, &mut cache, Limits::default().records)
+            .await;
+        self.log_plans
+            .state
+            .lock()
+            .expect("log plan state")
+            .keep_records(tenant.clone(), identity.lineage, cache);
+        let records = records?;
         let store = ReadOnly::bounded(
             self.settings.backups.clone().ok_or(NodeError::NoBackups)?,
             self.settings.request_bounds.store,
@@ -414,5 +463,92 @@ impl Inner {
             }
         }
         Ok((true, Some(key)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use vellev_storage::backups::{Backups, Owner};
+    use vellev_storage::blobs::{Blobs, ObjectBlobs};
+    use vellev_storage::coordinator::ClusterId;
+
+    fn tenant(n: usize) -> TenantId {
+        TenantId::new(format!("tenant-{n}")).unwrap()
+    }
+
+    /// A list of records that is still being filled (`filling`), or done: one
+    /// record listed, and a budget of none to read it, or of one.
+    async fn list(n: usize, filling: bool) -> (Lineage, RecordsCache) {
+        let lineage = Lineage(uuid::Uuid::from_u128(1));
+        let cluster = ClusterId(uuid::Uuid::from_u128(2));
+        let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        store
+            .put(
+                &format!("_backups/tenant-{n}/records/{lineage}/{cluster}/1.backup.json"),
+                Bytes::from_static(b"{"),
+            )
+            .await
+            .unwrap();
+        let owner = Owner {
+            tenant: tenant(n),
+            lineage,
+            cluster,
+        };
+        let mut cache = RecordsCache::default();
+        Backups::new(store)
+            .kept_cached(&owner, &mut cache, usize::from(!filling))
+            .await
+            .unwrap();
+        assert_eq!(cache.filling(), filling);
+        (lineage, cache)
+    }
+
+    async fn full(state: &mut State, filling: bool) {
+        for n in 0..RECORDS_KEPT {
+            let (lineage, cache) = list(n, filling).await;
+            state.touched.insert(tenant(n), n as u64);
+            state.keep_records(tenant(n), lineage, cache);
+        }
+        assert_eq!(state.records.len(), RECORDS_KEPT);
+    }
+
+    #[tokio::test]
+    async fn a_list_still_being_filled_is_never_dropped_for_another_tenants() {
+        let mut state = State::default();
+        full(&mut state, true).await;
+        let (lineage, cache) = list(99, true).await;
+        state.keep_records(tenant(99), lineage, cache);
+        assert_eq!(state.records.len(), RECORDS_KEPT);
+        assert!(!state.records.contains_key(&tenant(99)), "not kept");
+        assert!((0..RECORDS_KEPT).all(|n| state.records.contains_key(&tenant(n))));
+    }
+
+    #[tokio::test]
+    async fn a_list_that_is_done_is_dropped_for_another_tenants_the_oldest_first() {
+        let mut state = State::default();
+        full(&mut state, false).await;
+        let (lineage, cache) = list(99, true).await;
+        state.keep_records(tenant(99), lineage, cache);
+        assert_eq!(state.records.len(), RECORDS_KEPT);
+        assert!(state.records.contains_key(&tenant(99)));
+        assert!(
+            !state.records.contains_key(&tenant(0)),
+            "planned longest ago"
+        );
+        assert!((1..RECORDS_KEPT).all(|n| state.records.contains_key(&tenant(n))));
+    }
+
+    #[tokio::test]
+    async fn a_tenant_already_kept_is_updated_and_nothing_is_dropped() {
+        let mut state = State::default();
+        full(&mut state, true).await;
+        let (lineage, cache) = list(3, false).await;
+        state.keep_records(tenant(3), lineage, cache);
+        assert_eq!(state.records.len(), RECORDS_KEPT);
+        assert!(!state.records[&tenant(3)].1.filling());
     }
 }

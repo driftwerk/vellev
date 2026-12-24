@@ -1424,9 +1424,10 @@ async fn a_link_that_vanishes_while_the_floor_is_searched_for_stops_the_plan_the
     );
 }
 
-/// What it took to read the backup records is spent from the plan's budget.
+/// What it took to read the backup records is not spent from the plan's
+/// budget: they have their own.
 #[tokio::test]
-async fn the_requests_that_read_the_backup_records_are_part_of_the_plans() {
+async fn the_requests_that_read_the_backup_records_are_not_part_of_the_plans() {
     let run = history(20, 5).await;
     let store = ReadOnly::new(run.backup.clone());
     let reads = |records: Records| {
@@ -1451,7 +1452,8 @@ async fn the_requests_that_read_the_backup_records_are_part_of_the_plans() {
         ..Records::default()
     })
     .await;
-    assert_eq!(some, none + 7);
+    // They have a budget of their own (`Limits::records`).
+    assert_eq!(some, none);
 }
 
 // ---- The backup records: their own budget, and kept between plans ----
