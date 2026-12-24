@@ -70,6 +70,7 @@ def state():
 
 timeline = []
 flying = {}
+statuses = {}
 died = threading.Event()
 def sample():
     global peak_anon
@@ -145,7 +146,7 @@ if KIND == "made" and asked() == asked_before:
     print("OUTAGE VOID: vectors were to be made and the embedding server was never asked", flush=True)
     sys.exit(2)
 
-statuses, slowest, reads, slowest_read = {}, 0.0, {}, 0.0
+slowest, reads, slowest_read = 0.0, {}, 0.0
 lock = threading.Lock()
 until = time.time() + OUTAGE
 start = threading.Barrier(TENANTS)
