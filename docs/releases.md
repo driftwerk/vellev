@@ -198,13 +198,16 @@ whole (write beside it and rename), so that none is read half-written.
 - **A tenant is now counted at what opening it took**, where that is more
   than its rows come to by size; where it is less, the reported figure is
   lower but the rows still decide what is let go. What tenants being opened
-  hold counts too. Segments that a flush or merge writes afterwards count
-  by their rows alone until the tenant is opened again. With `VELLEV_MEMORY_MB` unchanged a node can
+  hold counts too. For a tenant the node writes for, segments that a flush or
+  merge writes afterwards count by their rows alone until the tenant is opened
+  again; a read copy counts them at what loading them took. With `VELLEV_MEMORY_MB` unchanged a node can
   let tenants go much sooner than before; raise it if the node has the
   memory to spare. What loads and that correction alone put over the budget
   lets go no tenant used in the last 30 seconds (longer for one slow to
   open), nor the one used last, so the node can be over its budget:
-  `vellev_memory_over_budget` says by how many bytes.
+  `vellev_memory_over_budget` says by how many bytes. One high reading can
+  come from a load ending while a sweep looked, so alert only on several
+  sweeps in a row.
 - **A new code, `model_unavailable` (501)**, where a node used to answer
   `unavailable` (503): it cannot use the collection's embedding model as
   it is set up, and will not until someone puts that right. Nothing was

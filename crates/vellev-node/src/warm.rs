@@ -147,7 +147,7 @@ impl Node {
                 return;
             }
             if let Some(budget) = budget {
-                if self.resident().saturating_add(largest) > budget {
+                if self.0.held_by_either().saturating_add(largest) > budget {
                     tracing::info!(budget, "warming stopped at its share of the memory budget");
                     return;
                 }
@@ -166,13 +166,14 @@ impl Node {
             tried();
             match copied {
                 Ok((copy, opened)) => {
-                    let size = copy.resident();
+                    let figures = copy.figures();
+                    let size = figures.counted().max(figures.resident);
                     largest = largest.max(size);
                     let over = self
                         .0
                         .settings
                         .memory
-                        .is_some_and(|memory| self.resident() > memory);
+                        .is_some_and(|memory| self.0.held_by_either() > memory);
                     if over {
                         if opened {
                             self.0.forget_follower(tenant, &copy);

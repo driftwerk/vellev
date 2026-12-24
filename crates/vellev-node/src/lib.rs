@@ -4551,6 +4551,25 @@ impl Inner {
         writers + copies
     }
 
+    /// The larger of what the tenants and copies held are counted at and
+    /// what their rows are reckoned at: a sweep lets go by either, so
+    /// warming stops by either.
+    fn held_by_either(&self) -> usize {
+        let open = self.opened();
+        let writers = (open.tenants.values())
+            .filter_map(|opening| opening.get())
+            .map(|tenant| tenant.figures());
+        let copies = (open.followers.values())
+            .filter_map(|following| following.get())
+            .map(|copy| copy.figures());
+        let (counted, reckoned) = writers
+            .chain(copies)
+            .fold((0, 0), |(counted, reckoned), held| {
+                (counted + held.counted(), reckoned + held.resident)
+            });
+        counted.max(reckoned)
+    }
+
     /// Call `f` with each tenant written for, under the node's lock and
     /// holding none of them: a sweep lets a tenant go only if nothing but
     /// the node holds it, so reading one must never hold it. `f` reads

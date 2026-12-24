@@ -16,7 +16,7 @@ use vellev_core::{
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{Freshness, Node, Settings, Tenant};
-use vellev_storage::account::note;
+use vellev_storage::account::{note, FLOOR};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::Point;
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, SystemClock};
@@ -28,16 +28,36 @@ struct Noting;
 
 static HELD: AtomicIsize = AtomicIsize::new(0);
 
+/// What a load is told of each block is its size over this: above 1, a load
+/// takes less, as its account has it, than its rows come to.
+static DIVIDE: AtomicIsize = AtomicIsize::new(1);
+
+/// Accounts told a sixty-fourth of each block while this lives.
+struct Understated;
+
+impl Understated {
+    fn now() -> Self {
+        DIVIDE.store(64, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Understated {
+    fn drop(&mut self) {
+        DIVIDE.store(1, Ordering::SeqCst);
+    }
+}
+
 // SAFETY: every call goes to the system's allocator as it came.
 unsafe impl GlobalAlloc for Noting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note(layout.size() as isize);
+        note(layout.size() as isize / DIVIDE.load(Ordering::Relaxed));
         HELD.fetch_add(layout.size() as isize, Ordering::Relaxed);
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        note(-(layout.size() as isize));
+        note(-(layout.size() as isize / DIVIDE.load(Ordering::Relaxed)));
         HELD.fetch_sub(layout.size() as isize, Ordering::Relaxed);
         unsafe { System.dealloc(at, layout) }
     }
@@ -238,8 +258,8 @@ async fn an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used() {
     let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
     let blobs = Watched::new();
     let first = node(&coordinator, &blobs, None);
-    for tenant in TENANTS {
-        written(&first, tenant, 10).await;
+    for (tenant, rows) in TENANTS.into_iter().zip([10, 1, 10]) {
+        written(&first, tenant, rows).await;
     }
     first.shutdown().await;
     drop(first);
@@ -247,13 +267,20 @@ async fn an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used() {
 
     // What the two hold, to set a budget they are within and a load is not.
     let probe = node(&coordinator, &blobs, None);
-    drop(probe.tenant(&used).await.unwrap());
     drop(probe.tenant(&idle).await.unwrap());
+    let alone = probe.resident();
+    drop(probe.tenant(&used).await.unwrap());
     let two = probe.resident();
+    // Less than what a load under way counts at the least: with the idle one
+    // gone the node is still over, and the sweep comes to the one just used.
+    assert!(
+        alone + 1024 < FLOOR as usize,
+        "the idle tenant counts {alone}"
+    );
     probe.shutdown().await;
     drop(probe);
 
-    let node = node(&coordinator, &blobs, Some(two + 32 * 1024));
+    let node = node(&coordinator, &blobs, Some(two + 1024));
     drop(node.tenant(&idle).await.unwrap());
     drop(node.tenant(&used).await.unwrap());
     tokio::time::sleep(Duration::from_secs(6)).await;
@@ -270,6 +297,10 @@ async fn an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     node.sweep_now().await;
+    assert!(
+        node.over_budget() > 0,
+        "still over, so the one just used was looked at"
+    );
 
     let before = [blobs.fetched(0), blobs.fetched(1)];
     drop(node.tenant(&used).await.unwrap());
@@ -480,6 +511,97 @@ async fn a_tenant_slow_to_open_is_kept_past_the_window() {
     blobs.released.store(true, Ordering::SeqCst);
     blobs.release.notify_waiters();
     opening.await.unwrap();
+}
+
+/// M6-R7: where opening took less than the rows come to, the rows still say
+/// whether the node is over, and by how much.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_is_over_by_its_rows_where_its_loads_took_less() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 5_000).await;
+    first.shutdown().await;
+    drop(first);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let _understated = Understated::now();
+
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&tenant).await.unwrap());
+    let counted = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    let node = node(&coordinator, &blobs, Some(counted + 64 * 1024));
+    drop(node.tenant(&tenant).await.unwrap());
+    // Just used, so kept.
+    node.sweep_now().await;
+    assert!(node.resident() <= counted + 64 * 1024, "counted within");
+    assert!(
+        node.over_budget() > 0,
+        "over by its rows, and said to be within"
+    );
+}
+
+/// M6-R7: warming stops by the rows too where its loads took less, as a sweep
+/// lets go by them.
+#[tokio::test(flavor = "multi_thread")]
+async fn warming_stops_by_the_rows_where_its_loads_took_less() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("warm.json");
+    let warming = |memory| {
+        Node::new(
+            coordinator.clone(),
+            blobs.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            Settings {
+                lease: Duration::from_secs(30),
+                memory,
+                tenant_idle: Duration::from_secs(3600),
+                warm: Some(list.clone()),
+                ..Settings::new(NodeId::generate("node"))
+            },
+        )
+    };
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 5_000).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let reading = warming(None);
+    for tenant in TENANTS {
+        let tenant = TenantId::new(tenant).unwrap();
+        drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
+    }
+    reading.shutdown().await;
+    drop(reading);
+    let _understated = Understated::now();
+
+    let probe = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    drop(probe.reader(&tenant, Freshness::Eventual).await.unwrap());
+    let one = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    // Room, as counted, for two copies and more; by their rows, not for one.
+    let again = warming(Some(one * 3));
+    again.warming();
+    let ended = async {
+        while again.opens().copies == 0 || again.warming_now() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), ended)
+        .await
+        .expect("warming never ended");
+    assert_eq!(again.opens().copies, 1, "warming went on past the rows");
+    assert_eq!(again.copies(), 0, "the copy over the budget was kept");
 }
 
 /// What a writer's replay took is counted until the first flush, and no longer.

@@ -1301,17 +1301,20 @@ impl Partition {
         let mut again = 0;
         // Which lack an index is looked at in one piece of work, not one for
         // each segment held.
-        let asked = catalog.clone();
-        let (returned, lacking) = blocking(move || {
-            let lacking: Vec<_> = held
-                .iter()
-                .filter(|(_, loaded)| loaded.to_index_again(&asked))
-                .map(|(key, _)| key.clone())
-                .collect();
-            (held, lacking)
-        })
-        .await?;
-        held = returned;
+        let mut lacking = HashSet::new();
+        if !held.is_empty() {
+            let asked = catalog.clone();
+            let wanted: HashSet<_> = manifest.segments.iter().map(|m| m.key.clone()).collect();
+            (held, lacking) = blocking(move || {
+                let lacking = held
+                    .iter()
+                    .filter(|(key, loaded)| wanted.contains(*key) && loaded.to_index_again(&asked))
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                (held, lacking)
+            })
+            .await?;
+        }
         for meta in &manifest.segments {
             if !lacking.contains(&meta.key) {
                 continue;

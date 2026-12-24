@@ -1247,7 +1247,7 @@ impl Collector for Counted {
         let gauge = ConstGauge::new(i64::try_from(over).unwrap_or(i64::MAX));
         gauge.encode(encoder.encode_descriptor(
             "memory_over_budget",
-            "How many bytes over its memory budget the last sweep left the node, by what its tenants are reckoned at or by what their loads took, whichever is more, with nothing more it would let go (tenants in use, and for what loads put over, those used of late, are kept): 0 within it. One high reading can come from a load ending while the sweep looked, which counts it twice that once: alert only on several sweeps in a row",
+            "Bytes the last sweep left the node over its memory budget with nothing more it would let go: the more of its tenants' rows' reckoning, and what their loads took with the loads under way, each with abandoned merges; 0 within it. Tenants in use or kept for a merge stay, as do, when only loads put it over, those used of late or last. A load ending mid-sweep counts twice that once: alert only on several sweeps in a row",
             None,
             gauge.metric_type(),
         )?)?;
