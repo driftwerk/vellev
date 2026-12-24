@@ -24,6 +24,14 @@ from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+A node notices that the coordinator's database was restored to an earlier
+time, or lost commits, and serves nothing from it until `vellev coordinator
+renew-era` is run (DW-997). A restore to about the last 10 seconds before it
+is not noticed, and longer if the node's marks could not be put meanwhile.
+Migration `0014_database_mark.sql` adds a column. A node now needs the store
+to answer a listing before it starts. See `docs/runbook.md` and
+`docs/compatibility.md`.
+
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
 
