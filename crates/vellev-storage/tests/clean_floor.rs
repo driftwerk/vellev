@@ -256,3 +256,52 @@ async fn a_clean_that_cannot_read_the_cap_fails_and_deletes_nothing() {
     coordinator.fail_shipping.store(false, Ordering::SeqCst);
     assert!(writer.clean(Duration::ZERO).await.unwrap() > 0);
 }
+
+/// A walk that goes below where an earlier clean deleted ends at the last
+/// checkpoint it could read, which becomes its base.
+#[tokio::test]
+async fn a_walk_ends_where_an_earlier_clean_deleted() {
+    let mut cluster = Cluster::new().await;
+    let observed = cluster.observed();
+    cluster.blobs = observed.clone();
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![Mutation::CreateCollection(Box::new(schema("notes")))])
+        .await
+        .unwrap();
+    let written = |n: u8| Mutation::Upsert {
+        collection: name("notes"),
+        id: id(n),
+        properties: serde_json::Map::new(),
+        vector: Some(vec![1.0, 2.0]),
+        only_if_version: None,
+    };
+    for n in 0..3 {
+        writer.commit(vec![written(n)]).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    // Deletes below the latest checkpoint, and records that it did.
+    assert!(writer.clean(Duration::ZERO).await.unwrap() > 0);
+    for n in 3..5 {
+        writer.commit(vec![written(n)]).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    // Every file is younger than this, so the walk goes on until it meets
+    // what is gone. Nothing below the last it read is left to delete.
+    observed.fetched();
+    assert_eq!(writer.clean(Duration::from_secs(3600)).await.unwrap(), 0);
+    let read = observed.fetched();
+    let there = cluster.blobs.list("").await.unwrap();
+    let gone = read
+        .iter()
+        .filter(|key| !there.iter().any(|file| file.key == **key))
+        .count();
+    assert_eq!(gone, 1, "the walk met one deleted checkpoint: {read:?}");
+    let follower = cluster.open().await;
+    let rows = follower.partition().read(|state| {
+        (0..5)
+            .filter(|n| state.get(&name("notes"), id(*n)).is_some())
+            .count()
+    });
+    assert_eq!(rows, 5);
+}
