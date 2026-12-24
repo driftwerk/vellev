@@ -490,6 +490,8 @@ async fn a_backup_starts_again_when_a_file_goes_while_it_copies() {
 struct Counted {
     inner: Arc<dyn Blobs>,
     puts: AtomicUsize,
+    /// The part size it says it takes files in; its own store's if none.
+    part: Option<usize>,
 }
 
 #[async_trait]
@@ -497,6 +499,19 @@ impl Blobs for Counted {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.put(key, bytes).await
+    }
+    fn spilled_up_in_parts_of(&self) -> Option<usize> {
+        self.part.or_else(|| self.inner.spilled_up_in_parts_of())
+    }
+    /// An upload in parts is counted once it lands.
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.inner.put_parts(key, parts).await?;
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await
@@ -515,6 +530,7 @@ async fn a_backup_writes_only_the_files_no_backup_has_copied_yet() {
     let counted = Arc::new(Counted {
         inner: memory(),
         puts: AtomicUsize::new(0),
+        part: None,
     });
     let backups = Backups::new(counted.clone());
     let writer = written(&cluster).await;
@@ -863,6 +879,7 @@ async fn nothing_is_written_once_the_claim_is_lost() {
     let counted = Arc::new(Counted {
         inner: memory(),
         puts: AtomicUsize::new(0),
+        part: None,
     });
     let backups = Backups::new(counted.clone());
     let unheld = |taken: vellev_storage::Result<Option<Backup>>| {
@@ -889,6 +906,39 @@ async fn nothing_is_written_once_the_claim_is_lost() {
         keys(&counted.inner, &records).await.is_empty(),
         "nor a pending one"
     );
+}
+
+#[tokio::test]
+async fn no_upload_in_parts_lands_once_the_claim_is_lost() {
+    let cluster = Cluster::new().await;
+    written(&cluster).await;
+    let files = take(&Backups::new(memory()), &cluster)
+        .await
+        .files()
+        .count();
+    let counted = Arc::new(Counted {
+        inner: memory(),
+        puts: AtomicUsize::new(0),
+        part: Some(32),
+    });
+    let backups = Backups::new(counted.clone());
+    let owner = owner(&cluster).await;
+    let unheld = |taken: vellev_storage::Result<Option<Backup>>| {
+        matches!(taken, Err(StorageError::Unheld(_)))
+    };
+
+    // Lost once one upload has begun: none lands, only the pending record.
+    assert!(unheld(
+        taken_while(&backups, &cluster, &Expiring::after(2)).await
+    ));
+    assert_eq!(counted.puts.load(Ordering::SeqCst), 1, "the pending record");
+    assert!(keys(&counted.inner, &self::files(&owner)).await.is_empty());
+    // Held to the last part of the last file: every one lands, in parts.
+    counted.puts.store(0, Ordering::SeqCst);
+    let lasting = Expiring::after(1 + 2 * files);
+    assert!(unheld(taken_while(&backups, &cluster, &lasting).await));
+    assert_eq!(counted.puts.load(Ordering::SeqCst), 1 + files);
+    assert_eq!(backups.list(&owner).await.unwrap(), []);
 }
 
 /// A tenant's store that takes so long to read a file from, once a backup
@@ -2440,6 +2490,11 @@ struct Live {
     now: AtomicUsize,
     most: AtomicUsize,
     largest_file: AtomicUsize,
+    /// What was read whole, by key and size.
+    read_whole: std::sync::Mutex<Vec<(String, usize)>>,
+    /// How much had been read whole, and the most held, before the first
+    /// write to the backup store: planning the backup.
+    planned: std::sync::Mutex<Option<(usize, usize)>>,
 }
 
 /// A piece of a file, counted as held until the last of it is dropped.
@@ -2485,6 +2540,8 @@ impl Blobs for Weighed {
         self.live
             .largest_file
             .fetch_max(file.len(), Ordering::SeqCst);
+        let whole = (key.to_string(), file.len());
+        self.live.read_whole.lock().unwrap().push(whole);
         Ok(self.live.handed(&file))
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
@@ -2512,7 +2569,7 @@ impl Blobs for Weighed {
 /// A backup store that keeps a copy of what it is given and drops what came,
 /// as one across a network does.
 #[derive(Debug)]
-struct Copying(Arc<dyn Blobs>);
+struct Copying(Arc<dyn Blobs>, Arc<Live>);
 
 #[async_trait]
 impl Blobs for Copying {
@@ -2520,6 +2577,11 @@ impl Blobs for Copying {
         Some(PIECE)
     }
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        let read = self.1.read_whole.lock().unwrap().len();
+        self.1.planned.lock().unwrap().get_or_insert_with(|| {
+            let now = self.1.now.load(Ordering::SeqCst);
+            (read, self.1.most.swap(now, Ordering::SeqCst))
+        });
         self.0.put(key, Bytes::copy_from_slice(&bytes)).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
@@ -2561,7 +2623,7 @@ async fn a_backup_holds_a_part_of_each_file_it_copies_however_large_the_file() {
         live: live.clone(),
     });
     let store = memory();
-    let backups = Backups::new(Arc::new(Copying(store.clone())));
+    let backups = Backups::new(Arc::new(Copying(store.clone(), live.clone())));
     let copied = backups
         .copy(
             &primary,
@@ -2579,7 +2641,11 @@ async fn a_backup_holds_a_part_of_each_file_it_copies_however_large_the_file() {
     let bound = 4 * 2 * PIECE;
     let largest = live.largest_file.load(Ordering::SeqCst);
     let most = live.most.load(Ordering::SeqCst);
-    println!("held at most {most} bytes; largest file {largest}");
+    let (read, planning) = live.planned.lock().unwrap().expect("a write");
+    let read_whole = live.read_whole.lock().unwrap().clone();
+    println!("held at most {most} bytes copying, {planning} planning; largest file {largest}");
+    println!("read whole: {read_whole:?}, {read} of them planning");
+    assert_eq!(read_whole.len(), read, "no file is read whole to copy it");
     assert!(largest > bound, "a file larger than the bound: {largest}");
     assert!(most <= bound, "held {most} bytes at once, over {bound}");
 

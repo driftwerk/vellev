@@ -607,11 +607,10 @@ impl Backups {
         held: &dyn Held,
         tenant: &TenantId,
     ) -> Result<()> {
-        still(held, tenant)?;
         if let Ok(Some(local)) = primary.local(kept).await {
             let unread = AtomicBool::new(false);
-            let parts = checked(local_parts(local, kept), kept, &unread, held, tenant);
-            match put_file(self.store.as_ref(), copied, parts).await {
+            let parts = checked(local_parts(local, kept), kept, &unread);
+            match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
                 Err(error) if unread.load(Ordering::SeqCst) => {
                     tracing::warn!(key = kept, %error, "a cache entry could not be copied; reading the store");
                 }
@@ -619,8 +618,8 @@ impl Backups {
             }
         }
         let unread = AtomicBool::new(false);
-        let parts = checked(primary.parts(kept), kept, &unread, held, tenant);
-        put_file(self.store.as_ref(), copied, parts).await
+        let parts = checked(primary.parts(kept), kept, &unread);
+        put_file(self.store.as_ref(), copied, parts, held, tenant).await
     }
 
     /// Put back, from `primary`, any file `backup` lists that the store
@@ -1025,13 +1024,16 @@ impl Blobs for Source {
     }
 }
 
-/// Put the file that comes as `parts` under `key` of `store`: one no larger
-/// than a part of the store's with one plain put, a larger one as it comes.
-/// A failure of `parts` leaves nothing under `key`.
+/// Put the file that comes as `parts` under `key` of `store`, if `held` still
+/// is: one no larger than a part of the store's with one plain put, a larger
+/// one as it comes, and then only if `held` still is once all of it has. A
+/// failure of `parts`, or of `held`, leaves nothing under `key`.
 async fn put_file(
     store: &dyn Blobs,
     key: &str,
     mut parts: BoxStream<'_, Result<Bytes>>,
+    held: &dyn Held,
+    tenant: &TenantId,
 ) -> Result<()> {
     let part = store.spilled_up_in_parts_of();
     let part = part.unwrap_or_else(|| Transfers::default().part_bytes);
@@ -1042,24 +1044,29 @@ async fn put_file(
                 1 => came.remove(0),
                 _ => Bytes::from(came.concat()),
             };
+            still(held, tenant)?;
             return store.put(key, file).await;
         };
         size += next.len();
         came.push(next);
     }
+    still(held, tenant)?;
+    // Asked again once the last part has come, and before the put completes.
+    let last = stream::once(async move { still(held, tenant) })
+        .filter_map(|held| async move { held.err().map(Err) });
     let came = stream::iter(came).map(Ok::<_, StorageError>);
-    store.put_parts(key, came.chain(parts).boxed()).await
+    store
+        .put_parts(key, came.chain(parts).chain(last).boxed())
+        .await
 }
 
 /// `parts` of the file under `key`, failing at their end unless they were one
-/// whole frame and `held` still is, so that a put of them never completes
-/// otherwise. `unread` is set if the file did not read so.
+/// whole frame, so that a put of them never completes otherwise. `unread` is
+/// set if the file did not read so.
 fn checked<'a>(
     parts: BoxStream<'a, Result<Bytes>>,
     key: &'a str,
     unread: &'a AtomicBool,
-    held: &'a dyn Held,
-    tenant: &'a TenantId,
 ) -> BoxStream<'a, Result<Bytes>> {
     let going = Some((parts, Framed::default()));
     stream::unfold(going, move |going| async move {
@@ -1076,8 +1083,7 @@ fn checked<'a>(
             None => {
                 let ended = framed
                     .came_whole(key)
-                    .inspect_err(|_| unread.store(true, Ordering::SeqCst))
-                    .and_then(|()| still(held, tenant));
+                    .inspect_err(|_| unread.store(true, Ordering::SeqCst));
                 ended.err().map(|error| (Err(error), None))
             }
         }
