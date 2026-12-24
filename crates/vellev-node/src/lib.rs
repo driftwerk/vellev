@@ -237,6 +237,11 @@ pub struct Settings {
     /// How long a tenant this node writes for is kept unused before it is
     /// let go, its memory given back and its lease left for any node.
     pub tenant_idle: Duration,
+    /// How long a tenant used is kept from being let go for what loads under
+    /// way and tenants' charges add to what is held (node memory note, M6b):
+    /// they cannot be let go themselves, and counted in full they would push
+    /// out tenants in use.
+    pub churn_window: Duration,
     /// How long a tenant a sweep would let go is kept for a merge that has
     /// planned, or for a busy building lock, at the most: past it the tenant
     /// is taken, and its merge stopped or cut off.
@@ -453,6 +458,7 @@ impl Settings {
             warm_most: 16,
             max_format: DEFAULT_MAX_FORMAT,
             tenant_idle: Duration::from_secs(15 * 60),
+            churn_window: Duration::from_secs(30),
             spared_at_most: SPARED_AT_MOST,
             clean_at_least_every: Duration::from_secs(10 * 60),
             queries_per_second: None,

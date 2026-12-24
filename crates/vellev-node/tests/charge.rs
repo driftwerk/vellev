@@ -1,0 +1,254 @@
+//! What an open took is held to the memory budget once it has ended, and while
+//! it goes on (node memory note, M6b part 2: M6-R2b and M6-R7).
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use object_store::memory::InMemory;
+use serde_json::json;
+use vellev_core::{
+    Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
+    ObjectId, Property, TenantId,
+};
+use vellev_embed::{Embedders, Settings as EmbedSettings};
+use vellev_node::{Node, Settings};
+use vellev_storage::account::note;
+use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
+use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, SystemClock};
+use vellev_storage::Mutation;
+
+/// Books to the loads' accounts, as the node's allocator does, and counts what
+/// the process holds.
+struct Noting;
+
+static HELD: AtomicIsize = AtomicIsize::new(0);
+
+// SAFETY: every call goes to the system's allocator as it came.
+unsafe impl GlobalAlloc for Noting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note(layout.size() as isize);
+        HELD.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        note(-(layout.size() as isize));
+        HELD.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static NOTING: Noting = Noting;
+
+/// One rule at a time: the count is the whole process's.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A store that counts each tenant's segments fetched, and can hold one
+/// tenant's where it is.
+#[derive(Debug)]
+struct Watched {
+    inner: ObjectBlobs,
+    holding: std::sync::Mutex<Option<&'static str>>,
+    reached: AtomicBool,
+    release: tokio::sync::Notify,
+    released: AtomicBool,
+    fetched: [AtomicUsize; 3],
+}
+
+const TENANTS: [&str; 3] = ["aaaa", "bbbb", "cccc"];
+
+impl Watched {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: ObjectBlobs::new(Arc::new(InMemory::new())),
+            holding: Default::default(),
+            reached: AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+            released: AtomicBool::new(false),
+            fetched: Default::default(),
+        })
+    }
+
+    fn fetched(&self, tenant: usize) -> usize {
+        self.fetched[tenant].load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Blobs for Watched {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if key.ends_with(".segment") {
+            for (tenant, name) in TENANTS.iter().enumerate() {
+                if key.contains(name) {
+                    self.fetched[tenant].fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let held = *self.holding.lock().unwrap();
+            if held.is_some_and(|name| key.contains(name)) {
+                self.reached.store(true, Ordering::SeqCst);
+                while !self.released.load(Ordering::SeqCst) {
+                    let released = self.release.notified();
+                    tokio::select! {
+                        () = released => {}
+                        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+            }
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+fn node(coordinator: &Arc<dyn Coordinator>, blobs: &Arc<Watched>, memory: Option<usize>) -> Node {
+    Node::new(
+        coordinator.clone(),
+        blobs.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            lease: Duration::from_secs(30),
+            memory,
+            tenant_idle: Duration::from_secs(3600),
+            churn_window: Duration::from_secs(2),
+            ..Settings::new(NodeId::generate("node"))
+        },
+    )
+}
+
+/// A tenant of `rows` rows, each with words no other row has, flushed.
+async fn written(node: &Node, tenant: &str, rows: u128) {
+    let tenant = TenantId::new(tenant).unwrap();
+    let notes = CollectionName::new("notes").unwrap();
+    node.create_tenant(&tenant).await.unwrap();
+    let writer = node.tenant(&tenant).await.unwrap();
+    let schema = Mutation::CreateCollection(Box::new(Collection {
+        name: notes.clone(),
+        properties: vec![Property::new("title", DataType::Text).searchable()],
+        embedding: Embedding {
+            provider: EmbeddingProvider::None,
+            model: "stand-in".into(),
+            dimensions: 2,
+            query_prefix: None,
+            document_prefix: None,
+            properties: vec![],
+        },
+        distance: Distance::Cosine,
+        bm25: Bm25::default(),
+        access_rule: None,
+        backup: true,
+    }));
+    writer.write(vec![schema]).await.unwrap();
+    for from in (0..rows).step_by(500) {
+        let batch = (from..(from + 500).min(rows)).map(|n| {
+            let words: Vec<String> = (0..30).map(|word| format!("w{}", n * 30 + word)).collect();
+            Mutation::Upsert {
+                collection: notes.clone(),
+                id: ObjectId(uuid::Uuid::from_u128(n + 1)),
+                properties: json!({ "title": words.join(" ") })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                vector: Some(vec![1.0, n as f32]),
+                only_if_version: None,
+            }
+        });
+        writer.write(batch.collect()).await.unwrap();
+    }
+    writer.flush().await.unwrap();
+}
+
+/// M6-R2b: the sweep's total does not fall as an open ends. What the node
+/// reckons it holds of a tenant it has just opened is what the open took.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_open_took_is_still_counted_once_it_has_ended() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 20_000).await;
+    first.shutdown().await;
+    drop(first);
+
+    let opening = node(&coordinator, &blobs, None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = HELD.load(Ordering::Relaxed);
+    let tenant = opening
+        .tenant(&TenantId::new(TENANTS[0]).unwrap())
+        .await
+        .unwrap();
+    drop(tenant);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+    opening.sweep_now().await;
+    let counted = opening.census().holding.resident;
+    assert!(
+        counted >= took / 10 * 8,
+        "the sweep counts {counted} bytes of a tenant whose open took {took}"
+    );
+}
+
+/// M6-R7: an open under way counts against the budget, and what it pushes over
+/// lets go only a tenant unused for the window, never one just used.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 10).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [used, idle, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+
+    // What the two hold, to set a budget they are within and a load is not.
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&used).await.unwrap());
+    drop(probe.tenant(&idle).await.unwrap());
+    let two = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    let node = node(&coordinator, &blobs, Some(two + 32 * 1024));
+    drop(node.tenant(&idle).await.unwrap());
+    drop(node.tenant(&used).await.unwrap());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    drop(node.tenant(&used).await.unwrap());
+
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.sweep_now().await;
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+
+    let before = [blobs.fetched(0), blobs.fetched(1)];
+    drop(node.tenant(&used).await.unwrap());
+    assert_eq!(
+        blobs.fetched(0),
+        before[0],
+        "the tenant just used was let go"
+    );
+    drop(node.tenant(&idle).await.unwrap());
+    assert!(blobs.fetched(1) > before[1], "the idle tenant was kept");
+}
