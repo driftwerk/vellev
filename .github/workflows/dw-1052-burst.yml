@@ -39,6 +39,10 @@ jobs:
           RS
           sed -i '/^            tracing_subscriber::fmt().json().init();$/r /tmp/jem.rs' crates/vellev/src/main.rs
           grep -c 'JEM {at}' crates/vellev/src/main.rs
+          # Heap profiles, with names to read them by.
+          sed -i 's/^tikv-jemallocator = "0.6"$/tikv-jemallocator = { version = "0.6", features = ["profiling"] }/' crates/vellev/Cargo.toml
+          grep -q '"profiling"' crates/vellev/Cargo.toml
+          printf '\n[profile.release]\ndebug = 1\nstrip = false\n' >> Cargo.toml
           docker build -q -t vellev:${{ matrix.name }} .
           docker save vellev:${{ matrix.name }} | gzip -1 > "$RUNNER_TEMP/${{ matrix.name }}.tar.gz"
       - uses: actions/upload-artifact@v4
@@ -53,9 +57,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {decay: asis, sizes: "32", set: ""}
-          - {decay: none, sizes: "32", set: "dirty_decay_ms:0,muzzy_decay_ms:0"}
-          - {decay: sizes, sizes: "16 8", set: ""}
+          - {decay: heap, sizes: "8", set: "prof:true,lg_prof_interval:27,prof_prefix:/data/prof/j"}
     timeout-minutes: 300
     steps:
       - name: Room on the disk
@@ -79,6 +81,13 @@ jobs:
         run: |
           void=0
           for size in ${{ matrix.sizes }}; do BODY_MIB=$size measure/one.sh vellev:main || void=1; done
+          sudo apt-get update -q && sudo apt-get install -yq libjemalloc-dev
+          id=$(docker create vellev:main) && docker cp "$id:/usr/local/bin/vellev" measure/vellev.bin
+          cd measure/heaps
+          best=$(for f in *.heap; do echo "$(awk '/t\*:/{split($0,a,"[:\\[ ]+"); print a[4]; exit}' "$f") $f"; done | sort -n | tail -1 | cut -d' ' -f2)
+          last=$(ls -t *.heap | head -1)
+          ls | wc -l; echo "best=$best last=$last"
+          for f in $best $last; do jeprof --collapsed ../vellev.bin "$f" > "$f.collapsed"; head -3 "$f"; done
           exit $void
         env:
           OUTAGE: "300"

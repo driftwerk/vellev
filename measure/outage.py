@@ -225,6 +225,7 @@ killed = state()
 if died.is_set():
     # Started again for the rows it had acknowledged, after its leases run out.
     time.sleep(35)
+    inside("mv /data/prof/* /data/first/")
     subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
     for _ in range(600):
         if call("GET", "/health/ready", timeout=5)[0] == 200:

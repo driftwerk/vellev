@@ -12,6 +12,7 @@ for kind in made; do
   docker exec pg psql -q -U vellev -c "create database $db" >/dev/null
   docker rm -f node >/dev/null 2>&1; docker volume rm data >/dev/null 2>&1; docker volume create data >/dev/null
   docker run --rm -u 0 -v data:/data -v models:/models --entrypoint chown "$image" 10001:10001 /data /models
+  docker run --rm -u 0 -v data:/data --entrypoint sh "$image" -c "mkdir -p /data/prof /data/first && chown 10001:10001 /data/prof"
   docker run -d --name node --network prove --memory=2g --memory-swap=2g --cpus=3 \
     -p 127.0.0.1:58152:8080 -p 127.0.0.1:58153:9464 -v data:/data -v models:/var/lib/vellev/models \
     -e _RJEM_MALLOC_CONF="${MALLOC_SET:-}" -e VELLEV_DATABASE_URL=postgres://vellev:vellev@pg:5432/$db -e VELLEV_STORE=file:///data/store \
@@ -21,6 +22,8 @@ for kind in made; do
   SENDERS=1 OUTAGE=${OUTAGE:-150} timeout 1200 python3 -u "$here/outage.py" http://127.0.0.1:58152 http://127.0.0.1:58153 http://127.0.0.1:58154 node "$kind" "$image" healthy > "$out.out" 2>&1 || { echo "one.sh: the $kind case failed or cannot be used"; void=1; }
   grep -v "^ROW" "$out.out"
   docker logs node > "$out.node.log" 2>&1
+  mkdir -p "$here/heaps"
+  docker run --rm -u 0 -v data:/data -v "$here/heaps:/out" --entrypoint sh "$image" -c 'ls /data/first/* >/dev/null 2>&1 || cp /data/prof/* /data/first/; cp -p /data/first/* /out/; chmod a+r /out/*'
 done
 summary=$(grep -h "^SWEEP\|^OUTAGE\|^NODE\|^ROWS\|^after counting" "$here"/one-*.out)
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '```\n%s\n```\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
