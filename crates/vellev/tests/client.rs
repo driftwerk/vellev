@@ -2107,6 +2107,52 @@ async fn one_address_with_a_node_behind_it_that_can_answers_on_a_later_try() {
     assert_eq!(unable.asked("acme"), 4);
 }
 
+#[tokio::test]
+async fn an_address_that_fails_another_way_is_asked_the_write_once_and_the_model_is_still_told() {
+    for (status, code) in [
+        (503, "unavailable"),
+        (421, "not_served_here"),
+        (503, "uncertain"),
+    ] {
+        let (unable, _) = modelless((200, json!(null))).await;
+        let other = Stub::answering(move |_, _| (status, failure(code))).await;
+        let client = Client::connect(&[&unable.url, &other.url], KEY, quick(4)).unwrap();
+        let notes = client.tenant(&tenant("acme")).collection(&notes_named());
+        let failed = notes
+            .put(oid(1), &content("fox", 1, None))
+            .await
+            .unwrap_err();
+        assert!(failed.is_model_unavailable(), "{code}: {failed}");
+        assert_eq!(failed.is_unknown_outcome(), code == "uncertain", "{code}");
+        assert_eq!(
+            (unable.asked("acme"), other.asked("acme")),
+            (1, 1),
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_strong_client_asks_for_every_read_to_be_strong() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let router = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let header = headers.get("x-vellev-consistency");
+        seen.lock()
+            .unwrap()
+            .push(header.map(|value| value.to_str().unwrap().to_string()));
+        async { axum::Json(json!({ "collections": [] })) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::connect(&[&url], KEY, tries(1)).unwrap();
+    let acme = client.tenant(&tenant("acme"));
+    acme.strong().collections().await.unwrap();
+    acme.collections().await.unwrap();
+    assert_eq!(*asked.lock().unwrap(), [Some("strong".to_string()), None]);
+}
+
 /// A hybrid search's answer by the words alone, for the reason given.
 fn by_words(degraded_by: &str) -> (u16, Value) {
     (

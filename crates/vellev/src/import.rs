@@ -2072,25 +2072,45 @@ impl<'a> Copying<'a> {
         }
     }
 
-    /// Whether a write of the item that failed with `error` was made all
-    /// the same, by a try whose answer was lost: what refused the last try
-    /// says nothing of the ones before. Told by the ledger's entry, which
-    /// is written in one step with the object, saying what the write would
-    /// have had it say.
+    /// Whether a step's changes, refused as too large or unfit, were made
+    /// all the same, by an earlier try whose answer was lost: what refused
+    /// the last try says nothing of the ones before. Told by the ledger's
+    /// entry, which is written in one step with the object, saying what
+    /// the step would have had it say: read strongly, since the node asked
+    /// may not have followed a write it never answered. A conflict is not
+    /// looked into here: settling reads again for that.
     async fn landed(
         &self,
         error: &vellev_client::Error,
-        now: Now<'_>,
-        settled: &Settled,
+        id: ObjectId,
+        changes: &[Change],
     ) -> Result<bool> {
-        let Now::Holds(item) = now else {
-            return Ok(false);
-        };
-        let stores = matches!(settled, Settled::Stored | Settled::Replaced);
-        if !(stores && error.is_unknown_outcome()) {
+        let refused = matches!(refusal(error), Some(Refusal::TooLarge | Refusal::Unfit(_)));
+        if !(refused && error.is_unknown_outcome()) {
             return Ok(false);
         }
-        Ok(self.entry(item.id).await? == Some(Entry::of(item, Mark::Stored)))
+        let ledger = &self.plan.ledger_name;
+        let wrote = changes.iter().find_map(|change| match change {
+            Change::Insert {
+                collection,
+                properties,
+                ..
+            }
+            | Change::Upsert {
+                collection,
+                properties,
+                ..
+            } if collection == ledger => Some(properties),
+            _ => None,
+        });
+        let Some(wrote) = wrote else {
+            return Ok(false);
+        };
+        let strong = self.tenant.strong().collection(ledger);
+        let held = strong.get(id).await.wrap_err_with(|| {
+            format!("looking whether object {id} was stored, its write refused: {error}")
+        })?;
+        Ok(held.is_some_and(|held| &held.properties == wrote))
     }
 
     /// Settle one object: the item Weaviate holds now, or an id Weaviate
@@ -2133,11 +2153,14 @@ impl<'a> Copying<'a> {
                 return Ok(settled);
             }
             let versioned = changes.iter().any(conditional);
+            let sent = changes.clone();
             let refused = match self.tenant.apply(changes).await {
                 Ok(_) => return Ok(settled),
-                Err(error) if self.landed(&error, now, &settled).await? => return Ok(settled),
                 Err(error) => (refusal(&error), error),
             };
+            if self.landed(&refused.1, id, &sent).await? {
+                return Ok(settled);
+            }
             match refused {
                 (Some(Refusal::Overtaken), error) => {
                     let read = (entry.clone(), stored);
@@ -2208,8 +2231,7 @@ impl<'a> Copying<'a> {
                 Some(error) if refusal(&error).is_some() => {
                     for step in batch {
                         let id = step.item.id;
-                        let now = Now::Holds(&step.item);
-                        if self.landed(&error, now, &step.settled).await? {
+                        if self.landed(&error, id, &step.changes).await? {
                             made.push((id, step.settled));
                             continue;
                         }

@@ -834,7 +834,8 @@ Breaking:
   address first, at once, and then tried again with the usual waits, so
   that a client of one address is sent to another node by whatever is
   behind it. A write, of which nothing was applied, is asked of each
-  address not yet asked, once, and fails when every one has been.
+  address not yet asked, once, and of none again, and fails as
+  `model_unavailable` unless one of them makes it or refuses it for good.
 - **A hybrid search answered by the words alone for `model_unavailable`**
   is, by a client of several addresses, first asked of each address not
   yet asked, once and at once, each for `Options::better_within` at most
@@ -857,10 +858,12 @@ Breaking:
 
 New:
 
+- `Client::strong` and `Tenant::strong`: reads with
+  `x-vellev-consistency: strong`.
 - `Client::limits()`: `Ok(None)` from a node of 0.1, which has no such
   route.
-- **How `not_served_here` is met**: as `model_unavailable` is. A read is
-  asked of every other address; a write fails at the first node to say
+- **How `not_served_here` is met**: a read as for `model_unavailable`, asked
+  of every other address; a write fails at the first node to say
   it, with `Error::code()` `Some(Code::NotServedHere)`, unless a node
   asked before it could not use the model. Send writes for a tenant to
   the nodes that serve it.

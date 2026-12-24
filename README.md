@@ -1221,8 +1221,9 @@ request:
 
 So the Rust client does not treat the two alike. A write answered
 `model_unavailable`, of which nothing was applied, is asked of each
-address it has not yet asked, once and at once, and fails when every one
-has been. Sending it again later, as the same request, may reach a node
+address it has not yet asked, once and at once, and of none again. It
+fails as `model_unavailable` unless one of them makes it or refuses it for
+good. Sending it again later, as the same request, may reach a node
 that can make it.
 A search is asked of every other address the client knows first, at once,
 and then tried again as it is after `unavailable`, with the same tries and

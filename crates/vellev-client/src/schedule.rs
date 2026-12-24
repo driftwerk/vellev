@@ -34,6 +34,9 @@
 //!
 //! So a request is sent at most as many times as it has tries and one
 //! less than there are addresses.
+//!
+//! A write a node says it cannot do is outside these rules from then on:
+//! each address not yet sent it is sent it once, at once, and no other.
 
 use std::time::Duration;
 
@@ -121,9 +124,13 @@ impl Schedule {
         }
     }
 
-    /// Whether every address has been sent this request.
-    pub fn asked_every_address(&self) -> bool {
-        !self.sent.contains(&false)
+    /// An address not yet sent this request, marked as sent it now, for
+    /// a write that is to be asked of each once and no more.
+    pub fn unasked(&mut self) -> Option<usize> {
+        let address = self.sent.iter().position(|sent| !sent)?;
+        self.sent[address] = true;
+        self.address = address;
+        Some(address)
     }
 
     /// What follows a try of the address asked last that ended as `tried`.
