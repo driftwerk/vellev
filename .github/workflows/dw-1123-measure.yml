@@ -1,4 +1,4 @@
-# Scratch: never merged. Main against #305 at 5a6d45a9: the memory of backups of large files and of an unflushed backlog.
+# Scratch: never merged. Main against #305 at 5a6d45a9: the memory and time of backups.
 name: DW-1123 measure
 on:
   push:
@@ -6,20 +6,55 @@ on:
 permissions:
   contents: read
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - {name: main, ref: 48aa4b0be6d83ffeb8f258737279639f83b98622}
+          - {name: fix, ref: 5a6d45a993719c284d4cf0dce1a925379041e3cd}
+    steps:
+      # A runner to itself: two builds in one job share /src/target, and the second
+      # can come out as the first (DW-1094).
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.ref }}
+      - name: Build
+        run: |
+          set -euo pipefail
+          docker build -q -t vellev:${{ matrix.name }} .
+          docker save vellev:${{ matrix.name }} | gzip -1 > "$RUNNER_TEMP/${{ matrix.name }}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.name }}
+          path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
+          retention-days: 1
   measure:
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
         with:
-          fetch-depth: 0
-      - name: Build main and 5a6d45a9
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - name: Load both, and fail if they are one program
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/main" "$(git merge-base origin/main 5a6d45a9)"
-          git worktree add --detach "$RUNNER_TEMP/fix" 5a6d45a9
-          docker build -q -t vellev:main "$RUNNER_TEMP/main"
-          docker build -q -t vellev:fix "$RUNNER_TEMP/fix"
+          for name in main fix; do
+            docker load -q -i "images/$name.tar.gz"
+            c=$(docker create vellev:$name)
+            docker cp "$c:/usr/local/bin/vellev" "$RUNNER_TEMP/vellev-$name"
+            docker rm "$c" >/dev/null
+          done
+          rm -rf images
+          sha256sum "$RUNNER_TEMP"/vellev-main "$RUNNER_TEMP"/vellev-fix | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$(sha256sum < "$RUNNER_TEMP/vellev-main")" != "$(sha256sum < "$RUNNER_TEMP/vellev-fix")" ] || { echo "both images hold one program"; exit 1; }
+      - name: Models volume
+        run: |
           docker volume create dw1021-models
           docker run --rm -u 0 -v dw1021-models:/m --entrypoint chown vellev:fix 10001:10001 /m
       - name: One quick round, large files
@@ -28,30 +63,36 @@ jobs:
           cd measure
           for image in main fix; do
             MEM=8192m python3 large.py "vellev:$image" > "quick-$image.log" 2>&1 || { tail -40 "quick-$image.log"; exit 1; }
-            grep FIGURES "quick-$image.log"
+            grep ' FIGURES ' "quick-$image.log" | tee -a "$GITHUB_STEP_SUMMARY"
           done
+          rose() { grep ' FIGURES ' "$1" | sed 's/.*"peak_above_mib": \([0-9]*\).*/\1/'; }
           # Main copies large files whole: without its jump, this measures the wrong thing.
-          jump=$(grep ' FIGURES ' quick-main.log | sed 's/.*"peak_above_mib": \([0-9]*\).*/\1/')
-          [ "$jump" -ge 200 ] || { echo "main rose by $jump MiB only"; exit 1; }
+          [ "$(rose quick-main.log)" -ge 200 ] || { echo "main rose by $(rose quick-main.log) MiB only"; exit 1; }
+          [ "$(rose quick-fix.log)" -le 128 ] || { echo "the fix rose by $(rose quick-fix.log) MiB, over 128"; exit 1; }
       - name: Run
         run: |
           set +e
           set -uo pipefail
           cd measure
-          missing=0
+          failed=0
           for round in 1 2 3; do
-            for case in large backlog; do
+            for case in large backlog queue; do
               for image in main fix; do
                 out="$case-$image-$round.log"
                 echo "== $case $image $round: load $(cut -d' ' -f1-3 /proc/loadavg), $(df -h --output=avail . | tail -1) free"
                 arg=$case; [ "$case" = large ] && arg=
-                MEM=8192m python3 large.py "vellev:$image" $arg > "$out" 2>&1 || { missing=1; tail -40 "$out"; }
+                MEM=8192m python3 large.py "vellev:$image" $arg > "$out" 2>&1 || { failed=1; tail -40 "$out"; }
                 grep -E "FIGURES|over 64|naming a model" "$out" || true
+                grep ' FIGURES ' "$out" >> "$GITHUB_STEP_SUMMARY"
               done
             done
           done
-          [ "$(grep -h ' FIGURES ' ./large-*-[123].log ./backlog-*-[123].log | wc -l)" = 12 ] || missing=1
-          exit $missing
+          [ "$(grep -h ' FIGURES ' ./large-*-[123].log ./backlog-*-[123].log ./queue-*-[123].log | wc -l)" = 18 ] || failed=1
+          for out in large-fix-[123].log backlog-fix-[123].log; do
+            rose=$(grep ' FIGURES ' "$out" | sed 's/.*"peak_above_mib": \([0-9]*\).*/\1/')
+            [ -n "$rose" ] && [ "$rose" -le 128 ] || { echo "OVER 128 MiB: $out rose by ${rose:-no figure}" | tee -a "$GITHUB_STEP_SUMMARY"; failed=1; }
+          done
+          exit $failed
       - uses: actions/upload-artifact@v4
         if: always()
         with:
