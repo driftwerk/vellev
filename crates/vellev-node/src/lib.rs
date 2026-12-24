@@ -33,10 +33,12 @@ use vellev_storage::{
 };
 
 mod backing;
+mod log_plan;
 mod shipping;
 pub use backing::{
     BackupReport, BackupStage, ShippedPoint, ShippedRestored, LANDED_AFTER, WORST_BACKUPS,
 };
+pub use log_plan::LogPlanReport;
 pub use shipping::{ShippingReport, ShippingState, ShippingStatus};
 mod claim_clock;
 mod hard_line;
@@ -285,6 +287,16 @@ pub struct Settings {
     /// committed (DW-668), where every node registered may be shipped
     /// beside. Off unless set.
     pub shipping: bool,
+    /// Whether the node works out what a clean-up of the shipped log could
+    /// delete, and reports it, and how far back points are kept restorable
+    /// at least (DW-668, step 1). **It deletes nothing**: this is not the
+    /// clean-up and never becomes it. Absent, the node makes no request
+    /// for it. The larger of this and the tenant's restore window is what
+    /// the plan keeps. Needs shipping and a backup store, and at least
+    /// twice [`Settings::backup_every`].
+    pub log_plan: Option<Duration>,
+    /// How often one tenant is planned.
+    pub log_plan_every: Duration,
     /// How often the runs with commits to ship are shipped.
     pub ship_every: Duration,
     /// How often every partition is looked at, to begin shipping those that
@@ -473,6 +485,8 @@ impl Settings {
             backup_every: Duration::from_secs(24 * 60 * 60),
             backups_scheduled: true,
             shipping: false,
+            log_plan: None,
+            log_plan_every: Duration::from_secs(3600),
             ship_every: Duration::from_secs(2),
             ship_begin_every: Duration::from_secs(60),
             backups_kept: Duration::from_secs(35 * 24 * 60 * 60),
@@ -536,8 +550,28 @@ impl Settings {
             .or_else(|| self.backlog_problem())
             .or_else(|| self.merge_builds_problem())
             .or_else(|| self.let_go_problem())
+            .or_else(|| self.log_plan_problem())
             .or_else(|| self.hard_line.as_ref().and_then(HardLine::problem))
             .map_or(Ok(()), |problem| Err(NodeError::Settings(problem)))
+    }
+
+    /// Why the plan of the log clean-up cannot be on by these settings, if
+    /// it cannot: it reads what shipping wrote, so shipping and a backup
+    /// store are needed; a plan for less than two backups' time is not a
+    /// meaningful retention; and a tenant is planned no more often than
+    /// every five minutes, a plan being many reads.
+    pub fn log_plan_problem(&self) -> Option<String> {
+        let keep = self.log_plan?;
+        if !self.shipping || self.backups.is_none() {
+            return Some("a log plan needs shipping and a backup store".into());
+        }
+        if keep < self.backup_every.saturating_mul(2) {
+            return Some("a log plan keeps at least twice the time between backups".into());
+        }
+        if self.log_plan_every < Duration::from_secs(300) {
+            return Some("a tenant is planned at most every five minutes".into());
+        }
+        None
     }
 
     /// Why a sweep could not let tenants go by these settings, if it could
@@ -2779,6 +2813,7 @@ struct Inner {
     /// long tenants have gone without one.
     backup_stats: backing::Stats,
     shipping: shipping::Shipping,
+    log_plans: log_plan::LogPlans,
     /// What the watch of the hard line remembers between its looks.
     hard_line: hard_line::Watch,
     /// How many tenants were given up as their maintenance panicked.
@@ -2798,6 +2833,20 @@ struct FlushCounts {
 /// each is a pass over a segment's vectors, and after an upgrade every
 /// clustered segment of every tenant needs one.
 static ROWS_PASSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// The node's one rows pass at a time, held: no tenant of this process
+/// makes a rows pass, nor counts one, until it is dropped. Waits for a pass
+/// under way to end first. Nothing in the node calls it. For tests that
+/// show what a round does when another tenant's pass is under way.
+#[doc(hidden)]
+pub async fn hold_rows_passes() -> RowsPassesHeld {
+    RowsPassesHeld(ROWS_PASSES.acquire().await.expect("never closed"))
+}
+
+/// The rows passes of this process held: see [`hold_rows_passes`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct RowsPassesHeld(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
 /// The segments the tenants this node writes hold: those with an index file
 /// (a clustered vector index for at least one of their collections) and the
 /// rest, each with their rows as written: rows since replaced or deleted
@@ -3175,6 +3224,7 @@ impl Node {
             let_go_flushes_skipped: AtomicU64::new(0),
             backup_stats: backing::Stats::default(),
             shipping: shipping::Shipping::default(),
+            log_plans: log_plan::LogPlans::default(),
             hard_line: hard_line::Watch::default(),
             given_up: Arc::default(),
             timings: Arc::default(),

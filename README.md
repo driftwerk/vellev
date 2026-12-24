@@ -1278,8 +1278,11 @@ request:
   the models it has been asked for and cannot run.
 
 So the Rust client does not treat the two alike. A write answered
-`model_unavailable` fails at once: it asks no other address. Sending it
-again, as the same request, may reach a node that can make it.
+`model_unavailable`, of which nothing was applied, is asked of each
+address it has not yet asked, once and at once, and of none again. It
+fails as `model_unavailable` unless one of them makes it or refuses it for
+good. Sending it again later, as the same request, may reach a node
+that can make it.
 A search is asked of every other address the client knows first, at once,
 and then tried again as it is after `unavailable`, with the same tries and
 waits, failing with `model_unavailable` only when they are spent. A client

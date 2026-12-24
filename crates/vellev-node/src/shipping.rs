@@ -421,7 +421,7 @@ impl Inner {
         }))
     }
 
-    async fn shipping_status(&self, key: &PartitionKey) -> Result<ShippingStatus> {
+    pub(crate) async fn shipping_status(&self, key: &PartitionKey) -> Result<ShippingStatus> {
         // A partition made and never written to is at position 0.
         let committed = self
             .coordinator

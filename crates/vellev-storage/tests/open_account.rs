@@ -61,8 +61,9 @@ fn counted(make: impl FnOnce() -> isize) {
         // SAFETY: the watch is taken down before the account it names goes.
         if let Some(account) = unsafe { account.load(Ordering::Relaxed).as_ref() } {
             floors += FLOOR;
-            said += account.held() + FLOOR;
-            pending += account.pending();
+            let (held, owed) = account.covered();
+            said += held + FLOOR;
+            pending += owed;
         }
     }
     if floors > 0 {

@@ -334,6 +334,7 @@ impl App {
             node.sweeping();
             node.backing_up();
             node.shipping_up();
+            node.log_plan_up();
             node.purging();
         }
     }
