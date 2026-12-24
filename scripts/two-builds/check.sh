@@ -21,7 +21,7 @@ work=$(mktemp -d)
 tag="two-builds-$$"
 cleanup() {
   rm -rf "$work"
-  docker rmi "$tag:a" "$tag:b" "$tag:named" > /dev/null 2>&1 || true
+  docker rmi "$tag:a" "$tag:b" "$tag:named" "$tag:control" > /dev/null 2>&1 || true
 }
 trap cleanup EXIT
 file=crates/vellev-core/src/object.rs
@@ -53,11 +53,41 @@ echo "$tag $(date +%s%N) a" > "$work/a/two-builds.run"
 echo "$tag $(date +%s%N) b" > "$work/b/two-builds.run"
 find "$work/a" "$work/b" -exec touch -h -d '2000-01-01 00:00:00' {} +
 
+# Every build here goes through this, the control's too: a flag added to
+# one is added to all.
+buildx() { docker buildx build --progress=plain --load "$@"; }
+
+# The control. The check can see the fault only if a later build finds what
+# an earlier one left in a cache mount; where it cannot (another builder,
+# a flag that empties mounts), it would pass whatever the Dockerfile says.
+# So two small builds first: the second fails unless it finds the first's
+# file.
+mkdir "$work/control"
+cat > "$work/control/Dockerfile" <<CONTROL
+FROM debian:trixie-slim AS build
+COPY side /side
+RUN --mount=type=cache,id=$tag-$(date +%s%N),target=/left \\
+    if [ "\$(cat /side)" = first ]; then touch /left/it; else test -f /left/it; fi
+CONTROL
+for side in first second; do
+  echo "$side" > "$work/control/side"
+  if ! buildx -t "$tag:control" "$work/control"; then
+    echo "FAIL: the control: a build here does not find what the one before left in a cache mount, so this check could not see the fault" >&2
+    exit 1
+  fi
+done
+
 # build NAME TREE [COMMIT]: the image, and its program copied out.
 build() {
   SECONDS=0
-  docker buildx build --load ${3:+--build-arg "VELLEV_COMMIT=$3"} -t "$tag:$1" "$work/$2"
-  echo "build $1: ${SECONDS}s" | tee -a "$work/times"
+  buildx ${3:+--build-arg "VELLEV_COMMIT=$3"} -t "$tag:$1" "$work/$2" 2>&1 | tee "$work/log-$1"
+  echo "build $1: ${SECONDS}s, Vellev crates compiled: $(grep -c 'Compiling vellev' "$work/log-$1" || true)" |
+    tee -a "$work/times"
+  # A compile step taken from the layer cache says nothing and shows nothing.
+  if ! grep -q 'Finished `release`' "$work/log-$1"; then
+    echo "FAIL: build $1 did not run cargo: its compile step came from the layer cache" >&2
+    exit 1
+  fi
   container=$(docker create "$tag:$1")
   docker cp "$container:/usr/local/bin/vellev" "$work/vellev-$1"
   docker rm "$container" > /dev/null
