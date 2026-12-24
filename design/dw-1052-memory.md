@@ -23,7 +23,7 @@ Draft 5. No product code. **Result: on 2 GiB, with writes of 30 MiB, the sum bel
 The line refuses new writes and stops one merge. It does not stop what was accepted: its flush, its indexing, its publishing. It acts when the room is already gone. So the limits below are taken **before** work is accepted, from figures the node computes, with the line left as the backstop.
 
 ## 1. A busy tenant whose published index keeps growing
-**Proposed: refuse its writes at a stated size** of the tenant's resident figure (published + unflushed; bytes, not rows, so it holds for any shape). On 2 GiB there is a limit worth stating only with a smaller largest write: **about 300 MiB (roughly 100,000 rows of this shape) at 8 MiB writes.** Drafts 3 and 4 said 600 MiB; that sum left out what is below. The answer is final, not to be retried (proposed 507 `tenant_full`): "tenant X holds as much as this node has memory for; delete rows (the room comes back once they are cleared out), or use a node with more memory". Deletes and reads go on; deletes have a small reserve of their own for their tombstones and flush. **It changes behaviour and needs a yes** (choices at the end).
+**Proposed: refuse its writes at a stated size** of the tenant's resident figure (published + unflushed; bytes, not rows, so it holds for any shape). On 2 GiB there is a limit worth stating only with a smaller largest write: **about 300 MiB (roughly 100,000 rows of this shape), for all tenants on the node together, at 8 MiB writes.** Drafts 3 and 4 said 600 MiB; that sum left out what is below. The answer is final, not to be retried (proposed 507 `tenant_full`): "tenant X holds as much as this node has memory for; delete rows (the room comes back once they are cleared out), or use a node with more memory". Deletes and reads go on; deletes have a small reserve of their own for their tombstones and flush. **It changes behaviour and needs a yes** (choices at the end).
 
 ### The sum (MiB), freed pages handed back at once
 `hard line − what one write, one flush and one merge need − allocator overhead = tenants`
@@ -51,14 +51,18 @@ What the figures rest on:
 
 The two changes the table assumes:
 - **Freed pages handed back** (a short decay on a small node; decay 0 left none). CPU cost unmeasured.
-- **Merges capped** at a 550 reservation: a reckoned peak of 275, as `partition.rs:4397` reserves twice (`VELLEV_MERGE_BUILD_BYTES`). The largest reckoned peaks seen were 548 and 704. **A 275 cap ends clustering on 2 GiB, for every shape**: it is about 137,000 rows, and clustering needs segments of 200,000 (`state.rs:49`).
+- **Merges capped** at a 550 reservation: a reckoned peak of 275, as `partition.rs:4397` reserves twice (`VELLEV_MERGE_BUILD_BYTES`). The largest reckoned peaks seen were 548 and 704. **A 275 cap ends clustering on 2 GiB for rows like these** (rows with little text and small vectors might still reach it): it is about 137,000 rows, and clustering needs segments of 200,000 (`state.rs:49`).
+
+**The sum runs to the hard line, so the write line has to go.** Today writes are refused once measured memory passes 1,536 MiB (`memory.rs:56`), which would turn away loads the sum admits. Proposed: with the budget in place, drop that refusal and keep the hard line. **A change of behaviour, and less margin.** If the write line stays, the sum ends at 1,536: **95 MiB at 8 MiB writes, nothing at 30.**
+
+The tenant figure must also count the first live index at its real size, about 900 bytes a row more than today.
 
 A smaller unflushed bound on a small node would shrink the flush, the second index and the waiting rows (at half, perhaps 250 more); not measured, and it makes more segments.
 
-**Several tenants** share the room. Idle ones are let go first; if none can be, the same final refusal.
+**Tenant and node are two checks.** The stated size is per tenant and can be no more than the node's room; past it the answer is the final 507 above. A tenant under it can be refused because **others** fill the node: idle ones are let go first; while something can still be let go or flushed, a retryable 429 ("this node is out of memory for writes; try again"); when the room is all published data of busy tenants, a final 507 saying the **node** is full, not "delete your rows".
 
 ### Getting room back
-Today a segment is rewritten for dead rows only at half dead, so deleting 30% frees nothing. **Change: while a tenant is at its limit, rewrite its segment with the most dead rows, if at least a tenth are dead, one at a time, until it is under.** The old segment is already in the tenant figure and the new one comes from the merge reservation, which tenants cannot fill. **The planner's room check has to change for that to be true:** today it reads measured memory against the hard line (`hard_line.rs:55-59`), so held freed pages, or a tenant opened over budget, can pass a rewrite over or stop it. With the change the rewrite gets its turn once the merge running ends, and the cap keeps every segment made under it small enough. A tenant that deletes 30%, however spread, gets about that back and writes again.
+Today a segment is rewritten for dead rows only at half dead, so deleting 30% frees nothing. **Change: while a tenant is at its limit, rewrite its segment with the most dead rows, if at least a tenth are dead, one at a time, until it is under.** The old segment is already in the tenant figure and the new one comes from the merge reservation, which tenants cannot fill. **The planner's room check has to change for that to be true:** today it reads measured memory against the hard line (`hard_line.rs:55-59`), so held freed pages, or a tenant opened over budget, can pass a rewrite over or stop it. With the change the rewrite gets its turn once the merge running ends, and the cap keeps every segment made under it small enough. A tenant that deletes 30% spread evenly gets about that back and writes again; unevenly, less, as segments under a tenth dead give nothing.
 Two cases with no way out but a bigger node, said plainly: less than a tenth dead in every segment (deleting more fixes it), and a segment already larger than the cap (made before this change or on a bigger node).
 
 ## 2. Limits on builds, in bytes, flush and merge apart
@@ -66,7 +70,7 @@ Two cases with no way out but a bigger node, said plainly: less than a tenth dea
 - **The exact figure is not known at admission:** `flush_reckoning` reads running totals of applied rows, and a row's text index has no size until it is applied. Admission takes a **worst case**, corrected after apply. The worst case per byte of text is still to be derived from the index structures; if it is many times the usual, it limits how much can be in flight at once.
 - **It is not a sum per write.** It steps up when a collection passes 4,000 rows (codes) and again past 200,000 (clusters), so it is worked out on the total of everything unflushed and admitted, never added up write by write.
 - **"With nothing that can be freed, a write is taken"** (`unflushed.rs:414`) has to go, or one write always gets past the limit.
-A flush then never waits for memory, nor does the flush a merge or curve commit makes first. A stuck upload keeps its rows and their room, and writes get 429 as now. An abandoned build keeps its share until it ends, so a retry does not start a second beside it. That includes a merge whose flush-first fails: its commit builds the same rows again at once (`partition.rs:4525`, then `flushing()`), so it waits for the first build's share or does not commit.
+A flush then never waits for memory, nor does the flush a merge or curve commit makes first. A stuck upload keeps its rows and their room, and writes get 429 as now. An abandoned build keeps its share until it ends, so a retry does not start a second beside it. That includes a merge whose flush-first fails: its commit builds the same rows again at once (`partition.rs:4525`, then `flushing()`), so while that share is still held the merge is dropped instead of waiting.
 **Opens and replays take their room the same way.** An open reserves what its segments hold (#332's charge). The walk that reads the logs holds every one decoded before any is applied (`partition.rs:1368`, `tail`), so it takes room **as it reads each log**, for the decoded copy, the rows, their live index and their flush. So replayed rows are paid for before any flush of them. It never waits: short of room it lets idle tenants go, then fails with a retryable error and releases what it took. Rows were admitted by this same sum when written, so a tenant fits on a node of the size that accepted it. **A tenant that is the only one held is always let open**, with writes refused while over (as today, it may then not fit at all: a bigger node). With the room held by busy tenants, another tenant cannot open until one is idle: that is a cost. A read copy that finds no room is dropped, not grown.
 **Restore** (and `restore_from`) reuses the old state's loaded segments and answered requests (`partition.rs:3045`, `3096`), so the old cannot be let go first. It reserves what it adds: the segments it must load, the logs it replays, and the segment it builds from the target's unflushed rows (`partition.rs:3060-3085`). A restore builds through `put_back`, not `flushing()`, so today it is in no flush gauge: it has to take and count its room itself. No room: refused and retryable, and the tenant goes on as it was. A tenant near its limit may be unable to restore on that node.
 **Merge: whole or not at all, never waiting.** It reserves twice its reckoned peak before it is planned; the old segments beside it are in the tenant figure. Too big: not planned, counted and logged. One that gathers more than it reserved is given up. It never queues at the merge gate. One at a time at this size.
@@ -112,16 +116,18 @@ Every burst case, one sender then several, at least 5 minutes: never killed, no 
 ## The choice, for Kingsley
 One sender can write faster than a 2 GiB node can hold, and then the node is killed. Something has to give.
 
-**(a) Refuse writes at a stated size.** Nothing acknowledged is lost; reads and deletes work; past the size a customer is told to delete rows or move to a bigger node. **On 2 GiB it needs (d):** with 30 MiB writes there is no useful size. With (d) it is about 300 MiB, roughly 100,000 rows of the test's kind (about 940 bytes of text and a 1,536-number vector each). **Its price:** capped merges, which end clustered vector search on 2 GiB; freed memory handed back at once, at a CPU cost not yet measured; several busy tenants can leave another unable to open. Whether the node then stays up is what the burst test has to show.
+**(a) Refuse writes at a stated size.** Nothing acknowledged is lost; reads and deletes work; past the size a customer is told to delete rows or move to a bigger node. **On 2 GiB it needs (d):** with 30 MiB writes there is no useful size. With (d), and the write line dropped, it is about 300 MiB for the whole node, roughly 100,000 rows of the test's kind (about 940 bytes of text and a 1,536-number vector each). **Its price:** capped merges, which end clustered vector search on 2 GiB (searches over a large collection stay exhaustive, so they get slower as it grows; how much is not measured); freed memory handed back at once, at a CPU cost not yet measured; several busy tenants can leave another unable to open. Whether the node then stays up is what the burst test has to show.
 
-**(b) A bigger node.** Very rough, **not measured**: the 30 MiB-write sum with the build and write terms held at their 2 GiB sizes, so that the rest of a bigger node goes to tenants.
+**(b) A bigger node.** Very rough, **not measured**: the 30 MiB-write sum taken from each size's hard line, with the unflushed bound held at 256 MiB (`VELLEV_UNFLUSHED_MB`; left alone it is an eighth of memory, and the figures would be lower) and merges held at 550.
 
-| Node memory | Held by one tenant | Rows of this kind |
+| Node memory | Held by all tenants | Rows of this kind |
 |---|---|---|
 | 2 GiB | none useful | |
-| 4 GiB | about 1.6 GiB | 550,000 |
-| 8 GiB | about 4.9 GiB | 1,700,000 |
-| 16 GiB | about 11 GiB | 3,900,000 |
+| 4 GiB | about 1.7 GiB | 600,000 |
+| 8 GiB | about 5.1 GiB | 1,800,000 |
+| 16 GiB | about 11.9 GiB | 4,200,000 |
+
+With merges held at 550, **clustered search stays off at every size**. Bringing it back needs a reservation of roughly 800 MiB or more (an estimate), about 250 MiB off each row of the table.
 
 This is not instead of (a): without a limit a bigger node is killed too, only later.
 
