@@ -126,7 +126,8 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     /// `after` in key order, so that the first of a page is the least. True
     /// by default, as of S3 and a store in memory; false of a store on
     /// local disk, whose page is any `limit` of the files after `after`:
-    /// only asking for all of them, with no limit, finds the least.
+    /// only asking for all of them, with no limit, finds the least. A store
+    /// over another forwards this.
     fn lists_from_in_key_order(&self) -> bool {
         true
     }
@@ -2846,6 +2847,10 @@ impl Blobs for CachedBlobs {
     /// wrapped in a cache: this is for a listing alone.
     async fn list_from(&self, prefix: &str, after: &str, limit: usize) -> Result<Vec<Listed>> {
         self.inner.list_from(prefix, after, limit).await
+    }
+
+    fn lists_from_in_key_order(&self) -> bool {
+        self.inner.lists_from_in_key_order()
     }
 
     /// The copy on local disk goes first, and the file only once it has:
