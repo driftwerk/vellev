@@ -381,6 +381,9 @@ pub struct Resume {
     candidates: Vec<Candidate>,
     /// Whether the candidates are at the cap: the plan goes on no further.
     capped: bool,
+    /// Whether a link listed below the start was gone when read: the gap is
+    /// then not claimed to be checked for as long as this timeline's run goes.
+    vanished: bool,
     below: u64,
     newest_below: Option<LogPosition>,
 }
@@ -639,6 +642,12 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     // Less kept than an earlier plan kept: a higher floor may start lower, so
     // it is the start that is compared.
     if resume.start.is_some_and(|before| start < before) {
+        // Said once: the next plan begins again from what it finds, keeping
+        // only which links are known to be checkpoints, as the stop is a
+        // report and not a state a tenant is held in.
+        let known = std::mem::take(&mut resume.checkpoints);
+        *resume = Resume::default();
+        resume.checkpoints = known;
         return stopped(Stopped::LogKeptRaised);
     }
     let gap_after = walked
@@ -654,12 +663,12 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
         resume.after = None;
         resume.candidates.clear();
         resume.capped = false;
+        resume.vanished = false;
         resume.below = 0;
         resume.newest_below = None;
     }
     let mut complete = true;
     let mut gap_checked = false;
-    let mut vanished = false;
     'pages: loop {
         let cursor = resume.after.clone().unwrap_or_else(|| links.clone());
         spent.requests += 1;
@@ -689,7 +698,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
                 Read::Missing => {
                     // Gone since it was listed: not a candidate, and the
                     // listing the gap is checked against is not whole.
-                    vanished = true;
+                    resume.vanished = true;
                     resume.after = Some(listed.key.clone());
                     continue;
                 }
@@ -740,7 +749,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
             resume.after = Some(last.key.clone());
         }
     }
-    let complete = complete && gap_checked && !vanished;
+    let complete = complete && gap_checked && !resume.vanished;
     if complete {
         // The same rule a restore holds the link at its start to, given the
         // one position it looks at: the newest listed below it.

@@ -88,8 +88,12 @@ struct Last {
 #[derive(Debug, Default)]
 struct State {
     resumes: HashMap<TenantId, (Timeline, Resume)>,
+    /// When each tenant was last planned, as a count of plans, so that the
+    /// one planned longest ago is the one dropped.
+    touched: HashMap<TenantId, u64>,
     last: HashMap<TenantId, Last>,
     after: Option<PartitionKey>,
+    turn: u64,
     report: LogPlanReport,
 }
 
@@ -210,10 +214,18 @@ impl Inner {
             let served = |tenant: &TenantId| self.settings.served.serves(tenant);
             state.resumes.retain(|tenant, _| served(tenant));
             state.last.retain(|tenant, _| served(tenant));
+            state.touched.retain(|tenant, _| served(tenant));
         }
+        let mut tried = std::collections::HashSet::new();
         for _ in 0..LOOKED_AT {
-            if self.log_plan_one().await? {
+            let (planned, key) = self.log_plan_one().await?;
+            if planned {
                 return Ok(true);
+            }
+            // Round to the one already looked at: no other is to be had.
+            match key {
+                Some(key) if tried.insert(key) => {}
+                _ => break,
             }
         }
         Ok(false)
@@ -221,9 +233,9 @@ impl Inner {
 
     /// The next tenant in the rotation, planned if its shipping is as it
     /// should be: whether it was.
-    async fn log_plan_one(&self) -> Result<bool> {
+    async fn log_plan_one(&self) -> Result<(bool, Option<PartitionKey>)> {
         let Some(floor) = self.settings.log_plan else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let after = self
             .log_plans
@@ -233,23 +245,23 @@ impl Inner {
             .after
             .clone();
         let Some(key) = self.next_planned(after).await? else {
-            return Ok(false);
+            return Ok((false, None));
         };
         self.log_plans.state.lock().expect("log plan state").after = Some(key.clone());
         let tenant = key.tenant.clone();
         let Some((identity, owner)) = self.known(&tenant).await? else {
-            return Ok(false);
+            return Ok((false, Some(key.clone())));
         };
         // Only a tenant whose shipping is as it should be: not one behind,
         // stalled, paused or yet to begin.
         match self.shipping_status(&key).await {
             Ok(status) if status.state == ShippingState::Ok => {}
-            Ok(_) | Err(NodeError::UnknownTenant(_)) => return Ok(false),
+            Ok(_) | Err(NodeError::UnknownTenant(_)) => return Ok((false, Some(key.clone()))),
             Err(error) => return Err(error),
         }
         let shipping = self.coordinator.shipping(&key).await?;
         let Some(shipped) = shipping.shipped else {
-            return Ok(false);
+            return Ok((false, Some(key.clone())));
         };
         let cluster = self.coordinator.cluster().await?;
         let timeline = Timeline {
@@ -294,15 +306,23 @@ impl Inner {
             || again.incarnation != shipping.incarnation
         {
             tracing::debug!(%tenant, "the log plan was of a tenant or run that changed; dropped");
-            return Ok(true);
+            return Ok((true, Some(key.clone())));
         }
 
         let mut state = self.log_plans.state.lock().expect("log plan state");
         if state.resumes.len() >= RESUMES_KEPT && !state.resumes.contains_key(&tenant) {
-            if let Some(dropped) = state.resumes.keys().next().cloned() {
+            let oldest = state
+                .resumes
+                .keys()
+                .min_by_key(|tenant| state.touched.get(*tenant).copied().unwrap_or(0))
+                .cloned();
+            if let Some(dropped) = oldest {
                 state.resumes.remove(&dropped);
             }
         }
+        state.turn += 1;
+        let turn = state.turn;
+        state.touched.insert(tenant.clone(), turn);
         state.resumes.insert(tenant.clone(), (timeline, resume));
         state.report.plans += 1;
         state.report.last_took = took;
@@ -355,6 +375,6 @@ impl Inner {
                 ),
             }
         }
-        Ok(true)
+        Ok((true, Some(key)))
     }
 }
