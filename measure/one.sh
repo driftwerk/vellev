@@ -5,6 +5,7 @@ here=$(dirname "$(readlink -f "$0")")
 image=$1
 docker run -d --name embed --network prove -p 127.0.0.1:58154:8000 -v "$here:/m:ro" python:3-slim python -u /m/embed.py >/dev/null
 sleep 5
+void=0
 for kind in supplied made; do
   db="one_$kind" out="$here/one-$kind"
   docker exec pg psql -q -U vellev -c "create database $db" >/dev/null
@@ -16,9 +17,10 @@ for kind in supplied made; do
     -e VELLEV_CACHE_DIR=/data/cache -e VELLEV_API_KEYS=dev-key -e VELLEV_MEMORY_MB=512 \
     -e VELLEV_EMBEDDING_URLS=http://embed:8000 -e VELLEV_METRICS_LISTEN=0.0.0.0:9464 "$image" >/dev/null
   for _ in $(seq 600); do curl -sf http://127.0.0.1:58152/health/ready >/dev/null && break; sleep 0.5; done
-  SENDERS=1 OUTAGE=150 timeout 700 python3 -u "$here/outage.py" http://127.0.0.1:58152 http://127.0.0.1:58153 http://127.0.0.1:58154 node "$kind" "$image" healthy > "$out.out" 2>&1
+  SENDERS=1 OUTAGE=150 timeout 700 python3 -u "$here/outage.py" http://127.0.0.1:58152 http://127.0.0.1:58153 http://127.0.0.1:58154 node "$kind" "$image" healthy > "$out.out" 2>&1 || { echo "one.sh: the $kind case failed or cannot be used"; void=1; }
   grep -v "^ROW" "$out.out"
   docker logs node > "$out.node.log" 2>&1
 done
 summary=$(grep -h "^SWEEP\|^OUTAGE\|^NODE\|^ROWS\|^after counting" "$here"/one-*.out)
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '```\n%s\n```\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+exit $void

@@ -132,7 +132,33 @@ blocks = [d.rsplit("/", 1)[0] + "/segment" for d in dirs]
 if STORE == "refusing":
     inside("; ".join(f"test ! -e {b} && touch {b}" for b in blocks))
 
-threading.Thread(target=sample, daemon=True).start()
+def unsound(rows, ended, crashed):
+    """Why the samples cannot be used, or None: (t, anon MiB, gauges) each, ended = how long the load ran."""
+    if crashed:
+        return f"the sampler crashed: {crashed[0]}"
+    if not rows:
+        return "no sample was taken"
+    times = [r[0] for r in rows]
+    gap = max(b - a for a, b in zip([0.0] + times, times + [ended]))
+    if gap > 15:
+        return f"{gap:.0f}s of the load went unsampled"
+    if max(r[1] for r in rows) < 100:
+        return "anonymous memory never read above 100 MiB"
+    if not any(r[2] for r in rows):
+        return "the node's metrics were never read"
+
+crashed = []
+def sampled():
+    global sampled_from
+    sampled_from = time.time()
+    try:
+        sample()
+    except BaseException as e:
+        crashed.append(repr(e))
+        raise
+
+sampler = threading.Thread(target=sampled, daemon=True)
+sampler.start()
 # The largest write the node accepts.
 while True:
     status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(1000, count, pool))
@@ -188,6 +214,7 @@ while time.time() < until and not died.is_set():
     died.wait(30)
     print(f"outage: anon peak {peak_anon >> 20}MiB writes {statuses} {gauges()}", flush=True)
 for th in threads: th.join()
+loaded_for = time.time() - sampled_from
 during = peak_anon
 if STORE == "refusing":
     print(f"segment blocks still plain files: {inside('; '.join(f'test -f {b} && echo y' for b in blocks)).split().count('y')}/{TENANTS}")
@@ -253,3 +280,8 @@ print(f"OUTAGE store={STORE} kind={KIND} after_restore: tenants_taking_writes={l
 ok = (lost == 0 and len(taken) == TENANTS and "oomkilled=false running=true restarts=0" == running and int(segments) > 0
       and not died.is_set() and 0 not in statuses and set(reads) == {200})
 print("OUTAGE", "PASS" if ok else "LOOK", f"store={STORE} kind={KIND}")
+# A node that was killed stops being sampled at its death, which the sampler itself saw.
+why = unsound(timeline, timeline[-1][0] if died.is_set() and timeline else loaded_for, crashed)
+if why:
+    print(f"OUTAGE VOID: {why}", flush=True)
+    sys.exit(2)
