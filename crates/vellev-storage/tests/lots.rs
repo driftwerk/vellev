@@ -623,8 +623,9 @@ async fn only_a_backlog_over_a_lot_needs_uploads_to_open() {
     assert_eq!(writer.partition().read(seen), expected);
 }
 
-/// The manifest of what was replayed cannot be stored: nothing is committed,
-/// the segments built go again, and every row is there to the next open.
+/// The manifest of what was replayed cannot be stored: nothing is committed
+/// and every row is there to the next open. The segments built are left for
+/// the cleaner, as a flush leaves them once its commit is to be tried.
 #[tokio::test]
 async fn an_open_that_cannot_store_its_manifest_commits_nothing() {
     let cluster = Cluster::new().await;
@@ -645,15 +646,7 @@ async fn an_open_that_cannot_store_its_manifest_commits_nothing() {
     .await;
 
     assert!(opened.is_err());
-    assert_eq!(cluster.committed().await.log_position, before.1);
-    // What a dropped upload deletes, it deletes on a task of its own.
-    for _ in 0..1000 {
-        if files(&cluster).await == before.0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(files(&cluster).await, before.0);
+    assert_eq!(cluster.committed().await.log_position, before);
     let writer = open_in_lots(&cluster, held / 6).await.unwrap();
     assert_eq!(writer.partition().read(seen), expected);
 }
