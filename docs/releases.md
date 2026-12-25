@@ -67,9 +67,10 @@ an error where it used to get an answer. The open first waits for
 requests still using the copy, and for a copy still being loaded: after
 15 s it gives up, having read nothing, and the write gets a 503 to be
 sent again (`vellev_opens_given_up_for_a_copy_total` counts these). It
-does not wait for a small copy that is up to date, one within 1/64 of the
-node's memory limit at the default unflushed bound. A text search holds
-no copy while its text is embedded.
+does not wait for a small copy that is up to date, one under 1/64 of the
+node's memory limit at the default unflushed bound, or under 32 MiB on a
+node with no bound. A text search holds no copy while its text is
+embedded.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a

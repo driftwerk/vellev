@@ -870,6 +870,7 @@ async fn a_text_search_being_embedded_holds_no_copy_against_a_write() {
     let second = cluster
         .serve_embedding_adjusted(urls, |told| vellev_node::Settings {
             copy_let_go_within: std::time::Duration::from_secs(2),
+            copy_waited_for_from: Some(0),
             ..told
         })
         .await;

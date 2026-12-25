@@ -380,6 +380,10 @@ pub struct Settings {
     /// to go before it is given up: [`COPY_LET_GO_WITHIN`] unless told
     /// otherwise.
     pub copy_let_go_within: Duration,
+    /// A copy of fewer bytes than this, with all that is committed, is not
+    /// waited for. `None`, as nodes run: an eighth of
+    /// [`Self::unflushed_bytes`], or 32 MiB with no bound.
+    pub copy_waited_for_from: Option<usize>,
     /// How long one try of a read waits for a writer's opening:
     /// [`WRITER_WAITED_FOR`] unless told otherwise.
     pub writer_waited_for: Duration,
@@ -523,6 +527,7 @@ impl Settings {
             releases_at_once: RELEASES_AT_ONCE,
             hard_line: None,
             copy_let_go_within: COPY_LET_GO_WITHIN,
+            copy_waited_for_from: None,
             writer_waited_for: WRITER_WAITED_FOR,
         }
     }

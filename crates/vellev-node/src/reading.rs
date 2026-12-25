@@ -355,11 +355,15 @@ pub const COPY_LET_GO_WITHIN: Duration = Duration::from_secs(15);
 /// Rust client gives a try.
 pub const WRITER_WAITED_FOR: Duration = Duration::from_secs(25);
 
-/// A writer does not wait for a copy of this part of the node's bound on
-/// unflushed rows or less: at the default bound 1/64 of the node's memory,
-/// 32 MiB at 2 GiB, so that the copy and the writer together are within 1/32,
-/// which is what one lot of a replay holds.
+/// A writer does not wait for a copy under this part of the node's bound on
+/// unflushed rows: at the default bound 1/64 of the node's memory, 32 MiB at
+/// 2 GiB, so that the copy and the writer together are within 1/32, which is
+/// what one lot of a replay holds.
 const SMALL_OF_THE_BOUND: usize = 8;
+
+/// The same on a node with no bound, which has no memory limit of its own or
+/// was told none: what a node of 2 GiB has at the default.
+const SMALL_WITHOUT_A_BOUND: usize = 32 * 1024 * 1024;
 
 /// The `Retry-After` of a read that waited that long.
 const OPENING_RETRY_AFTER: Duration = Duration::from_secs(15);
@@ -698,11 +702,11 @@ impl Inner {
             return Ok(mark);
         };
         let small = following.get().is_some_and(|followed| {
-            let most = self
-                .unflushed
-                .limit()
-                .map(|limit| limit / SMALL_OF_THE_BOUND);
-            most.is_some_and(|most| followed.resident() <= most)
+            let from = self.settings.copy_waited_for_from.unwrap_or_else(|| {
+                let limit = self.unflushed.limit();
+                limit.map_or(SMALL_WITHOUT_A_BOUND, |limit| limit / SMALL_OF_THE_BOUND)
+            });
+            followed.resident() < from
                 && followed.reached(committed.incarnation, committed.log_position)
         });
         if small {
