@@ -1,9 +1,9 @@
 # DW-1052 scratch. DO NOT MERGE.
 # Scratch: never merged. One sender of large writes on main, freed pages kept 10 s or not at all.
-name: DW-1052 the pushed head
+name: DW-1052 the largest backlog
 on:
   push:
-    branches: [dw-1052-cause]
+    branches: [dw-1052-l-search]
 permissions:
   contents: read
   actions: read
@@ -16,8 +16,7 @@ jobs:
       matrix:
         include:
           - {name: main, ref: 34b2d945}
-          - {name: product, ref: 576fb9114b7fdb1e34f4347525c3cfc1f726086a}
-          - {name: old, ref: b40e5c03f221c7a59b6fed3643a6f072d1ede230}
+          - {name: product, ref: 0f9f47808f4c58d419dfd194e5df2cc1e8414146}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -36,31 +35,20 @@ jobs:
   long:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    name: ${{ matrix.case }} run ${{ matrix.run }} ${{ matrix.image }}
+    timeout-minutes: 100
+    name: ${{ matrix.case }} run ${{ matrix.run }}
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
         include:
-          - {case: "large backlog from 8 GiB", node: 2, body: 15, kind: "made", run: 1, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "8", image: "vellev:main"}
-          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 1, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
-          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 2, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
-          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 3, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
-          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 4, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
-          - {case: "large backlog from 8 GiB", node: 2, body: 15, kind: "made", run: 2, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "8", image: "vellev:main"}
-          - {case: "360 MiB of small writes", node: 2, body: 15, kind: "made", run: 1, restarts: 3, unstick: "", fill: 16, decay: "kept", copies: "", tail: "1", writes: "46", senders: "1", publish: "15000", blocked: "", backlog: "8", image: "vellev:product"}
-          - {case: "three tenants", node: 2, body: 15, kind: "made", run: 1, restarts: 3, unstick: "", fill: 16, decay: "kept", copies: "", tail: "1", writes: "48", senders: "3", publish: "15000", blocked: "", backlog: "8", image: "vellev:product"}
-          - {case: "three tenants", node: 2, body: 15, kind: "made", run: 2, restarts: 3, unstick: "", fill: 16, decay: "kept", copies: "", tail: "1", writes: "48", senders: "3", publish: "15000", blocked: "", backlog: "8", image: "vellev:main"}
-          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 5, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
-          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 6, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
-          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 7, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
-          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 8, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
+          # One log of 128 MiB first: it decides whether a log has to be split.
+          - {case: "one log of 128 MiB", run: 1, published: "1090", rows: "15616", writes: "1", expect: "128", first: "PPPPPPPPPPMMM"}
     steps:
       - name: Room for the node and its neighbours
         run: |
           free -g; nproc
-          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( ${{ matrix.node }} + 4 ))
+          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( 2 + 4 ))
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -78,36 +66,32 @@ jobs:
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
       - name: One sender
-        timeout-minutes: 50
+        timeout-minutes: 90
         run: |
-          # The body the harness sizes by: 30 is what it calls 32.
-          BODY_MIB=$(( ${{ matrix.body }} == 30 ? 32 : ${{ matrix.body }} + (${{ matrix.body }} == 15 ? 1 : 0) )) measure/one.sh vellev:main
+          BODY_MIB=16 measure/one.sh vellev:main
         env:
           OUTAGE: "300"
-          KIND: ${{ matrix.kind }}
-          NODE_GB: ${{ matrix.node }}
-          RESTARTS: ${{ matrix.restarts }}
-          UNSTICK: ${{ matrix.unstick }}
-          DECAY: ${{ matrix.decay }}
-          COPIES: ${{ matrix.copies }}
+          KIND: made
+          NODE_GB: "2"
           PRODUCT: vellev:product
-          OTHER: vellev:old
-          FILL: ${{ matrix.fill }}
-          TAIL_BODY_MIB: ${{ matrix.tail }}
-          TAIL_WRITES: ${{ matrix.writes || '1000000' }}
-          SENDERS: ${{ matrix.senders }}
-          BACKLOG_GB: ${{ matrix.backlog }}
-          PUBLISH_FLUSH_ROWS: ${{ matrix.publish }}
-          KEEP_BLOCKED: ${{ matrix.blocked }}
-          RESTART_IMAGE: ${{ matrix.image }}
-          LIMIT: "2700"
+          FILL: "16"
+          PUBLISH_FLUSH_ROWS: "15000"
+          PUBLISHED_MIB: ${{ matrix.published }}
+          TAIL_ROWS: ${{ matrix.rows }}
+          TAIL_WRITES: ${{ matrix.writes }}
+          EXPECT_MIB: ${{ matrix.expect }}
+          BACKLOG_GB: "8"
+          RESTART_IMAGE: vellev:main
+          FIRST_STARTS: ${{ matrix.first }}
+          SENDERS: "1"
+          LIMIT: "5100"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-${{ strategy.job-index }}-${{ matrix.node }}g-${{ matrix.body }}-${{ matrix.kind }}-${{ matrix.run }}
+          name: stage1-${{ strategy.job-index }}-2g-15-made-${{ matrix.run }}
           path: measure/*.out*
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-log-${{ strategy.job-index }}-${{ matrix.node }}g-${{ matrix.body }}-${{ matrix.kind }}-${{ matrix.run }}
+          name: stage1-log-${{ strategy.job-index }}-2g-15-made-${{ matrix.run }}
           path: measure/*.node.log

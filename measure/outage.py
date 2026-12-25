@@ -236,7 +236,19 @@ def fill():
             time.sleep(2)
         time.sleep(8)
     assert taken == FILL - 1, f"only {taken} writes published"
+    # PUBLISHED_MIB: publish on until the tenant holds this much, the last writes smaller.
+    target = int(os.environ.get("PUBLISHED_MIB") or "0")
+    held_mib = lambda: int(gauges().get("vellev_tenants_resident_bytes", 0)) >> 20
+    while target and held_mib() < target and tries < 400:
+        tries += 1
+        gap = target - held_mib()
+        status, said = write(count if gap > 50 else max(100, count * gap // 50))
+        if status != 200:
+            print(f"FILL publishing: {status} {said[:200]}", flush=True)
+        time.sleep(8)
     time.sleep(30)
+    assert not target or held_mib() >= target, f"holds {held_mib()} MiB, not {target}"
+    print(f"FILL held after publishing: {held_mib()} MiB", flush=True)
     print(f"FILL published on 4 GiB: {taken + 1} writes of {count} rows; {state()}", flush=True)
     inside("; ".join(f"chmod 555 {b}" for b in blocks))
     remake(int(os.environ.get("BACKLOG_GB") or NODE_MEMORY))
@@ -245,6 +257,7 @@ def fill():
     # TAIL_BODY_MIB: the writes left waiting are smaller, and so there are many.
     tail = os.environ.get("TAIL_BODY_MIB")
     left = max(100, count * int(tail) // BODY_MIB) if tail else count
+    left = int(os.environ.get("TAIL_ROWS") or left)
     unreachable = 0
     while refused < 10 and "running=false" not in state() and taken - before < int(os.environ.get("TAIL_WRITES", "1000000")):
         status, said = write(left)
@@ -259,6 +272,11 @@ def fill():
             time.sleep(3)
     held = gauges()
     print(f"FILL backlog: {taken - before} writes taken with no flush possible, unflushed {held.get('vellev_unflushed_bytes', 0) >> 20}MiB; {state()}", flush=True)
+    # EXPECT_MIB: the backlog this case is about; another one says nothing.
+    expect, got = int(os.environ.get("EXPECT_MIB") or "0"), held.get("vellev_unflushed_bytes", 0) >> 20
+    if expect and abs(got - expect) > max(4, expect // 25):
+        print(f"OUTAGE VOID: {got} MiB waiting, not the {expect} this case is about", flush=True)
+        sys.exit(2)
     subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
     died.set()
     # KEEP_BLOCKED: uploads are still refused as the node is started again.
@@ -369,6 +387,8 @@ def trace(label, life, opened, seen):
               f"flush build {held('vellev_flush_build_bytes')} tenant {held('vellev_tenants_resident_bytes')} MiB"
               f"{'  <- PEAK' if row is top else ''}", flush=True)
 
+last = {}
+
 def restarts(starts=RESTARTS, label="RESTART", more=False):
     """Each start is a life. Nothing warms a tenant the node writes for, so one
     write of 10 rows opens it; no other load."""
@@ -413,6 +433,7 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         took = "never" if opened is None else f"after {opened:.1f}s"
         said = f"killed after {life['ran']:.1f}s" if life["died"] else f"still up after {life['ran']:.1f}s"
         killed_in += life["died"]
+        last.update(peak=peak, opened=opened, died=life["died"])
         now = lots()
         built, done_ = now[0] - seen[0], now[1] - seen[1]
         seen[:] = now
@@ -584,6 +605,68 @@ def copies(order):
             failed.append(f"arm {arm}: {lost} rows missing")
     if failed:
         sys.exit("FAILED: " + "; ".join(failed))
+
+PEAK_MOST = 1843
+
+def first_starts(order):
+    """Copies taken before anything is started on what was left; each gets one
+    first start. P is PRODUCT, M is IMAGE (main). A P copy passes if its write is
+    answered, the node is never killed, no acknowledged row is missing and the
+    sampled anonymous memory stays at or under PEAK_MOST MiB."""
+    global next_first
+    assert TENANTS == 1 and set(order) <= {"P", "M"}, (TENANTS, order)
+    database, results = os.environ["db"], []
+    def sql(said):
+        subprocess.run(["docker", "exec", "pg", "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "postgres", "-c", said],
+                       check=True, capture_output=True)
+    def volumes(said):
+        subprocess.run(["docker", "run", "--rm", "-u", "0", "-v", "data:/data", "-v", "snap:/snap", "--entrypoint", "sh", IMAGE, "-c", said],
+                       check=True, capture_output=True)
+    subprocess.run(["docker", "rm", "-f", CONTAINER], check=True, capture_output=True)
+    volumes("cp -a /data/. /snap/")
+    sql(f"create database snap_db template {database}")
+    at_copy, at_next = list(acked[names[0]]), next_first
+    print(f"COPIED before any start: {sum(c for _, c in at_copy)} rows accepted", flush=True)
+    for n, arm in enumerate(order, 1):
+        subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True)
+        volumes("find /data -mindepth 1 -delete && cp -a /snap/. /data/")
+        sql(f"drop database {database} with (force)")
+        sql(f"create database {database} template snap_db")
+        subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null", shell=True, check=True)
+        acked[names[0]][:] = at_copy
+        next_first = at_next
+        os.environ["image"] = os.environ["PRODUCT"] if arm == "P" else IMAGE
+        remake(int(NODE_GB))
+        label = f"{arm}-FIRST-{n}"
+        # Left running: its rows are counted on it.
+        restarts(1, label)
+        first = dict(last)
+        # Counted on the node as it is; a dead one is given 8 GiB to count on.
+        lost, how = -1, "its own memory"
+        if "running=false" not in state():
+            lost = counted()
+        if lost < 0:
+            subprocess.run(["docker", "update", "--memory=8g", "--memory-swap=8g", CONTAINER], check=True, capture_output=True)
+            subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+            time.sleep(35)
+            lost, how = counted(), "8 GiB of memory"
+        ok = (not first["died"] and first["opened"] is not None and lost == 0
+              and first["peak"] <= PEAK_MOST)
+        print(f"COPY {label}: {'PASS' if ok else 'FAIL'} killed={first['died']} write_answered={first['opened'] is not None} "
+              f"peak={first['peak']}MiB missing={lost} counted_on={how}", flush=True)
+        results.append((arm, ok, lost))
+    for arm, name in (("P", "the fix"), ("M", "main")):
+        mine = [ok for a, ok, _ in results if a == arm]
+        print(f"FIRST {name}: {sum(mine)} of {len(mine)} copies passed", flush=True)
+    if any(lost != 0 for _, _, lost in results) or not all(ok for a, ok, _ in results if a == "P"):
+        sys.exit("FAILED: a copy of the fix did not pass, or rows are missing or uncounted")
+
+if died.is_set() and os.environ.get("FIRST_STARTS"):
+    time.sleep(35)
+    first_starts(os.environ["FIRST_STARTS"])
+    print("COPIES done", flush=True)
+    done.set()
+    sys.exit(2 if crashed else 0)
 
 if died.is_set() and os.environ.get("COPIES"):
     time.sleep(35)
