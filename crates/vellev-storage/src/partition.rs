@@ -6642,11 +6642,13 @@ mod tests {
         });
         writer.commit(replaced.collect()).await.unwrap();
         assert!(writer.merge().await.unwrap().is_some(), "no merge was due");
-        let rows: u64 = writer
-            .partition
-            .read(|state| state.segments().map(|segment| segment.rows).sum());
-        assert_eq!(rows, 0, "the merge gathered rows");
         assert_eq!(writer.merge_builds.over_plan(), 0);
+        // The merged segment, with no rows, and after it the replacements,
+        // which the merge's commit flushed.
+        let rows: Vec<u64> = writer
+            .partition
+            .read(|state| state.segments().map(|segment| segment.rows).collect());
+        assert_eq!(rows, [0, 40]);
     }
 
     /// A commit of rows enough that a segment of them has a clustered index.
