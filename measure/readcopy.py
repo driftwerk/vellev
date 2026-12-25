@@ -3,8 +3,9 @@ backlog when what asks for the tenant first is a read, or warming?
 
 readcopy.py SHAPE NAME=IMAGE...   (SHAPE: large | small writes left waiting)
 
-The state is DW-1052's: much published on 4 GiB, then writes on 2 GiB with no
-segment able to be stored, until the node refuses them; then the node is killed.
+The state: much published on 4 GiB, then writes, still on 4 GiB, with no
+segment able to be stored and the unflushed bound a 2 GiB node has, until the
+node refuses them; then the node is killed. Checked before anything is measured.
 Each image and first request is then run on its own copy of that data and
 database. `write` is the control: the writer's open, which DW-1052 is about.
 The image named first fills the state.
@@ -16,6 +17,8 @@ IMAGES = dict(a.split("=", 1) for a in sys.argv[2:])
 FILLER = next(iter(IMAGES.values()))
 BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
 ROWS_A_WRITE, PUBLISHED_WRITES, STARTS = 15250, 15, 3
+# What a 2 GiB node bounds unflushed rows at: an eighth of its memory.
+BOUND_MIB = 256
 TAIL_ROWS = {"large": ROWS_A_WRITE, "small": 950}[SHAPE]
 
 rng = random.Random(1)
@@ -67,7 +70,7 @@ def gauge(name):
                if l.split("{")[0].split(" ")[0] == name)
 
 
-def create(image, gb, database):
+def create(image, gb, database, *env):
     sh("docker", "rm", "-f", "node", check=False)
     sh("docker", "create", "--name", "node", "--network", "prove", f"--memory={gb}g", f"--memory-swap={gb}g",
        "--cpus=3", "-p", "127.0.0.1:58152:8080", "-p", "127.0.0.1:58153:9464",
@@ -75,7 +78,8 @@ def create(image, gb, database):
        "-e", f"VELLEV_DATABASE_URL=postgres://vellev:vellev@pg:5432/{database}",
        "-e", "VELLEV_STORE=file:///data/store", "-e", "VELLEV_CACHE_DIR=/data/cache",
        "-e", "VELLEV_API_KEYS=dev-key", "-e", "VELLEV_MEMORY_MB=512",
-       "-e", "VELLEV_EMBEDDING_URLS=http://embed:8000", "-e", "VELLEV_METRICS_LISTEN=0.0.0.0:9464", image)
+       "-e", "VELLEV_EMBEDDING_URLS=http://embed:8000", "-e", "VELLEV_METRICS_LISTEN=0.0.0.0:9464",
+       *[a for e in env for a in ("-e", e)], image)
 
 
 def inspect(what):
@@ -177,7 +181,7 @@ def fill():
     print(f"FILL published on 4 GiB: {taken * ROWS_A_WRITE} rows, {files('segment')} segment files", flush=True)
 
     inside("find /data/store -type d -name segment -exec chmod 555 {} +")
-    create(FILLER, 2, "base")
+    create(FILLER, 4, "base", f"VELLEV_UNFLUSHED_MB={BOUND_MIB}")
     sampler = start()
     assert ready(), sh("docker", "logs", "--tail", "40", "node")
     logs_before, refused, waiting = files("log"), 0, 0
@@ -190,9 +194,11 @@ def fill():
             print(f"FILL refused: {status} {said[:200]}", flush=True)
             time.sleep(3)
     unflushed = int(gauge("vellev_unflushed_bytes")) >> 20
-    print(f"FILL backlog ({SHAPE}): {waiting} writes of {TAIL_ROWS} rows left unflushed, {files('log') - logs_before} new logs, "
+    print(f"FILL backlog ({SHAPE}, filled by {next(iter(IMAGES))} on 4 GiB): {waiting} writes of {TAIL_ROWS} rows left unflushed, {files('log') - logs_before} new logs, "
           f"unflushed {unflushed} MiB, peak anon {sampler.stop()} MiB, killed while filling {not running()}", flush=True)
-    assert waiting and running(), "the state was not made"
+    assert running() and not killed_for_memory(), "STATE NOT MADE: the filling node was killed"
+    assert waiting and unflushed >= BOUND_MIB * 9 // 10, f"STATE NOT MADE: {waiting} writes left, {unflushed} of {BOUND_MIB} MiB unflushed"
+    print(f"STATE OK: {unflushed} MiB unflushed against a bound of {BOUND_MIB} MiB", flush=True)
     # The list a node keeps as it goes is written by its sweep.
     print("FILL warm list:", inside("cat /data/cache/warm-tenants.json 2>/dev/null || echo none").strip(), flush=True)
     sh("docker", "kill", "node")

@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shape: [large, small]
+        shape: [large]
         run: [1, 2]
     name: ${{ matrix.shape }} waiting writes, run ${{ matrix.run }}
     steps:
@@ -63,7 +63,7 @@ jobs:
         run: |
           set -o pipefail
           python3 -u measure/readcopy.py ${{ matrix.shape }} pr347=vellev:pr347 main=vellev:main | tee "${{ matrix.shape }}-${{ matrix.run }}.out"
-          { echo '```'; grep -E '^(FILL|RESULT)' "${{ matrix.shape }}-${{ matrix.run }}.out" | awk '!seen[$0]++'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; grep -E '^(FILL|STATE|RESULT)' "${{ matrix.shape }}-${{ matrix.run }}.out" | awk '!seen[$0]++'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
