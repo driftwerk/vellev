@@ -191,6 +191,21 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Tenant `name`, written, flushed and given up: it has a checkpoint and
+    /// nothing to replay.
+    async fn checkpointed(&self, name: &str) {
+        let node = self.node_with(|settings| settings.flush_rows = 10);
+        let held = create(&node, name).await;
+        held.write(vec![notes()]).await.unwrap();
+        written(&held, 0..20).await;
+        until("it was never flushed", || held.read(State::unflushed) == 0).await;
+        node.shutdown().await;
+        self.store.reads.lock().unwrap().clear();
+        self.store.puts.lock().unwrap().clear();
+    }
+}
+
 fn id(name: &str) -> TenantId {
     TenantId::new(name).unwrap()
 }
@@ -353,7 +368,10 @@ async fn at_most_four_small_opens_run_and_each_is_counted() {
     let node = shared.node();
     let healthy = create(&node, "healthy").await;
     healthy.write(vec![notes()]).await.unwrap();
-    shared.store.set(|gate| gate.gets.extend(&names[..4]));
+    // Each log is read once to size the backlog, and again to replay it.
+    shared
+        .store
+        .set(|gate| gate.reads_again.extend(&names[..4]));
     let mut opens: Vec<_> = names[..4].iter().map(|name| opening(&node, name)).collect();
     a_while().await;
     let fifth = opening(&node, names[4]);
@@ -367,13 +385,77 @@ async fn at_most_four_small_opens_run_and_each_is_counted() {
         "the opens' room was taken"
     );
     shared.store.set(|gate| {
-        gate.gets.clear();
+        gate.reads_again.clear();
         gate.puts.clear();
     });
     opens.push(fifth);
     for open in opens {
         opened(open).await;
     }
+}
+
+/// A tenant with nothing to replay waits for no other tenant's open.
+#[tokio::test]
+async fn a_checkpointed_tenant_passes_four_small_opens() {
+    let shared = Shared::new();
+    let names = ["little-1", "little-2", "little-3", "little-4"];
+    for name in names {
+        shared.backlog(name, &[10]).await;
+    }
+    shared.checkpointed("sealed").await;
+    let node = shared.node();
+    shared.store.set(|gate| gate.reads_again.extend(names));
+    let opens = names.map(|name| opening(&node, name));
+    a_while().await;
+    let sealed = opening(&node, "sealed");
+    tokio::time::timeout(Duration::from_secs(10), sealed)
+        .await
+        .expect("held up by the small opens")
+        .unwrap()
+        .unwrap();
+    shared.store.set(|gate| gate.reads_again.clear());
+    for open in opens {
+        opened(open).await;
+    }
+}
+
+/// What sizing a backlog holds is counted under the bound.
+#[tokio::test]
+async fn backlogs_being_sized_are_counted_against_the_bound() {
+    let shared = Shared::new();
+    let names = ["little-1", "little-2", "little-3", "little-4"];
+    for name in names {
+        shared.backlog(name, &[10]).await;
+    }
+    let node = shared.node();
+    let healthy = create(&node, "healthy").await;
+    healthy.write(vec![notes()]).await.unwrap();
+    shared.store.set(|gate| gate.gets.extend(names));
+    let opens = names.map(|name| opening(&node, name));
+    a_while().await;
+    shared.store.set(|gate| gate.puts.push("healthy"));
+    assert!(offered(&healthy, 0, 2).await);
+    assert!(!offered(&healthy, 1_000, 2).await);
+    shared.store.set(|gate| {
+        gate.gets.clear();
+        gate.puts.clear();
+    });
+    for open in opens {
+        opened(open).await;
+    }
+}
+
+#[tokio::test]
+async fn a_sizing_that_gets_no_further_is_given_up() {
+    let shared = Shared::new();
+    shared.backlog("one", &[40; 5]).await;
+    let node = shared.node_with(|settings| {
+        settings.unflushed_bytes = Some(BOUND);
+        settings.open_stall = Some(Duration::from_secs(2));
+    });
+    shared.store.set(|gate| gate.gets.push("one"));
+    let first = within("the hung sizing", opening(&node, "one")).await;
+    assert!(matches!(first.unwrap(), Err(NodeError::OpenStalled(_))));
 }
 
 /// Room for the open under way is counted at what it holds, when one log
