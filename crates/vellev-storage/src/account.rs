@@ -636,6 +636,14 @@ pub struct Accounted<F> {
     account: Option<Arc<Account>>,
 }
 
+impl<F> Accounted<F> {
+    /// The account, for whoever has yet to publish what the load made: the
+    /// load is counted for as long as this is held.
+    pub fn account(&self) -> Option<Arc<Account>> {
+        self.account.clone()
+    }
+}
+
 impl<F: Future> Future for Accounted<F> {
     type Output = F::Output;
 
@@ -651,6 +659,13 @@ impl<F> Drop for Accounted<F> {
         // SAFETY: dropped once, here, and not used after.
         unsafe { ManuallyDrop::drop(&mut self.future) }
     }
+}
+
+/// The net of the account this thread works for. None where it works for
+/// none, or where the process's allocator books nothing to it.
+pub(crate) fn net() -> Option<isize> {
+    let held = current()?.held();
+    (held > 0).then_some(held)
 }
 
 /// What each account starts at, for what is made where it is not booked.
