@@ -1187,7 +1187,10 @@ impl Inner {
             tiers => Retention::Tiers(tiers.to_vec()),
         };
         let pruning = backups.prune(&owner, retention, &*claim);
-        let pruned = claim.during(async { Ok(pruning.await?) }).await;
+        let pruned = match self.database_sound().await {
+            Ok(()) => claim.during(async { Ok(pruning.await?) }).await,
+            Err(refused) => Err(refused),
+        };
         if pruned.is_err() {
             self.backup_stats.failed(BackupStage::Prune);
         }
@@ -1395,6 +1398,9 @@ impl Blobs for Within {
     fn creates_at_most(&self) -> Option<usize> {
         self.inner.creates_at_most()
     }
+    fn lists_from_in_key_order(&self) -> bool {
+        self.inner.lists_from_in_key_order()
+    }
     fn lands_within(&self) -> Duration {
         self.inner.lands_within()
     }
@@ -1514,6 +1520,9 @@ impl Blobs for Deleting {
     }
     fn creates_at_most(&self) -> Option<usize> {
         self.inner.creates_at_most()
+    }
+    fn lists_from_in_key_order(&self) -> bool {
+        self.inner.lists_from_in_key_order()
     }
     fn lands_within(&self) -> Duration {
         self.inner.lands_within()
@@ -2069,6 +2078,9 @@ async fn finished<T: Send + 'static>(
         .await
         .map_err(|error| StorageError::Background(error.to_string()))?
 }
+
+#[cfg(test)]
+mod listing_order_tests;
 
 #[cfg(test)]
 mod tests {

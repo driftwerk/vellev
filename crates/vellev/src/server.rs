@@ -18,6 +18,7 @@ use futures::FutureExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::openapi::OpenApi;
 use utoipa::{Modify, OpenApi as _};
@@ -26,7 +27,7 @@ use utoipa_axum::routes;
 use uuid::Uuid;
 use vellev_api::{Bounded, Code, Missing};
 use vellev_core::{Collection, EmbeddingProvider, NodeId, TenantId};
-use vellev_node::{Node, NodeError};
+use vellev_node::{End, Marked, Node, NodeError, MARKED_EVERY};
 use vellev_storage::coordinator::MAX_RESTORE_WINDOW;
 use vellev_storage::{DEFAULT_CANDIDATES, DEFAULT_OVERSAMPLE, DELETED_AT_MOST};
 
@@ -112,6 +113,10 @@ impl Reading {
 #[derive(Clone)]
 pub struct App {
     node: Arc<OnceLock<Arc<Node>>>,
+    /// The node made and not yet served from: see [`Self::waiting`].
+    waiting: Arc<OnceLock<Arc<Node>>>,
+    /// Told once the node is served from.
+    serving: Arc<watch::Sender<bool>>,
     /// Set once the node has been told to stop: it reports not ready, and
     /// asks callers to close each connection after its answer, for as long
     /// as it serves before it closes its port.
@@ -184,6 +189,8 @@ impl App {
         let reading = Turns::new(limits.reads);
         let memory = Sources::default();
         Self {
+            waiting: memory.waiting.clone(),
+            serving: Arc::default(),
             metrics: Arc::new(Metrics::new(node.clone(), reading.clone(), memory.clone())),
             memory,
             node,
@@ -336,14 +343,36 @@ impl App {
             node.shipping_up();
             node.log_plan_up();
             node.purging();
+            node.marking();
         }
+    }
+
+    /// Note the node that is to be served from once its database is found
+    /// sound, so that what it measures and why it waits can be said.
+    pub fn waiting(&self, node: Arc<Node>) {
+        let _ = self.waiting.set(node);
     }
 
     /// Serve from `node` from now on, leaving what a node does of its own
     /// accord to whoever asks it to. Returns whether it is the node served
     /// from: only the first given is kept.
     pub fn serve_from(&self, node: Arc<Node>) -> bool {
-        self.node.set(node).is_ok()
+        let _ = self.waiting.set(node.clone());
+        let first = self.node.set(node).is_ok();
+        if first {
+            self.serving.send_replace(true);
+        }
+        first
+    }
+
+    /// Resolves once the node served from says the process must end.
+    async fn must_end(&self) -> (Arc<Node>, End) {
+        let mut serving = self.serving.subscribe();
+        let _ = serving.wait_for(|serving| *serving).await;
+        match self.started() {
+            Some(node) => (node.clone(), node.ended().await),
+            None => std::future::pending().await,
+        }
     }
 
     /// Report not ready from now on: the node is about to stop.
@@ -362,8 +391,16 @@ impl App {
     }
 
     pub(crate) fn node(&self) -> Result<&Arc<Node>, ApiError> {
-        self.started()
-            .ok_or_else(|| ApiError::unavailable("the node is still starting"))
+        self.started().ok_or_else(|| {
+            let behind = self
+                .waiting
+                .get()
+                .is_some_and(|node| node.database_behind());
+            match behind {
+                true => ApiError::from(NodeError::DatabaseBehind),
+                false => ApiError::unavailable("the node is still starting"),
+            }
+        })
     }
 
     /// The most a caller may ask of the node, as it is published and as
@@ -1210,6 +1247,20 @@ impl Stopping {
     }
 }
 
+/// Serve `app` from `node` once a round finds its database sound, asking
+/// again every [`MARKED_EVERY`] until one does (DW-997).
+pub async fn start_once_sound(app: &App, node: Arc<Node>) {
+    app.waiting(node.clone());
+    loop {
+        match node.mark_round().await {
+            Marked::Sound => break,
+            found => tracing::warn!(?found, "not ready yet: the coordinator's database"),
+        }
+        tokio::time::sleep(MARKED_EVERY).await;
+    }
+    app.start(node);
+}
+
 /// Serve until `stop` resolves with how to stop, then hand over:
 /// 1. report not ready, and serve on for [`Stopping::delay`];
 /// 2. refuse every new request to the API, have `settled` end and the
@@ -1220,6 +1271,13 @@ impl Stopping {
 ///    while this still answers;
 /// 4. close the port, and wait for the connections to end for at most
 ///    [`Stopping::drain`], past which they are left.
+///
+/// A round of the database's mark is begun as the node is told to stop, and
+/// another run once it has given up its tenants.
+///
+/// A node that must end (see [`Node::ended`]) is left where it is, with no
+/// drain and no handover, but for releasing its leases if its database was
+/// renewed: whoever serves it then exits.
 ///
 /// Once `hurry` resolves, what is open is cut and waited for, for at most
 /// [`Stopping::drain`], and every other wait is skipped; giving up the
@@ -1244,7 +1302,20 @@ pub async fn serve(
             let stopping = stop.await;
             tracing::info!(delay = ?stopping.delay, "stopping: not ready, still serving");
             app.stopping();
+            // On a task of its own, so that a round under way is not given
+            // up with a put unanswered.
+            let round = app
+                .started()
+                .cloned()
+                .map(|node| Aborting(tokio::spawn(async move { node.mark_round().await })));
             unless(hurried.clone(), tokio::time::sleep(stopping.delay)).await;
+            if let Some(round) = round {
+                unless(hurried.clone(), round).await;
+            }
+            if app.started().is_some_and(|node| node.ending().is_some()) {
+                // Taken up by what waits on the node to end.
+                std::future::pending::<()>().await;
+            }
             app.admission.drain();
             settled.await;
             if let Some(node) = app.started() {
@@ -1266,12 +1337,23 @@ pub async fn serve(
     ));
     tokio::pin!(drained);
     let ended = tokio::select! {
+        biased;
+        (node, end) = app.must_end() => {
+            tracing::error!(?end, "the process must end: no drain, no handover");
+            node.release_to_end(end).await;
+            return Ok(());
+        }
         served = &mut server => Err(served),
         drain = &mut drained => Ok(drain),
     };
     settled.await;
     if let Some(node) = app.started() {
         node.shutdown().await;
+        // What was committed since the last round, so that a restore to any
+        // earlier point is noticed. A failure only warns.
+        if let Marked::Unread(why) = node.mark_round().await {
+            tracing::warn!(why, "the database was not marked as the node stopped");
+        }
     }
     match ended {
         Err(served) => served_by(served),

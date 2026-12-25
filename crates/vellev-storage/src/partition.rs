@@ -2951,7 +2951,7 @@ impl Writer {
     pub fn creates(&self, mutations: &[Mutation]) -> Vec<vellev_core::Collection> {
         self.partition.read(|state| {
             let mut draft = Draft::new(state, self.writes());
-            let _ = draft.batch(mutations.to_vec());
+            let _ = draft.batch(mutations);
             let (ops, _) = draft.finish();
             ops.into_iter()
                 .filter_map(|op| match op {
@@ -3087,8 +3087,8 @@ impl Writer {
                         .iter()
                         .zip(decided)
                         .map(|(batch, decided)| match decided {
-                            false => draft.batch(batch.mutations.clone()),
-                            true => draft.batch(Vec::new()),
+                            false => draft.batch(&batch.mutations),
+                            true => draft.batch(&[]),
                         })
                         .collect();
                     (state.at(), outcomes, draft.finish())
@@ -3160,6 +3160,9 @@ impl Writer {
                 })
             })
             .collect();
+        // Nothing after this reads them: not held while the log is encoded
+        // and applied, which each take a copy of their own.
+        drop(batches);
         let position = if ops.is_empty() && answered.is_empty() {
             position
         } else {
@@ -6061,7 +6064,11 @@ impl Writer {
             .chain(cap)
             .fold(position, std::cmp::min);
         let mut cursor = head;
-        let mut checkpoints: Vec<(String, Manifest)> = Vec::new();
+        // What is kept of the checkpoints walked: the files they list, and
+        // the oldest one's key and position. Not the checkpoints, each of
+        // which holds every answer remembered when it was made (DW-1052).
+        let mut kept: HashSet<String> = HashSet::new();
+        let mut oldest: Option<(String, LogPosition)> = None;
         // Whether the walk has passed the checkpoint a clean recorded it
         // deleted below: past it, and only there, a checkpoint missing is a
         // clean's work.
@@ -6075,39 +6082,34 @@ impl Writer {
                         missing = key,
                         "a clean's walk ends where an earlier clean deleted"
                     );
-                    break checkpoints.pop();
+                    break oldest;
                 }
                 fetched => fetched?,
             };
             cursor = match decode_head(&key, &frame)? {
                 Head::Log(log) => log.prev,
                 Head::Manifest(manifest) if manifest.position <= floor => {
-                    break Some((key, manifest))
+                    kept.extend(listed_by(&manifest).map(str::to_string));
+                    break Some((key, manifest.position));
                 }
                 Head::Manifest(manifest) => {
                     passed |= recorded
                         .as_ref()
                         .is_some_and(|recorded| recorded.base.0 == key);
-                    let prev = manifest.prev.clone();
-                    checkpoints.push((key, manifest));
-                    prev
+                    kept.extend(listed_by(&manifest).map(str::to_string));
+                    oldest = Some((key, manifest.position));
+                    manifest.prev
                 }
             };
         };
         let Some((base_key, base)) = base else {
             return Ok(Unneeded::default());
         };
-        let kept: HashSet<&str> = checkpoints
-            .iter()
-            .map(|(_, manifest)| manifest)
-            .chain([&base])
-            .flat_map(listed_by)
-            .collect();
         let merging = self.keeping.lock().expect("keeping lock").clone();
         let orphans = files
             .iter()
             .filter(|(file, at)| {
-                *at < base.position
+                *at < base
                     && file.modified < cutoff
                     && !kept.contains(file.key.as_str())
                     && !merging.contains(&file.key)
@@ -6119,7 +6121,7 @@ impl Writer {
             orphans,
             below: Some(Below {
                 base: ManifestRef(base_key),
-                position: base.position,
+                position: base,
                 recorded,
                 passed,
             }),

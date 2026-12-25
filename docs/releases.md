@@ -24,6 +24,14 @@ from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+A node notices that the coordinator's database was restored to an earlier
+time, or lost commits, and serves nothing from it until `vellev coordinator
+renew-era` is run (DW-997). A restore to about the last 10 seconds before it
+is not noticed, and longer if the node's marks could not be put meanwhile.
+Migration `0014_database_mark.sql` adds a column. A node now needs the store
+to answer a listing before it starts. See `docs/runbook.md` and
+`docs/compatibility.md`.
+
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
 
@@ -826,6 +834,9 @@ whole (write beside it and rename), so that none is read half-written.
 - A request Weaviate turns away with 429 or 408, or whose answer is cut
   short, is asked again, as a failure of the server was, and for
   `--patience-secs` (600) rather than five times.
+- A request the node turns away (429) is asked again, waiting as long as
+  it says, for `--stall-secs` (900) before the run stops. `import
+  finalise` takes the same. Either says each minute that it is waiting.
 - `--per-second` holds after a stall too, where the time lost used to be
   made up in a burst, and covers the objects a catch-up fetches one at a
   time. A rate that is not a number is refused.
@@ -884,6 +895,13 @@ Breaking:
 
 New:
 
+- `Options::turned_away_for`, `Client::patient` and `Tenant::patient`:
+  how long a request turned away (`limited`, 429) goes on being asked.
+  Zero unless set: a bulk writer should set minutes. `vellev import
+  weaviate` does, 15 minutes for each request (`--stall-secs`). The wait
+  ends early for a write a node cannot embed, or is told its tenant is not
+  served.
+- `Client::times_waited()`.
 - `Client::strong` and `Tenant::strong`: reads with
   `x-vellev-consistency: strong`.
 - `Client::limits()`: `Ok(None)` from a node of 0.1, which has no such

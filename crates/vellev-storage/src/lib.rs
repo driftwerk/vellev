@@ -28,6 +28,7 @@ pub mod link;
 mod merge_builds;
 mod mutation;
 mod partition;
+mod piecewise;
 pub mod prefix;
 mod published;
 pub mod restore_shipped;
