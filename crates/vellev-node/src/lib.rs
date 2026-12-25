@@ -4795,6 +4795,7 @@ impl Inner {
                 .loading_into(self.loads.clone())
                 .writing_format(self.writes_format.clone())
                 .counting_lots_off(self.replays_without_lots.clone())
+                .opening_until(self.renewals_stopped.clone())
                 .merging_with(Merging {
                     flush_rows: *flush_rows,
                     build_at_most: self.settings.build_at_most(),
@@ -4844,7 +4845,7 @@ impl Inner {
                 self.writers_opened.fetch_add(1, Ordering::Relaxed);
                 Arc::new(writer)
             }
-            Ok(_) if self.opened().stopped => {
+            _ if self.opened().stopped => {
                 self.release(&lease, !hold.lease_was_lost()).await;
                 return Err(NodeError::Stopped);
             }

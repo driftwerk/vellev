@@ -1909,6 +1909,8 @@ pub struct Writer {
     clock: Arc<dyn Clock>,
     /// See [`Self::counting_lots_off`].
     lots_off: Arc<AtomicU64>,
+    /// See [`Self::opening_until`].
+    stopped: Arc<AtomicBool>,
     /// Held by whatever is deciding or making a commit, one at a time.
     writing: Mutex<()>,
     /// Set for good once an attempt fails or is given up part way.
@@ -2617,6 +2619,7 @@ impl Writer {
             }
             // The last of the logs are left for the flush that commits.
             if !lots_off && applied < total && partition.read(State::unflushed_bytes) >= lot_bytes {
+                self.open_wanted()?;
                 attempts.note().await;
                 built |= self.lot(committed.log_position, &mut lots).await?;
                 account::holding(partition.read(State::unflushed_bytes));
@@ -2718,6 +2721,7 @@ impl Writer {
             transfers: Transfers::default(),
             clock: Arc::new(SystemClock),
             lots_off: Default::default(),
+            stopped: Default::default(),
             writing: Mutex::new(()),
             closed: AtomicBool::new(false),
             building: Arc::new(Mutex::new(())),
@@ -2827,6 +2831,22 @@ impl Writer {
     /// before anything reads the count.
     pub fn counting_lots_off(self, lots_off: Arc<AtomicU64>) -> Self {
         Self { lots_off, ..self }
+    }
+
+    /// Once `stopped` is set, an open in lots builds no further lot and
+    /// commits none: its node has shut down, and writes no checkpoint. A
+    /// commit already on its way as it is set may still be made, as one of a
+    /// flush may (DW-1052).
+    pub fn opening_until(self, stopped: Arc<AtomicBool>) -> Self {
+        Self { stopped, ..self }
+    }
+
+    /// Whether an open in lots may go on to write.
+    fn open_wanted(&self) -> Result<()> {
+        match self.stopped.load(Ordering::SeqCst) {
+            true => Err(StorageError::Closed),
+            false => Ok(()),
+        }
     }
 
     /// Count in `loads` what this writer holds as it loads again, as it is
@@ -3462,6 +3482,11 @@ impl Writer {
             .partition
             .read(|state| state.flushed_manifest(position, &snapshot, segment.as_ref()))?;
         let frame = self.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
+        // Asked after the last upload, which may have taken long, and before
+        // the files are kept: refused, they go.
+        if earlier.is_some() {
+            self.open_wanted()?;
+        }
         staged.keep();
         if let Some(earlier) = earlier {
             earlier.keep();
