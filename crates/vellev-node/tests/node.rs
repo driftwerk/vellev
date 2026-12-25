@@ -2129,9 +2129,9 @@ async fn acquire_gated(
 }
 
 /// Review of 31452e7, M1: a node that has shut down renews no lease. An
-/// opening held in `Writer::open`, its lease acquired, is not waited for by
-/// shutdown, and once shutdown returns its lease is renewed no more: it runs
-/// out at its TTL.
+/// opening held in its reads of the store, its lease acquired, is not waited
+/// for by shutdown, and once shutdown returns its lease is renewed no more: it
+/// runs out at its TTL.
 #[tokio::test(start_paused = true)]
 async fn a_stuck_opening_s_lease_is_renewed_no_more_once_shutdown_returns() {
     let cluster = Cluster::new();
@@ -2148,9 +2148,11 @@ async fn a_stuck_opening_s_lease_is_renewed_no_more_once_shutdown_returns() {
     let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
     let node = node_over_budget(&cluster, &coordinator, |settings| {
         settings.memory = None;
+        // Whoever asked waits on: the opening is seen to go on by its caller.
+        settings.open_answer_within = Duration::from_secs(24 * 60 * 60);
     });
     let opening = acquire_gated(&coordinator, &node, stuck).await;
-    // Its reads take a day: it holds its lease in Writer::open.
+    // Its reads take a day: it holds its lease, sizing what it has to replay.
     *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(24 * 60 * 60));
     coordinator.acquire_gate.add_permits(1);
     until("the opening's lease", || {
