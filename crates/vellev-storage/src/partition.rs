@@ -3,7 +3,7 @@
 //! purpose: each costs an atomic or an uncontended lock, and the node's
 //! tests, in another crate, need them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -79,16 +79,23 @@ const CLEANING_AT_ONCE: usize = 16;
 /// from a store that answers as stores do, and no longer than anything
 /// that waits for it can well wait.
 const CLEANING_WITHIN: Duration = Duration::from_secs(60);
-/// How many commits a clean's walk has listed at once, at the most.
-const WALKED_AHEAD: u64 = 4_096;
-/// How many bytes of logs a clean reads at once, reckoned by the largest it
-/// has read. It reads one until it has read one, and a checkpoint alone:
-/// each holds every answer remembered when it was made (DW-1052).
-const WALKED_LOGS_AT_ONCE_BYTES: usize = 4 << 20;
+/// How many files a clean's walk reads ahead in one window, at the most.
+const WALKED_AHEAD: usize = 4_096;
+/// How many bytes of logs a clean reads at once, by their listed sizes: a
+/// larger one is read alone, as is a checkpoint, which holds every answer
+/// remembered when it was made (DW-1052).
+const WALKED_AT_ONCE_BYTES: u64 = 4 << 20;
 /// The most that all the writers of a process keep of their chains from one
 /// clean to the next, between them, as reckoned here: the node's memory
 /// budget does not count it.
 const WALKED_KEPT_AT_MOST: usize = 16 << 20;
+/// The most the one writer with the turn keeps besides, as reckoned here.
+const WALKED_TURN_AT_MOST: usize = 64 << 20;
+/// The turn ends once its holder has not called for this long, and a writer
+/// waiting for it leaves the queue once it has not asked for as long.
+const WALK_TURN_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
+/// The turn ends this long after it began, if another writer waits for it.
+const WALK_TURN_AT_MOST: Duration = Duration::from_secs(6 * 60 * 60);
 /// What a kept link is reckoned at beside the names of the files it says.
 const WALKED_LINK_BYTES: usize = 256;
 /// What a listed file's name is reckoned at beside its own length.
@@ -477,12 +484,61 @@ impl std::fmt::Debug for Link {
 }
 
 /// Room for what writers keep of their chains from one clean to the next:
-/// one limit for all that share it, as every writer of a process does.
+/// one limit for all that share it, as every writer of a process does, and
+/// one turn, whose holder keeps what there is no room for.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct WalkRoom {
     most: usize,
     taken: AtomicUsize,
+    turn_most: usize,
+    turns: std::sync::Mutex<Turns>,
+}
+
+/// Who has the turn, and who waits for it, first come first.
+#[derive(Debug, Default)]
+struct Turns {
+    holder: Option<TurnHeld>,
+    /// Each with when it last asked.
+    waiting: VecDeque<(u64, Instant)>,
+}
+
+#[derive(Debug)]
+struct TurnHeld {
+    writer: u64,
+    tenant: String,
+    /// What the holder keeps between calls. A call takes it out and puts it
+    /// back, and it is emptied here only between calls.
+    slot: Arc<std::sync::Mutex<Links>>,
+    /// Whether a call of the holder's is under way.
+    calling: bool,
+    since: Instant,
+    called: Instant,
+    /// How many links its walk had read at the end of its last call.
+    read: usize,
+}
+
+impl Turns {
+    fn purge(&mut self) {
+        self.waiting
+            .retain(|(_, asked)| asked.elapsed() < WALK_TURN_IDLE);
+    }
+
+    /// End the turn, saying why if the walk it was for has not finished.
+    fn end(&mut self, why: Option<&str>) {
+        let Some(held) = self.holder.take() else {
+            return;
+        };
+        *lock(&held.slot) = Links::default();
+        if let Some(why) = why {
+            tracing::warn!(
+                tenant = %held.tenant,
+                links_read = held.read,
+                why,
+                "a clean's long walk lost its turn before it ended: nothing was deleted"
+            );
+        }
+    }
 }
 
 impl WalkRoom {
@@ -490,6 +546,8 @@ impl WalkRoom {
         Arc::new(Self {
             most,
             taken: AtomicUsize::new(0),
+            turn_most: WALKED_TURN_AT_MOST,
+            turns: std::sync::Mutex::default(),
         })
     }
 
@@ -513,12 +571,116 @@ impl WalkRoom {
     fn give(&self, bytes: usize) {
         self.taken.fetch_sub(bytes, Ordering::SeqCst);
     }
+
+    /// As a call begins: what `writer` keeps under the turn, if it has it.
+    fn enter(&self, writer: u64) -> Option<Links> {
+        let mut turns = lock(&self.turns);
+        turns.purge();
+        let others = !turns.waiting.is_empty();
+        let held = turns.holder.as_mut().filter(|held| held.writer == writer)?;
+        if others && held.since.elapsed() >= WALK_TURN_AT_MOST {
+            turns.end(Some("it had had it for 6 h and another waits"));
+            return None;
+        }
+        held.calling = true;
+        held.called = Instant::now();
+        Some(std::mem::take(&mut *lock(&held.slot)))
+    }
+
+    /// For `writer`, refused room part way through a call: whether the turn
+    /// is its own now. If not, it waits in the queue.
+    fn ask(&self, writer: u64, tenant: &str, slot: &Arc<std::sync::Mutex<Links>>) -> bool {
+        let mut turns = lock(&self.turns);
+        turns.purge();
+        let lapsed = turns.holder.as_ref().and_then(|held| {
+            if held.writer == writer || held.calling {
+                None
+            } else if held.called.elapsed() >= WALK_TURN_IDLE {
+                Some("it did not call for 2 h")
+            } else if held.since.elapsed() >= WALK_TURN_AT_MOST {
+                Some("it had had it for 6 h and another waits")
+            } else {
+                None
+            }
+        });
+        if lapsed.is_some() {
+            turns.end(lapsed);
+        }
+        if let Some(held) = &turns.holder {
+            if held.writer == writer {
+                return true;
+            }
+        }
+        let first = turns
+            .waiting
+            .front()
+            .is_none_or(|(next, _)| *next == writer);
+        if turns.holder.is_none() && first {
+            turns.waiting.retain(|(waiting, _)| *waiting != writer);
+            turns.holder = Some(TurnHeld {
+                writer,
+                tenant: tenant.to_string(),
+                slot: slot.clone(),
+                calling: true,
+                since: Instant::now(),
+                called: Instant::now(),
+                read: 0,
+            });
+            return true;
+        }
+        match turns.waiting.iter_mut().find(|(next, _)| *next == writer) {
+            Some((_, asked)) => *asked = Instant::now(),
+            None => turns.waiting.push_back((writer, Instant::now())),
+        }
+        false
+    }
+
+    /// As a call of the holder's ends, however it does.
+    fn leave(&self, writer: u64, links: Links, read: usize) {
+        let mut turns = lock(&self.turns);
+        if let Some(held) = turns.holder.as_mut().filter(|held| held.writer == writer) {
+            *lock(&held.slot) = links;
+            held.calling = false;
+            held.called = Instant::now();
+            held.read = read;
+        }
+    }
+
+    /// End `writer`'s turn, if it has it.
+    fn end(&self, writer: u64, read: usize, why: Option<&str>) {
+        let mut turns = lock(&self.turns);
+        if let Some(held) = turns.holder.as_mut().filter(|held| held.writer == writer) {
+            held.read = read;
+            turns.end(why);
+        }
+    }
+
+    fn holds(&self, writer: u64) -> bool {
+        let turns = lock(&self.turns);
+        turns
+            .holder
+            .as_ref()
+            .is_some_and(|held| held.writer == writer)
+    }
+
+    /// `writer` is gone.
+    fn quit(&self, writer: u64) {
+        let mut turns = lock(&self.turns);
+        turns.waiting.retain(|(waiting, _)| *waiting != writer);
+        if turns
+            .holder
+            .as_ref()
+            .is_some_and(|held| held.writer == writer)
+        {
+            turns.end(Some("its writer was closed"));
+        }
+    }
 }
 
 /// Links of a chain, and the files its checkpoints list.
 #[derive(Default)]
 struct Links {
-    links: HashMap<String, Link>,
+    links: BTreeMap<String, Link>,
     /// Each file a checkpoint read lists, once, with the position of the
     /// newest that lists it: a clean that deletes below a position keeps the
     /// files listed at or above it.
@@ -592,7 +754,6 @@ impl Links {
             }
             keep
         });
-        self.links.shrink_to_fit();
         self.names.shrink_to_fit();
     }
 
@@ -626,22 +787,32 @@ impl Links {
 /// call to the next so that a walk longer than one call is given ends
 /// after several.
 struct Walked {
+    /// This writer's name in the queue for the turn.
+    id: u64,
     kept: Links,
     /// What `kept` takes its room from, and gives it back to.
     room: Arc<WalkRoom>,
     /// How much of the room it has taken.
     held: usize,
-    /// The size of the largest log read.
-    largest_log: usize,
+    /// Where the turn keeps this writer's links between calls.
+    slot: Arc<std::sync::Mutex<Links>>,
+    /// How many links have been read since a walk last ended.
+    read: usize,
+    /// How many this call has read and kept for the next.
+    added: usize,
 }
 
 impl Walked {
     fn within(room: Arc<WalkRoom>) -> Self {
+        static WRITERS: AtomicU64 = AtomicU64::new(0);
         Self {
+            id: WRITERS.fetch_add(1, Ordering::Relaxed),
             kept: Links::default(),
             room,
             held: 0,
-            largest_log: 0,
+            slot: Arc::default(),
+            read: 0,
+            added: 0,
         }
     }
 
@@ -670,6 +841,7 @@ impl Default for Walked {
 impl Drop for Walked {
     fn drop(&mut self) {
         self.room.give(self.held);
+        self.room.quit(self.id);
     }
 }
 
@@ -677,6 +849,7 @@ impl std::fmt::Debug for Walked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Walked")
             .field("kept", &self.kept)
+            .field("read", &self.read)
             .finish_non_exhaustive()
     }
 }
@@ -695,31 +868,71 @@ enum Step {
     Checkpoint(Option<String>, LogPosition),
 }
 
-/// One call's walk: what is kept, and what it has read that there is no
-/// room to keep, which goes with the call.
+/// One call's walk. A link is in one of three places: kept by the writer in
+/// the room; kept under the turn, by the writer that has it; or else held
+/// for this call alone, and let go once walked.
 struct Walk<'a> {
     walked: &'a mut Walked,
-    over: Links,
+    tenant: &'a str,
+    turn: Option<Links>,
+    passing: Links,
+    /// Whether this call has asked for the turn, and said it is full.
+    asked: bool,
+    said_full: bool,
+}
+
+impl Drop for Walk<'_> {
+    fn drop(&mut self) {
+        if let Some(links) = self.turn.take() {
+            self.walked
+                .room
+                .leave(self.walked.id, links, self.walked.read);
+        }
+    }
 }
 
 impl Walk<'_> {
+    fn all(&self) -> impl Iterator<Item = &Links> {
+        [
+            Some(&self.walked.kept),
+            self.turn.as_ref(),
+            Some(&self.passing),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     fn contains(&self, key: &str) -> bool {
-        self.walked.kept.links.contains_key(key) || self.over.links.contains_key(key)
+        self.all().any(|links| links.links.contains_key(key))
+    }
+
+    /// Whether the link under `key` stays once this call ends.
+    fn keeps(&self, key: &str) -> bool {
+        self.walked.kept.links.contains_key(key)
+            || self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.links.contains_key(key))
     }
 
     fn step(&self, key: &str) -> Option<Step> {
-        let kept = self.walked.kept.links.get(key);
-        Some(match kept.or_else(|| self.over.links.get(key))? {
+        let link = self.all().find_map(|links| links.links.get(key))?;
+        Some(match link {
             Link::Logs { to, .. } => Step::Logs(to.clone()),
             Link::Checkpoint { prev, position } => Step::Checkpoint(prev.clone(), *position),
         })
     }
 
-    /// Take in what the file under `key`, of `size` bytes, says.
-    fn keep(&mut self, key: String, head: HeadRead, size: usize) {
+    /// The walk has gone by `key`: let it go if nothing keeps it. The files
+    /// it listed stay named.
+    fn walked_past(&mut self, key: &str) {
+        self.passing.remove(key);
+    }
+
+    /// Take in what the file under `key` says.
+    fn keep(&mut self, key: String, head: HeadRead) {
         let (link, listed) = match head {
             HeadRead::Log(to) => {
-                self.walked.largest_log = self.walked.largest_log.max(size);
                 let passed = Vec::new();
                 (Link::Logs { to, passed }, Vec::new())
             }
@@ -727,49 +940,65 @@ impl Walk<'_> {
                 (Link::Checkpoint { prev, position }, listed)
             }
         };
+        self.walked.read += 1;
         let cost = self.walked.kept.cost(&key, &link, &listed);
-        match self.walked.take(cost) {
-            true => {
-                self.walked.kept.insert(key, link, listed);
-                self.walked.settle();
-            }
-            false => self.over.insert(key, link, listed),
+        if self.walked.take(cost) {
+            self.walked.kept.insert(key, link, listed);
+            self.walked.settle();
+            self.walked.added += 1;
+            return;
         }
+        // Asked before anything read is let go for want of the turn.
+        if self.turn.is_none() && !self.asked {
+            self.asked = true;
+            let walked = &self.walked;
+            if walked.room.ask(walked.id, self.tenant, &walked.slot) {
+                self.turn = Some(Links::default());
+            }
+        }
+        if let Some(turn) = self.turn.as_mut() {
+            if turn.bytes + turn.cost(&key, &link, &listed) <= self.walked.room.turn_most {
+                turn.insert(key, link, listed);
+                self.walked.added += 1;
+                return;
+            }
+            if !self.said_full {
+                self.said_full = true;
+                tracing::warn!(
+                    tenant = %self.tenant,
+                    links_read = self.walked.read,
+                    why = "the chain is longer than what can be kept of it",
+                    "a clean's long walk cannot keep all it reads: it ends only if the rest \
+                     can be read in one call"
+                );
+            }
+        }
+        self.passing.insert(key, link, listed);
     }
 
     fn absorb(&mut self, first: &str, key: &str) -> bool {
-        match self.walked.kept.links.contains_key(first) {
-            true => {
-                let joined = self.walked.kept.absorb(first, key);
-                self.walked.settle();
-                joined
-            }
-            false => self.over.absorb(first, key),
+        if self.walked.kept.links.contains_key(first) {
+            let joined = self.walked.kept.absorb(first, key);
+            self.walked.settle();
+            return joined;
         }
+        self.turn
+            .as_mut()
+            .is_some_and(|turn| turn.absorb(first, key))
     }
 
     /// Whether a checkpoint at or above `base` lists `name`.
     fn listed_above(&self, name: &str, base: LogPosition) -> bool {
-        [&self.walked.kept, &self.over]
-            .iter()
+        self.all()
             .any(|links| links.names.get(name).is_some_and(|at| *at >= base))
-    }
-
-    fn logs_at_once(&self) -> usize {
-        match self.walked.largest_log {
-            0 => 1,
-            largest => (WALKED_LOGS_AT_ONCE_BYTES / largest).clamp(1, FETCHED_AT_ONCE),
-        }
     }
 }
 
-/// Fetch the head under `key` and take what a clean keeps of it, with the
-/// size of its file.
-async fn read_head(partition: &Partition, key: &str) -> Result<(HeadRead, usize)> {
+/// Fetch the head under `key` and take what a clean keeps of it.
+async fn read_head(partition: &Partition, key: &str) -> Result<HeadRead> {
     let frame = partition.fetch(key).await?;
-    let size = frame.len();
     let decoding = key.to_string();
-    let read = tokio::task::spawn_blocking(account::carried(move || {
+    tokio::task::spawn_blocking(account::carried(move || {
         Ok::<_, StorageError>(match decode_head(&decoding, &frame)? {
             Head::Log(log) => HeadRead::Log(log.prev),
             Head::Manifest(manifest) => {
@@ -779,96 +1008,80 @@ async fn read_head(partition: &Partition, key: &str) -> Result<(HeadRead, usize)
         })
     }))
     .await
-    .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))?;
-    Ok((read, size))
+    .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
 }
 
-/// How far down a clean's walk has had commits listed, and how many it
-/// asks for next.
-struct Listing {
-    from: u64,
-    window: u64,
+/// What a clean reads ahead of its walk from: the logs and checkpoints it
+/// listed, in order of position.
+struct Listing<'a> {
+    chain: Vec<(&'a Listed, LogPosition)>,
+    /// How many files the next window takes.
+    window: usize,
 }
 
-impl Listing {
-    /// Read ahead of a walk that has reached `key`: the commits the
-    /// coordinator records from there down to above `bottom`, a window of
-    /// them, each taken in as soon as it is read, so that a call given up
-    /// keeps it. What cannot be listed or read is left for the walk to
-    /// fetch alone.
+impl Listing<'_> {
+    /// Read ahead of a walk that has reached `key`: the logs and checkpoints
+    /// listed from there down, newest first, to the newest checkpoint at or
+    /// below `floor`, a window of them, each taken in as soon as it is read,
+    /// so that a call given up keeps it. What cannot be read is left for the
+    /// walk to fetch alone, and to fail on.
     async fn read_ahead(
         &mut self,
         partition: &Partition,
         walk: &mut Walk<'_>,
         key: &str,
-        bottom: LogPosition,
+        floor: LogPosition,
     ) {
-        let Some(commits) = partition.commits.as_ref() else {
-            return;
-        };
         let Some(at) = Layout(&partition.key).position(key) else {
             return;
         };
-        if at.0 >= self.from || at <= bottom {
-            return;
-        }
-        // From where the walk is, not from where the last window ended: it
-        // may have passed a long way down what was read before.
-        let from = at.0 + 1;
-        let (below, window) = next_window(from, self.window, bottom);
-        let (of, incarnation) = (&partition.key, partition.incarnation);
-        let limit = (from - below) as usize;
-        let asked = account::unaccounted(|| {
-            commits.commits_after(of, incarnation, LogPosition(below), limit)
-        })
-        .await;
-        let points = match asked {
-            Ok(points) => account::taken(points),
-            Err(error) => {
-                tracing::warn!(partition = %partition.key, %error, "the commits to clean up below could not be listed; fetching them one by one");
-                self.from = 0;
-                return;
+        let upto = self.chain.partition_point(|(_, position)| *position <= at);
+        let mut next: Vec<(String, u64)> = Vec::new();
+        for (file, position) in self.chain[..upto].iter().rev() {
+            if !walk.contains(&file.key) {
+                next.push((file.key.clone(), file.size));
             }
-        };
-        self.from = below + 1;
-        self.window = window.min(WALKED_AHEAD);
-        // The newest first, as the walk comes to them.
-        let mut keys = points
-            .into_iter()
-            .rev()
-            .filter(|point| point.position <= at)
-            .map(|point| point.head.0)
-            .filter(|key| !walk.contains(key))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .peekable();
+            let checkpoint = crate::blobs::named_as_checkpoint(&file.key);
+            if next.len() >= self.window || (checkpoint && *position <= floor) {
+                break;
+            }
+        }
+        self.window = (self.window * 2).min(WALKED_AHEAD);
+        let mut next = next.into_iter().peekable();
         let mut under_way = futures::stream::FuturesUnordered::new();
+        let mut bytes = 0;
         // Whether what is under way is a checkpoint, which is read alone.
         let mut alone = false;
         loop {
             while !alone {
-                let Some(next) = keys.peek() else { break };
-                let checkpoint = crate::blobs::named_as_checkpoint(next);
-                let room = match checkpoint {
-                    true => under_way.is_empty(),
-                    false => under_way.len() < walk.logs_at_once(),
+                let Some((key, size)) = next.peek() else {
+                    break;
                 };
+                let checkpoint = crate::blobs::named_as_checkpoint(key);
+                let room = under_way.is_empty()
+                    || (!checkpoint
+                        && under_way.len() < FETCHED_AT_ONCE
+                        && bytes + size <= WALKED_AT_ONCE_BYTES);
                 if !room {
                     break;
                 }
-                let Some(key) = keys.next() else { break };
+                let Some((key, size)) = next.next() else {
+                    break;
+                };
                 alone = checkpoint;
+                bytes += size;
                 under_way.push(async move {
                     let read = read_head(partition, &key).await;
-                    (key, read)
+                    (key, size, read)
                 });
             }
-            let Some((key, read)) = under_way.next().await else {
+            let Some((key, size, read)) = under_way.next().await else {
                 break;
             };
+            bytes -= size;
             alone = false;
-            if let Ok((head, size)) = read {
-                walk.keep(key, head, size);
+            if let Ok(head) = read {
+                walk.keep(key, head);
             }
         }
     }
@@ -2079,6 +2292,12 @@ pub struct Writer {
     keeping: Arc<std::sync::Mutex<HashSet<String>>>,
     /// What [`Self::clean`] has read of the chain.
     walked: Mutex<Walked>,
+    /// Whether the last clean ran out of time having got further.
+    clean_unfinished: AtomicBool,
+    /// How many wait for the building lock to do something but clean, and
+    /// what tells a clean that gives way of one.
+    building_wanted: AtomicUsize,
+    building_asked: tokio::sync::Notify,
     /// A gate a merge waits at between its build and its commit, if a test
     /// has set one: see [`Self::hold_merges_before_commit`].
     merge_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
@@ -2593,6 +2812,9 @@ impl Writer {
             merge_build: Mutex::new(()),
             keeping: Arc::default(),
             walked: Mutex::default(),
+            clean_unfinished: AtomicBool::new(false),
+            building_wanted: AtomicUsize::new(0),
+            building_asked: tokio::sync::Notify::new(),
             merge_gate: std::sync::Mutex::new(None),
             plan_gate: std::sync::Mutex::new(None),
             asked_gate: std::sync::Mutex::new(None),
@@ -2727,7 +2949,13 @@ impl Writer {
         if holder == Holder::Flush {
             self.flushes_asked.fetch_add(1, Ordering::SeqCst);
         }
+        let wanted = (holder != Holder::Clean).then(|| {
+            let wanted = Wanting::new(&self.building_wanted);
+            self.building_asked.notify_waiters();
+            wanted
+        });
         let guard = self.building.lock().await;
+        drop(wanted);
         self.timed(Timed::BuildingWait(holder), asked.elapsed());
         Building {
             _guard: Some(guard),
@@ -5788,17 +6016,89 @@ impl Writer {
     /// the next call, which finds it again. Finding what to delete is
     /// given a minute too, and a call that takes longer fails. What it had
     /// read of the chain by then is kept, as far as there is room
-    /// (`WALKED_KEPT_AT_MOST` for all the writers of a process),
-    /// and the next goes on from it. Nothing is deleted until one call has
+    /// (`WALKED_KEPT_AT_MOST` for all the writers of a process, and
+    /// `WALKED_TURN_AT_MOST` more for the one with the turn), and the next
+    /// goes on from it. Nothing is deleted until one call has
     /// the whole chain above the checkpoint it deletes below.
     pub async fn clean(&self, grace: Duration) -> Result<usize> {
+        self.cleaning(grace, false).await
+    }
+
+    /// As [`Self::clean`], but it stops as soon as anything else waits for
+    /// the building lock: what it had read is kept, and it returns what it
+    /// had deleted. For a clean tried again between rounds.
+    #[doc(hidden)]
+    pub async fn clean_giving_way(&self, grace: Duration) -> Result<usize> {
+        self.cleaning(grace, true).await
+    }
+
+    /// Whether the last clean ran out of time, or gave way, part way down a
+    /// chain it had got further along, and is worth trying again soon.
+    #[doc(hidden)]
+    pub fn clean_unfinished(&self) -> bool {
+        self.clean_unfinished.load(Ordering::SeqCst)
+    }
+
+    /// Until something but a clean waits for the building lock.
+    async fn another_waits(&self) {
+        loop {
+            let told = self.building_asked.notified();
+            tokio::pin!(told);
+            told.as_mut().enable();
+            if self.building_wanted.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            told.await;
+        }
+    }
+
+    async fn cleaning(&self, grace: Duration, giving_way: bool) -> Result<usize> {
         self.not_lost()?;
         let _building = self.building(Holder::Clean).await;
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
-        let Unneeded { orphans, below } = unneeded.await.map_err(|_| StorageError::Blob {
-            key: Layout(&self.lease.key).prefix(),
-            source: format!("what to clean up was not found within {CLEANING_WITHIN:?}").into(),
-        })??;
+        let found = tokio::select! {
+            biased;
+            () = self.another_waits(), if giving_way => return Ok(0),
+            found = unneeded => found,
+        };
+        let Ok(found) = found else {
+            self.walk_timed_out().await;
+            return Err(StorageError::Blob {
+                key: Layout(&self.lease.key).prefix(),
+                source: format!("what to clean up was not found within {CLEANING_WITHIN:?}").into(),
+            });
+        };
+        let deleted = match found {
+            Ok(found) => self.deleted(found, giving_way).await,
+            Err(error) => Err(error),
+        };
+        if deleted.is_err() {
+            self.clean_unfinished.store(false, Ordering::SeqCst);
+            let walked = self.walked.lock().await;
+            walked
+                .room
+                .end(walked.id, walked.read, Some("the clean failed"));
+        }
+        deleted
+    }
+
+    /// A walk ran out of time: worth trying again soon if it got further,
+    /// and the turn is another's if it did not.
+    async fn walk_timed_out(&self) {
+        let walked = self.walked.lock().await;
+        let further = walked.added > 0;
+        self.clean_unfinished.store(further, Ordering::SeqCst);
+        if !further {
+            walked.room.end(
+                walked.id,
+                walked.read,
+                Some("a call ran out of time having read nothing further"),
+            );
+        }
+    }
+
+    async fn deleted(&self, found: Unneeded, giving_way: bool) -> Result<usize> {
+        let Unneeded { orphans, below } = found;
         if let (Some(below), false) = (below, orphans.is_empty()) {
             self.recorded(below).await?;
         }
@@ -5816,6 +6116,9 @@ impl Writer {
                 biased;
                 () = &mut given_up => break,
                 done = deleting => done.map(|_| deleted += lot.len())?,
+            }
+            if giving_way && self.building_wanted.load(Ordering::SeqCst) > 0 {
+                break;
             }
         }
         tracing::debug!(partition = %self.lease.key, deleted, "cleaned");
@@ -5950,30 +6253,58 @@ impl Writer {
             .fold(position, std::cmp::min);
         // Held in place, so that a call given up leaves what it has read.
         let mut walked = self.walked.lock().await;
-        // What an earlier call read of files not all still there is not taken.
-        let there: HashSet<&str> = listed.iter().map(|file| file.key.as_str()).collect();
-        let hashes: HashSet<u64> = there.iter().map(|key| hashed(key)).collect();
-        walked.kept.retain(|key, link| {
-            let all_there = match link {
-                Link::Logs { passed, .. } => passed.iter().all(|log| hashes.contains(log)),
-                Link::Checkpoint { .. } => true,
+        walked.added = 0;
+        let mut turn = walked.room.enter(walked.id);
+        // What an earlier call read of files not all still there is not
+        // taken. The sets this takes are as large as the listing, and are
+        // made and dropped with nothing waited for between.
+        let under_turn = turn.as_ref().is_some_and(|turn| !turn.links.is_empty());
+        if !walked.kept.links.is_empty() || under_turn {
+            let there: HashSet<&str> = listed.iter().map(|file| file.key.as_str()).collect();
+            let runs = |links: &Links| {
+                links
+                    .links
+                    .values()
+                    .any(|link| matches!(link, Link::Logs { passed, .. } if !passed.is_empty()))
             };
-            all_there && there.contains(key)
-        });
-        drop(hashes);
-        walked.settle();
+            let hashes: HashSet<u64> = if runs(&walked.kept) || turn.as_ref().is_some_and(runs) {
+                there.iter().map(|key| hashed(key)).collect()
+            } else {
+                HashSet::new()
+            };
+            let all_there = |key: &str, link: &Link| {
+                let passed = match link {
+                    Link::Logs { passed, .. } => passed.iter().all(|log| hashes.contains(log)),
+                    Link::Checkpoint { .. } => true,
+                };
+                passed && there.contains(key)
+            };
+            walked.kept.retain(all_there);
+            walked.settle();
+            if let Some(turn) = turn.as_mut() {
+                turn.retain(all_there);
+            }
+        }
+        let tenant = self.lease.key.to_string();
         let mut walk = Walk {
             walked: &mut walked,
-            over: Links::default(),
+            tenant: &tenant,
+            turn,
+            passing: Links::default(),
+            asked: false,
+            said_full: false,
         };
-        // Nothing at or below what a clean recorded it deletes below is read
-        // ahead: it may well be gone.
-        let bottom = recorded
-            .as_ref()
-            .map_or(LogPosition(0), |recorded| recorded.position);
+        let mut chain: Vec<(&Listed, LogPosition)> = files
+            .iter()
+            .filter(|(file, _)| {
+                file.key.ends_with(".log") || crate::blobs::named_as_checkpoint(&file.key)
+            })
+            .copied()
+            .collect();
+        chain.sort_unstable_by_key(|(_, at)| *at);
         let mut listing = Listing {
-            from: position.0 + 1,
-            window: FETCHED_FIRST,
+            chain,
+            window: FETCHED_FIRST as usize,
         };
         let mut cursor = head;
         // The oldest checkpoint passed: its key and position.
@@ -5990,7 +6321,7 @@ impl Writer {
             let Some(key) = cursor else { break None };
             if !walk.contains(&key) {
                 listing
-                    .read_ahead(&self.partition, &mut walk, &key, bottom)
+                    .read_ahead(&self.partition, &mut walk, &key, floor)
                     .await;
             }
             if !walk.contains(&key) {
@@ -6003,10 +6334,7 @@ impl Writer {
                         );
                         break oldest;
                     }
-                    read => {
-                        let (head, size) = read?;
-                        walk.keep(key.clone(), head, size);
-                    }
+                    read => walk.keep(key.clone(), read?),
                 }
             }
             let Some(step) = walk.step(&key) else {
@@ -6016,14 +6344,20 @@ impl Writer {
                 Step::Logs(to) => {
                     let joined = run.as_ref().is_some_and(|first| walk.absorb(first, &key));
                     if !joined {
-                        visited.insert(key.clone());
+                        if walk.keeps(&key) {
+                            visited.insert(key.clone());
+                        }
+                        walk.walked_past(&key);
                         run = Some(key);
                     }
                     to
                 }
                 Step::Checkpoint(prev, position) => {
                     run = None;
-                    visited.insert(key.clone());
+                    if walk.keeps(&key) {
+                        visited.insert(key.clone());
+                    }
+                    walk.walked_past(&key);
                     if position <= floor {
                         break Some((key, position));
                     }
@@ -6035,7 +6369,11 @@ impl Writer {
                 }
             };
         };
+        self.clean_unfinished.store(false, Ordering::SeqCst);
         let Some((base_key, base)) = base else {
+            walk.turn = None;
+            walk.walked.room.end(walk.walked.id, walk.walked.read, None);
+            walk.walked.read = 0;
             return Ok(Unneeded::default());
         };
         // What is below the base is to be deleted, and is read again by a
@@ -6043,6 +6381,10 @@ impl Writer {
         walk.walked.kept.retain(|key, _| visited.contains(key));
         walk.walked.kept.forget_below(base);
         walk.walked.settle();
+        if let Some(turn) = walk.turn.as_mut() {
+            turn.retain(|key, _| visited.contains(key));
+            turn.forget_below(base);
+        }
         let merging = self.keeping.lock().expect("keeping lock").clone();
         let orphans = files
             .iter()
@@ -6054,7 +6396,14 @@ impl Writer {
             })
             .map(|(file, _)| file.key.clone())
             .take(Self::CLEANED_AT_ONCE)
-            .collect();
+            .collect::<Vec<_>>();
+        // The turn is kept from one full lot of deletions to the next, which
+        // would otherwise walk the whole chain again.
+        if orphans.len() < Self::CLEANED_AT_ONCE {
+            walk.turn = None;
+            walk.walked.room.end(walk.walked.id, walk.walked.read, None);
+            walk.walked.read = 0;
+        }
         Ok(Unneeded {
             orphans,
             below: Some(Below {
@@ -6071,6 +6420,13 @@ impl Writer {
     #[doc(hidden)]
     pub async fn walked_bytes(&self) -> usize {
         self.walked.lock().await.kept.bytes
+    }
+
+    /// Whether this writer has the turn of its room. For tests.
+    #[doc(hidden)]
+    pub async fn holds_walk_turn(&self) -> bool {
+        let walked = self.walked.lock().await;
+        walked.room.holds(walked.id)
     }
 
     /// Keep what a clean reads of the chain within `room`, rather than
@@ -6169,6 +6525,22 @@ impl Writer {
                 outcome => return outcome.map_err(Into::into),
             }
         }
+    }
+}
+
+/// One counted as waiting for the building lock, until dropped.
+struct Wanting<'a>(&'a AtomicUsize);
+
+impl<'a> Wanting<'a> {
+    fn new(wanted: &'a AtomicUsize) -> Self {
+        wanted.fetch_add(1, Ordering::SeqCst);
+        Self(wanted)
+    }
+}
+
+impl Drop for Wanting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

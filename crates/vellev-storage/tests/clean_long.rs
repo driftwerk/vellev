@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,12 +15,17 @@ use common::*;
 use vellev_storage::blobs::{Blobs, Listed};
 use vellev_storage::WalkRoom;
 
-/// A store that takes `read` over every read, once `slow`.
+/// A store that takes `read` over every read, once `slow`; that counts the
+/// bytes of logs being read; and that lists what is below `young_from` as
+/// long since written, once that is set.
 #[derive(Debug)]
 struct Slow {
     inner: Arc<dyn Blobs>,
     read_millis: std::sync::atomic::AtomicU64,
     reads: AtomicUsize,
+    reading: AtomicUsize,
+    most_reading: AtomicUsize,
+    young_from: AtomicU64,
 }
 
 #[async_trait]
@@ -30,14 +35,31 @@ impl Blobs for Slow {
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         let millis = self.read_millis.load(Ordering::SeqCst);
+        let read = self.inner.get(key).await;
+        let bytes = match &read {
+            Ok(bytes) if key.ends_with(".log") => bytes.len(),
+            _ => 0,
+        };
+        let now = self.reading.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.most_reading.fetch_max(now, Ordering::SeqCst);
         if millis > 0 {
             tokio::time::sleep(Duration::from_millis(millis)).await;
         }
+        self.reading.fetch_sub(bytes, Ordering::SeqCst);
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.get(key).await
+        read
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
-        self.inner.list(prefix).await
+        let young_from = self.young_from.load(Ordering::SeqCst);
+        let mut listed = self.inner.list(prefix).await?;
+        for file in &mut listed {
+            let name = file.key.rsplit('/').next().unwrap_or_default();
+            let position: u64 = name.get(..20).and_then(|at| at.parse().ok()).unwrap_or(0);
+            if position < young_from {
+                file.modified = std::time::UNIX_EPOCH.into();
+            }
+        }
+        Ok(listed)
     }
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         self.inner.delete(key).await
@@ -62,6 +84,9 @@ async fn long_chain(commits: u64) -> (Cluster, Arc<Slow>, Writer) {
         inner: cluster.blobs.clone(),
         read_millis: Default::default(),
         reads: AtomicUsize::new(0),
+        reading: AtomicUsize::new(0),
+        most_reading: AtomicUsize::new(0),
+        young_from: AtomicU64::new(0),
     });
     cluster.blobs = slow.clone();
     let writer = cluster.writer().await;
@@ -241,4 +266,250 @@ async fn writers_share_one_room_for_what_they_keep() {
     assert_eq!(room.taken(), kept.iter().skip(1).sum::<usize>());
     drop(chains);
     assert_eq!(room.taken(), 0);
+}
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// A chain as [`long_chain`] makes one, with `checkpoints` more above its
+/// files nothing needs, `between` commits under each, all of them young: a
+/// clean with an hour's grace walks them all.
+async fn deep_chain(checkpoints: u64, between: u64) -> (Cluster, Arc<Slow>, Writer) {
+    let (cluster, slow, writer) = long_chain(0).await;
+    let young_from = cluster.committed().await.log_position.0 + 1;
+    for round in 0..checkpoints {
+        for n in 0..between {
+            let n = 100 + round * between + n;
+            writer.commit(vec![written(n)]).await.unwrap();
+        }
+        writer.flush().await.unwrap();
+    }
+    slow.young_from.store(young_from, Ordering::SeqCst);
+    (cluster, slow, writer)
+}
+
+/// Clean with an hour's grace until a call succeeds, at most `calls` times.
+async fn deep_cleaned_within(writer: &Writer, calls: usize) -> (usize, usize) {
+    for call in 1..=calls {
+        match writer.clean(HOUR).await {
+            Ok(deleted) => return (deleted, call),
+            Err(error) => println!("call {call}: {error}"),
+        }
+    }
+    panic!("no clean succeeded in {calls} calls")
+}
+
+async fn assert_rows(cluster: &Cluster, slow: &Slow) {
+    slow.read_millis.store(0, Ordering::SeqCst);
+    let follower = cluster.open().await;
+    let rows = follower.partition().read(|state| {
+        (0..8)
+            .filter(|n| state.get(&name("notes"), id(*n)).is_some())
+            .count()
+    });
+    assert_eq!(rows, 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_walk_goes_on_across_checkpoints() {
+    let (cluster, slow, writer) = deep_chain(10, 30).await;
+    slow.read_millis.store(19_000, Ordering::SeqCst);
+    let (deleted, calls) = deep_cleaned_within(&writer, 30).await;
+    assert!(deleted > 0);
+    assert!(calls > 1, "one call read it all");
+    assert_rows(&cluster, &slow).await;
+}
+
+/// What the coordinator has forgotten is read ahead all the same, from the
+/// names listed.
+#[tokio::test(start_paused = true)]
+async fn forgotten_commits_are_read_ahead() {
+    let (cluster, slow, writer) = deep_chain(1, 3_000).await;
+    cluster.clock.advance(HOUR);
+    cluster
+        .coordinator
+        .forget_history(&cluster.key, Duration::ZERO)
+        .await
+        .unwrap();
+    slow.read_millis.store(50, Ordering::SeqCst);
+    let (deleted, calls) = deep_cleaned_within(&writer, 5).await;
+    assert!(deleted > 0);
+    assert_eq!(calls, 1);
+    assert_rows(&cluster, &slow).await;
+}
+
+/// Small logs read first do not let many large ones be read together.
+#[tokio::test(start_paused = true)]
+async fn large_logs_are_read_within_their_budget() {
+    let (cluster, slow, writer) = long_chain(0).await;
+    for n in 0..6 {
+        let mut large = written(n);
+        if let Mutation::Upsert { properties, .. } = &mut large {
+            properties.insert("body".to_string(), "x".repeat(3 << 19).into());
+        }
+        writer.commit(vec![large]).await.unwrap();
+    }
+    for n in 0..100 {
+        writer.commit(vec![written(200 + n)]).await.unwrap();
+    }
+    slow.most_reading.store(0, Ordering::SeqCst);
+    slow.read_millis.store(50, Ordering::SeqCst);
+    assert!(writer.clean(Duration::ZERO).await.unwrap() > 0);
+    let most = slow.most_reading.load(Ordering::SeqCst);
+    assert!(most > 3 << 19, "no two large logs together: {most} bytes");
+    assert!(most <= 4 << 20, "{most} bytes of logs read at once");
+    assert_whole(&cluster, &slow, &writer).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_room_does_not_stop_a_long_walk() {
+    let (cluster, slow, writer) = long_chain(300).await;
+    let room = WalkRoom::of(0);
+    writer.keep_walked_in(room.clone()).await;
+    slow.read_millis.store(19_000, Ordering::SeqCst);
+    let (deleted, calls) = cleaned_within(&writer, 12).await;
+    assert!(deleted > 0 && calls > 1);
+    assert!(!writer.holds_walk_turn().await);
+    assert_eq!(room.taken(), 0);
+    assert_whole(&cluster, &slow, &writer).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_walks_part_way_through_a_room_both_end() {
+    let room = WalkRoom::of(3_000);
+    let mut chains = Vec::new();
+    for _ in 0..2 {
+        let (cluster, slow, writer) = long_chain(300).await;
+        writer.keep_walked_in(room.clone()).await;
+        slow.read_millis.store(19_000, Ordering::SeqCst);
+        chains.push((cluster, slow, writer, false));
+    }
+    for _ in 0..40 {
+        for (_, _, writer, done) in &mut chains {
+            if !*done {
+                *done = writer.clean(Duration::ZERO).await.is_ok();
+            }
+        }
+    }
+    for (cluster, slow, writer, done) in &chains {
+        assert!(*done, "a walk never ended");
+        assert_whole(cluster, slow, writer).await;
+    }
+}
+
+/// Two writers with no room, whose walks take many calls: the first has the
+/// turn, and the second waits.
+async fn waiting_pair(commits: u64, millis: u64) -> [(Cluster, Arc<Slow>, Writer); 2] {
+    let room = WalkRoom::of(0);
+    let first = long_chain(commits).await;
+    let second = long_chain(commits).await;
+    for (_, slow, writer) in [&first, &second] {
+        writer.keep_walked_in(room.clone()).await;
+        slow.read_millis.store(millis, Ordering::SeqCst);
+        writer.clean(Duration::ZERO).await.unwrap_err();
+    }
+    assert!(first.2.holds_walk_turn().await);
+    assert!(!second.2.holds_walk_turn().await);
+    [first, second]
+}
+
+/// Whether the next call of `writer` takes the turn.
+async fn takes_the_turn(writer: &Writer) -> bool {
+    writer.clean(Duration::ZERO).await.unwrap_err();
+    writer.holds_walk_turn().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_walk_that_ends_passes_the_turn_on() {
+    let [first, second] = waiting_pair(300, 19_000).await;
+    cleaned_within(&first.2, 12).await;
+    assert!(!first.2.holds_walk_turn().await);
+    assert!(takes_the_turn(&second.2).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_writer_closed_passes_the_turn_on() {
+    let [first, second] = waiting_pair(300, 19_000).await;
+    drop(first);
+    assert!(takes_the_turn(&second.2).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clean_that_fails_passes_the_turn_on() {
+    let [(cluster, slow, writer), second] = waiting_pair(300, 19_000).await;
+    let files = cluster.blobs.list("").await.unwrap();
+    let newest = files
+        .iter()
+        .map(|file| file.key.clone())
+        .filter(|key| key.ends_with(".log"))
+        .max()
+        .unwrap();
+    cluster.blobs.delete(&newest).await.unwrap();
+    slow.read_millis.store(0, Ordering::SeqCst);
+    writer.clean(Duration::ZERO).await.unwrap_err();
+    assert!(!writer.holds_walk_turn().await);
+    assert!(takes_the_turn(&second.2).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_reads_nothing_passes_the_turn_on() {
+    let [first, second] = waiting_pair(300, 19_000).await;
+    first.1.read_millis.store(70_000, Ordering::SeqCst);
+    first.2.clean(Duration::ZERO).await.unwrap_err();
+    assert!(!first.2.holds_walk_turn().await);
+    assert!(takes_the_turn(&second.2).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_holder_that_does_not_call_loses_the_turn() {
+    let [first, second] = waiting_pair(300, 19_000).await;
+    tokio::time::advance(2 * HOUR).await;
+    assert!(takes_the_turn(&second.2).await);
+    assert!(!first.2.holds_walk_turn().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn six_hours_end_a_turn_only_while_another_waits() {
+    let [first, second] = waiting_pair(3_000, 40_000).await;
+    let between = Duration::from_secs(55 * 60);
+    for _ in 0..6 {
+        tokio::time::advance(between).await;
+        first.2.clean(Duration::ZERO).await.unwrap_err();
+        assert!(!takes_the_turn(&second.2).await);
+    }
+    tokio::time::advance(between).await;
+    first.2.clean(Duration::ZERO).await.unwrap_err();
+    assert!(takes_the_turn(&second.2).await);
+    assert!(!first.2.holds_walk_turn().await);
+    // Alone now, the second keeps it past its six hours.
+    drop(first);
+    for _ in 0..8 {
+        tokio::time::advance(between).await;
+        assert!(takes_the_turn(&second.2).await);
+    }
+}
+
+/// A flush and a restore between calls given up: the walk goes on from the
+/// new head, and deletes nothing still needed.
+#[tokio::test(start_paused = true)]
+async fn a_flush_and_a_restore_between_calls_are_walked() {
+    let (cluster, slow, writer) = deep_chain(2, 150).await;
+    let then = cluster.committed().await;
+    slow.read_millis.store(19_000, Ordering::SeqCst);
+    writer.clean(HOUR).await.unwrap_err();
+
+    slow.read_millis.store(0, Ordering::SeqCst);
+    writer.commit(vec![written(5_000)]).await.unwrap();
+    writer.flush().await.unwrap();
+    slow.read_millis.store(19_000, Ordering::SeqCst);
+    writer.clean(HOUR).await.unwrap_err();
+
+    slow.read_millis.store(0, Ordering::SeqCst);
+    writer
+        .restore(then.manifest.as_ref(), then.log_position)
+        .await
+        .unwrap();
+    slow.read_millis.store(19_000, Ordering::SeqCst);
+    let (deleted, _) = deep_cleaned_within(&writer, 20).await;
+    assert!(deleted > 0);
+    assert_rows(&cluster, &slow).await;
 }

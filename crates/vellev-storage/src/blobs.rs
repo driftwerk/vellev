@@ -321,6 +321,8 @@ pub fn unanswered(key: &str, within: Duration) -> StorageError {
 pub struct Listed {
     pub key: String,
     pub modified: chrono::DateTime<chrono::Utc>,
+    /// The file's length in bytes.
+    pub size: u64,
 }
 
 /// Who wrote a file: the lease's generation and the writer instance. Two
@@ -1861,6 +1863,7 @@ impl Blobs for ObjectBlobs {
             listed.push(Listed {
                 key: meta.location.to_string(),
                 modified: meta.last_modified,
+                size: meta.size,
             });
         }
         Ok(listed)
@@ -1883,6 +1886,7 @@ impl Blobs for ObjectBlobs {
             listed.push(Listed {
                 key: meta.location.to_string(),
                 modified: meta.last_modified,
+                size: meta.size,
             });
         }
         Ok(listed)
@@ -1901,6 +1905,7 @@ impl Blobs for ObjectBlobs {
                 Some(meta) => listed.push(Listed {
                     key: meta.location.to_string(),
                     modified: meta.last_modified,
+                    size: meta.size,
                 }),
                 None => return Ok(listed),
             }

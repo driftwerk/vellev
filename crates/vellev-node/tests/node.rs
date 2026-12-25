@@ -63,6 +63,8 @@ struct Store {
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
     slow: std::sync::Mutex<Option<Duration>>,
+    /// The keys under which reads are slow, and how slow.
+    slow_under: std::sync::Mutex<Option<(&'static str, Duration)>>,
     /// The prefixes whose cached copies were dropped.
     forgotten: std::sync::Mutex<Vec<String>>,
     /// When each vectors file was asked to be written, right or wrong:
@@ -159,6 +161,12 @@ impl Blobs for Store {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        let under = *self.slow_under.lock().unwrap();
+        if let Some((prefix, delay)) = under {
+            if key.starts_with(prefix) {
+                tokio::time::sleep(delay).await;
+            }
+        }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) || once {
             return Err(StorageError::Blob {
@@ -214,6 +222,7 @@ impl Cluster {
                 unreadable: AtomicBool::new(false),
                 failing_once: AtomicBool::new(false),
                 slow: std::sync::Mutex::new(None),
+                slow_under: std::sync::Mutex::new(None),
                 forgotten: std::sync::Mutex::default(),
                 vectors_written: std::sync::Mutex::default(),
                 gate: tokio::sync::Semaphore::new(0),
@@ -13612,4 +13621,78 @@ async fn a_real_backup_taken_while_the_head_is_a_log_does_not_stop_the_plan() {
     assert_eq!(report.stopped["backup_needs"], 0, "{report:?}");
     assert_eq!(report.stopped.values().sum::<u64>(), 0, "{report:?}");
     assert!(report.candidate_links >= 2, "{report:?}");
+}
+
+/// Until `done`, a second of the runtime's clock at a time, at most `within`
+/// seconds of them.
+async fn within_seconds(within: u64, done: impl Fn() -> bool) {
+    for _ in 0..within {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("not done within {within} s");
+}
+
+/// A clean of a long chain that keeps running out of time is tried again
+/// between rounds, and holds up neither its own tenant's flushes nor another
+/// tenant (DW-1171).
+#[tokio::test(start_paused = true)]
+async fn a_clean_that_keeps_timing_out_holds_nothing_up() {
+    let cluster = Cluster::new();
+    // Written by a node since gone, with no flush and so no clean, so that
+    // the node looked at here has read nothing of the chain.
+    let writing = cluster.node();
+    writing.create_tenant(&tenant("acme")).await.unwrap();
+    writing.create_tenant(&tenant("other")).await.unwrap();
+    for name in ["acme", "other"] {
+        let written = writing.tenant(&tenant(name)).await.unwrap();
+        written
+            .write(vec![schema(EmbeddingProvider::None)])
+            .await
+            .unwrap();
+    }
+    let written = writing.tenant(&tenant("acme")).await.unwrap();
+    for n in 0..600 {
+        written.write(vec![note(n, "fox", None)]).await.unwrap();
+    }
+    drop(written);
+    writing.shutdown().await;
+
+    // Rounds an hour apart, so that what is listed between them is a clean
+    // tried again.
+    let node = cluster.node_from(Settings {
+        flush_rows: 1_000,
+        restore_window: Duration::from_secs(24 * 60 * 60),
+        ..cluster.settings()
+    });
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    let other = node.tenant(&tenant("other")).await.unwrap();
+    // Some 600 links, 16 at once, 19 s each: many calls of a minute, each
+    // getting further.
+    *cluster.store.slow_under.lock().unwrap() = Some(("acme/", Duration::from_secs(19)));
+    let segments = || cluster.store.segments_written.load(Ordering::SeqCst);
+    let listings = || cluster.store.listings.load(Ordering::SeqCst);
+    let many = |from: u64| (from..from + 1_000).map(|n| note(n, "hen", None)).collect();
+    let before = segments();
+    acme.write(many(1_000)).await.unwrap();
+    within_seconds(5, || segments() > before).await;
+    let listed = listings();
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+    assert!(listings() >= listed + 3, "the clean was not tried again");
+
+    // At other points of a try under way: its own flush, and the other
+    // tenant's, come at once.
+    for (round, after) in [20, 37, 53].into_iter().enumerate() {
+        tokio::time::sleep(Duration::from_secs(after)).await;
+        let from = 10_000 * (round as u64 + 1);
+        for (tenant, from) in [(&acme, from), (&other, from + 5_000)] {
+            let before = segments();
+            tenant.write(many(from)).await.unwrap();
+            within_seconds(5, || segments() > before).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3 * 60)).await;
+    }
+    node.shutdown().await;
 }
