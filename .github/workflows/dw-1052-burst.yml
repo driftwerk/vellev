@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - {name: main, ref: 34b2d945}
-          - {name: product, ref: 24f817518cafebeacf958bf37f328fc6bd2079a4}
+          - {name: product, ref: 576fb9114b7fdb1e34f4347525c3cfc1f726086a}
     steps:
       - uses: actions/checkout@v5
         with:
