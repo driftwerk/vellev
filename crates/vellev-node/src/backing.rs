@@ -917,7 +917,9 @@ impl Inner {
         let inner = self.settings.backups.clone().ok_or(NodeError::NoBackups)?;
         let store = through(Arc::new(Within::new(inner, within)));
         let backups = Backups::new(store).timed_by(self.settings.clock.clone());
-        Ok(backups.copying_in(self.copying.clone()))
+        Ok(backups
+            .copying_in(self.copying.clone())
+            .remembering_in(self.summaries.clone()))
     }
 
     /// Which tenant `tenant` is now, and as the backups this cluster takes
@@ -1063,6 +1065,7 @@ impl Inner {
         let backups = self.backups()?;
         let due = Some(self.settings.backup_every);
         let mut after: Option<PartitionKey> = None;
+        let mut seen = std::collections::HashSet::new();
         loop {
             let page = self.coordinator.partitions(after.as_ref(), PAGE).await?;
             for key in &page {
@@ -1073,6 +1076,7 @@ impl Inner {
                 if !self.settings.served.serves(&key.tenant) {
                     continue;
                 }
+                seen.insert(key.tenant.clone());
                 // A partition that never committed holds nothing to back
                 // up, and is passed over without taking its tenant's lock.
                 match self.coordinator.committed(key).await {
@@ -1098,9 +1102,12 @@ impl Inner {
             }
             match page.last() {
                 Some(last) if page.len() == PAGE => after = Some(last.clone()),
-                _ => return Ok(()),
+                _ => break,
             }
         }
+        // What is remembered of a tenant no longer here is of no use.
+        self.summaries.retain(|tenant| seen.contains(tenant));
+        Ok(())
     }
 
     /// A new claim on `tenant`, taken as [`Coordinator::claim_backup`]

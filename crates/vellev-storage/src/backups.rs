@@ -75,6 +75,7 @@ use crate::format::{CollectionId, Framed};
 use crate::lean::{self, Lean};
 use crate::partition::Partition;
 use crate::piecewise::Attempt;
+use crate::summaries::{HeldBack, Memory, Names, Summaries, Summary, Tag};
 use crate::{Result, StorageError};
 
 /// How many times a backup starts again when a file it needs is deleted
@@ -375,6 +376,8 @@ pub struct Backups {
     listed: Arc<std::sync::Mutex<Option<Listing>>>,
     /// Where each file waits to be copied.
     places: Places,
+    /// What pruning remembers of the records, so as not to read them again.
+    summaries: Summaries,
 }
 
 /// A listing of the files under `prefix`, and when it was made.
@@ -397,6 +400,7 @@ impl Backups {
             clock: Arc::new(SystemClock),
             listed: Arc::default(),
             places: Places::default(),
+            summaries: Summaries::default(),
         }
     }
 
@@ -406,8 +410,8 @@ impl Backups {
     }
 
     /// These, remembering records in `summaries`.
-    pub fn remembering_in(self, _summaries: crate::summaries::Summaries) -> Self {
-        self
+    pub fn remembering_in(self, summaries: Summaries) -> Self {
+        Self { summaries, ..self }
     }
 
     /// These, timed by `clock` instead.
@@ -975,31 +979,66 @@ impl Backups {
         Ok(cached_records(cache, reads, incomplete))
     }
 
-    /// The records kept in `home` whose keys end in `ending`, but those
-    /// that went meanwhile.
-    async fn records(&self, home: &Home, ending: &str) -> Result<Records> {
-        let listed = self.store.list(&home.records()).await?;
-        let reads = listed
+    /// The records listed under `under`, by key, as the listing shows them.
+    async fn listed_records(&self, under: &str) -> Result<BTreeMap<String, Tag>> {
+        let listed = self.store.list(under).await?;
+        Ok(listed
             .into_iter()
-            .filter(|listed| listed.key.ends_with(ending))
-            .map(|listed| read(self.store.as_ref(), listed.key));
-        let read: Vec<Option<(String, std::result::Result<Backup, Unusable>)>> =
-            stream::iter(reads)
-                .buffer_unordered(AT_ONCE)
-                .try_collect()
-                .await?;
-        let mut records = Records::default();
-        for (key, record) in read.into_iter().flatten() {
-            match record.and_then(|backup| belonging(home, backup)) {
-                Ok(backup) => records.usable.push((key, backup)),
+            .filter(|listed| listed.key.ends_with(".json"))
+            .map(|listed| {
+                let tag = Tag::of(&listed);
+                (listed.key, tag)
+            })
+            .collect())
+    }
+
+    /// Read the records of `listed` that `memory` does not know as they are
+    /// listed, [`AT_ONCE`] at a time, and remember those that prove
+    /// themselves. What arrived before a read failed stays remembered.
+    async fn read_unknown(
+        &self,
+        home: &Home,
+        listed: &BTreeMap<String, Tag>,
+        memory: &mut Memory,
+    ) -> Result<ReadNow> {
+        memory
+            .records
+            .retain(|key, (tag, _)| listed.get(key) == Some(&*tag));
+        let wanted: Vec<String> = listed
+            .keys()
+            .filter(|key| !memory.records.contains_key(*key))
+            .cloned()
+            .collect();
+        let store = self.store.as_ref();
+        let reads = wanted.into_iter().map(|key| fetched(store, key));
+        let mut reads = stream::iter(reads).buffer_unordered(AT_ONCE);
+        let mut read = ReadNow::default();
+        while let Some((key, got)) = reads.next().await {
+            let bytes = match got {
+                Ok(bytes) => bytes,
+                Err(StorageError::Missing { .. }) => {
+                    read.gone = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match usable(&bytes).and_then(|backup| belonging(home, backup)) {
+                Ok(backup) => {
+                    let summary = Summary::of(&backup, &mut memory.names);
+                    match listed.get(&key) {
+                        Some(tag) if tag.proves(&bytes) => {
+                            memory.records.insert(key, (tag.clone(), summary));
+                        }
+                        _ => read.unproven.push((key, summary)),
+                    }
+                }
                 Err(unusable) => {
                     tracing::error!(key, %unusable, "a backup record cannot be used");
-                    records.unusable.push((key, unusable));
+                    read.unusable.push((key, unusable));
                 }
             }
         }
-        records.usable.sort_by(by_age);
-        Ok(records)
+        Ok(read)
     }
 
     /// Forget the complete backups this cluster took of `owner`'s tenant
@@ -1014,24 +1053,80 @@ impl Backups {
     /// be used. Nothing may back the tenant up meanwhile: `held` is asked
     /// so just before anything is deleted, and nothing more is if it is
     /// not.
+    ///
+    /// A record already known is not read again (DW-1005): see
+    /// [`crate::summaries`]. Nothing is deleted in a pass in which a record
+    /// listed was gone when read, a record always kept reads otherwise than
+    /// before, or the records listed changed while it ran; the next pass
+    /// settles it.
     pub async fn prune(
         &self,
         owner: &Owner,
         keep: impl Into<Retention>,
         held: &dyn Held,
     ) -> Result<usize> {
-        let (home, now) = (owner.home(), self.clock.now());
         let keep = keep.into();
-        let Records { usable, unusable } = self
-            .records(&home, ".json")
-            .await?
-            .deletable(&owner.tenant, now)?;
-        let complete = || usable.iter().filter(|(key, _)| key.ends_with(COMPLETE));
-        let newest = |holding: fn(&Backup) -> bool| {
+        let home = owner.home();
+        let under = home.records();
+        let mut memory = self.summaries.take(&home.tenant, &under);
+        let pruned = self
+            .prune_remembering(&home, &under, keep, held, &mut memory)
+            .await;
+        self.summaries.put(&home.tenant, under, memory);
+        pruned
+    }
+
+    /// [`Self::prune`], with what `memory` holds of the records in `under`.
+    async fn prune_remembering(
+        &self,
+        home: &Home,
+        under: &str,
+        keep: Retention,
+        held: &dyn Held,
+        memory: &mut Memory,
+    ) -> Result<usize> {
+        let now = self.clock.now();
+        let listed = self.listed_records(under).await?;
+        let ReadNow {
+            unproven,
+            unusable,
+            gone,
+        } = self.read_unknown(home, &listed, memory).await?;
+        if !unproven.is_empty() {
+            self.summaries.unproven(unproven.len());
+            tracing::info!(
+                tenant = %home.tenant,
+                records = unproven.len(),
+                "backup records whose ETag is not their MD5 are read every pass"
+            );
+        }
+        let remembered = memory.records.iter();
+        let mut found: Vec<(String, Summary)> = remembered
+            .map(|(key, (_, summary))| (key.clone(), summary.clone()))
+            .chain(unproven)
+            .collect();
+        found.sort_by(|(key, one), (other, than)| (one.taken_at, key).cmp(&(than.taken_at, other)));
+        let Records {
+            usable: found,
+            unusable,
+        } = Records {
+            usable: found,
+            unusable,
+        }
+        .deletable(&home.tenant, now)?;
+        if gone {
+            // What it listed is not known, and it may have been written
+            // again rather than gone for good.
+            self.summaries.held_back(HeldBack::Gone);
+            tracing::warn!(tenant = %home.tenant, "a backup record was gone when read; nothing is pruned this pass");
+            return Ok(0);
+        }
+        let complete = || found.iter().filter(|(key, _)| key.ends_with(COMPLETE));
+        let newest = |holding: fn(&Summary) -> bool| {
             let newest = complete().rev().find(|(_, backup)| holding(backup));
             newest.map(|(key, _)| key.clone())
         };
-        let mut by_time: Vec<&(String, Backup)> = complete().collect();
+        let mut by_time: Vec<&(String, Summary)> = complete().collect();
         by_time.sort_by_key(|(_, backup)| backup.taken_at);
         // Partial ones are thinned among themselves, so that none takes the
         // place of a whole one in a tier, and the newest whole one holding
@@ -1047,8 +1142,8 @@ impl Backups {
         });
         let kept_whatever = [
             newest(|_| true),
-            newest(Backup::holds_data),
-            newest(|backup| backup.holds_data() && !backup.partial),
+            newest(|backup| backup.holds_data),
+            newest(|backup| backup.holds_data && !backup.partial),
         ];
         let aged = Aged {
             now,
@@ -1057,30 +1152,65 @@ impl Backups {
                 .filter(|key| !kept_whatever.iter().flatten().any(|kept| kept == key))
                 .collect(),
         };
-        let (gone, kept): (Vec<_>, Vec<_>) = usable.iter().partition(|record| aged.out(record));
+        let (gone, kept): (Vec<_>, Vec<_>) = found.iter().partition(|record| aged.out(record));
         let gone: Vec<String> = gone
             .into_iter()
             .map(|(key, _)| key.clone())
             .chain(unusable.into_iter().map(|(key, _)| key))
             .collect();
-        self.delete(&owner.tenant, &gone, held).await?;
-        self.sweep(&home, kept.iter().map(|(_, backup)| backup), held)
+        let unlisted = self
+            .unlisted(home, kept.iter().map(|(_, backup)| backup), &memory.names)
             .await?;
+        if gone.is_empty() && unlisted.is_empty() {
+            return Ok(0);
+        }
+        // Before anything goes: the records always kept still read as they
+        // did, and the records listed are those the pass began with.
+        let mut whatever: Vec<&String> = kept_whatever.iter().flatten().collect();
+        whatever.sort();
+        whatever.dedup();
+        for key in whatever {
+            let again = match self.store.get(key).await {
+                Ok(bytes) => usable(&bytes)
+                    .and_then(|backup| belonging(home, backup))
+                    .ok(),
+                Err(StorageError::Missing { .. }) => None,
+                Err(error) => return Err(error),
+            };
+            let again = again.map(|backup| Summary::of(&backup, &mut memory.names));
+            let before = found.iter().find(|(found, _)| found == key);
+            if again.as_ref() != before.map(|(_, summary)| summary) {
+                memory.records.remove(key);
+                self.summaries.held_back(HeldBack::Differed);
+                tracing::warn!(tenant = %home.tenant, key, "a backup record read otherwise than before; nothing is pruned this pass");
+                return Ok(0);
+            }
+        }
+        if self.listed_records(under).await? != listed {
+            self.summaries.held_back(HeldBack::Listing);
+            tracing::warn!(tenant = %home.tenant, "the backup records changed while they were pruned; nothing is pruned this pass");
+            return Ok(0);
+        }
+        self.delete(&home.tenant, &gone, held).await?;
+        for key in &gone {
+            memory.records.remove(key);
+        }
+        self.delete(&home.tenant, &unlisted, held).await?;
         Ok(gone.len())
     }
 
-    /// Delete the files kept in `home` that none of `kept` lists, if
-    /// `held` is.
-    async fn sweep<'a>(
+    /// The files kept in `home` that none of `kept` lists.
+    async fn unlisted<'a>(
         &self,
         home: &Home,
-        kept: impl Iterator<Item = &'a Backup>,
-        held: &dyn Held,
-    ) -> Result<()> {
+        kept: impl Iterator<Item = &'a Summary>,
+        names: &Names,
+    ) -> Result<Vec<String>> {
         let prefix = home.files();
-        let listed: HashSet<String> = kept
-            .flat_map(Backup::files)
-            .map(|key| format!("{prefix}{key}"))
+        let numbers: HashSet<u32> = kept.flat_map(|backup| &backup.files).copied().collect();
+        let listed: HashSet<String> = numbers
+            .into_iter()
+            .map(|number| format!("{prefix}{}", names.name(number)))
             .collect();
         // The listing the check just before made, if it is of these files
         // and recent: this pass has the tenant's backups to itself.
@@ -1091,8 +1221,7 @@ impl Backups {
             }
             _ => self.keys(&prefix).await?,
         };
-        let unlisted: Vec<String> = present.difference(&listed).cloned().collect();
-        self.delete(&home.tenant, &unlisted, held).await
+        Ok(present.difference(&listed).cloned().collect())
     }
 
     /// Delete `keys` of `tenant`'s backups, [`DELETED_AT_ONCE`] at a time
@@ -1486,7 +1615,7 @@ impl Aged {
     /// Whether the record is to be forgotten: a complete one that retention
     /// drops, unless it is kept whatever its age; or a pending one left
     /// longer than any backup takes.
-    fn out(&self, (key, backup): &(String, Backup)) -> bool {
+    fn out(&self, (key, backup): &(String, Summary)) -> bool {
         if key.ends_with(PENDING) {
             chrono::Duration::from_std(PENDING_KEPT)
                 .ok()
@@ -1565,11 +1694,26 @@ async fn taken(
     }))
 }
 
+/// What a pass read of the records it did not remember.
+#[derive(Default)]
+struct ReadNow {
+    /// Those usable that did not prove themselves, and so are not kept.
+    unproven: Vec<(String, Summary)>,
+    unusable: Vec<(String, Unusable)>,
+    /// Whether one listed was gone when read.
+    gone: bool,
+}
+
+/// The record under `key`, as the store gives it.
+async fn fetched(store: &dyn Blobs, key: String) -> (String, Result<Bytes>) {
+    let got = store.get(&key).await;
+    (key, got)
+}
+
 /// The records kept in one place.
-#[derive(Debug, Default)]
 struct Records {
     /// Those this release reads that belong there, by key, oldest first.
-    usable: Vec<(String, Backup)>,
+    usable: Vec<(String, Summary)>,
     /// The others, by key, with why each cannot be used.
     unusable: Vec<(String, Unusable)>,
 }

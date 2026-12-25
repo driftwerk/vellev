@@ -223,6 +223,19 @@ the infra repo, which owns the alerts, and the numbers they stand on:
 - **Failing.** `increase(vellev_backup_failures_total[1h]) > 0` is a
   warning, not a page: `claim` is the coordinator, `backup` is the backup
   store or a tenant's own, `prune` leaves old backups and costs only space.
+- **Reading every record.** Pruning remembers what it needs of each backup
+  record and reads only the new ones (DW-1005), for a record whose ETag is
+  the MD5 of its bytes. A node's first pass over a tenant reads them all, so
+  reads stop growing with the number kept from its second turn, and a restart
+  or a new node starts again. `vellev_backup_records_unproven_total` growing
+  with every pass means the backup store's ETags are not MD5s (an encrypted
+  bucket, a store on local disk, a record put in parts): passes then read
+  every record, as before, and nothing is at risk.
+  `vellev_backup_summaries_unfit_total` growing means there is no room: what
+  is remembered takes at most 64 MiB, and at most a sixteenth of the memory
+  budget. `vellev_backup_prune_held_back_total` counts passes that deleted
+  nothing because a record was gone, read otherwise or changed under them;
+  once in a while is harmless, every pass is not.
 - **Slow.** `vellev_backup_pass_longest_recent_seconds` over half of
   `VELLEV_BACKUP_EVERY_SECS` means tenants are no longer backed up as often
   as that: the pass is behind, and backups it makes late are made later
