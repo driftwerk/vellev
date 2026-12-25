@@ -169,9 +169,10 @@ if STORE == "refusing":
     inside("; ".join(f"test ! -e {b} && touch {b}" for b in blocks))
 
 crashed = []
+first_stop = threading.Event()
 def sampled():
     try:
-        sample()
+        sample(first_stop)
     except BaseException as e:
         crashed.append(repr(e))
         raise
@@ -192,9 +193,25 @@ if KIND == "made" and asked() == asked_before:
     sys.exit(2)
 
 FILL = int(os.environ.get("FILL", "0"))
+NODE_MEMORY = int(os.environ.get("NODE_GB", "2"))
+
+def remake(node_gb, flush_rows="", malloc=""):
+    """The same data under a node made afresh, not started."""
+    subprocess.run(["docker", "rm", "-f", CONTAINER], check=True, capture_output=True)
+    os.environ.update(NODE_GB=str(node_gb), FLUSH_ROWS=flush_rows, MALLOC=malloc)
+    subprocess.run(["bash", "-c", "node create"], check=True, capture_output=True)
+
+def up():
+    subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+    for _ in range(600):
+        if call("GET", "/health/ready", timeout=5)[0] == 200 or "running=false" in state():
+            break
+        time.sleep(0.5)
+
 def fill():
-    """FILL writes published as usual, then writes with no segment able to be
-    stored until the node refuses them; then the node is killed."""
+    """FILL writes published on 4 GiB, where the node cannot be killed for them;
+    then, at its own memory and with no segment able to be stored, writes until
+    it refuses them; then the node is killed."""
     next_at, refused, taken = 100_000, 0, 0
     def write():
         nonlocal next_at, taken
@@ -204,18 +221,26 @@ def fill():
             next_at += count
             taken += 1
         return status, said
-    while taken < FILL - 1 and not died.is_set():
+    first_stop.set()
+    sampler.join()
+    remake(4)
+    up()
+    tries = 0
+    while taken < FILL - 1 and tries < 200:
+        tries += 1
         status, said = write()
         if status != 200:
             print(f"FILL publishing: {status} {said[:200]}", flush=True)
             time.sleep(2)
-        # Each flush ends before the next write, so that publishing kills nothing.
         time.sleep(8)
+    assert taken == FILL - 1, f"only {taken} writes published"
     time.sleep(30)
-    print(f"FILL published: {gauges()}", flush=True)
+    print(f"FILL published on 4 GiB: {taken + 1} writes of {count} rows; {state()}", flush=True)
     inside("; ".join(f"chmod 555 {b}" for b in blocks))
+    remake(NODE_MEMORY)
+    up()
     before = taken
-    while refused < 10 and not died.is_set():
+    while refused < 10 and "running=false" not in state():
         status, said = write()
         if status == 200:
             refused = 0
@@ -224,9 +249,9 @@ def fill():
             print(f"FILL refused: {status} {said[:200]}", flush=True)
             time.sleep(3)
     held = gauges()
-    print(f"FILL backlog: {taken - before} writes taken with no flush possible, unflushed {held.get('vellev_unflushed_bytes', 0) >> 20}MiB, {held}", flush=True)
+    print(f"FILL backlog: {taken - before} writes taken with no flush possible, unflushed {held.get('vellev_unflushed_bytes', 0) >> 20}MiB; {state()}", flush=True)
     subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
-    died.wait(30)
+    died.set()
     inside("; ".join(f"chmod 755 {b}" for b in blocks))
 
 if FILL:
@@ -340,12 +365,6 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         time.sleep(35)
     return killed_in
 
-def remake(node_gb, flush_rows="", malloc=""):
-    """The same data under a node made afresh, not started."""
-    subprocess.run(["docker", "rm", "-f", CONTAINER], check=True, capture_output=True)
-    os.environ.update(NODE_GB=str(node_gb), FLUSH_ROWS=flush_rows, MALLOC=malloc)
-    subprocess.run(["bash", "-c", "node create"], check=True, capture_output=True)
-
 def checkpoints():
     """A new one means what had to be replayed was flushed."""
     return int(inside("find /data/store -path '*/manifest/*' -type f | wc -l").strip())
@@ -452,20 +471,24 @@ def copies(order):
         acked[names[0]][:] = at_copy
         next_first = at_next
         setting = "dirty_decay_ms:0,muzzy_decay_ms:0" if arm == "A" else ""
+        if arm == "C":
+            inside("touch /data/lots")
         remake(int(NODE_GB), malloc=setting)
-        before, kills, up = checkpoints(), 0, False
+        before, kills, came = checkpoints(), 0, False
         print(f"ARM {arm}: setting {setting or 'none'}, rows accepted before {sum(c for _, c in at_copy)}, "
               f"{inside('find /data/store -type f | wc -l').strip()} files in the store", flush=True)
         for start in range(1, 6):
             if restarts(1, f"{arm}-START-{start}", more=True):
                 kills += 1
             else:
-                up = True
+                came = True
                 break
         saved = checkpoints() - before
-        print(f"ARM {arm}: killed {kills}, came up {up}, new checkpoints {saved}", flush=True)
+        print(f"ARM {arm}: killed {kills}, came up {came}, new checkpoints {saved}", flush=True)
         how = "its own settings"
-        if up and arm == "A":
+        if arm == "C":
+            print("\n".join(logged()), flush=True)
+        if came and arm == "A":
             remake(int(NODE_GB))
             stayed = 2 - restarts(2, "A-NORMAL")
             print(f"ARM A: on the normal settings up in {stayed} of 2 starts", flush=True)

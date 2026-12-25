@@ -17,9 +17,9 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 17, decay: kept, copies: AB}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 17, decay: kept, copies: AB}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 17, decay: kept, copies: BA}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 15, decay: kept, copies: ABC}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 15, decay: kept, copies: CBA}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 15, decay: kept, copies: BAC}
     steps:
       - name: Room for the node and its neighbours
         run: |
