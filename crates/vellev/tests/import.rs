@@ -262,6 +262,16 @@ struct Proxy {
     asked: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
     /// Changes whose body holds this are answered as too large.
     refusing: Arc<Mutex<Option<String>>>,
+    /// The requests a rule answered instead of passing on, in order.
+    unsent: Arc<Mutex<Vec<Unsent>>>,
+}
+
+/// A request as it came: what it takes to pass it on.
+struct Unsent {
+    method: Method,
+    path: String,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 }
 
 impl Proxy {
@@ -284,6 +294,7 @@ impl Proxy {
             rules: Arc::default(),
             asked: Arc::default(),
             refusing: Arc::default(),
+            unsent: Arc::default(),
         };
         let router = axum::Router::new()
             .fallback(Self::relay)
@@ -344,6 +355,29 @@ impl Proxy {
         });
     }
 
+    /// A request on its way to where this one passes them.
+    fn pass(&self, request: Unsent) -> reqwest::RequestBuilder {
+        let url = format!("{}{}", self.to, request.path);
+        let mut passed = self.http.request(request.method, url).body(request.body);
+        for (name, value) in &request.headers {
+            if name != reqwest::header::HOST && name != reqwest::header::CONTENT_LENGTH {
+                passed = passed.header(name, value);
+            }
+        }
+        passed
+    }
+
+    /// Pass on, late, what a rule answered instead of passing on; it is
+    /// to be taken.
+    async fn deliver(&self) {
+        let unsent = std::mem::take(&mut *self.unsent.lock().unwrap());
+        assert!(!unsent.is_empty(), "nothing was held back");
+        for request in unsent {
+            let status = self.pass(request).send().await.unwrap().status();
+            assert!(status.is_success(), "the late write was answered {status}");
+        }
+    }
+
     /// Whether every rule has been used.
     fn spent(&self) -> bool {
         self.rules.lock().unwrap().is_empty()
@@ -398,27 +432,25 @@ impl Proxy {
                 None => None,
             }
         };
+        let request = Unsent {
+            method: parts.method,
+            path: path.to_string(),
+            headers: parts.headers,
+            body,
+        };
         let (mut later, mut instead) = (None, None);
         match due {
             Some(rule) if rule.after => (later, instead) = (Some(rule.act), rule.answer),
             Some(rule) => {
                 (rule.act)(line.clone()).await;
                 if let Some((status, body)) = rule.answer {
+                    proxy.unsent.lock().unwrap().push(request);
                     return (status, axum::Json(body)).into_response();
                 }
             }
             None => {}
         }
-        let mut passed = proxy
-            .http
-            .request(parts.method, format!("{}{path}", proxy.to))
-            .body(body);
-        for (name, value) in &parts.headers {
-            if name != reqwest::header::HOST && name != reqwest::header::CONTENT_LENGTH {
-                passed = passed.header(name, value);
-            }
-        }
-        let answer = passed.send().await.unwrap();
+        let answer = proxy.pass(request).send().await.unwrap();
         let status = answer.status();
         let kind = answer.headers().get(reqwest::header::CONTENT_TYPE).cloned();
         let bytes = answer.bytes().await.unwrap();
@@ -1100,6 +1132,96 @@ async fn an_entry_written_by_another_run_while_an_object_is_settled_stops_the_ru
     );
     let entry = importing.entry(30).await.unwrap();
     assert_eq!(entry["hash"], json!("another import's"));
+}
+
+/// An import of ten notes, and then an eleventh that a run with `options`
+/// tries to copy: its write, the request after the first `skip`, does not
+/// reach the node, and the run stops. The node gets it only during the
+/// next run of the first import, once that has read the ledger and before
+/// it writes it. Answers with how that run ended.
+async fn late_write(
+    class: &'static str,
+    skip: usize,
+    options: impl FnOnce(&Importing) -> Options,
+) -> Option<(Importing, eyre::Result<Report>)> {
+    let mut importing = Importing::new(class, 10).await?;
+    importing.options.created_as = None;
+    importing.run().await.unwrap();
+    importing.weaviate.add(class, 30..31).await;
+    let held = (StatusCode::FORBIDDEN, json!("held"));
+    importing.front.answer(skip, &APPLY, held.0, held.1);
+    let _ = importing.run_as(&options(&importing)).await.unwrap_err();
+    assert!(importing.front.spent());
+    assert_eq!(importing.records.count(None).await.unwrap(), 10);
+
+    // The binding's note is written first, and then note 30.
+    let front = importing.front.clone();
+    importing
+        .front
+        .before(1, &APPLY, move |_| async move { front.deliver().await });
+    let next = importing.run().await;
+    assert!(importing.front.spent());
+    Some((importing, next))
+}
+
+#[tokio::test]
+async fn a_write_of_an_earlier_run_that_arrives_late_does_not_stop_the_run() {
+    let same = |importing: &Importing| importing.options.clone();
+    let Some((importing, next)) = late_write("VellevImportLate", 1, same).await else {
+        return;
+    };
+    assert_eq!(next.unwrap().outcome(true), Outcome::Settled);
+    assert_eq!(importing.records.count(None).await.unwrap(), 11);
+    assert_eq!(
+        importing.get(30).await.unwrap().properties,
+        mirrored(30).properties
+    );
+}
+
+#[tokio::test]
+async fn a_late_write_of_another_import_of_the_tenant_still_stops_the_run() {
+    let other = |importing: &Importing| Options {
+        state: importing.dir.path().join("other.json"),
+        ..importing.options.clone()
+    };
+    // It walks the class from the start: its page is refused, and note 30
+    // then written by itself.
+    let Some((_, next)) = late_write("VellevImportLateOther", 2, other).await else {
+        return;
+    };
+    let stopped = next.unwrap_err();
+    assert!(
+        format!("{stopped:#}").contains("is another import of the tenant running?"),
+        "{stopped:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_late_write_of_ledger_entries_alone_is_named_as_such() {
+    let Some(importing) = Importing::new("VellevImportLateNotes", 60).await else {
+        return;
+    };
+    importing.run().await.unwrap();
+    importing.unledgered().await;
+    // Taking the collection up, a run's first write after the binding's is
+    // of the entries of a page alone.
+    let options = sweeping(&importing.options);
+    let (status, body) = (StatusCode::FORBIDDEN, json!("held"));
+    importing.front.answer(1, &APPLY, status, body);
+    let _ = importing.run_as(&options).await.unwrap_err();
+    assert!(importing.front.spent());
+
+    let front = importing.front.clone();
+    importing
+        .front
+        .before(1, &APPLY, move |_| async move { front.deliver().await });
+    let stopped = importing.run_as(&options).await.unwrap_err();
+    assert!(importing.front.spent());
+    let stopped = format!("{stopped:#}");
+    assert!(stopped.contains("arrived late"), "{stopped}");
+    assert!(!stopped.contains("another import"), "{stopped}");
+
+    importing.run_as(&options).await.unwrap();
 }
 
 #[tokio::test]
