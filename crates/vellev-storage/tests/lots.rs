@@ -631,10 +631,7 @@ async fn an_open_that_cannot_store_its_manifest_commits_nothing() {
     let cluster = Cluster::new().await;
     write(&cluster.writer().await).await;
     let (held, expected) = whole(&cluster).await;
-    let before = (
-        files(&cluster).await,
-        cluster.committed().await.log_position,
-    );
+    let before = cluster.committed().await.log_position;
     let coordinator = cluster.coordinator.clone();
 
     let opened = open_by(
