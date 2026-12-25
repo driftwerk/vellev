@@ -12,7 +12,7 @@ use vellev_core::{
     NodeId, ObjectId, Property, RequestId, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{AnonBytes, HardLine, Node, NodeError, Settings, Tenant};
+use vellev_node::{AnonBytes, Freshness, HardLine, Node, NodeError, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::MemoryCoordinator;
 use vellev_storage::{Batch, Mutation, State};
@@ -1030,4 +1030,8 @@ async fn a_backlog_under_one_lot_opens_while_uploads_fail() {
     // For the upload, not for a lease another node still holds.
     let refused = format!("{:?}", third.tenant(&id).await.err());
     assert!(refused.contains("connection reset"), "{refused}");
+
+    // Reads are answered all the same, from a copy that holds what is logged.
+    let reader = third.reader(&id, Freshness::Eventual).await.unwrap();
+    assert_eq!(reader.read(State::rows), 200);
 }

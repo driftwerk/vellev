@@ -355,8 +355,8 @@ impl<T> Drop for Spawned<T> {
     }
 }
 
-/// What a walk back from the head may hold of the logs it passes: past it, what a log changes is not kept, and
-/// the log is read again as it is applied.
+/// What a walk back from the head may hold of the logs it passes: past it,
+/// what a log changes is not kept, and the log is read again as it is applied.
 struct Lean {
     limit: usize,
     spent: AtomicUsize,
@@ -2287,12 +2287,13 @@ impl Writer {
     }
 
     /// As [`Self::open`], holding about `lot_bytes` at the most of the rows
-    /// replayed and not yet in a segment, however many logs are to be
-    /// replayed (not all the open holds): each time that many are unflushed, they are built into a segment held by this writer
-    /// alone, and once all are applied one flush commits every segment with
-    /// what is left. Nothing is committed before that, so an open that ends
-    /// part way leaves the partition as it was, and the files are those any
-    /// flush writes. With less to replay, nothing is built or committed.
+    /// replayed and not yet in a segment, however many logs are to be replayed
+    /// (not all the open holds): each time that many are unflushed, they are
+    /// built into a segment held by this writer alone, and once all are
+    /// applied one flush commits every segment with what is left. Nothing is
+    /// committed before that, so an open that ends part way leaves the
+    /// partition as it was, and the files are those any flush writes. With
+    /// less to replay, nothing is built or committed.
     ///
     /// `set` sets the writer up before anything is replayed, as what is
     /// committed here is committed as it says.
