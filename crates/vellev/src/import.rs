@@ -2540,8 +2540,10 @@ impl<'a> Copying<'a> {
             // in use: another run's, from a copy of the state file, or
             // Weaviate has since been set back. Either way that copy is
             // not written over it: what Weaviate holds now is.
-            if let (true, Now::Holds(item), Some(noted)) = (after_refusal, now, &entry) {
-                let used = fresh.as_ref().unwrap_or(item).updated;
+            if let (true, Now::Holds(item), Some(noted)) =
+                (after_refusal && fresh.is_none(), now, &entry)
+            {
+                let used = item.updated;
                 let later =
                     matches!((noted.updated, used), (Some(noted), Some(used)) if noted > used);
                 if later && self.ours(noted.run.as_deref()) {
