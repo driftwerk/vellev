@@ -5683,7 +5683,7 @@ impl Writer {
     /// and stops asking for more after a minute; what is left goes with
     /// the next call, which finds it again. Finding what to delete is
     /// given a minute too, and a call that takes longer fails. What it had
-    /// read of the chain by then is kept, up to [`WALKED_KEPT_AT_MOST`],
+    /// read of the chain by then is kept, up to `WALKED_KEPT_AT_MOST`,
     /// and the next goes on from it. Nothing is deleted until one call has
     /// the whole chain above the checkpoint it deletes below.
     pub async fn clean(&self, grace: Duration) -> Result<usize> {
