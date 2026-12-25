@@ -331,6 +331,44 @@ async fn logs_under_a_checkpoint_are_not_read() {
     assert_rows(&cluster, &slow).await;
 }
 
+/// A chain of checkpoints longer than one call can read, none of which the
+/// coordinator still lists: each call goes on from the last, and the clean
+/// ends having deleted what one that read it all at once deletes.
+#[tokio::test(start_paused = true)]
+async fn a_chain_of_forgotten_checkpoints_is_cleaned_over_several_calls() {
+    const CHECKPOINTS: u64 = 100;
+    let (_, _, quick) = deep_chain(CHECKPOINTS, 1).await;
+    let expected = quick.clean(HOUR).await.unwrap();
+    assert!(expected > 0);
+
+    let (cluster, slow, writer) = deep_chain(CHECKPOINTS, 1).await;
+    cluster.clock.advance(HOUR);
+    cluster
+        .coordinator
+        .forget_history(&cluster.key, Duration::ZERO)
+        .await
+        .unwrap();
+    let incarnation = cluster.committed().await.incarnation;
+    let listed = cluster
+        .coordinator
+        .commits_after(&cluster.key, incarnation, LogPosition(0), 1_000)
+        .await
+        .unwrap();
+    assert!(listed.len() <= 2, "{} commits still listed", listed.len());
+
+    // Over 100 checkpoints, one at a time, 1.9 s each: some 200 s.
+    slow.read_millis.store(1_900, Ordering::SeqCst);
+    slow.reads.store(0, Ordering::SeqCst);
+    let (deleted, calls) = deep_cleaned_within(&writer, 6).await;
+    assert!(calls >= 3, "{calls} calls");
+    assert_eq!(deleted, expected);
+    // Each was read once: what a call had read, the next did not read again.
+    let reads = slow.reads.load(Ordering::SeqCst);
+    assert!(reads <= 110, "{reads} reads");
+    assert_eq!(writer.clean(HOUR).await.unwrap(), 0);
+    assert_rows(&cluster, &slow).await;
+}
+
 /// Small logs read first do not let many large ones be read together.
 #[tokio::test(start_paused = true)]
 async fn large_logs_are_read_within_their_budget() {
