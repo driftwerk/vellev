@@ -58,6 +58,21 @@ and come up on the next one: seen once, at 1,908 MiB, with the cause
 suspected and not measured. One write large enough is never split, and can
 kill the node on every restart.
 
+A node that is killed while it builds those lots leaves what it stored, which
+is deleted only after a later commit. So that a node killed again and again
+does not go on adding to it, lots are switched off for a tenant once three
+starts within a day, on nodes with at least as much memory, have ended early:
+killed while building them, or with the lots stored and the final commit not
+seen to be made, as when the store or the coordinator fails then. The next
+starts replay the whole backlog into memory, as before this change, and so
+hold as much memory as the backlog takes, with no bound. That is logged as a
+warning naming the tenant, and counted in
+`vellev_replays_without_lots_total`; a node killed soon after may not have
+been scraped, so the warning is the reliable sign. If such a node opens the
+tenant and stays up, there is nothing to do: lots are tried again after the
+tenant's next commit. If it is killed, start it with more memory. Waiting a
+day has lots tried again, and does not help a node too small to finish.
+
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
 to replay then opens as before, waiting for no other tenant's open. It can

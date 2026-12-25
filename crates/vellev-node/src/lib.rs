@@ -4846,6 +4846,9 @@ impl Inner {
                 Arc::new(writer)
             }
             _ if self.opened().stopped => {
+                if let Err(error) = &opened {
+                    tracing::warn!(%tenant, %error, "a load failed as the node shut down");
+                }
                 self.release(&lease, !hold.lease_was_lost()).await;
                 return Err(NodeError::Stopped);
             }
