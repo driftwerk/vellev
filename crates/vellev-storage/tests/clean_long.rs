@@ -124,9 +124,9 @@ async fn a_long_chain_on_a_slow_store_is_cleaned() {
 #[tokio::test(start_paused = true)]
 async fn a_clean_given_up_goes_on_where_it_was() {
     let (cluster, slow, writer) = long_chain(300).await;
-    // 300 links at 20 s a read, some 375 s even read 16 at a time: no one
+    // 300 links at 19 s a read, some 375 s even read 16 at a time: no one
     // call of a minute can read them.
-    slow.read_millis.store(20_000, Ordering::SeqCst);
+    slow.read_millis.store(19_000, Ordering::SeqCst);
     slow.reads.store(0, Ordering::SeqCst);
     let (deleted, calls) = cleaned_within(&writer, 12).await;
     assert!(deleted > 0);
@@ -150,5 +150,57 @@ async fn a_later_clean_reads_what_is_new() {
     assert_eq!(writer.clean(Duration::ZERO).await.unwrap(), 0);
     let reads = slow.reads.load(Ordering::SeqCst);
     assert!(reads <= 70, "{reads} reads");
+    assert_whole(&cluster, &slow, &writer).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clean_given_up_part_way_deletes_nothing() {
+    let (cluster, slow, writer) = long_chain(300).await;
+    let before = cluster.blobs.list("").await.unwrap();
+    slow.read_millis.store(19_000, Ordering::SeqCst);
+    for _ in 0..3 {
+        writer.clean(Duration::ZERO).await.unwrap_err();
+        assert_eq!(cluster.blobs.list("").await.unwrap(), before);
+    }
+}
+
+/// A log read by an earlier call, and since folded into a kept run, goes
+/// missing: the next clean finds it gone, and deletes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_kept_file_gone_missing_is_found() {
+    let (cluster, slow, writer) = long_chain(300).await;
+    slow.read_millis.store(19_000, Ordering::SeqCst);
+    // The first reads the newest logs; the second walks them into a run.
+    for _ in 0..2 {
+        writer.clean(Duration::ZERO).await.unwrap_err();
+    }
+    let files = cluster.blobs.list("").await.unwrap();
+    let mut logs: Vec<String> = files
+        .into_iter()
+        .map(|file| file.key)
+        .filter(|key| key.contains("/log/"))
+        .collect();
+    logs.sort();
+    let gone = logs[logs.len() - 2].clone();
+    cluster.blobs.delete(&gone).await.unwrap();
+    let before = cluster.blobs.list("").await.unwrap();
+    slow.read_millis.store(0, Ordering::SeqCst);
+    let refused = writer.clean(Duration::ZERO).await.unwrap_err();
+    assert!(
+        matches!(refused, StorageError::Missing { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(cluster.blobs.list("").await.unwrap(), before);
+}
+
+/// With less room than the chain takes, what there is no room for goes
+/// with the call, and the clean deletes the same.
+#[tokio::test]
+async fn no_more_is_kept_than_there_is_room_for() {
+    let (cluster, slow, writer) = long_chain(300).await;
+    writer.keep_walked_at_most(2_000).await;
+    assert!(writer.clean(Duration::ZERO).await.unwrap() > 0);
+    let kept = writer.walked_bytes().await;
+    assert!(kept > 0 && kept <= 2_000, "{kept} bytes kept");
     assert_whole(&cluster, &slow, &writer).await;
 }

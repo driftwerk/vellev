@@ -79,6 +79,22 @@ const CLEANING_AT_ONCE: usize = 16;
 /// from a store that answers as stores do, and no longer than anything
 /// that waits for it can well wait.
 const CLEANING_WITHIN: Duration = Duration::from_secs(60);
+/// How many commits a clean's walk has listed at once, at the most.
+const WALKED_AHEAD: u64 = 4_096;
+/// How many bytes of logs a clean reads at once, reckoned by the largest it
+/// has read. It reads one until it has read one, and a checkpoint alone:
+/// each holds every answer remembered when it was made (DW-1052).
+const WALKED_LOGS_AT_ONCE_BYTES: usize = 4 << 20;
+/// The most a writer keeps of the chain from one clean to the next, as
+/// reckoned here: the node's memory budget does not count it.
+const WALKED_KEPT_AT_MOST: usize = 16 << 20;
+/// What a kept link is reckoned at beside the names of the files it says.
+const WALKED_LINK_BYTES: usize = 256;
+/// What a listed file's name is reckoned at beside its own length.
+const WALKED_NAME_BYTES: usize = 96;
+/// What a log passed in a kept run is reckoned at: its hash, and the room a
+/// growing list leaves.
+const WALKED_PASSED_BYTES: usize = 16;
 
 /// How many of a segment's rows a merge gathers between one asking of its
 /// stop and the next: so that it gives up within this many rows, however
@@ -412,6 +428,345 @@ impl Ahead {
             .await;
         self.fetched.extend(fetched);
         self.fetched.remove(key)
+    }
+}
+
+/// What a clean keeps of the chain below one of its files. Files are never
+/// written over, so what one said it says for good.
+enum Link {
+    /// A log, or a run of them walked already: `to` is the next file below,
+    /// and `passed` the hashes of the names of the run's other logs, by
+    /// which one that has gone missing since is noticed.
+    Logs {
+        to: Option<String>,
+        passed: Vec<u64>,
+    },
+    Checkpoint {
+        prev: Option<String>,
+        position: LogPosition,
+    },
+}
+
+impl Link {
+    fn bytes(&self, key: &str) -> usize {
+        let (next, passed) = match self {
+            Link::Logs { to, passed } => (to, passed.len()),
+            Link::Checkpoint { prev, .. } => (prev, 0),
+        };
+        let next = next.as_ref().map_or(0, String::len);
+        WALKED_LINK_BYTES + key.len() + next + passed * WALKED_PASSED_BYTES
+    }
+}
+
+/// The hash of a file's name that a kept run holds of each log it passed.
+fn hashed(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Links of a chain, and the files its checkpoints list.
+#[derive(Default)]
+struct Links {
+    links: HashMap<String, Link>,
+    /// Each file a checkpoint read lists, once, with the position of the
+    /// newest that lists it: a clean that deletes below a position keeps the
+    /// files listed at or above it.
+    names: HashMap<String, LogPosition>,
+    /// What both are reckoned at.
+    bytes: usize,
+}
+
+impl Links {
+    /// What adding `link` under `key`, listing `listed`, would add.
+    fn cost(&self, key: &str, link: &Link, listed: &[String]) -> usize {
+        let names = listed
+            .iter()
+            .filter(|name| !self.names.contains_key(name.as_str()))
+            .map(|name| WALKED_NAME_BYTES + name.len());
+        link.bytes(key) + names.sum::<usize>()
+    }
+
+    fn insert(&mut self, key: String, link: Link, listed: Vec<String>) {
+        if let Link::Checkpoint { position, .. } = &link {
+            for name in listed {
+                match self.names.get_mut(&name) {
+                    Some(at) => *at = (*at).max(*position),
+                    None => {
+                        self.bytes += WALKED_NAME_BYTES + name.len();
+                        self.names.insert(name, *position);
+                    }
+                }
+            }
+        }
+        self.remove(&key);
+        self.bytes += link.bytes(&key);
+        self.links.insert(key, link);
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Link> {
+        let link = self.links.remove(key)?;
+        self.bytes -= link.bytes(key);
+        Some(link)
+    }
+
+    /// Keep the links `wanted`. The names stay, which keeps no fewer files.
+    fn retain(&mut self, wanted: impl Fn(&str, &Link) -> bool) {
+        let bytes = &mut self.bytes;
+        self.links.retain(|key, link| {
+            let keep = wanted(key, link);
+            if !keep {
+                *bytes -= link.bytes(key);
+            }
+            keep
+        });
+    }
+
+    /// Forget the files listed only below `base`.
+    fn forget_below(&mut self, base: LogPosition) {
+        let bytes = &mut self.bytes;
+        self.names.retain(|name, at| {
+            let keep = *at >= base;
+            if !keep {
+                *bytes -= WALKED_NAME_BYTES + name.len();
+            }
+            keep
+        });
+        self.links.shrink_to_fit();
+        self.names.shrink_to_fit();
+    }
+
+    /// Join the run of logs at `key`, which is next below that at `first`,
+    /// to it.
+    fn absorb(&mut self, first: &str, key: &str) -> bool {
+        if !self.links.contains_key(first) {
+            return false;
+        }
+        let Some(Link::Logs { to, passed }) = self.remove(key) else {
+            return false;
+        };
+        let Some(Link::Logs {
+            to: below,
+            passed: run,
+        }) = self.links.get_mut(first)
+        else {
+            return false;
+        };
+        let before = below.as_ref().map_or(0, String::len) + run.len() * WALKED_PASSED_BYTES;
+        run.push(hashed(key));
+        run.extend(passed);
+        *below = to;
+        let after = below.as_ref().map_or(0, String::len) + run.len() * WALKED_PASSED_BYTES;
+        self.bytes = self.bytes + after - before;
+        true
+    }
+}
+
+/// What a writer's cleans have read of its partition's chain, kept from one
+/// call to the next so that a walk longer than one call is given ends
+/// after several.
+struct Walked {
+    kept: Links,
+    /// The most `kept` may be reckoned at.
+    most: usize,
+    /// The size of the largest log read.
+    largest_log: usize,
+}
+
+impl Default for Walked {
+    fn default() -> Self {
+        Self {
+            kept: Links::default(),
+            most: WALKED_KEPT_AT_MOST,
+            largest_log: 0,
+        }
+    }
+}
+
+/// What is taken of a head as soon as it is decoded, and the rest of it let
+/// go: a checkpoint holds every answer remembered when it was made, and a
+/// log every row written (DW-1052).
+enum HeadRead {
+    Log(Option<String>),
+    Checkpoint(Option<String>, LogPosition, Vec<String>),
+}
+
+/// Where a walk goes from a link.
+enum Step {
+    Logs(Option<String>),
+    Checkpoint(Option<String>, LogPosition),
+}
+
+/// One call's walk: what is kept, and what it has read that there is no
+/// room to keep, which goes with the call.
+struct Walk<'a> {
+    walked: &'a mut Walked,
+    over: Links,
+}
+
+impl Walk<'_> {
+    fn contains(&self, key: &str) -> bool {
+        self.walked.kept.links.contains_key(key) || self.over.links.contains_key(key)
+    }
+
+    fn step(&self, key: &str) -> Option<Step> {
+        let kept = self.walked.kept.links.get(key);
+        Some(match kept.or_else(|| self.over.links.get(key))? {
+            Link::Logs { to, .. } => Step::Logs(to.clone()),
+            Link::Checkpoint { prev, position } => Step::Checkpoint(prev.clone(), *position),
+        })
+    }
+
+    /// Take in what the file under `key`, of `size` bytes, says.
+    fn keep(&mut self, key: String, head: HeadRead, size: usize) {
+        let (link, listed) = match head {
+            HeadRead::Log(to) => {
+                self.walked.largest_log = self.walked.largest_log.max(size);
+                let passed = Vec::new();
+                (Link::Logs { to, passed }, Vec::new())
+            }
+            HeadRead::Checkpoint(prev, position, listed) => {
+                (Link::Checkpoint { prev, position }, listed)
+            }
+        };
+        let kept = &self.walked.kept;
+        match kept.bytes + kept.cost(&key, &link, &listed) <= self.walked.most {
+            true => self.walked.kept.insert(key, link, listed),
+            false => self.over.insert(key, link, listed),
+        }
+    }
+
+    fn absorb(&mut self, first: &str, key: &str) -> bool {
+        match self.walked.kept.links.contains_key(first) {
+            true => self.walked.kept.absorb(first, key),
+            false => self.over.absorb(first, key),
+        }
+    }
+
+    /// Whether a checkpoint at or above `base` lists `name`.
+    fn listed_above(&self, name: &str, base: LogPosition) -> bool {
+        [&self.walked.kept, &self.over]
+            .iter()
+            .any(|links| links.names.get(name).is_some_and(|at| *at >= base))
+    }
+
+    fn logs_at_once(&self) -> usize {
+        match self.walked.largest_log {
+            0 => 1,
+            largest => (WALKED_LOGS_AT_ONCE_BYTES / largest).clamp(1, FETCHED_AT_ONCE),
+        }
+    }
+}
+
+/// Fetch the head under `key` and take what a clean keeps of it, with the
+/// size of its file.
+async fn read_head(partition: &Partition, key: &str) -> Result<(HeadRead, usize)> {
+    let frame = partition.fetch(key).await?;
+    let size = frame.len();
+    let decoding = key.to_string();
+    let read = tokio::task::spawn_blocking(account::carried(move || {
+        Ok::<_, StorageError>(match decode_head(&decoding, &frame)? {
+            Head::Log(log) => HeadRead::Log(log.prev),
+            Head::Manifest(manifest) => {
+                let listed = listed_by(&manifest).map(str::to_string).collect();
+                HeadRead::Checkpoint(manifest.prev, manifest.position, listed)
+            }
+        })
+    }))
+    .await
+    .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))?;
+    Ok((read, size))
+}
+
+/// How far down a clean's walk has had commits listed, and how many it
+/// asks for next.
+struct Listing {
+    from: u64,
+    window: u64,
+}
+
+impl Listing {
+    /// Read ahead of a walk that has reached `key`: the commits the
+    /// coordinator records from there down to above `bottom`, a window of
+    /// them, each taken in as soon as it is read, so that a call given up
+    /// keeps it. What cannot be listed or read is left for the walk to
+    /// fetch alone.
+    async fn read_ahead(
+        &mut self,
+        partition: &Partition,
+        walk: &mut Walk<'_>,
+        key: &str,
+        bottom: LogPosition,
+    ) {
+        let Some(commits) = partition.commits.as_ref() else {
+            return;
+        };
+        let Some(at) = Layout(&partition.key).position(key) else {
+            return;
+        };
+        if at.0 >= self.from || at <= bottom {
+            return;
+        }
+        // From where the walk is, not from where the last window ended: it
+        // may have passed a long way down what was read before.
+        let from = at.0 + 1;
+        let (below, window) = next_window(from, self.window, bottom);
+        let (of, incarnation) = (&partition.key, partition.incarnation);
+        let limit = (from - below) as usize;
+        let asked = account::unaccounted(|| {
+            commits.commits_after(of, incarnation, LogPosition(below), limit)
+        })
+        .await;
+        let points = match asked {
+            Ok(points) => account::taken(points),
+            Err(error) => {
+                tracing::warn!(partition = %partition.key, %error, "the commits to clean up below could not be listed; fetching them one by one");
+                self.from = 0;
+                return;
+            }
+        };
+        self.from = below + 1;
+        self.window = window.min(WALKED_AHEAD);
+        // The newest first, as the walk comes to them.
+        let mut keys = points
+            .into_iter()
+            .rev()
+            .filter(|point| point.position <= at)
+            .map(|point| point.head.0)
+            .filter(|key| !walk.contains(key))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .peekable();
+        let mut under_way = futures::stream::FuturesUnordered::new();
+        // Whether what is under way is a checkpoint, which is read alone.
+        let mut alone = false;
+        loop {
+            while !alone {
+                let Some(next) = keys.peek() else { break };
+                let checkpoint = crate::blobs::named_as_checkpoint(next);
+                let room = match checkpoint {
+                    true => under_way.is_empty(),
+                    false => under_way.len() < walk.logs_at_once(),
+                };
+                if !room {
+                    break;
+                }
+                let Some(key) = keys.next() else { break };
+                alone = checkpoint;
+                under_way.push(async move {
+                    let read = read_head(partition, &key).await;
+                    (key, read)
+                });
+            }
+            let Some((key, read)) = under_way.next().await else {
+                break;
+            };
+            alone = false;
+            if let Ok((head, size)) = read {
+                walk.keep(key, head, size);
+            }
+        }
     }
 }
 
@@ -1618,6 +1973,8 @@ pub struct Writer {
     /// The files a merge under way has uploaded and not yet committed or
     /// dropped: [`Self::clean`] leaves them, however old.
     keeping: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// What [`Self::clean`] has read of the chain.
+    walked: Mutex<Walked>,
     /// A gate a merge waits at between its build and its commit, if a test
     /// has set one: see [`Self::hold_merges_before_commit`].
     merge_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
@@ -2131,6 +2488,7 @@ impl Writer {
             epoch: Arc::default(),
             merge_build: Mutex::new(()),
             keeping: Arc::default(),
+            walked: Mutex::default(),
             merge_gate: std::sync::Mutex::new(None),
             plan_gate: std::sync::Mutex::new(None),
             asked_gate: std::sync::Mutex::new(None),
@@ -5324,7 +5682,10 @@ impl Writer {
     /// deletes at most [`Self::CLEANED_AT_ONCE`] files, several at a time,
     /// and stops asking for more after a minute; what is left goes with
     /// the next call, which finds it again. Finding what to delete is
-    /// given a minute too, and a call that takes longer fails.
+    /// given a minute too, and a call that takes longer fails. What it had
+    /// read of the chain by then is kept, up to [`WALKED_KEPT_AT_MOST`],
+    /// and the next goes on from it. Nothing is deleted until one call has
+    /// the whole chain above the checkpoint it deletes below.
     pub async fn clean(&self, grace: Duration) -> Result<usize> {
         self.not_lost()?;
         let _building = self.building(Holder::Clean).await;
@@ -5482,55 +5843,106 @@ impl Writer {
             .map(|at| LogPosition(at.0.saturating_sub(1)))
             .chain(cap)
             .fold(position, std::cmp::min);
+        // Held in place, so that a call given up leaves what it has read.
+        let mut walked = self.walked.lock().await;
+        // What an earlier call read of files not all still there is not taken.
+        let there: HashSet<&str> = listed.iter().map(|file| file.key.as_str()).collect();
+        let hashes: HashSet<u64> = there.iter().map(|key| hashed(key)).collect();
+        walked.kept.retain(|key, link| {
+            let all_there = match link {
+                Link::Logs { passed, .. } => passed.iter().all(|log| hashes.contains(log)),
+                Link::Checkpoint { .. } => true,
+            };
+            all_there && there.contains(key)
+        });
+        drop(hashes);
+        let mut walk = Walk {
+            walked: &mut walked,
+            over: Links::default(),
+        };
+        // Nothing at or below what a clean recorded it deletes below is read
+        // ahead: it may well be gone.
+        let bottom = recorded
+            .as_ref()
+            .map_or(LogPosition(0), |recorded| recorded.position);
+        let mut listing = Listing {
+            from: position.0 + 1,
+            window: FETCHED_FIRST,
+        };
         let mut cursor = head;
-        // What is kept of the checkpoints walked: the files they list, and
-        // the oldest one's key and position. Not the checkpoints, each of
-        // which holds every answer remembered when it was made (DW-1052).
-        let mut kept: HashSet<String> = HashSet::new();
+        // The oldest checkpoint passed: its key and position.
         let mut oldest: Option<(String, LogPosition)> = None;
         // Whether the walk has passed the checkpoint a clean recorded it
         // deleted below: past it, and only there, a checkpoint missing is a
         // clean's work.
         let mut passed = false;
+        // The first file of the run of logs the walk is in, and the links
+        // it goes by, which are all that is kept once it has ended.
+        let mut run: Option<String> = None;
+        let mut visited: HashSet<String> = HashSet::new();
         let base = loop {
             let Some(key) = cursor else { break None };
-            let frame = match self.partition.fetch(&key).await {
-                Err(StorageError::Missing { .. }) if passed => {
-                    tracing::debug!(
-                        partition = %self.lease.key,
-                        missing = key,
-                        "a clean's walk ends where an earlier clean deleted"
-                    );
-                    break oldest;
+            if !walk.contains(&key) {
+                listing
+                    .read_ahead(&self.partition, &mut walk, &key, bottom)
+                    .await;
+            }
+            if !walk.contains(&key) {
+                match read_head(&self.partition, &key).await {
+                    Err(StorageError::Missing { .. }) if passed => {
+                        tracing::debug!(
+                            partition = %self.lease.key,
+                            missing = key,
+                            "a clean's walk ends where an earlier clean deleted"
+                        );
+                        break oldest;
+                    }
+                    read => {
+                        let (head, size) = read?;
+                        walk.keep(key.clone(), head, size);
+                    }
                 }
-                fetched => fetched?,
+            }
+            let Some(step) = walk.step(&key) else {
+                return Err(StorageError::corrupt(&key, "it was read and not taken in"));
             };
-            cursor = match decode_head(&key, &frame)? {
-                Head::Log(log) => log.prev,
-                Head::Manifest(manifest) if manifest.position <= floor => {
-                    kept.extend(listed_by(&manifest).map(str::to_string));
-                    break Some((key, manifest.position));
+            cursor = match step {
+                Step::Logs(to) => {
+                    let joined = run.as_ref().is_some_and(|first| walk.absorb(first, &key));
+                    if !joined {
+                        visited.insert(key.clone());
+                        run = Some(key);
+                    }
+                    to
                 }
-                Head::Manifest(manifest) => {
+                Step::Checkpoint(prev, position) => {
+                    run = None;
+                    visited.insert(key.clone());
+                    if position <= floor {
+                        break Some((key, position));
+                    }
                     passed |= recorded
                         .as_ref()
                         .is_some_and(|recorded| recorded.base.0 == key);
-                    kept.extend(listed_by(&manifest).map(str::to_string));
-                    oldest = Some((key, manifest.position));
-                    manifest.prev
+                    oldest = Some((key, position));
+                    prev
                 }
             };
         };
         let Some((base_key, base)) = base else {
             return Ok(Unneeded::default());
         };
+        // What is below the base is to be deleted, and is read again by a
+        // walk that must go there.
+        walk.walked.kept.retain(|key, _| visited.contains(key));
+        walk.walked.kept.forget_below(base);
         let merging = self.keeping.lock().expect("keeping lock").clone();
         let orphans = files
             .iter()
             .filter(|(file, at)| {
                 *at < base
                     && file.modified < cutoff
-                    && !kept.contains(file.key.as_str())
+                    && !walk.listed_above(&file.key, base)
                     && !merging.contains(&file.key)
             })
             .map(|(file, _)| file.key.clone())
@@ -5545,6 +5957,19 @@ impl Writer {
                 passed,
             }),
         })
+    }
+
+    /// What is kept of the chain between cleans, as it is reckoned. For
+    /// tests.
+    #[doc(hidden)]
+    pub async fn walked_bytes(&self) -> usize {
+        self.walked.lock().await.kept.bytes
+    }
+
+    /// Keep no more than `bytes` of the chain between cleans. For tests.
+    #[doc(hidden)]
+    pub async fn keep_walked_at_most(&self, bytes: usize) {
+        self.walked.lock().await.most = bytes;
     }
 
     /// Whether something holds the writer now, as whatever commits does
