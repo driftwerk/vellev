@@ -724,16 +724,26 @@ async fn an_open_whose_commit_is_never_answered_gives_up_of_itself() {
 
 /// Wait until something is committed past `before`.
 async fn committed_past(cluster: &Cluster, before: LogPosition) {
-    while cluster.committed().await.log_position == before {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let passed = async {
+        while cluster.committed().await.log_position == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), passed)
+        .await
+        .expect("nothing was committed past it in 120 s");
 }
 
 /// Wait until a commit has been asked of `coordinator` and left unanswered.
 async fn asked(coordinator: &Unreliable) {
-    while coordinator.asked_unanswered.load(Ordering::SeqCst) == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let asked = async {
+        while coordinator.asked_unanswered.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), asked)
+        .await
+        .expect("no commit was asked for in 120 s");
 }
 
 /// The one commit of an open in lots is refused; or the open is given up
