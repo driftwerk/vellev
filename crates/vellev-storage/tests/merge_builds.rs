@@ -2658,17 +2658,18 @@ async fn a_clean_gives_way_to_a_merge_at_its_commit() {
     let writer = flushed(&cluster, &builds, 2).await;
     let (gate, merging) = at_its_gate(&writer).await;
     let lock = writer.building_when_free().await;
-    // The lock is queued for in turn: the clean first, then the merge.
-    let cleaning = tokio::spawn({
-        let writer = writer.clone();
-        async move { writer.clean_giving_way(Duration::ZERO).await }
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The lock is queued for in turn: the clean first, which one poll puts
+    // there, then the merge.
+    let mut cleaning = Box::pin(writer.clean_giving_way(Duration::ZERO));
+    assert!(futures::poll!(&mut cleaning).is_pending());
     gate.release.notify_one();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(60, "the merge never came for the lock", || {
+        writer.waiting_for_building() == 1
+    })
+    .await;
     drop(lock);
     let cleaned = within(60, "the clean never ended", cleaning).await;
-    assert_eq!(cleaned.unwrap().unwrap(), 0);
+    assert_eq!(cleaned.unwrap(), 0);
     assert!(writer.clean_unfinished(), "the clean did not give way");
     let merged = within(60, "the merge never ended", merging).await;
     assert!(merged.unwrap().unwrap().is_some());

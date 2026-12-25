@@ -704,6 +704,33 @@ async fn a_clean_that_gets_nowhere_leaves_the_queue() {
     assert!(takes_the_turn(&third.2).await);
 }
 
+/// Nor does one that waited, and then found room for what it read and so
+/// never came to ask.
+#[tokio::test(start_paused = true)]
+async fn a_writer_that_finds_room_leaves_the_queue() {
+    // Room for what one call reads, and not for what two do.
+    let room = WalkRoom::of(30_000);
+    let filler = long_chain(300).await;
+    let first = long_chain(300).await;
+    let second = long_chain(300).await;
+    let third = long_chain(300).await;
+    for (_, slow, writer) in [&filler, &first, &second, &third] {
+        writer.keep_walked_in(room.clone()).await;
+        slow.read_millis.store(19_000, Ordering::SeqCst);
+    }
+    filler.2.clean(Duration::ZERO).await.unwrap_err();
+    first.2.clean(Duration::ZERO).await.unwrap_err();
+    second.2.clean(Duration::ZERO).await.unwrap_err();
+    assert!(first.2.holds_walk_turn().await);
+    assert!(!second.2.holds_walk_turn().await);
+    drop(filler);
+    drop(first);
+    second.2.clean(Duration::ZERO).await.unwrap_err();
+    assert!(second.2.walked_bytes().await > 0);
+    assert!(!second.2.holds_walk_turn().await, "it asked for the turn");
+    assert!(takes_the_turn(&third.2).await);
+}
+
 /// What one call read is not counted as the next one's: a call that runs
 /// out of time while still listing has got no further.
 #[tokio::test(start_paused = true)]
