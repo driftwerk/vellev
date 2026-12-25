@@ -244,7 +244,7 @@ def fill():
     tail = os.environ.get("TAIL_BODY_MIB")
     left = max(100, count * int(tail) // BODY_MIB) if tail else count
     unreachable = 0
-    while refused < 10 and "running=false" not in state():
+    while refused < 10 and "running=false" not in state() and taken - before < int(os.environ.get("TAIL_WRITES", "1000000")):
         status, said = write(left)
         if status == 200:
             refused = 0
