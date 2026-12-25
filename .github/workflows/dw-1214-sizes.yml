@@ -1,0 +1,41 @@
+# DW-1214 scratch. DO NOT MERGE.
+name: DW-1214 sizes
+on:
+  push:
+    branches: ['dw-1214-sizes-*']
+permissions:
+  contents: read
+env:
+  STEP1: 22cea475dd67e49353c4197a1389b12d43ef67bf
+jobs:
+  sizes:
+    name: Stored against resident, text and vectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: |
+          set -euo pipefail
+          git worktree add -q "$RUNNER_TEMP/src" "$STEP1"
+          docker build -q -t vellev:step1 "$RUNNER_TEMP/src"
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          docker run -d --name embed --network prove -v "$PWD/measure:/m:ro" python:3-slim python -u /m/embed_varied.py
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Measure
+        run: |
+          set -o pipefail
+          python3 -u measure/sizes.py step1=$STEP1 | tee sizes.out
+          { echo '```'; grep '^SIZES' sizes.out; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sizes
+          path: sizes.out

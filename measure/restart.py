@@ -25,10 +25,10 @@ FILL_BOUND_MIB = 2048
 ARMS = ("write", "readwrite", "warmwrite", "uploadsfail")
 SMALL_REPEATS = 5
 
-MODE = sys.argv[1]
-SIZE, COPY = (int(sys.argv[2]), int(sys.argv[3])) if MODE != "prove" else (0, 0)
-SHAS = dict(a.split("=", 1) for a in sys.argv[4 if MODE != "prove" else 2:])
-FILLER = "vellev:" + next(iter(SHAS))
+MODE = sys.argv[1] if __name__ == "__main__" else "imported"
+SIZE, COPY = (int(sys.argv[2]), int(sys.argv[3])) if MODE in ("measure", "small") else (0, 0)
+SHAS = {} if MODE == "imported" else dict(a.split("=", 1) for a in sys.argv[2 if MODE == "prove" else 4:])
+FILLER = "vellev:" + next(iter(SHAS), "unset")
 
 rng = random.Random(COPY)
 WORDS = [f"w{i}" for i in range(20000)]
@@ -159,6 +159,10 @@ def sql(said, database="postgres"):
 
 def files(kind):
     return int(inside(f"find /data/store -path '*/{kind}/*' -type f | wc -l").strip())
+
+
+def assert_ok(status, said):
+    assert 200 <= status < 300, f"{status}: {said[:200]}"
 
 
 def fill(published_writes, rows_a_write, tail_writes, tail_rows=None):
@@ -398,4 +402,5 @@ def prove():
     sys.exit(0 if caught else 1)
 
 
-{"prove": prove, "measure": measure, "small": small}[MODE]()
+if __name__ == "__main__":
+    {"prove": prove, "measure": measure, "small": small}[MODE]()
