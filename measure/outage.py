@@ -191,6 +191,46 @@ if KIND == "made" and asked() == asked_before:
     print("OUTAGE VOID: vectors were to be made and the embedding server was never asked", flush=True)
     sys.exit(2)
 
+FILL = int(os.environ.get("FILL", "0"))
+def fill():
+    """FILL writes published as usual, then writes with no segment able to be
+    stored until the node refuses them; then the node is killed."""
+    next_at, refused, taken = 100_000, 0, 0
+    def write():
+        nonlocal next_at, taken
+        status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(next_at, count, pool))
+        if status == 200:
+            acked[names[0]].append((next_at, count))
+            next_at += count
+            taken += 1
+        return status, said
+    while taken < FILL - 1 and not died.is_set():
+        status, said = write()
+        if status != 200:
+            print(f"FILL publishing: {status} {said[:200]}", flush=True)
+            time.sleep(2)
+    time.sleep(30)
+    print(f"FILL published: {gauges()}", flush=True)
+    inside("; ".join(f"chmod 555 {b}" for b in blocks))
+    before = taken
+    while refused < 10 and not died.is_set():
+        status, said = write()
+        if status == 200:
+            refused = 0
+        else:
+            refused += 1
+            print(f"FILL refused: {status} {said[:200]}", flush=True)
+            time.sleep(3)
+    held = gauges()
+    print(f"FILL backlog: {taken - before} writes taken with no flush possible, unflushed {held.get('vellev_unflushed_bytes', 0) >> 20}MiB, {held}", flush=True)
+    subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
+    died.wait(30)
+    inside("; ".join(f"chmod 755 {b}" for b in blocks))
+
+if FILL:
+    fill()
+    OUTAGE = 0
+
 slowest, reads, slowest_read = 0.0, {}, 0.0
 lock = threading.Lock()
 until = time.time() + OUTAGE
@@ -242,13 +282,16 @@ if STORE == "refusing":
 killed = state()
 # How many times to start a killed node again, one after another, with no sender.
 RESTARTS, WATCH = int(os.environ.get("RESTARTS", "0")), 120
+# More memory for one start, to get a looping node out; empty for none.
+UNSTICK, NODE_GB = os.environ.get("UNSTICK", ""), os.environ.get("NODE_GB", "2")
 next_first = 5_000_000
 
-def restarts():
+def restarts(starts=RESTARTS, label="RESTART", more=False):
     """Each start is a life. Nothing warms a tenant the node writes for, so one
     write of 10 rows opens it; no other load."""
     global next_first
-    for n in range(1, RESTARTS + 1):
+    killed_in = 0
+    for n in range(1, starts + 1):
         died.clear()
         stop = threading.Event()
         subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
@@ -271,21 +314,77 @@ def restarts():
         replayed = f"unflushed {most('vellev_unflushed_bytes')}MiB, flush build {most('vellev_flush_build_bytes')}MiB, tenant {most('vellev_tenants_resident_bytes')}MiB"
         took = "never" if opened is None else f"after {opened:.1f}s"
         said = f"killed after {life['ran']:.1f}s" if life["died"] else f"still up after {life['ran']:.1f}s"
-        print(f"RESTART {n}: {said}, peak anon {peak}MiB, write taken {took}; most seen: {replayed}; {state()}", flush=True)
+        killed_in += life["died"]
+        print(f"{label} {n}: {said}, peak anon {peak}MiB, write taken {took}; most seen: {replayed}; {state()}", flush=True)
         # The last is left as it is, so that its rows are counted on the node
         # in its own memory.
-        if n == RESTARTS:
+        if n == starts and not more:
             break
         if not life["died"]:
             subprocess.run(["docker", "kill", CONTAINER], check=True, capture_output=True)
         # Its leases run out.
         time.sleep(35)
+    return killed_in
+
+def memory(size):
+    subprocess.run(["docker", "update", f"--memory={size}", f"--memory-swap={size}", CONTAINER], check=True, capture_output=True)
+
+def unstick():
+    """One start with more memory: opened by a read, and only if that does not
+    flush, by a write too. Watched until nothing is left unflushed."""
+    global next_first
+    memory(UNSTICK)
+    died.clear()
+    stop = threading.Event()
+    subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+    watched = threading.Thread(target=sample, args=(stop,), daemon=True)
+    watched.start()
+    began, seen_high, flushed, wrote, opened = time.time(), False, None, None, None
+    while time.time() - began < 400 and not died.is_set() and flushed is None:
+        if opened is None:
+            status, _ = call("POST", f"/v1/tenants/{names[0]}/collections/docs/list", json.dumps({"limit": 1}).encode(), 120)
+            if status == 200:
+                opened = time.time() - began
+        elif wrote is None and time.time() - began > opened + 90:
+            status, _ = call("POST", f"/v1/tenants/{names[0]}/changes", changes(next_first, 10, small), 120)
+            if status == 200:
+                wrote = time.time() - began
+                acked[names[0]].append((next_first, 10))
+                next_first += 10
+        held = gauges().get("vellev_unflushed_bytes")
+        if opened is not None and held is not None:
+            if held > 50 << 20:
+                seen_high = True
+            elif held < 1 << 20:
+                flushed = time.time() - began
+        died.wait(1)
+    # A while longer, for the flush to have been wholly taken in.
+    died.wait(20)
+    stop.set()
+    watched.join()
+    life = lives[-1]
+    peak = max((r[1] for r in life["rows"]), default=0)
+    at = lambda t: "never" if t is None else f"{t:.1f}s"
+    print(f"UNSTICK at {UNSTICK}: opened by a read {at(opened)}, write sent and taken {at(wrote)}, a large backlog seen {seen_high}, "
+          f"nothing left unflushed at {at(flushed)}, peak anon {peak}MiB, died {life['died']}; {state()}", flush=True)
+    if not life["died"]:
+        subprocess.run(["docker", "kill", CONTAINER], check=True, capture_output=True)
+    time.sleep(35)
+    memory(f"{NODE_GB}g")
 
 if died.is_set():
     # Started again for the rows it had acknowledged, after its leases run out.
     time.sleep(35)
     inside("mv /data/prof/* /data/first/ 2>/dev/null; true")
-if died.is_set() and RESTARTS:
+if died.is_set() and UNSTICK:
+    looping = restarts(3, "BEFORE", more=True)
+    print(f"LOOPING {looping} of 3 starts killed at {NODE_GB}g", flush=True)
+    if looping == 3:
+        unstick()
+        restarts()
+    else:
+        print("NOT LOOPING: this run did not reach the state the case is about", flush=True)
+elif died.is_set() and RESTARTS:
     restarts()
 elif died.is_set():
     subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)

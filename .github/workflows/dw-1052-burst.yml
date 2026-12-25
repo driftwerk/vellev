@@ -16,7 +16,12 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 5}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 5, unstick: 4g, fill: 0}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 5, unstick: 4g, fill: 0}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 5, unstick: 4g, fill: 0}
+          - {node: 4, body: 15, kind: made, run: 6, restarts: 5, unstick: "", fill: 6}
+          - {node: 4, body: 15, kind: made, run: 12, restarts: 5, unstick: "", fill: 12}
+          - {node: 4, body: 15, kind: made, run: 18, restarts: 5, unstick: "", fill: 18}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -49,6 +54,8 @@ jobs:
           KIND: ${{ matrix.kind }}
           NODE_GB: ${{ matrix.node }}
           RESTARTS: ${{ matrix.restarts }}
+          UNSTICK: ${{ matrix.unstick }}
+          FILL: ${{ matrix.fill }}
           LIMIT: "2700"
       - uses: actions/upload-artifact@v4
         if: always()
