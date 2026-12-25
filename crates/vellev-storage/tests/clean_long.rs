@@ -26,6 +26,7 @@ struct Slow {
     reading: AtomicUsize,
     most_reading: AtomicUsize,
     young_from: AtomicU64,
+    delete_millis: AtomicU64,
 }
 
 #[async_trait]
@@ -62,6 +63,10 @@ impl Blobs for Slow {
         Ok(listed)
     }
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        let millis = self.delete_millis.load(Ordering::SeqCst);
+        if millis > 0 {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+        }
         self.inner.delete(key).await
     }
 }
@@ -87,6 +92,7 @@ async fn long_chain(commits: u64) -> (Cluster, Arc<Slow>, Writer) {
         reading: AtomicUsize::new(0),
         most_reading: AtomicUsize::new(0),
         young_from: AtomicU64::new(0),
+        delete_millis: AtomicU64::new(0),
     });
     cluster.blobs = slow.clone();
     let writer = cluster.writer().await;
@@ -544,4 +550,110 @@ async fn a_flush_and_a_restore_between_calls_are_walked() {
     let (deleted, _) = deep_cleaned_within(&writer, 20).await;
     assert!(deleted > 0);
     assert_rows(&cluster, &slow).await;
+}
+
+/// A chain with `commits` logs under its latest checkpoint, none needed,
+/// whose writer keeps what it reads under a turn.
+async fn much_to_delete(commits: u64) -> (Cluster, Arc<Slow>, Writer) {
+    let (cluster, slow, writer) = long_chain(commits).await;
+    writer.flush().await.unwrap();
+    writer.keep_walked_in(WalkRoom::of(0)).await;
+    (cluster, slow, writer)
+}
+
+/// What one call deletes of [`much_to_delete`].
+async fn deleted_at_once(commits: u64) -> usize {
+    let (_, _, writer) = much_to_delete(commits).await;
+    writer.clean(Duration::ZERO).await.unwrap()
+}
+
+/// A clean that gives way between lots of deletions says it has not
+/// finished and keeps its turn, and the next deletes the rest.
+#[tokio::test(start_paused = true)]
+async fn a_clean_that_gives_way_while_deleting_is_not_done_with() {
+    let all = deleted_at_once(60).await;
+    let (cluster, slow, writer) = much_to_delete(60).await;
+    slow.delete_millis.store(1_000, Ordering::SeqCst);
+    let (cut, flushed) = tokio::join!(writer.clean_giving_way(Duration::ZERO), async {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        writer.flush().await
+    });
+    flushed.unwrap();
+    let cut = cut.unwrap();
+    assert!(cut > 0 && cut < all, "{cut} of {all}");
+    assert!(writer.clean_unfinished());
+    assert!(writer.holds_walk_turn().await);
+
+    slow.delete_millis.store(0, Ordering::SeqCst);
+    let rest = writer.clean_giving_way(Duration::ZERO).await.unwrap();
+    assert_eq!(cut + rest, all);
+    assert!(!writer.clean_unfinished());
+    assert!(!writer.holds_walk_turn().await);
+    assert_whole(&cluster, &slow, &writer).await;
+}
+
+/// So does one whose deletions take longer than it is given.
+#[tokio::test(start_paused = true)]
+async fn a_clean_that_runs_out_of_time_deleting_is_not_done_with() {
+    let all = deleted_at_once(60).await;
+    let (cluster, slow, writer) = much_to_delete(60).await;
+    slow.delete_millis.store(25_000, Ordering::SeqCst);
+    let cut = writer.clean(Duration::ZERO).await.unwrap();
+    assert!(cut > 0 && cut < all, "{cut} of {all}");
+    assert!(writer.clean_unfinished());
+    assert!(writer.holds_walk_turn().await);
+
+    slow.delete_millis.store(0, Ordering::SeqCst);
+    assert_eq!(cut + writer.clean(Duration::ZERO).await.unwrap(), all);
+    assert!(!writer.clean_unfinished());
+    assert!(!writer.holds_walk_turn().await);
+    assert_whole(&cluster, &slow, &writer).await;
+}
+
+/// A call that gives way while walking, after one that deleted as many as
+/// one does, leaves the clean unfinished.
+#[tokio::test(start_paused = true)]
+async fn giving_way_after_a_full_lot_leaves_the_clean_unfinished() {
+    let (cluster, slow, writer) = much_to_delete(1_100).await;
+    let first = writer.clean(Duration::ZERO).await.unwrap();
+    assert_eq!(first, Writer::CLEANED_AT_ONCE);
+    assert!(!writer.clean_unfinished());
+    assert!(writer.holds_walk_turn().await);
+    for n in 0..3 {
+        writer.commit(vec![written(n)]).await.unwrap();
+    }
+    slow.read_millis.store(5_000, Ordering::SeqCst);
+    let (second, flushed) = tokio::join!(writer.clean_giving_way(Duration::ZERO), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        writer.flush().await
+    });
+    flushed.unwrap();
+    assert_eq!(second.unwrap(), 0);
+    assert!(writer.clean_unfinished());
+
+    slow.read_millis.store(0, Ordering::SeqCst);
+    assert!(writer.clean(Duration::ZERO).await.unwrap() > 0);
+    assert!(!writer.clean_unfinished());
+    assert_whole(&cluster, &slow, &writer).await;
+}
+
+/// A writer that waited for the turn and whose walk ended without it holds
+/// no one else back.
+#[tokio::test(start_paused = true)]
+async fn a_walk_that_ends_leaves_the_queue() {
+    let room = WalkRoom::of(0);
+    let first = long_chain(300).await;
+    let second = long_chain(300).await;
+    let third = long_chain(300).await;
+    for (_, slow, writer) in [&first, &second, &third] {
+        writer.keep_walked_in(room.clone()).await;
+        slow.read_millis.store(19_000, Ordering::SeqCst);
+    }
+    first.2.clean(Duration::ZERO).await.unwrap_err();
+    second.2.clean(Duration::ZERO).await.unwrap_err();
+    assert!(first.2.holds_walk_turn().await);
+    second.1.read_millis.store(0, Ordering::SeqCst);
+    second.2.clean(Duration::ZERO).await.unwrap();
+    drop(first);
+    assert!(takes_the_turn(&third.2).await);
 }

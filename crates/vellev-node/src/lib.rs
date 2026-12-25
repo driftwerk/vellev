@@ -2093,7 +2093,10 @@ impl TenantWork {
             let more = cleaned.map_err(|error| self.failed(error))?;
             deleted += more;
             if more < Writer::CLEANED_AT_ONCE {
-                *self.cleaned_at() = Instant::now();
+                // One that stopped with work left is not done with.
+                if !self.writer.clean_unfinished() {
+                    *self.cleaned_at() = Instant::now();
+                }
                 return Ok(deleted);
             }
         }
