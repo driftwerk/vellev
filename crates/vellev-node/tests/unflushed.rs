@@ -1027,5 +1027,7 @@ async fn a_backlog_under_one_lot_opens_while_uploads_fail() {
 
     // A lot of an eighth of it.
     let third = node(Some(held / 2));
-    assert!(third.tenant(&id).await.is_err());
+    // For the upload, not for a lease another node still holds.
+    let refused = format!("{:?}", third.tenant(&id).await.err());
+    assert!(refused.contains("connection reset"), "{refused}");
 }
