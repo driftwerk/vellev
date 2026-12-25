@@ -13,7 +13,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from judge import judge
 TENANTS, OUTAGE = int(os.environ.get("SENDERS", "20")), int(os.environ.get("OUTAGE", "300"))
 BODY_MIB = int(os.environ.get("BODY_MIB", "32"))
-rng = random.Random(1)
+# SEED: what a data set is built from, so that sets built apart differ.
+SEED = int(os.environ.get("SEED") or "1")
+rng = random.Random(SEED)
+print(f"SET case={os.environ.get('CASE', '')} seed={SEED}", flush=True)
 WORDS = [f"w{i}" for i in range(20000)]
 
 def call(method, path, body=None, timeout=600, named=None):
@@ -116,6 +119,13 @@ def sample(stop=None):
                 row = (round(time.time() - began, 2), anon >> 20, held, {"file_mib": int(stat.get("file", 0)) >> 20, "kernel_mib": int(stat.get("kernel", 0)) >> 20, "current_mib": int(cgroup("memory.current") or 0) >> 20, "in_flight": sorted(flying.values()), "answered": dict(statuses)})
                 timeline.append(row)
                 life["rows"].append(row)
+                # The cgroup goes with the node: the last read before it did.
+                top, events = cgroup("memory.peak").strip(), cgroup("memory.events")
+                if top.isdigit():
+                    life["memory_peak"] = max(life.get("memory_peak", 0), int(top) >> 20)
+                events = {k: int(v) for k, v in (l.split() for l in events.splitlines() if len(l.split()) == 2) if v.isdigit()}
+                if "oom" in events:
+                    life["events"] = events
                 print("ROW", json.dumps(row), flush=True)
         except ValueError as e:
             print(f"SAMPLE ERROR at {time.time():.2f}: {e!r:.300}", flush=True)
@@ -433,11 +443,15 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         took = "never" if opened is None else f"after {opened:.1f}s"
         said = f"killed after {life['ran']:.1f}s" if life["died"] else f"still up after {life['ran']:.1f}s"
         killed_in += life["died"]
-        last.update(peak=peak, opened=opened, died=life["died"])
+        events = life.get("events", {})
+        last.update(peak=peak, opened=opened, died=life["died"], memory_peak=life.get("memory_peak"),
+                    oom=events.get("oom"), oom_kill=events.get("oom_kill"))
         now = lots()
         built, done_ = now[0] - seen[0], now[1] - seen[1]
         seen[:] = now
         print(f"{label} {n}: {said}, peak anon {peak}MiB, write taken {took}; most seen: {replayed}; lots built {built}, committed {done_}; {state()}", flush=True)
+        print(f"{label} {n}: memory.peak {last['memory_peak']}MiB (file cache included), memory.events oom {last['oom']} "
+              f"oom_kill {last['oom_kill']}, as last read{' before it died' if life['died'] else ''}", flush=True)
         if label.startswith("P-"):
             trace(label, life, opened, said_before)
         # The last is left as it is, so that its rows are counted on the node
@@ -607,12 +621,16 @@ def copies(order):
         sys.exit("FAILED: " + "; ".join(failed))
 
 PEAK_MOST = 1843
+# memory.peak at or past this is near the node's 2,048 MiB.
+NEAR_LIMIT = 1945
 
 def first_starts(order):
     """Copies taken before anything is started on what was left; each gets one
     first start. P is PRODUCT, M is IMAGE (main). A P copy passes if its write is
     answered, the node is never killed, no acknowledged row is missing and the
-    sampled anonymous memory stays at or under PEAK_MOST MiB."""
+    sampled anonymous memory stays at or under PEAK_MOST MiB. One that would
+    pass, but whose memory.peak is near the limit, or met it, or was never
+    read, is UNSETTLED: the samples can miss a short spike."""
     global next_first
     assert TENANTS == 1 and set(order) <= {"P", "M"}, (TENANTS, order)
     database, results = os.environ["db"], []
@@ -651,15 +669,18 @@ def first_starts(order):
             time.sleep(35)
             lost, how = counted(), "8 GiB of memory"
         ok = (not first["died"] and first["opened"] is not None and lost == 0
-              and first["peak"] <= PEAK_MOST)
-        print(f"COPY {label}: {'PASS' if ok else 'FAIL'} killed={first['died']} write_answered={first['opened'] is not None} "
+              and first["peak"] <= PEAK_MOST and not first["oom_kill"])
+        top = first["memory_peak"]
+        verdict = "FAIL" if not ok else "UNSETTLED" if top is None or top >= NEAR_LIMIT or first["oom"] != 0 else "PASS"
+        print(f"COPY {label}: {verdict} memory_peak={top}MiB oom={first['oom']} oom_kill={first['oom_kill']} killed={first['died']} write_answered={first['opened'] is not None} "
               f"peak={first['peak']}MiB missing={lost} counted_on={how}", flush=True)
-        results.append((arm, ok, lost))
+        results.append((arm, verdict, lost))
     for arm, name in (("P", "the fix"), ("M", "main")):
-        mine = [ok for a, ok, _ in results if a == arm]
-        print(f"FIRST {name}: {sum(mine)} of {len(mine)} copies passed", flush=True)
-    if any(lost != 0 for _, _, lost in results) or not all(ok for a, ok, _ in results if a == "P"):
-        sys.exit("FAILED: a copy of the fix did not pass, or rows are missing or uncounted")
+        mine = [verdict for a, verdict, _ in results if a == arm]
+        print(f"FIRST {name}: {mine.count('PASS')} passed, {mine.count('UNSETTLED')} unsettled, "
+              f"{mine.count('FAIL')} failed, of {len(mine)} copies", flush=True)
+    if any(lost != 0 for _, _, lost in results) or any(v != "PASS" for a, v, _ in results if a == "P"):
+        sys.exit("FAILED: a copy of the fix failed or is unsettled, or rows are missing or uncounted")
 
 if died.is_set() and os.environ.get("FIRST_STARTS"):
     time.sleep(35)
