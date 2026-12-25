@@ -310,8 +310,6 @@ const REPLAY_FETCHED_AHEAD: usize = 64;
 struct Lean {
     limit: usize,
     spent: AtomicUsize,
-    /// The most bytes any one log read was stored as.
-    largest: AtomicUsize,
     /// The logs kept without what they change.
     stripped: std::sync::Mutex<HashSet<String>>,
     /// How many bytes each log read is stored as.
@@ -323,7 +321,6 @@ impl Lean {
         Self {
             limit,
             spent: AtomicUsize::new(0),
-            largest: AtomicUsize::new(0),
             stripped: Default::default(),
             sizes: Default::default(),
         }
@@ -336,16 +333,22 @@ impl Lean {
 
     fn read(&self, key: &str, bytes: usize) {
         self.spent.fetch_add(bytes, Ordering::Relaxed);
-        self.largest.fetch_max(bytes, Ordering::Relaxed);
         let mut sizes = self.sizes.lock().expect("sizes lock");
         sizes.insert(key.to_string(), bytes);
     }
 
-    /// Whether what is held is past the limit and logs are large enough that
-    /// a number of them fetched at once would hold as much again.
-    fn fetches_one_at_a_time(&self) -> bool {
-        let largest = self.largest.load(Ordering::Relaxed);
-        self.over() && largest.saturating_mul(FETCHED_AT_ONCE) > self.limit
+    /// How much of the limit a fetch of a file of `size` bytes takes, in
+    /// KiB: all of it for one as large, or whose size is not known.
+    fn share(&self, size: Option<u64>) -> u32 {
+        let whole = u32::try_from(self.limit >> 10).unwrap_or(u32::MAX).max(1);
+        let size = size.map(|size| u32::try_from(size.div_ceil(1024)).unwrap_or(u32::MAX));
+        size.map_or(whole, |size| size.min(whole))
+    }
+
+    /// The fetches under way together: no more bytes of them than the limit,
+    /// or one file.
+    fn budget(&self) -> tokio::sync::Semaphore {
+        tokio::sync::Semaphore::new(self.share(None) as usize)
     }
 
     /// Take what `head` changes out of it, if past the limit.
@@ -454,10 +457,18 @@ impl Ahead {
             .filter(|key| !self.fetched.contains_key(key))
             .collect();
         let (lean, one) = (&self.lean, &tokio::sync::Mutex::new(()));
+        let budget = lean.as_ref().map(|lean| lean.budget());
+        let budget = &budget;
         let fetched = futures::stream::iter(keys)
             .map(|key| async move {
-                let alone = match lean {
-                    Some(lean) if lean.fetches_one_at_a_time() => Some(one.lock().await),
+                // Held until the bytes fetched are let go. One whose size
+                // cannot be asked is fetched alone.
+                let _room = match (lean, budget) {
+                    (Some(lean), Some(budget)) => {
+                        let size = partition.blobs.size(&key).await.ok().flatten();
+                        let taken = budget.acquire_many(lean.share(size)).await;
+                        Some(taken.expect("the budget is never closed"))
+                    }
                     _ => None,
                 };
                 let head = match partition.fetch(&key).await {
@@ -467,9 +478,8 @@ impl Ahead {
                         }
                         // Past what may be held, decoded one at a time, and
                         // each stripped before the next is decoded.
-                        let _one = match (alone, lean) {
-                            (Some(held), _) => Some(held),
-                            (None, Some(lean)) if lean.over() => Some(one.lock().await),
+                        let _one = match lean {
+                            Some(lean) if lean.over() => Some(one.lock().await),
                             _ => None,
                         };
                         let decoding = key.clone();
