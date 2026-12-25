@@ -535,7 +535,8 @@ def copies(order):
         next_first = at_next
         setting = "dirty_decay_ms:0,muzzy_decay_ms:0" if arm == "A" else ""
         # P is the fix as built into PRODUCT, nothing set; the others are IMAGE.
-        os.environ["image"] = os.environ["PRODUCT"] if arm == "P" else IMAGE
+        # Q is the fix as it was at the earlier head, on the same copy.
+        os.environ["image"] = {"P": os.environ["PRODUCT"], "Q": os.environ["OTHER"]}.get(arm, IMAGE)
         remake(int(NODE_GB), malloc=setting)
         before, kills, came = checkpoints(), 0, False
         print(f"ARM {arm}: setting {setting or 'none'}, rows accepted before {sum(c for _, c in at_copy)}, "
@@ -548,6 +549,15 @@ def copies(order):
                 break
         saved = checkpoints() - before
         print(f"ARM {arm}: killed {kills}, came up {came}, new checkpoints {saved}", flush=True)
+        if arm == "P" and not came:
+            # Does the data fit 2 GiB at all once nothing is waiting: opened
+            # and flushed on 8 GiB, then started twice on 2.
+            remake(8)
+            up()
+            time.sleep(120)
+            print(f"ARM P: on 8 GiB, unflushed {gauges().get('vellev_unflushed_bytes', 0) >> 20}MiB, new checkpoints {checkpoints() - before}; {state()}", flush=True)
+            remake(int(NODE_GB))
+            print(f"ARM P: flushed, then killed in {restarts(2, 'P-FLUSHED', more=True)} of 2 starts on {NODE_GB} GiB", flush=True)
         how = "its own settings"
         if arm == "C":
             print("\n".join(logged()), flush=True)

@@ -3,7 +3,7 @@
 name: DW-1052 the pushed head
 on:
   push:
-    branches: [dw-1052-final2]
+    branches: [dw-1052-cause]
 permissions:
   contents: read
   actions: read
@@ -17,6 +17,7 @@ jobs:
         include:
           - {name: main, ref: 34b2d945}
           - {name: product, ref: 576fb9114b7fdb1e34f4347525c3cfc1f726086a}
+          - {name: old, ref: b40e5c03f221c7a59b6fed3643a6f072d1ede230}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,28 +43,19 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - {case: "493 MiB waiting", node: 2, body: 15, kind: "made", run: 3, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PPP", tail: "31", writes: "1", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "493 MiB waiting", node: 2, body: 15, kind: "made", run: 4, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PPP", tail: "31", writes: "1", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 1, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "many small logs", node: 2, body: 15, kind: "made", run: 1, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PPP", tail: "1", writes: "18", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 2, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "many small logs", node: 2, body: 15, kind: "made", run: 2, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PPP", tail: "1", writes: "20", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "many small logs", node: 2, body: 15, kind: "made", run: 3, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PPP", tail: "1", writes: "18", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 3, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 4, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 5, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 6, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "360 MiB of small writes", node: 2, body: 15, kind: "made", run: 1, restarts: 3, unstick: "", fill: 16, decay: "kept", copies: "", tail: "1", writes: "46", senders: "1", publish: "15000", blocked: "", image: "vellev:product"}
-          - {case: "three tenants", node: 2, body: 15, kind: "made", run: 1, restarts: 3, unstick: "", fill: 16, decay: "kept", copies: "", tail: "1", writes: "48", senders: "3", publish: "15000", blocked: "", image: "vellev:product"}
-          - {case: "three tenants", node: 2, body: 15, kind: "made", run: 2, restarts: 3, unstick: "", fill: 16, decay: "kept", copies: "", tail: "1", writes: "48", senders: "3", publish: "15000", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 7, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 8, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 9, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 10, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 11, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 12, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 13, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
-          - {case: "looping", node: 2, body: 15, kind: "made", run: 14, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PPP", tail: "", writes: "", senders: "1", publish: "", blocked: "", image: "vellev:main"}
+          - {case: "large backlog from 8 GiB", node: 2, body: 15, kind: "made", run: 1, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "8", image: "vellev:main"}
+          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 1, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
+          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 2, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
+          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 3, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
+          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 4, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
+          - {case: "large backlog from 8 GiB", node: 2, body: 15, kind: "made", run: 2, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "8", image: "vellev:main"}
+          - {case: "360 MiB of small writes", node: 2, body: 15, kind: "made", run: 1, restarts: 3, unstick: "", fill: 16, decay: "kept", copies: "", tail: "1", writes: "46", senders: "1", publish: "15000", blocked: "", backlog: "8", image: "vellev:product"}
+          - {case: "three tenants", node: 2, body: 15, kind: "made", run: 1, restarts: 3, unstick: "", fill: 16, decay: "kept", copies: "", tail: "1", writes: "48", senders: "3", publish: "15000", blocked: "", backlog: "8", image: "vellev:product"}
+          - {case: "three tenants", node: 2, body: 15, kind: "made", run: 2, restarts: 3, unstick: "", fill: 16, decay: "kept", copies: "", tail: "1", writes: "48", senders: "3", publish: "15000", blocked: "", backlog: "8", image: "vellev:main"}
+          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 5, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
+          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 6, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
+          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 7, restarts: 0, unstick: "", fill: 16, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
+          - {case: "looping on 2 GiB", node: 2, body: 15, kind: "made", run: 8, restarts: 0, unstick: "", fill: 15, decay: "kept", copies: "PQ", tail: "", writes: "", senders: "1", publish: "", blocked: "", backlog: "", image: "vellev:main"}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -99,11 +91,12 @@ jobs:
           DECAY: ${{ matrix.decay }}
           COPIES: ${{ matrix.copies }}
           PRODUCT: vellev:product
+          OTHER: vellev:old
           FILL: ${{ matrix.fill }}
           TAIL_BODY_MIB: ${{ matrix.tail }}
           TAIL_WRITES: ${{ matrix.writes || '1000000' }}
           SENDERS: ${{ matrix.senders }}
-          BACKLOG_GB: "8"
+          BACKLOG_GB: ${{ matrix.backlog }}
           PUBLISH_FLUSH_ROWS: ${{ matrix.publish }}
           KEEP_BLOCKED: ${{ matrix.blocked }}
           RESTART_IMAGE: ${{ matrix.image }}
