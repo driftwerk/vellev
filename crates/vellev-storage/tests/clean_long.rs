@@ -674,7 +674,9 @@ async fn a_walk_that_ends_leaves_the_queue() {
 /// Nor does one whose clean fails.
 #[tokio::test(start_paused = true)]
 async fn a_clean_that_fails_leaves_the_queue() {
-    let [first, (cluster, _slow, second), third] = one_waiting().await;
+    let [first, (cluster, slow, second), third] = one_waiting().await;
+    // Quick enough now to reach the missing file within its time.
+    slow.read_millis.store(0, Ordering::SeqCst);
     let files = cluster.blobs.list("").await.unwrap();
     let newest = files
         .iter()
@@ -683,7 +685,11 @@ async fn a_clean_that_fails_leaves_the_queue() {
         .max()
         .unwrap();
     cluster.blobs.delete(&newest).await.unwrap();
-    second.clean(Duration::ZERO).await.unwrap_err();
+    let failed = second.clean(Duration::ZERO).await.unwrap_err();
+    assert!(
+        matches!(failed.root(), vellev_storage::StorageError::Missing { .. }),
+        "{failed}"
+    );
     drop(first);
     assert!(takes_the_turn(&third.2).await);
 }
