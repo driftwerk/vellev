@@ -535,7 +535,7 @@ impl Turns {
                 tenant = %held.tenant,
                 links_read = held.read,
                 why,
-                "a clean's long walk lost its turn before it ended"
+                "a clean's long walk lost its turn before it ended: nothing was deleted"
             );
         }
     }
@@ -645,13 +645,6 @@ impl WalkRoom {
             held.called = Instant::now();
             held.read = read;
         }
-    }
-
-    /// `writer` waits for no turn: its walk has ended, or is getting nowhere.
-    fn unqueue(&self, writer: u64) {
-        lock(&self.turns)
-            .waiting
-            .retain(|(waiting, _)| *waiting != writer);
     }
 
     /// End `writer`'s turn, if it has it.
@@ -808,8 +801,6 @@ struct Walked {
     read: usize,
     /// How many this call has read and kept for the next.
     added: usize,
-    /// Whether this call got as far as asking for the turn.
-    asked: bool,
 }
 
 impl Walked {
@@ -823,7 +814,6 @@ impl Walked {
             slot: Arc::default(),
             read: 0,
             added: 0,
-            asked: false,
         }
     }
 
@@ -962,7 +952,6 @@ impl Walk<'_> {
         // Asked before anything read is let go for want of the turn.
         if self.turn.is_none() && !self.asked {
             self.asked = true;
-            self.walked.asked = true;
             let walked = &self.walked;
             if walked.room.ask(walked.id, self.tenant, &walked.slot) {
                 self.turn = Some(Links::default());
@@ -5373,9 +5362,6 @@ impl Writer {
         merged: &Fit,
     ) -> (Option<MutexGuard<'_, ()>>, Duration) {
         let asked = Instant::now();
-        // Counted, so that a clean that gives way does so to this too.
-        let _wanted = Wanting::new(&self.building_wanted);
-        self.building_asked.notify_waiters();
         let building = self.building.lock();
         tokio::pin!(building);
         if build.holds_turn() {
@@ -6054,9 +6040,8 @@ impl Writer {
         self.cleaning(grace, true).await
     }
 
-    /// Whether the last clean stopped with work left that is worth trying
-    /// again soon: its walk ran out of time having got further, it gave
-    /// way, or it stopped part way through its deletions.
+    /// Whether the last clean ran out of time, or gave way, part way down a
+    /// chain it had got further along, and is worth trying again soon.
     #[doc(hidden)]
     pub fn clean_unfinished(&self) -> bool {
         self.clean_unfinished.load(Ordering::SeqCst)
@@ -6078,20 +6063,10 @@ impl Writer {
     async fn cleaning(&self, grace: Duration, giving_way: bool) -> Result<usize> {
         self.not_lost()?;
         let _building = self.building(Holder::Clean).await;
-        // Before the minute begins: a call that runs out while still listing
-        // has read nothing, whatever the last one read.
-        {
-            let mut walked = self.walked.lock().await;
-            walked.added = 0;
-            walked.asked = false;
-        }
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
         let found = tokio::select! {
             biased;
-            () = self.another_waits(), if giving_way => {
-                self.clean_unfinished.store(true, Ordering::SeqCst);
-                return Ok(0);
-            }
+            () = self.another_waits(), if giving_way => return Ok(0),
             found = unneeded => found,
         };
         let Ok(found) = found else {
@@ -6105,33 +6080,14 @@ impl Writer {
             Ok(found) => self.deleted(found, giving_way).await,
             Err(error) => Err(error),
         };
-        match deleted {
-            Ok(Deleted {
-                count,
-                cut_short,
-                full,
-            }) => {
-                self.clean_unfinished.store(cut_short, Ordering::SeqCst);
-                // The turn is kept until there is no more to delete, as a
-                // walk begun afresh would read the whole chain again.
-                if !cut_short && !full {
-                    let mut walked = self.walked.lock().await;
-                    walked.room.end(walked.id, walked.read, None);
-                    walked.read = 0;
-                }
-                Ok(count)
-            }
-            Err(error) => {
-                self.clean_unfinished.store(false, Ordering::SeqCst);
-                let walked = self.walked.lock().await;
-                walked
-                    .room
-                    .end(walked.id, walked.read, Some("the clean failed"));
-                // Nor does it hold back those behind it in the queue.
-                walked.room.unqueue(walked.id);
-                Err(error)
-            }
+        if deleted.is_err() {
+            self.clean_unfinished.store(false, Ordering::SeqCst);
+            let walked = self.walked.lock().await;
+            walked
+                .room
+                .end(walked.id, walked.read, Some("the clean failed"));
         }
+        deleted
     }
 
     /// A walk ran out of time: worth trying again soon if it got further,
@@ -6146,15 +6102,10 @@ impl Writer {
                 walked.read,
                 Some("a call ran out of time having read nothing further"),
             );
-            // One waiting for the turn keeps nothing however well it reads:
-            // it has stopped getting further only if it never came to ask.
-            if !walked.asked {
-                walked.room.unqueue(walked.id);
-            }
         }
     }
 
-    async fn deleted(&self, found: Unneeded, giving_way: bool) -> Result<Deleted> {
+    async fn deleted(&self, found: Unneeded, giving_way: bool) -> Result<usize> {
         let Unneeded { orphans, below } = found;
         if let (Some(below), false) = (below, orphans.is_empty()) {
             self.recorded(below).await?;
@@ -6179,11 +6130,7 @@ impl Writer {
             }
         }
         tracing::debug!(partition = %self.lease.key, deleted, "cleaned");
-        Ok(Deleted {
-            count: deleted,
-            cut_short: deleted < orphans.len(),
-            full: orphans.len() == Self::CLEANED_AT_ONCE,
-        })
+        Ok(deleted)
     }
 
     /// Where the partition is, once the coordinator has said that it is
@@ -6314,6 +6261,7 @@ impl Writer {
             .fold(position, std::cmp::min);
         // Held in place, so that a call given up leaves what it has read.
         let mut walked = self.walked.lock().await;
+        walked.added = 0;
         let mut turn = walked.room.enter(walked.id);
         // What an earlier call read of files not all still there is not
         // taken. The sets this takes are as large as the listing, and are
@@ -6430,7 +6378,6 @@ impl Writer {
             };
         };
         self.clean_unfinished.store(false, Ordering::SeqCst);
-        walk.walked.room.unqueue(walk.walked.id);
         let Some((base_key, base)) = base else {
             walk.turn = None;
             walk.walked.room.end(walk.walked.id, walk.walked.read, None);
@@ -6458,6 +6405,13 @@ impl Writer {
             .map(|(file, _)| file.key.clone())
             .take(Self::CLEANED_AT_ONCE)
             .collect::<Vec<_>>();
+        // The turn is kept from one full lot of deletions to the next, which
+        // would otherwise walk the whole chain again.
+        if orphans.len() < Self::CLEANED_AT_ONCE {
+            walk.turn = None;
+            walk.walked.room.end(walk.walked.id, walk.walked.read, None);
+            walk.walked.read = 0;
+        }
         Ok(Unneeded {
             orphans,
             below: Some(Below {
@@ -6604,16 +6558,6 @@ struct Filed<'a> {
     key: &'a str,
     frame: Bytes,
     position: LogPosition,
-}
-
-/// What a clean deleted of what it set out to.
-struct Deleted {
-    count: usize,
-    /// Whether it stopped, out of time or giving way, with some left.
-    cut_short: bool,
-    /// Whether it set out to delete as many as one call does, so that there
-    /// may be more.
-    full: bool,
 }
 
 /// What a clean is to delete, and the checkpoint it deletes below with

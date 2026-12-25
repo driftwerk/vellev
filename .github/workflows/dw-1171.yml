@@ -1,0 +1,41 @@
+# Scratch: Clippy and the whole workspace's tests for DW-1171. Not for merging.
+name: Scratch DW-1171 workspace
+on:
+  push:
+    branches: [scratch-dw-1171-d]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+jobs:
+  tests:
+    name: Workspace tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --no-fail-fast -p vellev-storage --test clean_long -- leaves_the_queue got_no_further not_done_with leaves_the_clean_unfinished
+        if: always()
+      - run: cargo test --locked --no-fail-fast -p vellev-storage --test merge_builds -- a_clean_gives_way_to_a_merge
+        if: always()
+      - run: cargo test --locked --no-fail-fast -p vellev-node --test node -- a_clean_cut_short_while_deleting
+        if: always()
