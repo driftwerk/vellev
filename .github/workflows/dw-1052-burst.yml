@@ -15,6 +15,7 @@ jobs:
       max-parallel: 1
       matrix:
         include:
+          - {name: main, ref: e9b2cfdf}
           - {name: product, ref: b40e5c03f221c7a59b6fed3643a6f072d1ede230}
     steps:
       - uses: actions/checkout@v5
@@ -41,8 +42,8 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "31"}
-          - {node: 4, body: 15, kind: made, run: 2, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "31"}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 3, unstick: "", fill: 1, decay: kept, copies: "", tail: "31"}
+          - {node: 4, body: 15, kind: made, run: 2, restarts: 3, unstick: "", fill: 1, decay: kept, copies: "", tail: "31"}
           - {node: 2, body: 15, kind: made, run: 3, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "31"}
           - {node: 4, body: 15, kind: made, run: 4, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "31"}
     steps:
@@ -70,7 +71,7 @@ jobs:
         timeout-minutes: 50
         run: |
           # The body the harness sizes by: 30 is what it calls 32.
-          BODY_MIB=$(( ${{ matrix.body }} == 30 ? 32 : ${{ matrix.body }} + (${{ matrix.body }} == 15 ? 1 : 0) )) measure/one.sh vellev:product
+          BODY_MIB=$(( ${{ matrix.body }} == 30 ? 32 : ${{ matrix.body }} + (${{ matrix.body }} == 15 ? 1 : 0) )) measure/one.sh vellev:main
         env:
           OUTAGE: "300"
           KIND: ${{ matrix.kind }}
@@ -83,6 +84,8 @@ jobs:
           FILL: ${{ matrix.fill }}
           TAIL_BODY_MIB: ${{ matrix.tail }}
           TAIL_WRITES: "1"
+          BACKLOG_GB: "8"
+          RESTART_IMAGE: vellev:product
           LIMIT: "2700"
       - uses: actions/upload-artifact@v4
         if: always()

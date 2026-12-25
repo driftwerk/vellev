@@ -237,7 +237,7 @@ def fill():
     time.sleep(30)
     print(f"FILL published on 4 GiB: {taken + 1} writes of {count} rows; {state()}", flush=True)
     inside("; ".join(f"chmod 555 {b}" for b in blocks))
-    remake(NODE_MEMORY)
+    remake(int(os.environ.get("BACKLOG_GB") or NODE_MEMORY))
     up()
     before = taken
     # TAIL_BODY_MIB: the writes left waiting are smaller, and so there are many.
@@ -260,6 +260,10 @@ def fill():
     subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
     died.set()
     inside("; ".join(f"chmod 755 {b}" for b in blocks))
+    # RESTART_IMAGE: what is started on what was left, at NODE_GB.
+    if os.environ.get("RESTART_IMAGE"):
+        os.environ["image"] = os.environ["RESTART_IMAGE"]
+        remake(NODE_MEMORY)
 
 if FILL:
     fill()
