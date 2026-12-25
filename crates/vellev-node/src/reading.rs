@@ -1,6 +1,7 @@
 //! Answering reads on any node: from the writer where this node holds the
 //! tenant, and otherwise from a copy that follows what the writer commits.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -291,6 +292,48 @@ impl Opening {
 
 pub(crate) type Following = Arc<Opening>;
 
+/// A copy taken out of those the node keeps and not yet known to be freed:
+/// a writer of its tenant waits for it too (DW-1214). Nothing here keeps it.
+#[derive(Debug, Clone)]
+pub(crate) struct Gone {
+    /// Closes as its memory is freed: see [`Opening::kept`].
+    freed: watch::Receiver<()>,
+    made: Arc<OnceLock<Weak<Followed>>>,
+}
+
+impl Gone {
+    fn of(following: &Opening) -> Self {
+        Self {
+            freed: following.kept.subscribe(),
+            made: following.made.clone(),
+        }
+    }
+
+    fn unfreed(&self) -> bool {
+        self.freed.has_changed().is_ok()
+    }
+
+    /// The copy, if anything still holds it.
+    fn copy(&self) -> Option<Arc<Followed>> {
+        self.made.get()?.upgrade()
+    }
+}
+
+impl crate::Open {
+    /// Take the copy of `tenant` out of those kept, remembering it for as
+    /// long as it is not freed.
+    pub(crate) fn drop_copy(&mut self, tenant: &TenantId) -> Option<Following> {
+        let following = self.followers.remove(tenant)?;
+        self.dropped.retain(|_, gone| {
+            gone.retain(Gone::unfreed);
+            !gone.is_empty()
+        });
+        let gone = Gone::of(&following);
+        self.dropped.entry(tenant.clone()).or_default().push(gone);
+        Some(following)
+    }
+}
+
 /// The tenants whose writer on this node is replaying what it opens, or is
 /// waiting for the node's copy to go before it does: no copy of one is
 /// opened or begun (DW-1214).
@@ -300,8 +343,8 @@ pub(crate) struct Replays {
     marked: Mutex<HashMap<TenantId, (u64, watch::Sender<()>)>>,
     next: AtomicU64,
     /// By tenant, when the first opening began of those that have since
-    /// given up.
-    given_up: Mutex<HashMap<TenantId, Instant>>,
+    /// given up, and when the last that only looked did.
+    given_up: Mutex<HashMap<TenantId, (Instant, Option<Instant>)>>,
 }
 
 impl Replays {
@@ -335,7 +378,7 @@ impl Replays {
     ) -> (Duration, Duration) {
         let now = Instant::now();
         let given_up = self.given_up.lock().expect("given up lock");
-        let Some(&first) = given_up.get(tenant) else {
+        let Some(&(first, _)) = given_up.get(tenant) else {
             return (within, COPY_HELD_RETRY_AFTER);
         };
         let (most, rested) = (first + at_most, first + at_most + at_most / 2);
@@ -350,6 +393,19 @@ impl Replays {
         (within, retry_after)
     }
 
+    /// When an opening of `tenant` in the rest may look for the copy:
+    /// [`LOOKS_APART`] after the last gave up, so that however many queue,
+    /// reads have the time between.
+    fn next_look(&self, tenant: &TenantId, at_most: Duration) -> Option<Instant> {
+        let now = Instant::now();
+        let given_up = self.given_up.lock().expect("given up lock");
+        let &(first, looked) = given_up.get(tenant)?;
+        let resting = now >= first + at_most && now < first + at_most + at_most / 2;
+        looked
+            .filter(|_| resting)
+            .map(|looked| looked + LOOKS_APART)
+    }
+
     /// Keep `mark`, of an opening begun at `began` that gave up on the copy,
     /// for `held_for`, so that new reads wait and leave the copy to those
     /// already using it: the next try then finds it free once they end. Never
@@ -359,8 +415,12 @@ impl Replays {
     fn hold_off(&self, mark: Replaying, began: Instant, held_for: Duration, at_most: Duration) {
         let now = Instant::now();
         let mut given_up = self.given_up.lock().expect("given up lock");
-        given_up.retain(|_, first| now < *first + at_most + at_most / 2);
-        let first = *given_up.entry(mark.tenant.clone()).or_insert(began);
+        given_up.retain(|_, (first, _)| now < *first + at_most + at_most / 2);
+        let (first, looked) = given_up.entry(mark.tenant.clone()).or_insert((began, None));
+        if now >= *first + at_most {
+            *looked = Some(now);
+        }
+        let first = *first;
         let until = (now + held_for).min(first + at_most);
         if until > now {
             tokio::spawn(async move {
@@ -435,6 +495,9 @@ const SMALL_WITHOUT_A_BOUND: usize = 32 * 1024 * 1024;
 /// How long an opening that is to hold no read off looks for the copy to be
 /// free: long enough for what of it another thread frees.
 const LOOKS_FOR: Duration = Duration::from_millis(200);
+
+/// How long after one such opening gave up the next may look.
+const LOOKS_APART: Duration = Duration::from_secs(1);
 
 /// The `Retry-After` of a read that waited that long.
 const OPENING_RETRY_AFTER: Duration = Duration::from_secs(15);
@@ -765,54 +828,75 @@ impl Inner {
         tenant: &TenantId,
         committed: &Committed,
     ) -> Result<Replaying> {
-        let (mark, following) = {
+        let at_most = self.settings.reads_held_off_at_most;
+        // No mark yet, and the copy where reads find it.
+        if let Some(at) = self.replays.next_look(tenant, at_most) {
+            tokio::time::sleep_until(at).await;
+        }
+        let (mark, following, mut waits) = {
             let mut open = self.opened();
-            (self.replays.mark(tenant), open.followers.remove(tenant))
+            let mark = self.replays.mark(tenant);
+            let following = open.drop_copy(tenant);
+            let waits = open.dropped.get(tenant).cloned().unwrap_or_default();
+            (mark, following, waits)
         };
-        let Some(following) = following else {
-            self.replays.got_in(tenant);
-            return Ok(mark);
-        };
-        let small = following.get().is_some_and(|followed| {
-            let from = self.settings.copy_waited_for_from.unwrap_or_else(|| {
-                let limit = self.unflushed.limit();
-                limit.map_or(SMALL_WITHOUT_A_BOUND, |limit| limit / SMALL_OF_THE_BOUND)
-            });
-            followed.resident() < from
-                && followed.reached(committed.incarnation, committed.log_position)
+        let from = self.settings.copy_waited_for_from.unwrap_or_else(|| {
+            let limit = self.unflushed.limit();
+            limit.map_or(SMALL_WITHOUT_A_BOUND, |limit| limit / SMALL_OF_THE_BOUND)
         });
-        if small {
+        waits.retain(|gone| {
+            let small = gone.copy().is_some_and(|copy| {
+                copy.resident() < from
+                    && copy.reached(committed.incarnation, committed.log_position)
+            });
+            gone.unfreed() && !small
+        });
+        if waits.is_empty() {
             self.replays.got_in(tenant);
             return Ok(mark);
         }
-        let mut gone = following.kept.subscribe();
-        let (opening, made) = (Arc::downgrade(&following), following.made.clone());
-        drop(following);
+        let taken = following.map(|following| {
+            let gone = Gone::of(&following);
+            (Arc::downgrade(&following), gone)
+        });
         let began = Instant::now();
-        let at_most = self.settings.reads_held_off_at_most;
         let (within, retry_after) =
             self.replays
                 .may_wait(tenant, self.settings.copy_let_go_within, at_most);
-        // Nothing is sent: this ends as the copy's memory is freed.
-        if timeout(within, gone.changed()).await.is_ok() {
+        // Nothing is sent: each ends as that copy's memory is freed.
+        let freed = async {
+            for gone in &mut waits {
+                let _ = gone.freed.changed().await;
+            }
+        };
+        if timeout(within, freed).await.is_ok() {
             self.replays.got_in(tenant);
             return Ok(mark);
         }
-        let (still_loading, unread) = {
+        let (still_loading, put_back) = {
             let mut open = self.opened();
-            let back = opening
-                .upgrade()
-                .filter(|back| back.get().is_some() || back.asking.load(Ordering::Relaxed) > 0)
-                .or_else(|| Some(Arc::new(Opening::holding(made.get()?.upgrade()?))));
+            // Only the copy taken just now: one dropped before stays so.
+            let back = taken.as_ref().and_then(|(opening, gone)| {
+                opening
+                    .upgrade()
+                    .filter(|back| back.get().is_some() || back.asking.load(Ordering::Relaxed) > 0)
+                    .or_else(|| Some(Arc::new(Opening::holding(gone.copy()?))))
+            });
             let still_loading = back.as_ref().is_some_and(|back| back.get().is_none());
-            // Nothing to put back: no read holds the copy, and what is left
-            // of it is being freed.
-            let unread = back.is_none();
-            if let Some(back) = back {
-                open.followers.entry(tenant.clone()).or_insert(back);
+            let put_back = back.is_some();
+            if let (Some(back), Some((_, gone))) = (back, taken.as_ref()) {
+                if let Entry::Vacant(entry) = open.followers.entry(tenant.clone()) {
+                    entry.insert(back);
+                    if let Some(dropped) = open.dropped.get_mut(tenant) {
+                        dropped.retain(|other| !other.freed.same_channel(&gone.freed));
+                    }
+                }
             }
-            (still_loading, unread)
+            (still_loading, put_back)
         };
+        // Nothing put back and nothing held: no read is in the way, and what
+        // is left is being freed.
+        let unread = !put_back && waits.iter().all(|gone| gone.copy().is_none());
         let retry_after = match unread {
             true => COPY_HELD_RETRY_AFTER,
             false => retry_after,
@@ -951,7 +1035,7 @@ impl Inner {
     /// next read opens one afresh.
     pub(crate) fn forget_follower(&self, tenant: &TenantId, followed: &Arc<Followed>) {
         if self.follows(tenant, followed) {
-            self.opened().followers.remove(tenant);
+            self.opened().drop_copy(tenant);
         }
     }
 
@@ -985,7 +1069,7 @@ impl Inner {
         let over = open.followers.len().saturating_sub(most);
         opened.sort_by_key(|(_, idle)| std::cmp::Reverse(*idle));
         for (tenant, _) in opened.into_iter().take(over) {
-            open.followers.remove(&tenant);
+            open.drop_copy(&tenant);
         }
     }
 }
