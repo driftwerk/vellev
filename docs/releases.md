@@ -51,7 +51,8 @@ opens as before. No size is a clean limit on memory. On 2 GiB nodes
 running the code before this change, with a write as the first request
 after each restart: 62 MiB waiting, no kill seen in 9 restarts (peak up to
 1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988 MiB; 125 MiB, 9 of
-9 up (peak up to 1,536 MiB). A start can also be killed near the final commit
+9 up (peak up to 1,536 MiB). A read followed by a write can still get such
+a node killed (DW-1214). A start can also be killed near the final commit
 and come up on the next one: seen once, at 1,908 MiB, with the cause
 suspected and not measured. One write large enough is never split, and can
 kill the node on every restart.
@@ -65,8 +66,10 @@ retries; a caller with no retries, or with a time limit under 25 s, gets
 an error where it used to get an answer. The open first waits for
 requests still using the copy, and for a copy still being loaded: after
 15 s it gives up, having read nothing, and the write gets a 503 to be
-sent again (`vellev_opens_given_up_for_a_copy_total` counts these). A
-text search holds no copy while its text is embedded.
+sent again (`vellev_opens_given_up_for_a_copy_total` counts these). It
+does not wait for a small copy that is up to date, one within 1/64 of the
+node's memory limit at the default unflushed bound. A text search holds
+no copy while its text is embedded.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a

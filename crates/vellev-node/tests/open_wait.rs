@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
-    Property, TenantId,
+    ObjectId, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{Freshness, Node, NodeError, OpeningHeld, Settings};
@@ -130,6 +130,19 @@ fn notes() -> Mutation {
         access_rule: None,
         backup: true,
     }))
+}
+
+fn a_note() -> Mutation {
+    Mutation::Upsert {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(1)),
+        properties: serde_json::json!({ "title": "a note" })
+            .as_object()
+            .unwrap()
+            .clone(),
+        vector: Some(vec![1.0, 0.0]),
+        only_if_version: None,
+    }
 }
 
 async fn within<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
@@ -385,6 +398,85 @@ async fn a_read_waiting_past_its_bound_is_told_to_ask_again() {
     assert_eq!(node.copies(), 0);
     shared.store.held.send_replace(None);
     assert!(within("the open", writer).await.unwrap());
+}
+
+/// DW-1214. The replay waits until the copy's state is freed, so also for
+/// what holds it that is no request, as a recall sample does.
+#[tokio::test]
+async fn a_replay_waits_for_whatever_still_holds_the_copy_s_state() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    let observer = {
+        let reader = node.reader(&tenant("acme"), Freshness::Eventual).await;
+        reader
+            .unwrap()
+            .read_sighted(|_, sighting| sighting.observer())
+    };
+    let (looking, looked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let look = std::thread::spawn(move || {
+        observer.observe(|_, _| {
+            looking.send(()).unwrap();
+            released.recv().unwrap();
+        });
+    });
+    looked.recv().unwrap();
+    shared.store.held.send_replace(Some("acme"));
+    let writer = opening(&node, "acme");
+    a_while().await;
+    assert_eq!(
+        shared.store.waiting.load(Ordering::SeqCst),
+        0,
+        "the writer replayed beside the copy"
+    );
+    release.send(()).unwrap();
+    look.join().unwrap();
+    held_at(&shared, 1).await;
+    shared.store.held.send_replace(None);
+    assert!(within("the open", writer).await.unwrap());
+}
+
+/// DW-1214. A writer does not wait for a small copy that has all that is
+/// committed, so that a long read of it fails no write.
+#[tokio::test]
+async fn a_small_copy_is_not_waited_for() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.unflushed_bytes = Some(1 << 30);
+        told.copy_let_go_within = Duration::from_millis(300);
+    });
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let _held = held.unwrap();
+    assert!(within("the open", opening(&node, "acme")).await.unwrap());
+    assert_eq!(node.opens_given_up_for_a_copy(), 0);
+    assert_eq!(node.copies(), 0);
+}
+
+/// DW-1214. A copy behind what is committed says nothing of the writer's
+/// size, so it is waited for, however small.
+#[tokio::test]
+async fn a_small_copy_that_is_behind_is_waited_for() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.unflushed_bytes = Some(1 << 30);
+        told.copy_let_go_within = Duration::from_millis(300);
+        told.follow_every = Duration::from_secs(60 * 60);
+    });
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let _held = held.unwrap();
+    let other = shared.node();
+    let writer = other.tenant(&tenant("acme")).await.unwrap();
+    writer.write(vec![a_note()]).await.unwrap();
+    drop(writer);
+    other.shutdown().await;
+    let refused = within("the open", node.tenant(&tenant("acme"))).await.err();
+    assert!(
+        matches!(refused, Some(NodeError::CopyHeld { .. })),
+        "{refused:?}"
+    );
 }
 
 /// M6-R3c. While a read waits for one tenant's writer, another tenant's

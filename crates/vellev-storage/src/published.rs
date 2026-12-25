@@ -3,11 +3,14 @@
 //! for its metrics and its memory budget, it is never behind a change made.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{
+    Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 use std::time::Duration;
 
 use tokio::runtime::{Handle, RuntimeFlavor};
 
+use crate::freed::{self, Whole};
 use crate::state::{Discarded, Figures, Merging, State};
 
 /// The longest a free waits where a test holds it, were the test never to
@@ -85,9 +88,46 @@ pub(crate) struct Published {
     freeing: Arc<AtomicUsize>,
     /// Where a test holds frees, if it does: see [`Self::hold_frees`].
     frees_held: Mutex<Option<Arc<FreesHeld>>>,
+    /// Told who is to hear that the state is freed, if anyone is: see
+    /// [`crate::Partition::closing_once_freed`].
+    whole: OnceLock<Whole>,
+    /// The last field, so that it is dropped after the state.
+    after: Uncarry,
+}
+
+/// Puts back what a thread carried before a state was dropped on it.
+#[derive(Debug, Default)]
+struct Uncarry(Option<Option<Whole>>);
+
+impl Drop for Uncarry {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            freed::carry(before);
+        }
+    }
+}
+
+/// Runs before the fields are dropped, so that the frees the state's going
+/// sends off hold what hears of them.
+impl Drop for Published {
+    fn drop(&mut self) {
+        if let Some(whole) = self.whole.get() {
+            self.after.0 = Some(freed::carry(Some(whole.clone())));
+        }
+    }
 }
 
 impl Published {
+    /// Keep `whole` until the state and all it was made of are freed.
+    pub(crate) fn closing_once_freed(&self, whole: Whole) {
+        let _ = self.whole.set(whole);
+    }
+
+    /// What a free of anything taken out of the state is to hold.
+    pub(crate) fn whole(&self) -> Option<Whole> {
+        self.whole.get().cloned()
+    }
+
     /// Wait, holding no thread, until the state can be read: not while a
     /// change holds its lock or waits for it. For a caller there may be any
     /// number of, as of requests: each that waits for the lock itself keeps
@@ -199,6 +239,7 @@ impl Published {
         self.changing(|state| {
             let mut discarded = f(state);
             discarded.count_in(&self.freeing);
+            discarded.whole = self.whole();
             if discarded.replaced() {
                 discarded.held = self.frees_held.lock().expect("frees held lock").clone();
             }

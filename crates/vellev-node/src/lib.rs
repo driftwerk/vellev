@@ -4006,9 +4006,9 @@ impl Node {
             // The mark the opening makes is kept until the writer is set,
             // so that no read finds neither.
             let mut replaying = None;
-            let mark = &mut replaying;
+            let (node, of, mark) = (&*inner, &id, &mut replaying);
             let opened = shared
-                .get_or_try_init(move || inner.opening(&id, false, mark))
+                .get_or_try_init(move || node.opening(of, false, mark))
                 .await;
             if opened.is_ok() {
                 inner.opened().followers.remove(&id);
@@ -4770,7 +4770,7 @@ impl Inner {
         self.renewing(lease.clone(), hold.clone(), &deadline);
         // Only with the lease: a tenant another node holds keeps its copy.
         if !lost {
-            match self.let_copy_go(tenant).await {
+            match self.let_copy_go(tenant, &committed).await {
                 Ok(mark) => *replaying = Some(mark),
                 Err(error) => {
                     self.release(&lease, !hold.lease_was_lost()).await;

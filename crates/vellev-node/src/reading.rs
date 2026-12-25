@@ -262,9 +262,10 @@ impl Followed {
 pub(crate) struct Opening {
     copy: OnceCell<Arc<Followed>>,
     asking: std::sync::atomic::AtomicUsize,
-    /// Shared with the copy opened here, and never sent on: it closes once
-    /// both this and that copy are dropped, which is what a writer waits
-    /// for before it replays (DW-1214).
+    /// Shared with the copy opened here and with that copy's state, and
+    /// never sent on: it closes once this and the copy are dropped and the
+    /// state is freed, which is what a writer waits for before it replays
+    /// (DW-1214).
     kept: Arc<watch::Sender<()>>,
     /// The copy opened here, kept by nothing: so that a writer which gives
     /// up waiting can put it back.
@@ -353,6 +354,12 @@ pub const COPY_LET_GO_WITHIN: Duration = Duration::from_secs(15);
 /// [`crate::Settings::writer_waited_for`] says otherwise. Under the 30 s the
 /// Rust client gives a try.
 pub const WRITER_WAITED_FOR: Duration = Duration::from_secs(25);
+
+/// A writer does not wait for a copy of this part of the node's bound on
+/// unflushed rows or less: at the default bound 1/64 of the node's memory,
+/// 32 MiB at 2 GiB, so that the copy and the writer together are within 1/32,
+/// which is what one lot of a replay holds.
+const SMALL_OF_THE_BOUND: usize = 8;
 
 /// The `Retry-After` of a read that waited that long.
 const OPENING_RETRY_AFTER: Duration = Duration::from_secs(15);
@@ -674,7 +681,15 @@ impl Inner {
     /// on: beside the replay, its unflushed rows would be in memory twice
     /// (DW-1214). Given up after [`crate::Settings::copy_let_go_within`],
     /// with the copy put back.
-    pub(crate) async fn let_copy_go(&self, tenant: &TenantId) -> Result<Replaying> {
+    ///
+    /// A copy that has all of `committed` is not waited for if it is small
+    /// (see [`SMALL_OF_THE_BOUND`]): the writer is then about as small, and a
+    /// read still holding the copy need not fail a write.
+    pub(crate) async fn let_copy_go(
+        &self,
+        tenant: &TenantId,
+        committed: &Committed,
+    ) -> Result<Replaying> {
         let (mark, following) = {
             let mut open = self.opened();
             (self.replays.mark(tenant), open.followers.remove(tenant))
@@ -682,12 +697,23 @@ impl Inner {
         let Some(following) = following else {
             return Ok(mark);
         };
+        let small = following.get().is_some_and(|followed| {
+            let most = self
+                .unflushed
+                .limit()
+                .map(|limit| limit / SMALL_OF_THE_BOUND);
+            most.is_some_and(|most| followed.resident() <= most)
+                && followed.reached(committed.incarnation, committed.log_position)
+        });
+        if small {
+            return Ok(mark);
+        }
         let mut gone = following.kept.subscribe();
         let (opening, made) = (Arc::downgrade(&following), following.made.clone());
         drop(following);
         let began = Instant::now();
         let within = self.settings.copy_let_go_within;
-        // Nothing is sent: this ends as the last holder is dropped.
+        // Nothing is sent: this ends as the copy's memory is freed.
         if timeout(within, gone.changed()).await.is_ok() {
             return Ok(mark);
         }
@@ -706,7 +732,7 @@ impl Inner {
         self.opens_given_up.fetch_add(1, Ordering::Relaxed);
         let held_by = match still_loading {
             true => "a copy still being opened",
-            false => "a request holding the copy",
+            false => "a request holding the copy, or its memory still being freed",
         };
         tracing::warn!(
             %tenant,
@@ -755,6 +781,10 @@ impl Inner {
             })
             .await?;
         follower.loading_into(self.loads.clone());
+        // A writer that waits for this copy to go waits for it to be freed.
+        follower
+            .partition()
+            .closing_once_freed(opening.kept.clone());
         self.copies_opened.fetch_add(1, Ordering::Relaxed);
         let followed = Arc::new(Followed {
             follower,
