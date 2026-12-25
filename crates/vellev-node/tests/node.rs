@@ -65,6 +65,10 @@ struct Store {
     slow: std::sync::Mutex<Option<Duration>>,
     /// The keys under which reads are slow, and how slow.
     slow_under: std::sync::Mutex<Option<(&'static str, Duration)>>,
+    /// How long each delete takes, when deletes are to be slow.
+    slow_deleting: std::sync::Mutex<Option<Duration>>,
+    /// Set to list every file as long since written.
+    listed_old: AtomicBool,
     /// The prefixes whose cached copies were dropped.
     forgotten: std::sync::Mutex<Vec<String>>,
     /// When each vectors file was asked to be written, right or wrong:
@@ -184,10 +188,20 @@ impl Blobs for Store {
                 source: "connection reset".into(),
             });
         }
-        self.inner.list(prefix).await
+        let mut listed = self.inner.list(prefix).await?;
+        if self.listed_old.load(Ordering::SeqCst) {
+            for file in &mut listed {
+                file.modified = std::time::UNIX_EPOCH.into();
+            }
+        }
+        Ok(listed)
     }
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         self.deletes.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.slow_deleting.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.holding_a_delete.swap(false, Ordering::SeqCst) {
             self.delete_reached.notify_one();
             self.deletes_let_go.notified().await;
@@ -223,6 +237,8 @@ impl Cluster {
                 failing_once: AtomicBool::new(false),
                 slow: std::sync::Mutex::new(None),
                 slow_under: std::sync::Mutex::new(None),
+                slow_deleting: std::sync::Mutex::new(None),
+                listed_old: AtomicBool::new(false),
                 forgotten: std::sync::Mutex::default(),
                 vectors_written: std::sync::Mutex::default(),
                 gate: tokio::sync::Semaphore::new(0),
@@ -13694,5 +13710,37 @@ async fn a_clean_that_keeps_timing_out_holds_nothing_up() {
         tenant.write(many(10_000)).await.unwrap();
         within_seconds(5, || segments() > before).await;
     }
+    node.shutdown().await;
+}
+
+/// DW-1171: a clean cut short while deleting is not taken for a tenant
+/// cleaned up.
+#[tokio::test(start_paused = true)]
+async fn a_clean_cut_short_while_deleting_is_not_counted_done() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    for n in 0..60 {
+        acme.write(vec![note(n, "fox", None)]).await.unwrap();
+    }
+    acme.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    // Past any file's time as the store has it, so that all below the
+    // checkpoint may go.
+    cluster
+        .clock
+        .advance(Duration::from_secs(400 * 24 * 60 * 60));
+    *cluster.store.slow_deleting.lock().unwrap() = Some(Duration::from_secs(25));
+    let deleted = acme.compact(Duration::ZERO).await.unwrap();
+    assert!(deleted > 0, "nothing was there to delete");
+    assert!(acme.cleaned_ago() >= Duration::from_secs(100));
+
+    *cluster.store.slow_deleting.lock().unwrap() = None;
+    assert!(acme.compact(Duration::ZERO).await.unwrap() > 0);
+    assert!(acme.cleaned_ago() < Duration::from_secs(1));
     node.shutdown().await;
 }

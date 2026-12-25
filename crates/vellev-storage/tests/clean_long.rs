@@ -27,6 +27,7 @@ struct Slow {
     most_reading: AtomicUsize,
     young_from: AtomicU64,
     delete_millis: AtomicU64,
+    list_millis: AtomicU64,
 }
 
 #[async_trait]
@@ -52,6 +53,10 @@ impl Blobs for Slow {
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
         let young_from = self.young_from.load(Ordering::SeqCst);
+        let millis = self.list_millis.load(Ordering::SeqCst);
+        if millis > 0 {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+        }
         let mut listed = self.inner.list(prefix).await?;
         for file in &mut listed {
             let name = file.key.rsplit('/').next().unwrap_or_default();
@@ -93,6 +98,7 @@ async fn long_chain(commits: u64) -> (Cluster, Arc<Slow>, Writer) {
         most_reading: AtomicUsize::new(0),
         young_from: AtomicU64::new(0),
         delete_millis: AtomicU64::new(0),
+        list_millis: AtomicU64::new(0),
     });
     cluster.blobs = slow.clone();
     let writer = cluster.writer().await;
@@ -637,10 +643,9 @@ async fn giving_way_after_a_full_lot_leaves_the_clean_unfinished() {
     assert_whole(&cluster, &slow, &writer).await;
 }
 
-/// A writer that waited for the turn and whose walk ended without it holds
-/// no one else back.
-#[tokio::test(start_paused = true)]
-async fn a_walk_that_ends_leaves_the_queue() {
+/// Three writers of one room: the first has the turn, the second waits for
+/// it, and the third has yet to call.
+async fn one_waiting() -> [(Cluster, Arc<Slow>, Writer); 3] {
     let room = WalkRoom::of(0);
     let first = long_chain(300).await;
     let second = long_chain(300).await;
@@ -652,8 +657,56 @@ async fn a_walk_that_ends_leaves_the_queue() {
     first.2.clean(Duration::ZERO).await.unwrap_err();
     second.2.clean(Duration::ZERO).await.unwrap_err();
     assert!(first.2.holds_walk_turn().await);
+    [first, second, third]
+}
+
+/// A writer that waited for the turn and whose walk ended without it holds
+/// no one else back.
+#[tokio::test(start_paused = true)]
+async fn a_walk_that_ends_leaves_the_queue() {
+    let [first, second, third] = one_waiting().await;
     second.1.read_millis.store(0, Ordering::SeqCst);
     second.2.clean(Duration::ZERO).await.unwrap();
     drop(first);
     assert!(takes_the_turn(&third.2).await);
+}
+
+/// Nor does one whose clean fails.
+#[tokio::test(start_paused = true)]
+async fn a_clean_that_fails_leaves_the_queue() {
+    let [first, (cluster, _slow, second), third] = one_waiting().await;
+    let files = cluster.blobs.list("").await.unwrap();
+    let newest = files
+        .iter()
+        .map(|file| file.key.clone())
+        .filter(|key| key.ends_with(".log"))
+        .max()
+        .unwrap();
+    cluster.blobs.delete(&newest).await.unwrap();
+    second.clean(Duration::ZERO).await.unwrap_err();
+    drop(first);
+    assert!(takes_the_turn(&third.2).await);
+}
+
+/// Nor does one that no longer gets as far as asking for the turn.
+#[tokio::test(start_paused = true)]
+async fn a_clean_that_gets_nowhere_leaves_the_queue() {
+    let [first, second, third] = one_waiting().await;
+    second.1.read_millis.store(70_000, Ordering::SeqCst);
+    second.2.clean(Duration::ZERO).await.unwrap_err();
+    drop(first);
+    assert!(takes_the_turn(&third.2).await);
+}
+
+/// What one call read is not counted as the next one's: a call that runs
+/// out of time while still listing has got no further.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_only_lists_has_got_no_further() {
+    let (_, slow, writer) = long_chain(300).await;
+    slow.read_millis.store(19_000, Ordering::SeqCst);
+    writer.clean(Duration::ZERO).await.unwrap_err();
+    assert!(writer.clean_unfinished());
+    slow.list_millis.store(70_000, Ordering::SeqCst);
+    writer.clean(Duration::ZERO).await.unwrap_err();
+    assert!(!writer.clean_unfinished());
 }
