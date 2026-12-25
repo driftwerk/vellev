@@ -807,3 +807,32 @@ async fn drops_new_properties_and_requests_answered_hold_across_lots() {
         .await
         .expect("the property is there");
 }
+
+/// A backlog whose first logs take little decoded for what they are stored
+/// as, and whose later ones far more: the estimate made at the first lot is
+/// well under what it takes, and holding it whole is given up on the way.
+#[tokio::test]
+async fn an_open_holding_it_whole_stops_when_it_takes_more_than_reckoned() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    for n in 1..=10 {
+        let mut plain = upsert("notes", n, i64::from(n));
+        if let Mutation::Upsert { properties, .. } = &mut plain {
+            properties.insert("title".into(), "x".repeat(2000).into());
+        }
+        writer.commit(vec![plain]).await.unwrap();
+    }
+    for n in 11..=20 {
+        let mut dense = upsert("notes", n, i64::from(n));
+        if let Mutation::Upsert { properties, .. } = &mut dense {
+            properties.insert("tags".into(), vec![""; 500].into());
+        }
+        writer.commit(vec![dense]).await.unwrap();
+    }
+    let (held, _) = whole(&cluster).await;
+
+    let refused = open_uploads_refused(&cluster, 0, 16 << 10, held / 2).await;
+
+    assert!(matches!(refused, Err(StorageError::Blob { .. })));
+}
