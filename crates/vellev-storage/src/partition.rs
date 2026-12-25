@@ -85,8 +85,9 @@ const WALKED_AHEAD: u64 = 4_096;
 /// has read. It reads one until it has read one, and a checkpoint alone:
 /// each holds every answer remembered when it was made (DW-1052).
 const WALKED_LOGS_AT_ONCE_BYTES: usize = 4 << 20;
-/// The most a writer keeps of the chain from one clean to the next, as
-/// reckoned here: the node's memory budget does not count it.
+/// The most that all the writers of a process keep of their chains from one
+/// clean to the next, between them, as reckoned here: the node's memory
+/// budget does not count it.
 const WALKED_KEPT_AT_MOST: usize = 16 << 20;
 /// What a kept link is reckoned at beside the names of the files it says.
 const WALKED_LINK_BYTES: usize = 256;
@@ -466,6 +467,54 @@ fn hashed(key: &str) -> u64 {
     hasher.finish()
 }
 
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Link::Logs { passed, .. } => write!(f, "Logs({} passed)", passed.len()),
+            Link::Checkpoint { position, .. } => write!(f, "Checkpoint({position:?})"),
+        }
+    }
+}
+
+/// Room for what writers keep of their chains from one clean to the next:
+/// one limit for all that share it, as every writer of a process does.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WalkRoom {
+    most: usize,
+    taken: AtomicUsize,
+}
+
+impl WalkRoom {
+    pub fn of(most: usize) -> Arc<Self> {
+        Arc::new(Self {
+            most,
+            taken: AtomicUsize::new(0),
+        })
+    }
+
+    /// How much of it is taken.
+    pub fn taken(&self) -> usize {
+        self.taken.load(Ordering::SeqCst)
+    }
+
+    fn shared() -> Arc<Self> {
+        static SHARED: std::sync::OnceLock<Arc<WalkRoom>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Self::of(WALKED_KEPT_AT_MOST)).clone()
+    }
+
+    fn take(&self, bytes: usize) -> bool {
+        let more = |taken: usize| taken.checked_add(bytes).filter(|after| *after <= self.most);
+        self.taken
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, more)
+            .is_ok()
+    }
+
+    fn give(&self, bytes: usize) {
+        self.taken.fetch_sub(bytes, Ordering::SeqCst);
+    }
+}
+
 /// Links of a chain, and the files its checkpoints list.
 #[derive(Default)]
 struct Links {
@@ -476,6 +525,16 @@ struct Links {
     names: HashMap<String, LogPosition>,
     /// What both are reckoned at.
     bytes: usize,
+}
+
+impl std::fmt::Debug for Links {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Links")
+            .field("links", &self.links.len())
+            .field("names", &self.names.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
 }
 
 impl Links {
@@ -568,19 +627,57 @@ impl Links {
 /// after several.
 struct Walked {
     kept: Links,
-    /// The most `kept` may be reckoned at.
-    most: usize,
+    /// What `kept` takes its room from, and gives it back to.
+    room: Arc<WalkRoom>,
+    /// How much of the room it has taken.
+    held: usize,
     /// The size of the largest log read.
     largest_log: usize,
 }
 
-impl Default for Walked {
-    fn default() -> Self {
+impl Walked {
+    fn within(room: Arc<WalkRoom>) -> Self {
         Self {
             kept: Links::default(),
-            most: WALKED_KEPT_AT_MOST,
+            room,
+            held: 0,
             largest_log: 0,
         }
+    }
+
+    fn take(&mut self, bytes: usize) -> bool {
+        let taken = self.room.take(bytes);
+        if taken {
+            self.held += bytes;
+        }
+        taken
+    }
+
+    /// Give back the room that `kept` no longer fills.
+    fn settle(&mut self) {
+        let spare = self.held.saturating_sub(self.kept.bytes);
+        self.room.give(spare);
+        self.held -= spare;
+    }
+}
+
+impl Default for Walked {
+    fn default() -> Self {
+        Self::within(WalkRoom::shared())
+    }
+}
+
+impl Drop for Walked {
+    fn drop(&mut self) {
+        self.room.give(self.held);
+    }
+}
+
+impl std::fmt::Debug for Walked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Walked")
+            .field("kept", &self.kept)
+            .finish_non_exhaustive()
     }
 }
 
@@ -630,16 +727,23 @@ impl Walk<'_> {
                 (Link::Checkpoint { prev, position }, listed)
             }
         };
-        let kept = &self.walked.kept;
-        match kept.bytes + kept.cost(&key, &link, &listed) <= self.walked.most {
-            true => self.walked.kept.insert(key, link, listed),
+        let cost = self.walked.kept.cost(&key, &link, &listed);
+        match self.walked.take(cost) {
+            true => {
+                self.walked.kept.insert(key, link, listed);
+                self.walked.settle();
+            }
             false => self.over.insert(key, link, listed),
         }
     }
 
     fn absorb(&mut self, first: &str, key: &str) -> bool {
         match self.walked.kept.links.contains_key(first) {
-            true => self.walked.kept.absorb(first, key),
+            true => {
+                let joined = self.walked.kept.absorb(first, key);
+                self.walked.settle();
+                joined
+            }
             false => self.over.absorb(first, key),
         }
     }
@@ -5683,7 +5787,8 @@ impl Writer {
     /// and stops asking for more after a minute; what is left goes with
     /// the next call, which finds it again. Finding what to delete is
     /// given a minute too, and a call that takes longer fails. What it had
-    /// read of the chain by then is kept, up to `WALKED_KEPT_AT_MOST`,
+    /// read of the chain by then is kept, as far as there is room
+    /// (`WALKED_KEPT_AT_MOST` for all the writers of a process),
     /// and the next goes on from it. Nothing is deleted until one call has
     /// the whole chain above the checkpoint it deletes below.
     pub async fn clean(&self, grace: Duration) -> Result<usize> {
@@ -5856,6 +5961,7 @@ impl Writer {
             all_there && there.contains(key)
         });
         drop(hashes);
+        walked.settle();
         let mut walk = Walk {
             walked: &mut walked,
             over: Links::default(),
@@ -5936,6 +6042,7 @@ impl Writer {
         // walk that must go there.
         walk.walked.kept.retain(|key, _| visited.contains(key));
         walk.walked.kept.forget_below(base);
+        walk.walked.settle();
         let merging = self.keeping.lock().expect("keeping lock").clone();
         let orphans = files
             .iter()
@@ -5966,10 +6073,11 @@ impl Writer {
         self.walked.lock().await.kept.bytes
     }
 
-    /// Keep no more than `bytes` of the chain between cleans. For tests.
+    /// Keep what a clean reads of the chain within `room`, rather than
+    /// the process's. For tests.
     #[doc(hidden)]
-    pub async fn keep_walked_at_most(&self, bytes: usize) {
-        self.walked.lock().await.most = bytes;
+    pub async fn keep_walked_in(&self, room: Arc<WalkRoom>) {
+        *self.walked.lock().await = Walked::within(room);
     }
 
     /// Whether something holds the writer now, as whatever commits does

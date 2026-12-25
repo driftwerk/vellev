@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common::*;
 use vellev_storage::blobs::{Blobs, Listed};
+use vellev_storage::WalkRoom;
 
 /// A store that takes `read` over every read, once `slow`.
 #[derive(Debug)]
@@ -193,14 +194,51 @@ async fn a_kept_file_gone_missing_is_found() {
     assert_eq!(cluster.blobs.list("").await.unwrap(), before);
 }
 
-/// With less room than the chain takes, what there is no room for goes
-/// with the call, and the clean deletes the same.
+/// With less room than the chain takes, or none, what there is no room for
+/// goes with the call, and the clean deletes the same.
 #[tokio::test]
 async fn no_more_is_kept_than_there_is_room_for() {
-    let (cluster, slow, writer) = long_chain(300).await;
-    writer.keep_walked_at_most(2_000).await;
-    assert!(writer.clean(Duration::ZERO).await.unwrap() > 0);
-    let kept = writer.walked_bytes().await;
-    assert!(kept > 0 && kept <= 2_000, "{kept} bytes kept");
-    assert_whole(&cluster, &slow, &writer).await;
+    let (_, _, writer) = long_chain(300).await;
+    let all = writer.clean(Duration::ZERO).await.unwrap();
+    assert!(all > 0);
+    for most in [0, 2_000] {
+        let (cluster, slow, writer) = long_chain(300).await;
+        let room = WalkRoom::of(most);
+        writer.keep_walked_in(room.clone()).await;
+        assert_eq!(writer.clean(Duration::ZERO).await.unwrap(), all);
+        let kept = writer.walked_bytes().await;
+        assert!(kept <= most, "{kept} bytes kept of {most}");
+        assert_eq!(room.taken(), kept);
+        assert_whole(&cluster, &slow, &writer).await;
+    }
+}
+
+/// Writers that share a room keep no more than it between them, and give
+/// back what they held of it when they are gone.
+#[tokio::test]
+async fn writers_share_one_room_for_what_they_keep() {
+    const MOST: usize = 3_000;
+    let room = WalkRoom::of(MOST);
+    let mut chains = Vec::new();
+    for _ in 0..3 {
+        let (cluster, slow, writer) = long_chain(300).await;
+        writer.keep_walked_in(room.clone()).await;
+        assert!(writer.clean(Duration::ZERO).await.unwrap() > 0);
+        assert!(room.taken() <= MOST, "{} bytes taken", room.taken());
+        chains.push((cluster, slow, writer));
+    }
+    for (cluster, slow, writer) in &chains {
+        assert_whole(cluster, slow, writer).await;
+    }
+    let mut kept = Vec::new();
+    for (_, _, writer) in &chains {
+        kept.push(writer.walked_bytes().await);
+    }
+    assert!(kept[0] > 0);
+    assert_eq!(room.taken(), kept.iter().sum::<usize>());
+    assert!(room.taken() <= MOST, "{} bytes taken", room.taken());
+    drop(chains.remove(0));
+    assert_eq!(room.taken(), kept.iter().skip(1).sum::<usize>());
+    drop(chains);
+    assert_eq!(room.taken(), 0);
 }
