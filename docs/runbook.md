@@ -143,11 +143,14 @@ changed after; drop the collection and make it again to change it.
   from the tenant's own store, which holds everything, and keeps it.
 - A segment or log holds every collection's rows together, so a backup of a
   tenant with such a collection keeps copies of its files without it, under
-  the files' names with `.lean` after them. Making a copy reads the whole
-  file from the tenant's store, its vectors file too unless every row in it
-  is left out, and decodes it in memory. Each file is copied once. What is
-  saved is what the backup store holds and is sent, and what a restore
-  reads; a row left out still costs its collection and id.
+  the files' names with `.lean` after them. A copy is made a piece at a
+  time, so what it holds in memory does not grow with the files' size, but
+  for a few bytes a row while a vectors file is copied. The
+  file is read more than once (from the node's disk if it has it, else from
+  the tenant's store), and so is the segment to copy its vectors file. Each
+  file is copied once. What is saved is what the backup store holds and is
+  sent, and what a restore reads; a row left out still costs its collection
+  and id.
 - **Continuous backup does not yet leave them out**: with
   `VELLEV_BACKUP_SHIPPING=true`, what is shipped holds them whole.
 - The first backup after a tenant gets its first such collection copies the
@@ -681,11 +684,91 @@ collection's id, which a restore keeps.
      era is not the cluster id, which is written into the backups and
      where they lie, and is never changed);
   4. start the nodes. A node that was running through the restore keeps
-     the era it had until it restarts, so restart every one.
+     the era it had until its next round finds the new one and it exits,
+     within about 10 seconds.
 
-  Nothing detects a restore of the database that skips step 3: that is for
-  a marker the database does not own, kept in the primary store, and is not
-  done yet.
+  A node notices most restores that skip step 3: see below.
+
+## A database restored to an earlier time (DW-997)
+
+The coordinator keeps a counter, the mark. Every node raises it every 10
+seconds and then puts an empty object named for the value in the primary
+store, under `_database-mark/{cluster id}/`. A database whose mark is below
+the greatest in the store is behind: it was restored to an earlier time, or
+lost commits in a failover. A node looks when it starts, every 10 seconds,
+before it takes a tenant up, and before it deletes a removed tenant's files
+or prunes backups.
+
+**The limit: a restore to a point after the greatest mark put in the store
+is not noticed.** That is about the last 10 seconds of a running cluster
+while the puts succeed, and **as long as they have been failing if they do
+not**, with no other bound. Writes acknowledged in that gap are lost with
+identities unchanged. Alert on the mark's age (below). Nor is it noticed
+when the store is rewound with the database (a snapshot of one machine
+holding both, or both restored to one time) or swapped for an empty one, or
+when the restore is to a point when only nodes of an older release ran.
+After any of those, run `vellev coordinator renew-era` by hand as above.
+
+**What you see.** `/health/live` is 200, `/health/ready` and every API call
+503 `unavailable`, saying the coordinator's database is behind the store. A
+node that was running exits first, with no drain and no handover, and its
+replacement says this. Alert on `vellev_database_behind` above 0 and on
+`vellev_database_mark_age_seconds` above 60.
+
+**What to do.**
+
+1. Confirm the database was restored or failed over, and that this is the
+   one to keep. Restoring again, to a later point, clears it too.
+2. Run `vellev coordinator renew-era`, from this release's binary or a
+   later one. Nodes waiting at their start pass at their next try; a node
+   still running exits on seeing the new era, releasing its leases, and is
+   to be started again.
+3. Check what the restore took back: writes after its point, tenants made or
+   removed since, keys revoked since (revoke them again).
+4. With continuous backup on, look at every tenant's backup status. A
+   tenant whose shipped links reach past its restored position shows
+   `stalled`, which `renew-era` does not change and nothing yet clears: its
+   continuous backup stays off, so take an ordinary backup. Do not edit the
+   shipping rows by hand.
+
+**Do not roll back to get rid of the alarm.** The release before serves a
+restored database without a word. If an orchestrator would roll back a
+deploy that never turns ready, hold the rollback and run `renew-era`. A
+wrong alarm, however it came (an idle cluster whose failover lost only the
+mark's own update raises one), costs one `renew-era`. There is no setting
+to serve a database that is behind.
+
+A `renew-era` run for no reason restarts every node within about 10
+seconds: requests in flight fail and every tenant is opened again.
+
+**A database clock that was fast** at an earlier `renew-era` leaves marks
+far ahead, and after a restore to before that renewal no `renew-era` passes
+them until real time does. With every node stopped, delete the objects
+under `_database-mark/{cluster id}/`, then run `renew-era`. A database
+backup taken between the bad renewal and that cleanup still holds the
+far-ahead marks: after the cleanup, any restore to a point before it needs,
+with the nodes stopped, `UPDATE vellev.cluster SET mark = 0` and then
+`renew-era`.
+
+**The store.** A node needs to list, put and delete under `_database-mark/`.
+Where deletes are refused or fail, the names pile up and the listing slows,
+until openings are refused: the log says each mark not deleted.
+A round deletes only what it can list, so a backlog too large to list in
+5 seconds does not clear itself once deletes work again: delete the objects
+under `_database-mark/{cluster id}/` by hand, **keeping the greatest name**.
+Do not do it with a rule that expires them by age, which removes the greatest
+too once no node has put one for that long.
+The store's listing must show every finished put (S3 and a local directory
+do), and the database read must be the primary, never a replica. On S3 this
+is 8,640 listings and 8,640 puts a day for each node. On a versioned bucket,
+set **both** lifecycle rules under `_database-mark/`: expire noncurrent
+versions, and remove expired delete markers. Without them the listing, which
+every opening of a tenant waits on, slows over weeks until openings are
+refused.
+
+**A restore drill** whose store is a copy of the live one may find the
+copy's marks past the dump's: it is behind until the `renew-era` the drill
+runs anyway. Two databases cloned from one must not share a store.
 
 ## A tenant already broken by a late delete
 

@@ -121,6 +121,9 @@ impl Blobs for Observed {
         }
         self.inner.put(key, bytes).await
     }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
+    }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.gets.lock().unwrap().push(key.to_string());
         self.inner.get(key).await
@@ -277,6 +280,9 @@ impl Blobs for Paused {
             self.release.notified().await;
         }
         Ok(())
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await

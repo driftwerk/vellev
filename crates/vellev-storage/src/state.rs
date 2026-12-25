@@ -19,7 +19,7 @@ use vellev_index::vector::{BinaryIndex, Coded, Skipped, Ties, VectorIndex};
 use crate::answers::Answers;
 use crate::catalog::Catalog;
 use crate::column::{frame_bytes, Column, Gathering};
-use crate::coordinator::{Epoch, LogPosition};
+use crate::coordinator::{Committed, Epoch, LogPosition};
 use crate::draft::Draft;
 use crate::format::FORMAT_VERSION;
 use crate::format::{
@@ -2722,6 +2722,16 @@ impl State {
         self.segments.iter().map(|segment| &segment.meta)
     }
 
+    /// Whether the state holds all of `committed`: it is past it, or at it
+    /// with its head. At one position under another head, the two are of
+    /// histories that parted, as a restore of the coordinator's database
+    /// makes (DW-997).
+    pub fn holds(&self, committed: &Committed) -> bool {
+        let head = committed.manifest.as_ref().map(|head| head.0.as_str());
+        self.position > committed.log_position
+            || (self.position == committed.log_position && self.head.as_deref() == head)
+    }
+
     pub(crate) fn at(&self) -> (LogPosition, Option<String>) {
         (self.position, self.head.clone())
     }
@@ -2754,7 +2764,7 @@ impl State {
         // One that cannot be made now adds nothing: its commit refuses it,
         // unless another write makes it possible in between, and then it is
         // taken uncounted.
-        let _ = draft.batch(mutations.to_vec());
+        let _ = draft.batch(mutations);
         let bytes = draft.held_bytes();
         let (_, wanted) = draft.finish();
         let wanted = wanted
@@ -4159,6 +4169,24 @@ impl State {
         discarded
     }
 
+    /// Adopt a flush built from `snapshot` that nothing has committed, as an
+    /// open in lots does: its rows leave memory for the segment, and the
+    /// state stays at the position, head and checkpoint it had, for the
+    /// logs after them to be applied to.
+    pub(crate) fn adopted_uncommitted(
+        &mut self,
+        snapshot: Snapshot,
+        segment: Option<Fit>,
+        kept: Kept,
+    ) -> Discarded {
+        let (position, head, checkpoint) =
+            (self.position, self.head.clone(), self.checkpoint.clone());
+        let discarded = self.flushed("", position, snapshot, segment, Some(kept));
+        self.head = head;
+        self.checkpoint = checkpoint;
+        discarded
+    }
+
     /// The memtable as a flush that holds its first `held` rows leaves it:
     /// the rows after them indexed and, past [`CODE_FROM`] versions of a
     /// collection, coded, numbered as they will be. Made under the state's
@@ -4309,27 +4337,33 @@ impl State {
         let Some((_, first)) = logs.first() else {
             return Ok((self, Together::default()));
         };
-        let mut state = State {
-            position: after,
-            head: first.prev.clone(),
-            ..self
-        };
+        let mut state = self;
+        state.rewound(after, first.prev.clone());
         let together = state.apply_together(logs)?;
-        if state.position.next() != Some(position) {
+        state.reached(key, position)?;
+        Ok((state, together))
+    }
+
+    /// Stand the state of a manifest's segments at `after`, on `head`, for
+    /// the manifest's replayed logs to be applied to.
+    pub(crate) fn rewound(&mut self, after: LogPosition, head: Option<String>) {
+        self.position = after;
+        self.head = head;
+    }
+
+    /// Stand at the manifest under `key` at `position` again, its replayed
+    /// logs applied.
+    pub(crate) fn reached(&mut self, key: &str, position: LogPosition) -> Result<()> {
+        if self.position.next() != Some(position) {
             return Err(StorageError::corrupt(
                 key,
                 "its replayed logs do not end just before it",
             ));
         }
-        Ok((
-            State {
-                position,
-                head: Some(key.to_string()),
-                checkpoint: Some(key.to_string()),
-                ..state
-            },
-            together,
-        ))
+        self.position = position;
+        self.head = Some(key.to_string());
+        self.checkpoint = Some(key.to_string());
+        Ok(())
     }
 
     /// Applies `logs` in turn, [`REPLAYED_TOGETHER`] at a time: the text

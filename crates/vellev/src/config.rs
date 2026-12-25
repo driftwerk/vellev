@@ -775,6 +775,8 @@ impl Config {
             .await
             .wrap_err("connecting to Postgres")?;
         let blobs: Arc<dyn Blobs> = Arc::new(store);
+        // Marks go to the store itself: nothing of them belongs in a cache.
+        let marks = blobs.clone();
         let blobs = match &self.cache_dir {
             Some(dir) => {
                 self.cache_is_alone(
@@ -803,7 +805,8 @@ impl Config {
             .wrap_err("opening the backup store")?
             .map(|store| Arc::new(store) as Arc<dyn Blobs>);
         let node = NodeId::reachable_at(address.trim_end_matches('/'), &host);
-        let settings = self.settings(node, backups)?;
+        let mut settings = self.settings(node, backups)?;
+        settings.marks = Some(marks);
         match &settings.hard_line {
             Some(line) => tracing::info!(bytes = line.at, "the hard memory line is set"),
             None => tracing::info!("no hard memory line: it is off, or there is no memory.max"),

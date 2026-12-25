@@ -24,8 +24,38 @@ from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+A node notices that the coordinator's database was restored to an earlier
+time, or lost commits, and serves nothing from it until `vellev coordinator
+renew-era` is run (DW-997). A restore to about the last 10 seconds before it
+is not noticed, and longer if the node's marks could not be put meanwhile.
+Migration `0014_database_mark.sql` adds a column. A node now needs the store
+to answer a listing before it starts. See `docs/runbook.md` and
+`docs/compatibility.md`.
+
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
+
+A node with a bound on unflushed rows that opens a tenant with much log to
+replay builds segments as it goes, rather than holding it all unflushed. A
+lot is a quarter of the unflushed bound, so at the default bound 1/32 of
+the node's memory limit: 64 MiB, decoded, on a node of 2 GiB, and 128 MiB
+on one of 4. A segment is stored once what is replayed comes to a lot with
+more log still to apply, and such an open needs uploads: while the store
+refuses them, writes to the tenant are unavailable until they work again,
+and reads are answered from a read copy, which holds the whole backlog in
+memory (DW-1214). A read that finds no copy loads one; if the tenant's
+open for writes is still under way, it waits for that to end first.
+Nothing is lost. A tenant with less waiting, or past that only by the last
+few logs applied together (up to 16), stores nothing as it opens, and
+opens as before. No size is a clean limit on memory. On 2 GiB nodes
+running the code before this change, with a write as the first request
+after each restart: 62 MiB waiting, no kill seen in 9 restarts (peak up to
+1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988 MiB; 125 MiB, 9 of
+9 up (peak up to 1,536 MiB). A read followed by a write can still get such
+a node killed (DW-1214). A start can also be killed near the final commit
+and come up on the next one: seen once, at 1,908 MiB, with the cause
+suspected and not measured. One write large enough is never split, and can
+kill the node on every restart.
 
 A node now refuses writes it used to take. One write holding more than a
 sixteenth of the node's memory is refused with 413 `too_large`, and one that
@@ -832,6 +862,9 @@ whole (write beside it and rename), so that none is read half-written.
 - A request Weaviate turns away with 429 or 408, or whose answer is cut
   short, is asked again, as a failure of the server was, and for
   `--patience-secs` (600) rather than five times.
+- A request the node turns away (429) is asked again, waiting as long as
+  it says, for `--stall-secs` (900) before the run stops. `import
+  finalise` takes the same. Either says each minute that it is waiting.
 - `--per-second` holds after a stall too, where the time lost used to be
   made up in a burst, and covers the objects a catch-up fetches one at a
   time. A rate that is not a number is refused.
@@ -890,6 +923,13 @@ Breaking:
 
 New:
 
+- `Options::turned_away_for`, `Client::patient` and `Tenant::patient`:
+  how long a request turned away (`limited`, 429) goes on being asked.
+  Zero unless set: a bulk writer should set minutes. `vellev import
+  weaviate` does, 15 minutes for each request (`--stall-secs`). The wait
+  ends early for a write a node cannot embed, or is told its tenant is not
+  served.
+- `Client::times_waited()`.
 - `Client::strong` and `Tenant::strong`: reads with
   `x-vellev-consistency: strong`.
 - `Client::limits()`: `Ok(None)` from a node of 0.1, which has no such
