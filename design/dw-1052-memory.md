@@ -41,7 +41,7 @@ A write is in one phase at a time (stage 1: no 100 ms sample had one sender's wr
 | and the log written straight into the frame | 485 | 300 | **26** | 2,065 | 1,818 | 1,448 |
 | as the code is, the write line left where it is | 169 | −127 | −612 | 1,544 | 1,186 | 605 |
 
-**30 MiB writes on 2 GiB have no useful room even with both savings and one sender.** Several senders: each further write committing takes its phase again, each waiting one its waiting figure. A row of the test's shape costs about 3 KiB held, so **say roughly 75,000 rows on 2 GiB at 8 MiB writes**. 4 GiB columns are a sum, **not tested**.
+**30 MiB writes on 2 GiB have no useful room even with both savings, as summed from the copies measured in one run with one sender.** Several senders: each further write committing takes its phase again, each waiting one its waiting figure. A row of the test's shape costs about 3 KiB held, so **say roughly 75,000 rows on 2 GiB at 8 MiB writes**. 4 GiB columns are a sum, **not tested**.
 
 **The check against `allocated`** (stage 1, made vectors, median / highest, today's code, merges uncapped, the frame's counter held too long):
 
@@ -97,6 +97,15 @@ Today, past 75% of memory (1,536 on 2 GiB; `memory.rs:56`) writes are refused wh
 | Allocated added after it | ≈ 30 MiB | ≈ 55 MiB |
 
 The line refuses new writes and stops one merge. It does not stop what was accepted: its flush, its indexing, its publishing. It acts when the room is already gone. So the limits below are taken **before** work is accepted, from figures the node computes, with the line left as the backstop.
+
+## Starting up is its own case
+A limit on incoming writes does not fix it. In the repeat run the node was killed 7.2 s into its first restart, with no burst: the only thing sent was one 10-row write, waiting for the tenant to open. What came together (MiB, one run):
+
+| baseline | published index loaded | unflushed rows replayed | flush build | fragmentation + metadata (est.) | sum | freed pages held (anon 1,923 − allocated 1,301, which includes the fragmentation) |
+|---|---|---|---|---|---|---|
+| 30 | 540 | 250 | 381 | 220 | 1,421 | up to about 600 |
+
+With the pages it passes the 1,741 line; without them it would fit, if nothing else ran. **The rule to build:** an open takes room for all three (published, replay, flush) before it starts, and where they do not fit together it does not run them together: load the published index, hand the freed pages back, replay, and only then flush. If replay and flush still do not fit, replay has to be taken in lots, each flushed before the next; whether a flush can run that way during an open is **not yet checked** and may be a large change. A tenant already larger than the limit (from before it, or from a bigger node) must still open. This comes under the same budget as writes.
 
 ## 1. A busy tenant whose published index keeps growing
 **Proposed: refuse its writes at a stated size** of the tenant's resident figure (published + unflushed; bytes, not rows). The answer is final, not to be retried (proposed 507 `tenant_full`): "tenant X holds as much as this node has memory for; delete rows (the room comes back once they are cleared out), or use a node with more memory". Deletes and reads go on; deletes have a small reserve for their tombstones and flush. The size is what the sum leaves for tenants, at most. **It changes behaviour and needs a yes.** The tenant figure must count the first live index at its real size, about 900 bytes a row more than today.
@@ -158,7 +167,7 @@ Backups (DW-1123's limit, **not yet read**) and request bodies. #334 (keep a bus
 - Not in stage 2: longer and shorter text.
 
 ## Proof
-Every burst case, one sender then several, at least 5 minutes: never killed, no acknowledged row missing, every refusal one of those above; **after a kill the node comes back and stays up in the same memory**; a restart in the middle of a burst; delete 30% at the limit and write again. One tenant at full speed reaches its limit within a minute or two: "writes still going through" cannot hold for it at 2 GiB.
+Every burst case, one sender then several, at least 5 minutes: never killed, no acknowledged row missing, every refusal one of those above; **after a kill the node comes back by itself at 2 GiB with every acknowledged row, and stays up**; a restart in the middle of a burst; delete 30% at the limit and write again. One tenant at full speed reaches its limit within a minute or two: "writes still going through" cannot hold for it at 2 GiB.
 
 ## The choice, for Kingsley
 One sender can write faster than a node can hold, and then it is killed, at 2 GiB and at 4. Something has to give.
