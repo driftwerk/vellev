@@ -1115,7 +1115,8 @@ async fn an_open_taken_over_part_way_holds_up_no_other() {
         let cluster = cluster.clone();
         async move { open_in_lots(&cluster, held / 6).await.map(|_| ()) }
     });
-    assert_eq!(stored.recv().await, Some("stored"));
+    // The listings of its notes come before it.
+    while stored.recv().await.expect("the first open stored no lot") != "stored" {}
     paused.armed.store(false, Ordering::SeqCst);
 
     let second = open_in_lots(&cluster, held / 6).await.unwrap();
@@ -1315,4 +1316,97 @@ async fn an_open_with_lots_off_leaves_nothing_that_counts() {
 
     assert_eq!(writer.partition().read(seen), expected);
     assert!(cluster.committed().await.log_position.0 > before.0);
+}
+
+/// An open that keeps its lots for a commit not seen to be made keeps its
+/// note with them: were it forgotten, each try would add files without end.
+#[tokio::test]
+async fn an_open_that_keeps_its_lots_uncommitted_keeps_its_note() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+    for tries in 1..=3 {
+        let store = refusing(&cluster, "/manifest/");
+        assert!(open_on(&cluster, store, held / 6).await.is_err());
+        assert_eq!(files_of(&cluster, "replay").await, tries);
+    }
+    let stored = files_of(&cluster, "segment").await;
+    assert!(stored > 0, "no lot was kept");
+    let before = cluster.committed().await.log_position;
+    let off = Arc::new(AtomicU64::new(0));
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+
+    let writer = Writer::open_in_lots(
+        cluster.blobs.clone(),
+        coordinator,
+        lease,
+        &committed,
+        held / 6,
+        |w| w.counting_lots_off(off.clone()),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(off.load(Ordering::SeqCst), 1);
+    assert_eq!(writer.partition().read(seen), expected);
+    assert_eq!(cluster.committed().await.log_position, before);
+    assert_eq!(files_of(&cluster, "segment").await, stored);
+}
+
+/// A commit that landed, its answer lost, moves the head: whatever note it
+/// leaves counts for no later backlog, and a clean deletes it.
+#[tokio::test]
+async fn a_note_left_by_a_commit_whose_answer_was_lost_counts_for_nothing() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, _) = whole(&cluster).await;
+    for _ in 0..2 {
+        assert!(killed_opening(&cluster, held / 6).await);
+    }
+    let before = cluster.committed().await.log_position;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    unreliable.lose_responses.store(100, Ordering::SeqCst);
+    let (lease, committed) = cluster.lease().await;
+    let blobs = cluster.blobs.clone();
+    let lost = Writer::open_in_lots(blobs, unreliable, lease, &committed, held / 6, |w| w).await;
+    assert!(
+        cluster.committed().await.log_position.0 > before.0,
+        "it did not land"
+    );
+    assert_eq!(files_of(&cluster, "replay").await, 3, "{:?}", lost.err());
+
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![upsert("notes", 250, 250)])
+        .await
+        .unwrap();
+    writer.clean(Duration::ZERO).await.unwrap();
+
+    assert_eq!(files_of(&cluster, "replay").await, 0);
+}
+
+/// A clean deletes the notes of heads passed, and none of the head there is.
+#[tokio::test]
+async fn a_clean_deletes_the_notes_of_older_heads_alone() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, _) = whole(&cluster).await;
+    for _ in 0..3 {
+        assert!(killed_opening(&cluster, held / 6).await);
+    }
+    // With lots off: it commits nothing, and leaves no note.
+    let writer = open_on(&cluster, cluster.blobs.clone(), held / 6)
+        .await
+        .unwrap();
+    writer.clean(Duration::ZERO).await.unwrap();
+    assert_eq!(files_of(&cluster, "replay").await, 3, "the current head's");
+
+    writer
+        .commit(vec![upsert("notes", 250, 250)])
+        .await
+        .unwrap();
+    writer.clean(Duration::ZERO).await.unwrap();
+
+    assert_eq!(files_of(&cluster, "replay").await, 0);
 }

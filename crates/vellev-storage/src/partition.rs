@@ -2535,6 +2535,7 @@ impl Writer {
         // The files of the segments built so far, which go again if this
         // ends before they are committed.
         let (mut lots, mut built) = (self.staging(), false);
+        lots.kept = Some(attempts.lots_kept.clone());
         loop {
             while let Some((key, held)) = rest.peek() {
                 if taken < checkpointed && heard == taken {
@@ -4249,6 +4250,7 @@ impl Writer {
             putting: Vec::new(),
             carrying: None,
             flushing: None,
+            kept: None,
         }
     }
 
@@ -5979,7 +5981,11 @@ impl Writer {
         self.not_lost()?;
         let _building = self.building(Holder::Clean).await;
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
-        let Unneeded { orphans, below } = unneeded.await.map_err(|_| StorageError::Blob {
+        let Unneeded {
+            orphans,
+            notes,
+            below,
+        } = unneeded.await.map_err(|_| StorageError::Blob {
             key: Layout(&self.lease.key).prefix(),
             source: format!("what to clean up was not found within {CLEANING_WITHIN:?}").into(),
         })??;
@@ -5993,7 +5999,10 @@ impl Writer {
         let given_up = tokio::time::sleep(CLEANING_WITHIN);
         tokio::pin!(given_up);
         let mut deleted = 0;
-        for lot in orphans.chunks(CLEANING_AT_ONCE) {
+        for lot in orphans
+            .chunks(CLEANING_AT_ONCE)
+            .chain(notes.chunks(CLEANING_AT_ONCE))
+        {
             self.current().await?;
             let deleting = try_join_all(lot.iter().map(|key| blobs.delete(key)));
             tokio::select! {
@@ -6109,6 +6118,17 @@ impl Writer {
         let layout = Layout(&self.lease.key);
         let listed = self.partition.blobs.list(&layout.prefix()).await?;
         let (position, head) = self.current().await?;
+        // A head passed is never returned to, so its notes are of no use.
+        // Listed before the head was read: none is of a later head.
+        let current = notes_under(&self.lease.key, head.as_deref());
+        let replays = format!("{}replay/", layout.prefix());
+        let notes: Vec<String> = listed
+            .iter()
+            .map(|file| &file.key)
+            .filter(|key| key.starts_with(&replays) && !key.starts_with(&current))
+            .take(Self::CLEANED_AT_ONCE)
+            .cloned()
+            .collect();
         let recorded = self.cleaned().await?;
         let cap = self.ship_cap().await?;
         let cutoff = chrono::Duration::from_std(grace)
@@ -6172,7 +6192,10 @@ impl Writer {
             };
         };
         let Some((base_key, base)) = base else {
-            return Ok(Unneeded::default());
+            return Ok(Unneeded {
+                notes,
+                ..Unneeded::default()
+            });
         };
         let merging = self.keeping.lock().expect("keeping lock").clone();
         let orphans = files
@@ -6188,6 +6211,7 @@ impl Writer {
             .collect();
         Ok(Unneeded {
             orphans,
+            notes,
             below: Some(Below {
                 base: ManifestRef(base_key),
                 position: base,
@@ -6302,6 +6326,8 @@ struct Filed<'a> {
 #[derive(Default)]
 struct Unneeded {
     orphans: Vec<String>,
+    /// Notes left under heads since passed ([`Attempts`]).
+    notes: Vec<String>,
     below: Option<Below>,
 }
 
@@ -6407,15 +6433,18 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// Files uploaded for a commit not yet attempted. Dropped before it is, by
-/// a failure or by a caller that stops waiting, they are deleted on a task
-/// of its own, which holds up nothing: nothing names them or ever will.
-/// Once the commit is attempted they are kept whatever comes of it, for it
-/// may have been made.
+/// Where the notes of the backlog at `head` lie: see [`Attempts`].
+fn notes_under(partition: &PartitionKey, head: Option<&str>) -> String {
+    let head = head.and_then(|head| head.rsplit('/').next());
+    let prefix = Layout(partition).prefix();
+    format!("{prefix}replay/{}/", head.unwrap_or("none"))
+}
+
 /// The notes, in the store, of the opens that began to build lots of the
 /// backlog at one committed head and have not committed it (DW-1052). A node
 /// killed part way leaves its note, and the lots it stored, which nothing
-/// deletes until a commit follows them: so that a node killed again and
+/// deletes until a commit follows them, and so does an open whose commit is
+/// not seen to be made: so that a node killed again and
 /// again does not go on adding them, a backlog noted
 /// [`ATTEMPTS_WITH_LOTS`] times within [`NOTE_COUNTS_FOR`] is replayed with
 /// no lots. A note says how large its lots were, which grows with the node's
@@ -6437,6 +6466,9 @@ struct Attempts {
     lot_bytes: usize,
     /// The note this open left.
     noted: Option<String>,
+    /// Set once this open's lots are kept for a commit: from then its note
+    /// stays unless the commit is seen to be made, as its files do.
+    lots_kept: Arc<AtomicBool>,
     /// Counts the replays that build no lots.
     lots_off: Arc<AtomicU64>,
 }
@@ -6449,20 +6481,17 @@ impl Attempts {
         lot_bytes: usize,
         lots_off: Arc<AtomicU64>,
     ) -> Self {
-        // The head names the backlog: it stays while no open commits.
+        // The head names the backlog: whatever commits, a write among them,
+        // moves it, and the notes left under it then count no more.
         let head = committed.manifest.as_ref();
-        let head = head.and_then(|head| head.0.rsplit('/').next());
-        let prefix = format!(
-            "{}replay/{}/",
-            Layout(partition).prefix(),
-            head.unwrap_or("none")
-        );
+        let prefix = notes_under(partition, head.map(|head| head.0.as_str()));
         Self {
             blobs,
             tenant: partition.tenant.to_string(),
             prefix,
             lot_bytes,
             noted: None,
+            lots_kept: Default::default(),
             lots_off,
         }
     }
@@ -6543,8 +6572,12 @@ impl Attempts {
         listed.unwrap_or_default()
     }
 
-    /// Delete the note this open left: it ended, and left no lot behind.
+    /// Delete the note this open left, unless it left lots behind: it
+    /// ended, and they went with it.
     async fn forget_own(&mut self) {
+        if self.lots_kept.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(key) = &self.noted {
             within_a_note("delete a note", self.blobs.delete(key)).await;
             self.noted = None;
@@ -6566,10 +6599,14 @@ impl Attempts {
     }
 }
 
-/// An open dropped part way deletes its lots, and so its note with them. One
-/// whose node dies does neither.
+/// An open dropped before its commit deletes its lots, and so its note with
+/// them. One whose node dies does neither, and one dropped as it commits
+/// keeps both.
 impl Drop for Attempts {
     fn drop(&mut self) {
+        if self.lots_kept.load(Ordering::SeqCst) {
+            return;
+        }
         let (Some(key), Ok(runtime)) = (self.noted.take(), Handle::try_current()) else {
             return;
         };
@@ -6595,6 +6632,11 @@ async fn within_a_note<T>(what: &str, asked: impl Future<Output = Result<T>>) ->
     }
 }
 
+/// Files uploaded for a commit not yet attempted. Dropped before it is, by
+/// a failure or by a caller that stops waiting, they are deleted on a task
+/// of its own, which holds up nothing: nothing names them or ever will.
+/// Once the commit is attempted they are kept whatever comes of it, for it
+/// may have been made.
 struct Staged {
     blobs: Arc<dyn Blobs>,
     keys: Vec<String>,
@@ -6606,6 +6648,8 @@ struct Staged {
     /// A flush's, which each of its uploads keeps until it ends, awaited or
     /// not.
     flushing: Option<Arc<FlushShare>>,
+    /// Set once the files are kept.
+    kept: Option<Arc<AtomicBool>>,
 }
 
 impl Staged {
@@ -6615,6 +6659,9 @@ impl Staged {
     /// share in them is let go.
     fn keep(&mut self) {
         self.keys.clear();
+        if let Some(kept) = &self.kept {
+            kept.store(true, Ordering::SeqCst);
+        }
         if let Some(carrying) = self.carrying.take() {
             carrying.let_go();
         }
