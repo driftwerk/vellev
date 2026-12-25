@@ -184,16 +184,18 @@ def fill():
     create(FILLER, 4, "base", f"VELLEV_UNFLUSHED_MB={BOUND_MIB}")
     sampler = start()
     assert ready(), sh("docker", "logs", "--tail", "40", "node")
-    logs_before, refused, waiting = files("log"), 0, 0
+    logs_before, refused, waiting, unflushed = files("log"), 0, 0, 0
     while refused < 10 and running():
         status, said = call("POST", "/v1/tenants/t0/changes", changes(next_at, TAIL_ROWS))
         if status == 200:
             refused, waiting, next_at = 0, waiting + 1, next_at + TAIL_ROWS
+            # Read while the writer is held: a flush that fails closes it, and
+            # the gauge then says nothing of the logs still waiting.
+            unflushed = int(gauge("vellev_unflushed_bytes")) >> 20
         else:
             refused += 1
             print(f"FILL refused: {status} {said[:200]}", flush=True)
             time.sleep(3)
-    unflushed = int(gauge("vellev_unflushed_bytes")) >> 20
     print(f"FILL backlog ({SHAPE}, filled by {next(iter(IMAGES))} on 4 GiB): {waiting} writes of {TAIL_ROWS} rows left unflushed, {files('log') - logs_before} new logs, "
           f"unflushed {unflushed} MiB, peak anon {sampler.stop()} MiB, killed while filling {not running()}", flush=True)
     assert running() and not killed_for_memory(), "STATE NOT MADE: the filling node was killed"
@@ -223,7 +225,7 @@ def restore(first):
 
 
 def ask(first):
-    if first == "write":
+    if first in ("write", "readwrite"):
         return call("POST", "/v1/tenants/t0/changes", changes(9_000_000, 10), 150)
     return call("POST", "/v1/tenants/t0/collections/docs/list", b'{"limit":1}', 150)
 
@@ -238,6 +240,10 @@ def one_start(first, next_row):
         while time.time() - began < 90 and running():
             resident = max(resident, int(gauge("vellev_tenants_resident_bytes")) >> 20)
             time.sleep(1)
+    if came and running() and first == "readwrite":
+        # A copy opened by a read is still held while the writer opens.
+        status, said = ask("read")
+        print(f"  the read before the write: {status} after {time.time() - began:.1f}s", flush=True)
     if came and running():
         while time.time() - began < 240 and running():
             status, said = ask(first)
@@ -256,7 +262,7 @@ def one_start(first, next_row):
     assert sampler.read, f"no memory was sampled from {sampler.path}"
     logs = subprocess.run(["docker", "logs", "--since", str(int(began)), "node"], capture_output=True, text=True)
     for line in (logs.stdout + logs.stderr).splitlines():
-        if "warm" in line or "committed what was replayed" in line or "built a segment while replaying" in line:
+        if "the read before" in line or "warm" in line or "committed what was replayed" in line or "built a segment while replaying" in line:
             print("  log:", line[:240], flush=True)
     if not died:
         sh("docker", "kill", "node")
@@ -267,7 +273,7 @@ def one_start(first, next_row):
 next_row = fill()
 results = []
 for name, image in IMAGES.items():
-    for first in ("read", "warm", "write"):
+    for first in ("read", "warm", "write", "readwrite"):
         restore(first)
         create(image, 2, "base")
         for n in range(1, STARTS + 1):
