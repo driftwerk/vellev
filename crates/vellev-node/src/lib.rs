@@ -2446,10 +2446,11 @@ const LOTS_OF_THE_BOUND: usize = 4;
 /// if that is reckoned to take this many eighths of the node's bound on
 /// unflushed rows at the most: 64 MiB on a node of 2 GiB.
 const HELD_WHOLE_EIGHTHS: usize = 2;
-/// The most such an open holds whole on a node of any size. Measured on nodes
-/// of 2 GiB restarted three times each: with 62 MiB waiting nine of nine
-/// restarts came up, at 1,504 MiB at the most; with 95 MiB one of nine was
-/// killed.
+/// The most such an open holds whole on a node of any size. Restarts of
+/// 2 GiB nodes whose first request was a write, on the code before lots, nine
+/// at each size waiting: at 62 MiB no kill was seen (peak up to 1,504 MiB),
+/// at 95 MiB one was killed at 1,988 MiB, at 125 MiB none was (up to
+/// 1,536 MiB). So this is no clean limit below which a node always opens.
 pub const HELD_WHOLE_AT_MOST: usize = 64 << 20;
 
 /// How long a tenant or copy is kept after it was last used, whatever the
