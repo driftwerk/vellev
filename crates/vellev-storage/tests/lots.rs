@@ -368,3 +368,82 @@ async fn an_open_reads_no_further_ahead_than_it_may_hold() {
         "{at_first} logs read by the first segment"
     );
 }
+
+/// The most log reads under way at once, each taking a while.
+#[derive(Debug)]
+struct Together {
+    inner: Arc<dyn Blobs>,
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+#[async_trait]
+impl Blobs for Together {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if !key.contains("/log/") {
+            return self.inner.get(key).await;
+        }
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.now.fetch_sub(1, Ordering::SeqCst);
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// Small logs that a checkpoint replays are read many at once, as an open
+/// that holds everything reads them.
+#[tokio::test]
+async fn small_logs_a_checkpoint_replays_are_read_many_at_once() {
+    let mut cluster = Cluster::new().await;
+    let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
+    let writer = Arc::new(cluster.writer().await);
+    writer.commit(vec![create("notes")]).await.unwrap();
+    writer.commit(vec![upsert("notes", 60, 1)]).await.unwrap();
+    paused.armed.store(true, Ordering::SeqCst);
+    let flushing = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.flush().await }
+    });
+    assert_eq!(stored.recv().await, Some("stored"));
+    paused.armed.store(false, Ordering::SeqCst);
+    for n in 1..=50 {
+        writer
+            .commit(vec![upsert("notes", n, i64::from(n))])
+            .await
+            .unwrap();
+    }
+    paused.release.notify_one();
+    flushing.await.unwrap().unwrap();
+    assert_eq!(manifest(&cluster).await.replay.len(), 50);
+
+    let together = Arc::new(Together {
+        inner: cluster.blobs.clone(),
+        now: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+    });
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    Writer::open_in_lots(
+        together.clone(),
+        coordinator,
+        lease,
+        &committed,
+        64 << 20,
+        |w| w,
+    )
+    .await
+    .unwrap();
+
+    let most = together.most.load(Ordering::SeqCst);
+    assert!(most >= 32, "{most} logs read at once of 50");
+}
