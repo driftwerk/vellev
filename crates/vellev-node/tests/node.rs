@@ -13674,7 +13674,9 @@ async fn a_clean_that_keeps_timing_out_holds_nothing_up() {
     *cluster.store.slow_under.lock().unwrap() = Some(("acme/", Duration::from_secs(19)));
     let segments = || cluster.store.segments_written.load(Ordering::SeqCst);
     let listings = || cluster.store.listings.load(Ordering::SeqCst);
-    let many = |from: u64| (from..from + 1_000).map(|n| note(n, "hen", None)).collect();
+    let many = |from: u64| -> Vec<Mutation> {
+        (from..from + 1_000).map(|n| note(n, "hen", None)).collect()
+    };
     let before = segments();
     acme.write(many(1_000)).await.unwrap();
     within_seconds(5, || segments() > before).await;
