@@ -1,0 +1,13 @@
+name: DW-1052 the refusal's node tests
+on:
+  push:
+    branches: [dw-1052-refuse-check2]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vellev-node --all-targets --locked -- -D warnings
+      - run: cargo test -p vellev-node --locked --test unflushed
