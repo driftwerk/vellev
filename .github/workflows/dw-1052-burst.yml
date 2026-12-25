@@ -1,9 +1,9 @@
 # DW-1052 scratch. DO NOT MERGE.
 # Scratch: never merged. One sender of large writes on main, freed pages kept 10 s or not at all.
-name: DW-1052 lot size
+name: DW-1052 hand back
 on:
   push:
-    branches: [dw-1052-lotsize]
+    branches: [dw-1052-handback]
 permissions:
   contents: read
   actions: read
@@ -15,8 +15,8 @@ jobs:
       matrix:
         include:
           - {name: main, ref: e9b2cfdf}
-          - {name: small, ref: 2d664eb203d188439996c058b65b7f98906d4835}
-          - {name: product, ref: b6050fc3d1d3bb39cc9010ba05f9e1d29f4a02ef}
+          - {name: small, ref: be51d81b}
+          - {name: product, ref: 635aa253}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -39,15 +39,13 @@ jobs:
     name: copies ${{ matrix.copies }} run ${{ matrix.run }}
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 2
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQB}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQB}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQB}
-          - {node: 2, body: 15, kind: made, run: 4, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQB}
-          - {node: 2, body: 15, kind: made, run: 5, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQB}
-          - {node: 2, body: 15, kind: made, run: 6, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQB}
+          - {node: 2, body: 15, kind: made, run: 8, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQPQPQ}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQPQPQ}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQPQPQ}
+          - {node: 2, body: 15, kind: made, run: 7, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQPQPQ}
     steps:
       - name: Room for the node and its neighbours
         run: |

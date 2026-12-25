@@ -343,6 +343,10 @@ def trace(label, life, opened, seen):
     began = life["began"]
     for when, said in opening_said()[seen:]:
         print(f"TRACE {label} at {when - began:6.1f}s: {said}", flush=True)
+    node = subprocess.run(["docker", "logs", CONTAINER], capture_output=True, text=True)
+    for line in (node.stdout + node.stderr).splitlines():
+        if "handed freed memory back" in line:
+            print(f"HANDBACK {label}: {line[-200:]}", flush=True)
     if opened is not None:
         print(f"TRACE {label} at {opened:6.1f}s: the first write was answered", flush=True)
     if not life["rows"]:
