@@ -10,6 +10,9 @@ nothing for a read or a warm-up alone, which hold one copy, and which reached
 
 ## Step 2: open a copy without keeping what it has applied
 
+Agreed by Desk, **not to be built** until run 51824030711 is read and #347's
+replay is settled: this moves that loop.
+
 ### What happens now
 
 A copy's first load (`Follower::open_through`, `partition.rs:1741`, then
@@ -35,6 +38,23 @@ logs at most), and it drops each run as it is applied.
 4. Only the **first** load changes (an empty, unpublished partition). Catching
    up and reloading after a checkpoint stay as they are.
 
+### A part that fails to fetch or decode halfway
+
+* **Nothing half-loaded is published.** The partition being loaded is local to
+  `load_through`; an error returns before a `Follower` exists, so no reader can
+  see its state. The fetches still running are aborted as they are dropped
+  (`Spawned`), and the state is freed.
+* **A waiting writer must wait for that freeing.** Today the copy's freed
+  signal is attached only after a load succeeds (`reading.rs`, `following`).
+  Step 2 attaches it before the load begins, so a failed half-load is waited
+  for like a copy.
+* **A waiting reader gets a clear answer.** Today the caller whose attempt
+  failed gets the error, and the next one queued on the same entry loads again
+  from the start: with a corrupt log, each repeats the load in turn and waits
+  for those before it. Step 2 gives the error to every reader already waiting
+  on that attempt. A reader that asks afterwards makes a new attempt. The error
+  is the one a failed open returns now.
+
 ### What it does not do
 
 The copy's final size is unchanged: it holds every unflushed row. If one copy
@@ -47,6 +67,16 @@ first apply (the `replaying` hook) and count the logs fetched. Now all are;
 after, no more than the window. And the copy loaded in parts equals one loaded
 whole, with and without a checkpoint that replays logs.
 
+A log that cannot be fetched, and one that cannot be decoded, each past the
+first part: the open fails, readers waiting together all get the error after
+one load (now each loads in turn: fails first), and the freed signal closes.
+
+**The writer's replay is the same after the move.** Written and passing on the
+code before the move, then run unchanged after it: on one history with a
+checkpoint and many logs, the same number of lots, the same files uploaded, the
+same committed state, and never more logs fetched ahead than the window. The
+existing `open_in_lots` tests also stay as they are.
+
 ## Step 3: warming asks the size first
 
 ### What happens now
@@ -58,18 +88,39 @@ opened whatever its size, and dropped afterwards if it is over the budget
 
 ### Change
 
-1. A new function, `size_to_load(committed)`: the walk back, with a `Lean` of a
-   small limit so that it holds little, adding the stored size of each log, then
-   of each file the checkpoint lists and of its replay logs (`Blobs::size`).
+1. A new function, `size_to_load(committed)`, which **fetches no log**: the
+   coordinator names the commits and their heads (`commits_after`), back to the
+   newest checkpoint; the checkpoint alone is fetched, for the files it lists;
+   the store is asked each file's size (`Blobs::size`). Where the coordinator
+   cannot name them all, the tenant is passed over.
 2. `warm` opens a copy only if `resident + size * factor <= budget`; otherwise
    it passes the tenant over (and goes on: a later one may fit), with a log line.
 3. A store that cannot say a size: the tenant is passed over. Warming is only a
    head start.
 4. Only warming asks. A read does not.
 
-The walk fetches the logs once more than a load would. **The factor is not
-known**: stored bytes to resident bytes has to be measured, for text and for
-vectors, before a figure is chosen.
+**Cost, for a tenant with L logs after its checkpoint, whose checkpoint lists
+S files and replays R logs** (from the code, not measured): the coordinator is
+asked for the commits in windows, a number of queries that grows far more
+slowly than L; one fetch of the checkpoint; and L + S + R size requests, asked
+at most 64 at once. No log bytes move. A load that follows fetches them as it
+does now. A walk like a load's would instead fetch all L logs twice.
+
+**The factor is not known**, and is to be measured apart for text and for
+vectors before a figure is chosen.
+
+### The run that would measure it
+
+Run 51834252531 does not give it: it records unflushed bytes and peak
+anonymous memory, not the files' stored sizes or a copy's resident size, and
+its rows hold text and 1,536-dimension vectors together.
+
+Needed, not started: one job on a GitHub runner, no 2 GiB restarts. For each of
+two schemas, text only and vectors with next to no text, at two backlog sizes:
+fill, sum the stored bytes of the logs and of the checkpoint's files, open a
+copy with one read on a node with room to spare, and record
+`vellev_tenants_resident_bytes`. The factor is resident over stored, for each
+schema, with published rows and unflushed rows told apart by the two sizes.
 
 ### Test, shown failing first
 

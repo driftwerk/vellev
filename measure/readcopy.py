@@ -1,7 +1,11 @@
 """DW-1214 scratch: does a 2 GiB node live through opening a large unflushed
 backlog when what asks for the tenant first is a read, or warming?
 
-readcopy.py SHAPE NAME=IMAGE...   (SHAPE: large | small writes left waiting)
+readcopy.py SHAPE NAME=IMAGE...   (SHAPE: large | small writes left waiting,
+or quick: a small backlog, to time a write on)
+
+After any start the node lives through, the rows are counted: every row a write
+was answered 200 for must be there.
 
 The state: much published on 4 GiB, then writes, still on 4 GiB, with no
 segment able to be stored and the unflushed bound a 2 GiB node has, until the
@@ -19,7 +23,11 @@ BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
 ROWS_A_WRITE, PUBLISHED_WRITES, STARTS = 15250, 15, 3
 # What a 2 GiB node bounds unflushed rows at: an eighth of its memory.
 BOUND_MIB = 256
-TAIL_ROWS = {"large": ROWS_A_WRITE, "small": 950}[SHAPE]
+TAIL_ROWS = {"large": ROWS_A_WRITE, "small": 950, "quick": 950}[SHAPE]
+QUICK = SHAPE == "quick"
+if QUICK:
+    PUBLISHED_WRITES, STARTS = 1, 5
+ASKED_ROWS = 10
 
 rng = random.Random(1)
 WORDS = [f"w{i}" for i in range(20000)]
@@ -185,7 +193,7 @@ def fill():
     sampler = start()
     assert ready(), sh("docker", "logs", "--tail", "40", "node")
     logs_before, refused, waiting, unflushed = files("log"), 0, 0, 0
-    while refused < 10 and running():
+    while refused < 10 and running() and not (QUICK and waiting == 4):
         status, said = call("POST", "/v1/tenants/t0/changes", changes(next_at, TAIL_ROWS))
         if status == 200:
             refused, waiting, next_at = 0, waiting + 1, next_at + TAIL_ROWS
@@ -199,7 +207,8 @@ def fill():
     print(f"FILL backlog ({SHAPE}, filled by {next(iter(IMAGES))} on 4 GiB): {waiting} writes of {TAIL_ROWS} rows left unflushed, {files('log') - logs_before} new logs, "
           f"unflushed {unflushed} MiB, peak anon {sampler.stop()} MiB, killed while filling {not running()}", flush=True)
     assert running() and not killed_for_memory(), "STATE NOT MADE: the filling node was killed"
-    assert waiting and unflushed >= BOUND_MIB * 9 // 10, f"STATE NOT MADE: {waiting} writes left, {unflushed} of {BOUND_MIB} MiB unflushed"
+    enough = waiting == 4 if QUICK else waiting and unflushed >= BOUND_MIB * 9 // 10
+    assert enough, f"STATE NOT MADE: {waiting} writes left, {unflushed} of {BOUND_MIB} MiB unflushed"
     print(f"STATE OK: {unflushed} MiB unflushed against a bound of {BOUND_MIB} MiB", flush=True)
     # The list a node keeps as it goes is written by its sweep.
     print("FILL warm list:", inside("cat /data/cache/warm-tenants.json 2>/dev/null || echo none").strip(), flush=True)
@@ -226,11 +235,19 @@ def restore(first):
 
 def ask(first):
     if first in ("write", "readwrite"):
-        return call("POST", "/v1/tenants/t0/changes", changes(9_000_000, 10), 150)
+        return call("POST", "/v1/tenants/t0/changes", changes(9_000_000, ASKED_ROWS), 150)
     return call("POST", "/v1/tenants/t0/collections/docs/list", b'{"limit":1}', 150)
 
 
-def one_start(first, next_row):
+def rows():
+    status, said = call("POST", "/v1/tenants/t0/collections/docs/count", b"{}", 300)
+    if status != 200:
+        print(f"  count: {status} {said[:200]}", flush=True)
+        return None
+    return json.loads(said)["count"]
+
+
+def one_start(first, next_row, written):
     checkpoints = files("manifest")
     sampler = start()
     began = time.time()
@@ -246,10 +263,19 @@ def one_start(first, next_row):
         print(f"  the read before the write: {status} after {time.time() - began:.1f}s", flush=True)
     if came and running():
         while time.time() - began < 240 and running():
+            asked_at = time.time()
             status, said = ask(first)
             said_status = status
             if status == 200:
                 answered = time.time() - began
+                took = time.time() - asked_at
+                if first in ("write", "readwrite"):
+                    written.append(True)
+                    print(f"  the write took {took:.2f}s", flush=True)
+                    if QUICK:
+                        again = time.time()
+                        status, said = ask(first)
+                        print(f"  a second write: {status} in {time.time() - again:.2f}s", flush=True)
                 break
             print(f"  answer {status} {said[:200]}", flush=True)
             time.sleep(2)
@@ -260,6 +286,13 @@ def one_start(first, next_row):
     died, oom = not running(), killed_for_memory()
     peak = sampler.stop()
     assert sampler.read, f"no memory was sampled from {sampler.path}"
+    missing = None
+    if not died and answered is not None:
+        # After the peak is read, so that counting is not in it.
+        found = rows()
+        if found is not None:
+            missing = max(0, next_row + (ASKED_ROWS if written else 0) - found)
+            print(f"  rows: {found}, acknowledged {next_row + (ASKED_ROWS if written else 0)}", flush=True)
     logs = subprocess.run(["docker", "logs", "--since", str(int(began)), "node"], capture_output=True, text=True)
     for line in (logs.stdout + logs.stderr).splitlines():
         if "the read before" in line or "warm" in line or "committed what was replayed" in line or "built a segment while replaying" in line:
@@ -267,24 +300,69 @@ def one_start(first, next_row):
     if not died:
         sh("docker", "kill", "node")
     return {"died": died, "oom": oom, "ready": came, "answered": answered, "status": said_status,
-            "peak": peak, "resident": resident, "checkpoints": files("manifest") - checkpoints}
+            "peak": peak, "resident": resident, "missing": missing,
+            "checkpoints": files("manifest") - checkpoints}
+
+
+def uploads(seconds=180):
+    """Writes and reads, side by side, while no segment can be stored."""
+    seen = {"write": [], "read": []}
+    until = time.time() + seconds
+
+    def keep(kind, every):
+        while time.time() < until and running():
+            at = time.time()
+            status, _ = ask(kind)
+            seen[kind].append((status, time.time() - at))
+            time.sleep(every)
+
+    threads = [threading.Thread(target=keep, args=a) for a in (("write", 2), ("read", 1))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for kind, got in seen.items():
+        for status in sorted({s for s, _ in got}):
+            times = sorted(t for s, t in got if s == status)
+            print(f"RESULT {SHAPE} uploads-failing {kind}s answered {status}: {len(times)}, "
+                  f"median {times[len(times) // 2]:.1f}s, longest {times[-1]:.1f}s", flush=True)
 
 
 next_row = fill()
 results = []
 for name, image in IMAGES.items():
-    for first in ("read", "warm", "write", "readwrite"):
+    for first in ("write", "readwrite") if QUICK else ("read", "warm", "write", "readwrite"):
         restore(first)
         create(image, 2, "base")
+        written = []
         for n in range(1, STARTS + 1):
-            got = one_start(first, next_row)
+            if QUICK and n > 1:
+                # Each timed start is a restart on the same backlog.
+                restore(first)
+                create(image, 2, "base")
+                written = []
+            got = one_start(first, next_row, written)
             answered = "never" if got["answered"] is None else f"after {got['answered']:.1f}s"
             line = (f"RESULT {SHAPE} {name} first={first} start {n}: died={got['died']} oom_killed={got['oom']} "
                     f"ready={got['ready']} answered {answered} (last status {got['status']}) peak_anon={got['peak']}MiB "
-                    f"tenants_resident_seen={got['resident']}MiB new_checkpoints={got['checkpoints']}")
+                    f"tenants_resident_seen={got['resident']}MiB new_checkpoints={got['checkpoints']} "
+                    f"acknowledged_rows_missing={got['missing']}")
             print(line, flush=True)
             results.append(line)
             if not got["died"]:
+                if QUICK:
+                    continue
                 break
             time.sleep(35)
+    if not QUICK:
+        restore("read")
+        inside("find /data/store -type d -name segment -exec chmod 555 {} +")
+        create(image, 2, "base")
+        sampler = start()
+        assert ready(), sh("docker", "logs", "--tail", "40", "node")
+        print(f"UPLOADS {name}:", flush=True)
+        uploads()
+        print(f"RESULT {SHAPE} {name} uploads-failing: died={not running()} oom_killed={killed_for_memory()} "
+              f"peak_anon={sampler.stop()}MiB", flush=True)
+        sh("docker", "kill", "node", check=False)
 print("\n".join(results), flush=True)
