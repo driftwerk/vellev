@@ -6616,6 +6616,39 @@ mod tests {
         assert_eq!(writer.merge_builds.over_plan(), 1);
     }
 
+    /// A merge of rows that have all been replaced plans no bytes and writes
+    /// an empty file's header, which is not counted as over its plan.
+    #[tokio::test]
+    async fn a_merge_of_rows_all_replaced_is_not_counted_over_its_plan() {
+        let writer = writer().await.merging_with(MERGING);
+        writer.commit(vec![create()]).await.unwrap();
+        writer.commit((0..40).map(upsert).collect()).await.unwrap();
+        writer.flush().await.unwrap();
+        // Each row written again, changed: all that the segment holds is dead.
+        let replaced = (0..40).map(|n| match upsert(n) {
+            Mutation::Upsert {
+                collection,
+                id,
+                properties,
+                ..
+            } => Mutation::Upsert {
+                collection,
+                id,
+                properties,
+                vector: Some(vec![f32::from(n), 1.5]),
+                only_if_version: None,
+            },
+            other => other,
+        });
+        writer.commit(replaced.collect()).await.unwrap();
+        assert!(writer.merge().await.unwrap().is_some(), "no merge was due");
+        let rows: u64 = writer
+            .partition
+            .read(|state| state.segments().map(|segment| segment.rows).sum());
+        assert_eq!(rows, 0, "the merge gathered rows");
+        assert_eq!(writer.merge_builds.over_plan(), 0);
+    }
+
     /// A commit of rows enough that a segment of them has a clustered index.
     fn indexable(from: u128) -> Vec<Mutation> {
         (from..from + state::SHORTLIST_ABOVE as u128 + 100)
