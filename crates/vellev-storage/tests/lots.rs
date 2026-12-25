@@ -170,7 +170,7 @@ impl Blobs for Cut {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         let taken = self
             .left
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(usize::from(key.contains("/segment/")))
             });
         if taken.is_err() {
