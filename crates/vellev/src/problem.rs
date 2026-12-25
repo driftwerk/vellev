@@ -456,7 +456,7 @@ mod tests {
         assert!(problem.message.contains("position 9"), "{problem:?}");
     }
 
-    /// What is logged at warn while it is listened for.
+    /// Everything logged while it is listened for, each line led by its level.
     #[derive(Clone, Default)]
     struct Warned(Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -476,11 +476,9 @@ mod tests {
                     self.0.push_str(&format!(" {}={value:?}", field.name()));
                 }
             }
-            if *event.metadata().level() == tracing::Level::WARN {
-                let mut fields = Fields(String::new());
-                event.record(&mut fields);
-                self.0.lock().unwrap().push(fields.0);
-            }
+            let mut fields = Fields(event.metadata().level().to_string());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
         }
     }
 
@@ -502,11 +500,11 @@ mod tests {
         );
         let said = warned.0.lock().unwrap().clone();
         assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("WARN "), "{said:?}");
         for part in ["acme", &backup.to_string(), "acme/0/segment/1.segment"] {
             assert!(said[0].contains(part), "{part} not in {said:?}");
         }
-        // Nothing else of the kind is logged: a refusal that is not this
-        // one says nothing at warn.
+        // A refusal that is not this one logs nothing at all.
         let other = Warned::default();
         tracing::subscriber::with_default(
             tracing_subscriber::registry().with(other.clone()),
@@ -518,12 +516,8 @@ mod tests {
                 ));
             },
         );
-        assert!(other
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|line| !line.contains("lacks")));
+        let logged = other.0.lock().unwrap().clone();
+        assert!(logged.is_empty(), "{logged:?}");
     }
 
     #[test]
