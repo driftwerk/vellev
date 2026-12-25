@@ -63,6 +63,10 @@ struct Store {
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
     slow: std::sync::Mutex<Option<Duration>>,
+    /// Whether a read of a segment file takes a day, and how many have
+    /// been asked for so.
+    segments_stuck: AtomicBool,
+    segments_waited_for: AtomicUsize,
     /// The prefixes whose cached copies were dropped.
     forgotten: std::sync::Mutex<Vec<String>>,
     /// When each vectors file was asked to be written, right or wrong:
@@ -159,6 +163,10 @@ impl Blobs for Store {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        if key.ends_with(".segment") && self.segments_stuck.load(Ordering::SeqCst) {
+            self.segments_waited_for.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) || once {
             return Err(StorageError::Blob {
@@ -214,6 +222,8 @@ impl Cluster {
                 unreadable: AtomicBool::new(false),
                 failing_once: AtomicBool::new(false),
                 slow: std::sync::Mutex::new(None),
+                segments_stuck: AtomicBool::new(false),
+                segments_waited_for: AtomicUsize::new(0),
                 forgotten: std::sync::Mutex::default(),
                 vectors_written: std::sync::Mutex::default(),
                 gate: tokio::sync::Semaphore::new(0),
@@ -2131,20 +2141,25 @@ async fn acquire_gated(
 /// Review of 31452e7, M1: a node that has shut down renews no lease. An
 /// opening held in its reads of the store, its lease acquired, is not waited
 /// for by shutdown, and once shutdown returns its lease is renewed no more: it
-/// runs out at its TTL. A tenant flushed is held sizing what it has to replay.
+/// runs out at its TTL. Here it is held sizing what it has to replay.
 #[tokio::test(start_paused = true)]
 async fn a_stuck_opening_s_lease_is_renewed_no_more_once_shutdown_returns() {
-    stuck_opening_s_lease(true).await;
+    stuck_opening_s_lease(HeldIn::Sizing).await;
 }
 
-/// As above, held in `Writer::open`: a tenant never flushed has no manifest,
-/// and nothing of it is sized before it loads.
+/// As above, held in `Writer::open`: sizing reads no segment file, and the
+/// load does.
 #[tokio::test(start_paused = true)]
 async fn a_stuck_load_s_lease_is_renewed_no_more_once_shutdown_returns() {
-    stuck_opening_s_lease(false).await;
+    stuck_opening_s_lease(HeldIn::Load).await;
 }
 
-async fn stuck_opening_s_lease(flushed: bool) {
+enum HeldIn {
+    Sizing,
+    Load,
+}
+
+async fn stuck_opening_s_lease(held_in: HeldIn) {
     let cluster = Cluster::new();
     let stuck = tenant("stuck");
     let first = cluster.node();
@@ -2155,19 +2170,7 @@ async fn stuck_opening_s_lease(flushed: bool) {
         .unwrap();
     held.write(ten_notes(0)).await.unwrap();
     drop(held);
-    if !flushed {
-        cluster.store.fault(Some(("segment", Fault::Fails)));
-    }
     first.shutdown().await;
-    cluster.store.fault(None);
-    // A lease the first node did not give up runs out.
-    cluster.clock.advance(LEASE * 2);
-    let committed = cluster.coordinator.committed(&key("stuck")).await.unwrap();
-    assert_eq!(
-        committed.and_then(|committed| committed.manifest).is_some(),
-        flushed,
-        "where the opening is to be held"
-    );
     let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
     let node = node_over_budget(&cluster, &coordinator, |settings| {
         settings.memory = None;
@@ -2176,16 +2179,33 @@ async fn stuck_opening_s_lease(flushed: bool) {
     });
     let opening = acquire_gated(&coordinator, &node, stuck).await;
     // Its reads take a day: it holds its lease.
-    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(24 * 60 * 60));
+    match held_in {
+        HeldIn::Sizing => {
+            *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(24 * 60 * 60));
+        }
+        HeldIn::Load => cluster.store.segments_stuck.store(true, Ordering::SeqCst),
+    }
     coordinator.acquire_gate.add_permits(1);
     until("the opening's lease", || {
         coordinator.acquires_waiting.load(Ordering::SeqCst) == 0
     })
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
+    if let HeldIn::Load = held_in {
+        until("the load's read of a segment", || {
+            cluster.store.segments_waited_for.load(Ordering::SeqCst) > 0
+        })
+        .await;
+    }
     assert!(
         !given_up(&cluster, "stuck").await,
         "the opening holds no lease"
+    );
+    let loading = cluster.store.segments_waited_for.load(Ordering::SeqCst) > 0;
+    assert_eq!(
+        loading,
+        matches!(held_in, HeldIn::Load),
+        "where the opening is held"
     );
     let bound = RELEASE_WITHIN + Duration::from_secs(1);
     tokio::time::timeout(bound, node.shutdown())
