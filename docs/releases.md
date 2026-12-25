@@ -60,7 +60,11 @@ kill the node on every restart.
 
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
-to replay then opens as before, waiting for no other tenant's open. At most
+to replay then opens as before, waiting for no other tenant's open. It can
+wait for the sizing: should the store stop answering for the logs of four
+tenants being sized, no other tenant with anything written is opened until
+the requests of one time out, which takes some minutes at the default
+settings. At most
 four with up to 16 MiB (or a lot, if less) open at once. The rest open one at
 a time, in turn, and with
 a bound on unflushed rows only once a lot fits under it; writes are refused
