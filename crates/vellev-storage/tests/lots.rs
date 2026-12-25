@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use vellev_storage::Batch;
+use vellev_storage::{Batch, LogPosition};
 
 /// Every live object of `notes` and its `n`.
 fn seen(state: &State) -> Vec<(ObjectId, i64)> {
@@ -721,33 +721,43 @@ async fn an_open_whose_commit_is_never_answered_gives_up_of_itself() {
     assert_eq!(writer.partition().read(seen), expected);
 }
 
-/// The one commit of an open in lots is refused, is never answered, or lands
-/// and is never answered before the open is given up: every row is there to
-/// the next open, whether or not it landed.
+/// Wait until something is committed past `before`.
+async fn committed_past(cluster: &Cluster, before: LogPosition) {
+    while cluster.committed().await.log_position == before {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The one commit of an open in lots is refused, or lands and is never
+/// answered before the open is given up: every row is there to the next
+/// open, whether or not it landed. (One never answered is below.)
 #[tokio::test]
 async fn an_open_whose_commit_is_not_answered_loses_no_row() {
-    for (what, lands) in [("refused", false), ("unanswered", false), ("landed", true)] {
+    for lands in [false, true] {
         let cluster = Cluster::new().await;
         write(&cluster.writer().await).await;
         let (held, expected) = whole(&cluster).await;
         let before = cluster.committed().await.log_position;
         let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
-        match what {
-            "refused" => unreliable.refuse_commits.store(1000, Ordering::SeqCst),
-            "unanswered" => unreliable.unanswered.store(true, Ordering::SeqCst),
-            _ => unreliable.hang_after_commit.store(true, Ordering::SeqCst),
+        match lands {
+            false => unreliable.refuse_commits.store(1000, Ordering::SeqCst),
+            true => unreliable.hang_after_commit.store(true, Ordering::SeqCst),
         }
 
         let opening = open_by(&cluster, cluster.blobs.clone(), unreliable, held / 6);
-        let opened = tokio::time::timeout(Duration::from_secs(2), opening).await;
+        // One that lands is given up as soon as it is seen to have.
+        let opened = tokio::select! {
+            opened = opening => Some(opened),
+            () = committed_past(&cluster, before), if lands => None,
+        };
 
-        assert!(!matches!(opened, Ok(Ok(_))), "{what}");
+        assert!(!matches!(opened, Some(Ok(_))), "lands: {lands}");
         let after = cluster.committed().await.log_position;
-        assert_eq!(after.0, before.0 + u64::from(lands), "{what}");
+        assert_eq!(after.0, before.0 + u64::from(lands), "lands: {lands}");
         // Anything deleted by the open given up would be by now.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let writer = open_in_lots(&cluster, held / 6).await.unwrap();
-        assert_eq!(writer.partition().read(seen), expected, "{what}");
+        assert_eq!(writer.partition().read(seen), expected, "lands: {lands}");
     }
 }
 
