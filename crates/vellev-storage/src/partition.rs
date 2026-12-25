@@ -2532,6 +2532,11 @@ impl Writer {
             .adopting(|state| state.adopted_uncommitted(snapshot, segment, kept));
         adopted.count_in(self.timings.freeing_counted());
         adopted.charge_to(&self.merge_builds);
+        #[cfg(test)]
+        {
+            let held = self.partition.state.lot_frees_held.lock();
+            adopted.held = held.expect("frees held lock").clone();
+        }
         // Waited for, so that the next lot does not grow beside the rows of
         // this one.
         at_once(move || adopted.free()).await?;
@@ -9109,5 +9114,55 @@ mod tests {
             "a segment was taken though its vectors' key is not the live state's"
         );
         assert_eq!(ns(&writer.partition), [true, true, true]);
+    }
+
+    /// A lot waits for the rows it built to be freed, so that the next does
+    /// not grow beside them: with the free held, the open goes no further.
+    #[tokio::test]
+    async fn the_next_lot_of_an_open_waits_for_the_last_ones_rows_to_be_freed() {
+        let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        for n in 0..100 {
+            writer.commit(vec![upsert(n)]).await.unwrap();
+        }
+        let rows = writer.partition().read(State::unflushed);
+        let bytes = writer.partition().read(State::unflushed_bytes);
+        // The same holder takes the lease again, which fences the first.
+        let (key, holder) = (&writer.lease.key, &writer.lease.holder);
+        let Acquired::Lease { lease, committed } = coordinator
+            .acquire(key, holder, writer.lease.ttl)
+            .await
+            .unwrap()
+        else {
+            panic!("its own holder may take it again");
+        };
+        let hold = Arc::new(FreesHeld::default());
+        let held = hold.clone();
+        let opening = tokio::spawn(async move {
+            Writer::open_in_lots(blobs, coordinator, lease, &committed, bytes / 6, |writer| {
+                let state = &writer.partition.state;
+                *state.lot_frees_held.lock().unwrap() = Some(held);
+                writer
+            })
+            .await
+        });
+        let first_free = async {
+            while hold.reached() == 0 && !opening.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(120), first_free)
+            .await
+            .expect("the open neither freed a lot nor ended in 120 s");
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(hold.reached(), 1, "another lot was built meanwhile");
+        assert!(!opening.is_finished(), "the open did not wait");
+        hold.let_go();
+        let opened = opening.await.unwrap().unwrap();
+        assert_eq!(opened.partition().read(State::rows), 100);
+        assert!(opened.partition().read(State::unflushed) < rows);
     }
 }
