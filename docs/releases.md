@@ -27,6 +27,12 @@ from main instead publishes the crates but does not name the image.
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
 
+A node now refuses writes it used to take. One write holding more than a
+sixteenth of the node's memory is refused with 413 `too_large`, and one that
+would take a tenant's data past its share of the node with 507
+`over_capacity`, a new code that a client of 0.1 reads as unknown. Send large
+loads in smaller batches.
+
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a
 restore or sending a delete with a `limit`: see `docs/compatibility.md`.

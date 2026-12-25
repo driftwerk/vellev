@@ -306,6 +306,16 @@ mod tests {
         (dir, files)
     }
 
+    /// One write holds a sixteenth at the most: the 243 MiB one that no
+    /// 2 GiB node could open is refused there.
+    #[test]
+    fn one_write_holds_a_sixteenth_of_the_cgroups_limit_at_the_most() {
+        let most = |max: &str| files(max, None).1.write_bytes();
+        assert_eq!(most("2147483648\n"), Some(128 << 20));
+        assert_eq!(most("4294967296\n"), Some(256 << 20));
+        assert_eq!(most("max\n"), None);
+    }
+
     /// The hard line is the share asked of the cgroup's limit, acting again
     /// at once on a climb of a fiftieth of the limit, and measured by the cgroup's
     /// anonymous memory, or the process's where it says none.

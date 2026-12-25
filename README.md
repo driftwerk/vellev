@@ -528,7 +528,8 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   One write holds a sixteenth of `memory.max` at the most (128 MiB of 2 GiB),
   however high the bound is set, and is refused the same way past it, with
   that as its `limit`: it is kept in one log, which a restart holds whole. A
-  write taken by a node with more memory may not open on a smaller one. A
+  write taken by a node with more memory may not open on a smaller one. This
+  refuses writes that earlier releases took. A
   retry of a write already taken gets its first answer. The importer makes a
   refused page an object at a time, which is slow if every page is over the
   bound: lower `--page` or `--batch-bytes` then. The client's `store_all` does not split
