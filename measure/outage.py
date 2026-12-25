@@ -243,12 +243,16 @@ def fill():
     # TAIL_BODY_MIB: the writes left waiting are smaller, and so there are many.
     tail = os.environ.get("TAIL_BODY_MIB")
     left = max(100, count * int(tail) // BODY_MIB) if tail else count
+    unreachable = 0
     while refused < 10 and "running=false" not in state():
         status, said = write(left)
         if status == 200:
             refused = 0
         else:
-            refused += 1
+            # A node not yet reachable has refused nothing.
+            refused += status != 503
+            unreachable += status == 503
+            assert unreachable < 60, "the node was never reached"
             print(f"FILL refused: {status} {said[:200]}", flush=True)
             time.sleep(3)
     held = gauges()
