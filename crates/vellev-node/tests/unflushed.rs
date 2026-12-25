@@ -1059,3 +1059,25 @@ async fn a_tenant_that_writes_and_deletes_is_held_to_its_memory_and_goes_on() {
     }
     assert!(waited > 0, "the dead were never waited for");
 }
+
+/// One write past what a node takes in one is refused for good, though the
+/// bound on unflushed rows has room for it: a restart would have to hold it
+/// whole. Nothing of it is stored, and a smaller one is taken.
+#[tokio::test]
+async fn one_write_too_large_to_replay_is_refused() {
+    let most = 50 * 1024;
+    let node = node_with(|settings| {
+        settings.unflushed_bytes = Some(10 << 20);
+        settings.write_bytes = Some(most);
+    });
+    let tenant = tenant(&node, "a").await;
+
+    let refused = tenant.write((0..100).map(note).collect::<Vec<_>>()).await;
+
+    match refused {
+        Err(NodeError::TooLarge { limit, .. }) => assert_eq!(limit, most),
+        other => panic!("not refused as too large: {other:?}"),
+    }
+    assert_eq!(tenant.read(State::unflushed), 0);
+    written(&tenant, 0..10).await;
+}

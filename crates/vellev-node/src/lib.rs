@@ -372,6 +372,11 @@ pub struct Settings {
     /// loaded and unflushed: a write that would take it past is refused for
     /// good, [`NodeError::OverCapacity`]. None for no such line.
     pub tenant_capacity: Option<usize>,
+    /// The most bytes one write may hold in memory, however much room
+    /// [`Self::unflushed_bytes`] has: it is kept in one log, which a restart
+    /// reads and builds whole. A larger one is refused for good,
+    /// [`NodeError::TooLarge`]. None for no such line.
+    pub write_bytes: Option<usize>,
 }
 
 /// The threads a node builds its merges on.
@@ -511,6 +516,7 @@ impl Settings {
             releases_at_once: RELEASES_AT_ONCE,
             hard_line: None,
             tenant_capacity: None,
+            write_bytes: None,
         }
     }
 
