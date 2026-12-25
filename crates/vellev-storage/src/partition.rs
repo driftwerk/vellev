@@ -584,7 +584,8 @@ impl WalkRoom {
         }
         held.calling = true;
         held.called = Instant::now();
-        Some(std::mem::take(&mut *lock(&held.slot)))
+        let links = std::mem::take(&mut *lock(&held.slot));
+        Some(links)
     }
 
     /// For `writer`, refused room part way through a call: whether the turn
