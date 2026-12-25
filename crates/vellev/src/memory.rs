@@ -64,6 +64,9 @@ const HARD_LINE_SETTLES_FOR: Duration = Duration::from_secs(10);
 /// a flush needs up to twice as much again while it builds, and the node's
 /// own code and a local model take much of the rest.
 const UNFLUSHED_SHARE: u64 = 8;
+/// An open that cannot store what it replays holds it whole only if it takes
+/// at most this many sixty-fourths of the cgroup's limit: 96 MiB of 2 GiB.
+const HELD_WHOLE_SIXTY_FOURTHS: u64 = 3;
 
 impl MemoryFiles {
     /// The unflushed rows a node holds at most where nobody said: none where
@@ -71,6 +74,14 @@ impl MemoryFiles {
     pub fn unflushed_bytes(&self) -> Option<usize> {
         let max = self.read().max?;
         Some(usize::try_from(max / UNFLUSHED_SHARE).unwrap_or(usize::MAX))
+    }
+
+    /// The most an open holds whole when it cannot store what it replays:
+    /// none where the cgroup has no limit of its own. However high the
+    /// bound on unflushed rows is set, the memory is what it is.
+    pub fn held_whole_at_most(&self) -> Option<usize> {
+        let most = self.read().max? / 64 * HELD_WHOLE_SIXTY_FOURTHS;
+        Some(usize::try_from(most).unwrap_or(usize::MAX))
     }
 
     /// The hard line on anonymous memory at `percent` of the cgroup's limit:
@@ -276,6 +287,14 @@ mod tests {
         }
         let files = MemoryFiles::at(status, Some(dir.path().to_path_buf()));
         (dir, files)
+    }
+
+    #[test]
+    fn what_is_held_whole_follows_the_cgroups_limit() {
+        let (_dir, limited) = files("2147483648\n", None);
+        assert_eq!(limited.held_whole_at_most(), Some(96 << 20));
+        let (_dir, unbounded) = files("max\n", None);
+        assert_eq!(unbounded.held_whole_at_most(), None);
     }
 
     /// The hard line is the share asked of the cgroup's limit, acting again

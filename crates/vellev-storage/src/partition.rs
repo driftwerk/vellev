@@ -356,6 +356,18 @@ impl<T> Drop for Spawned<T> {
     }
 }
 
+/// How much an open in lots takes at a time.
+#[derive(Clone, Copy)]
+struct InLots {
+    /// The unflushed bytes that make a lot.
+    lot: usize,
+    /// The most bytes of logs kept by the walk back, and four times the most
+    /// read ahead of the one applied.
+    read: usize,
+    /// The most unflushed bytes held, past which the open is given up.
+    hold: usize,
+}
+
 /// What is known of how much an open has to replay.
 #[derive(Default)]
 struct Reckoned {
@@ -579,11 +591,12 @@ impl Ahead {
                         if let Some(lean) = lean {
                             lean.read(&key, bytes.len());
                         }
-                        // Past what may be held, decoded one at a time, and
-                        // each stripped before the next is decoded.
+                        // With a bound on what is held, decoded one at a
+                        // time: each is counted, and stripped if past it,
+                        // before the next is decoded.
                         let _one = match lean {
-                            Some(lean) if lean.over() => Some(one.lock().await),
-                            _ => None,
+                            Some(_) => Some(one.lock().await),
+                            None => None,
                         };
                         let decoding = key.clone();
                         let lean = lean.clone();
@@ -2344,16 +2357,26 @@ impl Writer {
             partition.commits = Some(coordinator.clone());
             set(Self::of(Arc::new(partition), coordinator.clone(), lease))
         };
-        let mut lot_bytes = lot_bytes.max(1);
+        let mut how = InLots {
+            lot: lot_bytes.max(1),
+            read: lot_bytes.max(1),
+            hold: usize::MAX,
+        };
+        // Why nothing could be stored, once holding it all is being tried.
+        let mut unstored = None;
         loop {
             let writer = empty(blobs.clone(), lease.clone());
             let mut reckoned = Reckoned::default();
             let replayed = writer
                 .partition
-                .counted(|| Box::pin(writer.replay_in_lots(committed, lot_bytes, &mut reckoned)))
+                .counted(|| Box::pin(writer.replay_in_lots(committed, how, &mut reckoned)))
                 .await;
             match replayed {
-                Ok(()) => return Ok(writer),
+                Ok(true) => return Ok(writer),
+                // It takes more than was reckoned: refused after all.
+                Ok(false) => {
+                    return Err(unstored.expect("only an open holding it all has a most"));
+                }
                 // Nothing was committed, so the open may begin again with
                 // nothing to store, which only a backlog small enough may.
                 Err(
@@ -2361,14 +2384,19 @@ impl Writer {
                     | StorageError::NoRoom { .. }
                     | StorageError::Unsent { .. }
                     | StorageError::NotCreated { .. }),
-                ) if lot_bytes < usize::MAX
+                ) if unstored.is_none()
                     && reckoned.whole().is_some_and(|whole| whole <= whole_at_most) =>
                 {
                     tracing::warn!(
                         partition = %lease.key, %error,
                         "what was replayed could not be stored; the open begins again and holds it all"
                     );
-                    lot_bytes = usize::MAX;
+                    unstored = Some(error);
+                    how = InLots {
+                        lot: usize::MAX,
+                        read: whole_at_most.max(1),
+                        hold: whole_at_most,
+                    };
                 }
                 Err(error) => return Err(error),
             }
@@ -2379,12 +2407,12 @@ impl Writer {
     async fn replay_in_lots(
         &self,
         committed: &Committed,
-        lot_bytes: usize,
+        how: InLots,
         reckoned: &mut Reckoned,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         use futures::stream::{FuturesOrdered, StreamExt};
         let partition = &self.partition;
-        let lean = Arc::new(Lean::new(lot_bytes));
+        let lean = Arc::new(Lean::new(how.read));
         let start = LogPosition::default();
         let tail = partition
             .tail(committed, start, None, |_| {}, Some(lean.clone()))
@@ -2432,7 +2460,7 @@ impl Writer {
         // read the sizes of the logs it passed; the store is asked for those
         // of the logs a checkpoint replays, and one it cannot say is taken
         // to fill the part alone.
-        let ahead = lot_bytes / 4;
+        let ahead = how.read / 4;
         let mut sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
         // The sizes of those a checkpoint replays are asked on a task of
         // their own, in the order they are read, while the reads go on.
@@ -2534,7 +2562,7 @@ impl Writer {
             if !(ends_checkpoint
                 || applied == total
                 || run.len() == REPLAYED_TOGETHER
-                || bytes >= lot_bytes / 4)
+                || bytes >= ahead)
             {
                 continue;
             }
@@ -2552,7 +2580,10 @@ impl Writer {
             let unflushed = partition.read(State::unflushed_bytes);
             (reckoned.decoded, reckoned.read) = (lotted + unflushed, read);
             // The last of the logs are left for the flush that commits.
-            if applied < total && unflushed >= lot_bytes {
+            if unflushed > how.hold {
+                return Ok(false);
+            }
+            if applied < total && unflushed >= how.lot {
                 lotted += unflushed;
                 match self.lot(committed.log_position, &mut lots).await {
                     Ok(lot) => built |= lot,
@@ -2576,14 +2607,14 @@ impl Writer {
             // What is replayed counts toward when a flush is due, as `set`
             // saw the partition while it was empty.
             self.lag.applied(partition.read(State::unflushed));
-            return Ok(());
+            return Ok(true);
         }
         let mut building = self.building(Holder::Flush).await;
         tracing::info!(partition = %self.lease.key, "replayed; committing what was built");
         self.flushing_after(&mut building, &Stopping::never(), None, Some(&mut lots))
             .await?;
         tracing::info!(partition = %self.lease.key, "committed what was replayed");
-        Ok(())
+        Ok(true)
     }
 
     /// Build what is unflushed into a segment and adopt it in memory alone,
