@@ -2545,19 +2545,7 @@ impl<'a> Copying<'a> {
                 let later =
                     matches!((noted.updated, used), (Some(noted), Some(used)) if noted > used);
                 if later && self.ours(noted.run.as_deref()) {
-                    let class = &self.plan.class;
-                    let vectors = self.plan.vectors();
-                    let object = self.weaviate.sought(class, id, vectors).await?;
-                    self.weaviate.steady(class, &self.plan.binding).await?;
-                    // Gone since: left to the next run to see to.
-                    let Some(object) = object else {
-                        return Ok(Settled::Same);
-                    };
-                    fresh = match object.item(self.plan, self.options)? {
-                        Ok(item) => Some(item),
-                        Err(why) if self.options.skip_refused => return Ok(Settled::Refused(why)),
-                        Err(why) => bail!("object {} of {}: {why}", object.id, class.class),
-                    };
+                    bail!("the ledger's entry for {id} is of a later change of the object than this run read: is an import running from a copy of this state file? {OTHER_IMPORT}");
                 }
             }
             let now = match &fresh {
