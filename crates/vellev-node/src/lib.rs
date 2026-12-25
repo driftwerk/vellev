@@ -2434,6 +2434,10 @@ fn lost_once_opened(opening: Opening) {
 /// told a restore is running, rather than making a try of its own.
 const RESTORE_WAITS: usize = 3;
 
+/// An open that replays much builds a segment whenever its unflushed rows
+/// come to this part of the node's bound on them.
+const LOTS_OF_THE_BOUND: usize = 4;
+
 /// How long a tenant or copy is kept after it was last used, whatever the
 /// memory budget.
 const RESIDENT_AT_LEAST: Duration = Duration::from_secs(1);
@@ -4678,11 +4682,44 @@ impl Inner {
         });
         let deadline = Arc::new(Mutex::new(lease.deadline()));
         self.renewing(lease.clone(), hold.clone(), &deadline);
+        // What every writer of this node is set up with.
+        let set = |writer: Writer| {
+            let documents = Arc::new(Documents(self.embedders.clone()));
+            writer
+                .loading_into(self.loads.clone())
+                .writing_format(self.writes_format.clone())
+                .merging_with(Merging {
+                    flush_rows: *flush_rows,
+                    build_at_most: self.settings.build_at_most(),
+                    ..Merging::default()
+                })
+                .merging_among(self.merge_builds.clone())
+                .measured_by(self.timings.clone())
+                .flushing_due_at(*flush_rows, self.settings.backlog())
+                .embedding_with(documents)
+                .transferring(self.settings.transfers)
+                .timed_by(self.settings.clock.clone())
+        };
+        // With a bound on unflushed rows, a long replay is flushed in lots
+        // as it goes, rather than held whole.
+        let lot_bytes = self
+            .unflushed
+            .limit()
+            .map(|limit| limit / LOTS_OF_THE_BOUND);
         let opening = async {
             let (blobs, coordinator) = (self.blobs.clone(), self.coordinator.clone());
-            match lost {
-                false => Writer::open(blobs, coordinator, lease.clone(), &committed).await,
-                true => Writer::open_lost(blobs, coordinator, lease.clone(), &committed).await,
+            let lease = lease.clone();
+            match (lost, lot_bytes) {
+                (false, Some(lot_bytes)) => {
+                    Writer::open_in_lots(blobs, coordinator, lease, &committed, lot_bytes, set)
+                        .await
+                }
+                (false, None) => Writer::open(blobs, coordinator, lease, &committed)
+                    .await
+                    .map(set),
+                (true, _) => Writer::open_lost(blobs, coordinator, lease, &committed)
+                    .await
+                    .map(set),
             }
         };
         let opened = self.loads.of(|| Box::pin(opening)).await;
@@ -4691,23 +4728,7 @@ impl Inner {
         let writer = match opened {
             Ok(writer) if !self.opened().stopped && still_held => {
                 self.writers_opened.fetch_add(1, Ordering::Relaxed);
-                let documents = Arc::new(Documents(self.embedders.clone()));
-                Arc::new(
-                    writer
-                        .loading_into(self.loads.clone())
-                        .writing_format(self.writes_format.clone())
-                        .merging_with(Merging {
-                            flush_rows: *flush_rows,
-                            build_at_most: self.settings.build_at_most(),
-                            ..Merging::default()
-                        })
-                        .merging_among(self.merge_builds.clone())
-                        .measured_by(self.timings.clone())
-                        .flushing_due_at(*flush_rows, self.settings.backlog())
-                        .embedding_with(documents)
-                        .transferring(self.settings.transfers)
-                        .timed_by(self.settings.clock.clone()),
-                )
+                Arc::new(writer)
             }
             Ok(_) if self.opened().stopped => {
                 self.release(&lease, !hold.lease_was_lost()).await;
