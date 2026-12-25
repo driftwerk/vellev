@@ -3,23 +3,79 @@
 name: DW-1052 burst
 on:
   push:
-    branches: [dw-1052-copies]
+    branches: [dw-1052-setting]
 permissions:
   contents: read
   actions: read
 jobs:
-  long:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    name: copies ${{ matrix.copies }} run ${{ matrix.run }}
     strategy:
-      fail-fast: false
-      max-parallel: 3
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 15, decay: kept, copies: ABC}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 15, decay: kept, copies: CBA}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 15, decay: kept, copies: BAC}
+          - {name: fbc, ref: fbc81520f9303b70554a08fcb0bfc63619734110}
+          - {name: main, ref: e9b2cfdf}
+    steps:
+      # A runner to itself (DW-1094). As released: nothing is patched.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: |
+          set -euo pipefail
+          git checkout -q ${{ matrix.ref }}
+          docker build -q -t vellev:${{ matrix.name }} .
+          docker save vellev:${{ matrix.name }} | gzip -1 > "$RUNNER_TEMP/${{ matrix.name }}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.name }}
+          path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
+          retention-days: 2
+  speed:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    name: speed with and without the setting
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker volume create models
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Production's version
+        run: python3 -u measure/speed.py vellev:fbc 4 2>&1 | tee speed-fbc.txt; test ${PIPESTATUS[0]} -eq 0
+      - name: Main
+        if: always()
+        run: python3 -u measure/speed.py vellev:main 4 2>&1 | tee speed-main.txt; test ${PIPESTATUS[0]} -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: speed
+          path: speed-*.txt
+  loop:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    name: loop on production's version, ${{ matrix.backlog }} writes behind, ${{ matrix.copies }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 16, backlog: 4, decay: kept, copies: AB}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 16, backlog: 6, decay: kept, copies: BA}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 16, backlog: 3, decay: kept, copies: AB}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -29,11 +85,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: image-main
+          name: image-fbc
           path: images
-          run-id: 51706765380
-          github-token: ${{ github.token }}
-      - run: docker load -q -i images/main.tar.gz && rm -rf images
+      - run: docker load -q -i images/fbc.tar.gz && rm -rf images
       - name: Node's neighbours
         run: |
           set -euo pipefail
@@ -46,7 +100,7 @@ jobs:
         timeout-minutes: 50
         run: |
           # The body the harness sizes by: 30 is what it calls 32.
-          BODY_MIB=$(( ${{ matrix.body }} == 30 ? 32 : ${{ matrix.body }} + (${{ matrix.body }} == 15 ? 1 : 0) )) measure/one.sh vellev:main
+          BODY_MIB=$(( ${{ matrix.body }} == 30 ? 32 : ${{ matrix.body }} + (${{ matrix.body }} == 15 ? 1 : 0) )) measure/one.sh vellev:fbc
         env:
           OUTAGE: "300"
           KIND: ${{ matrix.kind }}
@@ -55,6 +109,7 @@ jobs:
           UNSTICK: ${{ matrix.unstick }}
           DECAY: ${{ matrix.decay }}
           COPIES: ${{ matrix.copies }}
+          BACKLOG: ${{ matrix.backlog }}
           FILL: ${{ matrix.fill }}
           LIMIT: "2700"
       - uses: actions/upload-artifact@v4

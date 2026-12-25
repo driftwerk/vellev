@@ -61,7 +61,7 @@ def gauges():
     try:
         with urllib.request.urlopen(METRICS + "/metrics", timeout=5) as r:
             for line in r.read().decode().splitlines():
-                if line.startswith(("vellev_allocator", "vellev_process_resident", "vellev_memory", "vellev_merge", "vellev_tenants", "vellev_unflushed_bytes", "vellev_writes_held", "vellev_flush", "vellev_segments")) and "_bucket" not in line:
+                if line.startswith(("vellev_allocator", "vellev_process_resident", "vellev_memory", "vellev_merge", "vellev_tenants", "vellev_unflushed", "vellev_writes_held", "vellev_flush", "vellev_segments")) and "_bucket" not in line:
                     name, value = line.rsplit(" ", 1)
                     if not name.startswith("vellev_process_resident"):
                         name = name.split("{")[0]
@@ -240,7 +240,9 @@ def fill():
     remake(NODE_MEMORY)
     up()
     before = taken
-    while refused < 10 and "running=false" not in state():
+    # BACKLOG writes and no more, if given.
+    most = int(os.environ.get("BACKLOG", "0")) or 10**9
+    while taken - before < most and refused < 10 and "running=false" not in state():
         status, said = write()
         if status == 200:
             refused = 0
@@ -249,7 +251,7 @@ def fill():
             print(f"FILL refused: {status} {said[:200]}", flush=True)
             time.sleep(3)
     held = gauges()
-    print(f"FILL backlog: {taken - before} writes taken with no flush possible, unflushed {held.get('vellev_unflushed_bytes', 0) >> 20}MiB; {state()}", flush=True)
+    print(f"FILL backlog: {taken - before} writes taken with no flush possible, gauges { {k: v for k, v in held.items() if 'unflushed' in k} }; {state()}", flush=True)
     subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
     died.set()
     inside("; ".join(f"chmod 755 {b}" for b in blocks))
