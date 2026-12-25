@@ -4032,12 +4032,16 @@ impl Node {
             }
             opened
         });
-        opened
-            .await
-            .unwrap_or_else(|stopped| match stopped.try_into_panic() {
+        match tokio::time::timeout(self.0.settings.open_answer_within, opened).await {
+            Ok(ended) => ended.unwrap_or_else(|stopped| match stopped.try_into_panic() {
                 Ok(panic) => std::panic::resume_unwind(panic),
                 Err(_) => Err(NodeError::Stopped),
-            })
+            }),
+            Err(_) => Err(NodeError::Opening {
+                tenant: tenant.clone(),
+                wait: OPENING_ASKED_AGAIN,
+            }),
+        }
     }
 
     /// The bytes held by openings given up whose work has not ended.
@@ -4761,6 +4765,19 @@ impl Inner {
         });
         let deadline = Arc::new(Mutex::new(lease.deadline()));
         self.renewing(lease.clone(), hold.clone(), &deadline);
+        // A tenant with a backlog waits here for its turn, its lease taken
+        // and renewed. One to be restored loads nothing.
+        let admission = match lost {
+            true => Ok(opens::Admission::default()),
+            false => self.admitted(tenant, &committed, &hold).await,
+        };
+        let admission = match admission {
+            Ok(admission) => admission,
+            Err(error) => {
+                self.release(&lease, !hold.lease_was_lost()).await;
+                return Err(error);
+            }
+        };
         // What every writer of this node is set up with.
         let set = |writer: Writer| {
             let documents = Arc::new(Documents(self.embedders.clone()));
@@ -4801,7 +4818,14 @@ impl Inner {
                     .map(set),
             }
         };
-        let opened = self.loads.of(|| Box::pin(opening)).await;
+        let load = self.loads.of(|| Box::pin(opening));
+        let opened = match self.watched(tenant, &hold, &admission, load).await {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.release(&lease, !hold.lease_was_lost()).await;
+                return Err(error);
+            }
+        };
         let still_held =
             !hold.is_lost() && Instant::now() < *deadline.lock().expect("deadline lock");
         let writer = match opened {

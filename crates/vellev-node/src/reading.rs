@@ -455,7 +455,12 @@ impl Inner {
             return Ok(());
         };
         let ended = outcome.wait_for(|outcome| *outcome != Outcome::Opening);
-        let ended = ended.await;
+        let Ok(ended) = tokio::time::timeout(self.settings.open_answer_within, ended).await else {
+            return Err(NodeError::Opening {
+                tenant: tenant.clone(),
+                wait: crate::OPENING_ASKED_AGAIN,
+            });
+        };
         let opened = ended.is_ok_and(|ended| *ended == Outcome::Opened);
         self.reads_waited[usize::from(!opened)].fetch_add(1, Ordering::Relaxed);
         Ok(())

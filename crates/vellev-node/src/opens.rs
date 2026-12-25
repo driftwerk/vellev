@@ -229,7 +229,8 @@ impl Inner {
         drop(small);
         let ticket = self.opens.join();
         let mut waiting: Option<Arc<Reserve>> = None;
-        let mut said = false;
+        let (mut said, mut behind) = (false, false);
+        let joined = Instant::now();
         loop {
             let changed = self.opens.changed.notified();
             let freed = self.unflushed.freed.notified();
@@ -245,15 +246,22 @@ impl Inner {
                     return Err(NodeError::OpenRefused(tenant.clone()));
                 }
             }
-            if self.opens.next(&ticket) {
+            let next = self.opens.next(&ticket);
+            if !next && !behind {
+                behind = true;
+                tracing::info!(%tenant, "a backlog to replay: waiting in line");
+            }
+            if next {
                 let Some(lot) = lot else {
                     admission.place = Some(self.opens.take(ticket));
+                    tracing::info!(%tenant, waited = ?joined.elapsed(), "replaying the backlog");
                     return Ok(admission);
                 };
                 let reserve = waiting.get_or_insert_with(|| self.unflushed.reserve(lot, true));
                 if self.unflushed.room_for_open(reserve) {
                     admission.reserve = waiting.take();
                     admission.place = Some(self.opens.take(ticket));
+                    tracing::info!(%tenant, waited = ?joined.elapsed(), "replaying the backlog");
                     return Ok(admission);
                 }
                 if !said {
@@ -310,7 +318,13 @@ impl Inner {
             if now != steps {
                 (steps, since) = (now, Instant::now());
             } else if since.elapsed() >= stall {
-                tracing::error!(%tenant, after = ?stall, "the open got no further and is given up");
+                tracing::error!(
+                    %tenant,
+                    after = ?stall,
+                    small = admission.small.is_some(),
+                    in_line = admission.place.is_some(),
+                    "the open got no further and is given up"
+                );
                 break NodeError::OpenStalled(tenant.clone());
             }
         };

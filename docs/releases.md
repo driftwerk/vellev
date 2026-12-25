@@ -50,12 +50,30 @@ few logs applied together (up to 16), stores nothing as it opens, and
 opens as before. No size is a clean limit on memory. On 2 GiB nodes
 running the code before this change, with a write as the first request
 after each restart: 62 MiB waiting, no kill seen in 9 restarts (peak up to
-1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988 MiB; 125 MiB, 9 of
-9 up (peak up to 1,536 MiB). A read followed by a write can still get such
+1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988 MiB; 125 MiB in 16
+small writes, 9 of 9 up (peak up to 1,536 MiB), while one write of 125 MiB
+was killed three times. A read followed by a write can still get such
 a node killed (DW-1214). A start can also be killed near the final commit
 and come up on the next one: seen once, at 1,908 MiB, with the cause
 suspected and not measured. One write large enough is never split, and can
 kill the node on every restart.
+
+A node no longer opens every tenant with a backlog of log at once. A tenant
+with nothing to replay opens as before, and at most four with up to 16 MiB
+(or a lot, if less) at once. The rest open one at a time, in turn, and with
+a bound on unflushed rows only once a lot fits under it; writes are refused
+with 429 where they would take that room. A request for a tenant still
+opening after 25 seconds, a read with no read copy among them, is answered
+503 with a `retry-after`, while the open goes on. An open that gets no
+further, for about eleven minutes at the default settings, is given up and
+tried again when next asked for. Should work of it that cannot be stopped
+leave no room, tenants with a backlog are refused until it ends; see
+`vellev_opens_abandoned_bytes`.
+
+This keeps a node from being killed for opening many backlogs together only
+where the tenants it has loaded come to 1,229 MiB or less, the backlog
+counted. Above that no claim is made. Small opens do not limit what is
+loaded, and neither do tenants already open.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a
