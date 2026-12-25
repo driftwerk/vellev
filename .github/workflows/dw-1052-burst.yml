@@ -15,7 +15,8 @@ jobs:
       matrix:
         include:
           - {name: main, ref: e9b2cfdf}
-          - {name: product, ref: 14261a6d}
+          - {name: listed, ref: 14261a6d}
+          - {name: product, ref: FINAL}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -31,6 +32,38 @@ jobs:
           name: image-${{ matrix.name }}
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
           retention-days: 2
+  light:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    name: an ordinary light restart
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
+      - name: Store and database
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          docker run -d --name s3 --network prove -e COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=vellev adobe/s3mock@sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92
+          docker run -d --name slow --network prove -p 127.0.0.1:58154:8000 -v "$PWD/measure:/m:ro" python:3-slim python -u /m/slow.py s3 9090
+          sleep 20
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+          docker exec pg psql -q -U vellev -c "create database light"
+      - name: Restart each image in turn
+        run: |
+          set -o pipefail
+          python3 -u measure/restart.py 6 main=vellev:main listed=vellev:listed final=vellev:product | tee light.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: light
+          path: light.txt
   long:
     needs: build
     runs-on: ubuntu-latest
@@ -41,9 +74,14 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 15, decay: kept, copies: P}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 15, decay: kept, copies: P}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 15, decay: kept, copies: P}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P}
+          - {node: 2, body: 15, kind: made, run: 4, restarts: 0, unstick: "", fill: 15, decay: kept, copies: P}
+          - {node: 2, body: 15, kind: made, run: 5, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P}
+          - {node: 2, body: 15, kind: made, run: 6, restarts: 0, unstick: "", fill: 15, decay: kept, copies: P}
+          - {node: 2, body: 15, kind: made, run: 7, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P}
+          - {node: 2, body: 15, kind: made, run: 8, restarts: 0, unstick: "", fill: 15, decay: kept, copies: P}
     steps:
       - name: Room for the node and its neighbours
         run: |
