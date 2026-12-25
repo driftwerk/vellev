@@ -265,6 +265,10 @@ def restarts():
         took = "never" if opened is None else f"after {opened:.1f}s"
         said = f"killed after {life['ran']:.1f}s" if life["died"] else f"still up after {life['ran']:.1f}s"
         print(f"RESTART {n}: {said}, peak anon {peak}MiB, write taken {took}; {state()}", flush=True)
+        # The last is left as it is, so that its rows are counted on the node
+        # in its own memory.
+        if n == RESTARTS:
+            break
         if not life["died"]:
             subprocess.run(["docker", "kill", CONTAINER], check=True, capture_output=True)
         # Its leases run out.
