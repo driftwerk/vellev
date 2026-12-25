@@ -64,6 +64,9 @@ const HARD_LINE_SETTLES_FOR: Duration = Duration::from_secs(10);
 /// a flush needs up to twice as much again while it builds, and the node's
 /// own code and a local model take much of the rest.
 const UNFLUSHED_SHARE: u64 = 8;
+/// One write holds at most one part in this many of the cgroup's limit: 128
+/// MiB of 2 GiB, 256 MiB of 4 GiB.
+const WRITE_SHARE: u64 = 16;
 /// The least memory for a node serving customers with large writes.
 const FOR_LARGE_WRITES: u64 = 4 << 30;
 
@@ -73,6 +76,13 @@ impl MemoryFiles {
     pub fn unflushed_bytes(&self) -> Option<usize> {
         let max = self.read().max?;
         Some(usize::try_from(max / UNFLUSHED_SHARE).unwrap_or(usize::MAX))
+    }
+
+    /// The most one write may hold: none where the cgroup has no limit of
+    /// its own.
+    pub fn write_bytes(&self) -> Option<usize> {
+        let max = self.read().max?;
+        Some(usize::try_from(max / WRITE_SHARE).unwrap_or(usize::MAX))
     }
 
     /// The most one tenant's data may take, at `percent` of the cgroup's

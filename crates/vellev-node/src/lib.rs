@@ -907,6 +907,8 @@ pub struct Tenant {
     unflushed: Arc<unflushed::Unflushed>,
     /// See [`Settings::tenant_capacity`].
     capacity: Option<usize>,
+    /// See [`Settings::write_bytes`].
+    write_bytes: Option<usize>,
     /// When the tenant was last asked for.
     used: Mutex<Instant>,
     limits: Arc<Limits>,
@@ -1618,7 +1620,11 @@ impl Tenant {
         // One write over the whole bound is refused before any of its
         // vectors are made: what others hold, or none holding anything,
         // does not come into it. Only here, never as a log is replayed.
-        if let Some(limit) = self.unflushed.limit().filter(|limit| reckoned > *limit) {
+        let most = [self.unflushed.limit(), self.write_bytes]
+            .into_iter()
+            .flatten()
+            .min();
+        if let Some(limit) = most.filter(|limit| reckoned > *limit) {
             // A first try of it may have been answered since it was asked.
             if !batch
                 .request
@@ -4865,6 +4871,7 @@ impl Inner {
             backlog_rows: self.settings.backlog(),
             unflushed: self.unflushed.clone(),
             capacity: self.settings.tenant_capacity,
+            write_bytes: self.settings.write_bytes,
             used: Mutex::new(Instant::now()),
             limits: self.limits.clone(),
             running: Mutex::default(),

@@ -906,6 +906,7 @@ impl Config {
             },
             // Read before the line takes the files.
             tenant_capacity: memory.tenant_capacity(self.tenant_memory_percent),
+            write_bytes: memory.write_bytes(),
             hard_line: memory.hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };
