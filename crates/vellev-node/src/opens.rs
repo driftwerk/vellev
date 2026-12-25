@@ -3,8 +3,10 @@
 //! one that is killed leaves the backlog as it was: several at once on a
 //! small node are killed, start again and are killed again.
 //!
-//! An open with nothing to replay goes straight on. One with little, under
-//! [`SMALL_BYTES`], goes on as one of [`SMALL_AT_ONCE`]. The rest wait in
+//! What there is to load is sized first, [`SIZED_AT_ONCE`] at a time, a turn
+//! held only while the sizing goes on. An open with nothing to replay then
+//! goes straight on. One with little, under [`SMALL_BYTES`], goes on as one
+//! of [`SMALL_AT_ONCE`]. The rest wait in
 //! line for the one place, and, where the node has a bound on unflushed rows
 //! ([`crate::Settings::unflushed_bytes`]), for room for a lot under it.
 //! Small opens are not held to the bound together with the rows the node
@@ -31,6 +33,10 @@ use vellev_storage::{backlog, Backlog, Disk};
 use crate::unflushed::Reserve;
 use crate::{key, Hold, Inner, NodeError, Result, LOTS_OF_THE_BOUND};
 
+/// How many backlogs are sized at once. Each holds [`SMALL_BYTES`] at most,
+/// but for one file the store gives no size for.
+const SIZED_AT_ONCE: usize = 4;
+
 /// How many opens with a small backlog run at once.
 const SMALL_AT_ONCE: usize = 4;
 
@@ -48,6 +54,7 @@ const STILL_BEYOND: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub(crate) struct Queue {
+    sizing: Arc<Semaphore>,
     small: Arc<Semaphore>,
     line: Mutex<Line>,
     changed: Notify,
@@ -74,6 +81,7 @@ struct Abandoned {
 impl Default for Queue {
     fn default() -> Self {
         Self {
+            sizing: Arc::new(Semaphore::new(SIZED_AT_ONCE)),
             small: Arc::new(Semaphore::new(SMALL_AT_ONCE)),
             line: Mutex::default(),
             changed: Notify::new(),
@@ -192,6 +200,46 @@ impl Inner {
         Ok(())
     }
 
+    /// Wait for one of `turns`, while the open of `tenant` is still wanted.
+    async fn turn(
+        &self,
+        tenant: &TenantId,
+        hold: &Hold,
+        turns: &Arc<Semaphore>,
+    ) -> Result<OwnedSemaphorePermit> {
+        let turn = turns.clone().acquire_owned();
+        tokio::pin!(turn);
+        loop {
+            self.still_wanted(tenant, hold)?;
+            if let Ok(turn) = tokio::time::timeout(LOOKED_AT_EVERY, &mut turn).await {
+                return Ok(turn.expect("the turns of opens are never closed"));
+            }
+        }
+    }
+
+    /// How an open of `tenant` at what is `committed` compares with `budget`,
+    /// given up like an open should it get no further. Each request it makes
+    /// has its own time limit too.
+    async fn sized(
+        &self,
+        tenant: &TenantId,
+        committed: &Committed,
+        hold: &Hold,
+        budget: usize,
+    ) -> Result<Backlog> {
+        let _turn = self.turn(tenant, hold, &self.opens.sizing).await?;
+        // Counted from here: the walk holds up to that much.
+        let _reserve = self.unflushed.reserve(budget, false);
+        let (blobs, coordinator) = (self.blobs.clone(), self.coordinator.clone());
+        let key = key(tenant);
+        let walk = backlog(blobs, coordinator, &key, committed, budget);
+        let walk = Account::new().of(walk);
+        // Let in with nothing: it is counted above.
+        let unadmitted = Admission::default();
+        let found = self.watched(tenant, hold, &unadmitted, walk).await?;
+        Ok(found?)
+    }
+
     /// Wait until the open of `tenant`, at what is `committed`, may begin.
     pub(crate) async fn admitted(
         &self,
@@ -205,28 +253,19 @@ impl Inner {
         }
         let lot = self.lot_bytes();
         let small_bytes = lot.map_or(SMALL_BYTES, |lot| lot.min(SMALL_BYTES));
-        let turn = self.opens.small.clone().acquire_owned();
-        tokio::pin!(turn);
-        let small = loop {
-            self.still_wanted(tenant, hold)?;
-            if let Ok(turn) = tokio::time::timeout(LOOKED_AT_EVERY, &mut turn).await {
-                break turn.expect("the small opens' turns are never closed");
-            }
-        };
-        // Counted from here: the walk holds up to that much itself.
-        let reserve = self.unflushed.reserve(small_bytes, false);
-        let (blobs, coordinator) = (self.blobs.clone(), self.coordinator.clone());
-        match backlog(blobs, coordinator, &key(tenant), committed, small_bytes).await? {
+        match self.sized(tenant, committed, hold, small_bytes).await? {
             Backlog::None => return Ok(admission),
-            Backlog::Small if self.unflushed.under_the_bound() => {
-                admission.small = Some(small);
-                admission.reserve = Some(reserve);
-                return Ok(admission);
+            Backlog::Small => {
+                let small = self.turn(tenant, hold, &self.opens.small).await?;
+                let reserve = self.unflushed.reserve(small_bytes, false);
+                if self.unflushed.under_the_bound() {
+                    admission.small = Some(small);
+                    admission.reserve = Some(reserve);
+                    return Ok(admission);
+                }
             }
-            Backlog::Small | Backlog::Large => {}
+            Backlog::Large => {}
         }
-        drop(reserve);
-        drop(small);
         let ticket = self.opens.join();
         let mut waiting: Option<Arc<Reserve>> = None;
         let (mut said, mut behind) = (false, false);

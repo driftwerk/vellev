@@ -58,9 +58,11 @@ and come up on the next one: seen once, at 1,908 MiB, with the cause
 suspected and not measured. One write large enough is never split, and can
 kill the node on every restart.
 
-A node no longer opens every tenant with a backlog of log at once. A tenant
-with nothing to replay opens as before, and at most four with up to 16 MiB
-(or a lot, if less) at once. The rest open one at a time, in turn, and with
+A node no longer opens every tenant with a backlog of log at once. It first
+sizes what each has to replay, four tenants at a time. A tenant with nothing
+to replay then opens as before, waiting for no other tenant's open. At most
+four with up to 16 MiB (or a lot, if less) open at once. The rest open one at
+a time, in turn, and with
 a bound on unflushed rows only once a lot fits under it; writes are refused
 with 429 where they would take that room. A request for a tenant still
 opening after 25 seconds, a read with no read copy among them, is answered
