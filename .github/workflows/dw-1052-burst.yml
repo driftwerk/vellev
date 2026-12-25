@@ -1,9 +1,9 @@
 # DW-1052 scratch. DO NOT MERGE.
 # Scratch: never merged. One sender of large writes on main, freed pages kept 10 s or not at all.
-name: DW-1052 one large batch
+name: DW-1052 size held whole
 on:
   push:
-    branches: [dw-1052-one256]
+    branches: [dw-1052-safesize]
 permissions:
   contents: read
   actions: read
@@ -16,7 +16,6 @@ jobs:
       matrix:
         include:
           - {name: main, ref: e9b2cfdf}
-          - {name: product, ref: b40e5c03f221c7a59b6fed3643a6f072d1ede230}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -36,16 +35,21 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    name: one batch at ${{ matrix.node }}g run ${{ matrix.run }}
+    name: ${{ matrix.mib }} MiB waiting run ${{ matrix.run }}
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 2
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 3, unstick: "", fill: 1, decay: kept, copies: "", tail: "31"}
-          - {node: 4, body: 15, kind: made, run: 2, restarts: 3, unstick: "", fill: 1, decay: kept, copies: "", tail: "31"}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "31"}
-          - {node: 4, body: 15, kind: made, run: 4, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "31"}
+          - {node: 2, body: 15, kind: made, run: 641, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "1", writes: "8", mib: 64}
+          - {node: 2, body: 15, kind: made, run: 961, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "1", writes: "12", mib: 96}
+          - {node: 2, body: 15, kind: made, run: 1281, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "1", writes: "16", mib: 128}
+          - {node: 2, body: 15, kind: made, run: 642, restarts: 3, unstick: "", fill: 15, decay: kept, copies: "", tail: "1", writes: "8", mib: 64}
+          - {node: 2, body: 15, kind: made, run: 962, restarts: 3, unstick: "", fill: 15, decay: kept, copies: "", tail: "1", writes: "12", mib: 96}
+          - {node: 2, body: 15, kind: made, run: 1282, restarts: 3, unstick: "", fill: 15, decay: kept, copies: "", tail: "1", writes: "16", mib: 128}
+          - {node: 2, body: 15, kind: made, run: 643, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "1", writes: "8", mib: 64}
+          - {node: 2, body: 15, kind: made, run: 963, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "1", writes: "12", mib: 96}
+          - {node: 2, body: 15, kind: made, run: 1283, restarts: 3, unstick: "", fill: 16, decay: kept, copies: "", tail: "1", writes: "16", mib: 128}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -83,9 +87,11 @@ jobs:
           PRODUCT: vellev:product
           FILL: ${{ matrix.fill }}
           TAIL_BODY_MIB: ${{ matrix.tail }}
-          TAIL_WRITES: "1"
+          TAIL_WRITES: ${{ matrix.writes }}
           BACKLOG_GB: "8"
-          RESTART_IMAGE: vellev:product
+          PUBLISH_FLUSH_ROWS: "15000"
+          KEEP_BLOCKED: "1"
+          RESTART_IMAGE: vellev:main
           LIMIT: "2700"
       - uses: actions/upload-artifact@v4
         if: always()

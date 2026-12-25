@@ -223,7 +223,8 @@ def fill():
         return status, said
     first_stop.set()
     sampler.join()
-    remake(4)
+    # PUBLISH_FLUSH_ROWS: each published write is flushed, so none is left waiting.
+    remake(4, os.environ.get("PUBLISH_FLUSH_ROWS", ""))
     up()
     tries = 0
     while taken < FILL - 1 and tries < 200:
@@ -259,7 +260,9 @@ def fill():
     print(f"FILL backlog: {taken - before} writes taken with no flush possible, unflushed {held.get('vellev_unflushed_bytes', 0) >> 20}MiB; {state()}", flush=True)
     subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
     died.set()
-    inside("; ".join(f"chmod 755 {b}" for b in blocks))
+    # KEEP_BLOCKED: uploads are still refused as the node is started again.
+    if not os.environ.get("KEEP_BLOCKED"):
+        inside("; ".join(f"chmod 755 {b}" for b in blocks))
     # RESTART_IMAGE: what is started on what was left, at NODE_GB.
     if os.environ.get("RESTART_IMAGE"):
         os.environ["image"] = os.environ["RESTART_IMAGE"]
