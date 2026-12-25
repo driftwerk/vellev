@@ -1,0 +1,42 @@
+# DW-1052 scratch. DO NOT MERGE.
+name: DW-1052 memory test
+on:
+  push:
+    branches: [dw-1052-memtest]
+jobs:
+  memory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: The test on main and on the head, saying memory and swap where it fails
+        run: |
+          set -u
+          failed=0
+          for ref in e9b2cfdf b40e5c03; do
+            git checkout -qf "$ref"
+            python3 -I - <<'PY'
+          p = "crates/vellev/tests/memory.rs"
+          s = open(p).read()
+          old = 'assert!(anon() > before + 800 * MIB, "the pieces are resident");'
+          assert s.count(old) == 1
+          new = '''assert!(
+                  anon() > before + 800 * MIB,
+                  "the pieces are resident: before {} MiB, now {} MiB, {}, {}",
+                  before / MIB,
+                  anon() / MIB,
+                  std::fs::read_to_string("/proc/self/status").unwrap().lines().filter(|l| l.starts_with("VmSwap") || l.starts_with("RssAnon")).collect::<Vec<_>>().join(", "),
+                  std::fs::read_to_string("/proc/meminfo").unwrap().lines().filter(|l| l.starts_with("MemAvailable") || l.starts_with("SwapFree") || l.starts_with("SwapTotal")).collect::<Vec<_>>().join(", ")
+              );'''
+          open(p, "w").write(s.replace(old, new))
+          PY
+            cargo test -p vellev --test memory --no-run 2>&1 | tail -2
+            for n in $(seq 10); do
+              free -m | sed "s/^/$ref try $n: /"
+              out=$(cargo test -p vellev --test memory memory_freed_among 2>&1) || { failed=$((failed+1)); echo "$out" | grep -A4 panicked; }
+              echo "$out" | grep "^test result"
+            done
+          done
+          echo "FAILURES: $failed of 20"
