@@ -16,12 +16,7 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 5}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 5}
           - {node: 2, body: 15, kind: made, run: 3, restarts: 5}
-          - {node: 2, body: 15, kind: supplied, run: 1, restarts: 5}
-          - {node: 2, body: 15, kind: supplied, run: 2, restarts: 5}
-          - {node: 2, body: 15, kind: supplied, run: 3, restarts: 5}
     steps:
       - name: Room for the node and its neighbours
         run: |

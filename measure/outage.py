@@ -101,19 +101,24 @@ def sample(stop=None):
     life = {"rows": [], "ran": 0.0, "died": False}
     lives.append(life)
     while not done.is_set() and not (stop and stop.is_set()):
-        anon = 0
-        for line in cgroup("memory.stat").splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[0] == "anon":
-                anon = int(parts[1])
-        peak_anon = max(peak_anon, anon)
-        if anon:
-            held = gauges()
-            stat = dict(l.split() for l in cgroup("memory.stat").splitlines() if len(l.split()) == 2)
-            row = (round(time.time() - began, 2), anon >> 20, held, {"file_mib": int(stat.get("file", 0)) >> 20, "kernel_mib": int(stat.get("kernel", 0)) >> 20, "current_mib": int(cgroup("memory.current") or 0) >> 20, "in_flight": sorted(flying.values()), "answered": dict(statuses)})
-            timeline.append(row)
-            life["rows"].append(row)
-            print("ROW", json.dumps(row), flush=True)
+        # docker answers with an error's text as the node dies: said, with its
+        # time, and the sampling goes on to see the death.
+        try:
+            anon = 0
+            for line in cgroup("memory.stat").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "anon":
+                    anon = int(parts[1])
+            peak_anon = max(peak_anon, anon)
+            if anon:
+                held = gauges()
+                stat = dict(l.split() for l in cgroup("memory.stat").splitlines() if len(l.split()) == 2)
+                row = (round(time.time() - began, 2), anon >> 20, held, {"file_mib": int(stat.get("file", 0)) >> 20, "kernel_mib": int(stat.get("kernel", 0)) >> 20, "current_mib": int(cgroup("memory.current") or 0) >> 20, "in_flight": sorted(flying.values()), "answered": dict(statuses)})
+                timeline.append(row)
+                life["rows"].append(row)
+                print("ROW", json.dumps(row), flush=True)
+        except ValueError as e:
+            print(f"SAMPLE ERROR at {time.time():.2f}: {e!r:.300}", flush=True)
         life["ran"] = time.time() - began
         if "running=false" in state():
             life["died"], life["ran"] = True, finished_at() - began
