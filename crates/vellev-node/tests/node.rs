@@ -2225,7 +2225,9 @@ async fn stuck_opening_s_lease(held_in: HeldIn) {
         tokio::time::sleep(Duration::from_secs(1)).await;
         cluster.clock.advance(Duration::from_secs(1));
     }
-    assert!(!opening.is_finished(), "the opening ended");
+    if opening.is_finished() {
+        panic!("the opening ended: {:?}", opening.await);
+    }
     assert_eq!(
         coordinator.lease_renewals.load(Ordering::SeqCst),
         renewed,
