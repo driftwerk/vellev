@@ -1,0 +1,14 @@
+name: DW-1052 the fixes
+on:
+  push:
+    branches: [dw-1052-lotsfix]
+jobs:
+  fixes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo clippy -p vellev-storage -p vellev-node --all-targets -- -D warnings
+      - run: cargo test -p vellev-storage --no-fail-fast
+      - run: cargo test -p vellev-node --test unflushed --no-fail-fast
+      - run: cargo test -p vellev --lib memory
