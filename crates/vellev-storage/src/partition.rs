@@ -4848,8 +4848,8 @@ impl Writer {
                 if let Some(build) = build {
                     let planned = reckoning.peak();
                     let reckoning = reckoning.gathered(copied, &vectors);
-                    // With no rows it plans nothing and yet writes an empty
-                    // file's header, which is over 2.6 times nothing.
+                    // With no rows it may plan nothing, and the buffer of an
+                    // empty gathering is over 2.6 times that.
                     if !file.rows.is_empty() && builds.gathered_over_plan(planned, reckoning.peak())
                     {
                         tracing::error!(
@@ -6619,8 +6619,9 @@ mod tests {
         assert_eq!(writer.merge_builds.over_plan(), 1);
     }
 
-    /// A merge of rows that have all been replaced plans no bytes and writes
-    /// an empty file's header, which is not counted as over its plan.
+    /// A merge of rows that have all been replaced, with no tombstones to
+    /// carry, plans no bytes: the buffer of its empty gathering is not
+    /// counted as over that.
     #[tokio::test]
     async fn a_merge_of_rows_all_replaced_is_not_counted_over_its_plan() {
         let writer = writer().await.merging_with(MERGING);
