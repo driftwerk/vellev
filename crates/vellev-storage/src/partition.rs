@@ -5373,9 +5373,6 @@ impl Writer {
         merged: &Fit,
     ) -> (Option<MutexGuard<'_, ()>>, Duration) {
         let asked = Instant::now();
-        // Counted, so that a clean that gives way does so to this too.
-        let _wanted = Wanting::new(&self.building_wanted);
-        self.building_asked.notify_waiters();
         let building = self.building.lock();
         tokio::pin!(building);
         if build.holds_turn() {
@@ -6153,13 +6150,9 @@ impl Writer {
                 walked.read,
                 Some("a call ran out of time having read nothing further"),
             );
-        }
-        // A call that never came to ask for the turn leaves the queue for it:
-        // it found room, or got nowhere, and one left there would hold back
-        // those behind it. One that asked stays, though it kept nothing, as
-        // one waiting does however well it reads.
-        if !walked.asked {
-            walked.room.unqueue(walked.id);
+            if !walked.asked {
+                walked.room.unqueue(walked.id);
+            }
         }
     }
 
