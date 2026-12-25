@@ -65,37 +65,46 @@ fn jemalloc() -> String {
     )
 }
 
-/// A figure of a /proc file whose lines are "name:  n kB", in bytes.
+/// A figure of a /proc file whose lines are "name:  n kB", in bytes; None
+/// if it cannot be read.
 #[cfg(target_os = "linux")]
-fn proc_bytes(file: &str, name: &str) -> u64 {
-    let lines = std::fs::read_to_string(file).unwrap();
+fn proc_bytes(file: &str, name: &str) -> Option<u64> {
+    let lines = std::fs::read_to_string(file).ok()?;
     let kb: u64 = lines
         .lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
-        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
-        .unwrap();
-    kb * 1024
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())?;
+    Some(kb * 1024)
 }
 
 /// The process's anonymous resident memory, in bytes.
 #[cfg(target_os = "linux")]
 fn anon() -> u64 {
-    proc_bytes("/proc/self/status", "RssAnon")
+    proc_bytes("/proc/self/status", "RssAnon").unwrap()
 }
 
 /// The process's memory that is swapped out, in bytes: what `anon()` leaves
 /// out of what the process holds.
 #[cfg(target_os = "linux")]
-fn swapped() -> u64 {
+fn swapped() -> Option<u64> {
     proc_bytes("/proc/self/status", "VmSwap")
+}
+
+/// A figure in MiB for a failure to show, or "unknown".
+#[cfg(target_os = "linux")]
+fn shown(bytes: Option<u64>) -> String {
+    bytes.map_or_else(
+        || "unknown".to_string(),
+        |bytes| format!("{} MiB", bytes / (1024 * 1024)),
+    )
 }
 
 /// The machine's memory and swap, for a failure to show.
 #[cfg(target_os = "linux")]
 fn machine() -> String {
-    let mib = |name| proc_bytes("/proc/meminfo", name) / (1024 * 1024);
+    let mib = |name| shown(proc_bytes("/proc/meminfo", name));
     format!(
-        "machine: {} MiB available of {} MiB, swap {} MiB free of {} MiB",
+        "machine: {} available of {}, swap {} free of {}",
         mib("MemAvailable"),
         mib("MemTotal"),
         mib("SwapFree"),
@@ -116,11 +125,11 @@ fn memory_freed_among_what_is_kept_is_given_back() {
     let after = anon();
     assert!(
         after > before + 800 * MIB,
-        "the pieces are resident: {} MiB anonymous before and {} MiB after, {} MiB swapped before and {} MiB after; {}; {}",
+        "the pieces are resident: {} MiB anonymous before and {} MiB after, swapped {} before and {} after; {}; {}",
         before / MIB,
         after / MIB,
-        swapped_before / MIB,
-        swapped() / MIB,
+        shown(swapped_before),
+        shown(swapped()),
         machine(),
         jemalloc()
     );
