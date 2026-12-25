@@ -44,6 +44,7 @@ mod claim_clock;
 mod hard_line;
 mod keys;
 mod limits;
+mod mark;
 mod purging;
 mod reading;
 mod unflushed;
@@ -56,6 +57,7 @@ use limits::Limits;
 pub use claim_clock::{BootClock, ClaimClock};
 pub use hard_line::{AnonBytes, HardLine};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
+pub use mark::{End, Marked, MARKED_EVERY};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
 pub use reading::{Freshness, Reader, Sighting};
 
@@ -271,6 +273,10 @@ pub struct Settings {
     pub memory: Option<usize>,
     /// Where tenants are backed up to, if anywhere.
     pub backups: Option<Arc<dyn Blobs>>,
+    /// The primary store, past any cache, where the marks that tell a
+    /// restored database are put (DW-997). With none, the node keeps no
+    /// mark and checks none.
+    pub marks: Option<Arc<dyn Blobs>>,
     /// The aborts of uploads cut off that a stop waits for: those of the
     /// stores of the process, unless the backup store was given others
     /// ([`vellev_storage::blobs::ObjectBlobs::aborting`]), when it is those.
@@ -481,6 +487,7 @@ impl Settings {
             writes_per_second: None,
             memory: None,
             backups: None,
+            marks: None,
             aborts: vellev_storage::blobs::Aborts::process(),
             backup_every: Duration::from_secs(24 * 60 * 60),
             backups_scheduled: true,
@@ -692,6 +699,16 @@ pub enum NodeError {
     },
     #[error("the node is stopping")]
     Stopped,
+    #[error(
+        "the coordinator's database is behind the store: it was restored to an earlier time, \
+         or has lost commits. Nothing is served until `vellev coordinator renew-era` is run. \
+         See the runbook."
+    )]
+    DatabaseBehind,
+    #[error("the coordinator's database was renewed and this node is restarting; ask again")]
+    DatabaseRenewed,
+    #[error("could not check the coordinator's database against the store; ask again")]
+    DatabaseUnchecked(String),
     #[error("the node is looking up too many keys at once")]
     Busy,
     /// Looking a key up failed; each ask waiting on the lookup is told.
@@ -2723,6 +2740,7 @@ struct Inner {
     embedders: Arc<Embedders>,
     settings: Settings,
     open: Mutex<Open>,
+    marks: mark::Marks,
     /// When object storage last answered a readiness check.
     store_answered: Mutex<Option<Instant>>,
     keys: Keys,
@@ -3183,6 +3201,7 @@ impl Node {
             unable: Mutex::default(),
             embedders,
             open: Mutex::default(),
+            marks: Default::default(),
             store_answered: Mutex::default(),
             keys: Keys::default(),
             writers_opened: AtomicU64::new(0),
@@ -4655,6 +4674,19 @@ impl Inner {
             flush_backoff,
             ..
         } = &self.settings;
+        // Every write sent to a node that does not hold its tenant comes
+        // here, and is answered with no listing of the store: only what may
+        // take a tenant up is checked.
+        if self.settings.marks.is_some() {
+            let held = self.coordinator.holder(&key(tenant)).await?;
+            if let Some(holder) = held.filter(|holder| holder != node) {
+                return Err(NodeError::Elsewhere {
+                    tenant: tenant.clone(),
+                    holder,
+                });
+            }
+        }
+        self.database_sound().await?;
         let (lease, committed) = match self.coordinator.acquire(&key(tenant), node, *lease).await {
             Ok(Acquired::Lease { lease, committed }) => {
                 self.leases.acquired.fetch_add(1, Ordering::Relaxed);

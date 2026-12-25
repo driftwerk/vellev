@@ -1187,7 +1187,10 @@ impl Inner {
             tiers => Retention::Tiers(tiers.to_vec()),
         };
         let pruning = backups.prune(&owner, retention, &*claim);
-        let pruned = claim.during(async { Ok(pruning.await?) }).await;
+        let pruned = match self.database_sound().await {
+            Ok(()) => claim.during(async { Ok(pruning.await?) }).await,
+            Err(refused) => Err(refused),
+        };
         if pruned.is_err() {
             self.backup_stats.failed(BackupStage::Prune);
         }
