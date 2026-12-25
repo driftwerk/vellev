@@ -299,6 +299,8 @@ pub(crate) struct Replays {
     /// Which mark each is, and what closes as it goes.
     marked: Mutex<HashMap<TenantId, (u64, watch::Sender<()>)>>,
     next: AtomicU64,
+    /// When the first writer gave up of those that have since, by tenant.
+    given_up: Mutex<HashMap<TenantId, Instant>>,
 }
 
 impl Replays {
@@ -316,6 +318,31 @@ impl Replays {
     pub(crate) fn marked(&self, tenant: &TenantId) -> bool {
         let marked = self.marked.lock().expect("replays lock");
         marked.contains_key(tenant)
+    }
+
+    /// Keep `mark`, of a writer that gave up on the copy, for `held_for`, so
+    /// that new reads wait and leave the copy to those already using it: the
+    /// writer's next try then finds it free once they end. Never past
+    /// `at_most` after the first writer of the tenant gave up, and no new
+    /// such time begins until half of `at_most` after that, so that reads
+    /// that run on do not keep the others out.
+    fn hold_off(&self, mark: Replaying, held_for: Duration, at_most: Duration) {
+        let now = Instant::now();
+        let mut given_up = self.given_up.lock().expect("given up lock");
+        given_up.retain(|_, first| now < *first + at_most + at_most / 2);
+        let first = *given_up.entry(mark.tenant.clone()).or_insert(now);
+        let until = (now + held_for).min(first + at_most);
+        if until > now {
+            tokio::spawn(async move {
+                tokio::time::sleep_until(until).await;
+                drop(mark);
+            });
+        }
+    }
+
+    /// A writer of `tenant` has had the copy go.
+    fn got_in(&self, tenant: &TenantId) {
+        self.given_up.lock().expect("given up lock").remove(tenant);
     }
 
     /// What to wait on while `tenant` is marked: it closes as the mark goes.
@@ -349,6 +376,16 @@ impl Drop for Replaying {
 /// How long a writer waits for its node's copy to go before it gives up,
 /// unless [`crate::Settings::copy_let_go_within`] says otherwise.
 pub const COPY_LET_GO_WITHIN: Duration = Duration::from_secs(15);
+
+/// How long new reads are held off a tenant's copy after a writer gave up on
+/// it, unless [`crate::Settings::reads_held_off_for`] says otherwise: three
+/// times the `Retry-After` the writer's client is told.
+pub const READS_HELD_OFF_FOR: Duration = Duration::from_secs(15);
+
+/// The longest they are held off from when a writer first gave up, unless
+/// [`crate::Settings::reads_held_off_at_most`] says otherwise: past the start
+/// of the last of the Rust client's four tries.
+pub const READS_HELD_OFF_AT_MOST: Duration = Duration::from_secs(60);
 
 /// How long one try of a read waits for a writer's opening, unless
 /// [`crate::Settings::writer_waited_for`] says otherwise. Under the 30 s the
@@ -699,6 +736,7 @@ impl Inner {
             (self.replays.mark(tenant), open.followers.remove(tenant))
         };
         let Some(following) = following else {
+            self.replays.got_in(tenant);
             return Ok(mark);
         };
         let small = following.get().is_some_and(|followed| {
@@ -710,6 +748,7 @@ impl Inner {
                 && followed.reached(committed.incarnation, committed.log_position)
         });
         if small {
+            self.replays.got_in(tenant);
             return Ok(mark);
         }
         let mut gone = following.kept.subscribe();
@@ -719,6 +758,7 @@ impl Inner {
         let within = self.settings.copy_let_go_within;
         // Nothing is sent: this ends as the copy's memory is freed.
         if timeout(within, gone.changed()).await.is_ok() {
+            self.replays.got_in(tenant);
             return Ok(mark);
         }
         let still_loading = {
@@ -733,6 +773,12 @@ impl Inner {
             }
             still_loading
         };
+        // Once the copy is back, for the reads that wait to find it.
+        let (held_for, at_most) = (
+            self.settings.reads_held_off_for,
+            self.settings.reads_held_off_at_most,
+        );
+        self.replays.hold_off(mark, held_for, at_most);
         self.opens_given_up.fetch_add(1, Ordering::Relaxed);
         let held_by = match still_loading {
             true => "a copy still being opened",

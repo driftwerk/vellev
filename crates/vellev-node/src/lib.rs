@@ -60,7 +60,8 @@ pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
 pub use mark::{End, Marked, MARKED_EVERY};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
 pub use reading::{
-    Freshness, QueryEmbedding, Reader, Sighting, COPY_LET_GO_WITHIN, WRITER_WAITED_FOR,
+    Freshness, QueryEmbedding, Reader, Sighting, COPY_LET_GO_WITHIN, READS_HELD_OFF_AT_MOST,
+    READS_HELD_OFF_FOR, WRITER_WAITED_FOR,
 };
 
 /// The node-to-node protocol this release speaks: what a request one node
@@ -384,6 +385,13 @@ pub struct Settings {
     /// waited for. `None`, as nodes run: an eighth of
     /// [`Self::unflushed_bytes`], or 32 MiB with no bound.
     pub copy_waited_for_from: Option<usize>,
+    /// How long new reads wait, and take no copy, after a writer's opening
+    /// gave up on the node's copy: [`READS_HELD_OFF_FOR`] unless told
+    /// otherwise.
+    pub reads_held_off_for: Duration,
+    /// The longest reads are held off from when an opening first gave up:
+    /// [`READS_HELD_OFF_AT_MOST`] unless told otherwise.
+    pub reads_held_off_at_most: Duration,
     /// How long one try of a read waits for a writer's opening:
     /// [`WRITER_WAITED_FOR`] unless told otherwise.
     pub writer_waited_for: Duration,
@@ -528,6 +536,8 @@ impl Settings {
             hard_line: None,
             copy_let_go_within: COPY_LET_GO_WITHIN,
             copy_waited_for_from: None,
+            reads_held_off_for: READS_HELD_OFF_FOR,
+            reads_held_off_at_most: READS_HELD_OFF_AT_MOST,
             writer_waited_for: WRITER_WAITED_FOR,
         }
     }

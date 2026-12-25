@@ -70,7 +70,12 @@ sent again (`vellev_opens_given_up_for_a_copy_total` counts these). It
 does not wait for a small copy that is up to date, one under 1/64 of the
 node's memory limit at the default unflushed bound, or under 32 MiB on a
 node with no bound. A text search holds no copy while its text is
-embedded.
+embedded. After giving up, new reads of the tenant on the node wait for
+the writer for 15 s more, and take no copy, so that the next try finds it
+free once the reads already running end; tries that keep giving up hold
+reads off for 60 s at most, and then not again for 30 s. A read that runs
+longer than the write's tries last still has the write fail, with nothing
+written, until it ends.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a

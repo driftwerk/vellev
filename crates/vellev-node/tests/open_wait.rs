@@ -541,6 +541,53 @@ async fn long_reads_that_overlap_do_not_keep_a_write_out() {
     }
 }
 
+/// DW-1214. Reads held off after a writer gave up are answered again though no
+/// writer comes back.
+#[tokio::test]
+async fn reads_held_off_are_answered_when_no_writer_returns() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_millis(300);
+        told.reads_held_off_for = Duration::from_secs(1);
+    });
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let _held = held.unwrap();
+    assert!(!within("the open", opening(&node, "acme")).await.unwrap());
+    let read = reading(&node, "acme");
+    a_while().await;
+    assert!(!read.is_finished(), "the read was not held off");
+    let answered = tokio::time::timeout(Duration::from_secs(5), read).await;
+    assert!(answered.expect("still held off").unwrap(), "no copy");
+}
+
+/// DW-1214. Reads are held off no longer than the most, however long the
+/// read in the writer's way runs, and a writer that gives up again just after
+/// does not hold them off again.
+#[tokio::test]
+async fn writers_that_keep_giving_up_hold_reads_off_only_so_long() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_millis(300);
+        told.reads_held_off_for = Duration::from_secs(60);
+        told.reads_held_off_at_most = Duration::from_secs(2);
+    });
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let _held = held.unwrap();
+    assert!(!within("the open", opening(&node, "acme")).await.unwrap());
+    let read = tokio::time::timeout(Duration::from_secs(10), reading(&node, "acme"));
+    assert!(read.await.expect("held off past the most").unwrap());
+    assert!(!within("the next open", opening(&node, "acme"))
+        .await
+        .unwrap());
+    let read = reading(&node, "acme");
+    a_while().await;
+    assert!(read.is_finished(), "held off again at once");
+}
+
 /// M6-R3c. While a read waits for one tenant's writer, another tenant's
 /// open, read and sweep go on.
 #[tokio::test]
