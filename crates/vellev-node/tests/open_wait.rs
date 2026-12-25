@@ -192,6 +192,39 @@ async fn a_read_asking_before_the_writer_s_open_begins_waits_for_it() {
     assert_eq!(node.opens().copies, 0, "a copy was opened");
 }
 
+/// DW-1214. A copy an earlier read opened is let go before the writer's open
+/// reads what it replays: held beside it, the backlog is in memory twice.
+#[tokio::test]
+async fn no_copy_is_held_while_a_writer_replays() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    let copy = {
+        let reader = node.reader(&tenant("acme"), Freshness::Eventual).await;
+        let reader = reader.unwrap();
+        assert!(reader.follows(), "not read from a copy");
+        reader.read_sighted(|_, sighting| sighting.observer())
+    };
+    assert!(copy.observe(|_, _| ()).is_some(), "no copy to let go");
+    shared.store.held.send_replace(Some("acme"));
+    let writer = opening(&node, "acme");
+    within("the open never read", async {
+        while shared.store.waiting.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(node.copies(), 0, "the node still keeps the copy");
+    within("the copy was not freed", async {
+        while copy.observe(|_, _| ()).is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    shared.store.held.send_replace(None);
+    assert!(within("the open", writer).await.unwrap());
+}
+
 /// M6-R3c. While a read waits for one tenant's writer, another tenant's
 /// open, read and sweep go on.
 #[tokio::test]
