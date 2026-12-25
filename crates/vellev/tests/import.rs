@@ -587,10 +587,14 @@ impl Importing {
         self.tenant.collection(&imports).drop().await.unwrap();
     }
 
-    /// The ledger's entry for note `n`, as it is kept.
+    /// The ledger's entry for note `n`, as it is kept, but for which run
+    /// wrote it.
     async fn entry(&self, n: u64) -> Option<Value> {
         let entry = self.ledger().get(oid(n)).await.unwrap();
-        entry.map(|entry| Value::Object(entry.properties))
+        entry.map(|mut entry| {
+            entry.properties.remove("run");
+            Value::Object(entry.properties)
+        })
     }
 
     /// Import through the proxies.
@@ -1096,19 +1100,20 @@ async fn an_object_another_writer_stores_while_the_import_stores_its_page_is_kep
     );
 }
 
-#[tokio::test]
-async fn an_entry_written_by_another_run_while_an_object_is_settled_stops_the_run() {
-    let Some(mut importing) = Importing::new("VellevImportRacedEntry", 10).await else {
-        return;
-    };
+/// A run that copies note 30, whose object and then entry are written
+/// while it does: the entry as of the run itself if `ours`, and otherwise
+/// naming no run. Answers with how the run ended.
+async fn raced_entry(class: &'static str, ours: bool) -> Option<(Importing, eyre::Result<Report>)> {
+    let mut importing = Importing::new(class, 10).await?;
     importing.options.created_as = None;
     let (class, weaviate) = (importing.class, &importing.weaviate);
     importing.run().await.unwrap();
     weaviate.add(class, 30..31).await;
 
-    // Another import, as it were, stores note 30 while this one is about
-    // to, and then its entry while this one settles the note by itself.
+    // Note 30 is stored while the run is about to, and then its entry
+    // while the run settles the note by itself.
     let read = importing.read(30);
+    let state = importing.options.state.clone();
     let records = importing.records.clone();
     importing
         .front
@@ -1119,13 +1124,29 @@ async fn an_entry_written_by_another_run_while_an_object_is_settled_stops_the_ru
     importing
         .front
         .after(0, &["GET", &read], move || async move {
-            let entry = Content::new(map(json!({ "hash": "another import's" })));
-            ledger.put(oid(30), &entry).await.unwrap();
+            let mut entry = json!({ "hash": "another import's" });
+            if ours {
+                let state: Value = serde_json::from_slice(&std::fs::read(state).unwrap()).unwrap();
+                entry["run"] = state["runs"].as_array().unwrap().last().unwrap().clone();
+            }
+            ledger
+                .put(oid(30), &Content::new(map(entry)))
+                .await
+                .unwrap();
         });
+    let ended = importing.run().await;
+    assert!(importing.front.spent());
+    Some((importing, ended))
+}
+
+#[tokio::test]
+async fn an_entry_written_by_another_run_while_an_object_is_settled_stops_the_run() {
     // Only an import writes a ledger: this one does not go on beside
     // another.
-    let stopped = importing.run().await.unwrap_err();
-    assert!(importing.front.spent());
+    let Some((importing, ended)) = raced_entry("VellevImportRacedEntry", false).await else {
+        return;
+    };
+    let stopped = ended.unwrap_err();
     assert!(
         format!("{stopped:#}").contains("is another import of the tenant running?"),
         "{stopped:#}"
@@ -1134,31 +1155,41 @@ async fn an_entry_written_by_another_run_while_an_object_is_settled_stops_the_ru
     assert_eq!(entry["hash"], json!("another import's"));
 }
 
+#[tokio::test]
+async fn an_entry_of_the_runs_own_met_while_an_object_is_settled_does_not_stop_it() {
+    let Some((importing, ended)) = raced_entry("VellevImportRacedOwn", true).await else {
+        return;
+    };
+    ended.unwrap();
+    let entry = importing.entry(30).await.unwrap();
+    assert_ne!(entry["hash"], json!("another import's"));
+}
+
 /// An import of ten notes, and then an eleventh that a run with `options`
-/// tries to copy: its write, the request after the first `skip`, does not
-/// reach the node, and the run stops. The node gets it only during the
-/// next run of the first import, once that has read the ledger and before
-/// it writes it. Answers with how that run ended.
+/// tries to copy: its write after the first `held` does not reach the
+/// node, and the run stops. The node gets it only during the next run of
+/// the first import, before that run's write after the first `late`.
+/// Answers with how that run ended.
 async fn late_write(
     class: &'static str,
-    skip: usize,
+    held: usize,
+    late: usize,
     options: impl FnOnce(&Importing) -> Options,
 ) -> Option<(Importing, eyre::Result<Report>)> {
     let mut importing = Importing::new(class, 10).await?;
     importing.options.created_as = None;
     importing.run().await.unwrap();
     importing.weaviate.add(class, 30..31).await;
-    let held = (StatusCode::FORBIDDEN, json!("held"));
-    importing.front.answer(skip, &APPLY, held.0, held.1);
+    let (status, body) = (StatusCode::FORBIDDEN, json!("held"));
+    importing.front.answer(held, &APPLY, status, body);
     let _ = importing.run_as(&options(&importing)).await.unwrap_err();
     assert!(importing.front.spent());
     assert_eq!(importing.records.count(None).await.unwrap(), 10);
 
-    // The binding's note is written first, and then note 30.
     let front = importing.front.clone();
     importing
         .front
-        .before(1, &APPLY, move |_| async move { front.deliver().await });
+        .before(late, &APPLY, move |_| async move { front.deliver().await });
     let next = importing.run().await;
     assert!(importing.front.spent());
     Some((importing, next))
@@ -1167,7 +1198,8 @@ async fn late_write(
 #[tokio::test]
 async fn a_write_of_an_earlier_run_that_arrives_late_does_not_stop_the_run() {
     let same = |importing: &Importing| importing.options.clone();
-    let Some((importing, next)) = late_write("VellevImportLate", 1, same).await else {
+    // A run writes the note of the collection first, and then note 30.
+    let Some((importing, next)) = late_write("VellevImportLate", 1, 1, same).await else {
         return;
     };
     assert_eq!(next.unwrap().outcome(true), Outcome::Settled);
@@ -1186,7 +1218,7 @@ async fn a_late_write_of_another_import_of_the_tenant_still_stops_the_run() {
     };
     // It walks the class from the start: its page is refused, and note 30
     // then written by itself.
-    let Some((_, next)) = late_write("VellevImportLateOther", 2, other).await else {
+    let Some((_, next)) = late_write("VellevImportLateOther", 2, 1, other).await else {
         return;
     };
     let stopped = next.unwrap_err();
@@ -1197,20 +1229,39 @@ async fn a_late_write_of_another_import_of_the_tenant_still_stops_the_run() {
 }
 
 #[tokio::test]
+async fn a_late_write_of_the_note_of_a_collection_is_named_as_such() {
+    let same = |importing: &Importing| importing.options.clone();
+    let Some((importing, next)) = late_write("VellevImportLateNote", 0, 0, same).await else {
+        return;
+    };
+    let stopped = format!("{:#}", next.unwrap_err());
+    assert!(stopped.contains("arrived late"), "{stopped}");
+    assert!(!stopped.contains("another import"), "{stopped}");
+    importing.run().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_late_write_of_ledger_entries_alone_is_named_as_such() {
     let Some(importing) = Importing::new("VellevImportLateNotes", 60).await else {
         return;
     };
     importing.run().await.unwrap();
     importing.unledgered().await;
-    // Taking the collection up, a run's first write after the binding's is
-    // of the entries of a page alone.
+    importing
+        .records
+        .put(oid(1_000), &foreign(1_000))
+        .await
+        .unwrap();
+    // Taking the collection up, a run writes the note of the collection,
+    // the entries of the first page, and then what it holds that Weaviate
+    // does not, alone.
     let options = sweeping(&importing.options);
     let (status, body) = (StatusCode::FORBIDDEN, json!("held"));
-    importing.front.answer(1, &APPLY, status, body);
+    importing.front.answer(2, &APPLY, status, body);
     let _ = importing.run_as(&options).await.unwrap_err();
     assert!(importing.front.spent());
 
+    // The first page has its entries now: nothing of it is written.
     let front = importing.front.clone();
     importing
         .front
@@ -1218,10 +1269,65 @@ async fn a_late_write_of_ledger_entries_alone_is_named_as_such() {
     let stopped = importing.run_as(&options).await.unwrap_err();
     assert!(importing.front.spent());
     let stopped = format!("{stopped:#}");
+    assert!(stopped.contains("noting what collection"), "{stopped}");
     assert!(stopped.contains("arrived late"), "{stopped}");
     assert!(!stopped.contains("another import"), "{stopped}");
 
     importing.run_as(&options).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_late_forgetting_of_an_entry_is_said_to_be_perhaps_the_imports_own() {
+    let Some(importing) = Importing::new("VellevImportLateForgot", 10).await else {
+        return;
+    };
+    importing.run().await.unwrap();
+    importing.weaviate.delete(importing.class, 3).await;
+    importing.records.delete(oid(3)).await.unwrap();
+    // After the note of the collection, the run forgets the entry.
+    let (status, body) = (StatusCode::FORBIDDEN, json!("held"));
+    importing.front.answer(1, &APPLY, status, body);
+    let _ = importing.run().await.unwrap_err();
+    assert!(importing.front.spent());
+
+    let front = importing.front.clone();
+    importing
+        .front
+        .before(1, &APPLY, move |_| async move { front.deliver().await });
+    let stopped = importing.run().await.unwrap_err();
+    assert!(importing.front.spent());
+    let stopped = format!("{stopped:#}");
+    assert!(stopped.contains("may have arrived late"), "{stopped}");
+    importing.run().await.unwrap();
+    assert_eq!(importing.entry(3).await, None);
+}
+
+#[tokio::test]
+async fn an_import_that_began_while_one_ran_stops_that_one() {
+    let Some(importing) = Importing::new("VellevImportBegan", 10).await else {
+        return;
+    };
+    importing.run().await.unwrap();
+    // As an import with a copy of this one's state file would: it writes
+    // the note of the collection as of its own run, and meets nothing else.
+    let imports = CollectionName::new("vellev_imports").unwrap();
+    let notes = importing.tenant.collection(&imports);
+    let first = importing.first();
+    let first: Vec<&str> = first.iter().map(String::as_str).collect();
+    importing.proxy.after(0, &first, move || async move {
+        let listed = notes.list(&Page::new(10)).await.unwrap();
+        let noted = listed.objects.into_iter().next().unwrap();
+        let mut properties = noted.properties;
+        properties.insert("run".into(), json!("another run"));
+        let another = Content::new(properties);
+        notes.put(noted.id, &another).await.unwrap();
+    });
+    let stopped = importing.run().await.unwrap_err();
+    assert!(importing.proxy.spent());
+    assert!(
+        format!("{stopped:#}").contains("is another import of the tenant running?"),
+        "{stopped:#}"
+    );
 }
 
 #[tokio::test]

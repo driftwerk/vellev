@@ -530,8 +530,13 @@ enum Mark {
     Theirs,
 }
 
-/// The property of an entry that names the run that wrote it.
+/// The property of an entry, and of the note of where a collection was
+/// imported from, that names the run that wrote it.
 const RUN: &str = "run";
+
+/// How many runs a state file keeps the ids of: far more than can have a
+/// write still on its way.
+const RUNS_KEPT: usize = 64;
 
 /// What the ledger says of one id.
 #[derive(Debug, Clone)]
@@ -552,10 +557,13 @@ struct Entry {
     /// object was left in the collection, being nothing the import may
     /// delete.
     gone: bool,
+    /// The run that wrote the entry as it was read, where it says.
+    run: Option<String>,
 }
 
-/// Two entries are equal that say the same: where each was read does not
-/// count, so that one is not written again for saying what it said.
+/// Two entries are equal that say the same: where each was read, and who
+/// wrote it, do not count, so that one is not written again for saying
+/// what it said.
 impl PartialEq for Entry {
     fn eq(&self, other: &Self) -> bool {
         let says = |entry: &Self| {
@@ -600,6 +608,7 @@ impl Entry {
             mark: Mark::Theirs,
             found: None,
             gone,
+            run: self.run.clone(),
         }
     }
 
@@ -613,6 +622,7 @@ impl Entry {
             mark,
             found: None,
             gone: false,
+            run: None,
         }
     }
 
@@ -654,6 +664,7 @@ impl Entry {
             },
             found: property("found").and_then(Value::as_str).map(String::from),
             gone: said("gone"),
+            run: property(RUN).and_then(Value::as_str).map(String::from),
         })
     }
 
@@ -826,7 +837,7 @@ async fn copy(source: &Source, tenant: &Tenant, options: &Options) -> Result<Rep
     if let Mode::Verify { pages } = options.mode {
         for class in classes {
             let name = class.class.clone();
-            let prepared = prepare(&weaviate, class, tenant, source, options).await?;
+            let prepared = prepare(&weaviate, class, tenant, source, options, None).await?;
             let Some((plan, _, _)) = prepared else {
                 report.ended.push(name);
                 continue;
@@ -852,10 +863,12 @@ async fn copy(source: &Source, tenant: &Tenant, options: &Options) -> Result<Rep
     // Saved before anything is written by it, so that a later run knows
     // an entry this one sent as this import's, however late it arrives.
     state.runs.push(uuid::Uuid::new_v4().to_string());
+    let surplus = state.runs.len().saturating_sub(RUNS_KEPT);
+    state.runs.drain(..surplus);
     let mut plans = Vec::new();
     for class in classes {
         let name = class.class.clone();
-        let prepared = prepare(&weaviate, class, tenant, source, options).await?;
+        let prepared = prepare(&weaviate, class, tenant, source, options, Some(&state)).await?;
         let Some((mut plan, warnings, begins)) = prepared else {
             report.ended.push(name);
             continue;
@@ -895,7 +908,7 @@ async fn copy(source: &Source, tenant: &Tenant, options: &Options) -> Result<Rep
             plan.binding.adopting = false;
             plan.binding.census = false;
             plan.binding
-                .write(tenant, name, Some(at), Vec::new())
+                .write(tenant, name, Some(at), Vec::new(), &state.runs)
                 .await?;
         }
     }
@@ -916,7 +929,29 @@ async fn copy(source: &Source, tenant: &Tenant, options: &Options) -> Result<Rep
         copied.imported = plan.ledger.count(None).await? - copied.unvouched();
         copied.vellev = plan.records.count(None).await?;
     }
+    for plan in &plans {
+        alone_throughout(tenant, &plan.schema.name, &state.runs).await?;
+    }
     Ok(report)
+}
+
+/// Stop a run if the note of `collection` is no longer the one it wrote:
+/// an import that began since has written its own, whatever its state
+/// file holds.
+async fn alone_throughout(
+    tenant: &Tenant,
+    collection: &CollectionName,
+    runs: &[String],
+) -> Result<()> {
+    let notes = tenant.strong().collection(&imports());
+    let noted = notes.get(Binding::id(collection)).await?;
+    let run = noted.as_ref().and_then(|noted| noted.properties.get(RUN));
+    if run.and_then(Value::as_str) != runs.last().map(String::as_str) {
+        bail!(
+            "the note of where collection {collection} was imported from was written under the import: {OTHER_IMPORT}"
+        );
+    }
+    Ok(())
 }
 
 /// End the import of `classes` into `tenant`, or of every class imported
@@ -951,7 +986,7 @@ pub async fn finalise(tenant: &Tenant, classes: &[String]) -> Result<Vec<String>
             if tenant.collection(&ledger).schema().await?.is_some() {
                 changes.push(Change::DropCollection { collection: ledger });
             }
-            binding.write(tenant, &name, Some(at), changes).await?;
+            binding.write(tenant, &name, Some(at), changes, &[]).await?;
             ended.push(class);
         }
         match listed.next {
@@ -991,6 +1026,7 @@ async fn prepare(
     tenant: &Tenant,
     source: &Source,
     options: &Options,
+    state: Option<&Progress>,
 ) -> Result<Option<(Plan, Vec<String>, bool)>> {
     let name = CollectionName::new(&class.class)
         .map_err(|error| eyre!("class {}: {error}", class.class))?;
@@ -1108,7 +1144,17 @@ async fn prepare(
     let noted = tenant.collection(&imports()).schema().await?;
     changes.extend(grown(noted, bookkeeping(imports(), &Binding::PROPERTIES)));
     if options.mode == Mode::Import {
-        binding.write(tenant, &name, noted_at, changes).await?;
+        let runs = match state {
+            // Before the run's first write, which a later run may meet.
+            Some(state) => {
+                state.save(&options.state)?;
+                state.runs.as_slice()
+            }
+            None => &[],
+        };
+        binding
+            .write(tenant, &name, noted_at, changes, runs)
+            .await?;
     } else if begins {
         let found = uncompared(schema_held, bound.is_some(), ledgered_held);
         bail!(
@@ -1204,7 +1250,7 @@ struct Binding {
 }
 
 impl Binding {
-    const PROPERTIES: [(&'static str, DataType); 9] = [
+    const PROPERTIES: [(&'static str, DataType); 10] = [
         ("class", DataType::Text),
         ("source", DataType::Text),
         ("createdAs", DataType::Text),
@@ -1214,6 +1260,8 @@ impl Binding {
         ("finalised", DataType::Bool),
         ("version", DataType::Int),
         ("census", DataType::Bool),
+        // Set as the note is written, and no part of what it says.
+        (RUN, DataType::Text),
     ];
 
     /// Where a collection's binding is kept: under an id made of its name,
@@ -1274,28 +1322,45 @@ impl Binding {
     }
 
     /// Write the note of `collection`, which was at `was` when read, or
-    /// was not there. Refused, something else wrote it meanwhile: an
-    /// import that began, or one that was ended.
+    /// was not there, as of the last of `runs`, the runs of the state
+    /// file. Refused, something else wrote it meanwhile: an import that
+    /// began, one that was ended, or an earlier run's write arriving.
     async fn write(
         &self,
         tenant: &Tenant,
         collection: &CollectionName,
         was: Option<Version>,
         with: Vec<Change>,
+        runs: &[String],
     ) -> Result<()> {
+        let mut change = self.change(collection, was);
+        if let (Some(run), Change::Insert { properties, .. } | Change::Upsert { properties, .. }) =
+            (runs.last(), &mut change)
+        {
+            properties.insert(RUN.to_string(), json!(run));
+        }
         let mut changes = with;
-        changes.push(self.change(collection, was));
+        changes.push(change);
         match tenant.apply(changes).await {
             Ok(_) => Ok(()),
             Err(error) if refusal(&error) == Some(Refusal::Overtaken) => {
                 // The node refuses so both a note that is no longer the
                 // one read and a tenant it is busy with, as one being
                 // restored: reading the note again tells which.
-                let noted = tenant.collection(&imports());
+                let noted = tenant.strong().collection(&imports());
                 let again = noted.get(Self::id(collection)).await;
                 let what = format!("the note of where collection {collection} was imported from");
-                match again.map(|again| again.and_then(|again| again.version)) {
-                    Ok(at) if at != was => Err(error).wrap_err_with(|| {
+                let again = again.map(|again| {
+                    let run = again.as_ref().and_then(|again| again.properties.get(RUN));
+                    let run = run.and_then(Value::as_str);
+                    let ours = run.is_some_and(|run| runs.iter().any(|ours| ours == run));
+                    (again.and_then(|again| again.version), ours)
+                });
+                match again {
+                    Ok((at, true)) if at != was => Err(error).wrap_err_with(|| {
+                        format!("a write of {what} that this import sent earlier arrived late: run the import again")
+                    }),
+                    Ok((at, false)) if at != was => Err(error).wrap_err_with(|| {
                         format!("{what} changed under the import: {OTHER_IMPORT}")
                     }),
                     Ok(_) => Err(error).wrap_err_with(|| {
@@ -1516,6 +1581,19 @@ struct Step {
 
 /// What a ledger written by something else means.
 const OTHER_IMPORT: &str = "is another import of the tenant running? Two must not run at once";
+
+/// What an entry gone from the ledger may mean.
+const REMOVED: &str = "a delete this import sent earlier may have arrived late; if not, is another import of the tenant running? Two must not run at once. Run the import again once no other is";
+
+/// What a refused write to the ledger met.
+enum Met {
+    /// A write this import sent earlier.
+    Late,
+    /// An entry that is gone, with nothing to say who removed it.
+    Removed,
+    /// Anything else.
+    Another,
+}
 
 impl Step {
     /// How many bytes a request grows by to carry it, near enough.
@@ -1799,40 +1877,37 @@ impl<'a> Copying<'a> {
         Ok(())
     }
 
-    /// Whether the ledger's entry for `id`, at any version but `not_at`,
-    /// was written by a run of this import.
-    async fn ours(&self, id: ObjectId, not_at: Option<Version>) -> Result<bool> {
-        let stored = self.plan.ledger.get(id).await?;
-        let stored = stored.filter(|stored| not_at.is_none() || stored.version != not_at);
-        let run = stored
-            .as_ref()
-            .and_then(|stored| stored.properties.get(RUN));
-        let run = run.and_then(Value::as_str);
-        Ok(run.is_some_and(|run| self.plan.runs.iter().any(|ours| ours == run)))
+    /// The ledger's entry for `id` as the node that writes it has it:
+    /// what a refused write met may not have reached another.
+    async fn current(&self, id: ObjectId) -> Result<Option<Entry>> {
+        let ledger = self.tenant.strong().collection(&self.plan.ledger_name);
+        ledger.get(id).await?.map(Entry::read).transpose()
+    }
+
+    /// Whether a run of this import wrote what says it was written by
+    /// `run`.
+    fn ours(&self, run: Option<&str>) -> bool {
+        run.is_some_and(|run| self.plan.runs.iter().any(|ours| ours == run))
     }
 
     /// As [`Self::alone`], but going on from an entry this import wrote:
     /// a write an earlier try or run sent can arrive after the ledger
     /// was read.
-    async fn unmet(&self, id: ObjectId, read: Option<&Entry>, again: Option<&Entry>) -> Result<()> {
+    fn unmet(&self, id: ObjectId, read: Option<&Entry>, again: Option<&Entry>) -> Result<()> {
         let Err(another) = Self::alone(id, read, again) else {
             return Ok(());
         };
-        if again.is_none() {
+        match again {
             // Nothing is left to say who removed it.
-            return Err(another.wrap_err(
-                "if no other import is running, a delete an earlier run of this one sent may have arrived late: run the import again",
-            ));
-        }
-        match self.ours(id, None).await? {
-            true => Ok(()),
-            false => Err(another),
+            None => bail!("the ledger's entry for {id} was removed under the import: {REMOVED}"),
+            Some(again) if self.ours(again.run.as_deref()) => Ok(()),
+            Some(_) => Err(another),
         }
     }
 
-    /// Whether one of the writes `notes` asks for met an entry that this
-    /// import wrote since it was read.
-    async fn written_late(&self, notes: &[Change]) -> Result<bool> {
+    /// What the writes `notes` asks for met, where they were refused.
+    async fn met(&self, notes: &[Change]) -> Result<Met> {
+        let (mut late, mut removed) = (false, false);
         for note in notes {
             let (id, read_at) = match note {
                 Change::Insert { id: Some(id), .. } => (*id, None),
@@ -1848,11 +1923,18 @@ impl<'a> Copying<'a> {
                 } => (*id, *only_if_version),
                 _ => continue,
             };
-            if self.ours(id, read_at).await? {
-                return Ok(true);
+            match self.current(id).await? {
+                None => removed |= read_at.is_some(),
+                Some(entry) if entry.at == read_at => {}
+                Some(entry) if self.ours(entry.run.as_deref()) => late = true,
+                Some(_) => return Ok(Met::Another),
             }
         }
-        Ok(false)
+        Ok(match (late, removed) {
+            (true, _) => Met::Late,
+            (false, true) => Met::Removed,
+            (false, false) => Met::Another,
+        })
     }
 
     /// Whether the node said what version each object read is at, which
@@ -2168,10 +2250,18 @@ impl<'a> Copying<'a> {
             match self.tenant.apply(notes.to_vec()).await {
                 Ok(_) => {}
                 Err(error) if matches!(refusal(&error), Some(Refusal::Overtaken)) => {
-                    if self.written_late(notes).await? {
-                        return Err(error).wrap_err_with(|| {
-                            format!("a write to {name} that this import sent earlier arrived late, after the ledger was read: run the import again")
-                        });
+                    match self.met(notes).await? {
+                        Met::Late => {
+                            return Err(error).wrap_err_with(|| {
+                                format!("a write to {name} that this import sent earlier arrived late, after the ledger was read: run the import again")
+                            })
+                        }
+                        Met::Removed => {
+                            return Err(error).wrap_err_with(|| {
+                                format!("an entry of {name} was removed under the import: {REMOVED}")
+                            })
+                        }
+                        Met::Another => {}
                     }
                     return Err(error).wrap_err_with(|| {
                         format!(
@@ -2275,8 +2365,16 @@ impl<'a> Copying<'a> {
         let mut before = None;
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
-                let again = self.entry(id).await?;
-                self.unmet(id, entry.as_ref(), again.as_ref()).await?;
+                let again = self.current(id).await?;
+                // Removed, as this step would have had it: nothing is
+                // left to settle.
+                if matches!(now, Now::Gone)
+                    && again.is_none()
+                    && self.plan.records.get(id).await?.is_none()
+                {
+                    return Ok(Settled::Same);
+                }
+                self.unmet(id, entry.as_ref(), again.as_ref())?;
                 entry = again;
             }
             let reads = match now {
@@ -2381,9 +2479,9 @@ impl<'a> Copying<'a> {
                             made.push((id, step.settled));
                             continue;
                         }
-                        let entry = self.entry(id).await?;
+                        let entry = self.current(id).await?;
                         if let Some(noted) = &step.noted {
-                            self.unmet(id, noted.as_ref(), entry.as_ref()).await?;
+                            self.unmet(id, noted.as_ref(), entry.as_ref())?;
                         }
                         let settled = self.settle(id, Now::Holds(&step.item), entry, adopted);
                         made.push((id, settled.await?));
@@ -2517,6 +2615,7 @@ impl<'a> Copying<'a> {
             mark: Mark::Unknown,
             found: None,
             gone: false,
+            run: None,
         }
     }
 
@@ -2793,6 +2892,7 @@ impl<'a> Copying<'a> {
                 mark: Mark::Withheld,
                 found: self.plan.hash(&stored),
                 gone: false,
+                run: None,
             };
             notes.push(self.note(&withheld, None));
         }
@@ -6343,7 +6443,8 @@ mod tests {
                 "adopting",
                 "finalised",
                 "version",
-                "census"
+                "census",
+                "run"
             ]
         );
     }
