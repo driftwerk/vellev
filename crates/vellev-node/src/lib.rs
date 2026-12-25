@@ -368,6 +368,10 @@ pub struct Settings {
     /// The line on the process's measured memory past which merges are
     /// stopped, if there is one.
     pub hard_line: Option<HardLine>,
+    /// The most bytes of memory one tenant's data may take on this node,
+    /// loaded and unflushed: a write that would take it past is refused for
+    /// good, [`NodeError::OverCapacity`]. None for no such line.
+    pub tenant_capacity: Option<usize>,
 }
 
 /// The threads a node builds its merges on.
@@ -506,6 +510,7 @@ impl Settings {
             release_within: RELEASE_WITHIN,
             releases_at_once: RELEASES_AT_ONCE,
             hard_line: None,
+            tenant_capacity: None,
         }
     }
 
@@ -716,6 +721,18 @@ pub enum NodeError {
          try again in {wait:?}"
     )]
     Full { tenant: TenantId, wait: Duration },
+    /// This tenant alone would not fit: sending the write again changes
+    /// nothing until rows are deleted or the node has more memory.
+    #[error(
+        "tenant {tenant}: its data takes about {held} bytes of the {capacity} \
+         a tenant may on this node, and this write would not fit; delete rows \
+         first, or give the node more memory"
+    )]
+    OverCapacity {
+        tenant: TenantId,
+        held: usize,
+        capacity: usize,
+    },
     #[error(
         "tenant {tenant}: this write would hold about {reckoned} bytes in memory, and the node \
          takes {limit} at most in one write; send it in smaller batches (one object over it by \
@@ -882,6 +899,8 @@ pub struct Tenant {
     backlog_rows: usize,
     /// See [`Settings::unflushed_bytes`].
     unflushed: Arc<unflushed::Unflushed>,
+    /// See [`Settings::tenant_capacity`].
+    capacity: Option<usize>,
     /// When the tenant was last asked for.
     used: Mutex<Instant>,
     limits: Arc<Limits>,
@@ -1493,6 +1512,39 @@ impl Tenant {
             })
     }
 
+    /// Refuse `batch`, reckoned to hold `reckoned` bytes, if this tenant's
+    /// data would no longer fit its share of the node. One that only
+    /// replaces rows there are, with none larger, is let go a little past
+    /// it, so that a full tenant can correct its data.
+    fn fits(&self, batch: &Batch, reckoned: usize) -> Result<()> {
+        let Some(capacity) = self.capacity else {
+            return Ok(());
+        };
+        let (resident, replaced) = self.read(|state| {
+            let resident = state.resident_live();
+            // Looked up only once it would not fit.
+            let over = resident.saturating_add(reckoned) > capacity;
+            (resident, over.then(|| state.replaced(&batch.mutations)))
+        });
+        let held = resident
+            + self.work.coming.load(Ordering::SeqCst)
+            + self.work.waiting.load(Ordering::SeqCst);
+        let after = held.saturating_add(reckoned);
+        if after <= capacity {
+            return Ok(());
+        }
+        let replaced = replaced.unwrap_or_else(|| self.read(|s| s.replaced(&batch.mutations)));
+        let corrects = replaced.is_some_and(|old| reckoned <= old);
+        if corrects && after <= capacity.saturating_add(capacity / FOR_CORRECTIONS) {
+            return Ok(());
+        }
+        Err(NodeError::OverCapacity {
+            tenant: self.work.id.clone(),
+            held,
+            capacity,
+        })
+    }
+
     /// Commit a batch as one atomic step, sharing the commit with whoever
     /// else is writing. A batch naming a request answered lately is
     /// answered as it was, and not made again.
@@ -1540,6 +1592,11 @@ impl Tenant {
                     reckoned,
                     limit,
                 }));
+            }
+        }
+        if weighed {
+            if let Err(refused) = self.fits(&batch, reckoned) {
+                return Err(given_back(refused));
             }
         }
         // Kept with the batch until its rows are applied, and counted as
@@ -2434,6 +2491,10 @@ fn lost_once_opened(opening: Opening) {
 /// told a restore is running, rather than making a try of its own.
 const RESTORE_WAITS: usize = 3;
 
+/// The part of a tenant's capacity over again that writes replacing its rows
+/// may take: the rows replaced stay in memory until they are merged away.
+const FOR_CORRECTIONS: usize = 12;
+
 /// How long a tenant or copy is kept after it was last used, whatever the
 /// memory budget.
 const RESIDENT_AT_LEAST: Duration = Duration::from_secs(1);
@@ -3104,6 +3165,9 @@ pub struct Flushing {
     /// Writes refused as the node held as many bytes unflushed as it may,
     /// since it started.
     pub full: u64,
+    /// Those of them refused as the process's measured memory was at the
+    /// line, which its tenants share.
+    pub full_at_line: u64,
     /// Rows written to the tenants this node writes and not flushed yet.
     pub unflushed_rows: usize,
     /// About how many bytes those rows take in memory.
@@ -3614,6 +3678,7 @@ impl Node {
             failed: self.0.flushing.failed.load(Ordering::Relaxed),
             backlogged: self.0.flushing.backlogged.load(Ordering::Relaxed),
             full: self.0.unflushed.refused.load(Ordering::Relaxed),
+            full_at_line: self.0.unflushed.refused_at_line.load(Ordering::Relaxed),
             unflushed_rows: rows,
             unflushed_bytes: bytes,
         }
@@ -4764,6 +4829,7 @@ impl Inner {
             embedders: self.embedders.clone(),
             backlog_rows: self.settings.backlog(),
             unflushed: self.unflushed.clone(),
+            capacity: self.settings.tenant_capacity,
             used: Mutex::new(Instant::now()),
             limits: self.limits.clone(),
             running: Mutex::default(),

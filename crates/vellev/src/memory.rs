@@ -64,6 +64,8 @@ const HARD_LINE_SETTLES_FOR: Duration = Duration::from_secs(10);
 /// a flush needs up to twice as much again while it builds, and the node's
 /// own code and a local model take much of the rest.
 const UNFLUSHED_SHARE: u64 = 8;
+/// The least memory for a node serving customers with large writes.
+const FOR_LARGE_WRITES: u64 = 4 << 30;
 
 impl MemoryFiles {
     /// The unflushed rows a node holds at most where nobody said: none where
@@ -71,6 +73,22 @@ impl MemoryFiles {
     pub fn unflushed_bytes(&self) -> Option<usize> {
         let max = self.read().max?;
         Some(usize::try_from(max / UNFLUSHED_SHARE).unwrap_or(usize::MAX))
+    }
+
+    /// The most one tenant's data may take, at `percent` of the cgroup's
+    /// limit: none at 0, or where the cgroup has no limit of its own. Says
+    /// so, once as the node starts, where the limit is too small for large
+    /// writes.
+    pub fn tenant_capacity(&self, percent: u8) -> Option<usize> {
+        let max = self.read().max?;
+        if max < FOR_LARGE_WRITES {
+            tracing::warn!(
+                memory_max = max,
+                "this node has less than the 4 GiB a customer with large writes needs"
+            );
+        }
+        let share = max / 100 * u64::from(percent) + max % 100 * u64::from(percent) / 100;
+        (percent > 0).then(|| usize::try_from(share).unwrap_or(usize::MAX))
     }
 
     /// The hard line on anonymous memory at `percent` of the cgroup's limit:

@@ -373,6 +373,12 @@ pub struct Config {
     /// cgroup has no limit.
     #[arg(long, env = "VELLEV_MEMORY_HARD_LINE_PERCENT", default_value_t = 85, value_parser = hard_line_percent)]
     pub memory_hard_line_percent: u8,
+    /// The most one tenant's data may take in memory, loaded and unflushed,
+    /// as a percentage of the cgroup's `memory.max`: a write that would take
+    /// it past is refused with `over_capacity` (507). 1 to 99, or 0 for no
+    /// such line; none either where the cgroup has no limit.
+    #[arg(long, env = "VELLEV_TENANT_MEMORY_PERCENT", default_value_t = 60, value_parser = clap::value_parser!(u8).range(0..=99))]
+    pub tenant_memory_percent: u8,
     /// The tenants this node serves, by id, comma separated; `*`, the
     /// default, for every one. A request for any other is refused with
     /// `not_served_here` (421), read or write, and is sent on to no other
@@ -899,6 +905,7 @@ impl Config {
                 None => memory.unflushed_bytes(),
             },
             hard_line: memory.hard_line(self.memory_hard_line_percent),
+            tenant_capacity: memory.tenant_capacity(self.tenant_memory_percent),
             ..Settings::new(node)
         };
         if let Some(problem) = settings.request_bounds.grace_problem(settings.grace) {

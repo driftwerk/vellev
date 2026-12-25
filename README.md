@@ -538,6 +538,16 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   stay in memory while their tenants are in use, so a node written to faster
   than its tenants are let go reaches its capacity and stays there: give it
   more memory, or fewer tenants. 0 for the hard line turns this off too.
+
+One tenant's data is held to a share of the node besides:
+`VELLEV_TENANT_MEMORY_PERCENT` (60) of `memory.max`, its loaded and unflushed
+live rows together. A write that would take it past is refused with 507
+`over_capacity`, which sending again does not change: delete rows first, or
+give the node more memory. Deletes are always taken, and a write that only
+replaces rows there are, with none larger, is taken a twelfth past the share.
+This is judged by what the node reckons rows take, not by the process's
+measured memory, and 0 turns it off. A node serving tenants with large writes
+needs at least 4 GiB; one with less starts as ever and says so in its log.
 - That capacity, measured: under five minutes of bulk writes a 2 GiB node (3
   CPUs, 768-dimension vectors, about 710 bytes of text a row, three tenants)
   held about 250,000 rows, then refused every write that adds rows for as long

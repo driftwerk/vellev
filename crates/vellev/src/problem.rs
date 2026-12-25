@@ -305,6 +305,7 @@ impl From<NodeError> for ApiError {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },
+            NodeError::OverCapacity { .. } => Self::new(Code::OverCapacity, error.to_string()),
             NodeError::TooLarge { limit, .. } => {
                 let message = error.to_string();
                 let mut error = Self::new(Code::TooLarge, message);

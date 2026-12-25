@@ -81,6 +81,8 @@ const AT_ONCE: usize = 2;
 /// failing may hold, and that one tenant's writes may wait to be embedded
 /// within.
 const SHARE: usize = 4;
+/// The least between two log lines saying writes are refused at the line.
+const SAID_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub(crate) struct Unflushed {
@@ -91,6 +93,9 @@ pub(crate) struct Unflushed {
     held: Mutex<Held>,
     /// Writes refused at the bound.
     pub(crate) refused: AtomicU64,
+    /// Those of them refused for the measured memory.
+    pub(crate) refused_at_line: AtomicU64,
+    said_at_line: Mutex<Option<Instant>>,
 }
 
 #[derive(Debug, Default)]
@@ -249,6 +254,8 @@ impl Unflushed {
             line,
             held: Mutex::default(),
             refused: AtomicU64::new(0),
+            refused_at_line: AtomicU64::new(0),
+            said_at_line: Mutex::default(),
         })
     }
 
@@ -392,7 +399,26 @@ impl Unflushed {
             // Tried again as its backoff allows until it goes through.
             work.press();
         }
+        if look.over || look.hard {
+            self.at_line(work);
+        }
         Err(self.full(work))
+    }
+
+    /// Count a write refused as the whole process's memory is at the line,
+    /// whatever its own tenant holds, and say so now and then: it goes on as
+    /// long as what the node holds stays there.
+    fn at_line(&self, work: &TenantWork) {
+        let refused = self.refused_at_line.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut said = self.said_at_line.lock().expect("said lock");
+        if said.is_none_or(|at| at.elapsed() >= SAID_EVERY) {
+            *said = Some(Instant::now());
+            tracing::warn!(
+                tenant = %work.id,
+                refused,
+                "writes are refused as the node's memory is at the line its tenants share"
+            );
+        }
     }
 
     /// Whether a write to `work`'s tenant is refused, with what `look` says

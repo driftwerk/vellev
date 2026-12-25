@@ -2588,6 +2588,47 @@ impl State {
         segments + self.memtable.bytes + codes
     }
 
+    /// About how many bytes the stored rows `mutations` write over take, if
+    /// every row they write is one there already: none if any adds a row.
+    /// Reckoned as [`Writer::foreseen`] reckons what they write.
+    ///
+    /// [`Writer::foreseen`]: crate::Writer::foreseen
+    pub fn replaced(&self, mutations: &[Mutation]) -> Option<usize> {
+        let mut bytes = 0;
+        for mutation in mutations {
+            let (collection, id) = match mutation {
+                Mutation::Upsert { collection, id, .. }
+                | Mutation::Patch { collection, id, .. } => (collection, *id),
+                Mutation::Insert { .. } => return None,
+                _ => continue,
+            };
+            let live = self.get(collection, id)?;
+            // A segment holds its rows' vectors apart from them.
+            let apart = match live.object.vector {
+                Some(_) => 0,
+                None => live.vector.map_or(0, |vector| vector.len() * 4),
+            };
+            let codes = live.vector.map_or(0, |vector| vector.len() / 4);
+            bytes += object_bytes(live.object) + apart + codes;
+        }
+        Some(bytes)
+    }
+
+    /// [`Self::resident`], less the share of it that rows deleted or
+    /// replaced still take until a merge leaves them out: what the tenant's
+    /// data is charged at, so that deleting rows makes room at once.
+    pub fn resident_live(&self) -> usize {
+        let rows: usize = self
+            .segments
+            .iter()
+            .map(|segment| segment.file.rows.len())
+            .sum::<usize>()
+            + self.memtable.rows.len();
+        let live = self.live.len().min(rows);
+        let resident = self.resident() as u128 * live as u128 / rows.max(1) as u128;
+        usize::try_from(resident).unwrap_or(usize::MAX)
+    }
+
     /// How many rows are live. What a writer does in memory as it commits
     /// a checkpoint takes about as long as there are of them.
     pub fn rows(&self) -> usize {

@@ -950,3 +950,72 @@ async fn rows_of_a_collection_dropped_in_the_same_write_are_reckoned() {
     ));
     assert_eq!(reckoned(&acme, &batch), rows);
 }
+
+/// A node where one tenant may take `capacity` bytes.
+fn node_of_capacity(capacity: usize) -> Node {
+    node_with(|settings| settings.tenant_capacity = Some(capacity))
+}
+
+/// Write rows ten at a time until refused for the tenant's capacity, giving
+/// back how many were taken.
+async fn filled(tenant: &Tenant) -> u128 {
+    for n in 0..1000u128 {
+        match tenant
+            .write((n * 10..n * 10 + 10).map(note).collect::<Vec<_>>())
+            .await
+        {
+            Ok(_) => {}
+            Err(NodeError::OverCapacity { capacity, held, .. }) => {
+                assert!(held <= capacity, "{held} of {capacity}");
+                return n * 10;
+            }
+            Err(other) => panic!("{other}"),
+        }
+    }
+    panic!("never refused");
+}
+
+/// A tenant that alone would not fit is refused for good; another is not.
+#[tokio::test]
+async fn a_tenant_past_its_capacity_is_refused_and_another_is_not() {
+    let node = node_of_capacity(200 * 1024);
+    let (full, other) = (tenant(&node, "full").await, tenant(&node, "other").await);
+    let rows = filled(&full).await;
+    assert!(rows > 0);
+    assert_eq!(
+        full.read(State::rows) as u128,
+        rows,
+        "nothing of it was stored"
+    );
+    written(&other, 0..10).await;
+}
+
+/// On a full tenant deletes go through and make room, and rows there may be
+/// replaced by ones no larger, but not by larger ones.
+#[tokio::test]
+async fn a_full_tenant_may_delete_and_correct_its_rows() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    let rows = filled(&full).await;
+
+    written(&full, 0..5).await;
+    let mut larger = note(0);
+    if let Mutation::Upsert { properties, .. } = &mut larger {
+        properties.insert("title".into(), "x".repeat(64 * 1024).into());
+    }
+    let refused = full.write(vec![larger]).await;
+    assert!(
+        matches!(refused, Err(NodeError::OverCapacity { .. })),
+        "{refused:?}"
+    );
+
+    let deletes: Vec<Mutation> = (0..rows / 2)
+        .map(|n| Mutation::Delete {
+            collection: CollectionName::new("notes").unwrap(),
+            id: ObjectId(uuid::Uuid::from_u128(n)),
+            only_if_version: None,
+        })
+        .collect();
+    full.write(deletes).await.unwrap();
+    written(&full, rows..rows + 10).await;
+}

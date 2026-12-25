@@ -1423,6 +1423,11 @@ impl Collector for Counted {
                 "Writes refused as the node had no memory for them",
                 flushing.full,
             ),
+            (
+                "writes_held_at_memory_line",
+                "Those of writes_held_for_memory refused as the whole node's memory was at its line, whatever their own tenant held",
+                flushing.full_at_line,
+            ),
         ] {
             let counter = ConstCounter::new(count);
             counter.encode(encoder.encode_descriptor(
