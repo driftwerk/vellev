@@ -447,3 +447,89 @@ async fn small_logs_a_checkpoint_replays_are_read_many_at_once() {
     let most = together.most.load(Ordering::SeqCst);
     assert!(most >= 32, "{most} logs read at once of 50");
 }
+
+/// The most bytes of logs under way at once.
+#[derive(Debug)]
+struct Weighed {
+    inner: Arc<dyn Blobs>,
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+#[async_trait]
+impl Blobs for Weighed {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        let bytes = self.inner.get(key).await?;
+        if key.contains("/log/") {
+            let now = self.now.fetch_add(bytes.len(), Ordering::SeqCst) + bytes.len();
+            self.most.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.now.fetch_sub(bytes.len(), Ordering::SeqCst);
+        }
+        Ok(bytes)
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// Small logs and then large ones, listed by a checkpoint: what is read ahead
+/// is held to a quarter of a lot by what each log is, not by what the logs
+/// before it were.
+#[tokio::test]
+async fn large_logs_after_small_ones_are_not_read_ahead_past_the_bound() {
+    let mut cluster = Cluster::new().await;
+    let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
+    let writer = Arc::new(cluster.writer().await);
+    writer.commit(vec![create("notes")]).await.unwrap();
+    writer.commit(vec![upsert("notes", 60, 1)]).await.unwrap();
+    paused.armed.store(true, Ordering::SeqCst);
+    let flushing = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.flush().await }
+    });
+    assert_eq!(stored.recv().await, Some("stored"));
+    paused.armed.store(false, Ordering::SeqCst);
+    for n in 1..=40 {
+        writer
+            .commit(vec![upsert("notes", n, i64::from(n))])
+            .await
+            .unwrap();
+    }
+    for n in 41..=50 {
+        let mut large = upsert("notes", n, i64::from(n));
+        if let Mutation::Upsert { properties, .. } = &mut large {
+            properties.insert("title".into(), "x".repeat(100 << 10).into());
+        }
+        writer.commit(vec![large]).await.unwrap();
+    }
+    paused.release.notify_one();
+    flushing.await.unwrap().unwrap();
+
+    let weighed = Arc::new(Weighed {
+        inner: cluster.blobs.clone(),
+        now: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+    });
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    Writer::open_in_lots(
+        weighed.clone(),
+        coordinator,
+        lease,
+        &committed,
+        1 << 20,
+        |w| w,
+    )
+    .await
+    .unwrap();
+
+    let most = weighed.most.load(Ordering::SeqCst);
+    assert!(most <= 256 << 10, "{most} bytes of logs read at once");
+}
