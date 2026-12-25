@@ -1,5 +1,5 @@
 # DW-1052 design: what one tenant may hold, and what builds may take
-Draft 8. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`) and one repeat at 2 GiB, 30 MiB with a different text in every row (run 51688888883), else marked. All MiB.
+Draft 9. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`) and one repeat at 2 GiB, 30 MiB with a different text in every row (run 51688888883), else marked. All MiB.
 
 ## Where it stands
 - **Today's code is killed:** 18 of 18 runs at 2 GiB (40 to 146 s), **5 of 6 at 4 GiB** (150 to 283 s). No acknowledged row missing in any. **4 GiB alone is no fix.**
@@ -106,6 +106,28 @@ A limit on incoming writes does not fix it. In the repeat run the node was kille
 | 30 | 540 | 250 | 381 | 220 | 1,421 | up to about 600 |
 
 With the pages it passes the 1,741 line; without them it would fit, if nothing else ran. **The rule to build:** an open takes room for all three (published, replay, flush) before it starts, and where they do not fit together it does not run them together: load the published index, hand the freed pages back, replay, and only then flush. If replay and flush still do not fit, replay has to be taken in lots, each flushed before the next; whether a flush can run that way during an open is **not yet checked** and may be a large change. A tenant already larger than the limit (from before it, or from a bigger node) must still open. This comes under the same budget as writes.
+
+### A node can loop
+Restart trial (runs 51688218349, 51693021411 and 51697651343; 2 GiB, one tenant, 15 MiB writes, after a kill up to 5 starts with no burst, one 10-row write tried). **Measured:**
+
+| run | unflushed rows to replay | starts |
+|---|---|---|
+| made 1 | 250 MiB | **killed 5 of 5**, 16.8 to 17.6 s in; the write never taken |
+| made 3 (rerun; the first try is void, the sampler crashed and no restart ran) | 250 | **killed 5 of 5**, 15.3 to 16.3 s in; the write never taken |
+| made 2 | 125 | killed 3, then up (the 4th flushed; the 5th had nothing to replay) |
+| trial (made) | 125 | up 5 of 5 (only the 1st had anything to replay) |
+| supplied 2 | 16 seen | killed once, then up |
+| supplied 1, 3 | none | up 5 of 5 each |
+
+No acknowledged row was missing in any.
+- In made 1 and 3 each start found the same 250 MiB to replay: **the flush never committed, so nothing done in one start was kept for the next.** That it would go on for ever is reasoning: made 2 shows a start can get through when the margin is small.
+- **Holding writes back does not end it:** none was being sent.
+- The rows were then read back from the node in its own 2 GiB. That is **not a way out**: the flush had started there too and had not committed when the count ended and the log stopped, 17 s in, about when the other starts died. It had got less far; why is not known.
+- What the runs do support: **once a flush has committed, later starts at 2 GiB stay up** (made 2, the trial; 5 starts each at most).
+- **Getting a looping node back** (reasoning, none tried from a loop): one start with more memory, long enough for the flush to commit, then back. The harness's 8 GiB starts read every row back, but were not watched for a commit. Removing the log would lose acknowledged rows. A smaller `VELLEV_MEMORY_MB` cannot shrink one tenant's published index.
+- **Smaller writes:** the unflushed bound is memory/8 in bytes, whatever the size of a write, so smaller writes can leave the same backlog (from the code). No run shows a loop below 15 MiB; an 8 MiB run of stage 1 was killed again while loading, restarted once only.
+
+**Production, from the repositories, nothing observed there.** Infra's main: 2 GiB, one replica, `VELLEV_MEMORY_MB` 512, and a local model in the node, about 0.5 GiB (design of DW-676), so **less room than in these runs**. The hub writes 16 rows at a time where the node embeds, 50 to 100 elsewhere: far below 15 MiB. The version pinned (`fbc81520`) is older than this trial's: it has **no unflushed bound in bytes** and asks for no flush after an open; a flush is due at 50,000 rows, the backlog at 200,000. It replays the same way, so it can start with a large replay; whether it loops has not been run.
 
 ## 1. A busy tenant whose published index keeps growing
 **Proposed: refuse its writes at a stated size** of the tenant's resident figure (published + unflushed; bytes, not rows). The answer is final, not to be retried (proposed 507 `tenant_full`): "tenant X holds as much as this node has memory for; delete rows (the room comes back once they are cleared out), or use a node with more memory". Deletes and reads go on; deletes have a small reserve for their tombstones and flush. The size is what the sum leaves for tenants, at most. **It changes behaviour and needs a yes.** The tenant figure must count the first live index at its real size, about 900 bytes a row more than today.
