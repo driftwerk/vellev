@@ -286,6 +286,14 @@ RESTARTS, WATCH = int(os.environ.get("RESTARTS", "0")), 120
 UNSTICK, NODE_GB = os.environ.get("UNSTICK", ""), os.environ.get("NODE_GB", "2")
 next_first = 5_000_000
 
+def logged():
+    got = subprocess.run(["docker", "logs", CONTAINER], capture_output=True, text=True).stdout
+    return [line for line in got.splitlines() if line.startswith("LOTS")]
+
+def lots():
+    said = logged()
+    return (said.count("LOTS a lot built, not committed"), said.count("LOTS committed"))
+
 def restarts(starts=RESTARTS, label="RESTART", more=False):
     """Each start is a life. Nothing warms a tenant the node writes for, so one
     write of 10 rows opens it; no other load."""
@@ -294,6 +302,7 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
     for n in range(1, starts + 1):
         died.clear()
         stop = threading.Event()
+        seen = list(lots())
         subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
         watched = threading.Thread(target=sample, args=(stop,), daemon=True)
         watched.start()
@@ -315,7 +324,10 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         took = "never" if opened is None else f"after {opened:.1f}s"
         said = f"killed after {life['ran']:.1f}s" if life["died"] else f"still up after {life['ran']:.1f}s"
         killed_in += life["died"]
-        print(f"{label} {n}: {said}, peak anon {peak}MiB, write taken {took}; most seen: {replayed}; {state()}", flush=True)
+        now = lots()
+        built, done_ = now[0] - seen[0], now[1] - seen[1]
+        seen[:] = now
+        print(f"{label} {n}: {said}, peak anon {peak}MiB, write taken {took}; most seen: {replayed}; lots built {built}, committed {done_}; {state()}", flush=True)
         # The last is left as it is, so that its rows are counted on the node
         # in its own memory.
         if n == starts and not more:
@@ -380,13 +392,22 @@ if died.is_set() and UNSTICK:
     looping = restarts(3, "BEFORE", more=True)
     print(f"LOOPING {looping} of 3 starts killed at {NODE_GB}g", flush=True)
     if looping == 3 and UNSTICK == "lots":
-        # The same node, image and data: the file turns the patched open on.
-        inside("touch /data/lots")
-        restarts()
-        logged = subprocess.run(["docker", "logs", CONTAINER], capture_output=True, text=True).stdout
-        for line in logged.splitlines():
-            if line.startswith("LOTS"):
-                print(line)
+        alone = 2
+        if os.environ.get("DECAY") == "zero":
+            # The same data under a node made to hand freed pages back at once,
+            # first without lots, to tell which of the two does what.
+            subprocess.run(["docker", "rm", CONTAINER], check=True, capture_output=True)
+            os.environ["MALLOC"] = "dirty_decay_ms:0,muzzy_decay_ms:0"
+            subprocess.run(["bash", "-c", "node create"], check=True)
+            print(subprocess.run(["docker", "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", CONTAINER], capture_output=True, text=True).stdout.split("_RJEM_MALLOC_CONF=")[1].split()[0], flush=True)
+            alone = restarts(2, "HANDED-BACK-ALONE", more=True)
+        if alone == 2:
+            # The same node and data: the file turns the patched open on.
+            inside("touch /data/lots")
+            restarts()
+            print("\n".join(logged()))
+        else:
+            print("HANDED BACK ALONE ended the loop: lots not tried on this node", flush=True)
     elif looping == 3:
         unstick()
         restarts()

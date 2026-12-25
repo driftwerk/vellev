@@ -65,15 +65,18 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    name: ${{ matrix.node }}g ${{ matrix.body }}MiB ${{ matrix.kind }} run ${{ matrix.run }}
+    name: ${{ matrix.node }}g lots, freed pages ${{ matrix.decay }}, run ${{ matrix.run }}
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 5, unstick: lots, fill: 0}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 5, unstick: lots, fill: 0}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 5, unstick: lots, fill: 0}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 5, unstick: lots, fill: 0, decay: kept}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 5, unstick: lots, fill: 0, decay: zero}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 5, unstick: lots, fill: 0, decay: kept}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 5, unstick: lots, fill: 0, decay: zero}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 5, unstick: lots, fill: 0, decay: kept}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 5, unstick: lots, fill: 0, decay: zero}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -105,15 +108,16 @@ jobs:
           NODE_GB: ${{ matrix.node }}
           RESTARTS: ${{ matrix.restarts }}
           UNSTICK: ${{ matrix.unstick }}
+          DECAY: ${{ matrix.decay }}
           FILL: ${{ matrix.fill }}
           LIMIT: "2700"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-${{ matrix.node }}g-${{ matrix.body }}-${{ matrix.kind }}-${{ matrix.run }}
+          name: stage1-${{ matrix.decay }}-${{ matrix.node }}g-${{ matrix.body }}-${{ matrix.kind }}-${{ matrix.run }}
           path: measure/*.out*
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-log-${{ matrix.node }}g-${{ matrix.body }}-${{ matrix.kind }}-${{ matrix.run }}
+          name: stage1-log-${{ matrix.decay }}-${{ matrix.node }}g-${{ matrix.body }}-${{ matrix.kind }}-${{ matrix.run }}
           path: measure/*.node.log
