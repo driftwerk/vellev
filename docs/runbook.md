@@ -691,8 +691,10 @@ collection's id, which a restore keeps.
   4. start the nodes. A node that was running through the restore keeps
      the era it had until its next round finds the new one and it exits.
      That is within about 10 seconds only if the node can list the mark
-     store and read the database: if it cannot, it logs a warning ("could not
-     mark the coordinator's database") and keeps serving, with the old era.
+     store and write to the database (a round raises the mark with an
+     update, so a database that answers reads and refuses writes leaves the
+     node serving): if it cannot, it logs a warning ("could not mark the
+     coordinator's database") and keeps serving, with the old era.
      If a node ran through the restore, check that it really restarted after
      `renew-era` (its start time, or the warning above in its log), and
      restart it by hand if not.
@@ -728,11 +730,17 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
 **What to do.**
 
 1. Confirm the database was restored or failed over, and that this is the
-   one to keep. Restoring again, to a later point, clears it too.
+   one to keep. Restoring again, to a later point, may clear the alarm, but
+   all four steps above are still needed: with the nodes stopped before the
+   restore, then `renew-era`, then the nodes started.
 2. Run `vellev coordinator renew-era`, from this release's binary or a
    later one. Nodes waiting at their start pass at their next try; a node
    still running exits on seeing the new era, releasing its leases, and is
-   to be started again.
+   to be started again. It exits only if it can list the mark store and
+   write to the database: if it cannot, it warns ("could not mark the
+   coordinator's database") and keeps serving with its old era. Check that
+   every node that ran through the restore really restarted after
+   `renew-era`, and restart it by hand if not.
 3. Check what the restore took back: writes after its point, tenants made or
    removed since, keys revoked since (revoke them again).
 4. With continuous backup on, look at every tenant's backup status. A
@@ -749,7 +757,8 @@ mark's own update raises one), costs one `renew-era`. There is no setting
 to serve a database that is behind.
 
 A `renew-era` run for no reason restarts every node that can list the
-store and read the database, within about 10 seconds: requests in flight fail and every tenant is opened again.
+store and write to the database, within about 10 seconds: requests in
+flight fail and every tenant is opened again.
 
 **A database clock that was fast** at an earlier `renew-era` leaves marks
 far ahead, and after a restore to before that renewal no `renew-era` passes
