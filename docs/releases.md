@@ -77,9 +77,11 @@ and then gets `503 unavailable` with `Retry-After: 15`, also where reads
 are held off longer: the Rust client retries it, and a caller with no
 retries gets the error. Tries that keep giving up hold reads off for 60 s
 at most from the first; for the next 30 s a try that finds the copy in use
-looks for 200 ms, at least 1 s after the last such try, and gives up with
-what is left of the 30 s as its `Retry-After`. A read that runs longer than
-the write's tries last still has the write fail, with nothing written, until it ends.
+looks for it for 200 ms and gives up with what is left of the 30 s as its
+`Retry-After`, and one that comes within 1 s of such a look is refused at
+once, with `Retry-After: 5`, and holds no read off. A read that runs longer
+than the write's tries last still has the write fail, with nothing written,
+until it ends.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a
