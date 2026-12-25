@@ -950,3 +950,39 @@ async fn rows_of_a_collection_dropped_in_the_same_write_are_reckoned() {
     ));
     assert_eq!(reckoned(&acme, &batch), rows);
 }
+
+/// A node opening a tenant with more unflushed than it may hold builds
+/// segments as it replays, and ends with little of it unflushed.
+#[tokio::test]
+async fn a_node_opens_a_long_replay_in_lots() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |bound: Option<usize>| {
+        let mut settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        settings.unflushed_bytes = bound;
+        Node::new(
+            coordinator.clone(),
+            store.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        )
+    };
+    let first = node(None);
+    let acme = tenant(&first, "acme").await;
+    for from in (0..200).step_by(10) {
+        written(&acme, from..from + 10).await;
+    }
+    let held = acme.partition().read(|state| state.unflushed_bytes());
+    let id = acme.id().clone();
+    drop(acme);
+    first.shutdown().await;
+
+    let second = node(Some(held / 2));
+    let opened = second.tenant(&id).await.unwrap();
+
+    let left = opened.partition().read(|state| state.unflushed_bytes());
+    assert!(left < held / 2, "{left} of {held} bytes left unflushed");
+}
