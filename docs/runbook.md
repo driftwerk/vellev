@@ -678,15 +678,17 @@ collection's id, which a restore keeps.
   back its counters as they were: its restore counts, its incarnations,
   and the cluster id. Identities said before it would be said again for
   content that differs, and so would the generations it gave out. **After
-  every restore of the database, and every failover that lost commits, follow
-  the four steps, even when no alarm shows (after a failover without step 2:
-  see below them):** a node does not notice every restore (see below). Restarting the nodes alone drops the copies they hold,
+  every restore of the database, and every failover that lost commits,
+  follow the four steps, even when no alarm shows (after a failover without
+  step 2: see below them):** a node does not notice every restore (see
+  below). Restarting the nodes alone drops the copies they hold,
   but the restored database would still give out identities it gave out
   before. `renew-era` changes the era, which every identity starts with, so
   they are new. It does not reset the generations, which may repeat: a lease
   is matched by its holder as well for that reason. In this order:
   1. stop every node, or keep them from serving;
-  2. restore the database;
+  2. restore the database (skip this after a failover, or if it is already
+     restored);
   3. run `vellev coordinator renew-era --database-url ...` once (the
      era is not the cluster id, which is written into the backups and
      where they lie, and is never changed);
@@ -738,9 +740,8 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
 
 1. Confirm the database was restored or failed over, and that this is the
    one to keep. Restoring again, to a later point, may clear the alarm, but
-   the steps above are still needed: the nodes stopped, `renew-era`, the
-   nodes started (and the restore first, unless the database is already
-   restored: after a failover, never restore over the promoted database).
+   the steps above are still needed, in their order. After a failover, never
+   restore over the promoted database.
 2. Stop every node that is still running, then run
    `vellev coordinator renew-era`, from this release's binary or a later
    one, and start the nodes. Nodes waiting at their start pass at their next
@@ -763,11 +764,9 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
 **Do not roll back to get rid of the alarm.** The release before serves a
 restored database without a word. If an orchestrator would roll back a
 deploy that never turns ready, hold the rollback and follow "What to do"
-above. A
-wrong alarm, however it came (an idle cluster whose failover lost only the
-mark's own update raises one), costs one `renew-era` and a restart of every
-node. There is no setting
-to serve a database that is behind.
+above. A wrong alarm, however it came (an idle cluster whose failover lost
+only the mark's own update raises one), costs one `renew-era` and a restart
+of every node. There is no setting to serve a database that is behind.
 
 A `renew-era` run for no reason restarts every node that can list the
 store and write to the database, within about 10 seconds: requests in
