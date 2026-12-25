@@ -65,11 +65,10 @@ fn jemalloc() -> String {
     )
 }
 
-/// A figure of a /proc file whose lines are "name:  n kB", in bytes; None
-/// if it cannot be read.
+/// A figure in the text of a /proc file whose lines are "name:  n kB", in
+/// bytes; None if it is not there.
 #[cfg(target_os = "linux")]
-fn proc_bytes(file: &str, name: &str) -> Option<u64> {
-    let lines = std::fs::read_to_string(file).ok()?;
+fn figure(lines: &str, name: &str) -> Option<u64> {
     let kb: u64 = lines
         .lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
@@ -77,17 +76,45 @@ fn proc_bytes(file: &str, name: &str) -> Option<u64> {
     Some(kb * 1024)
 }
 
-/// The process's anonymous resident memory, in bytes.
+/// The process's anonymous memory, in bytes: what is resident and what the
+/// system has swapped out, which it still holds. A busy machine swaps out
+/// part of what was just written, and memory freed but only swapped out has
+/// not been given back.
 #[cfg(target_os = "linux")]
-fn anon() -> u64 {
-    proc_bytes("/proc/self/status", "RssAnon").unwrap()
+#[derive(Clone, Copy)]
+struct Anonymous {
+    resident: u64,
+    swapped: u64,
 }
 
-/// The process's memory that is swapped out, in bytes: what `anon()` leaves
-/// out of what the process holds.
 #[cfg(target_os = "linux")]
-fn swapped() -> Option<u64> {
-    proc_bytes("/proc/self/status", "VmSwap")
+impl Anonymous {
+    /// Both figures from one reading of the process's status.
+    fn now() -> Self {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        Self {
+            resident: figure(&status, "RssAnon").unwrap(),
+            swapped: figure(&status, "VmSwap").unwrap(),
+        }
+    }
+
+    fn total(self) -> u64 {
+        self.resident + self.swapped
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for Anonymous {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MIB: u64 = 1024 * 1024;
+        write!(
+            f,
+            "{} MiB ({} resident, {} swapped)",
+            self.total() / MIB,
+            self.resident / MIB,
+            self.swapped / MIB
+        )
+    }
 }
 
 /// A figure in MiB for a failure to show, or "unknown".
@@ -102,7 +129,8 @@ fn shown(bytes: Option<u64>) -> String {
 /// The machine's memory and swap, for a failure to show.
 #[cfg(target_os = "linux")]
 fn machine() -> String {
-    let mib = |name| shown(proc_bytes("/proc/meminfo", name));
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let mib = |name| shown(figure(&meminfo, name));
     format!(
         "machine: {} available of {}, swap {} free of {}",
         mib("MemAvailable"),
@@ -116,20 +144,15 @@ fn machine() -> String {
 #[test]
 fn memory_freed_among_what_is_kept_is_given_back() {
     const MIB: u64 = 1024 * 1024;
-    let before = anon();
-    let swapped_before = swapped();
+    let before = Anonymous::now();
     // About 900 MiB in 3 KiB pieces, as a flush's copies of its vectors.
     let pieces: Vec<Vec<u8>> = (0..300_000)
         .map(|n| vec![(n % 251) as u8; 3 * 1024])
         .collect();
-    let after = anon();
+    let after = Anonymous::now();
     assert!(
-        after > before + 800 * MIB,
-        "the pieces are resident: {} MiB anonymous before and {} MiB after, swapped {} before and {} after; {}; {}",
-        before / MIB,
-        after / MIB,
-        shown(swapped_before),
-        shown(swapped()),
+        after.total() > before.total() + 800 * MIB,
+        "the pieces are in memory or swap: {before} anonymous before and {after} after; {}; {}",
         machine(),
         jemalloc()
     );
@@ -147,7 +170,7 @@ fn memory_freed_among_what_is_kept_is_given_back() {
     // times what is kept (about 220 MiB here; 239 MiB measured at rest with
     // the rest of the process: 227 MiB of pages in use and 14 MiB of
     // jemalloc's own). glibc kept all 890 MiB.
-    let bound = before + 4 * held + 64 * MIB;
+    let bound = before.total() + 4 * held + 64 * MIB;
     // Judged at rest: jemalloc gives freed pages back gradually, over its
     // decay time of 10 s, and anonymous memory falls with them. Read part
     // way down, it holds pages it is about to give back; so the test waits
@@ -157,20 +180,17 @@ fn memory_freed_among_what_is_kept_is_given_back() {
     while dirty_now() > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    let rest = anon();
+    let rest = Anonymous::now();
     eprintln!(
-        "{} MiB anonymous at rest, {:.1} s after the free (bound {} MiB); {}",
-        rest / MIB,
+        "{rest} anonymous at rest, {:.1} s after the free (bound {} MiB); {}",
         freed.elapsed().as_secs_f64(),
         bound / MIB,
         jemalloc()
     );
     assert!(
-        rest <= bound,
-        "{} MiB anonymous at rest, {:.1} s after the free ({} MiB before, bound {} MiB) with {} MiB kept: what was freed was not given back; {}",
-        rest / MIB,
+        rest.total() <= bound,
+        "{rest} anonymous at rest, {:.1} s after the free ({before} before, bound {} MiB) with {} MiB kept: what was freed was not given back; {}",
         freed.elapsed().as_secs_f64(),
-        before / MIB,
         bound / MIB,
         held / MIB,
         jemalloc()
