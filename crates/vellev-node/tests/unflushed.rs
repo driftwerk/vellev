@@ -1093,9 +1093,12 @@ async fn dead_rows_that_can_never_be_merged_away_refuse_for_good() {
         settings.merge_build_bytes = Some(1);
     });
     let tenant = tenant(&node, "stuck").await;
-    written(&tenant, 0..150).await;
+    // Ten at a time: all of them in one write are over the capacity.
+    for from in (0..120).step_by(10) {
+        written(&tenant, from..from + 10).await;
+    }
     tenant.flush().await.unwrap();
-    let deletes: Vec<Mutation> = (0..140)
+    let deletes: Vec<Mutation> = (0..110)
         .map(|row| Mutation::Delete {
             collection: CollectionName::new("notes").unwrap(),
             id: ObjectId(uuid::Uuid::from_u128(row)),
