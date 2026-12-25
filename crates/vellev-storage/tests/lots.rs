@@ -575,3 +575,66 @@ async fn the_walk_back_reads_no_more_than_a_lot_of_large_logs_at_once() {
     let most = weighed.most.load(Ordering::SeqCst);
     assert!(most <= 256 << 10, "{most} bytes of logs read at once");
 }
+
+/// Open in lots on a store that takes `stored` segments and then refuses them.
+async fn open_uploads_refused(
+    cluster: &Cluster,
+    stored: usize,
+    lot_bytes: usize,
+    whole_at_most: usize,
+) -> Result<Writer, StorageError> {
+    let cut = Arc::new(Cut {
+        inner: cluster.blobs.clone(),
+        left: AtomicUsize::new(stored),
+        hang: false,
+        reached: Default::default(),
+    });
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    Writer::open_in_lots_holding(
+        cut,
+        coordinator,
+        lease,
+        &committed,
+        lot_bytes,
+        whole_at_most,
+        |writer| writer,
+    )
+    .await
+}
+
+/// With the store refusing uploads from the first segment or after some, a
+/// backlog small enough is held whole: it is read, and nothing is committed.
+#[tokio::test]
+async fn an_open_that_cannot_upload_holds_a_small_backlog_whole() {
+    for stored in [0, 2] {
+        let cluster = Cluster::new().await;
+        write(&cluster.writer().await).await;
+        let (held, expected) = whole(&cluster).await;
+        let before = cluster.committed().await;
+
+        let writer = open_uploads_refused(&cluster, stored, held / 6, held * 4)
+            .await
+            .unwrap();
+
+        assert_eq!(writer.partition().read(seen), expected);
+        let after = cluster.committed().await;
+        assert_eq!(after.log_position, before.log_position);
+        assert_eq!(after.manifest, before.manifest);
+    }
+}
+
+/// A backlog too large to hold is refused while uploads fail, and opens with
+/// nothing lost once they work.
+#[tokio::test]
+async fn an_open_that_cannot_upload_refuses_a_large_backlog_until_it_can() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+
+    let refused = open_uploads_refused(&cluster, 0, held / 6, held / 4).await;
+    assert!(matches!(refused, Err(StorageError::Blob { .. })));
+
+    let writer = open_in_lots(&cluster, held / 6).await.unwrap();
+    assert_eq!(writer.partition().read(seen), expected);
+}

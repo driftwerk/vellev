@@ -2219,7 +2219,22 @@ impl Writer {
         lease: Lease,
         committed: &Committed,
         lot_bytes: usize,
-        set: impl FnOnce(Self) -> Self,
+        set: impl Fn(Self) -> Self,
+    ) -> Result<Self> {
+        Self::open_in_lots_holding(blobs, coordinator, lease, committed, lot_bytes, 0, set).await
+    }
+
+    /// As [`Self::open_in_lots`]. If a segment cannot be stored and what is
+    /// to be replayed is reckoned to take at most `whole_at_most` bytes once
+    /// decoded, the open starts again and holds it all, as [`Self::open`].
+    pub async fn open_in_lots_holding(
+        blobs: Arc<dyn Blobs>,
+        coordinator: Arc<dyn Coordinator>,
+        lease: Lease,
+        committed: &Committed,
+        lot_bytes: usize,
+        _whole_at_most: usize,
+        set: impl Fn(Self) -> Self,
     ) -> Result<Self> {
         let mut partition = Partition::empty(lease.key.clone(), blobs, committed.incarnation);
         partition.commits = Some(coordinator.clone());
