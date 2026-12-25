@@ -13,12 +13,12 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
-    ObjectId, Property, TenantId,
+    ObjectId, Partition, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{Freshness, Node, NodeError, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
-use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
+use vellev_storage::coordinator::{Coordinator, ManualClock, MemoryCoordinator, PartitionKey};
 use vellev_storage::{Mutation, State};
 
 const BOUND: usize = 256 * 1024;
@@ -78,9 +78,9 @@ impl Store {
 #[async_trait]
 impl Blobs for Store {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
-        // A log is a write's own commit: the rules are for what flushes and
-        // replays put.
-        if key.contains("/log/") {
+        // A log is a write's own commit, and a note of an attempt no part of
+        // any file: the rules are for what flushes and replays put.
+        if key.contains("/log/") || key.contains("/replay/") {
             return self.inner.put(key, bytes).await;
         }
         let fails = named(&self.gate.borrow().failing_puts, key);
@@ -684,4 +684,108 @@ async fn with_no_bound_one_large_open_runs_at_a_time() {
     shared.store.set(|gate| gate.reads_again.clear());
     opened(first).await;
     opened(second).await;
+}
+
+/// Object storage past [`Store`]'s rules: what another node sees while this
+/// one's requests are held.
+#[derive(Debug)]
+struct Unruled(Arc<Store>);
+
+#[async_trait]
+impl Blobs for Unruled {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.0.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.0.inner.delete(key).await
+    }
+}
+
+async fn committed(shared: &Shared, name: &str) -> (u64, Option<String>) {
+    let key = PartitionKey {
+        tenant: id(name),
+        partition: Partition::DEFAULT,
+    };
+    let committed = shared.coordinator.committed(&key).await.unwrap().unwrap();
+    let head = committed.manifest.map(|head| head.0);
+    (committed.log_position.0, head)
+}
+
+fn live(tenant: &Tenant) -> usize {
+    let notes = CollectionName::new("notes").unwrap();
+    tenant.read(|state| state.scan(&notes).count())
+}
+
+/// Its lease still its own, an open in lots that outlives shutdown commits
+/// nothing: a node that has shut down writes no checkpoint.
+#[tokio::test]
+async fn an_open_in_lots_commits_nothing_once_its_node_has_shut_down() {
+    let shared = Shared::new();
+    shared.backlog("one", &[40; 5]).await;
+    let before = committed(&shared, "one").await;
+    let node = shared.node();
+    let open = replaying(&shared, &node, "one").await;
+
+    within("the shutdown", node.shutdown()).await;
+    shared.store.set(|gate| gate.puts.clear());
+
+    let ended = within("the open", open).await.unwrap();
+    assert!(matches!(ended, Err(NodeError::Stopped)));
+    assert_eq!(committed(&shared, "one").await, before);
+}
+
+/// An open in lots that outlives shutdown, its lease run out and the tenant
+/// another node's since, takes nothing from that node: every row written is
+/// there once, those written after it took over among them.
+#[tokio::test]
+async fn an_open_in_lots_passed_by_another_node_loses_and_doubles_no_row() {
+    let clock = Arc::new(ManualClock::starting_at(chrono::Utc::now()));
+    let shared = Shared {
+        coordinator: Arc::new(MemoryCoordinator::new(clock.clone())),
+        ..Shared::new()
+    };
+    shared.backlog("one", &[40; 5]).await;
+    let rows = 5 * rows_of(40).await;
+    let node = shared.node();
+    let open = replaying(&shared, &node, "one").await;
+    within("the shutdown", node.shutdown()).await;
+    clock.advance(Duration::from_secs(60 * 60));
+    let other = |shared: &Shared| {
+        Node::new(
+            shared.coordinator.clone(),
+            Arc::new(Unruled(shared.store.clone())),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            Settings {
+                warm: None,
+                purge_after: Duration::ZERO,
+                unflushed_bytes: Some(BOUND),
+                ..Settings::new(NodeId::generate("node"))
+            },
+        )
+    };
+    let second = other(&shared);
+    let held = within("the other node's open", second.tenant(&id("one")))
+        .await
+        .unwrap();
+    written(&held, rows..rows + 10).await;
+    let taken = committed(&shared, "one").await;
+
+    shared.store.set(|gate| gate.puts.clear());
+
+    assert!(within("the open passed over", open).await.unwrap().is_err());
+    assert_eq!(committed(&shared, "one").await, taken);
+    assert_eq!(live(&held), rows as usize + 10);
+    drop(held);
+    within("the other's shutdown", second.shutdown()).await;
+    let third = other(&shared);
+    let held = within("a third's open", third.tenant(&id("one")))
+        .await
+        .unwrap();
+    assert_eq!(live(&held), rows as usize + 10);
 }
