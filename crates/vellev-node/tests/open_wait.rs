@@ -12,7 +12,7 @@ use vellev_core::{
     Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{Freshness, Node, OpeningHeld, Settings};
+use vellev_node::{Freshness, Node, NodeError, OpeningHeld, Settings};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
 use vellev_storage::Mutation;
@@ -23,6 +23,9 @@ struct Store {
     inner: Arc<dyn Blobs>,
     held: tokio::sync::watch::Sender<Option<&'static str>>,
     waiting: AtomicUsize,
+    /// Fail the next get let through, and hold the gets after it again if
+    /// this says which.
+    fails: std::sync::Mutex<Option<Option<&'static str>>>,
 }
 
 #[async_trait]
@@ -35,6 +38,13 @@ impl Blobs for Store {
         if held.borrow().is_some_and(|tenant| key.contains(tenant)) {
             self.waiting.fetch_add(1, Ordering::SeqCst);
             held.wait_for(Option::is_none).await.unwrap();
+            if let Some(again) = self.fails.lock().unwrap().take() {
+                self.held.send_replace(again);
+                return Err(vellev_storage::StorageError::Blob {
+                    key: key.into(),
+                    source: "connection reset".into(),
+                });
+            }
         }
         self.inner.get(key).await
     }
@@ -62,16 +72,22 @@ impl Shared {
                 inner,
                 held: tokio::sync::watch::Sender::default(),
                 waiting: AtomicUsize::new(0),
+                fails: Default::default(),
             }),
         }
     }
 
     fn node(&self) -> Node {
-        let settings = Settings {
+        self.node_with(|_| {})
+    }
+
+    fn node_with(&self, told: impl FnOnce(&mut Settings)) -> Node {
+        let mut settings = Settings {
             warm: None,
             purge_after: Duration::ZERO,
             ..Settings::new(NodeId::generate("node"))
         };
+        told(&mut settings);
         Node::new(
             self.coordinator.clone(),
             self.store.clone(),
@@ -221,6 +237,152 @@ async fn no_copy_is_held_while_a_writer_replays() {
         }
     })
     .await;
+    shared.store.held.send_replace(None);
+    assert!(within("the open", writer).await.unwrap());
+}
+
+/// Until the store has `gets` of them waiting.
+async fn held_at(shared: &Shared, gets: usize) {
+    within("the store was never read", async {
+        while shared.store.waiting.load(Ordering::SeqCst) < gets {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// DW-1214. A writer whose node's copy a read still holds after its bound
+/// replays nothing and leaves the copy; let go, the next open goes through.
+#[tokio::test]
+async fn a_writer_that_cannot_have_the_copy_go_gives_up_and_the_next_opens() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| told.copy_let_go_within = Duration::from_millis(300));
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let held = held.unwrap();
+    let refused = within("the open", node.tenant(&tenant("acme"))).await.err();
+    assert!(
+        matches!(refused, Some(NodeError::CopyHeld { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.opens_given_up_for_a_copy(), 1);
+    assert_eq!(node.opens().writers, 0, "a writer was opened");
+    assert_eq!(node.copies(), 1, "the copy was not put back");
+    drop(held);
+    assert!(within("the next open", opening(&node, "acme"))
+        .await
+        .unwrap());
+    assert_eq!(node.copies(), 0);
+}
+
+/// DW-1214. A copy still being opened as the writer comes to replay is
+/// waited for, and let go once open.
+#[tokio::test]
+async fn a_copy_still_opening_is_waited_for_before_the_replay() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    shared.store.held.send_replace(Some("acme"));
+    let read = reading(&node, "acme");
+    held_at(&shared, 1).await;
+    a_while().await;
+    let gets = shared.store.waiting.load(Ordering::SeqCst);
+    let writer = opening(&node, "acme");
+    a_while().await;
+    assert!(!writer.is_finished());
+    assert_eq!(
+        shared.store.waiting.load(Ordering::SeqCst),
+        gets,
+        "the writer read beside the copy"
+    );
+    shared.store.held.send_replace(None);
+    assert!(within("the read", read).await.unwrap(), "no copy");
+    assert!(within("the open", writer).await.unwrap());
+    assert_eq!(node.copies(), 0);
+}
+
+/// DW-1214. A tenant another node holds is not opened here, and keeps its
+/// copy.
+#[tokio::test]
+async fn a_copy_stays_when_another_node_holds_the_tenant() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let holder = shared.node();
+    holder.tenant(&tenant("acme")).await.unwrap();
+    let node = shared.node();
+    assert!(within("the copy", reading(&node, "acme")).await.unwrap());
+    assert!(!within("the open", opening(&node, "acme")).await.unwrap());
+    assert_eq!(node.copies(), 1);
+}
+
+/// DW-1214. A read waiting while a writer replays is answered from a copy
+/// opened afresh when the replay fails.
+#[tokio::test]
+async fn a_read_waiting_for_a_replay_that_fails_is_answered_from_a_new_copy() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    assert!(within("the copy", reading(&node, "acme")).await.unwrap());
+    shared.store.held.send_replace(Some("acme"));
+    let writer = opening(&node, "acme");
+    held_at(&shared, 1).await;
+    let read = reading(&node, "acme");
+    a_while().await;
+    assert!(!read.is_finished(), "the read did not wait");
+    assert_eq!(node.copies(), 0);
+    *shared.store.fails.lock().unwrap() = Some(None);
+    shared.store.held.send_replace(None);
+    assert!(!within("the open", writer).await.unwrap(), "it opened");
+    assert!(within("the read", read).await.unwrap(), "no new copy");
+    assert_eq!(node.opens().copies, 2);
+}
+
+/// DW-1214. The open a second caller tries after the first failed announces
+/// nothing to wait on: its replay is marked all the same, and a read asking
+/// then waits for it.
+#[tokio::test]
+async fn a_read_waits_for_a_second_caller_s_replay_and_opens_no_copy() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    shared.store.held.send_replace(Some("acme"));
+    let first = opening(&node, "acme");
+    held_at(&shared, 1).await;
+    let second = opening(&node, "acme");
+    a_while().await;
+    let gets = shared.store.waiting.load(Ordering::SeqCst);
+    *shared.store.fails.lock().unwrap() = Some(Some("acme"));
+    shared.store.held.send_replace(None);
+    assert!(!within("the first open", first).await.unwrap(), "it opened");
+    held_at(&shared, gets + 1).await;
+    a_while().await;
+    let read = reading(&node, "acme");
+    a_while().await;
+    assert!(!read.is_finished(), "the read did not wait");
+    assert_eq!(node.copies(), 0, "a copy beside the replay");
+    shared.store.held.send_replace(None);
+    assert!(within("the second open", second).await.unwrap());
+    assert!(!within("the read", read).await.unwrap(), "read from a copy");
+    assert_eq!(node.opens().copies, 0);
+}
+
+/// DW-1214. A read waits for a writer's opening so long and no longer, and
+/// opens no copy as it gives up.
+#[tokio::test]
+async fn a_read_waiting_past_its_bound_is_told_to_ask_again() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| told.writer_waited_for = Duration::from_millis(300));
+    shared.store.held.send_replace(Some("acme"));
+    let writer = opening(&node, "acme");
+    held_at(&shared, 1).await;
+    let read = node.reader(&tenant("acme"), Freshness::Eventual);
+    let refused = within("the read", read).await.err();
+    assert!(
+        matches!(refused, Some(NodeError::Opening { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.copies(), 0);
     shared.store.held.send_replace(None);
     assert!(within("the open", writer).await.unwrap());
 }

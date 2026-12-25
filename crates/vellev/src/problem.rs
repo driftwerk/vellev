@@ -282,6 +282,9 @@ impl From<NodeError> for ApiError {
             NodeError::Purging { wait, .. } => {
                 Self::new(Code::Purging, error.to_string()).after(wait)
             }
+            NodeError::Opening { wait, .. } | NodeError::CopyHeld { wait, .. } => {
+                Self::unavailable(error.to_string()).after(wait)
+            }
             NodeError::Reused { .. } => {
                 Self::refused(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
             }

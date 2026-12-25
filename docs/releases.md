@@ -43,19 +43,30 @@ memory limit: 64 MiB, decoded, on a node of 2 GiB, and 128 MiB on one of
 still to apply, and such an open needs uploads: while the store refuses
 them, writes to the tenant are unavailable until they work again, and
 reads are answered from a read copy, which holds the whole backlog in
-memory (DW-1214). A read that finds no copy loads one; if the tenant's
-open for writes is still under way, it waits for that to end first.
+memory (DW-1214), except while a try at the open is under way: see
+below. Each try lets the copy go and the next read loads it again.
 Nothing is lost. A tenant with less waiting, or past that only by the last
 few logs applied together (up to 16), stores nothing as it opens, and
 opens as before. No size is a clean limit on memory. On 2 GiB nodes
 running the code before this change, with a write as the first request
 after each restart: 62 MiB waiting, no kill seen in 9 restarts (peak up to
 1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988 MiB; 125 MiB, 9 of
-9 up (peak up to 1,536 MiB). A read followed by a write can still get such
-a node killed (DW-1214). A start can also be killed near the final commit
+9 up (peak up to 1,536 MiB). A start can also be killed near the final commit
 and come up on the next one: seen once, at 1,908 MiB, with the cause
 suspected and not measured. One write large enough is never split, and can
 kill the node on every restart.
+
+While a node opens a tenant to write to it, it keeps no copy of that
+tenant for reads, so that the unflushed rows are not in memory twice.
+Reads of the tenant on that node wait for the writer; before, a copy
+opened earlier answered them. A read that has waited 25 s gets `503
+unavailable` with `Retry-After: 15`, which the Rust client waits and
+retries; a caller with no retries, or with a time limit under 25 s, gets
+an error where it used to get an answer. The open first waits for
+requests still using the copy, and for a copy still being loaded: after
+15 s it gives up, having read nothing, and the write gets a 503 to be
+sent again (`vellev_opens_given_up_for_a_copy_total` counts these). A
+text search holds no copy while its text is embedded.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a

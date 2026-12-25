@@ -2,11 +2,12 @@
 //! tenant, and otherwise from a copy that follows what the writer commits.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use tokio::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+use tokio::time::{timeout, timeout_at, Instant};
 
-use tokio::sync::OnceCell;
+use tokio::sync::{watch, OnceCell};
 use vellev_core::{CollectionName, Embedding, TenantId};
 use vellev_embed::Embedders;
 use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogPosition};
@@ -138,16 +139,21 @@ impl Reader {
         partition.wanted(mutations, FORMAT_VERSION)
     }
 
-    /// The vector to search `collection` with for `text`, or `None` if the
-    /// text is blank or the collection's clients supply its vectors. A
-    /// text this read sends to the model is work done for it; one whose
-    /// vector is kept, or is being made for another read, or that a
-    /// model with a fault that stands is not asked for, is not.
+    /// As [`QueryEmbedding::vector`], with the reader held while the text is
+    /// embedded: what it sends is noted on the reader.
     pub async fn query_vector(
         &self,
         collection: &CollectionName,
         text: &str,
     ) -> Result<Option<Vec<f32>>> {
+        let embedded = self.query_embedding(collection)?;
+        embedded.noting(text, &self.worked).await
+    }
+
+    /// What embeds a text to search `collection` with. It holds nothing of
+    /// the reader's data, so that the reader can be let go while the text is
+    /// embedded, which may take as long as the model does (DW-1214).
+    pub fn query_embedding(&self, collection: &CollectionName) -> Result<QueryEmbedding> {
         let embedding = self.read(|state| {
             state
                 .collection(collection)
@@ -158,12 +164,41 @@ impl Reader {
             From::Writer(tenant) => &tenant.embedders,
             From::Follower(followed) => &followed.embedders,
         };
-        let Some(embedder) = embedders.embedder(&embedding)? else {
+        Ok(QueryEmbedding {
+            embedding,
+            embedders: embedders.clone(),
+            worked: AtomicBool::new(self.worked()),
+        })
+    }
+}
+
+/// See [`Reader::query_embedding`].
+#[derive(Debug)]
+pub struct QueryEmbedding {
+    /// The collection's embedding as the reader had it.
+    pub embedding: Embedding,
+    embedders: Arc<Embedders>,
+    /// The reader's [`Reader::worked`], and whether the text was sent.
+    worked: AtomicBool,
+}
+
+impl QueryEmbedding {
+    /// The vector to search with for `text`, or `None` if the text is blank
+    /// or the collection's clients supply its vectors. A text this read
+    /// sends to the model is work done for it; one whose vector is kept, or
+    /// is being made for another read, or that a model with a fault that
+    /// stands is not asked for, is not.
+    pub async fn vector(&self, text: &str) -> Result<Option<Vec<f32>>> {
+        self.noting(text, &self.worked).await
+    }
+
+    async fn noting(&self, text: &str, worked: &AtomicBool) -> Result<Option<Vec<f32>>> {
+        let Some(embedder) = self.embedders.embedder(&self.embedding)? else {
             return Ok(None);
         };
         // Told by the embedder at the moment it sends the text, so that
         // it is known however the asking ends, and whoever stops waiting.
-        Ok(embedder.query_noting(text, &self.worked).await?)
+        Ok(embedder.query_noting(text, worked).await?)
     }
 }
 
@@ -178,6 +213,9 @@ pub struct Followed {
     /// warming and nobody has read it since (see [`Node::warming`]); else
     /// [`NOT_WARMED`]. Such a copy is not counted as used.
     warmed: AtomicUsize,
+    /// See [`Opening::kept`]. The last field, so that it is closed only once
+    /// the copy above is freed.
+    kept: Arc<watch::Sender<()>>,
 }
 
 /// See [`Followed::warmed`].
@@ -224,6 +262,13 @@ impl Followed {
 pub(crate) struct Opening {
     copy: OnceCell<Arc<Followed>>,
     asking: std::sync::atomic::AtomicUsize,
+    /// Shared with the copy opened here, and never sent on: it closes once
+    /// both this and that copy are dropped, which is what a writer waits
+    /// for before it replays (DW-1214).
+    kept: Arc<watch::Sender<()>>,
+    /// The copy opened here, kept by nothing: so that a writer which gives
+    /// up waiting can put it back.
+    made: Arc<OnceLock<Weak<Followed>>>,
 }
 
 impl Opening {
@@ -231,9 +276,96 @@ impl Opening {
     pub(crate) fn get(&self) -> Option<&Arc<Followed>> {
         self.copy.get()
     }
+
+    /// The entry of a copy already open.
+    fn holding(followed: Arc<Followed>) -> Self {
+        Self {
+            kept: followed.kept.clone(),
+            made: Arc::new(OnceLock::from(Arc::downgrade(&followed))),
+            copy: OnceCell::new_with(Some(followed)),
+            asking: Default::default(),
+        }
+    }
 }
 
 pub(crate) type Following = Arc<Opening>;
+
+/// The tenants whose writer on this node is replaying what it opens, or is
+/// waiting for the node's copy to go before it does: no copy of one is
+/// opened or begun (DW-1214).
+#[derive(Debug, Default)]
+pub(crate) struct Replays {
+    /// Which mark each is, and what closes as it goes.
+    marked: Mutex<HashMap<TenantId, (u64, watch::Sender<()>)>>,
+    next: AtomicU64,
+}
+
+impl Replays {
+    fn mark(self: &Arc<Self>, tenant: &TenantId) -> Replaying {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut marked = self.marked.lock().expect("replays lock");
+        marked.insert(tenant.clone(), (id, watch::Sender::new(())));
+        Replaying {
+            replays: self.clone(),
+            tenant: tenant.clone(),
+            id,
+        }
+    }
+
+    pub(crate) fn marked(&self, tenant: &TenantId) -> bool {
+        let marked = self.marked.lock().expect("replays lock");
+        marked.contains_key(tenant)
+    }
+
+    /// What to wait on while `tenant` is marked: it closes as the mark goes.
+    fn waiting(&self, tenant: &TenantId) -> Option<watch::Receiver<()>> {
+        let marked = self.marked.lock().expect("replays lock");
+        marked.get(tenant).map(|(_, gone)| gone.subscribe())
+    }
+}
+
+/// A tenant's mark in [`Replays`], taken off as this is dropped. A later
+/// opening's mark of the same tenant is not this one, and stays.
+#[derive(Debug)]
+pub(crate) struct Replaying {
+    replays: Arc<Replays>,
+    tenant: TenantId,
+    id: u64,
+}
+
+impl Drop for Replaying {
+    fn drop(&mut self) {
+        let mut marked = self.replays.marked.lock().expect("replays lock");
+        if marked
+            .get(&self.tenant)
+            .is_some_and(|(id, _)| *id == self.id)
+        {
+            marked.remove(&self.tenant);
+        }
+    }
+}
+
+/// How long a writer waits for its node's copy to go before it gives up,
+/// unless [`crate::Settings::copy_let_go_within`] says otherwise.
+pub const COPY_LET_GO_WITHIN: Duration = Duration::from_secs(15);
+
+/// How long one try of a read waits for a writer's opening, unless
+/// [`crate::Settings::writer_waited_for`] says otherwise. Under the 30 s the
+/// Rust client gives a try.
+pub const WRITER_WAITED_FOR: Duration = Duration::from_secs(25);
+
+/// The `Retry-After` of a read that waited that long.
+const OPENING_RETRY_AFTER: Duration = Duration::from_secs(15);
+
+/// The `Retry-After` of an open given up for a copy still held.
+const COPY_HELD_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+fn still_opening(tenant: &TenantId) -> NodeError {
+    NodeError::Opening {
+        tenant: tenant.clone(),
+        wait: OPENING_RETRY_AFTER,
+    }
+}
 
 /// Whether a reading the node acted on found the copy unusable, so that it
 /// must be opened afresh from the committed state.
@@ -262,9 +394,59 @@ impl Node {
     async fn reader_found(&self, tenant: &TenantId, fresh: Freshness) -> Result<Reader> {
         self.0.served(tenant)?;
         self.0.admit(tenant, Asked::Query, 1)?;
-        // Whether the coordinator was asked, here or below.
-        let mut asked = false;
-        self.0.writer_opening(tenant).await;
+        self.answering(tenant, fresh).await
+    }
+
+    /// As [`Self::reader`], for a read that let its reader go while its text
+    /// was embedded and takes another: the same query, so not counted
+    /// against the tenant again.
+    pub async fn reader_again(
+        &self,
+        tenant: &TenantId,
+        fresh: Freshness,
+        embedded: &QueryEmbedding,
+    ) -> Result<Reader> {
+        let worked = embedded.worked.load(Ordering::Relaxed);
+        match self.answering(tenant, fresh).await {
+            Ok(reader) => {
+                reader.worked.fetch_or(worked, Ordering::Relaxed);
+                reader.readable().await;
+                Ok(reader)
+            }
+            Err(error) => {
+                if !worked {
+                    self.0.limits.give_back(tenant, Asked::Query, 1);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// [`Self::answered_from`] the writer or a copy, waiting while a writer
+    /// of the tenant opens here, for [`crate::Settings::writer_waited_for`]
+    /// at most in all.
+    async fn answering(&self, tenant: &TenantId, fresh: Freshness) -> Result<Reader> {
+        let by = Instant::now() + self.0.settings.writer_waited_for;
+        let (mut outcome_waited, mut worked) = (false, false);
+        loop {
+            self.0
+                .writer_opening(tenant, by, &mut outcome_waited)
+                .await?;
+            match self.answered_from(tenant, fresh, &mut worked).await {
+                // A writer began to replay since: wait for it.
+                Err(NodeError::Opening { .. }) => continue,
+                answer => return answer,
+            }
+        }
+    }
+
+    /// The reader, `worked` set once anything costly was done for it.
+    async fn answered_from(
+        &self,
+        tenant: &TenantId,
+        fresh: Freshness,
+        worked: &mut bool,
+    ) -> Result<Reader> {
         if let Some(writer) = self.0.held(tenant) {
             writer.touch();
             let partition = writer.work.writer.partition();
@@ -278,7 +460,7 @@ impl Node {
                 // it, may have been written past, and a closed one may
                 // have committed what it never applied.
                 Freshness::Strong => {
-                    asked = true;
+                    *worked = true;
                     let committed = self.committed(tenant).await?;
                     partition.readable().await;
                     let all = !writer.work.writer.is_closed()
@@ -297,11 +479,12 @@ impl Node {
                 }
             };
             if current {
-                return Ok(Reader::new(From::Writer(writer), asked));
+                return Ok(Reader::new(From::Writer(writer), *worked));
             }
         }
         let (followed, opened) = self.copy_of(tenant).await?;
-        let worked = asked || opened;
+        *worked |= opened;
+        let worked = *worked;
         let (incarnation, position) = match fresh {
             Freshness::Eventual => return Ok(Reader::new(From::Follower(followed), worked)),
             Freshness::Strong => {
@@ -386,6 +569,10 @@ impl Node {
             if open.stopped {
                 return Err(NodeError::Stopped);
             }
+            // Under the node's lock, as the writer marks and takes.
+            if self.0.replays.marked(tenant) {
+                return Err(still_opening(tenant));
+            }
             let following = open.followers.entry(tenant.clone()).or_default().clone();
             following.asking.fetch_add(1, Ordering::Relaxed);
             following
@@ -395,7 +582,7 @@ impl Node {
         let followed = tokio::spawn(async move {
             let open = || {
                 opening.store(true, Ordering::Relaxed);
-                inner.following(&id, warmed)
+                inner.following(&id, warmed, &following)
             };
             let opened = following.copy.get_or_try_init(open).await.cloned();
             inner.asked(&id, &following);
@@ -426,6 +613,8 @@ impl Node {
             Ok(_) => Ok((followed, committed)),
             Err(error) if outgrown(&error) => {
                 self.0.forget_follower(tenant, &followed);
+                // Let go first: a writer may be waiting for it.
+                drop(followed);
                 Ok((self.copy_of(tenant).await?.0, committed))
             }
             Err(error) => Err(error.into()),
@@ -435,25 +624,100 @@ impl Node {
 
 impl Inner {
     /// Wait for the writer of `tenant` if it is opening on this node and no
-    /// copy of it is open, so that a read opens no copy beside it (node memory note, M6a): for as
-    /// long as the open takes, which ends within its own bounds, with the
-    /// node's lock not held. It never opens a writer, so takes no lease.
-    async fn writer_opening(&self, tenant: &TenantId) {
-        let waiting = {
-            let open = self.opened();
-            // With a copy open already, waiting would save nothing.
-            let copy = open.followers.get(tenant).and_then(|copy| copy.get());
-            open.tenants
-                .get(tenant)
-                .filter(|_| copy.is_none())
-                .and_then(|opening| opening.waiting())
+    /// copy of it is open, so that a read opens no copy beside it (node
+    /// memory note, M6a, and DW-1214): until `by`, with the node's lock not
+    /// held. The outcome of one opening is waited for once, which
+    /// `outcome_waited` remembers, so that opens failing one after another
+    /// do not keep a read from a copy; a replay is waited for every time. It
+    /// never opens a writer, so takes no lease.
+    async fn writer_opening(
+        &self,
+        tenant: &TenantId,
+        by: Instant,
+        outcome_waited: &mut bool,
+    ) -> Result<()> {
+        let mut waited = false;
+        loop {
+            let (opening, replaying) = {
+                let open = self.opened();
+                // With a copy open already, waiting would save nothing.
+                let copy = open.followers.get(tenant).and_then(|copy| copy.get());
+                let opening = open
+                    .tenants
+                    .get(tenant)
+                    .filter(|_| copy.is_none() && !*outcome_waited)
+                    .and_then(|opening| opening.waiting());
+                (opening, self.replays.waiting(tenant))
+            };
+            if let Some(mut outcome) = opening {
+                *outcome_waited = true;
+                let ended = outcome.wait_for(|outcome| *outcome != Outcome::Opening);
+                let ended = timeout_at(by, ended).await.map(drop);
+                ended.map_err(|_| still_opening(tenant))?;
+            } else if let Some(mut mark) = replaying {
+                let ended = timeout_at(by, mark.changed()).await.map(drop);
+                ended.map_err(|_| still_opening(tenant))?;
+            } else {
+                break;
+            }
+            waited = true;
+        }
+        if waited {
+            let failed = self.held(tenant).is_none();
+            self.reads_waited[usize::from(failed)].fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Mark `tenant` as about to be replayed, and let go of the node's copy
+    /// of it, waiting until nothing holds the copy and no opening of one goes
+    /// on: beside the replay, its unflushed rows would be in memory twice
+    /// (DW-1214). Given up after [`crate::Settings::copy_let_go_within`],
+    /// with the copy put back.
+    pub(crate) async fn let_copy_go(&self, tenant: &TenantId) -> Result<Replaying> {
+        let (mark, following) = {
+            let mut open = self.opened();
+            (self.replays.mark(tenant), open.followers.remove(tenant))
         };
-        let Some(mut outcome) = waiting else {
-            return;
+        let Some(following) = following else {
+            return Ok(mark);
         };
-        let ended = outcome.wait_for(|outcome| *outcome != Outcome::Opening);
-        let opened = ended.await.is_ok_and(|ended| *ended == Outcome::Opened);
-        self.reads_waited[usize::from(!opened)].fetch_add(1, Ordering::Relaxed);
+        let mut gone = following.kept.subscribe();
+        let (opening, made) = (Arc::downgrade(&following), following.made.clone());
+        drop(following);
+        let began = Instant::now();
+        let within = self.settings.copy_let_go_within;
+        // Nothing is sent: this ends as the last holder is dropped.
+        if timeout(within, gone.changed()).await.is_ok() {
+            return Ok(mark);
+        }
+        let still_loading = {
+            let mut open = self.opened();
+            let back = opening
+                .upgrade()
+                .filter(|back| back.get().is_some() || back.asking.load(Ordering::Relaxed) > 0)
+                .or_else(|| Some(Arc::new(Opening::holding(made.get()?.upgrade()?))));
+            let still_loading = back.as_ref().is_some_and(|back| back.get().is_none());
+            if let Some(back) = back {
+                open.followers.entry(tenant.clone()).or_insert(back);
+            }
+            still_loading
+        };
+        self.opens_given_up.fetch_add(1, Ordering::Relaxed);
+        let held_by = match still_loading {
+            true => "a copy still being opened",
+            false => "a request holding the copy",
+        };
+        tracing::warn!(
+            %tenant,
+            waited = ?began.elapsed(),
+            held_by,
+            "gave up opening the tenant: its copy did not go"
+        );
+        Err(NodeError::CopyHeld {
+            tenant: tenant.clone(),
+            wait: COPY_HELD_RETRY_AFTER,
+        })
     }
 
     /// The writer, if this node holds the tenant now.
@@ -467,7 +731,13 @@ impl Inner {
         self: &Arc<Self>,
         tenant: &TenantId,
         warmed: Option<usize>,
+        opening: &Opening,
     ) -> Result<Arc<Followed>> {
+        // An opening that failed is tried again by the next caller, from
+        // an entry a writer may have taken out since.
+        if self.replays.marked(tenant) {
+            return Err(still_opening(tenant));
+        }
         let committed = self
             .coordinator
             .committed(&key(tenant))
@@ -491,7 +761,10 @@ impl Inner {
             embedders: self.embedders.clone(),
             used: Mutex::new(Instant::now()),
             warmed: AtomicUsize::new(warmed.unwrap_or(NOT_WARMED)),
+            kept: opening.kept.clone(),
         });
+        // Set once: only one opening of an entry goes through.
+        let _ = opening.made.set(Arc::downgrade(&followed));
         self.bound_followers();
         self.polling(tenant.clone(), Arc::downgrade(&followed));
         Ok(followed)
@@ -509,6 +782,10 @@ impl Inner {
                     return;
                 };
                 if !inner.follows(&tenant, &copy) {
+                    // A writer that took it out may put it back.
+                    if inner.replays.marked(&tenant) {
+                        continue;
+                    }
                     return;
                 }
                 if copy.idle() > idle {
@@ -593,3 +870,45 @@ impl Inner {
 }
 
 pub(crate) type Followers = HashMap<TenantId, Following>;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vellev_core::{NodeId, TenantId};
+    use vellev_embed::{Embedders, Settings as EmbedSettings};
+    use vellev_storage::blobs::ObjectBlobs;
+    use vellev_storage::coordinator::MemoryCoordinator;
+
+    use crate::{Node, NodeError, Settings};
+
+    /// DW-1214. A read already past its wait for the writer when the tenant
+    /// is marked opens no copy.
+    #[tokio::test]
+    async fn no_copy_is_opened_of_a_tenant_marked_as_replaying() {
+        let store = object_store::memory::InMemory::new();
+        let settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let node = Node::new(
+            Arc::new(MemoryCoordinator::default()),
+            Arc::new(ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        );
+        let tenant = TenantId::new("acme").unwrap();
+        node.create_tenant(&tenant).await.unwrap();
+
+        let mark = node.0.replays.mark(&tenant);
+        let refused = node.copy_of(&tenant).await;
+        assert!(
+            matches!(refused, Err(NodeError::Opening { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(node.copies(), 0);
+        drop(mark);
+        node.copy_of(&tenant).await.unwrap();
+        assert_eq!(node.copies(), 1);
+    }
+}

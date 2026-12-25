@@ -59,7 +59,9 @@ pub use hard_line::{AnonBytes, HardLine};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
 pub use mark::{End, Marked, MARKED_EVERY};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
-pub use reading::{Freshness, Reader, Sighting};
+pub use reading::{
+    Freshness, QueryEmbedding, Reader, Sighting, COPY_LET_GO_WITHIN, WRITER_WAITED_FOR,
+};
 
 /// The node-to-node protocol this release speaks: what a request one node
 /// sends on to another may hold. A release that lets requests hold
@@ -374,6 +376,13 @@ pub struct Settings {
     /// The line on the process's measured memory past which merges are
     /// stopped, if there is one.
     pub hard_line: Option<HardLine>,
+    /// How long a writer's opening waits for the node's copy of the tenant
+    /// to go before it is given up: [`COPY_LET_GO_WITHIN`] unless told
+    /// otherwise.
+    pub copy_let_go_within: Duration,
+    /// How long one try of a read waits for a writer's opening:
+    /// [`WRITER_WAITED_FOR`] unless told otherwise.
+    pub writer_waited_for: Duration,
 }
 
 /// The threads a node builds its merges on.
@@ -513,6 +522,8 @@ impl Settings {
             release_within: RELEASE_WITHIN,
             releases_at_once: RELEASES_AT_ONCE,
             hard_line: None,
+            copy_let_go_within: COPY_LET_GO_WITHIN,
+            writer_waited_for: WRITER_WAITED_FOR,
         }
     }
 
@@ -745,6 +756,17 @@ pub enum NodeError {
     },
     #[error("this node's hold on tenant {0} was lost; ask again")]
     Lost(TenantId),
+    /// A read waited [`Settings::writer_waited_for`] for the tenant's writer
+    /// to open here. Nothing was done.
+    #[error("tenant {tenant} is opening to be written on this node; try again in {wait:?}")]
+    Opening { tenant: TenantId, wait: Duration },
+    /// A writer's opening waited [`Settings::copy_let_go_within`] for the
+    /// node's copy of the tenant to go, and replayed nothing.
+    #[error(
+        "tenant {tenant} was not opened to be written: a copy of it on this node was still \
+         in use; try again in {wait:?}"
+    )]
+    CopyHeld { tenant: TenantId, wait: Duration },
     /// A merge asked for was stopped before it was made, as at the
     /// memory line, with the tenant still held: nothing was merged by it.
     #[error("a merge of tenant {0} was stopped before it was made; ask again")]
@@ -2756,6 +2778,10 @@ struct Inner {
     copies_opened: AtomicU64,
     /// Reads that waited for a writer's opening, by whether it opened.
     reads_waited: [AtomicU64; 2],
+    /// The tenants no copy is opened of, as their writer replays.
+    replays: Arc<reading::Replays>,
+    /// Openings given up as the node's copy of the tenant did not go.
+    opens_given_up: AtomicU64,
     /// See [`Node::hold_openings`].
     openings_held: watch::Sender<OpeningHeld>,
     limits: Arc<Limits>,
@@ -3214,6 +3240,8 @@ impl Node {
             writers_opened: AtomicU64::new(0),
             copies_opened: AtomicU64::new(0),
             reads_waited: Default::default(),
+            replays: Arc::default(),
+            opens_given_up: AtomicU64::new(0),
             openings_held: watch::Sender::default(),
             dropped: Mutex::default(),
             cluster_format: AtomicU16::new(0),
@@ -3692,6 +3720,12 @@ impl Node {
         )
     }
 
+    /// Openings of a writer given up since the node started, as its copy of
+    /// the tenant was still in use after [`Settings::copy_let_go_within`].
+    pub fn opens_given_up_for_a_copy(&self) -> u64 {
+        self.0.opens_given_up.load(Ordering::Relaxed)
+    }
+
     /// How many tenants this node has opened since it started: as their
     /// writer, and as copies to read from.
     pub fn opens(&self) -> Opens {
@@ -3857,7 +3891,8 @@ impl Node {
                 return Err(NodeError::Restoring(tenant.clone()));
             }
         }
-        let opened = self.0.opening(tenant, true).await;
+        // Opening a lost tenant replays nothing, and marks nothing.
+        let opened = self.0.opening(tenant, true, &mut None).await;
         if opened.is_err() {
             self.0.opened().lost.remove(tenant);
         }
@@ -3968,10 +4003,17 @@ impl Node {
             let held = held_by_test.wait_for(|held| *held != OpeningHeld::Waiting);
             let dies = held.await.is_ok_and(|held| *held == OpeningHeld::Dies);
             assert!(!dies, "an opening's task ends, as a test asks");
-            let opened = shared.get_or_try_init(|| inner.opening(&id, false)).await;
+            // The mark the opening makes is kept until the writer is set,
+            // so that no read finds neither.
+            let mut replaying = None;
+            let mark = &mut replaying;
+            let opened = shared
+                .get_or_try_init(move || inner.opening(&id, false, mark))
+                .await;
             if opened.is_ok() {
                 inner.opened().followers.remove(&id);
             }
+            drop(replaying);
             if let Some(tell) = tell {
                 tell.send_replace(match opened {
                     Ok(_) => Outcome::Opened,
@@ -4671,7 +4713,16 @@ impl Inner {
     /// whose files are lost and which only a restore from another store
     /// may be made of: it runs no flush or merge and is never kept among
     /// the tenants the node serves.
-    async fn opening(&self, tenant: &TenantId, lost: bool) -> Result<Arc<Tenant>> {
+    ///
+    /// The node's copy of the tenant is let go before anything is replayed,
+    /// and `replaying` is left holding the mark that keeps another from being
+    /// opened, for the caller to drop once it has set the writer.
+    async fn opening(
+        &self,
+        tenant: &TenantId,
+        lost: bool,
+        replaying: &mut Option<reading::Replaying>,
+    ) -> Result<Arc<Tenant>> {
         let Settings {
             node,
             lease,
@@ -4717,6 +4768,16 @@ impl Inner {
         });
         let deadline = Arc::new(Mutex::new(lease.deadline()));
         self.renewing(lease.clone(), hold.clone(), &deadline);
+        // Only with the lease: a tenant another node holds keeps its copy.
+        if !lost {
+            match self.let_copy_go(tenant).await {
+                Ok(mark) => *replaying = Some(mark),
+                Err(error) => {
+                    self.release(&lease, !hold.lease_was_lost()).await;
+                    return Err(error);
+                }
+            }
+        }
         // What every writer of this node is set up with.
         let set = |writer: Writer| {
             let documents = Arc::new(Documents(self.embedders.clone()));

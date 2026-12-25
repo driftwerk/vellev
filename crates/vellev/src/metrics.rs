@@ -1207,6 +1207,13 @@ impl Collector for Counted {
         for (outcome, count) in [("opened", opened), ("failed", failed)] {
             ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
         }
+        let counter = ConstCounter::new(node.opens_given_up_for_a_copy());
+        counter.encode(encoder.encode_descriptor(
+            "opens_given_up_for_a_copy",
+            "Writers not opened as the node's copy of the tenant was still in use",
+            None,
+            counter.metric_type(),
+        )?)?;
         let merges = node.merges();
         let counter = ConstCounter::new(node.sweeps());
         counter.encode(encoder.encode_descriptor(
