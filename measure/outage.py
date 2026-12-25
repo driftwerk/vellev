@@ -213,7 +213,7 @@ def fill():
     then, at its own memory and with no segment able to be stored, writes until
     it refuses them; then the node is killed."""
     next_at, refused, taken = 100_000, 0, 0
-    def write():
+    def write(count=count):
         nonlocal next_at, taken
         status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(next_at, count, pool))
         if status == 200:
@@ -240,8 +240,11 @@ def fill():
     remake(NODE_MEMORY)
     up()
     before = taken
+    # TAIL_BODY_MIB: the writes left waiting are smaller, and so there are many.
+    tail = os.environ.get("TAIL_BODY_MIB")
+    left = max(100, count * int(tail) // BODY_MIB) if tail else count
     while refused < 10 and "running=false" not in state():
-        status, said = write()
+        status, said = write(left)
         if status == 200:
             refused = 0
         else:

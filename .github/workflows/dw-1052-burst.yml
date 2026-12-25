@@ -16,7 +16,7 @@ jobs:
         include:
           - {name: main, ref: e9b2cfdf}
           - {name: listed, ref: 14261a6d}
-          - {name: product, ref: 69fb3ca5b796c49db46d5833864cf0ada8599d30}
+          - {name: product, ref: b40e5c03f221c7a59b6fed3643a6f072d1ede230}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -74,6 +74,9 @@ jobs:
       max-parallel: 2
       matrix:
         include:
+          - {node: 2, body: 15, kind: made, run: 9, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P, tail: "1"}
+          - {node: 2, body: 15, kind: made, run: 10, restarts: 0, unstick: "", fill: 15, decay: kept, copies: P, tail: "1"}
+          - {node: 2, body: 15, kind: made, run: 11, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P, tail: "1"}
           - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P}
           - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 15, decay: kept, copies: P}
           - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P}
@@ -118,6 +121,7 @@ jobs:
           COPIES: ${{ matrix.copies }}
           PRODUCT: vellev:product
           FILL: ${{ matrix.fill }}
+          TAIL_BODY_MIB: ${{ matrix.tail }}
           LIMIT: "2700"
       - uses: actions/upload-artifact@v4
         if: always()
