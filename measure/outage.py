@@ -448,9 +448,8 @@ def copies(order):
     looping = restarts(3, "BEFORE", more=True)
     print(f"LOOPING {looping} of 3 starts killed at {NODE_GB}g", flush=True)
     if looping != 3:
-        print("NOT LOOPING: no arm was run", flush=True)
-        return
-    database = os.environ["db"]
+        sys.exit("NOT LOOPING: no arm was run")
+    database, failed = os.environ["db"], []
     def sql(said):
         subprocess.run(["docker", "exec", "pg", "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "postgres", "-c", said],
                        check=True, capture_output=True)
@@ -471,8 +470,8 @@ def copies(order):
         acked[names[0]][:] = at_copy
         next_first = at_next
         setting = "dirty_decay_ms:0,muzzy_decay_ms:0" if arm == "A" else ""
-        if arm == "C":
-            inside("touch /data/lots")
+        # P is the fix as built into PRODUCT, nothing set; the others are IMAGE.
+        os.environ["image"] = os.environ["PRODUCT"] if arm == "P" else IMAGE
         remake(int(NODE_GB), malloc=setting)
         before, kills, came = checkpoints(), 0, False
         print(f"ARM {arm}: setting {setting or 'none'}, rows accepted before {sum(c for _, c in at_copy)}, "
@@ -505,6 +504,12 @@ def copies(order):
             time.sleep(15)
             lost, how = counted(), "8 GiB of memory"
         print(f"ARM {arm}: rows accepted {sum(c for _, c in acked[names[0]])}, missing {lost}, counted on {how}; {state()}", flush=True)
+        if arm == "P" and (kills or not came or saved < 1):
+            failed.append(f"the fix was killed {kills} times, came up {came}, saved {saved} checkpoints")
+        if lost:
+            failed.append(f"arm {arm}: {lost} rows missing")
+    if failed:
+        sys.exit("FAILED: " + "; ".join(failed))
 
 if died.is_set() and os.environ.get("COPIES"):
     time.sleep(35)
