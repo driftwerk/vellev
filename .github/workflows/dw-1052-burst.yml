@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - {name: main, ref: e9b2cfdf}
-          - {name: product, ref: 0ee38698}
+          - {name: product, ref: 9d94a3da}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,8 +42,9 @@ jobs:
       matrix:
         include:
           - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 15, decay: kept, copies: BP}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PB}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 15, decay: kept, copies: BP}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PB}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PB}
+          - {node: 2, body: 15, kind: made, run: 4, restarts: 0, unstick: "", fill: 16, decay: kept, copies: BP}
     steps:
       - name: Room for the node and its neighbours
         run: |
