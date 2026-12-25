@@ -226,6 +226,8 @@ at once. None of that was measured.
   second caller's retried open does not let a copy open beside its replay.
 * The copy stays when another node holds the lease.
 * A copy still opening when the writer starts.
+* A read already past `writer_opening` when the mark is set opens no second
+  copy.
 * A read that waits past its bound gets the 503 and opens no copy.
 
 In the API's tests: a text search whose embedding is held open does not hold up
