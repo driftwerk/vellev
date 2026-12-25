@@ -784,6 +784,57 @@ async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
     }
 }
 
+/// DW-1190: a read copy kept open on a third node through a restore of the
+/// coordinator's database. The copy is ahead of what is committed now, in
+/// the same generation, as another node writes on from the restored
+/// database. A strong read on it must not answer from the history that was
+/// taken back. This is the case in which the fault was read in the code,
+/// `advance_reusing` taking a committed state behind the copy as out of
+/// date: it is expected to fail until that is fixed.
+#[tokio::test]
+async fn a_strong_read_on_a_copy_ahead_of_a_restored_database_is_not_answered_from_it() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let store = Store::new();
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator, store.clone(), |_| {});
+    sound(&[&node]).await;
+    made(&node, "acme").await;
+    node.shutdown().await;
+    pool.close().await;
+    database.back_up().await;
+
+    // What is written after the backup, and a third node that reads it.
+    let (coordinator, _pool) = database.coordinator().await;
+    let a = node_over(coordinator, store.clone(), |_| {});
+    let open = a.tenant(&id("acme")).await.unwrap();
+    open.write(vec![note(2)]).await.unwrap();
+    open.write(vec![note(5)]).await.unwrap();
+    let (coordinator, _pool) = database.coordinator().await;
+    let third = node_over(coordinator, store.clone(), |_| {});
+    let before = third.reader(&id("acme"), Freshness::Strong).await.unwrap();
+    assert_eq!(before.read(count), 3);
+    let ahead = before.read(State::position);
+    assert_eq!(third.copies(), 1);
+    drop(before);
+
+    database.restore().await;
+
+    // Another node takes the tenant up from the restored database and
+    // writes on, to a position below the third node's copy.
+    let (coordinator, _pool) = database.coordinator().await;
+    let b = node_over(coordinator.clone(), store, |_| {});
+    let other = b.tenant(&id("acme")).await.unwrap();
+    other.write(vec![note(3), note(4), note(6)]).await.unwrap();
+    let committed = coordinator.committed(&key("acme")).await.unwrap().unwrap();
+    assert_eq!(committed.generation, open.writer().lease().generation);
+    assert!(committed.log_position < ahead);
+
+    let read = third.reader(&id("acme"), Freshness::Strong).await.unwrap();
+    assert_eq!(read.read(count), 4, "the old history was served");
+}
+
 /// A restore to a point after the last round is not noticed: the limit.
 #[tokio::test]
 async fn a_database_restored_to_after_the_last_round_passes() {
