@@ -1,0 +1,12 @@
+name: DW-1052 the lows
+on:
+  push:
+    branches: [dw-1052-lows]
+jobs:
+  lows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo clippy -p vellev-storage --all-targets -- -D warnings
+      - run: cargo test -p vellev-storage --no-fail-fast
