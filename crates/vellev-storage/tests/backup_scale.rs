@@ -372,6 +372,7 @@ async fn later_passes(
                 most = most.max(calls.gets);
             }
         }
+        println!("{name}: a node remembers {} bytes", caches[0].bytes());
     }
     assert!(most <= 6, "a later pass read {most} records");
 }
