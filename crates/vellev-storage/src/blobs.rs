@@ -1836,7 +1836,10 @@ impl Blobs for ObjectBlobs {
     async fn size(&self, key: &str) -> Result<Option<u64>> {
         let path = ObjectPath::from(key);
         let within = self.transfers.request_within;
-        let head = bounded(StoreOp::Get, key, within, self.store.head(&path)).await?;
+        let head = crate::account::unaccounted(|| {
+            bounded(StoreOp::Head, key, within, self.store.head(&path))
+        })
+        .await?;
         Ok(Some(head.size))
     }
 

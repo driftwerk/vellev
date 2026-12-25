@@ -300,9 +300,61 @@ const FETCHED_AT_ONCE: usize = 16;
 /// How many commits back from the head a load first fetches together,
 /// doubled each time the walk back reaches past what it fetched.
 const FETCHED_FIRST: u64 = 64;
+/// How many logs' sizes are asked at once.
+const SIZES_ASKED_AT_ONCE: usize = 64;
 /// The most logs an open in lots fetches ahead of the one it applies, however
 /// few bytes they are.
 const REPLAY_FETCHED_AHEAD: usize = 64;
+
+/// The bytes the logs `keys` are stored as, if each one's are known.
+fn stored_as(keys: &[String], sizes: &HashMap<String, usize>) -> Option<usize> {
+    keys.iter().map(|key| sizes.get(key).copied()).sum()
+}
+
+/// The next size asked for, kept if the store could say it.
+async fn hear(
+    answers: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Option<u64>)>,
+    sizes: &mut HashMap<String, usize>,
+) {
+    if let Some((key, Some(size))) = answers.recv().await {
+        sizes.insert(key, usize::try_from(size).unwrap_or(usize::MAX));
+    }
+}
+
+/// Work on a task of its own, booked as its maker books, and given up if this
+/// is let go before it ends.
+struct Spawned<T>(tokio::task::JoinHandle<T>);
+
+impl<T: Send + 'static> Spawned<T> {
+    fn new(work: impl std::future::Future<Output = T> + Send + 'static) -> Self {
+        Self(match account::current() {
+            Some(account) => tokio::spawn(account.of(work)),
+            None => tokio::spawn(work),
+        })
+    }
+}
+
+impl<T> std::future::Future for Spawned<T> {
+    type Output = T;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<T> {
+        std::pin::Pin::new(&mut self.0)
+            .poll(context)
+            .map(|ended| match ended {
+                Ok(output) => output,
+                Err(stopped) => std::panic::resume_unwind(stopped.into_panic()),
+            })
+    }
+}
+
+impl<T> Drop for Spawned<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// What is known of how much an open has to replay.
 #[derive(Default)]
@@ -324,8 +376,7 @@ impl Reckoned {
     }
 }
 
-/// What a walk back from the head may hold of the logs it passes, in the
-/// bytes they are stored as: past it, what a log changes is not kept, and
+/// What a walk back from the head may hold of the logs it passes: past it, what a log changes is not kept, and
 /// the log is read again as it is applied.
 struct Lean {
     limit: usize,
@@ -334,6 +385,9 @@ struct Lean {
     stripped: std::sync::Mutex<HashSet<String>>,
     /// How many bytes each log read is stored as.
     sizes: std::sync::Mutex<HashMap<String, usize>>,
+    /// The logs whose decoded size is counted: a head is trimmed again as
+    /// the walk reaches it.
+    weighed: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Lean {
@@ -343,6 +397,7 @@ impl Lean {
             spent: AtomicUsize::new(0),
             stripped: Default::default(),
             sizes: Default::default(),
+            weighed: Default::default(),
         }
     }
 
@@ -371,8 +426,26 @@ impl Lean {
         tokio::sync::Semaphore::new(self.share(None) as usize)
     }
 
-    /// Take what `head` changes out of it, if past the limit.
+    /// Take what `head` changes out of it, if past the limit. A log counts
+    /// for the more of what it is stored as and what its rows take decoded.
     fn trim(&self, key: &str, head: &mut Head) {
+        let first = |key: &str| {
+            let mut weighed = self.weighed.lock().expect("weighed lock");
+            weighed.insert(key.to_string())
+        };
+        if let (Head::Log(log), true) = (&*head, first(key)) {
+            let decoded: usize = log
+                .ops
+                .iter()
+                .map(|op| match op {
+                    Op::Upsert { object, .. } => state::object_bytes(object),
+                    _ => 0,
+                })
+                .sum();
+            let stored = self.sizes.lock().expect("sizes lock").get(key).copied();
+            let past = decoded.saturating_sub(stored.unwrap_or(0));
+            self.spent.fetch_add(past, Ordering::Relaxed);
+        }
         if let (true, Head::Log(log)) = (self.over(), head) {
             log.ops = Vec::new();
             log.answered = Vec::new();
@@ -479,13 +552,23 @@ impl Ahead {
         let (lean, one) = (&self.lean, &tokio::sync::Mutex::new(()));
         let budget = lean.as_ref().map(|lean| lean.budget());
         let budget = &budget;
+        // One file by itself is fetched beside nothing, whatever its size.
+        let several = keys.len() > 1;
         let fetched = futures::stream::iter(keys)
             .map(|key| async move {
+                let size = match lean {
+                    Some(_) if several => partition.size_of(&key).await,
+                    _ => None,
+                };
+                (key, size)
+            })
+            // Asked ahead of the reads, so that neither waits for the other.
+            .buffered(SIZES_ASKED_AT_ONCE)
+            .map(|(key, size)| async move {
                 // Held until the bytes fetched are let go. One whose size
                 // cannot be asked is fetched alone.
                 let _room = match (lean, budget) {
                     (Some(lean), Some(budget)) => {
-                        let size = partition.size_of(&key).await;
                         let taken = budget.acquire_many(lean.share(size)).await;
                         Some(taken.expect("the budget is never closed"))
                     }
@@ -2351,27 +2434,29 @@ impl Writer {
         // to fill the part alone.
         let ahead = lot_bytes / 4;
         let mut sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
+        // The sizes of those a checkpoint replays are asked on a task of
+        // their own, in the order they are read, while the reads go on.
         let listed: Vec<String> = logs[..checkpointed]
             .iter()
             .map(|(key, _)| key.clone())
             .collect();
-        let asked: Vec<(String, Option<u64>)> = futures::stream::iter(listed)
-            .map(|key| async move {
-                // One that cannot be asked after is read alone, and says
-                // there what is wrong with it.
-                let size = partition.size_of(&key).await;
-                (key, size)
-            })
-            .buffer_unordered(REPLAY_FETCHED_AHEAD)
-            .collect()
-            .await;
-        for (key, size) in asked {
-            if let Some(size) = size {
-                sizes.insert(key, usize::try_from(size).unwrap_or(usize::MAX));
+        let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let asked = self.partition.clone();
+        let _asking = Spawned::new(async move {
+            let mut sizes = futures::stream::iter(listed)
+                .map(|key| {
+                    let asked = asked.clone();
+                    async move { (asked.size_of(&key).await, key) }
+                })
+                .buffered(SIZES_ASKED_AT_ONCE);
+            while let Some((size, key)) = sizes.next().await {
+                if answer.send((key, size)).is_err() {
+                    break;
+                }
             }
-        }
-        // The bytes all the logs are stored as, if each one's are known.
-        reckoned.stored = logs.iter().map(|(key, _)| sizes.get(key).copied()).sum();
+        });
+        let (mut heard, mut taken) = (0, 0);
+        let keys: Vec<String> = logs.iter().map(|(key, _)| key.clone()).collect();
         // What the lots built held, and the bytes of the logs applied.
         let (mut lotted, mut read) = (0, 0usize);
         let mut rest = logs.into_iter().peekable();
@@ -2384,6 +2469,10 @@ impl Writer {
         let (mut lots, mut built) = (self.staging(), false);
         loop {
             while let Some((key, held)) = rest.peek() {
+                if taken < checkpointed && heard == taken {
+                    hear(&mut answers, &mut sizes).await;
+                    heard += 1;
+                }
                 let cost = match held {
                     Some(_) => 0,
                     None => sizes.get(key).copied().unwrap_or(ahead + 1),
@@ -2396,22 +2485,30 @@ impl Writer {
                 let Some((key, held)) = rest.next() else {
                     break;
                 };
+                taken += 1;
                 queued += cost;
                 costs.push_back(cost);
-                fetching.push_back(async move {
+                // On a task of its own, so that it goes on while a lot is
+                // built and stored.
+                let from = partition.clone();
+                fetching.push_back(Spawned::new(async move {
                     let bytes = match held {
                         Some(_) => None,
-                        None => Some(partition.fetch(&key).await?),
+                        None => Some(from.fetch(&key).await?),
                     };
                     Ok::<_, StorageError>((key, held, bytes))
-                });
+                }));
             }
             let Some(next) = fetching.next().await else {
                 break;
             };
             queued -= costs.pop_front().unwrap_or(0);
             let (key, held, stored) = next?;
-            let length = stored.as_ref().map_or(0, Bytes::len);
+            // One the walk kept counts what it is stored as too.
+            let length = match &stored {
+                Some(bytes) => bytes.len(),
+                None => sizes.get(&key).copied().unwrap_or(0),
+            };
             let (key, log) = match (held, stored) {
                 (Some(log), _) => (key, log),
                 (None, Some(stored)) => {
@@ -2429,7 +2526,7 @@ impl Writer {
                 let head = log.prev.clone();
                 partition.changing(|now| now.rewound(after, head));
             }
-            read = read.saturating_add(sizes.get(&key).copied().unwrap_or(0));
+            read = read.saturating_add(length);
             run.push((key, log));
             bytes += length;
             applied += 1;
@@ -2457,10 +2554,22 @@ impl Writer {
             // The last of the logs are left for the flush that commits.
             if applied < total && unflushed >= lot_bytes {
                 lotted += unflushed;
-                built |= self.lot(committed.log_position, &mut lots).await?;
+                match self.lot(committed.log_position, &mut lots).await {
+                    Ok(lot) => built |= lot,
+                    Err(error) => {
+                        while heard < checkpointed {
+                            hear(&mut answers, &mut sizes).await;
+                            heard += 1;
+                        }
+                        reckoned.stored = stored_as(&keys, &sizes);
+                        return Err(error);
+                    }
+                }
             }
         }
         drop(fetching);
+        // Every size has been heard by now.
+        reckoned.stored = stored_as(&keys, &sizes);
         partition.with_epoch(committed.epoch);
         partition.replayed_together(together);
         if !built {
