@@ -511,10 +511,11 @@ mod tests {
         tracing::subscriber::with_default(
             tracing_subscriber::registry().with(other.clone()),
             || {
-                let _ = ApiError::from(StorageError::Corrupt {
-                    key: "k".into(),
-                    reason: "r".into(),
-                });
+                // Answered as a conflict too, by the same arm, and not this
+                // refusal.
+                let _ = ApiError::from(StorageError::CollectionExists(
+                    CollectionName::new("notes").unwrap(),
+                ));
             },
         );
         assert!(other

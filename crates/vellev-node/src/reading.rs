@@ -398,15 +398,18 @@ impl Node {
             following
         };
         let opened = Arc::new(AtomicBool::new(false));
+        // Made here, with the count it undoes, and moved into the task: one
+        // that is dropped before it runs still stops asking.
+        let _asking = Asking {
+            node: self.0.clone(),
+            tenant: tenant.clone(),
+            following: following.clone(),
+        };
         let (inner, id, opening) = (self.0.clone(), tenant.clone(), opened.clone());
         let followed = tokio::spawn(async move {
             // However the opening ends, a panic in it too, this read stops
             // asking and an opening that failed is let go of.
-            let _asking = Asking {
-                node: inner.clone(),
-                tenant: id.clone(),
-                following: following.clone(),
-            };
+            let _asking = _asking;
             let open = || {
                 opening.store(true, Ordering::Relaxed);
                 inner.following(&id, warmed)
