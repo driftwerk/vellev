@@ -17,6 +17,7 @@ jobs:
       - name: The tests this change touches
         run: |
           failed=0
+          cargo test --locked -p vellev-node --test node --test open_wait --no-fail-fast || failed=1
           cargo test --workspace --locked --no-fail-fast || failed=1
           cargo test --locked -p vellev-node --test unflushed reads_are_answered_while -- --nocapture || failed=1
           exit $failed
