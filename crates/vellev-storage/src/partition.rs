@@ -386,10 +386,6 @@ impl Ahead {
             return Some(head);
         }
         let commits = partition.commits.as_ref()?;
-        // Holding all it may: each head from here is fetched alone.
-        if self.lean.as_ref().is_some_and(|lean| lean.over()) {
-            return None;
-        }
         // Asked for already as far down as this: the coordinator named
         // none of them by this key.
         if expected.0 >= self.from || expected <= position {
@@ -440,35 +436,37 @@ impl Ahead {
             .map(|point| point.head.0)
             .filter(|key| !self.fetched.contains_key(key))
             .collect();
-        let lean = &self.lean;
+        let (lean, one) = (&self.lean, &tokio::sync::Mutex::new(()));
         let fetched = futures::stream::iter(keys)
             .map(|key| async move {
-                // Past what may be held, what is not yet fetched or decoded
-                // is left to be fetched alone.
-                if lean.as_ref().is_some_and(|lean| lean.over()) {
-                    return None;
-                }
                 let head = match partition.fetch(&key).await {
                     Ok(bytes) => {
                         if let Some(lean) = lean {
                             lean.read(bytes.len());
-                            if lean.over() {
-                                return None;
-                            }
                         }
+                        // Past what may be held, decoded one at a time, and
+                        // each stripped before the next is decoded.
+                        let _one = match lean {
+                            Some(lean) if lean.over() => Some(one.lock().await),
+                            _ => None,
+                        };
                         let decoding = key.clone();
+                        let lean = lean.clone();
                         tokio::task::spawn_blocking(account::carried(move || {
-                            decode_head(&decoding, &bytes)
+                            let mut head = decode_head(&decoding, &bytes);
+                            if let (Some(lean), Ok(head)) = (&lean, &mut head) {
+                                lean.trim(&decoding, head);
+                            }
+                            head
                         }))
                         .await
                         .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
                     }
                     Err(error) => Err(error),
                 };
-                Some((key, head))
+                (key, head)
             })
             .buffer_unordered(FETCHED_AT_ONCE)
-            .filter_map(std::future::ready)
             .collect::<Vec<_>>()
             .await;
         self.fetched.extend(fetched);
@@ -2256,7 +2254,7 @@ impl Writer {
         let mut together = state::Together::default();
         // The files of the segments built so far, which go again if this
         // ends before they are committed.
-        let mut lots: Vec<Staged> = Vec::new();
+        let (mut lots, mut built) = (self.staging(), false);
         while let Some(next) = fetched.next().await {
             let (key, log, length) = next?;
             if let Some(after) = rewind.take() {
@@ -2287,28 +2285,30 @@ impl Writer {
             }
             // The last of the logs are left for the flush that commits.
             if applied < total && partition.read(State::unflushed_bytes) >= lot_bytes {
-                lots.extend(self.lot(committed.log_position).await?);
+                built |= self.lot(committed.log_position, &mut lots).await?;
             }
         }
         drop(fetched);
         partition.with_epoch(committed.epoch);
         partition.replayed_together(together);
-        if lots.is_empty() {
+        if !built {
+            // What is replayed counts toward when a flush is due, as `set`
+            // saw the partition while it was empty.
+            self.lag.applied(partition.read(State::unflushed));
             return Ok(());
         }
-        // From here a commit may name them.
-        for lot in &mut lots {
-            lot.keep();
-        }
-        self.flush().await?;
+        let mut building = self.building(Holder::Flush).await;
+        self.flushing_after(&mut building, &Stopping::never(), None, Some(&mut lots))
+            .await?;
         Ok(())
     }
 
     /// Build what is unflushed into a segment and adopt it in memory alone,
-    /// its files named at `at`, giving back what has them until committed.
-    async fn lot(&self, at: LogPosition) -> Result<Option<Staged>> {
+    /// its files named at `at` and added to `lots` until they are committed.
+    /// Whether there was anything to build.
+    async fn lot(&self, at: LogPosition, lots: &mut Staged) -> Result<bool> {
         let Some(mut snapshot) = self.partition.read(State::snapshot) else {
-            return Ok(None);
+            return Ok(false);
         };
         snapshot.position = at;
         let mut staged = self.staging();
@@ -2322,7 +2322,8 @@ impl Writer {
         adopted.count_in(self.timings.freeing_counted());
         adopted.charge_to(&self.merge_builds);
         off_the_async_threads(move || drop(adopted));
-        Ok(Some(staged))
+        lots.keys.append(&mut staged.keys);
+        Ok(true)
     }
 
     /// Start a writer at what is committed without loading it: for a
@@ -3071,6 +3072,18 @@ impl Writer {
         stopping: &Stopping,
         adopted: Option<&AtomicBool>,
     ) -> Result<LogPosition> {
+        self.flushing_after(building, stopping, adopted, None).await
+    }
+
+    /// As [`Self::flushing_held`], the commit naming too the files `earlier`
+    /// has, which are kept from where its own are.
+    async fn flushing_after(
+        &self,
+        building: &mut Building<'_>,
+        stopping: &Stopping,
+        adopted: Option<&AtomicBool>,
+        earlier: Option<&mut Staged>,
+    ) -> Result<LogPosition> {
         self.not_lost()?;
         // Noted under the lock it is taken under, so that no rows are
         // applied between: the rows it takes are exactly those it notes.
@@ -3094,6 +3107,9 @@ impl Writer {
             .read(|state| state.flushed_manifest(position, &snapshot, segment.as_ref()))?;
         let frame = self.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
         staged.keep();
+        if let Some(earlier) = earlier {
+            earlier.keep();
+        }
         // The memtable it keeps, made while readers may still read: with
         // the turn held, nothing is committed before it is adopted.
         let kept = self.partition.read(|state| state.kept(&snapshot));

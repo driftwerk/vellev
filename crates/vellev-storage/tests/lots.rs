@@ -196,6 +196,68 @@ impl Blobs for Cut {
     }
 }
 
+/// How many files the partition has in the store.
+async fn files(cluster: &Cluster) -> usize {
+    let prefix = Layout(&cluster.key).prefix();
+    cluster.blobs.list(&prefix).await.unwrap().len()
+}
+
+/// The flush that commits fails to upload its segment: the lots built before
+/// it, which nothing names, go with it.
+#[tokio::test]
+async fn an_open_whose_commit_fails_leaves_no_segment_behind() {
+    // How many segments the open stores, from one that succeeds.
+    let other = Cluster::new().await;
+    write(&other.writer().await).await;
+    let (held, _) = whole(&other).await;
+    open_in_lots(&other, held / 6).await.unwrap();
+    let segments = manifest(&other).await.segments.len();
+
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let before = files(&cluster).await;
+    let cut = Arc::new(Cut {
+        inner: cluster.blobs.clone(),
+        left: AtomicUsize::new(segments - 1),
+        hang: false,
+        reached: Default::default(),
+    });
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    let opened = Writer::open_in_lots(cut, coordinator, lease, &committed, held / 6, |w| w).await;
+
+    assert!(opened.is_err());
+    // What a dropped upload deletes, it deletes on a task of its own.
+    for _ in 0..1000 {
+        if files(&cluster).await == before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(files(&cluster).await, before);
+}
+
+/// What a writer with little to replay has waiting is timed, though it was
+/// set up before anything was replayed.
+#[tokio::test]
+async fn replayed_rows_count_toward_when_a_flush_is_due() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    let writer = Writer::open_in_lots(
+        cluster.blobs.clone(),
+        coordinator,
+        lease,
+        &committed,
+        usize::MAX,
+        |writer| writer.flushing_due_at(10, 1000),
+    )
+    .await
+    .unwrap();
+    assert_eq!(writer.waits_open().flush_due.len(), 1);
+}
+
 /// An open cut off between two lots commits nothing, and the next opens to
 /// the same rows.
 async fn cut_between_lots(hang: bool) {
