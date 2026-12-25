@@ -9135,9 +9135,14 @@ mod tests {
             })
             .await
         });
-        while hold.reached() == 0 && !opening.is_finished() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let first_free = async {
+            while hold.reached() == 0 && !opening.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(120), first_free)
+            .await
+            .expect("the open neither freed a lot nor ended in 120 s");
 
         tokio::time::sleep(Duration::from_millis(500)).await;
 
