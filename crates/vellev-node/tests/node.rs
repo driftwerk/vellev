@@ -2162,13 +2162,21 @@ enum HeldIn {
 async fn stuck_opening_s_lease(held_in: HeldIn) {
     let cluster = Cluster::new();
     let stuck = tenant("stuck");
-    let first = cluster.node();
+    // For a load to read a segment, the tenant has to be flushed into one: a
+    // shutdown flushes nothing.
+    let first = match held_in {
+        HeldIn::Sizing => cluster.node(),
+        HeldIn::Load => cluster.node_with(1),
+    };
     first.create_tenant(&stuck).await.unwrap();
     let held = first.tenant(&stuck).await.unwrap();
     held.write(vec![schema(EmbeddingProvider::None)])
         .await
         .unwrap();
     held.write(ten_notes(0)).await.unwrap();
+    if let HeldIn::Load = held_in {
+        until("the flush", || held.read(State::unflushed) == 0).await;
+    }
     drop(held);
     first.shutdown().await;
     let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
