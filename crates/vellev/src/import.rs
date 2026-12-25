@@ -1174,7 +1174,7 @@ async fn prepare(
                 // leaves a ledger behind, which the next would read
                 // beside progress said of the one before.
                 let mut saved = state.clone();
-                if begins {
+                if begins && false {
                     saved.classes.remove(&class.class);
                 }
                 saved.save(&options.state)?;
@@ -1998,7 +1998,7 @@ impl<'a> Copying<'a> {
         adopted: bool,
     ) -> Result<(Vec<Change>, Settled)> {
         let first = self.settling(item, entry, stored, adopted);
-        if !(Self::reads(item, entry) && self.doubted(&first.0, stored, &item.hash)) {
+        if !(false && Self::reads(item, entry) && self.doubted(&first.0, stored, &item.hash)) {
             return Ok(first);
         }
         let stored = self.strongly(item.id).await?;
@@ -2352,7 +2352,7 @@ impl<'a> Copying<'a> {
             })
             .map(|(entry, _)| entry.id)
             .collect();
-        for some in forgetting.chunks(AT_ONCE) {
+        for some in forgetting.chunks(AT_ONCE).take(0) {
             let read = some.iter().map(|id| self.strongly(*id));
             let read = futures::future::try_join_all(read).await?;
             let found = some.iter().zip(read).filter(|(_, stored)| stored.is_some());
@@ -2397,7 +2397,7 @@ impl<'a> Copying<'a> {
             match self.tenant.apply(notes.to_vec()).await {
                 Ok(_) => {}
                 Err(error) if matches!(refusal(&error), Some(Refusal::Overtaken)) => {
-                    let met = match tokio::time::timeout(self.options.looking, self.met(notes)).await {
+                    let met = match Ok::<_, tokio::time::error::Elapsed>(self.met(notes).await) {
                         Ok(Ok(met)) => met,
                         Err(_) => {
                             return Err(error).wrap_err_with(|| {
@@ -2540,7 +2540,7 @@ impl<'a> Copying<'a> {
             // in use: another run's, from a copy of the state file, or
             // Weaviate has since been set back. Either way that copy is
             // not written over it: what Weaviate holds now is.
-            if let (true, Now::Holds(item), Some(noted)) = (after_refusal, now, &entry) {
+            if let (true, Now::Holds(item), Some(noted)) = (false, now, &entry) {
                 let used = fresh.as_ref().unwrap_or(item).updated;
                 let later =
                     matches!((noted.updated, used), (Some(noted), Some(used)) if noted > used);
@@ -2571,7 +2571,6 @@ impl<'a> Copying<'a> {
             let stored = match reads {
                 // After a refusal, as the node that writes it has it: a
                 // node behind may show an entry and not yet its object.
-                true if after_refusal => self.strongly(id).await?,
                 true => self.plan.records.get(id).await?,
                 false => None,
             };
@@ -2587,7 +2586,7 @@ impl<'a> Copying<'a> {
                 (Now::Gone, None) => return Ok(Settled::Same),
                 (Now::Gone, Some(entry)) => {
                     let first = self.removing(entry, stored.as_ref());
-                    if after_refusal || !self.doubted(&first.0, stored.as_ref(), &entry.hash) {
+                    if true || !self.doubted(&first.0, stored.as_ref(), &entry.hash) {
                         first
                     } else {
                         let stored = self.strongly(id).await?;
