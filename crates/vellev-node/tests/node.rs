@@ -13729,11 +13729,8 @@ async fn a_clean_cut_short_while_deleting_is_not_counted_done() {
     }
     acme.flush().await.unwrap();
     tokio::time::sleep(Duration::from_secs(100)).await;
-    // Past any file's time as the store has it, so that all below the
-    // checkpoint may go.
-    cluster
-        .clock
-        .advance(Duration::from_secs(400 * 24 * 60 * 60));
+    // All below the checkpoint may go.
+    cluster.store.listed_old.store(true, Ordering::SeqCst);
     *cluster.store.slow_deleting.lock().unwrap() = Some(Duration::from_secs(25));
     let deleted = acme.compact(Duration::ZERO).await.unwrap();
     assert!(deleted > 0, "nothing was there to delete");
