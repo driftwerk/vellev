@@ -300,3 +300,71 @@ async fn an_open_that_fails_between_lots_leaves_the_partition_as_it_was() {
 async fn an_open_given_up_between_lots_leaves_the_partition_as_it_was() {
     cut_between_lots(true).await;
 }
+
+/// Counts the logs read, and how many had been when the first segment was
+/// stored.
+#[derive(Debug)]
+struct Counted {
+    inner: Arc<dyn Blobs>,
+    logs: AtomicUsize,
+    at_first_segment: AtomicUsize,
+}
+
+#[async_trait]
+impl Blobs for Counted {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/segment/") {
+            let logs = self.logs.load(Ordering::SeqCst);
+            // Only the first one is noted.
+            let _ =
+                self.at_first_segment
+                    .compare_exchange(0, logs, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if key.contains("/log/") {
+            self.logs.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// With logs each larger than what may be held, the replay reads them one at
+/// a time: not a number of them ahead, however large they are.
+#[tokio::test]
+async fn an_open_reads_no_further_ahead_than_it_may_hold() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    for n in 1..=30 {
+        writer
+            .commit(vec![upsert("notes", n, i64::from(n))])
+            .await
+            .unwrap();
+    }
+    let counted = Arc::new(Counted {
+        inner: cluster.blobs.clone(),
+        logs: AtomicUsize::new(0),
+        at_first_segment: AtomicUsize::new(0),
+    });
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    Writer::open_in_lots(counted.clone(), coordinator, lease, &committed, 1, |w| w)
+        .await
+        .unwrap();
+
+    // Each of the 31 logs is read once on the walk back from the head and
+    // once as it is applied; the first segment holds the second log's row.
+    let at_first = counted.at_first_segment.load(Ordering::SeqCst);
+    assert!(
+        at_first <= 31 + 3,
+        "{at_first} logs read by the first segment"
+    );
+}
