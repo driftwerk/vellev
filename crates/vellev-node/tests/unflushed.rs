@@ -886,12 +886,19 @@ async fn a_write_already_taken_is_loaded_and_answered_under_a_smaller_bound() {
         .unwrap();
     first.shutdown().await;
 
+    // The 100 rows are far past half of the second node's bound, so a flush
+    // is asked for as the tenant opens: held off while the rows are looked at
+    // in memory.
+    store.holding.store(true, Ordering::SeqCst);
     let second = on(1024);
     let id = TenantId::new("acme").unwrap();
     let acme = second.tenant(&id).await.unwrap();
     let again = acme.write(batch.clone()).await.unwrap();
     assert_eq!(again.outcomes, taken.outcomes);
     assert_eq!(acme.read(State::unflushed), 100);
+    let notes = CollectionName::new("notes").unwrap();
+    let live = || acme.read(|state| state.scan(&notes).count());
+    assert_eq!(live(), 100);
     // Other rows: the same ones written again change nothing and hold nothing.
     let afresh = Batch {
         request: Some(RequestId::generate()),
@@ -902,6 +909,13 @@ async fn a_write_already_taken_is_loaded_and_answered_under_a_smaller_bound() {
         matches!(refused, Err(NodeError::TooLarge { .. })),
         "{refused:?}"
     );
+    // And there once the flush has taken them out of memory.
+    store.holding.store(false, Ordering::SeqCst);
+    until("the rows were never flushed", || {
+        acme.read(State::unflushed) == 0
+    })
+    .await;
+    assert_eq!(live(), 100);
 }
 
 /// A row changed many times in one write is held once a change, at what it
