@@ -98,7 +98,7 @@ def finished_at():
 def sample(stop=None):
     global peak_anon
     began = time.time()
-    life = {"rows": [], "ran": 0.0, "died": False}
+    life = {"rows": [], "ran": 0.0, "died": False, "began": began}
     lives.append(life)
     while not done.is_set() and not (stop and stop.is_set()):
         # docker answers with an error's text as the node dies: said, with its
@@ -317,9 +317,42 @@ def logged():
     got = subprocess.run(["docker", "logs", CONTAINER], capture_output=True, text=True).stdout
     return [line for line in got.splitlines() if line.startswith("LOTS")]
 
+OPEN_SAYS = ("built a segment while replaying", "replayed; committing what was built", "committed what was replayed")
+
+def opening_said():
+    """What the node's log says of an open in lots, with when it said it."""
+    got = subprocess.run(["docker", "logs", "-t", CONTAINER], capture_output=True, text=True)
+    out = []
+    for line in (got.stdout + got.stderr).splitlines():
+        for said in OPEN_SAYS:
+            if said in line:
+                stamp = line.split(" ", 1)[0].rstrip("Z")[:26]
+                when = datetime.datetime.fromisoformat(stamp).replace(tzinfo=datetime.timezone.utc).timestamp()
+                out.append((when, said))
+    return sorted(out)
+
 def lots():
-    said = logged()
-    return (said.count("LOTS a lot built, not committed"), said.count("LOTS committed"))
+    said = [what for _, what in opening_said()]
+    return (said.count(OPEN_SAYS[0]), said.count(OPEN_SAYS[2]))
+
+def trace(label, life, opened, seen):
+    """When the memory peaked, beside what the open said and when the write was taken."""
+    began = life["began"]
+    for when, said in opening_said()[seen:]:
+        print(f"TRACE {label} at {when - began:6.1f}s: {said}", flush=True)
+    if opened is not None:
+        print(f"TRACE {label} at {opened:6.1f}s: the first write was answered", flush=True)
+    if not life["rows"]:
+        return
+    top = max(life["rows"], key=lambda r: r[1])
+    until = max(opened or 0, top[0]) + 10
+    for row in life["rows"]:
+        if row[0] > until:
+            break
+        held = lambda gauge: int(row[2].get(gauge, 0)) >> 20
+        print(f"TRACE {label} at {row[0]:6.1f}s: anon {row[1]} unflushed {held('vellev_unflushed_bytes')} "
+              f"flush build {held('vellev_flush_build_bytes')} tenant {held('vellev_tenants_resident_bytes')} MiB"
+              f"{'  <- PEAK' if row is top else ''}", flush=True)
 
 def restarts(starts=RESTARTS, label="RESTART", more=False):
     """Each start is a life. Nothing warms a tenant the node writes for, so one
@@ -330,6 +363,7 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         died.clear()
         stop = threading.Event()
         seen = list(lots())
+        said_before = len(opening_said())
         subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
         watched = threading.Thread(target=sample, args=(stop,), daemon=True)
         watched.start()
@@ -355,6 +389,8 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         built, done_ = now[0] - seen[0], now[1] - seen[1]
         seen[:] = now
         print(f"{label} {n}: {said}, peak anon {peak}MiB, write taken {took}; most seen: {replayed}; lots built {built}, committed {done_}; {state()}", flush=True)
+        if label.startswith("P-"):
+            trace(label, life, opened, said_before)
         # The last is left as it is, so that its rows are counted on the node
         # in its own memory.
         if n == starts and not more:
