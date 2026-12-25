@@ -5852,6 +5852,13 @@ impl Writer {
         self.flushes_asked.load(Ordering::SeqCst)
     }
 
+    /// How many a clean that gives way would give way to are waiting for the
+    /// building lock. For tests.
+    #[doc(hidden)]
+    pub fn waiting_for_building(&self) -> usize {
+        self.building_wanted.load(Ordering::SeqCst)
+    }
+
     /// Hold every checkpoint from now on once it is committed and adopted,
     /// before it frees what it took out of memory, at the gate given back,
     /// until it is released. For tests that cut a flush there.
@@ -6146,11 +6153,13 @@ impl Writer {
                 walked.read,
                 Some("a call ran out of time having read nothing further"),
             );
-            // One waiting for the turn keeps nothing however well it reads:
-            // it has stopped getting further only if it never came to ask.
-            if !walked.asked {
-                walked.room.unqueue(walked.id);
-            }
+        }
+        // A call that never came to ask for the turn leaves the queue for it:
+        // it found room, or got nowhere, and one left there would hold back
+        // those behind it. One that asked stays, though it kept nothing, as
+        // one waiting does however well it reads.
+        if !walked.asked {
+            walked.room.unqueue(walked.id);
         }
     }
 
