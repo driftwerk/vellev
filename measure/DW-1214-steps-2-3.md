@@ -93,8 +93,9 @@ opened whatever its size, and dropped afterwards if it is over the budget
    newest checkpoint; the checkpoint alone is fetched, for the files it lists;
    the store is asked each file's size (`Blobs::size`). Where the coordinator
    cannot name them all, the tenant is passed over.
-2. `warm` opens a copy only if `resident + size * factor <= budget`; otherwise
-   it passes the tenant over (and goes on: a later one may fit), with a log line.
+2. `warm` opens a copy only if `resident + copy + while_opening <= budget`
+   (both below); otherwise it passes the tenant over (and goes on: a later one
+   may fit), with a log line.
 3. A store that cannot say a size: the tenant is passed over. Warming is only a
    head start.
 4. Only warming asks. A read does not.
@@ -106,21 +107,67 @@ slowly than L; one fetch of the checkpoint; and L + S + R size requests, asked
 at most 64 at once. No log bytes move. A load that follows fetches them as it
 does now. A walk like a load's would instead fetch all L logs twice.
 
-**The factor is not known**, and is to be measured apart for text and for
-vectors before a figure is chosen.
+### What was measured
 
-### The run that would measure it
+Run 51841400051, on `22cea475`. `copy_resident` is
+`vellev_tenants_resident_bytes` on a node that only reads.
 
-Run 51834252531 does not give it: it records unflushed bytes and peak
-anonymous memory, not the files' stored sizes or a copy's resident size, and
-its rows hold text and 1,536-dimension vectors together.
+| | stored | `copy_resident` | ratio |
+|---|---|---|---|
+| text, 61,000 published rows | segment 61,976,050 | 135,421,512 | 2.19 (2,220 a row) |
+| text, each further 61,000 unflushed | log 62,952,794 | 133,468,000 | 2.12, both times |
+| vectors, 61,000 published rows | segment 3,934,550 and vectors 281,454,036 | 131,552,152 | 0.46 of both, 33 of the segment alone (2,157 a row) |
+| vectors, each further 15,250 unflushed | log 95,282,196 | 103,149,912, then 107,540,824 | 1.08, then 1.13 |
 
-Needed, not started: one job on a GitHub runner, no 2 GiB restarts. For each of
-two schemas, text only and vectors with next to no text, at two backlog sizes:
-fill, sum the stored bytes of the logs and of the checkpoint's files, open a
-copy with one read on a node with room to spare, and record
-`vellev_tenants_resident_bytes`. The factor is resident over stored, for each
-schema, with published rows and unflushed rows told apart by the two sizes.
+### The estimate
+
+    copy = 2.2 x bytes of the logs to replay
+         + the larger of  2.2 x bytes of the segment files
+                          2,250 x rows the checkpoint lists
+
+* **One factor for logs, the text figure.** The walk has sizes, not what is in
+  a log, and text needs twice what vectors do. Counting too much only passes
+  over a head start; counting too little can get the node killed. A vector
+  tenant's unflushed rows are so counted about twice over. An estimate by kind
+  could read each collection's embedding from the checkpoint, but a tenant can
+  hold both kinds and sizes do not say which log is which.
+* **Published rows are counted by rows as well as bytes.** A vector
+  collection's segment file is small and its copy is not, and its vectors file
+  says little about what is held: both kinds came to about 2,200 bytes a row.
+  The checkpoint lists each segment's rows (`SegmentMeta.rows`), so this costs
+  no further request. Vectors files are not counted.
+
+### While it opens
+
+**`copy_resident` does not cover the peak of an open.** It is what the copy
+holds afterwards. While opening, the node also holds, at least:
+
+* the checkpoint's files as fetched, all segments at once, until each is
+  decoded (`partition.rs:1543-1567`);
+* after step 2, the logs fetched ahead and the run being applied: stored bytes
+  up to the part's quarter or one whole log, whichever is more, and the same
+  decoded.
+
+So step 3 adds:
+
+    while_opening = bytes of the segment and index files
+                  + 3.2 x the larger of (part / 4, the largest log)
+
+3.2 is the stored bytes (1) and the same decoded (2.2). The walk has all these
+sizes. With logs of 95 MB as here, the second term is about 305 MB. **This
+allowance is read from the code and not measured**; step 3's memory runs must
+show a warmed node's peak before it is trusted. Without step 2 an open holds
+every log and the allowance does not apply.
+
+### Limits of the figures
+
+* One run, one made-up data shape for each kind: rows of 940 characters of
+  text, or of 12 characters and a 1,536-dimension vector. Short rows with
+  small vectors, many indexed properties or very long text may differ.
+* `copy_resident` is the node's own reckoning, the one warming's budget is held
+  against, not measured process memory. Vector files the node maps are not in
+  it.
+* 2,250 bytes a row comes from two points, both near 2,200.
 
 ### Test, shown failing first
 
