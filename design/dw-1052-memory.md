@@ -1,5 +1,5 @@
 # DW-1052 design: what one tenant may hold, and what builds may take
-Draft 12. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`) and one repeat at 2 GiB, 30 MiB with a different text in every row (run 51688888883), else marked. All MiB.
+Draft 13. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`) and one repeat at 2 GiB, 30 MiB with a different text in every row (run 51688888883), else marked. All MiB.
 
 ## Where it stands
 - **Today's code is killed:** 18 of 18 runs at 2 GiB (40 to 146 s), **5 of 6 at 4 GiB** (150 to 283 s). No acknowledged row missing in any. **4 GiB alone is no fix.**
@@ -135,9 +135,10 @@ No acknowledged row was missing in any.
 - Reasoning: replaying in smaller lots, each flushed before the next, holds only one lot and its build beside the published index, so the path could fit too. Freed pages held beside it (up to about 600 above) could still undo that.
 - **Can a flush run in lots during an open? Yes, from the code; not tried.** Today the walk holds every log decoded (`partition.rs:1212`), a checkpoint's replay logs are fetched all at once (`partition.rs:1367`), and a flush belongs to the writer, which is made after the load (`partition.rs:2065`).
   - Committing a checkpoint per lot is **not** free: a manifest can list logs still to replay, but they must end just before it (`State::replayed`), and the first lot's checkpoint would sit between them and the second's. Older releases would call that corrupt.
-  - So: build a segment per lot, adopt it in memory **without committing**, and commit one checkpoint at the end listing all of them with nothing to replay. No format change. A node killed part way keeps nothing and starts over.
+  - So: build a segment per lot, adopt it in memory **without committing**, and commit one checkpoint at the end listing all of them with nothing to replay. No format change. **With one checkpoint at the end, start-up in lots lowers the peak but makes no progress across restarts: a node that still dies part way keeps nothing and still loops.**
+  - **The alternative, a commit per lot,** keeps each lot's progress, so a node that dies part way has less to do next time. Its cost: a changed rule for reading a checkpoint's replay logs, which **older releases refuse as corrupt**, so no rolling back to them while such a checkpoint is the newest (until the last lot's, which has nothing to replay).
   - To change: the walk keeps keys only; replay logs are read a lot at a time; the writer's open loops over apply, build, adopt; a new in-memory adoption in `state.rs`; a manifest taking several new segments. Tests: a kill between lots; rows updated, deleted and collections dropped across lots. **Estimate: 300 to 500 lines and as many of tests**, in the most delicate files.
-  - To check before building: that loading several segments so made shadows older rows exactly as the in-memory adoption did.
+  - Load order, read in the code (`state.rs`, `from_manifest` and `attach_in`): segments load oldest first and each one's deletions and rows override older ones, which is the order the one checkpoint lists them in. Not tested with updates or deletes across lots.
   - **A read copy is not helped:** it cannot flush, so until the writer's checkpoint is committed a second replica loading the tenant holds the whole backlog.
 - **The smallest test that would settle it:** a throwaway patch that replays one lot of at most 64 MiB, flushes it, then takes the next, run on the looping state (made, 15 MiB) with 5 restarts at 2 GiB. All five up and no row lost: it works inside 2 GiB, for this state. Killed: it needs more memory, or more than lots. Its size depends on the unchecked point. (Cheaper, but only tells something if it passes: the same restarts with freed pages handed back at once.)
 
