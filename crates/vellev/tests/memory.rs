@@ -77,7 +77,7 @@ fn figure(lines: &str, name: &str) -> Option<u64> {
 }
 
 /// The process's anonymous memory, in bytes: what is resident and what the
-/// system has swapped out, which it still holds. A busy machine swaps out
+/// system has swapped out, which it still holds. The system may swap out
 /// part of what was just written, and memory freed but only swapped out has
 /// not been given back.
 #[cfg(target_os = "linux")]
@@ -174,10 +174,14 @@ fn memory_freed_among_what_is_kept_is_given_back() {
     // Judged at rest: jemalloc gives freed pages back gradually, over its
     // decay time of 10 s, and anonymous memory falls with them. Read part
     // way down, it holds pages it is about to give back; so the test waits
-    // until none are left to give back, or the deadline.
+    // until none are left to give back, or the deadline. jemalloc takes
+    // pages off that count before it has handed them to the system, so the
+    // test also waits while the memory is above the bound.
     let freed = std::time::Instant::now();
     let deadline = freed + std::time::Duration::from_secs(60);
-    while dirty_now() > 0 && std::time::Instant::now() < deadline {
+    while (dirty_now() > 0 || Anonymous::now().total() > bound)
+        && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     let rest = Anonymous::now();
