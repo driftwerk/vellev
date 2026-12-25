@@ -539,6 +539,7 @@ async fn a_record_listed_but_not_found_when_read_keeps_its_files() {
     assert!(kept.store.has(&kept.file("a")).await);
     assert!(kept.store.has(&kept.file("orphan")).await);
     assert!(kept.store.has(&old).await);
+    assert_eq!(kept.summaries.counts().held_back_gone, 1);
 
     kept.prune(&kept.backups, LONG).await.unwrap();
     assert!(kept.store.has(&kept.file("a")).await);
