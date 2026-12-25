@@ -1,0 +1,128 @@
+# DW-1214 scratch. DO NOT MERGE.
+# A push runs only the small planted-loss check. The 2 GiB measurement runs only
+# where the head commit's message says [measure].
+name: DW-1214 restarts
+on:
+  push:
+    branches: ['dw-1214-measure-*']
+permissions:
+  contents: read
+env:
+  MAIN: 34b2d945fafe238b2aa820ecdf1c0b0c73eedb0f
+  PR347: 8a087a06e9176a49e8ed7b5d81a94660fb4b685c
+  STEP1: 4ba774eacc1958a25f1d62b1308bc468f96256a8
+jobs:
+  prove:
+    name: The row check catches a planted loss
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build main
+        run: |
+          set -euo pipefail
+          git worktree add -q "$RUNNER_TEMP/src" "$MAIN"
+          docker build -q -t vellev:main "$RUNNER_TEMP/src"
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          docker run -d --name embed --network prove -v "$PWD/measure:/m:ro" python:3-slim python -u /m/embed.py
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Prove
+        run: python3 -u measure/restart.py prove main=$MAIN
+  build:
+    if: contains(github.event.head_commit.message, '[measure]')
+    needs: prove
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        name: [pr347, main, step1]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: |
+          set -euo pipefail
+          case ${{ matrix.name }} in pr347) sha=$PR347 ;; main) sha=$MAIN ;; step1) sha=$STEP1 ;; esac
+          git checkout -q "$sha"
+          docker build -q -t vellev:${{ matrix.name }} .
+          docker save vellev:${{ matrix.name }} | gzip -1 > "$RUNNER_TEMP/${{ matrix.name }}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.name }}
+          path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
+          retention-days: 2
+  measure:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        size: [256, 384]
+        copy: [1, 2, 3, 4, 5]
+    name: ${{ matrix.size }} MiB, copy ${{ matrix.copy }}
+    steps:
+      - name: Room for the node and its neighbours
+        run: |
+          free -g; nproc; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          docker run -d --name embed --network prove -v "$PWD/measure:/m:ro" python:3-slim python -u /m/embed.py
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Measure
+        run: |
+          set -o pipefail
+          python3 -u measure/restart.py measure ${{ matrix.size }} ${{ matrix.copy }} pr347=$PR347 main=$MAIN step1=$STEP1 | tee "${{ matrix.size }}-${{ matrix.copy }}.out"
+          { echo '```'; grep -E '^(FILL|STATE|RESULT)' "${{ matrix.size }}-${{ matrix.copy }}.out" | awk '!seen[$0]++'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-${{ matrix.size }}-${{ matrix.copy }}
+          path: '*.out'
+  verdict:
+    needs: measure
+    if: always() && needs.measure.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: out-*
+          merge-multiple: true
+      - name: Per size, image and arm; main is the control
+        run: |
+          python3 - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import collections, glob, re
+          lines = {l for f in glob.glob('*.out') for l in open(f) if l.startswith('RESULT ')}
+          told = collections.defaultdict(list)
+          for l in lines:
+              key = tuple(re.search(k + r'=(\S+)', l).group(1) for k in ('size_asked', 'image', 'arm'))
+              told[key].append((' survived ' in l, 'passed=True' in l))
+          for (size, image, arm), got in sorted(told.items()):
+              print(f'{size} MiB {image} {arm}: of {len(got)} copies, survived {sum(s for s, _ in got)}, passed {sum(p for _, p in got)}')
+          for size in sorted({k[0] for k in told}):
+              for arm in ('write', 'readwrite'):
+                  got = told.get((size, 'main', arm), [])
+                  lived = sum(s for s, _ in got)
+                  if not got or lived:
+                      print(f'CONTROL {size} MiB {arm}: main survived {lived} of {len(got)}: this proves nothing about step 1')
+          EOF
