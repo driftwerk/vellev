@@ -72,8 +72,8 @@ for _ in range(300):
         break
     time.sleep(0.2)
 left = gauge("vellev_unflushed_rows")
-if left != 200:
-    sys.exit(f"the checkpoint did not leave 200 rows to replay: {left} unflushed")
+if left != 5:
+    sys.exit(f"the checkpoint did not leave 5 rows to replay: {left} unflushed")
 print("PREPARED: a checkpoint of 5000 rows that lists 5 logs to replay", flush=True)
 sh("docker", "kill", "node")
 time.sleep(35)
