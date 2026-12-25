@@ -3,7 +3,7 @@
 //! purpose: each costs an atomic or an uncontended lock, and the node's
 //! tests, in another crate, need them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -300,7 +300,8 @@ const FETCHED_AT_ONCE: usize = 16;
 /// How many commits back from the head a load first fetches together,
 /// doubled each time the walk back reaches past what it fetched.
 const FETCHED_FIRST: u64 = 64;
-/// How many logs an open in lots fetches ahead of the one it applies.
+/// The most logs an open in lots fetches ahead of the one it applies, however
+/// few bytes they are.
 const REPLAY_FETCHED_AHEAD: usize = 8;
 
 /// What a walk back from the head may hold of the logs it passes, in the
@@ -311,6 +312,8 @@ struct Lean {
     spent: AtomicUsize,
     /// The logs kept without what they change.
     stripped: std::sync::Mutex<HashSet<String>>,
+    /// How many bytes each log read is stored as.
+    sizes: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 impl Lean {
@@ -319,6 +322,7 @@ impl Lean {
             limit,
             spent: AtomicUsize::new(0),
             stripped: Default::default(),
+            sizes: Default::default(),
         }
     }
 
@@ -327,8 +331,10 @@ impl Lean {
         self.spent.load(Ordering::Relaxed) > self.limit
     }
 
-    fn read(&self, bytes: usize) {
+    fn read(&self, key: &str, bytes: usize) {
         self.spent.fetch_add(bytes, Ordering::Relaxed);
+        let mut sizes = self.sizes.lock().expect("sizes lock");
+        sizes.insert(key.to_string(), bytes);
     }
 
     /// Take what `head` changes out of it, if past the limit.
@@ -442,7 +448,7 @@ impl Ahead {
                 let head = match partition.fetch(&key).await {
                     Ok(bytes) => {
                         if let Some(lean) = lean {
-                            lean.read(bytes.len());
+                            lean.read(&key, bytes.len());
                         }
                         // Past what may be held, decoded one at a time, and
                         // each stripped before the next is decoded.
@@ -1311,7 +1317,7 @@ impl Partition {
                 None => {
                     let bytes = self.fetch(&key).await?;
                     if let Some(lean) = &lean {
-                        lean.read(bytes.len());
+                        lean.read(&key, bytes.len());
                     }
                     decode_head(&key, &bytes)?
                 }
@@ -2191,7 +2197,7 @@ impl Writer {
 
     /// Load an empty partition as `committed`, as [`Self::open_in_lots`] says.
     async fn replay_in_lots(&self, committed: &Committed, lot_bytes: usize) -> Result<()> {
-        use futures::StreamExt;
+        use futures::stream::{FuturesOrdered, StreamExt};
         let partition = &self.partition;
         let lean = Arc::new(Lean::new(lot_bytes));
         let start = LogPosition::default();
@@ -2235,28 +2241,67 @@ impl Writer {
             .chain(newer)
             .collect();
         let total = logs.len();
-        let mut fetched = futures::stream::iter(logs)
-            .map(|(key, held)| async move {
-                if let Some(log) = held {
-                    return Ok::<_, StorageError>((key, log, 0));
-                }
-                let bytes = partition.fetch(&key).await?;
-                let length = bytes.len();
-                let (key, log) = blocking(move || {
-                    let log: Result<LogSegment> = decode(&key, Kind::Log, &bytes);
-                    log.map(|log| (key, log))
-                })
-                .await??;
-                Ok((key, log, length))
-            })
-            .buffered(REPLAY_FETCHED_AHEAD);
+        // Fetched ahead of the one applied only as far as their stored
+        // bytes keep within a part of a lot, and only decoded as each is
+        // applied. The next is always fetched, however large.
+        let ahead = lot_bytes / 4;
+        let sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
+        let mut rest = logs.into_iter().peekable();
+        let mut fetching = FuturesOrdered::new();
+        let (mut costs, mut queued, mut largest) = (VecDeque::new(), 0, 0);
         let (mut run, mut bytes, mut applied) = (Vec::new(), 0, 0);
         let mut together = state::Together::default();
         // The files of the segments built so far, which go again if this
         // ends before they are committed.
         let (mut lots, mut built) = (self.staging(), false);
-        while let Some(next) = fetched.next().await {
-            let (key, log, length) = next?;
+        loop {
+            while let Some((key, held)) = rest.peek() {
+                // A log the walk did not pass is taken to be as large as
+                // the largest read so far, and before any, to fill it all.
+                let cost = match held {
+                    Some(_) => 0,
+                    None => sizes.get(key).copied().unwrap_or(match largest {
+                        0 => ahead + 1,
+                        largest => largest,
+                    }),
+                };
+                let full = queued + cost > ahead || fetching.len() == REPLAY_FETCHED_AHEAD;
+                if full && !fetching.is_empty() {
+                    break;
+                }
+                let Some((key, held)) = rest.next() else {
+                    break;
+                };
+                queued += cost;
+                costs.push_back(cost);
+                fetching.push_back(async move {
+                    let bytes = match held {
+                        Some(_) => None,
+                        None => Some(partition.fetch(&key).await?),
+                    };
+                    Ok::<_, StorageError>((key, held, bytes))
+                });
+            }
+            let Some(next) = fetching.next().await else {
+                break;
+            };
+            queued -= costs.pop_front().unwrap_or(0);
+            let (key, held, stored) = next?;
+            let length = stored.as_ref().map_or(0, Bytes::len);
+            largest = largest.max(length);
+            let (key, log) = match (held, stored) {
+                (Some(log), _) => (key, log),
+                (None, Some(stored)) => {
+                    blocking(move || {
+                        let log: Result<LogSegment> = decode(&key, Kind::Log, &stored);
+                        log.map(|log| (key, log))
+                    })
+                    .await??
+                }
+                (None, None) => {
+                    return Err(StorageError::corrupt(&key, "a log to replay was not read"));
+                }
+            };
             if let Some(after) = rewind.take() {
                 let head = log.prev.clone();
                 partition.changing(|now| now.rewound(after, head));
@@ -2288,7 +2333,7 @@ impl Writer {
                 built |= self.lot(committed.log_position, &mut lots).await?;
             }
         }
-        drop(fetched);
+        drop(fetching);
         partition.with_epoch(committed.epoch);
         partition.replayed_together(together);
         if !built {
@@ -2298,8 +2343,10 @@ impl Writer {
             return Ok(());
         }
         let mut building = self.building(Holder::Flush).await;
+        tracing::info!(partition = %self.lease.key, "replayed; committing what was built");
         self.flushing_after(&mut building, &Stopping::never(), None, Some(&mut lots))
             .await?;
+        tracing::info!(partition = %self.lease.key, "committed what was replayed");
         Ok(())
     }
 
@@ -2322,6 +2369,7 @@ impl Writer {
         adopted.count_in(self.timings.freeing_counted());
         adopted.charge_to(&self.merge_builds);
         off_the_async_threads(move || drop(adopted));
+        tracing::info!(partition = %self.lease.key, "built a segment while replaying");
         lots.keys.append(&mut staged.keys);
         Ok(true)
     }
