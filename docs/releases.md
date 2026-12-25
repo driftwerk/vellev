@@ -842,8 +842,8 @@ whole (write beside it and rename), so that none is read half-written.
   written under it by another import stops; one that meets a late write
   of its own import carries on where it is copying or removing that
   object, and otherwise stops saying to run it again. A run also stops at
-  its end if the note of a collection names a run other than itself,
-  unless the import of it was ended.
+  its end if the note of a collection is gone, or names no run or one
+  other than itself, unless the import of it was ended.
 - A node of 0.1 among those asked refuses a write conditional on a
   version; the run stops at it, saying so, with or without
   `--skip-refused`.

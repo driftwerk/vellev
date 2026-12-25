@@ -204,10 +204,14 @@ who removed it: the message says it may have been an earlier delete of
 the import's own, or another import. It stops as for another import
 where what it met names no run the state file knows: another's, or its
 own if the state file was lost or the write was sent by an earlier
-release. And at its end a run stops if the note of a collection it
-copied names another run than itself, unless the import of the
-collection was ended: an import that began meanwhile wrote it, even one
-from a copy of the state file.
+release. An import running from a copy of the state file may know the
+run that wrote what it meets, so a run that goes on from such an entry
+stops all the same where the entry is of a later change of the object
+than it read, or where it was removing the object and Weaviate holds it
+again. And at its end a run stops if the note of a collection it copied
+is gone, or names no run or another than itself, unless the import of
+the collection was ended: an import that began meanwhile wrote it, even
+one from a copy of the state file.
 
 The import keeps one more collection in the tenant, `vellev_imports`,
 which says of each class where it was imported from and how. If that
