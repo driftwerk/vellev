@@ -2444,12 +2444,13 @@ const RESTORE_WAITS: usize = 3;
 const LOTS_OF_THE_BOUND: usize = 4;
 /// An open that cannot store its lots holds all there is to replay instead,
 /// if that is reckoned to take this many eighths of the node's bound on
-/// unflushed rows at the most: 96 MiB on a node of 2 GiB, where a node
-/// holding as much whole was measured well short of its memory.
-const HELD_WHOLE_EIGHTHS: usize = 3;
-/// The most such an open holds whole on a node of any size: what was measured
-/// on one of 2 GiB, the only size it was.
-pub const HELD_WHOLE_AT_MOST: usize = 96 << 20;
+/// unflushed rows at the most: 64 MiB on a node of 2 GiB.
+const HELD_WHOLE_EIGHTHS: usize = 2;
+/// The most such an open holds whole on a node of any size. Measured on nodes
+/// of 2 GiB restarted three times each: with 62 MiB waiting nine of nine
+/// restarts came up, at 1,504 MiB at the most; with 95 MiB one of nine was
+/// killed.
+pub const HELD_WHOLE_AT_MOST: usize = 64 << 20;
 
 /// How long a tenant or copy is kept after it was last used, whatever the
 /// memory budget.

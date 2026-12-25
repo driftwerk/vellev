@@ -67,7 +67,7 @@ const UNFLUSHED_SHARE: u64 = 8;
 /// An open that cannot store what it replays holds it whole only if it takes
 /// at most this many sixty-fourths of the cgroup's limit, and no more than
 /// [`HELD_WHOLE_AT_MOST`] however large that is: only 2 GiB was measured.
-const HELD_WHOLE_SIXTY_FOURTHS: u64 = 3;
+const HELD_WHOLE_SIXTY_FOURTHS: u64 = 2;
 
 impl MemoryFiles {
     /// The unflushed rows a node holds at most where nobody said: none where
@@ -297,13 +297,13 @@ mod tests {
     #[test]
     fn what_is_held_whole_is_never_without_a_limit() {
         let most = |max: &str| files(max, None).1.held_whole_at_most();
-        assert_eq!(most("1073741824\n"), 48 << 20);
-        assert_eq!(most("2147483648\n"), 96 << 20);
-        assert_eq!(most("4294967296\n"), 96 << 20);
-        assert_eq!(most("max\n"), 96 << 20);
-        assert_eq!(most("not a number\n"), 96 << 20);
+        assert_eq!(most("1073741824\n"), 32 << 20);
+        assert_eq!(most("2147483648\n"), 64 << 20);
+        assert_eq!(most("4294967296\n"), 64 << 20);
+        assert_eq!(most("max\n"), 64 << 20);
+        assert_eq!(most("not a number\n"), 64 << 20);
         let unreadable = MemoryFiles::at("nowhere".into(), Some("nowhere".into()));
-        assert_eq!(unreadable.held_whole_at_most(), 96 << 20);
+        assert_eq!(unreadable.held_whole_at_most(), 64 << 20);
     }
 
     /// The hard line is the share asked of the cgroup's limit, acting again
