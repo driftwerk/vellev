@@ -757,7 +757,8 @@ async fn a_writer_waits_for_a_copy_dropped_as_idle() {
 }
 
 /// DW-1214. However many writers are queued, their looks in the rest come
-/// apart, so that reads have the time between them.
+/// apart, so that reads have the time between them. A look is what marks the
+/// tenant; a writer refused without one holds no read off.
 #[tokio::test]
 async fn looks_in_the_rest_are_apart_however_many_writers_queue() {
     let shared = Shared::new();
@@ -766,10 +767,11 @@ async fn looks_in_the_rest_are_apart_however_many_writers_queue() {
         told.copy_waited_for_from = Some(0);
         told.copy_let_go_within = Duration::from_millis(300);
         told.reads_held_off_for = Duration::from_millis(100);
-        told.reads_held_off_at_most = Duration::from_secs(4);
+        told.reads_held_off_at_most = Duration::from_secs(8);
     });
     let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
     let _held = held.unwrap();
+    let began = std::time::Instant::now();
     let writers: Vec<_> = (0..16)
         .map(|_| {
             let node = node.clone();
@@ -780,20 +782,59 @@ async fn looks_in_the_rest_are_apart_however_many_writers_queue() {
             })
         })
         .collect();
-    // In the rest, from at most 4.3 s in to 6 s in.
-    tokio::time::sleep(Duration::from_millis(4400)).await;
-    let before = node.opens_given_up_for_a_copy();
+    // The rest lasts from 8 s after the first open began to 12 s after.
+    tokio::time::sleep(Duration::from_millis(8400).saturating_sub(began.elapsed())).await;
+    let (before, from) = (node.replay_marks(), std::time::Instant::now());
     for _ in 0..6 {
         let read = reading(&node, "acme");
         let answered = tokio::time::timeout(Duration::from_millis(500), read).await;
         assert!(answered.expect("held off in the rest").unwrap(), "no copy");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let looks = node.opens_given_up_for_a_copy() - before;
-    assert!(looks <= 2, "{looks} looks in 1.2 s");
+    let (looks, over) = (node.replay_marks() - before, from.elapsed());
+    assert!(began.elapsed() < Duration::from_secs(12), "past the rest");
+    assert!(looks <= 1 + over.as_secs(), "{looks} looks in {over:?}");
     for writer in writers {
         writer.abort();
     }
+}
+
+/// DW-1214. However many writers are queued in the rest, each has its answer
+/// soon: none waits its turn to look.
+#[tokio::test]
+async fn every_queued_writer_is_answered_soon_in_the_rest() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_millis(300);
+        told.reads_held_off_for = Duration::from_millis(100);
+        told.reads_held_off_at_most = Duration::from_secs(8);
+    });
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let _held = held.unwrap();
+    let began = std::time::Instant::now();
+    assert!(!within("the open", opening(&node, "acme")).await.unwrap());
+    // The rest lasts from 8 s after that open began to 12 s after.
+    tokio::time::sleep(Duration::from_millis(8200).saturating_sub(began.elapsed())).await;
+    let writers: Vec<_> = (0..40)
+        .map(|_| {
+            let node = node.clone();
+            tokio::spawn(async move { node.tenant(&tenant("acme")).await.err() })
+        })
+        .collect();
+    let answers = async {
+        for writer in writers {
+            let refused = writer.await.unwrap();
+            assert!(
+                matches!(refused, Some(NodeError::CopyHeld { .. })),
+                "{refused:?}"
+            );
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), answers)
+        .await
+        .expect("a queued writer waited too long");
 }
 
 /// M6-R3c. While a read waits for one tenant's writer, another tenant's

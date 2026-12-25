@@ -341,6 +341,7 @@ impl crate::Open {
 pub(crate) struct Replays {
     /// Which mark each is, and what closes as it goes.
     marked: Mutex<HashMap<TenantId, (u64, watch::Sender<()>)>>,
+    /// How many marks have been made.
     next: AtomicU64,
     /// By tenant, when the first opening began of those that have since
     /// given up, and when the last that only looked did.
@@ -357,6 +358,10 @@ impl Replays {
             tenant: tenant.clone(),
             id,
         }
+    }
+
+    pub(crate) fn marks(&self) -> u64 {
+        self.next.load(Ordering::Relaxed)
     }
 
     pub(crate) fn marked(&self, tenant: &TenantId) -> bool {
@@ -393,17 +398,18 @@ impl Replays {
         (within, retry_after)
     }
 
-    /// When an opening of `tenant` in the rest may look for the copy:
-    /// [`LOOKS_APART`] after the last gave up, so that however many queue,
-    /// reads have the time between.
-    fn next_look(&self, tenant: &TenantId, at_most: Duration) -> Option<Instant> {
+    /// Whether an opening of `tenant` in the rest looked for the copy less
+    /// than [`LOOKS_APART`] ago. Another one that finds it held does not
+    /// look too, so that however many queue, reads have the time between,
+    /// and none of them waits its turn.
+    fn just_looked(&self, tenant: &TenantId, at_most: Duration) -> bool {
         let now = Instant::now();
         let given_up = self.given_up.lock().expect("given up lock");
-        let &(first, looked) = given_up.get(tenant)?;
+        let Some(&(first, Some(looked))) = given_up.get(tenant) else {
+            return false;
+        };
         let resting = now >= first + at_most && now < first + at_most + at_most / 2;
-        looked
-            .filter(|_| resting)
-            .map(|looked| looked + LOOKS_APART)
+        resting && now < looked + LOOKS_APART
     }
 
     /// Keep `mark`, of an opening begun at `began` that gave up on the copy,
@@ -496,7 +502,7 @@ const SMALL_WITHOUT_A_BOUND: usize = 32 * 1024 * 1024;
 /// free: long enough for what of it another thread frees.
 const LOOKS_FOR: Duration = Duration::from_millis(200);
 
-/// How long after one such opening gave up the next may look.
+/// How long after one such opening gave up the next may look for a held copy.
 const LOOKS_APART: Duration = Duration::from_secs(1);
 
 /// The `Retry-After` of a read that waited that long.
@@ -679,6 +685,13 @@ impl Node {
         }
     }
 
+    /// How many times a writer here has held reads off a tenant to take its
+    /// copy.
+    #[doc(hidden)]
+    pub fn replay_marks(&self) -> u64 {
+        self.0.replays.marks()
+    }
+
     /// How many tenants this node keeps copies of for reads.
     pub fn copies(&self) -> usize {
         self.0.opened().followers.len()
@@ -829,9 +842,20 @@ impl Inner {
         committed: &Committed,
     ) -> Result<Replaying> {
         let at_most = self.settings.reads_held_off_at_most;
-        // No mark yet, and the copy where reads find it.
-        if let Some(at) = self.replays.next_look(tenant, at_most) {
-            tokio::time::sleep_until(at).await;
+        let from = self.settings.copy_waited_for_from.unwrap_or_else(|| {
+            let limit = self.unflushed.limit();
+            limit.map_or(SMALL_WITHOUT_A_BOUND, |limit| limit / SMALL_OF_THE_BOUND)
+        });
+        let small = |copy: &Followed| {
+            copy.resident() < from && copy.reached(committed.incarnation, committed.log_position)
+        };
+        // Refused with no mark, and the copy left where reads find it.
+        if self.replays.just_looked(tenant, at_most) && self.copy_held(tenant, small) {
+            self.opens_given_up.fetch_add(1, Ordering::Relaxed);
+            return Err(NodeError::CopyHeld {
+                tenant: tenant.clone(),
+                wait: COPY_HELD_RETRY_AFTER,
+            });
         }
         let (mark, following, mut waits) = {
             let mut open = self.opened();
@@ -840,17 +864,7 @@ impl Inner {
             let waits = open.dropped.get(tenant).cloned().unwrap_or_default();
             (mark, following, waits)
         };
-        let from = self.settings.copy_waited_for_from.unwrap_or_else(|| {
-            let limit = self.unflushed.limit();
-            limit.map_or(SMALL_WITHOUT_A_BOUND, |limit| limit / SMALL_OF_THE_BOUND)
-        });
-        waits.retain(|gone| {
-            let small = gone.copy().is_some_and(|copy| {
-                copy.resident() < from
-                    && copy.reached(committed.incarnation, committed.log_position)
-            });
-            gone.unfreed() && !small
-        });
+        waits.retain(|gone| gone.unfreed() && !gone.copy().is_some_and(|copy| small(&copy)));
         if waits.is_empty() {
             self.replays.got_in(tenant);
             return Ok(mark);
@@ -919,6 +933,20 @@ impl Inner {
             tenant: tenant.clone(),
             wait: retry_after,
         })
+    }
+
+    /// Whether anything is seen to hold a copy of `tenant` that a writer
+    /// would wait for: a read of one, or the opening of one.
+    fn copy_held(&self, tenant: &TenantId, small: impl Fn(&Followed) -> bool) -> bool {
+        let open = self.opened();
+        let kept = open.followers.get(tenant);
+        let kept = kept.is_some_and(|following| match following.get() {
+            // One of these is the node's own.
+            Some(copy) => Arc::strong_count(copy) > 1 && !small(copy),
+            None => following.asking.load(Ordering::Relaxed) > 0,
+        });
+        let mut dropped = open.dropped.get(tenant).into_iter().flatten();
+        kept || dropped.any(|gone| gone.copy().is_some_and(|copy| !small(&copy)))
     }
 
     /// The writer, if this node holds the tenant now.
