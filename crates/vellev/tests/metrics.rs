@@ -1735,6 +1735,23 @@ async fn how_long_tenants_have_gone_without_a_backup_and_how_backups_fail_are_re
     served.node.back_up_due().await.unwrap();
     served.node.read_backup_ages().await.unwrap();
     let text = served.app.metrics().encoded();
+    // DW-1005: a store in memory gives no MD5 ETags, so each tenant's one
+    // record was read and not remembered.
+    for (name, value) in [
+        ("vellev_backup_records_unproven_total", 2.0),
+        ("vellev_backup_summaries_unfit_total", 0.0),
+        ("vellev_backup_summary_bytes", 0.0),
+    ] {
+        assert_eq!(sample(&text, name, &[]), Some(value), "{name}: {text}");
+    }
+    for why in ["gone", "differed", "listing"] {
+        let held = sample(
+            &text,
+            "vellev_backup_prune_held_back_total",
+            &[("why", why)],
+        );
+        assert_eq!(held, Some(0.0), "{why}: {text}");
+    }
     assert_eq!(
         sample(&text, "vellev_backup_tenants", &[]),
         Some(2.0),

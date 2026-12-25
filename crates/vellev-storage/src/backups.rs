@@ -405,6 +405,11 @@ impl Backups {
         Self { places, ..self }
     }
 
+    /// These, remembering records in `summaries`.
+    pub fn remembering_in(self, _summaries: crate::summaries::Summaries) -> Self {
+        self
+    }
+
     /// These, timed by `clock` instead.
     pub fn timed_by(self, clock: Arc<dyn Clock>) -> Self {
         Self { clock, ..self }

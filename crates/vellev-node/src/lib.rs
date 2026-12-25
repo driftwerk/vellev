@@ -3464,6 +3464,11 @@ impl Node {
         self.0.embedders.local_models_loaded()
     }
 
+    /// What this node remembers of backup records, and could not.
+    pub fn backup_summaries(&self) -> vellev_storage::summaries::Counts {
+        Default::default()
+    }
+
     /// The memory budget this node holds its tenants to, if it has one:
     /// see [`Settings::memory`].
     pub fn memory_budget(&self) -> Option<usize> {
