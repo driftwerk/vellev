@@ -1222,9 +1222,10 @@ async fn reader_again(
     fresh: Freshness,
     collection: &CollectionName,
     embedded: &QueryEmbedding,
+    stage: &mut metrics::InParts,
 ) -> Result<Reader, ApiError> {
     let again = app.node()?.reader_again(tenant, fresh, embedded);
-    let reader = metrics::timed(Stage::Reader, again).await?;
+    let reader = stage.timed(again).await?;
     if reader.query_embedding(collection)?.embedding != embedded.embedding {
         return Err(ApiError::unavailable(format!(
             "{collection} was given another embedding model while the text was embedded; \
@@ -1255,7 +1256,8 @@ pub async fn nearest(
     let limit = app.limit(asked.limit)?;
     let carry = Carry::asked(asked.vectors, asked.vector_format);
     let oversample = app.oversample(asked.oversample)?;
-    let reader = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
+    let mut waited = metrics::InParts::of(Stage::Reader);
+    let reader = waited.timed(app.node()?.reader(&tenant, fresh)).await?;
     let (reader, vector) = match (asked.vector, &asked.text) {
         (Some(vector), None) => (reader, vector),
         (None, Some(text)) => {
@@ -1268,8 +1270,8 @@ pub async fn nearest(
                         "{collection} has no vector for that text; send a vector"
                     ))
                 })?;
-            let reader = reader_again(&app, &tenant, fresh, &collection, &embedded).await?;
-            (reader, vector)
+            let again = reader_again(&app, &tenant, fresh, &collection, &embedded, &mut waited);
+            (again.await?, vector)
         }
         _ => return Err(ApiError::invalid("send either a vector or a text")),
     };
@@ -1385,7 +1387,8 @@ pub async fn hybrid(
     let candidates = app.candidates(asked.candidates)?;
     let oversample = app.hybrid_oversample(asked.oversample, limit)?;
     let alpha = asked.alpha.unwrap_or(DEFAULT_ALPHA);
-    let reader = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
+    let mut waited = metrics::InParts::of(Stage::Reader);
+    let reader = waited.timed(app.node()?.reader(&tenant, fresh)).await?;
     let weighs_meaning = alpha > 0.0 && alpha <= 1.0;
     // Why the words alone decide, if the text could not be embedded: as
     // the search would have been refused had it not fallen back.
@@ -1415,8 +1418,8 @@ pub async fn hybrid(
                 }
                 Err(error) => return Err(error.into()),
             };
-            let reader = reader_again(&app, &tenant, fresh, &collection, &embedded).await?;
-            (reader, vector, degraded_by)
+            let again = reader_again(&app, &tenant, fresh, &collection, &embedded, &mut waited);
+            (again.await?, vector, degraded_by)
         }
     };
     let sampling = app.sampler().cloned();
