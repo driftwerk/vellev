@@ -1,4 +1,4 @@
-"""An ordinary light restart: a checkpoint that lists 200 small logs to replay,
+"""An ordinary light restart: a checkpoint that lists a few small logs to replay,
 opened by each image in turn, the order turned about each time.
 restart.py REPEATS NAME=IMAGE..."""
 import base64, json, random, statistics, struct, subprocess, sys, time, urllib.error, urllib.request, uuid
@@ -64,17 +64,17 @@ ok(call(BASE, "PUT", "/v1/tenants/t/collections/docs", json.dumps({"name": "docs
 call(PROXY, "GET", "/__hold")
 ok(call(BASE, "POST", "/v1/tenants/t/changes", rows(5000)))
 time.sleep(5)
-for _ in range(200):
+for _ in range(5):
     ok(call(BASE, "POST", "/v1/tenants/t/changes", rows(1)))
 call(PROXY, "GET", "/__release")
 for _ in range(300):
-    if gauge("vellev_unflushed_rows") == 200:
+    if gauge("vellev_unflushed_rows") == 5:
         break
     time.sleep(0.2)
 left = gauge("vellev_unflushed_rows")
 if left != 200:
     sys.exit(f"the checkpoint did not leave 200 rows to replay: {left} unflushed")
-print("PREPARED: a checkpoint of 5000 rows that lists 200 logs to replay", flush=True)
+print("PREPARED: a checkpoint of 5000 rows that lists 5 logs to replay", flush=True)
 sh("docker", "kill", "node")
 time.sleep(35)
 
