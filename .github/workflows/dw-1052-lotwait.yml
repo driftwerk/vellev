@@ -1,0 +1,30 @@
+name: DW-1052 a lot waits
+on:
+  push:
+    branches: [dw-1052-lotwait]
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: fails with the wait taken out
+        run: |
+          f=crates/vellev-storage/src/partition.rs
+          sed -i 's/at_once(move || adopted.free()).await?;/off_the_async_threads(move || drop(adopted));/' $f
+          git diff --stat
+          test "$(git diff --numstat | cut -f1)" = 1
+          if cargo test -p vellev-storage --lib the_next_lot_of_an_open > red.log 2>&1; then
+            cat red.log; echo "RED: it passed without the wait"; exit 1
+          fi
+          tail -30 red.log
+          grep -q "another lot was built meanwhile" red.log
+          echo "RED: failed as expected"
+          git checkout -q $f
+      - name: passes with the wait
+        run: |
+          cargo test -p vellev-storage --lib the_next_lot_of_an_open | tee green.log
+          grep -q "1 passed" green.log
+          echo "GREEN: passed"
+      - run: cargo clippy -p vellev-storage --all-targets -- -D warnings
+      - run: cargo test -p vellev-storage --no-fail-fast
