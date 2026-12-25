@@ -1,5 +1,5 @@
 # DW-1052 design: what one tenant may hold, and what builds may take
-Draft 7. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`), else marked. All MiB.
+Draft 8. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`) and one repeat at 2 GiB, 30 MiB with a different text in every row (run 51688888883), else marked. All MiB.
 
 ## Where it stands
 - **Today's code is killed:** 18 of 18 runs at 2 GiB (40 to 146 s), **5 of 6 at 4 GiB** (150 to 283 s). No acknowledged row missing in any. **4 GiB alone is no fix.**
@@ -17,28 +17,31 @@ A write is in one phase at a time (stage 1: no 100 ms sample had one sender's wr
 | baseline (est.; vectors over HTTP, a local model is **not** in it) | 30 | 30 | 30 | 30 | 30 | 30 |
 | fragmentation + metadata (earlier run) | 220 | 220 | 220 | 230 | 230 | 230 |
 | merge reservation (assumed cap) and what it replaced | 550 | 550 | 550 | 550 | 550 | 550 |
-| one flush, its gauge | 282 | 347 | 347 | 433 | 560 (est.) | 690 |
+| one flush, its gauge | 282 | 347 | 381 | 433 | 560 (est.) | 690 |
 | second live index (by finished indexes' size) | 55 | 55 | 55 | 55 | 55 | 55 |
-| **room for writes and tenants** | **604** | **539** | **539** | **2,184** | **2,057** | **1,927** |
+| **room for writes and tenants** | **604** | **539** | **505** | **2,184** | **2,057** | **1,927** |
 
-**What one write takes, by phase** (request + vectors made with their texts + the log's rows + the log's body + its frame). Vectors made are for real, differing texts: an estimate until the repeat run.
+**What one write takes, by phase.** The 30 MiB column is measured (repeat run); 8 and 15 are stage 1's counts, with the vectors made and the log's body scaled from it (est.).
 
 | Phase | 8 | 15 | 30 |
 |---|---|---|---|
-| waiting for its vectors (a reckoning, probably low) | 63 | 126 | 253 |
-| encoding: request, made, rows, body, frame | 225 | 451 | 894 |
-| publishing: the body gone | 173 | 347 | 686 |
-| applying: the frame gone (the rows in memory are counted as tenant) | 121 | 243 | 478 |
+| arriving and waiting for its vectors (`allocated` above an idle node) | about 90 (est.) | about 175 (est.) | 350 |
+| encoding: request, made with texts, rows, log body, frame | 230 | 461 | 912 |
+| publishing: the body gone | 173 | 347 | 685 |
+| applying: the frame gone (the rows in memory are counted as tenant) | 121 | 243 | 477 |
+
+912 is the measured parts added: request 29, made 206, rows 242, body 227, frame 208. The counter for them at once reads 705 because it never holds body and frame together.
 
 **Left for tenants**, one sender (room − encoding):
 
 | | 2 GiB, 8 | 2 GiB, 15 | 2 GiB, 30 | 4 GiB, 8 | 4 GiB, 15 | 4 GiB, 30 |
 |---|---|---|---|---|---|---|
-| as the code is | 379 | 88 | **−355** | 1,959 | 1,606 | 1,033 |
-| with `made` let go before encoding | 433 | 196 | −148 | 2,013 | 1,714 | 1,240 |
-| and the write line left where it is (first row) | 174 | −117 | −560 | 1,549 | 1,196 | 623 |
+| as the code is | 374 | 78 | **−407** | 1,954 | 1,596 | 1,015 |
+| `made` let go before encoding | 428 | 186 | −201 | 2,008 | 1,704 | 1,221 |
+| and the log written straight into the frame | 485 | 300 | **26** | 2,065 | 1,818 | 1,448 |
+| as the code is, the write line left where it is | 169 | −127 | −612 | 1,544 | 1,186 | 605 |
 
-Several senders: each further write committing takes its phase again, each waiting one its waiting figure. At 2 GiB, 8 MiB, one more waiting leaves about 316; the Vellev channel, taking waiting higher (not verified by me), has 225. A row of the test's shape costs about 3 KiB held, so **say roughly 75,000 rows on 2 GiB**, not 100,000. 4 GiB columns are a sum, **not tested**.
+**30 MiB writes on 2 GiB have no useful room even with both savings and one sender.** Several senders: each further write committing takes its phase again, each waiting one its waiting figure. A row of the test's shape costs about 3 KiB held, so **say roughly 75,000 rows on 2 GiB at 8 MiB writes**. 4 GiB columns are a sum, **not tested**.
 
 **The check against `allocated`** (stage 1, made vectors, median / highest, today's code, merges uncapped, the frame's counter held too long):
 
@@ -50,7 +53,7 @@ Several senders: each further write committing takes its phase again, each waiti
 It does not isolate a term: it includes tenants and merges. It confirms none of the lines above by itself.
 
 How far to trust it:
-- The copies are counted except where marked. In stage 1 the frame's counter outlived the frame, and the body was not counted (the log is encoded into one buffer and copied into the frame, `format.rs:415-450`); the repeat run counts both, and the total at once. 483 MiB was real in single samples at 30 MiB, briefly.
+- In stage 1 the frame's counter outlived the frame and the body was not counted (the log is encoded into one buffer and copied into the frame, `format.rs:415-450`).
 - With vectors supplied the copies are far smaller (rows and file about 15 at 8 MiB, 52 at 30).
 - Not in it: the curve pass, the cleaner, answers, request bytes as they arrive; a flush's replaced state (the freeing gauge reached 296 at 2 GiB and 543 at 4).
 - A flush does run beside a committing write (347 with 481 counted, seen in all three 2 GiB, 30 MiB runs).
@@ -64,14 +67,15 @@ Today, past 75% of memory (1,536 on 2 GiB; `memory.rs:56`) writes are refused wh
 ## Large writes: ways to make them fit
 | Way | Gain at 2 GiB, 30 MiB writes | Cost | What a caller sees |
 |---|---|---|---|
-| **A1. Let `made` go once the rows have their vectors** (nothing reads it after `partition.rs:2543`; the group committer hands it over, it keeps none) | 207 (est. until the repeat) | very small | nothing |
-| **A2. Hold fewer copies besides:** drop the request before encoding (#338 does), encode once instead of body then frame, move rows into memory instead of copying | up to about 230 more at encoding (est.). With A1, 30 MiB at 2 GiB: about break-even | code in the commit path | nothing |
+| **A1. Let `made` go once the rows have their vectors** (nothing reads it after `partition.rs:2543`; the group committer hands it over, it keeps none) | 206 measured at 30 MiB | very small | nothing |
+| **A2. Write the log straight into its frame**, room reserved up front (`framed` and `seal`, `format.rs`); a reservation too small would double the frame, so it must be an upper bound | 227 measured at 30 MiB. With A1, 2 GiB at 30 MiB: 26 left | code in the commit path | nothing |
+| **A3. Also** drop the request before encoding (#338 does) and move rows into memory instead of copying | 29 at encoding; more while applying | code in the commit path | nothing |
 | **B. Smaller largest write on small nodes** (`VELLEV_MAX_BODY_BYTES`) | 8 MiB leaves 291 | none to build | a 413: "this node takes writes of at most 8 MiB; send your rows in smaller requests" |
 | **C. Work a large write in pieces** | potentially that of B (est.) | large: a request is one log and all or nothing; pieces need several files under one commit, a format change. As separate commits they would show a half-done write | nothing, if it stays all or nothing |
 | **D. Refuse early** what cannot fit, from its size | none by itself; it is what makes B, or a limit, answer cleanly | small | retryable 429 if it does not fit now; 413 if it never would on this node |
 | **E. Smaller unflushed bound or merge cap** on small nodes | not measured | more segments, slower search | with a bound below what one write is reckoned at (about 250 for 30 MiB of this shape), that write is **refused for good** (`TooLarge`, `vellev-node/src/lib.rs:1532-1543`); a merge cap alone, nothing |
 
-**I would do A1 first** (it costs a line and no caller), **then B with D** (8 MiB on 2 GiB, the node saying so), then A2 if 15 MiB on 2 GiB matters. B is no fix by itself: today's code was killed with 8 MiB writes. None of these bounds recovery: that takes the tenant limit, admission of replayed rows, and freed pages handed back.
+**I would do A1 first** (it costs a line and no caller), **then A2** (with A1, 15 MiB on 2 GiB has about 300), **then B with D** (the node saying what it takes, on 2 GiB at most 15 MiB). B is no fix by itself: today's code was killed with 8 MiB writes. None of these bounds recovery: that takes the tenant limit, admission of replayed rows, and freed pages handed back.
 
 ## What was held at the last count before each kill
 | | 8 MiB bodies | 30 MiB bodies |
@@ -159,12 +163,12 @@ Every burst case, one sender then several, at least 5 minutes: never killed, no 
 ## The choice, for Kingsley
 One sender can write faster than a node can hold, and then it is killed, at 2 GiB and at 4. Something has to give.
 
-**(a) Refuse writes at a stated size.** Nothing acknowledged is lost; reads and deletes work; past the size a customer is told to delete rows or move to a bigger node. **On 2 GiB it needs (d) and all three changes:** freed pages handed back (CPU cost not measured), merges capped, the write line moved to the hard line (less margin). Then about 225 to 430 MiB for the whole node, roughly 75,000 rows of the test's kind: each tenant writing at once takes its own copies out of it. With the write line left where it is, about 170 with one sender and less with several: **then a 2 GiB node cannot usefully take this load.** Capped merges end clustered vector search (searches over a large collection stay exhaustive and slow as it grows; how much is not measured). Several busy tenants can leave another unable to open.
+**(a) Refuse writes at a stated size.** (Figures: one sender.) Nothing acknowledged is lost; reads and deletes work; past the size a customer is told to delete rows or move to a bigger node. **On 2 GiB it needs (d) and all three changes:** freed pages handed back (CPU cost not measured), merges capped, the write line moved to the hard line (less margin). At 8 MiB writes, about 370 to 490 MiB for the whole node, roughly 75,000 rows of the test's kind: each tenant writing at once takes its own copies out of it. With the write line left where it is, about 170 at 8 MiB with one sender and less with several: **then a 2 GiB node cannot usefully take this load.** Capped merges end clustered vector search (searches over a large collection stay exhaustive and slow as it grows; how much is not measured). Several busy tenants can leave another unable to open.
 
-**(b) A bigger node, with (a).** 4 GiB **alone is no fix** (5 of 6 died). With (a) and the changes, the sum gives about 1,000 MiB at 30 MiB writes (about 340,000 rows) to 1,950 at 8 MiB (about 650,000), one sender. Untested; 8 and 16 GiB not worked out here.
+**(b) A bigger node, with (a).** 4 GiB **alone is no fix** (5 of 6 died). With (a) and the changes, the sum gives about 1,000 MiB at 30 MiB writes (about 340,000 rows) to 1,950 at 8 MiB (about 650,000), as the code is, one sender. Untested; 8 and 16 GiB not worked out here.
 
 **(c) Keep the published search index on disk.** The text index is about two thirds of what a row costs, so a node might hold two to three times the rows (estimate). Much the largest job: a new on-disk format and new search, merge and load paths, with old data to carry across. It moves the limit and does not remove it.
 
-**(d) A smaller largest write on a small node:** 8 MiB instead of 32 on 2 GiB. A client sending more is told to send smaller requests; nothing is lost, but clients that send large batches must change.
+**(d) A smaller largest write on a small node:** 15 MiB (with A1 and A2) or 8 MiB (without) instead of 32 on 2 GiB. A client sending more is told to send smaller requests; nothing is lost, but clients that send large batches must change.
 
 **Recommended: 4 GiB as the smallest node for large writes, with (a). Offer 2 GiB only with (a) and (d), holding about 75,000 rows, and only if the burst test then passes. (c) only if rows per node matters enough.**
