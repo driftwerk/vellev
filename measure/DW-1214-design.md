@@ -4,18 +4,43 @@ For review. No product code has been changed.
 
 ## Measured
 
-A 2 GiB node restarted on 250 MiB unflushed (bound 256 MiB), one tenant,
-228,750 published rows, large writes. Harness: `measure/readcopy.py`; main at
-`bf6168d6`, #347 at `b40e5c03`; GitHub runners. Peak anonymous memory in MiB.
+A 2 GiB node restarted on an unflushed backlog, one tenant, 228,750 published
+rows, large writes. Harness: `measure/readcopy.py`; main at `bf6168d6`, #347 at
+`b40e5c03`; GitHub runners. Peak anonymous memory in MiB of 2,048; each job's
+figure is labelled with what it held unflushed (bound: 256 MiB).
 
-| first request | main | #347 |
-|---|---|---|
-| write | killed | survives, 1817 to 1920 |
-| read | survives, 1705 to 1856 | survives, 1713 to 1861 |
-| warming | survives, 1753 to 1915 | survives, 1722 to 1892 |
-| read, then write | **killed** | **killed** |
+| first request | unflushed | main | #347 | job |
+|---|---|---|---|---|
+| write | 250 | killed 3 of 3 | 1,817 | 51762287864, run 1 |
+| write | 250 | killed 3 of 3 | 1,920 | 51766615614, run 2 |
+| write | 380 | killed 3 of 3 | 1,799 | 51766615614, run 1 |
+| read | 250 | 1,705 | 1,713 | 51762287864, run 1 |
+| read | 250 | 1,856 | 1,861 | 51766615614, run 2 |
+| read | 380 | 1,940 | 1,945 | 51766615614, run 1 |
+| warming | 250 | 1,753 | 1,722 | 51762287864, run 1 |
+| warming | 250 | 1,915 | 1,892 | 51766615614, run 2 |
+| warming | 380 | 1,969 | 1,974 | 51766615614, run 1 |
+| read, then write | 250 | **killed 3 of 3** | **killed 3 of 3** | 51766615614, run 2 |
+| read, then write | 380 | **killed 3 of 3** | **killed 3 of 3** | 51766615614, run 1 |
 
-"Read, then write" comes from one job so far (3 starts of 3 on each).
+The two jobs at 250 MiB differ by up to 170 MiB, so a single figure is not a
+bound.
+
+**How the backlog passes the bound.** A write is refused only when what is
+already held has reached the bound (`unflushed.rs:400-420`); its own size is
+added after it is let in (`477-487`). So from just under 256 MiB one more write
+goes through, here about 125 MiB: 250 became 380. A single write over the bound
+is refused, so by that reading the most is just under twice the bound, 512 MiB
+on a 2 GiB node. Not measured. These backlogs were filled on 4 GiB at a 2 GiB
+node's bound; whether a 2 GiB node holding this much published data would reach
+380 MiB before refusing for memory is not shown.
+
+**Reads and warming at 380 MiB are close to the limit:** about 105 MiB spare for
+a read and 75 MiB for warming. **Step 1 does nothing for either**: it removes
+the second copy, and these have only one. Step 2 is what lowers the peak of a
+read's copy, and of a warmed one, by an amount not measured. Step 3 would avoid
+the warming case here, as the copy (968 MB) is over the 512 MB memory setting
+and would not be opened; it does nothing for a read.
 
 Not measured: many small waiting writes at the full bound, a checkpoint with a
 long list of logs to replay, several tenants at once, two nodes.
@@ -210,9 +235,11 @@ a write.
 
 `readwrite` survives 3 of 3 on both large jobs at 2 GiB, with no acknowledged
 row missing (the harness does not check rows yet: to be added), and reads of the
-tenant wait no longer than the writer's open. The best case is the write-only
-peak, 1,920 of 2,048 MiB at worst so far: about 128 MiB spare. Under about
-100 MiB spare will be reported as such.
+tenant wait no longer than the writer's open. The read comes first, so its peak
+is a floor: step 1 cannot bring read-then-write below the read alone. At 250 MiB
+that leaves about 190 MiB spare at worst, at 380 MiB about 105 MiB, and less if
+freed memory is not reused by the writer's open. Under about 100 MiB spare will
+be reported as such.
 
 ## Later, separate changes
 

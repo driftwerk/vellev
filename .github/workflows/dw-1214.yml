@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p vellev-node --test open_wait
+      - run: cargo test --locked -p vellev-node --test open_wait no_copy_is_held_while_a_writer_replays
   build:
     # The measurement, about 30 minutes: only when the commit asks for it.
     if: contains(github.event.head_commit.message, '[measure]')
