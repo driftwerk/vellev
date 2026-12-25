@@ -887,6 +887,7 @@ async fn copy(source: &Source, tenant: &Tenant, options: &Options) -> Result<Rep
         plan.runs.clone_from(&state.runs);
         plans.push(plan);
     }
+    state.preparing = false;
     state.save(&options.state)?;
 
     for plan in &mut plans {
@@ -899,6 +900,12 @@ async fn copy(source: &Source, tenant: &Tenant, options: &Options) -> Result<Rep
             // has no entry only where the collection held nothing.
             let name = &plan.schema.name;
             let noted = tenant.collection(&imports()).get(Binding::id(name)).await?;
+            // Writing over another run's note would hide from the end of
+            // this one that it had begun.
+            let noted = noted.filter(|noted| {
+                let run = noted.properties.get(RUN).and_then(Value::as_str);
+                run == state.runs.last().map(String::as_str)
+            });
             let noted = noted.as_ref().map(Binding::held).transpose()?;
             let Some((_, at)) = noted.filter(|(noted, _)| *noted == plan.binding) else {
                 bail!(
@@ -2255,7 +2262,15 @@ impl<'a> Copying<'a> {
             match self.tenant.apply(notes.to_vec()).await {
                 Ok(_) => {}
                 Err(error) if matches!(refusal(&error), Some(Refusal::Overtaken)) => {
-                    match self.met(notes).await? {
+                    let met = match self.met(notes).await {
+                        Ok(met) => met,
+                        Err(read) => {
+                            return Err(error).wrap_err_with(|| {
+                                format!("the node refused a write to {name}, and reading it again to say why failed too: {read}")
+                            })
+                        }
+                    };
+                    match met {
                         Met::Late => {
                             return Err(error).wrap_err_with(|| {
                                 format!("a write to {name} that this import sent earlier arrived late, after the ledger was read: run the import again")
@@ -3479,6 +3494,12 @@ struct Progress {
     /// ledger stamped with none of them is another import's.
     #[serde(default)]
     runs: Vec<String>,
+    /// That no run by this file has yet got through preparing its
+    /// classes. It is kept by then for the ids of its runs, and holds the
+    /// next to neither source nor tenant: what one run refused to go on
+    /// with may be set right.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preparing: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3512,7 +3533,7 @@ impl Progress {
     fn load(path: &Path, source: &Source, tenant: &Tenant) -> Result<Self> {
         let from = source.named(true);
         let into = tenant.id().to_string();
-        let progress = match std::fs::read(path) {
+        let mut progress = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
                 .wrap_err_with(|| format!("reading the import state in {}", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3522,12 +3543,16 @@ impl Progress {
                     started: Utc::now().timestamp_millis(),
                     classes: BTreeMap::new(),
                     runs: Vec::new(),
+                    preparing: true,
                 })
             }
             Err(error) => {
                 return Err(error).wrap_err_with(|| format!("reading {}", path.display()))
             }
         };
+        if progress.preparing {
+            (progress.from, progress.into) = (from.clone(), into.clone());
+        }
         if (&progress.from, &progress.into) != (&from, &into) {
             bail!(
                 "{} is the state of an import from {} into {}, not from {from} into {into}; if this is that Weaviate at another address, name it as it was named then",

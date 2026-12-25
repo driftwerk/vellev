@@ -838,8 +838,12 @@ whole (write beside it and rename), so that none is read half-written.
   besides, what a node commits together with other writers' requests.
 - Two runs with the same state file: the second is refused. Two with
   different ones are not kept apart, but the ledger is written only over
-  what was read, at the version it was read at: a run that finds it
-  written under it stops.
+  what was read, at the version it was read at. A run that finds it
+  written under it by another import stops; one that meets a late write
+  of its own import carries on where it is copying or removing that
+  object, and otherwise stops saying to run it again. A run also stops at
+  its end if the note of a collection names a run other than itself,
+  unless the import of it was ended.
 - A node of 0.1 among those asked refuses a write conditional on a
   version; the run stops at it, saying so, with or without
   `--skip-refused`.

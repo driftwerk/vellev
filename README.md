@@ -189,9 +189,25 @@ Two imports of a tenant must not run at once, from one machine or two.
 A state file keeps out a second run that shares it, and nothing keeps
 out one with another. So every write over a ledger entry, and every
 forgetting of one, is made only if the entry is still at the version it
-was read at, and every first note of one only if there is still none: a
-run that finds the ledger written under it stops, saying so, having
-made nothing of the step that found it.
+was read at, and every first note of one only if there is still none, so
+a step that meets a write made meanwhile makes nothing.
+
+That write can be the import's own: one a stopped run, or a try given up
+on, had still on its way. Each entry, and the note of where a collection
+was imported from, names the run that wrote it, and the state file keeps
+the ids of its last 64 runs. Where an object is being copied or removed
+and the entry met is one of theirs, the run reads again and carries on.
+It stops, saying that its own write arrived late and to run it again,
+where the write is of the note, or of ledger entries written by
+themselves. It stops too where an entry is gone, as nothing then says
+who removed it: the message says it may have been an earlier delete of
+the import's own, or another import. It stops as for another import
+where what it met names no run the state file knows: another's, or its
+own if the state file was lost or the write was sent by an earlier
+release. And at its end a run stops if the note of a collection it
+copied names another run than itself, unless the import of the
+collection was ended: an import that began meanwhile wrote it, even one
+from a copy of the state file.
 
 The import keeps one more collection in the tenant, `vellev_imports`,
 which says of each class where it was imported from and how. If that

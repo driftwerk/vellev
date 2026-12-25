@@ -2351,8 +2351,12 @@ async fn an_object_stored_by_a_try_whose_answer_was_lost_is_not_listed_as_refuse
     let report = importing.run_as(&skipping).await.unwrap();
     assert!(importing.front.spent());
     assert_eq!(report.classes[importing.class].refused, BTreeMap::new());
+    // Nothing else reads the ledger strongly here: the note of where the
+    // class came from is read so at the end of every run.
+    let strong = importing.front.asked(" strong");
+    let ledger = format!("/collections/vellev_imported_{}/", importing.class);
     assert!(
-        !importing.front.asked(" strong").is_empty(),
+        strong.iter().any(|(_, line)| line.contains(&ledger)),
         "whether it was stored is read strongly"
     );
     assert_eq!(counts(&report, importing.class), ([3, 0, 0, 0, 0], [3; 3]));
