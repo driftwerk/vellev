@@ -399,6 +399,21 @@ def trace(label, life, opened, seen):
 
 last = {}
 
+def stored():
+    """The store's files by kind: how many, and their bytes."""
+    kinds = {}
+    for line in inside("find /data/store -type f -exec stat -c '%s %n' {} +").splitlines():
+        size, path = line.split(" ", 1)
+        parent = path.rsplit("/", 2)[-2]
+        kind = parent if parent in ("log", "manifest", "segment", "index", "vectors") else "other"
+        count, total = kinds.get(kind, (0, 0))
+        kinds[kind] = (count + 1, total + int(size))
+    return kinds
+
+def said_stored(kinds):
+    each = ", ".join(f"{kind} {n} files {b} bytes" for kind, (n, b) in sorted(kinds.items()))
+    return f"{sum(n for n, _ in kinds.values())} files {sum(b for _, b in kinds.values())} bytes ({each})"
+
 def restarts(starts=RESTARTS, label="RESTART", more=False):
     """Each start is a life. Nothing warms a tenant the node writes for, so one
     write of 10 rows opens it; no other load."""
@@ -409,6 +424,7 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         stop = threading.Event()
         seen = list(lots())
         said_before = len(opening_said())
+        print(f"{label} {n}: stored before {said_stored(stored())}", flush=True)
         subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
         watched = threading.Thread(target=sample, args=(stop,), daemon=True)
         watched.start()
@@ -452,6 +468,8 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         print(f"{label} {n}: {said}, peak anon {peak}MiB, write taken {took}; most seen: {replayed}; lots built {built}, committed {done_}; {state()}", flush=True)
         print(f"{label} {n}: memory.peak {last['memory_peak']}MiB (file cache included), memory.events oom {last['oom']} "
               f"oom_kill {last['oom_kill']}, as last read{' before it died' if life['died'] else ''}", flush=True)
+        # A node still up may still be writing as this is counted.
+        print(f"{label} {n}: stored after {said_stored(stored())}{'' if life['died'] else ', the node still up'}", flush=True)
         if label.startswith("P-"):
             trace(label, life, opened, said_before)
         # The last is left as it is, so that its rows are counted on the node
