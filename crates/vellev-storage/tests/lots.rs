@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use vellev_storage::Batch;
 
 /// Every live object of `notes` and its `n`.
 fn seen(state: &State) -> Vec<(ObjectId, i64)> {
