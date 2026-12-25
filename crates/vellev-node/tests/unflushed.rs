@@ -1019,3 +1019,43 @@ async fn a_full_tenant_may_delete_and_correct_its_rows() {
     full.write(deletes).await.unwrap();
     written(&full, rows..rows + 10).await;
 }
+
+/// Writing and deleting over and over leaves the live rows few and the dead
+/// many: writes are then refused for now, never for good, the dead are
+/// merged away and writing goes on, and the memory stays by its capacity.
+#[tokio::test]
+async fn a_tenant_that_writes_and_deletes_is_held_to_its_memory_and_goes_on() {
+    let capacity = 200 * 1024;
+    let node = node_of_capacity(capacity);
+    let churned = tenant(&node, "churned").await;
+    let mut waited = 0;
+    for n in 0..200u128 {
+        let rows = n * 10..n * 10 + 10;
+        let written: Vec<Mutation> = rows.clone().map(note).collect();
+        let mut tries = 0;
+        loop {
+            match churned.write(written.clone()).await {
+                Ok(_) => break,
+                Err(NodeError::Full { .. }) => {
+                    waited += 1;
+                    tries += 1;
+                    assert!(tries < 2000, "never made room at {n}");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(other) => panic!("{other}"),
+            }
+        }
+        // Deletes always pass.
+        let deletes: Vec<Mutation> = rows
+            .map(|row| Mutation::Delete {
+                collection: CollectionName::new("notes").unwrap(),
+                id: ObjectId(uuid::Uuid::from_u128(row)),
+                only_if_version: None,
+            })
+            .collect();
+        churned.write(deletes).await.unwrap();
+        let resident = churned.read(State::resident);
+        assert!(resident <= capacity * 3 / 2, "{resident} at {n}");
+    }
+    assert!(waited > 0, "the dead were never waited for");
+}

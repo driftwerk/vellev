@@ -904,8 +904,9 @@ impl Config {
                 Some(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
                 None => memory.unflushed_bytes(),
             },
-            hard_line: memory.hard_line(self.memory_hard_line_percent),
+            // Read before the line takes the files.
             tenant_capacity: memory.tenant_capacity(self.tenant_memory_percent),
+            hard_line: memory.hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };
         if let Some(problem) = settings.request_bounds.grace_problem(settings.grace) {

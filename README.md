@@ -546,7 +546,11 @@ live rows together. A write that would take it past is refused with 507
 give the node more memory. Deletes are always taken, and a write that only
 replaces rows there are, with none larger, is taken a twelfth past the share.
 This is judged by what the node reckons rows take, not by the process's
-measured memory, and 0 turns it off. A node serving tenants with large writes
+measured memory, and 0 turns it off. Rows deleted or replaced stay in memory
+until merged away: while they take a tenant a sixth past the share, its
+writes are refused with 429 to be tried again, and it is merged sooner. A
+merge needs room for its build; where there is none the refusals go on, and
+deletes are still taken. A node serving tenants with large writes
 needs at least 4 GiB; one with less starts as ever and says so in its log.
 - That capacity, measured: under five minutes of bulk writes a 2 GiB node (3
   CPUs, 768-dimension vectors, about 710 bytes of text a row, three tenants)

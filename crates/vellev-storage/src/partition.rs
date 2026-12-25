@@ -69,6 +69,10 @@ const RESTORED_DECODED_AT_ONCE: usize = 2;
 
 /// How many segments an open fetches besides what the node has spare.
 const FETCHED_AHEAD: usize = 2;
+
+/// The share of a segment's rows dead at which it is rewritten while dead
+/// rows are being reclaimed.
+const RECLAIMED_STALE: f64 = 0.1;
 /// How many times in all a restore from another store tries a step on
 /// local disk that did not answer in time, as it loads the state.
 const RELOAD_TRIES: usize = 3;
@@ -1696,6 +1700,9 @@ pub struct Writer {
     merges_spared: AtomicBool,
     /// Merges refused for that.
     merges_refused: AtomicU64,
+    /// Set while dead rows are to be merged away sooner than they would be:
+    /// see [`Writer::reclaim_dead`].
+    reclaiming: AtomicBool,
     /// How many rows passes hold the writer's segments off the async
     /// threads: one begins only under `merge_stop`'s lock, and is read
     /// under it.
@@ -2161,6 +2168,7 @@ impl Writer {
             lost: AtomicBool::new(false),
             merges_spared: AtomicBool::new(false),
             merges_refused: AtomicU64::new(0),
+            reclaiming: AtomicBool::new(false),
             rows_passes: Arc::default(),
             merge_task: std::sync::Mutex::new(None),
             merge_builds: MergeBuilds::new(MERGE_BUILDS),
@@ -4186,6 +4194,9 @@ impl Writer {
             let merging = self.merging_in_room();
             let ((reckoned, over_cap), passed_over) = self.partition.read(|state| {
                 let (merge, over_cap) = state.merge_within(&merging, spilled);
+                if merge.is_none() {
+                    self.reclaiming.store(false, Ordering::SeqCst);
+                }
                 // Whether the merge due was passed over for want of room,
                 // for another or for none.
                 let passed_over = merging.room != usize::MAX
@@ -4307,6 +4318,14 @@ impl Writer {
     #[doc(hidden)]
     pub fn merges_refused(&self) -> u64 {
         self.merges_refused.load(Ordering::SeqCst)
+    }
+
+    /// Have merges rewrite a segment with even a small share of its rows
+    /// dead, until none is left to merge: for a tenant whose dead rows take
+    /// memory it is short of. Each rewrite needs room for its build, as any
+    /// merge does.
+    pub fn reclaim_dead(&self) {
+        self.reclaiming.store(true, Ordering::SeqCst);
     }
 
     /// Whether the tenant is spared: see [`Self::spare_merges`].
@@ -4720,7 +4739,12 @@ impl Writer {
 
     /// [`Self::merging`], held to the room in memory there is now.
     fn merging_in_room(&self) -> Merging {
+        let stale = match self.reclaiming.load(Ordering::SeqCst) {
+            true => self.merging.stale.min(RECLAIMED_STALE),
+            false => self.merging.stale,
+        };
         Merging {
+            stale,
             room: self.merge_builds.room(),
             ..self.merging
         }

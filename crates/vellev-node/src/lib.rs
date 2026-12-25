@@ -1531,17 +1531,41 @@ impl Tenant {
             + self.work.waiting.load(Ordering::SeqCst);
         let after = held.saturating_add(reckoned);
         if after <= capacity {
-            return Ok(());
+            return self.fits_with_the_dead(reckoned, capacity);
         }
         let replaced = replaced.unwrap_or_else(|| self.read(|s| s.replaced(&batch.mutations)));
         let corrects = replaced.is_some_and(|old| reckoned <= old);
         if corrects && after <= capacity.saturating_add(capacity / FOR_CORRECTIONS) {
-            return Ok(());
+            return self.fits_with_the_dead(reckoned, capacity);
         }
         Err(NodeError::OverCapacity {
             tenant: self.work.id.clone(),
             held,
             capacity,
+        })
+    }
+
+    /// Refuse a write for now, to be tried again, while rows deleted or
+    /// replaced and not merged away take the tenant's memory past its
+    /// capacity by more than [`FOR_THE_DEAD`] allows: what the live rows
+    /// alone do not show. Has them merged away sooner.
+    fn fits_with_the_dead(&self, reckoned: usize, capacity: usize) -> Result<()> {
+        let (resident, live) = self.read(|state| (state.resident(), state.resident_live()));
+        let actual = resident
+            .saturating_add(reckoned)
+            .saturating_add(self.work.coming.load(Ordering::SeqCst))
+            .saturating_add(self.work.waiting.load(Ordering::SeqCst));
+        if resident == live || actual <= capacity.saturating_add(capacity / FOR_THE_DEAD) {
+            return Ok(());
+        }
+        // Those still unflushed go with a flush, and those in segments with
+        // a merge.
+        self.work.writer.reclaim_dead();
+        self.work.press();
+        self.work.round_due.notify_one();
+        Err(NodeError::Full {
+            tenant: self.work.id.clone(),
+            wait: Duration::from_secs(1),
         })
     }
 
@@ -2494,6 +2518,9 @@ const RESTORE_WAITS: usize = 3;
 /// The part of a tenant's capacity over again that writes replacing its rows
 /// may take: the rows replaced stay in memory until they are merged away.
 const FOR_CORRECTIONS: usize = 12;
+/// The part of a tenant's capacity over again that its memory may take with
+/// the rows deleted or replaced and not yet merged away.
+const FOR_THE_DEAD: usize = 6;
 
 /// How long a tenant or copy is kept after it was last used, whatever the
 /// memory budget.
