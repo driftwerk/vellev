@@ -720,7 +720,7 @@ fn summaries(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fm
     let counter = ConstCounter::new(0u64);
     let mut family = encoder.encode_descriptor(
         "backup_prune_held_back",
-        "Passes that had something to prune and deleted nothing, by why: a record was gone when read (gone), a record always kept read otherwise than before (differed), or the records changed while the pass ran (listing)",
+        "Passes that deleted nothing for want of a sure view of the records, whether or not there was anything to prune, by why: a record was gone when read (gone), a record always kept read otherwise than before (differed), or the records changed while the pass ran (listing)",
         None,
         counter.metric_type(),
     )?;

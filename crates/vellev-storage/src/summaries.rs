@@ -137,7 +137,8 @@ impl Memory {
     }
 }
 
-/// Why a pass that had something to delete deleted nothing.
+/// Why a pass deleted nothing. A record gone is counted whether or not the
+/// pass had anything to delete, as it stops before it knows.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum HeldBack {
     /// A record listed was gone when read.
@@ -259,6 +260,10 @@ impl Summaries {
 
     /// Remember `memory`, if there is room for it.
     pub(crate) fn put(&self, tenant: &TenantId, under: String, mut memory: Memory) {
+        // What lies under another path is of a tenant of this name that has
+        // gone since, and would only take up room.
+        self.kept()
+            .retain(|(of, other), _| of != tenant || *other == under);
         if memory.records.is_empty() {
             return;
         }
@@ -313,5 +318,38 @@ mod tests {
         assert!(!tag(Some(ABC)).proves(b"abd"));
         assert!(!tag(Some("1a-5f-3")).proves(b"abc"));
         assert!(!tag(None).proves(b"abc"));
+    }
+
+    fn one_record() -> Memory {
+        let summary = Summary {
+            taken_at: DateTime::<Utc>::default(),
+            partial: false,
+            holds_data: true,
+            files: Vec::new(),
+        };
+        let mut memory = Memory::default();
+        memory
+            .records
+            .insert("key".to_string(), (tag(None), summary));
+        memory
+    }
+
+    #[test]
+    fn a_tenant_made_again_leaves_nothing_of_the_one_before() {
+        let tenant = TenantId::new("acme").unwrap();
+        let other = TenantId::new("beta").unwrap();
+        let summaries = Summaries::default();
+        summaries.put(&other, "other".to_string(), one_record());
+        let others = summaries.bytes();
+        summaries.put(&tenant, "before".to_string(), one_record());
+        let both = summaries.bytes();
+
+        summaries.put(&tenant, "after".to_string(), one_record());
+        assert_eq!(summaries.bytes(), both);
+        assert!(summaries.take(&tenant, "before").records.is_empty());
+
+        // Nor when there is nothing of the new one to keep.
+        summaries.put(&tenant, "again".to_string(), Memory::default());
+        assert_eq!(summaries.bytes(), others);
     }
 }
