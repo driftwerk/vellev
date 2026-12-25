@@ -1395,6 +1395,9 @@ impl Blobs for Within {
     fn creates_at_most(&self) -> Option<usize> {
         self.inner.creates_at_most()
     }
+    fn lists_from_in_key_order(&self) -> bool {
+        self.inner.lists_from_in_key_order()
+    }
     fn lands_within(&self) -> Duration {
         self.inner.lands_within()
     }
@@ -1511,6 +1514,9 @@ impl Blobs for Deleting {
     }
     fn creates_at_most(&self) -> Option<usize> {
         self.inner.creates_at_most()
+    }
+    fn lists_from_in_key_order(&self) -> bool {
+        self.inner.lists_from_in_key_order()
     }
     fn lands_within(&self) -> Duration {
         self.inner.lands_within()
@@ -2060,6 +2066,9 @@ async fn finished<T: Send + 'static>(
         .await
         .map_err(|error| StorageError::Background(error.to_string()))?
 }
+
+#[cfg(test)]
+mod listing_order_tests;
 
 #[cfg(test)]
 mod tests {
