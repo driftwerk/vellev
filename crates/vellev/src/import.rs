@@ -59,6 +59,11 @@ use vellev_core::{
 /// changed it meanwhile, before it is left to that writer.
 const ATTEMPTS: u32 = 5;
 
+/// How many entries are read at once to say why a write of several was
+/// refused, and how long that may take in all.
+const AT_ONCE: usize = 8;
+const LOOKING: Duration = Duration::from_secs(60);
+
 /// What a class's ledger is called, before the class's name. No class of
 /// Weaviate's can have such a name: theirs begin with a capital.
 const LEDGER: &str = "vellev_imported_";
@@ -1920,8 +1925,9 @@ impl<'a> Copying<'a> {
     /// As [`Self::alone`], but going on from an entry this import wrote:
     /// a write an earlier try or run sent can arrive after the ledger
     /// was read. An import running from a copy of the state file wrote
-    /// such an entry too, so the run goes on only if what it has of
-    /// Weaviate, `now`, still holds beside it.
+    /// such an entry too, so an object is removed only if Weaviate, asked
+    /// again, still does not hold it; one it holds is settled with care
+    /// for how late the entry is, by [`Self::settle`].
     async fn unmet(
         &self,
         id: ObjectId,
@@ -1939,56 +1945,93 @@ impl<'a> Copying<'a> {
         if !self.ours(again.run.as_deref()) {
             return Err(another);
         }
-        match now {
-            Now::Holds(item) => Self::unpassed(item, again),
-            Now::Gone => {
-                let class = &self.plan.class;
+        if matches!(now, Now::Gone) {
+            // As before any removal, Weaviate is asked twice, a pause
+            // apart.
+            let class = &self.plan.class;
+            self.weaviate.steady(class, &self.plan.binding).await?;
+            let mut held = self.weaviate.held_by_all(class, id).await?;
+            if !held {
+                tokio::time::sleep(self.options.confirm).await;
                 self.weaviate.steady(class, &self.plan.binding).await?;
-                let held = self.weaviate.held_by_all(class, id).await?;
-                self.weaviate.steady(class, &self.plan.binding).await?;
-                if held {
-                    bail!("the ledger's entry for {id} changed under the import, and Weaviate holds the object again: run the import again, and see that none is running from a copy of its state file. If none is, {OTHER_IMPORT}");
-                }
-                Ok(())
+                held = self.weaviate.held_by_all(class, id).await?;
             }
-        }
-    }
-
-    /// Stop the run if `entry` is of a later change of the object than
-    /// `item`: writing the item over it would take the object back.
-    fn unpassed(item: &Item, entry: &Entry) -> Result<()> {
-        if let (Some(noted), Some(read)) = (entry.updated, item.updated) {
-            if noted > read {
-                let id = item.id;
-                bail!("the ledger's entry for {id} is of a later change of the object than this run read: is an import running from a copy of this state file? {OTHER_IMPORT}");
+            self.weaviate.steady(class, &self.plan.binding).await?;
+            if held {
+                bail!("the ledger's entry for {id} changed under the import, and Weaviate holds the object again: run the import again once no import is running from a copy of its state file");
             }
         }
         Ok(())
     }
 
+    /// The object as the node that writes it has it.
+    async fn strongly(&self, id: ObjectId) -> Result<Option<Stored>> {
+        let records = self.tenant.strong().collection(&self.data());
+        Ok(records.get(id).await?)
+    }
+
+    /// Whether `changes` write only the ledger, on the word of a read of
+    /// the object that found it missing, or not as `hash` says: a node
+    /// behind shows as much of an object another node already has.
+    fn doubted(&self, changes: &[Change], stored: Option<&Stored>, hash: &str) -> bool {
+        let ledger = &self.plan.ledger_name;
+        let notes = |change: &Change| match change {
+            Change::Insert { collection, .. }
+            | Change::Upsert { collection, .. }
+            | Change::Delete { collection, .. } => collection == ledger,
+            _ => false,
+        };
+        !changes.is_empty()
+            && changes.iter().all(notes)
+            && stored.and_then(|stored| self.plan.hash(stored)).as_deref() != Some(hash)
+    }
+
+    /// As [`Self::settling`], reading the object strongly before going by
+    /// its absence or difference to write the ledger alone.
+    async fn weighed(
+        &self,
+        item: &Item,
+        entry: Option<&Entry>,
+        stored: Option<Stored>,
+        adopted: bool,
+    ) -> Result<(Vec<Change>, Settled)> {
+        let first = self.settling(item, entry, stored.as_ref(), adopted);
+        if !(Self::reads(item, entry) && self.doubted(&first.0, stored.as_ref(), &item.hash)) {
+            return Ok(first);
+        }
+        let stored = self.strongly(item.id).await?;
+        Self::versioned(&stored)?;
+        Ok(self.settling(item, entry, stored.as_ref(), adopted))
+    }
+
     /// What the writes `notes` asks for met, where they were refused.
     async fn met(&self, notes: &[Change]) -> Result<Met> {
+        let written = |note: &Change| match note {
+            Change::Insert { id, .. } => Some((*id, None)),
+            Change::Upsert {
+                id,
+                only_if_version,
+                ..
+            }
+            | Change::Delete {
+                id,
+                only_if_version,
+                ..
+            } => Some((*id, *only_if_version)),
+            _ => None,
+        };
+        let asked: Vec<_> = notes.iter().filter_map(written).collect();
         let (mut late, mut removed) = (false, false);
-        for note in notes {
-            let (id, read_at) = match note {
-                Change::Insert { id, .. } => (*id, None),
-                Change::Upsert {
-                    id,
-                    only_if_version,
-                    ..
+        for asked in asked.chunks(AT_ONCE) {
+            let entries = asked.iter().map(|(id, _)| self.current(*id));
+            let entries = futures::future::try_join_all(entries).await?;
+            for ((_, read_at), entry) in asked.iter().zip(entries) {
+                match entry {
+                    None => removed |= read_at.is_some(),
+                    Some(entry) if entry.at == *read_at => {}
+                    Some(entry) if self.ours(entry.run.as_deref()) => late = true,
+                    Some(_) => return Ok(Met::Another),
                 }
-                | Change::Delete {
-                    id,
-                    only_if_version,
-                    ..
-                } => (*id, *only_if_version),
-                _ => continue,
-            };
-            match self.current(id).await? {
-                None => removed |= read_at.is_some(),
-                Some(entry) if entry.at == read_at => {}
-                Some(entry) if self.ours(entry.run.as_deref()) => late = true,
-                Some(_) => return Ok(Met::Another),
             }
         }
         Ok(Met::Own { late, removed })
@@ -2267,7 +2310,14 @@ impl<'a> Copying<'a> {
             return Ok(());
         };
         let ids: Vec<ObjectId> = kept.iter().map(|(entry, _)| entry.id).collect();
-        let held = self.present(from, through, &ids).await?;
+        let mut held = self.present(from, through, &ids).await?;
+        // An entry is forgotten only on the word of the node that writes
+        // the object that there is none.
+        for (entry, _) in &kept {
+            if !held.contains(&entry.id) && self.strongly(entry.id).await?.is_some() {
+                held.push(entry.id);
+            }
+        }
         let mut changes = Vec::new();
         for (entry, now) in &kept {
             let holds = held.contains(&entry.id);
@@ -2307,9 +2357,14 @@ impl<'a> Copying<'a> {
             match self.tenant.apply(notes.to_vec()).await {
                 Ok(_) => {}
                 Err(error) if matches!(refusal(&error), Some(Refusal::Overtaken)) => {
-                    let met = match self.met(notes).await {
-                        Ok(met) => met,
-                        Err(read) => {
+                    let met = match tokio::time::timeout(LOOKING, self.met(notes)).await {
+                        Ok(Ok(met)) => met,
+                        Err(_) => {
+                            return Err(error).wrap_err_with(|| {
+                                format!("the node refused a write to {name}, and why was not fully established in {} seconds of reading it again", LOOKING.as_secs())
+                            })
+                        }
+                        Ok(Err(read)) => {
                             return Err(error).wrap_err_with(|| {
                                 format!("the node refused a write to {name}, and reading it again to say why failed too: {read}")
                             })
@@ -2431,12 +2486,44 @@ impl<'a> Copying<'a> {
         refused_before: bool,
     ) -> Result<Settled> {
         let mut before = None;
+        // What Weaviate holds, asked again, once the entry proved to be of
+        // a later change than what was read.
+        let mut fresh: Option<Item> = None;
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
                 let again = self.current(id).await?;
                 self.unmet(id, entry.as_ref(), again.as_ref(), now).await?;
                 entry = again;
             }
+            let after_refusal = attempt > 0 || refused_before;
+            // An entry of this import's, of a later change than the item:
+            // another run's, from a copy of the state file, or Weaviate
+            // has since been set back. Either way the item is not written
+            // over it: what Weaviate holds now is.
+            if let (true, Now::Holds(item), Some(noted)) =
+                (after_refusal && fresh.is_none(), now, &entry)
+            {
+                let later = matches!((noted.updated, item.updated), (Some(noted), Some(read)) if noted > read);
+                if later && self.ours(noted.run.as_deref()) {
+                    let class = &self.plan.class;
+                    let vectors = self.plan.vectors();
+                    let object = self.weaviate.object(class, id, vectors, Asked::All).await?;
+                    self.weaviate.steady(class, &self.plan.binding).await?;
+                    // Gone since: left to the next run to see to.
+                    let Some(object) = object else {
+                        return Ok(Settled::Same);
+                    };
+                    fresh = match object.item(self.plan, self.options)? {
+                        Ok(item) => Some(item),
+                        Err(why) if self.options.skip_refused => return Ok(Settled::Refused(why)),
+                        Err(why) => bail!("object {} of {}: {why}", object.id, class.class),
+                    };
+                }
+            }
+            let now = match &fresh {
+                Some(item) => Now::Holds(item),
+                None => now,
+            };
             let reads = match now {
                 Now::Holds(item) => Self::reads(item, entry.as_ref()),
                 Now::Gone => true,
@@ -2444,20 +2531,30 @@ impl<'a> Copying<'a> {
             let stored = match reads {
                 // After a refusal, as the node that writes it has it: a
                 // node behind may show an entry and not yet its object.
-                true if attempt > 0 || refused_before => {
-                    let records = self.tenant.strong().collection(&self.data());
-                    records.get(id).await?
-                }
+                true if after_refusal => self.strongly(id).await?,
                 true => self.plan.records.get(id).await?,
                 false => None,
             };
             Self::versioned(&stored)?;
             let (changes, settled) = match (now, &entry) {
                 (Now::Holds(item), entry) => {
-                    self.settling(item, entry.as_ref(), stored.as_ref(), adopted)
+                    let entry = entry.as_ref();
+                    match after_refusal {
+                        true => self.settling(item, entry, stored.as_ref(), adopted),
+                        false => self.weighed(item, entry, stored.clone(), adopted).await?,
+                    }
                 }
                 (Now::Gone, None) => return Ok(Settled::Same),
-                (Now::Gone, Some(entry)) => self.removing(entry, stored.as_ref()),
+                (Now::Gone, Some(entry)) => {
+                    let first = self.removing(entry, stored.as_ref());
+                    if after_refusal || !self.doubted(&first.0, stored.as_ref(), &entry.hash) {
+                        first
+                    } else {
+                        let stored = self.strongly(id).await?;
+                        Self::versioned(&stored)?;
+                        self.removing(entry, stored.as_ref())
+                    }
+                }
             };
             if changes.is_empty() {
                 return Ok(settled);
@@ -2550,22 +2647,8 @@ impl<'a> Copying<'a> {
                         }
                         let entry = self.current(id).await?;
                         let now = Now::Holds(&step.item);
-                        match &step.noted {
-                            Some(noted) => {
-                                self.unmet(id, noted.as_ref(), entry.as_ref(), now).await?
-                            }
-                            // The ledger was not asked when the step was
-                            // made: an entry of this import's may be of a
-                            // run that is still going, from a copy of the
-                            // state file.
-                            None => {
-                                let ours = entry
-                                    .as_ref()
-                                    .filter(|entry| self.ours(entry.run.as_deref()));
-                                if let Some(entry) = ours {
-                                    Self::unpassed(&step.item, entry)?;
-                                }
-                            }
+                        if let Some(noted) = &step.noted {
+                            self.unmet(id, noted.as_ref(), entry.as_ref(), now).await?;
                         }
                         let settled = self.settle(id, now, entry, adopted, true);
                         made.push((id, settled.await?));
@@ -2653,18 +2736,18 @@ impl<'a> Copying<'a> {
             self.note_unknown(unknown).await?;
         }
         Self::versioned(held.values())?;
-        let step = |item: Item| {
+        let mut steps = Vec::new();
+        for item in items {
             let entry = known.remove(&item.id);
             let stored = held.remove(&item.id);
-            let (changes, settled) = self.settling(&item, entry.as_ref(), stored.as_ref(), true);
-            Step {
+            let (changes, settled) = self.weighed(&item, entry.as_ref(), stored, true).await?;
+            steps.push(Step {
                 item,
                 noted: Some(entry),
                 changes,
                 settled,
-            }
-        };
-        let steps = items.into_iter().map(step).collect();
+            });
+        }
         self.make(steps, true, copied).await.map(drop)
     }
 
@@ -3022,17 +3105,17 @@ impl<'a> Copying<'a> {
             .collect();
         let mut held = self.held(from, through, &read, span).await?;
         Self::versioned(held.values())?;
-        let step = |(item, entry): (Item, Option<Entry>)| {
+        let mut steps = Vec::new();
+        for (item, entry) in settling {
             let stored = held.remove(&item.id);
-            let (changes, settled) = self.settling(&item, entry.as_ref(), stored.as_ref(), false);
-            Step {
+            let (changes, settled) = self.weighed(&item, entry.as_ref(), stored, false).await?;
+            steps.push(Step {
                 item,
                 noted: Some(entry),
                 changes,
                 settled,
-            }
-        };
-        let steps = settling.into_iter().map(step).collect();
+            });
+        }
         let made = self.make(steps, false, copied).await?;
         for (_, settled) in &made {
             copied.mark(settled);

@@ -1191,38 +1191,43 @@ async fn an_entry_of_the_runs_own_met_while_an_object_is_settled_does_not_stop_i
 const LATER: i64 = 4_000_000_000_000;
 
 #[tokio::test]
-async fn an_entry_of_a_later_change_met_while_an_object_is_settled_stops_the_run() {
-    // As an import with a copy of the state file would leave it, having
-    // read the object since.
+async fn an_entry_later_than_weaviate_holds_met_while_settling_is_settled_from_weaviate() {
+    // As Weaviate set back since the entry was written would leave it.
     let raced = raced_entry("VellevImportRacedLater", true, Some(LATER)).await;
     let Some((importing, ended)) = raced else {
         return;
     };
-    let stopped = format!("{:#}", ended.unwrap_err());
-    assert!(stopped.contains("of a later change"), "{stopped}");
+    ended.unwrap();
     let entry = importing.entry(30).await.unwrap();
-    assert_eq!(entry["updated"], json!(LATER));
+    assert_ne!(entry["updated"], json!(LATER));
 }
 
 #[tokio::test]
-async fn an_entry_of_a_later_change_met_as_a_page_is_stored_stops_the_run() {
+async fn a_later_change_met_as_a_page_is_stored_is_read_from_weaviate_again() {
     let Some(mut importing) = Importing::new("VellevImportStoredLater", 10).await else {
         return;
     };
     importing.options.created_as = None;
     let (records, ledger) = (importing.records.clone(), importing.ledger());
+    let (weaviate, class) = (importing.weaviate.clone(), importing.class);
     let state = importing.options.state.clone();
-    // Before the first page is stored, after the note of the collection.
+    // Before the first page is stored, after the note of the collection,
+    // note 3 changes, and an import that read it since stores it.
     importing.front.before(1, &APPLY, move |_| async move {
-        records.put(oid(3), &mirrored(3)).await.unwrap();
+        weaviate.put(class, 3, changed(3)).await;
+        let mut since = Content::new(map(changed(3)));
+        since.vector = Some(vector(3));
+        records.put(oid(3), &since).await.unwrap();
         let entry = json!({ "hash": "a later one", "updated": LATER, "run": last_run(&state) });
         ledger.put(oid(3), &Content::new(map(entry))).await.unwrap();
     });
-    let stopped = format!("{:#}", importing.run().await.unwrap_err());
+    importing.run().await.unwrap();
     assert!(importing.front.spent());
-    assert!(stopped.contains("of a later change"), "{stopped}");
+    let held = importing.get(3).await.unwrap().properties;
+    assert_eq!(held["title"], json!("note 3 changed"));
     let entry = importing.entry(3).await.unwrap();
-    assert_eq!(entry["updated"], json!(LATER));
+    assert_eq!(entry.get("foreign"), None);
+    assert_ne!(entry["updated"], json!(LATER));
 }
 
 /// A run that removes note 3, whose object and entry are written again as
@@ -1307,9 +1312,38 @@ async fn a_late_write_whose_object_a_node_has_yet_to_show_is_not_left_as_another
     });
     let report = importing.run().await.unwrap();
     assert_eq!(report.outcome(true), Outcome::Settled);
-    let held = importing.get(30).await.unwrap().properties;
+    // Nothing the run read of the object took the rule up.
+    assert!(!importing.front.spent());
+    let collection = CollectionName::new(class).unwrap();
+    let records = importing.tenant.strong().collection(&collection);
+    let held = records.get(oid(30)).await.unwrap().unwrap().properties;
     assert_eq!(held["title"], json!("note 30 changed"));
     assert_eq!(importing.entry(30).await.unwrap().get("foreign"), None);
+}
+
+#[tokio::test]
+async fn a_changed_object_a_node_has_yet_to_show_is_not_left_as_anothers() {
+    let Some(mut importing) = Importing::new("VellevImportShownLate", 10).await else {
+        return;
+    };
+    importing.options.created_as = None;
+    importing.run().await.unwrap();
+    importing.weaviate.put(importing.class, 4, changed(4)).await;
+    // Nothing is refused: the first ordinary read of the object is just
+    // answered as by a node that has yet to have it.
+    let missing = json!({ "error": {
+        "code": "not_found", "message": "no such object", "missing": "object",
+    } });
+    let read = importing.read(4);
+    let ordinary = ["GET", read.as_str(), "!strong"];
+    let status = StatusCode::NOT_FOUND;
+    importing.front.answer(0, &ordinary, status, missing);
+    let report = importing.run().await.unwrap();
+    assert!(importing.front.spent());
+    assert_eq!(report.outcome(true), Outcome::Settled);
+    let held = importing.get(4).await.unwrap().properties;
+    assert_eq!(held["title"], json!("note 4 changed"));
+    assert_eq!(importing.entry(4).await.unwrap().get("foreign"), None);
 }
 
 #[tokio::test]
@@ -1324,22 +1358,32 @@ async fn a_class_that_begins_anew_in_a_run_stopped_at_another_is_walked_by_the_n
         ..importing.options.clone()
     };
     importing.run_as(&both).await.unwrap();
-    let beside = importing
-        .tenant
-        .collection(&CollectionName::new(other).unwrap());
-    importing.records.drop().await.unwrap();
-    beside.drop().await.unwrap();
+    // Each class loses its ledger, and a writer has deleted a row of each.
+    let classes = [importing.class, other];
+    let records = classes.map(|class| {
+        let collection = CollectionName::new(class).unwrap();
+        importing.tenant.collection(&collection)
+    });
+    for (class, records) in classes.iter().zip(&records) {
+        let ledger = CollectionName::new(format!("vellev_imported_{class}")).unwrap();
+        importing.tenant.collection(&ledger).drop().await.unwrap();
+        records.delete(oid(3)).await.unwrap();
+    }
 
-    // Whichever class is prepared first is made anew, and the other's
-    // note is refused.
-    let (status, body) = (StatusCode::FORBIDDEN, json!("held"));
-    importing.front.answer(1, &APPLY, status, body);
+    // Whichever class is prepared first begins anew, and the run stops as
+    // it reads the note of the other, before saving for it.
+    let noted = ["GET", "/collections/vellev_imports/objects/"];
+    let refusal = json!({ "error": { "code": "invalid", "message": "not now" } });
+    let status = StatusCode::BAD_REQUEST;
+    importing.front.answer(1, &noted, status, refusal);
     let _ = importing.run_as(&both).await.unwrap_err();
     assert!(importing.front.spent());
 
-    importing.run_as(&both).await.unwrap();
-    assert_eq!(importing.records.count(None).await.unwrap(), 10);
-    assert_eq!(beside.count(None).await.unwrap(), 10);
+    let report = importing.run_as(&both).await.unwrap();
+    for (class, records) in classes.iter().zip(&records) {
+        assert_eq!(report.classes[*class].withheld, 1, "{class}");
+        assert_eq!(records.count(None).await.unwrap(), 9, "{class}");
+    }
 }
 
 #[tokio::test]
@@ -1414,7 +1458,7 @@ async fn renoted(
 
 #[tokio::test]
 async fn an_import_ended_while_a_run_copies_is_not_taken_for_another_import() {
-    let Some(importing) = Importing::new("VellevImportEndedUnder", 10).await else {
+    let Some(importing) = Importing::new("VellevImportEndedMidRun", 10).await else {
         return;
     };
     importing.run().await.unwrap();
@@ -1436,7 +1480,8 @@ async fn a_note_of_another_run_is_not_written_over_when_taking_up_ends() {
     importing.run().await.unwrap();
     importing.unledgered().await;
     let read = format!("/collections/{}/list", importing.class);
-    let ended = renoted(&importing, &importing.front, &["POST", &read], |noted| {
+    let at = ["POST", read.as_str()];
+    let ended = renoted(&importing, &importing.front, &at, |noted| {
         noted.insert("run".into(), json!("another run"));
     });
     let stopped = format!("{:#}", ended.await.unwrap_err());
