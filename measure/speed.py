@@ -4,6 +4,7 @@ speed.py IMAGE REPEATS"""
 import base64, json, os, random, statistics, struct, subprocess, sys, time, urllib.error, urllib.request, uuid
 
 IMAGE, REPEATS = sys.argv[1], int(sys.argv[2])
+TAG = IMAGE.split(":")[-1]
 BASE = "http://127.0.0.1:58152"
 SETTING = "dirty_decay_ms:0,muzzy_decay_ms:0"
 WORDS = [f"w{n}" for n in range(3000)]
@@ -87,19 +88,19 @@ def run(arm, n):
     sh("docker", "volume", "rm", "data", check=False)
     sh("docker", "volume", "create", "data")
     sh("docker", "run", "--rm", "-u", "0", "-v", "data:/data", "--entrypoint", "chown", IMAGE, "10001:10001", "/data")
-    sh("docker", "exec", "pg", "psql", "-q", "-U", "vellev", "-d", "postgres", "-c", f"create database s{n}_{arm}")
+    sh("docker", "exec", "pg", "psql", "-q", "-U", "vellev", "-d", "postgres", "-c", f"create database s{n}_{arm}_{TAG}")
     subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null", shell=True, check=True)
     sh("docker", "run", "-d", "--name", "node", "--network", "prove", "--memory=2g", "--memory-swap=2g", "--cpus=3",
        "-p", "127.0.0.1:58152:8080", "-v", "data:/data",
        "-e", f"_RJEM_MALLOC_CONF={SETTING if arm == 'setting' else ''}",
-       "-e", f"VELLEV_DATABASE_URL=postgres://vellev:vellev@pg:5432/s{n}_{arm}", "-e", "VELLEV_STORE=file:///data/store",
+       "-e", f"VELLEV_DATABASE_URL=postgres://vellev:vellev@pg:5432/s{n}_{arm}_{TAG}", "-e", "VELLEV_STORE=file:///data/store",
        "-e", "VELLEV_CACHE_DIR=/data/cache", "-e", "VELLEV_API_KEYS=dev-key", "-e", "VELLEV_MEMORY_MB=512", IMAGE)
     for _ in range(600):
         if call("GET", "/health/ready")[0] == 200:
             break
         time.sleep(0.5)
     figures = load()
-    figures["peak memory MiB"] = int(sh("docker", "exec", "node", "cat", "/sys/fs/cgroup/memory.peak")) >> 20
+    figures["peak memory with page cache MiB"] = int(sh("docker", "exec", "node", "cat", "/sys/fs/cgroup/memory.peak")) >> 20
     return figures
 
 results = {"plain": [], "setting": []}
