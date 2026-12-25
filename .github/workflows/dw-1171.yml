@@ -1,0 +1,19 @@
+# Scratch: DW-1171's first three tests against main's partition.rs. Meant to fail.
+name: Scratch DW-1171 old code
+on:
+  push:
+    branches: [scratch-dw-1171-old]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+jobs:
+  old:
+    name: First three tests on the old code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p vellev-storage --locked --test clean_long
