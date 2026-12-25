@@ -67,8 +67,6 @@ struct Store {
     slow_under: std::sync::Mutex<Option<(&'static str, Duration)>>,
     /// How long each delete takes, when deletes are to be slow.
     slow_deleting: std::sync::Mutex<Option<Duration>>,
-    /// Set to list every file as long since written.
-    listed_old: AtomicBool,
     /// The prefixes whose cached copies were dropped.
     forgotten: std::sync::Mutex<Vec<String>>,
     /// When each vectors file was asked to be written, right or wrong:
@@ -188,13 +186,7 @@ impl Blobs for Store {
                 source: "connection reset".into(),
             });
         }
-        let mut listed = self.inner.list(prefix).await?;
-        if self.listed_old.load(Ordering::SeqCst) {
-            for file in &mut listed {
-                file.modified = std::time::UNIX_EPOCH.into();
-            }
-        }
-        Ok(listed)
+        self.inner.list(prefix).await
     }
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         self.deletes.fetch_add(1, Ordering::SeqCst);
@@ -238,7 +230,6 @@ impl Cluster {
                 slow: std::sync::Mutex::new(None),
                 slow_under: std::sync::Mutex::new(None),
                 slow_deleting: std::sync::Mutex::new(None),
-                listed_old: AtomicBool::new(false),
                 forgotten: std::sync::Mutex::default(),
                 vectors_written: std::sync::Mutex::default(),
                 gate: tokio::sync::Semaphore::new(0),
@@ -13718,7 +13709,12 @@ async fn a_clean_that_keeps_timing_out_holds_nothing_up() {
 #[tokio::test(start_paused = true)]
 async fn a_clean_cut_short_while_deleting_is_not_counted_done() {
     let cluster = Cluster::new();
-    let node = cluster.node();
+    // A window, so that the node's own rounds delete none of what this
+    // test is to: `compact` is given none.
+    let node = cluster.node_from(Settings {
+        restore_window: Duration::from_secs(24 * 60 * 60),
+        ..cluster.settings()
+    });
     node.create_tenant(&tenant("acme")).await.unwrap();
     let acme = node.tenant(&tenant("acme")).await.unwrap();
     acme.write(vec![schema(EmbeddingProvider::None)])
@@ -13729,8 +13725,6 @@ async fn a_clean_cut_short_while_deleting_is_not_counted_done() {
     }
     acme.flush().await.unwrap();
     tokio::time::sleep(Duration::from_secs(100)).await;
-    // All below the checkpoint may go.
-    cluster.store.listed_old.store(true, Ordering::SeqCst);
     *cluster.store.slow_deleting.lock().unwrap() = Some(Duration::from_secs(25));
     let deleted = acme.compact(Duration::ZERO).await.unwrap();
     assert!(deleted > 0, "nothing was there to delete");
