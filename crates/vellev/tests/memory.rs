@@ -20,10 +20,7 @@ static GLOBAL: vellev::allocator::Allocator = vellev::allocator::Allocator::new(
 #[cfg(target_os = "linux")]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static OPTIONS: vellev::allocator::Options =
-    // TEMPORARY, to be reverted: an allocator that never gives back.
-    vellev::allocator::Options(
-        c"background_thread:true,dirty_decay_ms:-1,muzzy_decay_ms:-1".as_ptr(),
-    );
+    vellev::allocator::Options(vellev::allocator::OPTIONS.as_ptr());
 
 /// A size_t value of jemalloc's (a statistic is as of the last epoch
 /// advanced); usize::MAX if it cannot be read.
@@ -152,18 +149,7 @@ fn memory_freed_among_what_is_kept_is_given_back() {
     let pieces: Vec<Vec<u8>> = (0..300_000)
         .map(|n| vec![(n % 251) as u8; 3 * 1024])
         .collect();
-    // TEMPORARY, to be reverted: swap the pieces out, as a busy machine does.
-    unsafe extern "C" {
-        fn madvise(address: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
-    }
-    for piece in &pieces {
-        let start = piece.as_ptr() as usize & !4095;
-        let end = (piece.as_ptr() as usize + piece.len() + 4095) & !4095;
-        // SAFETY: MADV_PAGEOUT (21) moves pages to swap and keeps their bytes.
-        unsafe { madvise(start as *mut std::ffi::c_void, end - start, 21) };
-    }
     let after = Anonymous::now();
-    eprintln!("after the page-out: {after}");
     assert!(
         after.total() > before.total() + 800 * MIB,
         "the pieces are in memory or swap: {before} anonymous before and {after} after; {}; {}",
