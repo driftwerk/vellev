@@ -607,27 +607,23 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// the commit that restores it, and not before: as a cluster that lost
     /// a tenant takes it up again from a backup. Until then the tenant is
     /// as it was. The commit at the position `adoption` names, by the
-    /// holder of the lease at `generation`, saying it adopts that lineage
+    /// holder of `lease`, saying it adopts that lineage
     /// ([`Commit::adopting`]), makes the tenant of that lineage, with that
     /// restore window and those keys, all at once with the commit or not
     /// at all; any other commit of the partition is refused meanwhile, and
     /// so is that one if the tenant has since been given a key or written
     /// to elsewhere. An adoption asked for again takes the place of the
     /// one before; one whose lease has moved on is no more. Returns
-    /// whether it was noted: not for no partition, another generation, or
-    /// a tenant that has committed or has keys.
-    async fn adopt_on_commit(
-        &self,
-        key: &PartitionKey,
-        generation: Generation,
-        adoption: &Adoption,
-    ) -> Result<bool>;
+    /// whether it was noted: not for no partition, a lease of another
+    /// generation or holder, or a tenant that has committed or has keys.
+    async fn adopt_on_commit(&self, lease: &Lease, adoption: &Adoption) -> Result<bool>;
 
-    /// Give up the adoption the partition was to make with a commit by the
-    /// lease at `generation`, if that is the one noted: one noted since,
-    /// for the lease that took the partition over, is left for its holder
-    /// to make or give up.
-    async fn adopt_no_more(&self, key: &PartitionKey, generation: Generation) -> Result<()>;
+    /// Give up the adoption the partition was to make with a commit by
+    /// `lease`, if that is the one noted: one noted since, for the lease
+    /// that took the partition over, is left for its holder to make or
+    /// give up. A restored database may give that lease the same
+    /// generation, so the holder is matched too.
+    async fn adopt_no_more(&self, lease: &Lease) -> Result<()>;
 
     /// Delete the partition's row. Returns whether it existed. With the
     /// tenant's last partition go its keys, so that none reaches a tenant

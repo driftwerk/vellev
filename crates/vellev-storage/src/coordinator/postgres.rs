@@ -1130,41 +1130,40 @@ impl Coordinator for PostgresCoordinator {
         }))
     }
 
-    async fn adopt_on_commit(
-        &self,
-        key: &PartitionKey,
-        generation: Generation,
-        adoption: &Adoption,
-    ) -> Result<bool> {
+    async fn adopt_on_commit(&self, lease: &Lease, adoption: &Adoption) -> Result<bool> {
         let adopting = Adopting {
-            generation,
+            generation: lease.generation,
             adoption: adoption.clone(),
         };
         let adopting = serde_json::to_string(&adopting).map_err(|e| invariant(e.to_string()))?;
         let mut transaction = self.pool.begin().await?;
-        lock_tenant(&mut transaction, &key.tenant).await?;
+        lock_tenant(&mut transaction, &lease.key.tenant).await?;
         // The tenant's rows are held while they are looked at: a commit to
         // any of them either came first, and is seen, or waits, and then
         // finds what is noted here on the row it waited for.
-        let rows: Vec<(i64, i64, bool)> = sqlx::query_as(
-            "SELECT partition, generation, manifest IS NOT NULL OR log_position <> 0
+        let rows: Vec<(i64, i64, bool, Option<String>)> = sqlx::query_as(
+            "SELECT partition, generation, manifest IS NOT NULL OR log_position <> 0,
+                    lease_holder
              FROM vellev.partitions WHERE tenant = $1 ORDER BY partition FOR UPDATE",
         )
-        .bind(key.tenant.as_str())
+        .bind(lease.key.tenant.as_str())
         .fetch_all(&mut *transaction)
         .await?;
-        let held = (i64::from(key.partition.0), bigint(generation.0)?);
-        let its = rows
-            .iter()
-            .any(|(partition, at, _)| (*partition, *at) == held);
-        let committed = rows.iter().any(|(.., committed)| *committed);
-        if !its || committed || keyed(&mut transaction, &key.tenant).await? {
+        let held = (
+            i64::from(lease.key.partition.0),
+            bigint(lease.generation.0)?,
+        );
+        let its = rows.iter().any(|(partition, at, _, holder)| {
+            (*partition, *at) == held && holder.as_deref() == Some(lease.holder.as_str())
+        });
+        let committed = rows.iter().any(|(_, _, committed, _)| *committed);
+        if !its || committed || keyed(&mut transaction, &lease.key.tenant).await? {
             return Ok(false);
         }
         sqlx::query(
             "UPDATE vellev.partitions SET adopting = $3 WHERE tenant = $1 AND partition = $2",
         )
-        .bind(key.tenant.as_str())
+        .bind(lease.key.tenant.as_str())
         .bind(held.0)
         .bind(adopting)
         .execute(&mut *transaction)
@@ -1173,15 +1172,16 @@ impl Coordinator for PostgresCoordinator {
         Ok(true)
     }
 
-    async fn adopt_no_more(&self, key: &PartitionKey, generation: Generation) -> Result<()> {
+    async fn adopt_no_more(&self, lease: &Lease) -> Result<()> {
         sqlx::query(
             "UPDATE vellev.partitions SET adopting = NULL
              WHERE tenant = $1 AND partition = $2
-               AND (adopting::jsonb ->> 'generation')::bigint = $3",
+               AND (adopting::jsonb ->> 'generation')::bigint = $3 AND lease_holder = $4",
         )
-        .bind(key.tenant.as_str())
-        .bind(i64::from(key.partition.0))
-        .bind(bigint(generation.0)?)
+        .bind(lease.key.tenant.as_str())
+        .bind(i64::from(lease.key.partition.0))
+        .bind(bigint(lease.generation.0)?)
+        .bind(lease.holder.as_str())
         .execute(&self.pool)
         .await?;
         Ok(())
