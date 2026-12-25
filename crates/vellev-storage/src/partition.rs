@@ -6056,6 +6056,7 @@ impl Writer {
     async fn cleaning(&self, grace: Duration, giving_way: bool) -> Result<usize> {
         self.not_lost()?;
         let _building = self.building(Holder::Clean).await;
+        eprintln!("DBG cleaning giving_way={giving_way} wanted={}", self.building_wanted.load(Ordering::SeqCst));
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
         let found = tokio::select! {
             biased;
@@ -6088,6 +6089,7 @@ impl Writer {
     async fn walk_timed_out(&self) {
         let walked = self.walked.lock().await;
         let further = walked.added > 0;
+        eprintln!("DBG timed out added={} read={}", walked.added, walked.read);
         self.clean_unfinished.store(further, Ordering::SeqCst);
         if !further {
             walked.room.end(
@@ -6122,6 +6124,7 @@ impl Writer {
                 break;
             }
         }
+        eprintln!("DBG cleaned deleted={deleted}");
         tracing::debug!(partition = %self.lease.key, deleted, "cleaned");
         Ok(deleted)
     }

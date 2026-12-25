@@ -2169,6 +2169,7 @@ impl TenantWork {
         default_window: Duration,
         grace: Duration,
     ) -> Result<()> {
+        eprintln!("DBG again spared={} due={}", self.writer.merges_spared(), self.flush_due());
         if self.writer.merges_spared() || self.flush_due() {
             return Ok(());
         }
@@ -4993,6 +4994,7 @@ impl Inner {
                 if !work.held() {
                     continue;
                 }
+                eprintln!("DBG wake {} again={again} told={told} unfinished={} t={:?}", work.id, work.writer.clean_unfinished(), rounded.elapsed());
                 if again && !told {
                     let cleaned = work.cleaned_again(coordinator.as_ref(), restore_window, grace);
                     if let Err(error) = cleaned.await {
