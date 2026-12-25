@@ -4848,7 +4848,10 @@ impl Writer {
                 if let Some(build) = build {
                     let planned = reckoning.peak();
                     let reckoning = reckoning.gathered(copied, &vectors);
-                    if builds.gathered_over_plan(planned, reckoning.peak()) {
+                    // With no rows it plans nothing and yet writes an empty
+                    // file's header, which is over 2.6 times nothing.
+                    if !file.rows.is_empty() && builds.gathered_over_plan(planned, reckoning.peak())
+                    {
                         tracing::error!(
                             partition = %key,
                             planned,
