@@ -1,0 +1,15 @@
+# DW-1214 proof branch. DO NOT MERGE.
+name: DW-1214 proof
+on:
+  push:
+    branches: ['dw-1214-proof-*']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p vellev-node --test open_wait no_copy_is_held_while_a_writer_replays
