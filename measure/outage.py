@@ -237,14 +237,16 @@ def fill():
     time.sleep(30)
     print(f"FILL published on 4 GiB: {taken + 1} writes of {count} rows; {state()}", flush=True)
     inside("; ".join(f"chmod 555 {b}" for b in blocks))
-    remake(NODE_MEMORY)
+    # BACKLOG_GB: the logs are left waiting by a node of this size, which takes
+    # more of them than a node of NODE_GB would before it refuses.
+    remake(int(os.environ.get("BACKLOG_GB") or NODE_MEMORY))
     up()
     before = taken
     # TAIL_BODY_MIB: the writes left waiting are smaller, and so there are many.
     tail = os.environ.get("TAIL_BODY_MIB")
     left = max(100, count * int(tail) // BODY_MIB) if tail else count
     unreachable = 0
-    while refused < 10 and "running=false" not in state():
+    while refused < 10 and "running=false" not in state() and taken - before < int(os.environ.get("TAIL_WRITES") or 1000000):
         status, said = write(left)
         if status == 200:
             refused = 0
@@ -260,6 +262,8 @@ def fill():
     subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
     died.set()
     inside("; ".join(f"chmod 755 {b}" for b in blocks))
+    if os.environ.get("BACKLOG_GB"):
+        remake(NODE_MEMORY)
 
 if FILL:
     fill()

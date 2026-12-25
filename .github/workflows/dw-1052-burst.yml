@@ -42,9 +42,9 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 18, decay: kept, copies: P, tail: "1"}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 20, decay: kept, copies: P, tail: "1"}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 19, decay: kept, copies: P, tail: "1"}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P, tail: "2", writes: "18"}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 16, decay: kept, copies: P, tail: "2", writes: "20"}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 15, decay: kept, copies: P, tail: "2", writes: "18"}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -82,6 +82,8 @@ jobs:
           PRODUCT: vellev:product
           FILL: ${{ matrix.fill }}
           TAIL_BODY_MIB: ${{ matrix.tail }}
+          TAIL_WRITES: ${{ matrix.writes }}
+          BACKLOG_GB: "4"
           LIMIT: "2700"
       - uses: actions/upload-artifact@v4
         if: always()
