@@ -2437,6 +2437,11 @@ const RESTORE_WAITS: usize = 3;
 /// An open that replays much builds a segment whenever its unflushed rows
 /// come to this part of the node's bound on them.
 const LOTS_OF_THE_BOUND: usize = 4;
+/// An open that cannot store its lots holds all there is to replay instead,
+/// if that is reckoned to take this many eighths of the node's bound on
+/// unflushed rows at the most: 96 MiB on a node of 2 GiB, where a node
+/// holding as much whole was measured well short of its memory.
+const HELD_WHOLE_EIGHTHS: usize = 3;
 
 /// How long a tenant or copy is kept after it was last used, whatever the
 /// memory budget.
@@ -4702,17 +4707,25 @@ impl Inner {
         };
         // With a bound on unflushed rows, a long replay is flushed in lots
         // as it goes, rather than held whole.
-        let lot_bytes = self
-            .unflushed
-            .limit()
-            .map(|limit| limit / LOTS_OF_THE_BOUND);
+        let lots = self.unflushed.limit().map(|limit| {
+            let whole_at_most = limit / 8 * HELD_WHOLE_EIGHTHS;
+            (limit / LOTS_OF_THE_BOUND, whole_at_most)
+        });
         let opening = async {
             let (blobs, coordinator) = (self.blobs.clone(), self.coordinator.clone());
             let lease = lease.clone();
-            match (lost, lot_bytes) {
-                (false, Some(lot_bytes)) => {
-                    Writer::open_in_lots(blobs, coordinator, lease, &committed, lot_bytes, set)
-                        .await
+            match (lost, lots) {
+                (false, Some((lot_bytes, whole_at_most))) => {
+                    Writer::open_in_lots_holding(
+                        blobs,
+                        coordinator,
+                        lease,
+                        &committed,
+                        lot_bytes,
+                        whole_at_most,
+                        set,
+                    )
+                    .await
                 }
                 (false, None) => Writer::open(blobs, coordinator, lease, &committed)
                     .await
