@@ -209,6 +209,8 @@ def fill():
         if status != 200:
             print(f"FILL publishing: {status} {said[:200]}", flush=True)
             time.sleep(2)
+        # Each flush ends before the next write, so that publishing kills nothing.
+        time.sleep(8)
     time.sleep(30)
     print(f"FILL published: {gauges()}", flush=True)
     inside("; ".join(f"chmod 555 {b}" for b in blocks))
@@ -338,51 +340,61 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         time.sleep(35)
     return killed_in
 
-def memory(size):
-    subprocess.run(["docker", "update", f"--memory={size}", f"--memory-swap={size}", CONTAINER], check=True, capture_output=True)
+def remake(node_gb, flush_rows="", malloc=""):
+    """The same data under a node made afresh, not started."""
+    subprocess.run(["docker", "rm", "-f", CONTAINER], check=True, capture_output=True)
+    os.environ.update(NODE_GB=str(node_gb), FLUSH_ROWS=flush_rows, MALLOC=malloc)
+    subprocess.run(["bash", "-c", "node create"], check=True, capture_output=True)
 
-def unstick():
-    """One start with more memory: opened by a read, and only if that does not
-    flush, by a write too. Watched until nothing is left unflushed."""
+def checkpoints():
+    """A new one means what had to be replayed was flushed."""
+    return int(inside("find /data/store -path '*/manifest/*' -type f | wc -l").strip())
+
+def helped(label, flush_rows):
+    """A start at UNSTICK memory: a read opens the tenant, then one 10-row write
+    is sent. Whether a checkpoint was committed, and after which of the two."""
     global next_first
-    memory(UNSTICK)
+    remake(int(UNSTICK.rstrip("g")), flush_rows)
+    before = checkpoints()
     died.clear()
     stop = threading.Event()
     subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
     watched = threading.Thread(target=sample, args=(stop,), daemon=True)
     watched.start()
-    began, seen_high, flushed, wrote, opened = time.time(), False, None, None, None
-    while time.time() - began < 400 and not died.is_set() and flushed is None:
-        if opened is None:
-            status, _ = call("POST", f"/v1/tenants/{names[0]}/collections/docs/list", json.dumps({"limit": 1}).encode(), 120)
-            if status == 200:
-                opened = time.time() - began
-        elif wrote is None and time.time() - began > opened + 90:
-            status, _ = call("POST", f"/v1/tenants/{names[0]}/changes", changes(next_first, 10, small), 120)
-            if status == 200:
-                wrote = time.time() - began
-                acked[names[0]].append((next_first, 10))
-                next_first += 10
-        held = gauges().get("vellev_unflushed_bytes")
-        if opened is not None and held is not None:
-            if held > 50 << 20:
-                seen_high = True
-            elif held < 1 << 20:
-                flushed = time.time() - began
+    began, opened, after_read, wrote = time.time(), None, None, None
+    while time.time() - began < 200 and not died.is_set() and opened is None:
+        if call("POST", f"/v1/tenants/{names[0]}/collections/docs/list", json.dumps({"limit": 1}).encode(), 120)[0] == 200:
+            opened = time.time() - began
         died.wait(1)
-    # A while longer, for the flush to have been wholly taken in.
-    died.wait(20)
+    died.wait(45)
+    if not died.is_set():
+        after_read = checkpoints() - before
+    while time.time() - began < 320 and not died.is_set() and wrote is None:
+        if call("POST", f"/v1/tenants/{names[0]}/changes", changes(next_first, 10, small), 120)[0] == 200:
+            wrote = time.time() - began
+            acked[names[0]].append((next_first, 10))
+        next_first += 10
+        died.wait(2)
+    died.wait(45)
     stop.set()
     watched.join()
     life = lives[-1]
     peak = max((r[1] for r in life["rows"]), default=0)
-    at = lambda t: "never" if t is None else f"{t:.1f}s"
-    print(f"UNSTICK at {UNSTICK}: opened by a read {at(opened)}, write sent and taken {at(wrote)}, a large backlog seen {seen_high}, "
-          f"nothing left unflushed at {at(flushed)}, peak anon {peak}MiB, died {life['died']}; {state()}", flush=True)
-    if not life["died"]:
+    died_ = life["died"]
+    total = checkpoints() - before
+    print(f"UNSTICK {label}: at {UNSTICK}, flush rows {flush_rows or 'as set'}, opened after {opened}, new checkpoints after the read {after_read}, "
+          f"10-row write taken after {wrote}, new checkpoints in all {total}, peak anon {peak}MiB, died {died_}; {state()}", flush=True)
+    if not died_:
         subprocess.run(["docker", "kill", CONTAINER], check=True, capture_output=True)
     time.sleep(35)
-    memory(f"{NODE_GB}g")
+    return total > 0
+
+def unstick():
+    """More memory alone first; if that flushed nothing, more memory and a low
+    flush threshold. Then 2 GiB again, as before."""
+    if not helped("more memory", ""):
+        helped("more memory and a low flush threshold", "20000")
+    remake(int(NODE_GB))
 
 if died.is_set():
     # Started again for the rows it had acknowledged, after its leases run out.
@@ -396,9 +408,7 @@ if died.is_set() and UNSTICK:
         if os.environ.get("DECAY") == "zero":
             # The same data under a node made to hand freed pages back at once,
             # first without lots, to tell which of the two does what.
-            subprocess.run(["docker", "rm", CONTAINER], check=True, capture_output=True)
-            os.environ["MALLOC"] = "dirty_decay_ms:0,muzzy_decay_ms:0"
-            subprocess.run(["bash", "-c", "node create"], check=True)
+            remake(int(NODE_GB), malloc="dirty_decay_ms:0,muzzy_decay_ms:0")
             print(subprocess.run(["docker", "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", CONTAINER], capture_output=True, text=True).stdout.split("_RJEM_MALLOC_CONF=")[1].split()[0], flush=True)
             alone = restarts(2, "HANDED-BACK-ALONE", more=True)
         if alone == 2:

@@ -65,18 +65,20 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    name: ${{ matrix.node }}g lots, freed pages ${{ matrix.decay }}, run ${{ matrix.run }}
+    name: ${{ matrix.node }}g ${{ matrix.unstick }}, freed pages ${{ matrix.decay }}, run ${{ matrix.run }}
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 5, unstick: lots, fill: 0, decay: kept}
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 5, unstick: lots, fill: 0, decay: zero}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 5, unstick: lots, fill: 0, decay: kept}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 5, unstick: lots, fill: 0, decay: zero}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 5, unstick: lots, fill: 0, decay: kept}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 5, unstick: lots, fill: 0, decay: zero}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 5, unstick: lots, fill: 7, decay: kept}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 5, unstick: lots, fill: 7, decay: zero}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 5, unstick: lots, fill: 7, decay: kept}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 5, unstick: lots, fill: 7, decay: zero}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 5, unstick: lots, fill: 7, decay: kept}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 5, unstick: lots, fill: 7, decay: zero}
+          - {node: 2, body: 15, kind: made, run: 4, restarts: 5, unstick: 4g, fill: 7, decay: kept}
+          - {node: 2, body: 15, kind: made, run: 5, restarts: 5, unstick: 4g, fill: 7, decay: kept}
     steps:
       - name: Room for the node and its neighbours
         run: |
