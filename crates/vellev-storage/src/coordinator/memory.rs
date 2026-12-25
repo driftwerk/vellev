@@ -1318,6 +1318,38 @@ mod tests {
         assert_eq!(latest.at.timestamp_subsec_nanos(), 123_456_000);
     }
 
+    /// As Postgres does: see the test of the same name among its own.
+    #[tokio::test]
+    async fn a_lease_moved_on_gives_up_nothing() {
+        let c = MemoryCoordinator::new(Arc::new(ManualClock::starting_at(Utc::now())));
+        let key = PartitionKey {
+            tenant: TenantId::new("acme").unwrap(),
+            partition: vellev_core::Partition::DEFAULT,
+        };
+        c.register(&key).await.unwrap();
+        let holder = NodeId::generate("a");
+        let ttl = Duration::from_secs(30);
+        let Acquired::Lease { lease: first, .. } = c.acquire(&key, &holder, ttl).await.unwrap()
+        else {
+            panic!("not leased");
+        };
+        let to_be = Adoption {
+            lineage: Lineage(Uuid::new_v4()),
+            at: LogPosition(1),
+            keys: Vec::new(),
+            restore_window: None,
+        };
+        assert!(c.adopt_on_commit(&first, &to_be).await.unwrap());
+        let Acquired::Lease { lease: second, .. } = c.acquire(&key, &holder, ttl).await.unwrap()
+        else {
+            panic!("not leased");
+        };
+        assert_ne!(second.generation, first.generation);
+
+        c.adopt_no_more(&first).await.unwrap();
+        assert!(c.rows.lock().unwrap()[&key].adopting.is_some());
+    }
+
     /// An adoption is noted only on a tenant that has not committed, and
     /// the commit that makes it is the first: should one be found noted on
     /// a partition that has committed since, as nothing writes it, it is

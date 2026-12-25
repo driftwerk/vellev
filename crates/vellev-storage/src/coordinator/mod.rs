@@ -622,7 +622,8 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// `lease`, if that is the one noted: one noted since, for the lease
     /// that took the partition over, is left for its holder to make or
     /// give up. A restored database may give that lease the same
-    /// generation, so the holder is matched too.
+    /// generation, so the holder is matched too. A `lease` the partition
+    /// has moved on from, its own holder's since or not, changes nothing.
     async fn adopt_no_more(&self, lease: &Lease) -> Result<()>;
 
     /// Delete the partition's row. Returns whether it existed. With the

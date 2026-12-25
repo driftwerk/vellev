@@ -6944,6 +6944,33 @@ async fn postgres_a_generation_given_out_again_fences_the_lease_that_had_it_firs
     c.commit(&second, commit(1, "m2")).await.unwrap();
 }
 
+/// A note left of a lease moved on is left by that lease giving it up, as
+/// in memory, where the unit test of the same name says so.
+#[tokio::test]
+async fn postgres_a_lease_moved_on_gives_up_nothing() {
+    let Some(pg) = Pg::connect().await else {
+        return;
+    };
+    let c = &pg.coordinator;
+    let key = registered(&pg).await;
+    let (first, _) = lease(&pg, &key, &node("a")).await;
+    assert!(c.adopt_on_commit(&first, &adoption(1)).await.unwrap());
+    let (second, _) = lease(&pg, &key, &node("a")).await;
+    assert_ne!(second.generation, first.generation);
+
+    c.adopt_no_more(&first).await.unwrap();
+    let noted: bool = sqlx::query_scalar(
+        "SELECT adopting IS NOT NULL FROM vellev.partitions
+         WHERE tenant = $1 AND partition = $2",
+    )
+    .bind(key.tenant.as_str())
+    .bind(i64::from(key.partition.0))
+    .fetch_one(&pg.pool)
+    .await
+    .unwrap();
+    assert!(noted);
+}
+
 #[tokio::test]
 async fn a_bounded_coordinator_marks_as_the_one_it_wraps() {
     let inner = Arc::new(MemoryCoordinator::default());

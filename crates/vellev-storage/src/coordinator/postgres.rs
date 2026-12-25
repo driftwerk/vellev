@@ -1176,7 +1176,8 @@ impl Coordinator for PostgresCoordinator {
         sqlx::query(
             "UPDATE vellev.partitions SET adopting = NULL
              WHERE tenant = $1 AND partition = $2
-               AND (adopting::jsonb ->> 'generation')::bigint = $3 AND lease_holder = $4",
+               AND (adopting::jsonb ->> 'generation')::bigint = $3
+               AND generation = $3 AND lease_holder = $4",
         )
         .bind(lease.key.tenant.as_str())
         .bind(i64::from(lease.key.partition.0))
