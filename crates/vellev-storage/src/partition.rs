@@ -4328,6 +4328,23 @@ impl Writer {
         self.reclaiming.store(true, Ordering::SeqCst);
     }
 
+    /// Whether dead rows are held that no merge will give back: a rewrite of
+    /// their segment is reckoned past the most a merge may build, however
+    /// long it waits for room.
+    pub fn reclaim_never_fits(&self) -> bool {
+        let spills = self.partition.blobs.spills();
+        let spilled = spills.as_ref().map(Spills::held_going_up);
+        let merging = Merging {
+            stale: self.merging.stale.min(RECLAIMED_STALE),
+            room: usize::MAX,
+            ..self.merging
+        };
+        self.partition.read(|state| {
+            let (merge, over_cap) = state.merge_within(&merging, spilled);
+            merge.is_none() && !over_cap.is_empty()
+        })
+    }
+
     /// Whether the tenant is spared: see [`Self::spare_merges`].
     #[doc(hidden)]
     pub fn merges_spared(&self) -> bool {

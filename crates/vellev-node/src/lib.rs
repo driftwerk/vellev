@@ -1568,6 +1568,22 @@ impl Tenant {
         }
         // Those still unflushed go with a flush, and those in segments with
         // a merge.
+        // None of them unflushed, and no merge that could ever be built:
+        // trying again would change nothing.
+        if self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
+            self.unflushed.never_fit.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                tenant = %self.work.id,
+                held = actual,
+                capacity,
+                "a write is refused for good: no merge of this node's can give its dead rows back"
+            );
+            return Err(NodeError::OverCapacity {
+                tenant: self.work.id.clone(),
+                held: actual,
+                capacity,
+            });
+        }
         self.work.writer.reclaim_dead();
         self.work.press();
         self.work.round_due.notify_one();
@@ -3209,6 +3225,9 @@ pub struct Flushing {
     /// Those of them refused as the process's measured memory was at the
     /// line, which its tenants share.
     pub full_at_line: u64,
+    /// Writes refused for good, [`NodeError::OverCapacity`], for dead rows
+    /// no merge of this node's can give back.
+    pub never_fit: u64,
     /// Rows written to the tenants this node writes and not flushed yet.
     pub unflushed_rows: usize,
     /// About how many bytes those rows take in memory.
@@ -3720,6 +3739,7 @@ impl Node {
             backlogged: self.0.flushing.backlogged.load(Ordering::Relaxed),
             full: self.0.unflushed.refused.load(Ordering::Relaxed),
             full_at_line: self.0.unflushed.refused_at_line.load(Ordering::Relaxed),
+            never_fit: self.0.unflushed.never_fit.load(Ordering::Relaxed),
             unflushed_rows: rows,
             unflushed_bytes: bytes,
         }

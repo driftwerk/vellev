@@ -93,6 +93,8 @@ pub(crate) struct Unflushed {
     held: Mutex<Held>,
     /// Writes refused at the bound.
     pub(crate) refused: AtomicU64,
+    /// Writes refused for good for dead rows no merge will give back.
+    pub(crate) never_fit: AtomicU64,
     /// Those of them refused for the measured memory.
     pub(crate) refused_at_line: AtomicU64,
     said_at_line: Mutex<Option<Instant>>,
@@ -254,6 +256,7 @@ impl Unflushed {
             line,
             held: Mutex::default(),
             refused: AtomicU64::new(0),
+            never_fit: AtomicU64::new(0),
             refused_at_line: AtomicU64::new(0),
             said_at_line: Mutex::default(),
         })

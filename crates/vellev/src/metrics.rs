@@ -1428,6 +1428,11 @@ impl Collector for Counted {
                 "Those of writes_held_for_memory refused as the whole node's memory was at its line, whatever their own tenant held",
                 flushing.full_at_line,
             ),
+            (
+                "writes_never_fitting",
+                "Writes refused for good as their tenant holds dead rows that no merge on this node can give back",
+                flushing.never_fit,
+            ),
         ] {
             let counter = ConstCounter::new(count);
             counter.encode(encoder.encode_descriptor(
