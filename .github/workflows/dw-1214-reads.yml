@@ -7,10 +7,10 @@ permissions:
   contents: read
 jobs:
   test:
-    name: Dropped copies, and looks in the rest
+    name: Queued writers in the rest
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p vellev-node --test open_wait -- a_writer_waits_for_a_copy_dropped looks_in_the_rest
+      - run: cargo test --locked -p vellev-node --test open_wait every_queued_writer
