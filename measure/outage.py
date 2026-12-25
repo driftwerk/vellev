@@ -262,9 +262,11 @@ def restarts():
         watched.join()
         life = lives[-1]
         peak = max((r[1] for r in life["rows"]), default=0)
+        most = lambda gauge: max((r[2].get(gauge, 0) for r in life["rows"]), default=0) >> 20
+        replayed = f"unflushed {most('vellev_unflushed_bytes')}MiB, flush build {most('vellev_flush_build_bytes')}MiB, tenant {most('vellev_tenants_resident_bytes')}MiB"
         took = "never" if opened is None else f"after {opened:.1f}s"
         said = f"killed after {life['ran']:.1f}s" if life["died"] else f"still up after {life['ran']:.1f}s"
-        print(f"RESTART {n}: {said}, peak anon {peak}MiB, write taken {took}; {state()}", flush=True)
+        print(f"RESTART {n}: {said}, peak anon {peak}MiB, write taken {took}; most seen: {replayed}; {state()}", flush=True)
         # The last is left as it is, so that its rows are counted on the node
         # in its own memory.
         if n == RESTARTS:
@@ -328,20 +330,35 @@ def missing():
     return lost
 
 running = killed
-if "running=false" in state():
-    print(f"DEAD AGAIN after its restart: {state()}; given 8 GiB to count its rows", flush=True)
-    subprocess.run(["docker", "update", "--memory=8g", "--memory-swap=8g", CONTAINER], check=True, capture_output=True)
+
+def started():
     subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
     for _ in range(600):
-        if call("GET", "/health/ready", timeout=5)[0] == 200:
+        if call("GET", "/health/ready", timeout=5)[0] == 200 or "running=false" in state():
             break
         time.sleep(0.5)
+
+def counted():
+    try:
+        return missing()
+    except Exception as e:
+        print(f"ROWS NOT COUNTED: {e!r:.300}", flush=True)
+        return -1
+
+lost = -1
+if "running=false" in state():
+    started()
+if "running=false" not in state():
+    lost = counted()
+if lost >= 0:
+    print("ROWS COUNTED in the node's own memory", flush=True)
+else:
+    print(f"DEAD AGAIN or uncounted in its own memory: {state()}; given 8 GiB to count its rows", flush=True)
+    subprocess.run(["docker", "update", "--memory=8g", "--memory-swap=8g", CONTAINER], check=True, capture_output=True)
+    if "running=false" in state():
+        started()
+    lost = counted()
 peak = int(cgroup("memory.peak") or 0)
-try:
-    lost = missing()
-except Exception as e:
-    lost = -1
-    print(f"ROWS NOT COUNTED: {e!r:.300}", flush=True)
 print(f"after counting rows: {state()}", flush=True)
 print(f"OUTAGE store={STORE} kind={KIND} rows_per_write={count} writes={statuses} slowest_write={slowest:.0f}s reads={reads} slowest_read={slowest_read:.1f}s")
 print(f"OUTAGE store={STORE} kind={KIND} acked_rows={sum(c for spans in acked.values() for _, c in spans)} missing={lost} "
