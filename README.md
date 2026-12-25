@@ -524,7 +524,11 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   any of its vectors are made, with 413 `too_large`, however empty the node:
   nothing of it is stored, and sending it again changes nothing. Send it in
   smaller batches; the refusal's `limit` is the bound, in `held_bytes`, which
-  is what the node reckons the rows will take, not the request's length. A
+  is what the node reckons the rows will take, not the request's length.
+  One write holds a sixteenth of `memory.max` at the most (128 MiB of 2 GiB),
+  however high the bound is set, and is refused the same way past it, with
+  that as its `limit`: it is kept in one log, which a restart holds whole. A
+  write taken by a node with more memory may not open on a smaller one. A
   retry of a write already taken gets its first answer. The importer makes a
   refused page an object at a time, which is slow if every page is over the
   bound: lower `--page` or `--batch-bytes` then. The client's `store_all` does not split
