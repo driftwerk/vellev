@@ -4032,10 +4032,12 @@ impl Node {
             }
             opened
         });
-        opened.await.unwrap_or_else(|stopped| match stopped.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => Err(NodeError::Stopped),
-        })
+        opened
+            .await
+            .unwrap_or_else(|stopped| match stopped.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => Err(NodeError::Stopped),
+            })
     }
 
     /// The bytes held by openings given up whose work has not ended.

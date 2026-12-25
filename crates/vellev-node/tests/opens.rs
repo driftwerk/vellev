@@ -78,6 +78,11 @@ impl Store {
 #[async_trait]
 impl Blobs for Store {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        // A log is a write's own commit: the rules are for what flushes and
+        // replays put.
+        if key.contains("/log/") {
+            return self.inner.put(key, bytes).await;
+        }
         let fails = named(&self.gate.borrow().failing_puts, key);
         self.puts.lock().unwrap().push((key.into(), fails));
         if fails {
@@ -467,6 +472,8 @@ async fn a_failed_open_frees_the_place() {
     let first = replaying(&shared, &node, "one").await;
     let second = opening(&node, "two");
     a_while().await;
+    assert!(!second.is_finished());
+    assert_eq!(shared.store.puts_for("two"), 0, "it replayed beside");
     shared.store.set(|gate| {
         gate.failing_puts.push("one");
         gate.puts.clear();
