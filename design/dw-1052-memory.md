@@ -1,10 +1,10 @@
 # DW-1052 design: what one tenant may hold, and what builds may take
-Draft 14. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`) and one repeat at 2 GiB, 30 MiB with a different text in every row (run 51688888883), else marked. All MiB.
+Draft 15. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`) and one repeat at 2 GiB, 30 MiB with a different text in every row (run 51688888883), else marked. All MiB.
 
 ## Where it stands
 - **Today's code is killed:** 18 of 18 runs at 2 GiB (40 to 146 s), **5 of 6 at 4 GiB** (150 to 283 s). No acknowledged row missing in any. **4 GiB alone is no fix.**
 - **Recovery alone can kill it:** 4 of 18 at 2 GiB were killed again 13 to 16 s after the restart, with no burst running: loading the published index, replaying the log, then flushing. None of the 5 at 4 GiB. A fix has to bound recovery as well as writes.
-- **A 2 GiB node can loop:** with 250 MiB of log to replay behind about 540 MiB of published index, it was killed on every restart, with no burst running. It takes both: behind a smaller published index the same 250 came up. No acknowledged row was missing, but the tenant took no write while it looped. Smaller writes are not shown to rule it out. Ways out have been tried on test nodes (below).
+- **A 2 GiB node can loop:** with 250 MiB of log to replay behind about 540 MiB of published index, it was killed on every restart, with no burst running. It takes both: behind a smaller published index the same 250 came up. No acknowledged row was missing, but the tenant took no write while it looped. Smaller writes are not shown to rule it out. **On copies of looping test nodes, handing freed pages back at once (a setting, no code) got the node up 3 of 3 times** (below).
 - **Bulk moves into production stay held until a node with this backlog restarts safely** (see Production).
 - **On 2 GiB the limits below do not hold 30 MiB writes**, hold 15 MiB ones barely if at all, and hold 8 MiB writes only with three changes, together: **freed pages handed back** (a short decay), **merges capped**, and the **write line moved** (all below).
 
@@ -152,10 +152,21 @@ Runs 51701398376 and 51710132245. One node each unless said. "Looping": killed o
 | one start at 4 GiB, then back to 2 GiB (250 MiB backlog) | a read flushed nothing; a 10-row write did; then up 5 of 5 |
 | 4 GiB from the start, 501 to 639 MiB to replay, 400 to 800 published | **up 5 of 5 in all 3**; first start peak anon 2,766 to 3,203 against a 3,482 line |
 
+**The comparison** (run 51718409053): three looping nodes (250 MiB to replay behind about 540 published), each node's data and database copied, the page cache dropped, every copy started up to 5 times, orders varied.
+
+| copy | came up | peak anon | rows missing |
+|---|---|---|---|
+| A: freed pages handed back at once | **3 of 3 on the first start**, then 2 of 2 on the normal settings each | 1,547 to 1,582 | 0 |
+| B: nothing changed | **1 of 3** (on its 2nd start); the other two killed 5 of 5 | killed at about 1,970 to 2,020 | 0 |
+| C: replay in lots, freed pages kept | **3 of 3 on the first start** | 1,521 to 1,733 | 0 |
+
+So across these runs the setting brought up 5 of 5 looping nodes and lots 4 of 4, each on its first start. One state shape, made vectors, no traffic but one small write; an unchanged node can get through by chance.
+
 Limits:
 - Several nodes did not loop and tell nothing. A 125 MiB loop once ended by itself on the 5th start, so one node coming up can be chance.
 - More memory alone need not ask for a flush: the thresholds rise with it. With a small backlog a write may not either.
-- What the setting and the lots cost in speed: **not measured**.
+- What the setting and the lots cost in speed: **not measured** (a setting that returns pages at once is expected to cost CPU under load: reasoning).
+- The setting was tried as a way out of a loop, not under a write burst, where the node was still killed with decay 0 (above).
 - 4 GiB was not tried with more published; by arithmetic the margin goes at about 1,500 MiB (reasoning). One 4 GiB node reached 3,872 MiB anon while its storage was failing.
 - The patch is not product code: it was not tested with updates, deletes or a kill between lots.
 
