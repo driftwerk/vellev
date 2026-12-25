@@ -1081,3 +1081,46 @@ async fn one_write_too_large_to_replay_is_refused() {
     assert_eq!(tenant.read(State::unflushed), 0);
     written(&tenant, 0..10).await;
 }
+
+/// Dead rows no merge can ever give back, as a rewrite of their segment is
+/// past what this node may build: the write they keep out is refused for
+/// good, not for a while that never ends.
+#[tokio::test]
+async fn dead_rows_that_can_never_be_merged_away_refuse_for_good() {
+    let capacity = 200 * 1024;
+    let node = node_with(|settings| {
+        settings.tenant_capacity = Some(capacity);
+        settings.merge_build_bytes = Some(1);
+    });
+    let tenant = tenant(&node, "stuck").await;
+    written(&tenant, 0..150).await;
+    tenant.flush().await.unwrap();
+    let deletes: Vec<Mutation> = (0..140)
+        .map(|row| Mutation::Delete {
+            collection: CollectionName::new("notes").unwrap(),
+            id: ObjectId(uuid::Uuid::from_u128(row)),
+            only_if_version: None,
+        })
+        .collect();
+    tenant.write(deletes).await.unwrap();
+    tenant.flush().await.unwrap();
+
+    let mut tries = 0;
+    let mut next = 1000;
+    let held = loop {
+        let batch: Vec<Mutation> = (next..next + 10).map(note).collect();
+        match tenant.write(batch).await {
+            Ok(_) => next += 10,
+            Err(NodeError::Full { .. }) => {
+                tries += 1;
+                assert!(tries < 300, "told to try again for ever");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(NodeError::OverCapacity { held, .. }) => break held,
+            Err(other) => panic!("{other}"),
+        }
+    };
+
+    assert!(held > capacity, "refused for the live rows alone: {held}");
+    assert_eq!(node.flushing().never_fit, 1);
+}
