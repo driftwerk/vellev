@@ -299,7 +299,8 @@ pub(crate) struct Replays {
     /// Which mark each is, and what closes as it goes.
     marked: Mutex<HashMap<TenantId, (u64, watch::Sender<()>)>>,
     next: AtomicU64,
-    /// When the first writer gave up of those that have since, by tenant.
+    /// By tenant, when the first opening began of those that have since
+    /// given up.
     given_up: Mutex<HashMap<TenantId, Instant>>,
 }
 
@@ -320,17 +321,43 @@ impl Replays {
         marked.contains_key(tenant)
     }
 
-    /// Keep `mark`, of a writer that gave up on the copy, for `held_for`, so
-    /// that new reads wait and leave the copy to those already using it: the
-    /// writer's next try then finds it free once they end. Never past
-    /// `at_most` after the first writer of the tenant gave up, and no new
-    /// such time begins until half of `at_most` after that, so that reads
-    /// that run on do not keep the others out.
-    fn hold_off(&self, mark: Replaying, held_for: Duration, at_most: Duration) {
+    /// How long an opening of `tenant` may wait for the copy, `within` at
+    /// most, and what to tell its caller to wait should it give up. Openings
+    /// queue, each with a mark reads wait on: none waits past `at_most`
+    /// after the first that gave up began, and in the rest after that, half
+    /// as long, one only looks whether the copy is free.
+    fn may_wait(
+        &self,
+        tenant: &TenantId,
+        within: Duration,
+        at_most: Duration,
+    ) -> (Duration, Duration) {
+        let now = Instant::now();
+        let given_up = self.given_up.lock().expect("given up lock");
+        let Some(&first) = given_up.get(tenant) else {
+            return (within, COPY_HELD_RETRY_AFTER);
+        };
+        let (most, rested) = (first + at_most, first + at_most + at_most / 2);
+        if now >= rested {
+            (within, COPY_HELD_RETRY_AFTER)
+        } else if now >= most {
+            (Duration::ZERO, COPY_HELD_RETRY_AFTER.max(rested - now))
+        } else {
+            (within.min(most - now), COPY_HELD_RETRY_AFTER)
+        }
+    }
+
+    /// Keep `mark`, of an opening begun at `began` that gave up on the copy,
+    /// for `held_for`, so that new reads wait and leave the copy to those
+    /// already using it: the next try then finds it free once they end. Never
+    /// past `at_most` after the first such opening began, and no new such
+    /// time begins until the rest after that is over, so that reads that run
+    /// on do not keep the others out.
+    fn hold_off(&self, mark: Replaying, began: Instant, held_for: Duration, at_most: Duration) {
         let now = Instant::now();
         let mut given_up = self.given_up.lock().expect("given up lock");
         given_up.retain(|_, first| now < *first + at_most + at_most / 2);
-        let first = *given_up.entry(mark.tenant.clone()).or_insert(now);
+        let first = *given_up.entry(mark.tenant.clone()).or_insert(began);
         let until = (now + held_for).min(first + at_most);
         if until > now {
             tokio::spawn(async move {
@@ -755,7 +782,10 @@ impl Inner {
         let (opening, made) = (Arc::downgrade(&following), following.made.clone());
         drop(following);
         let began = Instant::now();
-        let within = self.settings.copy_let_go_within;
+        let at_most = self.settings.reads_held_off_at_most;
+        let (within, retry_after) =
+            self.replays
+                .may_wait(tenant, self.settings.copy_let_go_within, at_most);
         // Nothing is sent: this ends as the copy's memory is freed.
         if timeout(within, gone.changed()).await.is_ok() {
             self.replays.got_in(tenant);
@@ -774,11 +804,8 @@ impl Inner {
             still_loading
         };
         // Once the copy is back, for the reads that wait to find it.
-        let (held_for, at_most) = (
-            self.settings.reads_held_off_for,
-            self.settings.reads_held_off_at_most,
-        );
-        self.replays.hold_off(mark, held_for, at_most);
+        let held_for = self.settings.reads_held_off_for;
+        self.replays.hold_off(mark, began, held_for, at_most);
         self.opens_given_up.fetch_add(1, Ordering::Relaxed);
         let held_by = match still_loading {
             true => "a copy still being opened",
@@ -792,7 +819,7 @@ impl Inner {
         );
         Err(NodeError::CopyHeld {
             tenant: tenant.clone(),
-            wait: COPY_HELD_RETRY_AFTER,
+            wait: retry_after,
         })
     }
 

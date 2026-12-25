@@ -588,6 +588,44 @@ async fn writers_that_keep_giving_up_hold_reads_off_only_so_long() {
     assert!(read.is_finished(), "held off again at once");
 }
 
+/// DW-1214. Writers that keep retrying, their openings one after another, do
+/// not hold reads off in the rest after the longest they may be.
+#[tokio::test]
+async fn many_writers_retrying_leave_reads_their_rest() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_secs(1);
+        told.reads_held_off_for = Duration::from_secs(1);
+        told.reads_held_off_at_most = Duration::from_secs(4);
+    });
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let _held = held.unwrap();
+    let writers: Vec<_> = (0..4)
+        .map(|_| {
+            let node = node.clone();
+            tokio::spawn(async move {
+                while node.tenant(&tenant("acme")).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        })
+        .collect();
+    // The rest begins at most 5 s in, and lasts 2 s.
+    tokio::time::sleep(Duration::from_millis(5200)).await;
+    for _ in 0..3 {
+        let read = reading(&node, "acme");
+        let answered = tokio::time::timeout(Duration::from_millis(500), read).await;
+        assert!(answered.expect("held off in the rest").unwrap(), "no copy");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for writer in writers {
+        assert!(!writer.is_finished(), "a writer got in beside the read");
+        writer.abort();
+    }
+}
+
 /// M6-R3c. While a read waits for one tenant's writer, another tenant's
 /// open, read and sweep go on.
 #[tokio::test]
