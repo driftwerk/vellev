@@ -2131,9 +2131,20 @@ async fn acquire_gated(
 /// Review of 31452e7, M1: a node that has shut down renews no lease. An
 /// opening held in its reads of the store, its lease acquired, is not waited
 /// for by shutdown, and once shutdown returns its lease is renewed no more: it
-/// runs out at its TTL.
+/// runs out at its TTL. A tenant flushed is held sizing what it has to replay.
 #[tokio::test(start_paused = true)]
 async fn a_stuck_opening_s_lease_is_renewed_no_more_once_shutdown_returns() {
+    stuck_opening_s_lease(true).await;
+}
+
+/// As above, held in `Writer::open`: a tenant never flushed has no manifest,
+/// and nothing of it is sized before it loads.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_load_s_lease_is_renewed_no_more_once_shutdown_returns() {
+    stuck_opening_s_lease(false).await;
+}
+
+async fn stuck_opening_s_lease(flushed: bool) {
     let cluster = Cluster::new();
     let stuck = tenant("stuck");
     let first = cluster.node();
@@ -2144,7 +2155,19 @@ async fn a_stuck_opening_s_lease_is_renewed_no_more_once_shutdown_returns() {
         .unwrap();
     held.write(ten_notes(0)).await.unwrap();
     drop(held);
+    if !flushed {
+        cluster.store.fault(Some(("segment", Fault::Fails)));
+    }
     first.shutdown().await;
+    cluster.store.fault(None);
+    // A lease the first node did not give up runs out.
+    cluster.clock.advance(LEASE * 2);
+    let committed = cluster.coordinator.committed(&key("stuck")).await.unwrap();
+    assert_eq!(
+        committed.and_then(|committed| committed.manifest).is_some(),
+        flushed,
+        "where the opening is to be held"
+    );
     let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
     let node = node_over_budget(&cluster, &coordinator, |settings| {
         settings.memory = None;
@@ -2152,7 +2175,7 @@ async fn a_stuck_opening_s_lease_is_renewed_no_more_once_shutdown_returns() {
         settings.open_answer_within = Duration::from_secs(24 * 60 * 60);
     });
     let opening = acquire_gated(&coordinator, &node, stuck).await;
-    // Its reads take a day: it holds its lease, sizing what it has to replay.
+    // Its reads take a day: it holds its lease.
     *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(24 * 60 * 60));
     coordinator.acquire_gate.add_permits(1);
     until("the opening's lease", || {
