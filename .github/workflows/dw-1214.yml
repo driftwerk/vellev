@@ -1,0 +1,71 @@
+# DW-1214 scratch. DO NOT MERGE.
+name: DW-1214 read copies
+on:
+  push:
+    branches: [dw-1214-read-copy-backlog]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - {name: pr347, ref: b40e5c03f221c7a59b6fed3643a6f072d1ede230}
+          - {name: main, ref: bf6168d6}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: |
+          set -euo pipefail
+          git checkout -q ${{ matrix.ref }}
+          docker build -q -t vellev:${{ matrix.name }} .
+          docker save vellev:${{ matrix.name }} | gzip -1 > "$RUNNER_TEMP/${{ matrix.name }}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.name }}
+          path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
+          retention-days: 2
+  measure:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shape: [large, small]
+        run: [1, 2]
+    name: ${{ matrix.shape }} waiting writes, run ${{ matrix.run }}
+    steps:
+      - name: Room for the node and its neighbours
+        run: |
+          free -g; nproc; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          docker run -d --name embed --network prove -v "$PWD/measure:/m:ro" python:3-slim python -u /m/embed.py
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Measure
+        run: |
+          set -o pipefail
+          python3 -u measure/readcopy.py ${{ matrix.shape }} pr347=vellev:pr347 main=vellev:main | tee "${{ matrix.shape }}-${{ matrix.run }}.out"
+          { echo '```'; grep -E '^(FILL|RESULT)' "${{ matrix.shape }}-${{ matrix.run }}.out" | awk '!seen[$0]++'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-${{ matrix.shape }}-${{ matrix.run }}
+          path: '*.out'
