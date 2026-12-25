@@ -2452,7 +2452,9 @@ fn lost_once_opened(opening: Opening) {
 const RESTORE_WAITS: usize = 3;
 
 /// An open that replays much builds a segment whenever its unflushed rows
-/// come to this part of the node's bound on them.
+/// come to this part of the node's bound on them, so that it holds about that:
+/// 1/32 of the memory limit at the default bound, 64 MiB at 2 GiB and 128 MiB
+/// at 4 GiB. Past it, the open needs uploads to work.
 const LOTS_OF_THE_BOUND: usize = 4;
 
 /// How long a tenant or copy is kept after it was last used, whatever the

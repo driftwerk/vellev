@@ -38,7 +38,8 @@ Bring clients up to this release before the nodes: see
 A node with a bound on unflushed rows that opens a tenant with much log to
 replay builds segments as it goes, rather than holding it all. A lot is a
 quarter of the unflushed bound, so at the default bound 1/32 of the node's
-memory limit: 64 MiB, decoded, on a node of 2 GiB. A segment is stored once
+memory limit: 64 MiB, decoded, on a node of 2 GiB, and 128 MiB on one of 4.
+So an open holds about one lot. A segment is stored once
 what is replayed comes to a lot with more log still to apply, and such an
 open needs uploads: while the store refuses them, the tenant is unavailable,
 reads included, until they work again. Nothing is lost. A tenant with less
