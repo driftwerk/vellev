@@ -510,7 +510,7 @@ def copies(order):
         next_first = at_next
         setting = "dirty_decay_ms:0,muzzy_decay_ms:0" if arm == "A" else ""
         # P is the fix as built into PRODUCT, nothing set; the others are IMAGE.
-        os.environ["image"] = os.environ["PRODUCT"] if arm == "P" else IMAGE
+        os.environ["image"] = os.environ["PRODUCT"] if arm == "P" else os.environ["PRODUCT2"] if arm == "Q" else IMAGE
         remake(int(NODE_GB), malloc=setting)
         before, kills, came = checkpoints(), 0, False
         print(f"ARM {arm}: setting {setting or 'none'}, rows accepted before {sum(c for _, c in at_copy)}, "
