@@ -3,7 +3,7 @@
 name: DW-1052 the pushed head
 on:
   push:
-    branches: [dw-1052-final]
+    branches: [dw-1052-final2]
 permissions:
   contents: read
   actions: read
@@ -106,7 +106,7 @@ jobs:
           BACKLOG_GB: "8"
           PUBLISH_FLUSH_ROWS: ${{ matrix.publish }}
           KEEP_BLOCKED: ${{ matrix.blocked }}
-          RESTART_IMAGE: ${{ matrix.copies == '' && matrix.image || '' }}
+          RESTART_IMAGE: ${{ matrix.image }}
           LIMIT: "2700"
       - uses: actions/upload-artifact@v4
         if: always()
