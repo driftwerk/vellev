@@ -1253,15 +1253,13 @@ async fn a_late_write_of_ledger_entries_alone_is_named_as_such() {
         .await
         .unwrap();
     // Taking the collection up, a run writes the note of the collection,
-    // the entries of the first page, and then what it holds that Weaviate
-    // does not, alone.
+    // and then what it holds that Weaviate does not, alone.
     let options = sweeping(&importing.options);
     let (status, body) = (StatusCode::FORBIDDEN, json!("held"));
-    importing.front.answer(2, &APPLY, status, body);
+    importing.front.answer(1, &APPLY, status, body);
     let _ = importing.run_as(&options).await.unwrap_err();
     assert!(importing.front.spent());
 
-    // The first page has its entries now: nothing of it is written.
     let front = importing.front.clone();
     importing
         .front
@@ -1276,13 +1274,20 @@ async fn a_late_write_of_ledger_entries_alone_is_named_as_such() {
     importing.run_as(&options).await.unwrap();
 }
 
-#[tokio::test]
-async fn a_late_forgetting_of_an_entry_is_said_to_be_perhaps_the_imports_own() {
-    let Some(importing) = Importing::new("VellevImportLateForgot", 10).await else {
-        return;
-    };
+/// A run stopped as it forgets the entry of note 3, which neither side
+/// holds, and the forgetting then reaching the node in the next run: how
+/// that run stopped. With `kept`, the entry is one kept for an object
+/// left, and is forgotten with no object to delete.
+async fn late_forgetting(class: &'static str, kept: bool) -> Option<String> {
+    let importing = Importing::new(class, 10).await?;
     importing.run().await.unwrap();
-    importing.weaviate.delete(importing.class, 3).await;
+    if kept {
+        importing.records.put(oid(3), &foreign(3)).await.unwrap();
+    }
+    importing.weaviate.delete(class, 3).await;
+    if kept {
+        importing.run().await.unwrap();
+    }
     importing.records.delete(oid(3)).await.unwrap();
     // After the note of the collection, the run forgets the entry.
     let (status, body) = (StatusCode::FORBIDDEN, json!("held"));
@@ -1296,10 +1301,27 @@ async fn a_late_forgetting_of_an_entry_is_said_to_be_perhaps_the_imports_own() {
         .before(1, &APPLY, move |_| async move { front.deliver().await });
     let stopped = importing.run().await.unwrap_err();
     assert!(importing.front.spent());
-    let stopped = format!("{stopped:#}");
-    assert!(stopped.contains("may have arrived late"), "{stopped}");
     importing.run().await.unwrap();
     assert_eq!(importing.entry(3).await, None);
+    Some(format!("{stopped:#}"))
+}
+
+#[tokio::test]
+async fn a_late_forgetting_of_an_entry_is_said_to_be_perhaps_the_imports_own() {
+    let Some(stopped) = late_forgetting("VellevImportLateForgot", false).await else {
+        return;
+    };
+    assert!(stopped.contains("the ledger's entry for"), "{stopped}");
+    assert!(stopped.contains("may have arrived late"), "{stopped}");
+}
+
+#[tokio::test]
+async fn a_late_forgetting_of_a_kept_entry_is_said_to_be_perhaps_the_imports_own() {
+    let Some(stopped) = late_forgetting("VellevImportLateKept", true).await else {
+        return;
+    };
+    assert!(stopped.contains("an entry of"), "{stopped}");
+    assert!(stopped.contains("may have arrived late"), "{stopped}");
 }
 
 #[tokio::test]

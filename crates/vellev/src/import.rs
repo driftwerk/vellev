@@ -945,8 +945,13 @@ async fn alone_throughout(
 ) -> Result<()> {
     let notes = tenant.strong().collection(&imports());
     let noted = notes.get(Binding::id(collection)).await?;
+    // Ending the import writes the note too, and is no other import.
+    let ended = noted
+        .as_ref()
+        .and_then(|noted| noted.properties.get("finalised"));
     let run = noted.as_ref().and_then(|noted| noted.properties.get(RUN));
-    if run.and_then(Value::as_str) != runs.last().map(String::as_str) {
+    if ended != Some(&json!(true)) && run.and_then(Value::as_str) != runs.last().map(String::as_str)
+    {
         bail!(
             "the note of where collection {collection} was imported from was written under the import: {OTHER_IMPORT}"
         );
@@ -1910,7 +1915,7 @@ impl<'a> Copying<'a> {
         let (mut late, mut removed) = (false, false);
         for note in notes {
             let (id, read_at) = match note {
-                Change::Insert { id: Some(id), .. } => (*id, None),
+                Change::Insert { id, .. } => (*id, None),
                 Change::Upsert {
                     id,
                     only_if_version,
@@ -2366,14 +2371,6 @@ impl<'a> Copying<'a> {
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
                 let again = self.current(id).await?;
-                // Removed, as this step would have had it: nothing is
-                // left to settle.
-                if matches!(now, Now::Gone)
-                    && again.is_none()
-                    && self.plan.records.get(id).await?.is_none()
-                {
-                    return Ok(Settled::Same);
-                }
                 self.unmet(id, entry.as_ref(), again.as_ref())?;
                 entry = again;
             }
@@ -2382,6 +2379,11 @@ impl<'a> Copying<'a> {
                 Now::Gone => true,
             };
             let stored = match reads {
+                // After a refusal, as the node that writes it has it.
+                true if attempt > 0 => {
+                    let records = self.tenant.strong().collection(&self.data());
+                    records.get(id).await?
+                }
                 true => self.plan.records.get(id).await?,
                 false => None,
             };
