@@ -1,0 +1,16 @@
+# DW-1214 scratch. DO NOT MERGE.
+name: DW-1214 long reads
+on:
+  push:
+    branches: ['dw-1214-reads-*']
+permissions:
+  contents: read
+jobs:
+  test:
+    name: Memory freed a moment late, in the rest
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p vellev-node --test open_wait a_writer_in_the_rest_waits_for_memory
