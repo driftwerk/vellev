@@ -116,26 +116,49 @@ Run 51841400051, on `22cea475`. `copy_resident` is
 |---|---|---|---|
 | text, 61,000 published rows | segment 61,976,050 | 135,421,512 | 2.19 (2,220 a row) |
 | text, each further 61,000 unflushed | log 62,952,794 | 133,468,000 | 2.12, both times |
-| vectors, 61,000 published rows | segment 3,934,550 and vectors 281,454,036 | 131,552,152 | 0.46 of both, 33 of the segment alone (2,157 a row) |
+| vectors, 45,750 rows in the segment and 15,250 replayed from a log | segment 3,934,550, vectors 281,454,036, and that log | 131,552,152 | see below |
 | vectors, each further 15,250 unflushed | log 95,282,196 | 103,149,912, then 107,540,824 | 1.08, then 1.13 |
+
+In the vector run only three of the four "published" writes were flushed: the
+vectors file is 45,750 x (6,144 + 8) bytes and a 36-byte header. An earlier
+version of this design took it for 61,000 and said a vector row took 2,157
+bytes: **that was wrong**. Taking the replayed write at what each later write
+added leaves 24 to 28 million bytes for the segment, **about 530 to 620 bytes a
+row**. That is derived, not measured by itself. That the text run flushed all
+four is read from its bytes a row (1,016 in the segment, 1,032 in a log).
+
+### What a published row holds
+
+A segment's size is the sum of separate terms (`state.rs:3126-3128`), so **the
+costs of text and of vectors add up**:
+
+* each row: 224, then for each property its name, 80 and twice its text
+  (`state.rs:1562-1597`, `object_bytes`);
+* its vector's values, four bytes a dimension, only where they are held in
+  memory: none where the file is mapped from local disk (`column.rs:431-440`,
+  `partition.rs:1046-1060`), and eight bytes for where it starts;
+* its vector index: a code of about a bit a dimension, its factors and its
+  place, and the centroids (`state.rs:1551-1560`, `clustered.rs:1322`);
+* what filters walk (`state.rs:1194-1204`).
 
 ### The estimate
 
     copy = 2.2 x bytes of the logs to replay
-         + the larger of  2.2 x bytes of the segment files
-                          2,250 x rows the checkpoint lists
+         + 2.2 x bytes of the segment files
+         + 1,000 x rows the checkpoint lists
+         + bytes of the vectors files, on a node that cannot map them
 
-* **One factor for logs, the text figure.** The walk has sizes, not what is in
-  a log, and text needs twice what vectors do. Counting too much only passes
-  over a head start; counting too little can get the node killed. A vector
-  tenant's unflushed rows are so counted about twice over. An estimate by kind
-  could read each collection's embedding from the checkpoint, but a tenant can
-  hold both kinds and sizes do not say which log is which.
-* **Published rows are counted by rows as well as bytes.** A vector
-  collection's segment file is small and its copy is not, and its vectors file
-  says little about what is held: both kinds came to about 2,200 bytes a row.
-  The checkpoint lists each segment's rows (`SegmentMeta.rows`), so this costs
-  no further request. Vectors files are not counted.
+* The two published terms are **added**. The first stands for the text, the
+  second for what a row takes whatever its text: 224, its properties' names,
+  its vector's code. Against the figures it is high: 3,240 a row for the text
+  run (2,220 measured) and about 1,190 for the vector rows (530 to 620
+  derived). Too high only passes over a head start.
+* 1,000 is chosen, not measured: 224, four properties at about 90 and a code of
+  4,096 dimensions come to about 1,100.
+* The checkpoint lists each segment's rows (`SegmentMeta.rows`,
+  `format.rs:179`), so this costs no further request.
+* **One factor for logs, the text figure.** Sizes do not say what is in a log,
+  and text needs twice what vectors do.
 
 ### While it opens
 
@@ -167,9 +190,18 @@ every log and the allowance does not apply.
 * `copy_resident` is the node's own reckoning, the one warming's budget is held
   against, not measured process memory. Vector files the node maps are not in
   it.
-* 2,250 bytes a row comes from two points, both near 2,200.
+* **A row with both text and a vector was not measured.**
+* **Many short unflushed rows may be counted too low.** By the code a row takes
+  over 300 bytes however short it is, while its place in a log may be under a
+  hundred, so 2.2 x the log would fall short. The walk knows no row count for a
+  log. Not measured.
+* Many properties a row, or vectors over 4,096 dimensions, can pass 1,000.
 
 ### Test, shown failing first
+
+**Memory runs, without which step 3 is not trusted.** Each shows the peak of a
+warmed node against the estimate, for: rows with both text and a vector; many
+short rows, unflushed and published; and a node that cannot map vectors.
 
 In `vellev-node`: a warm list naming a tenant whose backlog is over a small
 memory setting, and one that fits. Only the second is opened
