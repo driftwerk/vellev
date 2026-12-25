@@ -1676,6 +1676,13 @@ impl Tenant {
         Ok(cleaned.unwrap_or(0))
     }
 
+    /// How long ago the tenant was last cleaned up all through, or opened.
+    /// For tests.
+    #[doc(hidden)]
+    pub fn cleaned_ago(&self) -> Duration {
+        self.work.cleaned_at().elapsed()
+    }
+
     /// The generation of the lease this node writes the tenant under.
     pub(crate) fn generation(&self) -> Generation {
         self.work.writer.lease().generation

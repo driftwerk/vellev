@@ -647,7 +647,7 @@ impl WalkRoom {
         }
     }
 
-    /// `writer`'s walk has ended: it waits for no turn.
+    /// `writer` waits for no turn: its walk has ended, or is getting nowhere.
     fn unqueue(&self, writer: u64) {
         lock(&self.turns)
             .waiting
@@ -808,6 +808,8 @@ struct Walked {
     read: usize,
     /// How many this call has read and kept for the next.
     added: usize,
+    /// Whether this call got as far as asking for the turn.
+    asked: bool,
 }
 
 impl Walked {
@@ -821,6 +823,7 @@ impl Walked {
             slot: Arc::default(),
             read: 0,
             added: 0,
+            asked: false,
         }
     }
 
@@ -959,6 +962,7 @@ impl Walk<'_> {
         // Asked before anything read is let go for want of the turn.
         if self.turn.is_none() && !self.asked {
             self.asked = true;
+            self.walked.asked = true;
             let walked = &self.walked;
             if walked.room.ask(walked.id, self.tenant, &walked.slot) {
                 self.turn = Some(Links::default());
@@ -6076,7 +6080,11 @@ impl Writer {
         let _building = self.building(Holder::Clean).await;
         // Before the minute begins: a call that runs out while still listing
         // has read nothing, whatever the last one read.
-        self.walked.lock().await.added = 0;
+        {
+            let mut walked = self.walked.lock().await;
+            walked.added = 0;
+            walked.asked = false;
+        }
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
         let found = tokio::select! {
             biased;
@@ -6119,6 +6127,8 @@ impl Writer {
                 walked
                     .room
                     .end(walked.id, walked.read, Some("the clean failed"));
+                // Nor does it hold back those behind it in the queue.
+                walked.room.unqueue(walked.id);
                 Err(error)
             }
         }
@@ -6136,6 +6146,11 @@ impl Writer {
                 walked.read,
                 Some("a call ran out of time having read nothing further"),
             );
+            // One waiting for the turn keeps nothing however well it reads:
+            // it has stopped getting further only if it never came to ask.
+            if !walked.asked {
+                walked.room.unqueue(walked.id);
+            }
         }
     }
 
