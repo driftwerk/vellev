@@ -632,6 +632,7 @@ async fn an_open_that_cannot_store_its_manifest_commits_nothing() {
     write(&cluster.writer().await).await;
     let (held, expected) = whole(&cluster).await;
     let before = cluster.committed().await.log_position;
+    let files_before = keys(&cluster).await;
     let coordinator = cluster.coordinator.clone();
 
     let opened = open_by(
@@ -643,6 +644,78 @@ async fn an_open_that_cannot_store_its_manifest_commits_nothing() {
     .await;
 
     assert!(opened.is_err());
+    assert_eq!(cluster.committed().await.log_position, before);
+    let left: Vec<String> = keys(&cluster)
+        .await
+        .difference(&files_before)
+        .cloned()
+        .collect();
+    assert!(left.iter().any(|key| key.contains("/segment/")));
+    let writer = open_in_lots(&cluster, held / 6).await.unwrap();
+    assert_eq!(writer.partition().read(seen), expected);
+
+    // A clean after later checkpoints takes what the failed open left.
+    for n in 50..52 {
+        writer.commit(vec![upsert("notes", n, 1)]).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    cluster.clock.advance(Duration::from_secs(60 * 60));
+    writer.clean(Duration::ZERO).await.unwrap();
+    let now = keys(&cluster).await;
+    let kept: Vec<&String> = left.iter().filter(|key| now.contains(*key)).collect();
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// The keys of the partition's files.
+async fn keys(cluster: &Cluster) -> std::collections::BTreeSet<String> {
+    let prefix = Layout(&cluster.key).prefix();
+    let listed = cluster.blobs.list(&prefix).await.unwrap();
+    listed.into_iter().map(|file| file.key).collect()
+}
+
+/// An open whose lease another node takes before its commit is refused, and
+/// commits nothing.
+#[tokio::test]
+async fn an_open_that_lost_its_lease_commits_nothing() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+    let (lease, committed) = cluster.lease().await;
+    cluster.lease().await;
+    let before = cluster.committed().await.log_position;
+
+    let opened = Writer::open_in_lots(
+        cluster.blobs.clone(),
+        cluster.coordinator.clone(),
+        lease,
+        &committed,
+        held / 6,
+        |w| w,
+    )
+    .await;
+
+    let refused = format!("{:?}", opened.err());
+    assert!(refused.contains("Fenced"), "{refused}");
+    assert_eq!(cluster.committed().await.log_position, before);
+    let writer = open_in_lots(&cluster, held / 6).await.unwrap();
+    assert_eq!(writer.partition().read(seen), expected);
+}
+
+/// A commit never answered is given up by the writer itself, after its tries,
+/// and nothing of it lands.
+#[tokio::test]
+async fn an_open_whose_commit_is_never_answered_gives_up_of_itself() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+    let before = cluster.committed().await.log_position;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    unreliable.unanswered.store(true, Ordering::SeqCst);
+
+    let opening = open_by(&cluster, cluster.blobs.clone(), unreliable, held / 6);
+    let opened = tokio::time::timeout(Duration::from_secs(120), opening).await;
+
+    assert!(matches!(opened, Ok(Err(_))), "the writer never gave up");
     assert_eq!(cluster.committed().await.log_position, before);
     let writer = open_in_lots(&cluster, held / 6).await.unwrap();
     assert_eq!(writer.partition().read(seen), expected);
@@ -844,4 +917,14 @@ async fn drops_new_properties_and_requests_answered_hold_across_lots() {
         .commit(vec![reviewed])
         .await
         .expect("the property is there");
+
+    // And as the store has it, to a node that did none of this.
+    let reloaded = cluster.writer().await;
+    let (rows, answered) = reloaded.partition().read(state);
+    assert_eq!(rows.len(), expected.len() + 1);
+    assert!(answered);
+    reloaded
+        .commit(vec![upsert("other", 1, 1)])
+        .await
+        .expect("the collection made again is there");
 }

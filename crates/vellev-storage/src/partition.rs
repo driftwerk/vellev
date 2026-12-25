@@ -330,17 +330,21 @@ impl<T: Send + 'static> Spawned<T> {
 }
 
 impl<T> std::future::Future for Spawned<T> {
-    type Output = T;
+    type Output = Result<T>;
 
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<T> {
+    ) -> std::task::Poll<Result<T>> {
         std::pin::Pin::new(&mut self.0)
             .poll(context)
             .map(|ended| match ended {
-                Ok(output) => output,
-                Err(stopped) => std::panic::resume_unwind(stopped.into_panic()),
+                Ok(output) => Ok(output),
+                Err(failed) => match failed.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    // Cancelled, as the runtime shuts down.
+                    Err(failed) => Err(StorageError::Background(failed.to_string())),
+                },
             })
     }
 }
@@ -2282,9 +2286,9 @@ impl Writer {
         Ok(Self::of(partition, coordinator, lease))
     }
 
-    /// As [`Self::open`], holding about `lot_bytes` of the rows replayed at
-    /// the most, however many logs are to be replayed: each time that many
-    /// are unflushed, they are built into a segment held by this writer
+    /// As [`Self::open`], holding about `lot_bytes` at the most of the rows
+    /// replayed and not yet in a segment, however many logs are to be
+    /// replayed (not all the open holds): each time that many are unflushed, they are built into a segment held by this writer
     /// alone, and once all are applied one flush commits every segment with
     /// what is left. Nothing is committed before that, so an open that ends
     /// part way leaves the partition as it was, and the files are those any
@@ -2430,7 +2434,7 @@ impl Writer {
                 break;
             };
             queued -= costs.pop_front().unwrap_or(0);
-            let (key, held, stored) = next?;
+            let (key, held, stored) = next??;
             // One the walk kept counts what it is stored as too.
             let length = match &stored {
                 Some(bytes) => bytes.len(),
@@ -2515,7 +2519,9 @@ impl Writer {
             .adopting(|state| state.adopted_uncommitted(snapshot, segment, kept));
         adopted.count_in(self.timings.freeing_counted());
         adopted.charge_to(&self.merge_builds);
-        off_the_async_threads(move || drop(adopted));
+        // Waited for, so that the next lot does not grow beside the rows of
+        // this one.
+        at_once(move || adopted.free()).await?;
         tracing::info!(partition = %self.lease.key, "built a segment while replaying");
         lots.keys.append(&mut staged.keys);
         Ok(true)
