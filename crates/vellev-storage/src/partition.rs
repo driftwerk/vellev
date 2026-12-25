@@ -7909,7 +7909,8 @@ mod tests {
     #[tokio::test]
     async fn a_turn_at_a_large_file_is_kept_until_its_thread_is_done_whoever_stops_waiting() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = Disk::new(Duration::from_secs(60), 20 * 1024 * 1024, 4)
+        // Threads to spare, so that the load never waits for one.
+        let disk = Disk::new(Duration::from_secs(60), 20 * 1024 * 1024, 64)
             .loading_at_once(1)
             .unwrap();
         let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
@@ -7930,7 +7931,24 @@ mod tests {
         let made = std::process::Command::new("mkfifo").arg(&copy).status();
         assert!(made.unwrap().success());
         let opening = tokio::spawn(async move { Partition::load(key, blobs, &committed).await });
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Until the load has the turn. It starts the thread that reads in the
+        // same poll, a thread of the disk's being free and this runtime one
+        // thread, so whoever sees the turn taken sees its thread started.
+        let asked = std::time::Instant::now();
+        while tokio::time::timeout(Duration::ZERO, disk.loading())
+            .await
+            .is_ok()
+        {
+            if opening.is_finished() {
+                let ended = opening.await.unwrap().err();
+                panic!("the load ended without a turn: {ended:?}");
+            }
+            assert!(
+                asked.elapsed() < Duration::from_secs(30),
+                "the load takes the turn"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         opening.abort();
         assert!(opening.await.unwrap_err().is_cancelled());
 
@@ -7938,10 +7956,14 @@ mod tests {
         // turn on the disk is its own still.
         let another = tokio::time::timeout(Duration::from_millis(300), disk.loading());
         assert!(another.await.is_err(), "the turn is kept");
-        // Until the thread is done.
-        drop(std::fs::File::options().read(true).write(true).open(&copy));
+        // Until the thread is done. It may not have come to open the pipe
+        // yet, so the pipe is held open until then: dropped at once, a thread
+        // that came after would wait for good.
+        let pipe = std::fs::File::options().read(true).write(true).open(&copy);
+        let pipe = pipe.expect("the pipe opens");
         let freed = tokio::time::timeout(Duration::from_secs(30), disk.loading());
         drop(freed.await.expect("the turn is let go").unwrap());
+        drop(pipe);
     }
 
     #[tokio::test]
