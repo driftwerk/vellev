@@ -302,7 +302,7 @@ const FETCHED_AT_ONCE: usize = 16;
 const FETCHED_FIRST: u64 = 64;
 /// The most logs an open in lots fetches ahead of the one it applies, however
 /// few bytes they are.
-const REPLAY_FETCHED_AHEAD: usize = 8;
+const REPLAY_FETCHED_AHEAD: usize = 64;
 
 /// What a walk back from the head may hold of the logs it passes, in the
 /// bytes they are stored as: past it, what a log changes is not kept, and
@@ -310,6 +310,8 @@ const REPLAY_FETCHED_AHEAD: usize = 8;
 struct Lean {
     limit: usize,
     spent: AtomicUsize,
+    /// The most bytes any one log read was stored as.
+    largest: AtomicUsize,
     /// The logs kept without what they change.
     stripped: std::sync::Mutex<HashSet<String>>,
     /// How many bytes each log read is stored as.
@@ -321,6 +323,7 @@ impl Lean {
         Self {
             limit,
             spent: AtomicUsize::new(0),
+            largest: AtomicUsize::new(0),
             stripped: Default::default(),
             sizes: Default::default(),
         }
@@ -333,8 +336,16 @@ impl Lean {
 
     fn read(&self, key: &str, bytes: usize) {
         self.spent.fetch_add(bytes, Ordering::Relaxed);
+        self.largest.fetch_max(bytes, Ordering::Relaxed);
         let mut sizes = self.sizes.lock().expect("sizes lock");
         sizes.insert(key.to_string(), bytes);
+    }
+
+    /// Whether what is held is past the limit and logs are large enough that
+    /// a number of them fetched at once would hold as much again.
+    fn fetches_one_at_a_time(&self) -> bool {
+        let largest = self.largest.load(Ordering::Relaxed);
+        self.over() && largest.saturating_mul(FETCHED_AT_ONCE) > self.limit
     }
 
     /// Take what `head` changes out of it, if past the limit.
@@ -445,6 +456,10 @@ impl Ahead {
         let (lean, one) = (&self.lean, &tokio::sync::Mutex::new(()));
         let fetched = futures::stream::iter(keys)
             .map(|key| async move {
+                let alone = match lean {
+                    Some(lean) if lean.fetches_one_at_a_time() => Some(one.lock().await),
+                    _ => None,
+                };
                 let head = match partition.fetch(&key).await {
                     Ok(bytes) => {
                         if let Some(lean) = lean {
@@ -452,8 +467,9 @@ impl Ahead {
                         }
                         // Past what may be held, decoded one at a time, and
                         // each stripped before the next is decoded.
-                        let _one = match lean {
-                            Some(lean) if lean.over() => Some(one.lock().await),
+                        let _one = match (alone, lean) {
+                            (Some(held), _) => Some(held),
+                            (None, Some(lean)) if lean.over() => Some(one.lock().await),
                             _ => None,
                         };
                         let decoding = key.clone();
@@ -2243,7 +2259,11 @@ impl Writer {
         let total = logs.len();
         // Fetched ahead of the one applied only as far as their stored
         // bytes keep within a part of a lot, and only decoded as each is
-        // applied. The next is always fetched, however large.
+        // applied. The next is always fetched, however large. The sizes of
+        // the logs a checkpoint replays are not known until read: they are
+        // taken to be as the largest read, and all of them together are
+        // what was committed while one flush built, which the bound on
+        // unflushed rows holds.
         let ahead = lot_bytes / 4;
         let sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
         let mut rest = logs.into_iter().peekable();
