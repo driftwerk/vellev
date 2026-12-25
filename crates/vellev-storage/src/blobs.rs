@@ -1833,9 +1833,6 @@ impl Blobs for ObjectBlobs {
         }
     }
 
-    /// A file comes down a range of [`Transfers::part_bytes`] at a time,
-    /// each its own request, every range after the first pinned to the
-    /// version and size the first was of.
     async fn size(&self, key: &str) -> Result<Option<u64>> {
         let path = ObjectPath::from(key);
         let within = self.transfers.request_within;
@@ -1843,6 +1840,9 @@ impl Blobs for ObjectBlobs {
         Ok(Some(head.size))
     }
 
+    /// A file comes down a range of [`Transfers::part_bytes`] at a time,
+    /// each its own request, every range after the first pinned to the
+    /// version and size the first was of.
     async fn get(&self, key: &str) -> Result<Bytes> {
         let path = ObjectPath::from(key);
         let mut reading = Reading::whole();
@@ -2832,7 +2832,14 @@ impl Blobs for CachedBlobs {
         put.and(forgot)
     }
 
+    /// A file with a copy on local disk is the copy's size, asked of the
+    /// disk rather than the store.
     async fn size(&self, key: &str) -> Result<Option<u64>> {
+        if let Some(path) = self.path(key) {
+            if let Ok(size) = self.disk.sized(&path).await {
+                return Ok(Some(size as u64));
+            }
+        }
         self.inner.size(key).await
     }
 
@@ -3993,6 +4000,23 @@ mod tests {
         async fn delete(&self, key: &str) -> Result<()> {
             self.0.delete(key).await
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_with_a_copy_on_local_disk_is_sized_without_the_store() {
+        let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let dir = tempfile::tempdir().unwrap();
+        let cached = CachedBlobs::new(store.clone(), dir.path());
+        store.put("a/log", Bytes::from(vec![7; 100])).await.unwrap();
+        assert_eq!(cached.size("a/log").await.unwrap(), Some(100));
+
+        cached
+            .put("a/kept", Bytes::from(vec![7; 100]))
+            .await
+            .unwrap();
+        cached.get("a/kept").await.unwrap();
+        store.delete("a/kept").await.unwrap();
+        assert_eq!(cached.size("a/kept").await.unwrap(), Some(100));
     }
 
     #[tokio::test]

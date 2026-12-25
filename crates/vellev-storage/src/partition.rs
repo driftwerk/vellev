@@ -465,7 +465,7 @@ impl Ahead {
                 // cannot be asked is fetched alone.
                 let _room = match (lean, budget) {
                     (Some(lean), Some(budget)) => {
-                        let size = partition.blobs.size(&key).await.ok().flatten();
+                        let size = partition.size_of(&key).await;
                         let taken = budget.acquire_many(lean.share(size)).await;
                         Some(taken.expect("the budget is never closed"))
                     }
@@ -909,6 +909,16 @@ impl Partition {
                 .loaded_segments()
                 .map(|(key, loaded)| (key.to_string(), loaded))
                 .collect()
+        })
+    }
+
+    /// How many bytes the file under `key` holds, if the store says: one it
+    /// does not is read alone, and says there what is wrong with it.
+    async fn size_of(&self, key: &str) -> Option<u64> {
+        self.own(key).ok()?;
+        self.blobs.size(key).await.unwrap_or_else(|error| {
+            tracing::warn!(key, %error, "a log's size could not be asked; it is read alone");
+            None
         })
     }
 
@@ -2283,7 +2293,7 @@ impl Writer {
             .map(|key| async move {
                 // One that cannot be asked after is read alone, and says
                 // there what is wrong with it.
-                let size = partition.blobs.size(&key).await.ok().flatten();
+                let size = partition.size_of(&key).await;
                 (key, size)
             })
             .buffer_unordered(REPLAY_FETCHED_AHEAD)

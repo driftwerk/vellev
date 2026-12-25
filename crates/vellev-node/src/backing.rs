@@ -1443,10 +1443,10 @@ impl Blobs for Within {
             }
         }
     }
-    /// The file's parts, each within its bound, put together: see above.
     async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
         self.bounded(key, self.inner.size(key)).await
     }
+    /// The file's parts, each within its bound, put together: see above.
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         use futures::TryStreamExt;
         let mut parts: Vec<Bytes> = self.parts(key).try_collect().await?;
