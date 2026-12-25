@@ -64,6 +64,8 @@ struct Seen {
     pinned: HashMap<String, Listed>,
     /// Records that go as they are next read.
     vanishing: BTreeSet<String>,
+    /// Records whose next read finds nothing, though the file stays.
+    missed: BTreeSet<String>,
     /// Records whose reads fail.
     failing: BTreeSet<String>,
     /// What is written over a record once it has next been read.
@@ -161,11 +163,20 @@ impl Blobs for Tagged {
         if !is_record(key) {
             return self.inner.get(key).await;
         }
-        let (fails, vanishes) = {
+        let (fails, vanishes, missed) = {
             let mut seen = self.seen();
             seen.reads.push(key.to_string());
-            (seen.failing.contains(key), seen.vanishing.remove(key))
+            (
+                seen.failing.contains(key),
+                seen.vanishing.remove(key),
+                seen.missed.remove(key),
+            )
         };
+        if missed {
+            return Err(StorageError::Missing {
+                key: key.to_string(),
+            });
+        }
         if fails {
             return Err(StorageError::Blob {
                 key: key.to_string(),
@@ -512,6 +523,26 @@ async fn a_record_gone_when_read_stops_a_pass_deleting() {
     kept.prune(&kept.backups, LONG).await.unwrap();
     assert!(!kept.store.has(&kept.file("orphan")).await);
     assert!(!kept.store.has(&kept.file("a")).await);
+}
+
+/// The record stays and is listed as it was, so the second listing sees no
+/// change: only the pass having missed a record keeps its files.
+#[tokio::test]
+async fn a_record_listed_but_not_found_when_read_keeps_its_files() {
+    let kept = kept(Etags::Md5).await;
+    let (old, _) = kept.keep(20, &["a"]).await;
+    kept.keep(10, &["c"]).await;
+    kept.put_file("orphan").await;
+    kept.store.seen().missed.insert(old.clone());
+
+    kept.prune(&kept.backups, LONG).await.unwrap();
+    assert!(kept.store.has(&kept.file("a")).await);
+    assert!(kept.store.has(&kept.file("orphan")).await);
+    assert!(kept.store.has(&old).await);
+
+    kept.prune(&kept.backups, LONG).await.unwrap();
+    assert!(kept.store.has(&kept.file("a")).await);
+    assert!(!kept.store.has(&kept.file("orphan")).await);
 }
 
 #[tokio::test]
