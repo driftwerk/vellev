@@ -677,15 +677,25 @@ collection's id, which a restore keeps.
 - **Restoring the coordinator's database from a backup of itself** gives
   back its counters as they were: its restore counts, its incarnations,
   and the cluster id. Identities said before it would be said again for
-  content that differs. So, in this order:
+  content that differs, and so would the generations it gave out. **After
+  every restore of the database, and every failover that lost commits, follow
+  all four steps, even when no alarm shows:** a node does not notice every
+  restore (see below). Restarting the nodes alone drops the copies they hold,
+  but the restored database goes on giving out old generation and identity
+  numbers, so only `renew-era` makes them new. In this order:
   1. stop every node, or keep them from serving;
   2. restore the database;
   3. run `vellev coordinator renew-era --database-url ...` once (the
      era is not the cluster id, which is written into the backups and
      where they lie, and is never changed);
   4. start the nodes. A node that was running through the restore keeps
-     the era it had until its next round finds the new one and it exits,
-     within about 10 seconds.
+     the era it had until its next round finds the new one and it exits.
+     That is within about 10 seconds only if the node can list the mark
+     store and read the database: if it cannot, it logs a warning ("could not
+     mark the coordinator's database") and keeps serving, with the old era.
+     If a node ran through the restore, check that it really restarted after
+     `renew-era` (its start time, or the warning above in its log), and
+     restart it by hand if not.
 
   A node notices most restores that skip step 3: see below.
 
@@ -738,8 +748,8 @@ wrong alarm, however it came (an idle cluster whose failover lost only the
 mark's own update raises one), costs one `renew-era`. There is no setting
 to serve a database that is behind.
 
-A `renew-era` run for no reason restarts every node within about 10
-seconds: requests in flight fail and every tenant is opened again.
+A `renew-era` run for no reason restarts every node that can list the
+store and read the database, within about 10 seconds: requests in flight fail and every tenant is opened again.
 
 **A database clock that was fast** at an earlier `renew-era` leaves marks
 far ahead, and after a restore to before that renewal no `renew-era` passes
