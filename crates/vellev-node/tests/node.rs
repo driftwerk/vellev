@@ -72,6 +72,8 @@ struct Store {
     gate: tokio::sync::Semaphore,
     /// Whether the next write of a file of a merge's panics.
     merged_panics: AtomicBool,
+    /// Whether the next read panics, as one that opens a copy may.
+    read_panics: AtomicBool,
     /// How many writes of a segment were asked for, right or wrong: as a
     /// flush comes to them once its vectors are up.
     segments_written: AtomicUsize,
@@ -159,6 +161,10 @@ impl Blobs for Store {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        assert!(
+            !self.read_panics.swap(false, Ordering::SeqCst),
+            "a read of the test's store panics"
+        );
         let once = self.failing_once.swap(false, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) || once {
             return Err(StorageError::Blob {
@@ -218,6 +224,7 @@ impl Cluster {
                 vectors_written: std::sync::Mutex::default(),
                 gate: tokio::sync::Semaphore::new(0),
                 merged_panics: AtomicBool::new(false),
+                read_panics: AtomicBool::new(false),
                 segments_written: AtomicUsize::new(0),
                 listings: AtomicUsize::new(0),
                 deletes: AtomicUsize::new(0),
@@ -4155,6 +4162,33 @@ async fn a_reader_says_whether_anything_costly_was_done_to_give_it() {
         asking.query_vector(&notes(), &long).await.unwrap();
         assert!(asking.worked());
     }
+}
+
+/// A panic while a copy is opened leaves nothing behind: the read stops
+/// asking for it, and the entry of a copy that never opened is let go of, so
+/// that the next read opens afresh (DW-674).
+#[tokio::test]
+async fn a_panic_while_a_copy_is_opened_leaves_no_entry_behind() {
+    let cluster = Cluster::new();
+    let (writing, cold) = (cluster.node(), cluster.reading_node());
+    writing.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = writing.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    cluster.store.read_panics.store(true, Ordering::SeqCst);
+    let asking = cold.clone();
+    let panicked =
+        tokio::spawn(async move { asking.reader(&tenant("acme"), Freshness::Eventual).await })
+            .await;
+    assert!(panicked.expect_err("the read panics").is_panic());
+    assert_eq!(cold.copies(), 0, "no entry of a copy that never opened");
+    let next = cold
+        .reader(&tenant("acme"), Freshness::Eventual)
+        .await
+        .unwrap();
+    assert!(next.worked(), "the next read opens afresh");
+    assert_eq!(cold.copies(), 1);
 }
 
 #[tokio::test]
@@ -10078,9 +10112,10 @@ async fn a_backup_lacking_a_file_stays_listed_and_says_which_when_it_is_restored
     // and takes nothing of it.
     let cluster = Cluster::new();
     let node = backing_up_to(&cluster, store.clone());
-    let refused = node
-        .adopt_backup(&acme, backup.id, false, RequestId::generate())
-        .await;
+    // The same request is made again once the backup is mended: a refusal is
+    // not an answer to be given again, for either way of restoring.
+    let (adopting, restoring) = (RequestId::generate(), RequestId::generate());
+    let refused = node.adopt_backup(&acme, backup.id, false, adopting).await;
     let Err(NodeError::Storage(StorageError::BackupLacks {
         tenant,
         backup: lacking,
@@ -10090,7 +10125,9 @@ async fn a_backup_lacking_a_file_stays_listed_and_says_which_when_it_is_restored
         panic!("{refused:?}");
     };
     assert_eq!((tenant, lacking), (acme.clone(), backup.id));
-    assert!(lost.ends_with(&file), "{file} of {lost}");
+    // The key the backup lists it by, whole: the backup's own prefix and
+    // that, and no other file whose name ends alike.
+    assert_eq!(lost, format!("{}{file}", files_of(&backup)));
     let now = cluster.coordinator.identity(&acme).await.unwrap().unwrap();
     assert!(!now.committed && now.lineage != backup.lineage, "{now:?}");
 
@@ -10099,9 +10136,7 @@ async fn a_backup_lacking_a_file_stays_listed_and_says_which_when_it_is_restored
     // from the tenant's store (DW-680). Its next backup puts the file
     // back, as it mends any backup whose file it still has, and then both
     // restore from it.
-    let refused = source
-        .restore_backup(&acme, backup.id, RequestId::generate())
-        .await;
+    let refused = source.restore_backup(&acme, backup.id, restoring).await;
     assert!(
         matches!(
             refused,
@@ -10114,10 +10149,10 @@ async fn a_backup_lacking_a_file_stays_listed_and_says_which_when_it_is_restored
         .await
         .contains(&lost));
     source
-        .restore_backup(&acme, backup.id, RequestId::generate())
+        .restore_backup(&acme, backup.id, restoring)
         .await
         .unwrap();
-    node.adopt_backup(&acme, backup.id, false, RequestId::generate())
+    node.adopt_backup(&acme, backup.id, false, adopting)
         .await
         .unwrap();
     assert_eq!(notes_held(&node).await, [true, true]);
@@ -10286,7 +10321,7 @@ async fn a_restore_from_a_backup_lacking_a_file_says_which_and_commits_nothing()
     match failed {
         Err(NodeError::Storage(StorageError::BackupLacks { backup, file, .. })) => {
             assert_eq!(backup, kept.id);
-            assert!(hidden.ends_with(&file), "{hidden} {file}");
+            assert_eq!(hidden, format!("{}{file}", files_of(&kept)));
         }
         other => panic!("{other:?}"),
     }

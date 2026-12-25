@@ -333,7 +333,9 @@ whole (write beside it and rename), so that none is read half-written.
   lately is not sent again, so a search by a new text that is turned
   away is counted once for that; further turn-aways of the same text are
   free, while its vector is kept (a text of up to 1,024 bytes whose
-  embedding succeeded, among the 1,024 asked last); and the search answered at last is counted like any other. Ask
+  embedding succeeded; the cache holds 1,024 texts and, when it is full,
+  drops the one first asked longest ago, asking it again not making it
+  newer); and the search answered at last is counted like any other. Ask
   again after the wait.
 - **A search waits at most ten seconds for its text to be embedded**
   (`VELLEV_EMBED_QUERY_SECS`, 120 at the most), by a model the node runs

@@ -235,6 +235,22 @@ impl Opening {
 
 pub(crate) type Following = Arc<Opening>;
 
+/// One read asking for the copy `following` of `tenant`, until it is
+/// dropped: then it is counted as no longer asking, and an opening that
+/// failed, or stopped by a panic, is let go of if no other read asks for it
+/// ([`Inner::asked`]).
+struct Asking {
+    node: Arc<Inner>,
+    tenant: TenantId,
+    following: Following,
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.node.asked(&self.tenant, &self.following);
+    }
+}
+
 /// Whether a reading the node acted on found the copy unusable, so that it
 /// must be opened afresh from the committed state.
 fn outgrown(error: &StorageError) -> bool {
@@ -384,13 +400,18 @@ impl Node {
         let opened = Arc::new(AtomicBool::new(false));
         let (inner, id, opening) = (self.0.clone(), tenant.clone(), opened.clone());
         let followed = tokio::spawn(async move {
+            // However the opening ends, a panic in it too, this read stops
+            // asking and an opening that failed is let go of.
+            let _asking = Asking {
+                node: inner.clone(),
+                tenant: id.clone(),
+                following: following.clone(),
+            };
             let open = || {
                 opening.store(true, Ordering::Relaxed);
                 inner.following(&id, warmed)
             };
-            let opened = following.copy.get_or_try_init(open).await.cloned();
-            inner.asked(&id, &following);
-            opened
+            following.copy.get_or_try_init(open).await.cloned()
         })
         .await
         .unwrap_or_else(|stopped| match stopped.try_into_panic() {
@@ -554,7 +575,13 @@ impl Inner {
     /// one that is, opens the copy in its turn, and its copy must be the
     /// one kept.
     fn asked(&self, tenant: &TenantId, following: &Following) {
-        let mut open = self.opened();
+        // Run as a panic unwinds, so not to panic in turn on a lock that
+        // some other panic poisoned: what it guards is a map, which a
+        // panic leaves whole.
+        let mut open = self
+            .open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let still_asked = following.asking.fetch_sub(1, Ordering::Relaxed) > 1;
         let unopened = open
             .followers
