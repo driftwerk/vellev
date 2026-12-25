@@ -309,7 +309,10 @@ impl Inner {
                 ended = &mut load => return Ok(ended),
                 () = tokio::time::sleep(every) => {}
             }
-            if hold.is_lost() {
+            // Only for a lost lease: a hold lost to shutdown ends no load.
+            // Shutdown waits for none, and one under way runs on, as it did
+            // before there was anything to give it up.
+            if hold.lease_was_lost() {
                 break NodeError::Lost(tenant.clone());
             }
             let now = account_left
