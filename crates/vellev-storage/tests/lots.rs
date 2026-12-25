@@ -539,3 +539,39 @@ async fn large_logs_after_small_ones_are_not_read_ahead_past_the_bound() {
     let most = weighed.most.load(Ordering::SeqCst);
     assert!(most <= 256 << 10, "{most} bytes of logs read at once");
 }
+
+/// Large logs after the head, which the walk back fetches together: what is
+/// under way at once is held to a lot, or one log.
+#[tokio::test]
+async fn the_walk_back_reads_no_more_than_a_lot_of_large_logs_at_once() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    for n in 1..=12 {
+        let mut large = upsert("notes", n, i64::from(n));
+        if let Mutation::Upsert { properties, .. } = &mut large {
+            properties.insert("title".into(), "x".repeat(100 << 10).into());
+        }
+        writer.commit(vec![large]).await.unwrap();
+    }
+    let weighed = Arc::new(Weighed {
+        inner: cluster.blobs.clone(),
+        now: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+    });
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    Writer::open_in_lots(
+        weighed.clone(),
+        coordinator,
+        lease,
+        &committed,
+        256 << 10,
+        |w| w,
+    )
+    .await
+    .unwrap();
+
+    let most = weighed.most.load(Ordering::SeqCst);
+    assert!(most <= 256 << 10, "{most} bytes of logs read at once");
+}
