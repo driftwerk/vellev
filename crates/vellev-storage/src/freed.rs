@@ -55,42 +55,6 @@ pub(crate) fn off_the_async_threads(free: impl FnOnce() + Send + 'static) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use tokio::sync::watch;
-
-    use super::{carrying, off_the_async_threads};
-
-    /// DW-1214. What a free sent off holds closes only once it has run.
-    #[tokio::test]
-    async fn a_free_sent_off_holds_what_is_carried_until_it_is_done() {
-        let whole = Arc::new(watch::Sender::new(()));
-        let mut gone = whole.subscribe();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        carrying(Some(whole), || {
-            off_the_async_threads(move || released.recv().unwrap())
-        });
-        let early = tokio::time::timeout(std::time::Duration::from_millis(200), gone.changed());
-        assert!(early.await.is_err(), "closed before the free was done");
-        release.send(()).unwrap();
-        assert!(gone.changed().await.is_err());
-    }
-
-    /// DW-1214. A free that panics leaves nothing held by its thread.
-    #[test]
-    fn a_free_that_panics_holds_nothing_after_it() {
-        let whole = Arc::new(watch::Sender::new(()));
-        let gone = whole.subscribe();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            carrying(Some(whole), || panic!("a free that fails"))
-        }));
-        assert!(panicked.is_err());
-        assert!(gone.has_changed().is_err(), "still held");
-    }
-}
-
 /// `T`, sent [`off_the_async_threads`] should it be let go, as by a merge
 /// stopped or dropped: for what is destructured to be used, which so cannot
 /// be `Drop` itself.
@@ -149,5 +113,41 @@ impl<T: Send + 'static> Drop for FreedOff<T> {
                 drop(build);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::watch;
+
+    use super::{carrying, off_the_async_threads};
+
+    /// DW-1214. What a free sent off holds closes only once it has run.
+    #[tokio::test]
+    async fn a_free_sent_off_holds_what_is_carried_until_it_is_done() {
+        let whole = Arc::new(watch::Sender::new(()));
+        let mut gone = whole.subscribe();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        carrying(Some(whole), || {
+            off_the_async_threads(move || released.recv().unwrap())
+        });
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), gone.changed());
+        assert!(early.await.is_err(), "closed before the free was done");
+        release.send(()).unwrap();
+        assert!(gone.changed().await.is_err());
+    }
+
+    /// DW-1214. A free that panics leaves nothing held by its thread.
+    #[test]
+    fn a_free_that_panics_holds_nothing_after_it() {
+        let whole = Arc::new(watch::Sender::new(()));
+        let gone = whole.subscribe();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            carrying(Some(whole), || panic!("a free that fails"))
+        }));
+        assert!(panicked.is_err());
+        assert!(gone.has_changed().is_err(), "still held");
     }
 }
