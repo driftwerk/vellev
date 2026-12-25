@@ -270,7 +270,10 @@ async fn held_at(shared: &Shared, gets: usize) {
 async fn a_writer_that_cannot_have_the_copy_go_gives_up_and_the_next_opens() {
     let shared = Shared::new();
     shared.written(&["acme"]).await;
-    let node = shared.node_with(|told| told.copy_let_go_within = Duration::from_millis(300));
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_millis(300);
+    });
     let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
     let held = held.unwrap();
     let refused = within("the open", node.tenant(&tenant("acme"))).await.err();
@@ -407,7 +410,7 @@ async fn a_read_waiting_past_its_bound_is_told_to_ask_again() {
 async fn a_replay_waits_for_whatever_still_holds_the_copy_s_state() {
     let shared = Shared::new();
     shared.written(&["acme"]).await;
-    let node = shared.node();
+    let node = shared.node_with(|told| told.copy_waited_for_from = Some(0));
     let observer = {
         let reader = node.reader(&tenant("acme"), Freshness::Eventual).await;
         reader
@@ -446,6 +449,22 @@ async fn a_small_copy_is_not_waited_for() {
     shared.written(&["acme"]).await;
     let node = shared.node_with(|told| {
         told.unflushed_bytes = Some(1 << 30);
+        told.copy_let_go_within = Duration::from_millis(300);
+    });
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let _held = held.unwrap();
+    assert!(within("the open", opening(&node, "acme")).await.unwrap());
+    assert_eq!(node.opens_given_up_for_a_copy(), 0);
+    assert_eq!(node.copies(), 0);
+}
+
+/// DW-1214. So too on a node with no bound on unflushed rows.
+#[tokio::test]
+async fn a_small_copy_is_not_waited_for_on_a_node_with_no_bound() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.unflushed_bytes = None;
         told.copy_let_go_within = Duration::from_millis(300);
     });
     let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
