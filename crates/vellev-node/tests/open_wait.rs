@@ -626,28 +626,30 @@ async fn many_writers_retrying_leave_reads_their_rest() {
     }
 }
 
-/// DW-1214. In the rest a writer waits for no copy, and gets in at once when
-/// nothing holds it.
+/// DW-1214. In the rest a writer only looks for the copy to be free, and gets
+/// in when nothing holds it.
 #[tokio::test]
 async fn a_writer_in_the_rest_gets_in_once_the_long_read_ends() {
     let shared = Shared::new();
     shared.written(&["acme"]).await;
     let node = shared.node_with(|told| {
         told.copy_waited_for_from = Some(0);
-        told.copy_let_go_within = Duration::from_millis(300);
+        // Far longer than a look, so that a wait shows.
+        told.copy_let_go_within = Duration::from_secs(3);
         told.reads_held_off_for = Duration::from_millis(100);
         told.reads_held_off_at_most = Duration::from_secs(4);
     });
     let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
     let held = held.unwrap();
+    let began = std::time::Instant::now();
     assert!(!within("the open", opening(&node, "acme")).await.unwrap());
     // The rest lasts from 4 s after that open began to 6 s after.
-    tokio::time::sleep(Duration::from_millis(4200)).await;
+    tokio::time::sleep(Duration::from_millis(4200).saturating_sub(began.elapsed())).await;
     let asked = std::time::Instant::now();
     assert!(!within("an open in the rest", opening(&node, "acme"))
         .await
         .unwrap());
-    assert!(asked.elapsed() < Duration::from_millis(200), "it waited");
+    assert!(asked.elapsed() < Duration::from_secs(1), "it waited");
     assert_eq!(node.copies(), 1, "the copy was not put back");
     drop(held);
     assert!(within("the next open", opening(&node, "acme"))
