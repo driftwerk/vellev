@@ -901,7 +901,6 @@ impl Config {
                 Some(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
                 None => memory.unflushed_bytes(),
             },
-            held_whole_at_most: memory.held_whole_at_most(),
             hard_line: memory.hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };

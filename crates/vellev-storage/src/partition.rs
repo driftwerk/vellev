@@ -306,11 +306,6 @@ const SIZES_ASKED_AT_ONCE: usize = 64;
 /// few bytes they are.
 const REPLAY_FETCHED_AHEAD: usize = 64;
 
-/// The bytes the logs `keys` are stored as, if each one's are known.
-fn stored_as(keys: &[String], sizes: &HashMap<String, usize>) -> Option<usize> {
-    keys.iter().map(|key| sizes.get(key).copied()).sum()
-}
-
 /// The next size asked for, kept if the store could say it.
 async fn hear(
     answers: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Option<u64>)>,
@@ -353,38 +348,6 @@ impl<T> std::future::Future for Spawned<T> {
 impl<T> Drop for Spawned<T> {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-/// How much an open in lots takes at a time.
-#[derive(Clone, Copy)]
-struct InLots {
-    /// The unflushed bytes that make a lot.
-    lot: usize,
-    /// The most bytes of logs kept by the walk back, and four times the most
-    /// read ahead of the one applied.
-    read: usize,
-    /// The most unflushed bytes held, past which the open is given up.
-    hold: usize,
-}
-
-/// What is known of how much an open has to replay.
-#[derive(Default)]
-struct Reckoned {
-    /// What the rows replayed so far took, decoded.
-    decoded: usize,
-    /// The bytes the logs replayed so far are stored as, and all of them.
-    read: usize,
-    stored: Option<usize>,
-}
-
-impl Reckoned {
-    /// About what all there is to replay takes decoded: the bytes stored, at
-    /// the rate of those replayed. `None` if that cannot be told.
-    fn whole(&self) -> Option<usize> {
-        let stored = self.stored? as u128;
-        let whole = (self.decoded as u128 * stored).checked_div(self.read as u128)?;
-        Some(usize::try_from(whole).unwrap_or(usize::MAX))
     }
 }
 
@@ -2335,84 +2298,23 @@ impl Writer {
         lease: Lease,
         committed: &Committed,
         lot_bytes: usize,
-        set: impl Fn(Self) -> Self,
+        set: impl FnOnce(Self) -> Self,
     ) -> Result<Self> {
-        Self::open_in_lots_holding(blobs, coordinator, lease, committed, lot_bytes, 0, set).await
-    }
-
-    /// As [`Self::open_in_lots`]. If a segment cannot be stored and what is
-    /// to be replayed is reckoned to take at most `whole_at_most` bytes once
-    /// decoded, the open starts again and holds it all, as [`Self::open`].
-    pub async fn open_in_lots_holding(
-        blobs: Arc<dyn Blobs>,
-        coordinator: Arc<dyn Coordinator>,
-        lease: Lease,
-        committed: &Committed,
-        lot_bytes: usize,
-        whole_at_most: usize,
-        set: impl Fn(Self) -> Self,
-    ) -> Result<Self> {
-        let empty = |blobs: Arc<dyn Blobs>, lease: Lease| {
-            let mut partition = Partition::empty(lease.key.clone(), blobs, committed.incarnation);
-            partition.commits = Some(coordinator.clone());
-            set(Self::of(Arc::new(partition), coordinator.clone(), lease))
-        };
-        let mut how = InLots {
-            lot: lot_bytes.max(1),
-            read: lot_bytes.max(1),
-            hold: usize::MAX,
-        };
-        // Why nothing could be stored, once holding it all is being tried.
-        let mut unstored = None;
-        loop {
-            let writer = empty(blobs.clone(), lease.clone());
-            let mut reckoned = Reckoned::default();
-            let replayed = writer
-                .partition
-                .counted(|| Box::pin(writer.replay_in_lots(committed, how, &mut reckoned)))
-                .await;
-            match replayed {
-                Ok(true) => return Ok(writer),
-                // It takes more than was reckoned: refused after all.
-                Ok(false) => {
-                    return Err(unstored.expect("only an open holding it all has a most"));
-                }
-                // Nothing was committed, so the open may begin again with
-                // nothing to store, which only a backlog small enough may.
-                Err(
-                    error @ (StorageError::Blob { .. }
-                    | StorageError::NoRoom { .. }
-                    | StorageError::Unsent { .. }
-                    | StorageError::NotCreated { .. }),
-                ) if unstored.is_none()
-                    && reckoned.whole().is_some_and(|whole| whole <= whole_at_most) =>
-                {
-                    tracing::warn!(
-                        partition = %lease.key, %error,
-                        "what was replayed could not be stored; the open begins again and holds it all"
-                    );
-                    unstored = Some(error);
-                    how = InLots {
-                        lot: usize::MAX,
-                        read: whole_at_most.max(1),
-                        hold: whole_at_most,
-                    };
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let mut partition = Partition::empty(lease.key.clone(), blobs, committed.incarnation);
+        partition.commits = Some(coordinator.clone());
+        let writer = set(Self::of(Arc::new(partition), coordinator, lease));
+        writer
+            .partition
+            .counted(|| Box::pin(writer.replay_in_lots(committed, lot_bytes.max(1))))
+            .await?;
+        Ok(writer)
     }
 
     /// Load an empty partition as `committed`, as [`Self::open_in_lots`] says.
-    async fn replay_in_lots(
-        &self,
-        committed: &Committed,
-        how: InLots,
-        reckoned: &mut Reckoned,
-    ) -> Result<bool> {
+    async fn replay_in_lots(&self, committed: &Committed, lot_bytes: usize) -> Result<()> {
         use futures::stream::{FuturesOrdered, StreamExt};
         let partition = &self.partition;
-        let lean = Arc::new(Lean::new(how.read));
+        let lean = Arc::new(Lean::new(lot_bytes));
         let start = LogPosition::default();
         let tail = partition
             .tail(committed, start, None, |_| {}, Some(lean.clone()))
@@ -2460,7 +2362,7 @@ impl Writer {
         // read the sizes of the logs it passed; the store is asked for those
         // of the logs a checkpoint replays, and one it cannot say is taken
         // to fill the part alone.
-        let ahead = how.read / 4;
+        let ahead = lot_bytes / 4;
         let mut sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
         // The sizes of those a checkpoint replays are asked on a task of
         // their own, in the order they are read, while the reads go on.
@@ -2484,9 +2386,6 @@ impl Writer {
             }
         });
         let (mut heard, mut taken) = (0, 0);
-        let keys: Vec<String> = logs.iter().map(|(key, _)| key.clone()).collect();
-        // What the lots built held, and the bytes of the logs applied.
-        let (mut lotted, mut read) = (0, 0usize);
         let mut rest = logs.into_iter().peekable();
         let mut fetching = FuturesOrdered::new();
         let (mut costs, mut queued) = (VecDeque::new(), 0usize);
@@ -2554,7 +2453,6 @@ impl Writer {
                 let head = log.prev.clone();
                 partition.changing(|now| now.rewound(after, head));
             }
-            read = read.saturating_add(length);
             run.push((key, log));
             bytes += length;
             applied += 1;
@@ -2577,44 +2475,26 @@ impl Writer {
                     partition.changing(|now| now.reached(&key, position))?;
                 }
             }
-            let unflushed = partition.read(State::unflushed_bytes);
-            (reckoned.decoded, reckoned.read) = (lotted + unflushed, read);
             // The last of the logs are left for the flush that commits.
-            if unflushed > how.hold {
-                return Ok(false);
-            }
-            if applied < total && unflushed >= how.lot {
-                lotted += unflushed;
-                match self.lot(committed.log_position, &mut lots).await {
-                    Ok(lot) => built |= lot,
-                    Err(error) => {
-                        while heard < checkpointed {
-                            hear(&mut answers, &mut sizes).await;
-                            heard += 1;
-                        }
-                        reckoned.stored = stored_as(&keys, &sizes);
-                        return Err(error);
-                    }
-                }
+            if applied < total && partition.read(State::unflushed_bytes) >= lot_bytes {
+                built |= self.lot(committed.log_position, &mut lots).await?;
             }
         }
         drop(fetching);
-        // Every size has been heard by now.
-        reckoned.stored = stored_as(&keys, &sizes);
         partition.with_epoch(committed.epoch);
         partition.replayed_together(together);
         if !built {
             // What is replayed counts toward when a flush is due, as `set`
             // saw the partition while it was empty.
             self.lag.applied(partition.read(State::unflushed));
-            return Ok(true);
+            return Ok(());
         }
         let mut building = self.building(Holder::Flush).await;
         tracing::info!(partition = %self.lease.key, "replayed; committing what was built");
         self.flushing_after(&mut building, &Stopping::never(), None, Some(&mut lots))
             .await?;
         tracing::info!(partition = %self.lease.key, "committed what was replayed");
-        Ok(true)
+        Ok(())
     }
 
     /// Build what is unflushed into a segment and adopt it in memory alone,

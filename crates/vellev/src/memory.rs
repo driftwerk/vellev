@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use vellev_node::{AnonBytes, HardLine, HELD_WHOLE_AT_MOST};
+use vellev_node::{AnonBytes, HardLine};
 
 /// Where the process's and its cgroup's memory are read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,10 +64,6 @@ const HARD_LINE_SETTLES_FOR: Duration = Duration::from_secs(10);
 /// a flush needs up to twice as much again while it builds, and the node's
 /// own code and a local model take much of the rest.
 const UNFLUSHED_SHARE: u64 = 8;
-/// An open that cannot store what it replays holds it whole only if it takes
-/// at most this many sixty-fourths of the cgroup's limit, and no more than
-/// [`HELD_WHOLE_AT_MOST`] however large that is: only 2 GiB was measured.
-const HELD_WHOLE_SIXTY_FOURTHS: u64 = 2;
 
 impl MemoryFiles {
     /// The unflushed rows a node holds at most where nobody said: none where
@@ -75,18 +71,6 @@ impl MemoryFiles {
     pub fn unflushed_bytes(&self) -> Option<usize> {
         let max = self.read().max?;
         Some(usize::try_from(max / UNFLUSHED_SHARE).unwrap_or(usize::MAX))
-    }
-
-    /// The most an open holds whole when it cannot store what it replays:
-    /// [`HELD_WHOLE_AT_MOST`] where the cgroup has no limit of its own or it
-    /// cannot be read, and less on a node with less than 2 GiB. However high
-    /// the bound on unflushed rows is set, this does not follow it.
-    pub fn held_whole_at_most(&self) -> usize {
-        let share = self.read().max.map(|max| {
-            let most = max / 64 * HELD_WHOLE_SIXTY_FOURTHS;
-            usize::try_from(most).unwrap_or(usize::MAX)
-        });
-        share.map_or(HELD_WHOLE_AT_MOST, |share| share.min(HELD_WHOLE_AT_MOST))
     }
 
     /// The hard line on anonymous memory at `percent` of the cgroup's limit:
@@ -292,18 +276,6 @@ mod tests {
         }
         let files = MemoryFiles::at(status, Some(dir.path().to_path_buf()));
         (dir, files)
-    }
-
-    #[test]
-    fn what_is_held_whole_is_never_without_a_limit() {
-        let most = |max: &str| files(max, None).1.held_whole_at_most();
-        assert_eq!(most("1073741824\n"), 32 << 20);
-        assert_eq!(most("2147483648\n"), 64 << 20);
-        assert_eq!(most("4294967296\n"), 64 << 20);
-        assert_eq!(most("max\n"), 64 << 20);
-        assert_eq!(most("not a number\n"), 64 << 20);
-        let unreadable = MemoryFiles::at("nowhere".into(), Some("nowhere".into()));
-        assert_eq!(unreadable.held_whole_at_most(), 64 << 20);
     }
 
     /// The hard line is the share asked of the cgroup's limit, acting again

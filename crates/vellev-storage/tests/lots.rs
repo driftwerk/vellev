@@ -161,6 +161,8 @@ async fn an_open_with_little_to_replay_commits_nothing() {
 #[derive(Debug)]
 struct Cut {
     inner: Arc<dyn Blobs>,
+    /// What the key of a file counted and then refused holds.
+    part: &'static str,
     left: AtomicUsize,
     hang: bool,
     reached: tokio::sync::Notify,
@@ -172,7 +174,7 @@ impl Blobs for Cut {
         let taken = self
             .left
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(usize::from(key.contains("/segment/")))
+                left.checked_sub(usize::from(key.contains(self.part)))
             });
         if taken.is_err() {
             self.reached.notify_one();
@@ -219,6 +221,7 @@ async fn an_open_whose_commit_fails_leaves_no_segment_behind() {
     let before = files(&cluster).await;
     let cut = Arc::new(Cut {
         inner: cluster.blobs.clone(),
+        part: "/segment/",
         left: AtomicUsize::new(segments - 1),
         hang: false,
         reached: Default::default(),
@@ -268,6 +271,7 @@ async fn cut_between_lots(hang: bool) {
     let before = cluster.committed().await;
     let cut = Arc::new(Cut {
         inner: cluster.blobs.clone(),
+        part: "/segment/",
         left: AtomicUsize::new(2),
         hang,
         reached: Default::default(),
@@ -577,67 +581,111 @@ async fn the_walk_back_reads_no_more_than_a_lot_of_large_logs_at_once() {
     assert!(most <= 256 << 10, "{most} bytes of logs read at once");
 }
 
-/// Open in lots on a store that takes `stored` segments and then refuses them.
-async fn open_uploads_refused(
+/// An open in lots by way of `blobs` and `coordinator`.
+async fn open_by(
     cluster: &Cluster,
-    stored: usize,
+    blobs: Arc<dyn Blobs>,
+    coordinator: Arc<dyn Coordinator>,
     lot_bytes: usize,
-    whole_at_most: usize,
 ) -> Result<Writer, StorageError> {
-    let cut = Arc::new(Cut {
+    let (lease, committed) = cluster.lease().await;
+    Writer::open_in_lots(blobs, coordinator, lease, &committed, lot_bytes, |w| w).await
+}
+
+/// A store that refuses every upload of a file whose key holds `part`.
+fn refusing(cluster: &Cluster, part: &'static str) -> Arc<Cut> {
+    Arc::new(Cut {
         inner: cluster.blobs.clone(),
-        left: AtomicUsize::new(stored),
+        part,
+        left: AtomicUsize::new(0),
         hang: false,
         reached: Default::default(),
-    });
-    let (lease, committed) = cluster.lease().await;
-    let coordinator = cluster.coordinator.clone();
-    Writer::open_in_lots_holding(
-        cut,
-        coordinator,
-        lease,
-        &committed,
-        lot_bytes,
-        whole_at_most,
-        |writer| writer,
-    )
-    .await
+    })
 }
 
-/// With the store refusing uploads from the first segment or after some, a
-/// backlog small enough is held whole: it is read, and nothing is committed.
+/// A backlog under a lot uploads nothing as it opens, so it opens while the
+/// store refuses uploads. One over a lot does not, and opens with nothing
+/// lost once they work.
 #[tokio::test]
-async fn an_open_that_cannot_upload_holds_a_small_backlog_whole() {
-    for stored in [0, 2] {
-        let cluster = Cluster::new().await;
-        write(&cluster.writer().await).await;
-        let (held, expected) = whole(&cluster).await;
-        let before = cluster.committed().await;
-
-        let writer = open_uploads_refused(&cluster, stored, held / 6, held * 4)
-            .await
-            .unwrap();
-
-        assert_eq!(writer.partition().read(seen), expected);
-        let after = cluster.committed().await;
-        assert_eq!(after.log_position, before.log_position);
-        assert_eq!(after.manifest, before.manifest);
-    }
-}
-
-/// A backlog too large to hold is refused while uploads fail, and opens with
-/// nothing lost once they work.
-#[tokio::test]
-async fn an_open_that_cannot_upload_refuses_a_large_backlog_until_it_can() {
+async fn only_a_backlog_over_a_lot_needs_uploads_to_open() {
     let cluster = Cluster::new().await;
     write(&cluster.writer().await).await;
     let (held, expected) = whole(&cluster).await;
+    let coordinator = cluster.coordinator.clone();
+    let cut = refusing(&cluster, "/segment/");
 
-    let refused = open_uploads_refused(&cluster, 0, held / 6, held / 4).await;
-    assert!(matches!(refused, Err(StorageError::Blob { .. })));
+    let under = open_by(&cluster, cut.clone(), coordinator.clone(), held * 4).await;
+    assert_eq!(under.unwrap().partition().read(seen), expected);
 
+    let over = open_by(&cluster, cut, coordinator, held / 6).await;
+    assert!(matches!(over, Err(StorageError::Blob { .. })));
     let writer = open_in_lots(&cluster, held / 6).await.unwrap();
     assert_eq!(writer.partition().read(seen), expected);
+}
+
+/// The manifest of what was replayed cannot be stored: nothing is committed,
+/// the segments built go again, and every row is there to the next open.
+#[tokio::test]
+async fn an_open_that_cannot_store_its_manifest_commits_nothing() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+    let before = (
+        files(&cluster).await,
+        cluster.committed().await.log_position,
+    );
+    let coordinator = cluster.coordinator.clone();
+
+    let opened = open_by(
+        &cluster,
+        refusing(&cluster, "/manifest/"),
+        coordinator,
+        held / 6,
+    )
+    .await;
+
+    assert!(opened.is_err());
+    assert_eq!(cluster.committed().await.log_position, before.1);
+    // What a dropped upload deletes, it deletes on a task of its own.
+    for _ in 0..1000 {
+        if files(&cluster).await == before.0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(files(&cluster).await, before.0);
+    let writer = open_in_lots(&cluster, held / 6).await.unwrap();
+    assert_eq!(writer.partition().read(seen), expected);
+}
+
+/// The one commit of an open in lots is refused, is never answered, or lands
+/// and is never answered before the open is given up: every row is there to
+/// the next open, whether or not it landed.
+#[tokio::test]
+async fn an_open_whose_commit_is_not_answered_loses_no_row() {
+    for (what, lands) in [("refused", false), ("unanswered", false), ("landed", true)] {
+        let cluster = Cluster::new().await;
+        write(&cluster.writer().await).await;
+        let (held, expected) = whole(&cluster).await;
+        let before = cluster.committed().await.log_position;
+        let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+        match what {
+            "refused" => unreliable.refuse_commits.store(1000, Ordering::SeqCst),
+            "unanswered" => unreliable.unanswered.store(true, Ordering::SeqCst),
+            _ => unreliable.hang_after_commit.store(true, Ordering::SeqCst),
+        }
+
+        let opening = open_by(&cluster, cluster.blobs.clone(), unreliable, held / 6);
+        let opened = tokio::time::timeout(Duration::from_secs(2), opening).await;
+
+        assert!(!matches!(opened, Ok(Ok(_))), "{what}");
+        let after = cluster.committed().await.log_position;
+        assert_eq!(after.0, before.0 + u64::from(lands), "{what}");
+        // Anything deleted by the open given up would be by now.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let writer = open_in_lots(&cluster, held / 6).await.unwrap();
+        assert_eq!(writer.partition().read(seen), expected, "{what}");
+    }
 }
 
 /// Log reads under way while a segment goes up.
@@ -806,33 +854,4 @@ async fn drops_new_properties_and_requests_answered_hold_across_lots() {
         .commit(vec![reviewed])
         .await
         .expect("the property is there");
-}
-
-/// A backlog whose first logs take little decoded for what they are stored
-/// as, and whose later ones far more: the estimate made at the first lot is
-/// well under what it takes, and holding it whole is given up on the way.
-#[tokio::test]
-async fn an_open_holding_it_whole_stops_when_it_takes_more_than_reckoned() {
-    let cluster = Cluster::new().await;
-    let writer = cluster.writer().await;
-    writer.commit(vec![create("notes")]).await.unwrap();
-    for n in 1..=10 {
-        let mut plain = upsert("notes", n, i64::from(n));
-        if let Mutation::Upsert { properties, .. } = &mut plain {
-            properties.insert("title".into(), "x".repeat(2000).into());
-        }
-        writer.commit(vec![plain]).await.unwrap();
-    }
-    for n in 11..=20 {
-        let mut dense = upsert("notes", n, i64::from(n));
-        if let Mutation::Upsert { properties, .. } = &mut dense {
-            properties.insert("tags".into(), vec![""; 500].into());
-        }
-        writer.commit(vec![dense]).await.unwrap();
-    }
-    let (held, _) = whole(&cluster).await;
-
-    let refused = open_uploads_refused(&cluster, 0, 16 << 10, held / 2).await;
-
-    assert!(matches!(refused, Err(StorageError::Blob { .. })));
 }

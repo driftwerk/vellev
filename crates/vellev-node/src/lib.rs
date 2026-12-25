@@ -209,10 +209,6 @@ pub struct Settings {
     /// all of them writes are refused, [`NodeError::Full`]. `None` for no
     /// bound.
     pub unflushed_bytes: Option<usize>,
-    /// The most an open holds whole when it cannot store what it replays,
-    /// beside what [`Self::unflushed_bytes`] allows:
-    /// [`HELD_WHOLE_AT_MOST`] unless the memory limit says less.
-    pub held_whole_at_most: usize,
     /// How long after a failed flush the tenant's next is tried, at the
     /// least: twice as long after each that fails in a row, up to 64 times
     /// this, and from this again once one goes through.
@@ -475,7 +471,6 @@ impl Settings {
             merge_builds: None,
             backlog_rows: None,
             unflushed_bytes: None,
-            held_whole_at_most: HELD_WHOLE_AT_MOST,
             flush_backoff: Duration::from_secs(1),
             restore_window: Duration::from_secs(14 * 24 * 60 * 60),
             grace: Duration::from_secs(60 * 60),
@@ -2459,16 +2454,6 @@ const RESTORE_WAITS: usize = 3;
 /// An open that replays much builds a segment whenever its unflushed rows
 /// come to this part of the node's bound on them.
 const LOTS_OF_THE_BOUND: usize = 4;
-/// An open that cannot store its lots holds all there is to replay instead,
-/// if that is reckoned to take this many eighths of the node's bound on
-/// unflushed rows at the most: 64 MiB on a node of 2 GiB.
-const HELD_WHOLE_EIGHTHS: usize = 2;
-/// The most such an open holds whole on a node of any size. Restarts of
-/// 2 GiB nodes whose first request was a write, on the code before lots, nine
-/// at each size waiting: at 62 MiB no kill was seen (peak up to 1,504 MiB),
-/// at 95 MiB one was killed at 1,988 MiB, at 125 MiB none was (up to
-/// 1,536 MiB). So this is no clean limit below which a node always opens.
-pub const HELD_WHOLE_AT_MOST: usize = 64 << 20;
 
 /// How long a tenant or copy is kept after it was last used, whatever the
 /// memory budget.
@@ -4749,26 +4734,17 @@ impl Inner {
         };
         // With a bound on unflushed rows, a long replay is flushed in lots
         // as it goes, rather than held whole.
-        let lots = self.unflushed.limit().map(|limit| {
-            let whole_at_most =
-                (limit / 8 * HELD_WHOLE_EIGHTHS).min(self.settings.held_whole_at_most);
-            (limit / LOTS_OF_THE_BOUND, whole_at_most)
-        });
+        let lot_bytes = self
+            .unflushed
+            .limit()
+            .map(|limit| limit / LOTS_OF_THE_BOUND);
         let opening = async {
             let (blobs, coordinator) = (self.blobs.clone(), self.coordinator.clone());
             let lease = lease.clone();
-            match (lost, lots) {
-                (false, Some((lot_bytes, whole_at_most))) => {
-                    Writer::open_in_lots_holding(
-                        blobs,
-                        coordinator,
-                        lease,
-                        &committed,
-                        lot_bytes,
-                        whole_at_most,
-                        set,
-                    )
-                    .await
+            match (lost, lot_bytes) {
+                (false, Some(lot_bytes)) => {
+                    Writer::open_in_lots(blobs, coordinator, lease, &committed, lot_bytes, set)
+                        .await
                 }
                 (false, None) => Writer::open(blobs, coordinator, lease, &committed)
                     .await
