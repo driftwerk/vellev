@@ -2806,6 +2806,8 @@ struct Inner {
     /// and a node that wrote older would fail to checkpoint a tenant
     /// another had given what only the newer format holds.
     writes_format: Arc<AtomicU16>,
+    /// See [`Node::replays_without_lots`].
+    replays_without_lots: Arc<AtomicU64>,
     /// Flushes failed and writes refused for them, on every tenant.
     flushing: Arc<FlushCounts>,
     /// The bytes of unflushed rows held across the tenants.
@@ -3252,6 +3254,7 @@ impl Node {
             dropped: Mutex::default(),
             cluster_format: AtomicU16::new(0),
             writes_format: Arc::new(AtomicU16::new(0)),
+            replays_without_lots: Default::default(),
             flushing: Arc::default(),
             opens: Arc::default(),
             unflushed: unflushed::Unflushed::new(
@@ -4044,6 +4047,13 @@ impl Node {
         }
     }
 
+    /// How many replays built no lots, as nodes died building those of the
+    /// same backlog within a day. The count goes with the process: the line
+    /// logged is the sure sign.
+    pub fn replays_without_lots(&self) -> u64 {
+        self.0.replays_without_lots.load(Ordering::SeqCst)
+    }
+
     /// The bytes held by openings given up whose work has not ended.
     pub fn opens_abandoned_bytes(&self) -> usize {
         self.0.opens.abandoned_bytes()
@@ -4784,6 +4794,7 @@ impl Inner {
             writer
                 .loading_into(self.loads.clone())
                 .writing_format(self.writes_format.clone())
+                .counting_lots_off(self.replays_without_lots.clone())
                 .merging_with(Merging {
                     flush_rows: *flush_rows,
                     build_at_most: self.settings.build_at_most(),

@@ -80,6 +80,17 @@ const CLEANING_AT_ONCE: usize = 16;
 /// that waits for it can well wait.
 const CLEANING_WITHIN: Duration = Duration::from_secs(60);
 
+/// How many times nodes with as much memory may die building lots of one
+/// backlog before it is replayed with none (DW-1052).
+const ATTEMPTS_WITH_LOTS: usize = 3;
+
+/// How long a note of an attempt counts, by the store's times.
+const NOTE_COUNTS_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long each request about a note of an attempt is waited for: no open
+/// waits longer for one.
+const NOTE_WITHIN: Duration = Duration::from_secs(5);
+
 /// How many of a segment's rows a merge gathers between one asking of its
 /// stop and the next: so that it gives up within this many rows, however
 /// large the segment. For tests that hold it to that, not for use.
@@ -1896,6 +1907,8 @@ pub struct Writer {
     /// What tells the time of day when [`Self::clean`] asks how old a file
     /// is, which the store says the other half of: when it was written.
     clock: Arc<dyn Clock>,
+    /// See [`Self::counting_lots_off`].
+    lots_off: Arc<AtomicU64>,
     /// Held by whatever is deciding or making a commit, one at a time.
     writing: Mutex<()>,
     /// Set for good once an attempt fails or is given up part way.
@@ -2414,6 +2427,26 @@ impl Writer {
 
     /// Load an empty partition as `committed`, as [`Self::open_in_lots`] says.
     async fn replay_in_lots(&self, committed: &Committed, lot_bytes: usize) -> Result<()> {
+        let blobs = self.partition.blobs.clone();
+        let lots_off = self.lots_off.clone();
+        let mut attempts = Attempts::new(blobs, &self.lease.key, committed, lot_bytes, lots_off);
+        let ended = self
+            .replayed_in_lots(committed, lot_bytes, &mut attempts)
+            .await;
+        match ended {
+            Ok(true) => attempts.forget_all().await,
+            Ok(false) | Err(_) => attempts.forget_own().await,
+        }
+        ended.map(drop)
+    }
+
+    /// [`Self::replay_in_lots`], saying whether it committed.
+    async fn replayed_in_lots(
+        &self,
+        committed: &Committed,
+        lot_bytes: usize,
+        attempts: &mut Attempts,
+    ) -> Result<bool> {
         use futures::stream::{FuturesOrdered, StreamExt};
         let partition = &self.partition;
         let lean = Arc::new(Lean::new(lot_bytes));
@@ -2428,6 +2461,10 @@ impl Writer {
                 )
             })?;
         *partition.seen.lock().await = committed.generation;
+        let checkpoint = tail.checkpoint.as_ref();
+        let has_logs = !tail.logs.is_empty()
+            || checkpoint.is_some_and(|(_, manifest)| !manifest.replay.is_empty());
+        let lots_off = has_logs && attempts.off().await;
         let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
         let threads = Arc::new(threads.map_err(StorageError::Background)?);
         let stripped = std::mem::take(&mut *lean.stripped.lock().expect("stripped lock"));
@@ -2579,7 +2616,8 @@ impl Writer {
                 }
             }
             // The last of the logs are left for the flush that commits.
-            if applied < total && partition.read(State::unflushed_bytes) >= lot_bytes {
+            if !lots_off && applied < total && partition.read(State::unflushed_bytes) >= lot_bytes {
+                attempts.note().await;
                 built |= self.lot(committed.log_position, &mut lots).await?;
                 account::holding(partition.read(State::unflushed_bytes));
             }
@@ -2591,14 +2629,14 @@ impl Writer {
             // What is replayed counts toward when a flush is due, as `set`
             // saw the partition while it was empty.
             self.lag.applied(partition.read(State::unflushed));
-            return Ok(());
+            return Ok(false);
         }
         let mut building = self.building(Holder::Flush).await;
         tracing::info!(partition = %self.lease.key, "replayed; committing what was built");
         self.flushing_after(&mut building, &Stopping::never(), None, Some(&mut lots))
             .await?;
         tracing::info!(partition = %self.lease.key, "committed what was replayed");
-        Ok(())
+        Ok(true)
     }
 
     /// Build what is unflushed into a segment and adopt it in memory alone,
@@ -2679,6 +2717,7 @@ impl Writer {
             merging: Merging::default(),
             transfers: Transfers::default(),
             clock: Arc::new(SystemClock),
+            lots_off: Default::default(),
             writing: Mutex::new(()),
             closed: AtomicBool::new(false),
             building: Arc::new(Mutex::new(())),
@@ -2783,9 +2822,11 @@ impl Writer {
     }
 
     /// Count in `lots_off` each replay that builds no lots, as nodes died
-    /// building those of its backlog (DW-1052).
-    pub fn counting_lots_off(self, _lots_off: Arc<AtomicU64>) -> Self {
-        self
+    /// building those of its backlog (DW-1052). The count goes with the
+    /// process: the line logged is the sure sign, as the node may be killed
+    /// before anything reads the count.
+    pub fn counting_lots_off(self, lots_off: Arc<AtomicU64>) -> Self {
+        Self { lots_off, ..self }
     }
 
     /// Count in `loads` what this writer holds as it loads again, as it is
@@ -6346,6 +6387,189 @@ impl Drop for Turn<'_> {
 /// of its own, which holds up nothing: nothing names them or ever will.
 /// Once the commit is attempted they are kept whatever comes of it, for it
 /// may have been made.
+/// The notes, in the store, of the opens that began to build lots of the
+/// backlog at one committed head and have not committed it (DW-1052). A node
+/// killed part way leaves its note, and the lots it stored, which nothing
+/// deletes until a commit follows them: so that a node killed again and
+/// again does not go on adding them, a backlog noted
+/// [`ATTEMPTS_WITH_LOTS`] times within [`NOTE_COUNTS_FOR`] is replayed with
+/// no lots. A note says how large its lots were, which grows with the node's
+/// memory: one with more memory counts no smaller node's death, and builds
+/// lots again.
+///
+/// A note says only that an open ended early, not why, and so counts for a
+/// time: deploys, or crashes of some other cause, switch lots off no longer.
+/// A note's age is what lies between the times the store gives it and the
+/// note this open writes: both are the store's, and no node's clock is read.
+///
+/// No request about a note fails an open, or holds one up for longer than
+/// [`NOTE_WITHIN`]. They lie under the partition's prefix, so that a purge
+/// deletes them; nothing else reads a key of their kind.
+struct Attempts {
+    blobs: Arc<dyn Blobs>,
+    tenant: String,
+    prefix: String,
+    lot_bytes: usize,
+    /// The note this open left.
+    noted: Option<String>,
+    /// Counts the replays that build no lots.
+    lots_off: Arc<AtomicU64>,
+}
+
+impl Attempts {
+    fn new(
+        blobs: Arc<dyn Blobs>,
+        partition: &PartitionKey,
+        committed: &Committed,
+        lot_bytes: usize,
+        lots_off: Arc<AtomicU64>,
+    ) -> Self {
+        // The head names the backlog: it stays while no open commits.
+        let head = committed.manifest.as_ref();
+        let head = head.and_then(|head| head.0.rsplit('/').next());
+        let prefix = format!(
+            "{}replay/{}/",
+            Layout(partition).prefix(),
+            head.unwrap_or("none")
+        );
+        Self {
+            blobs,
+            tenant: partition.tenant.to_string(),
+            prefix,
+            lot_bytes,
+            noted: None,
+            lots_off,
+        }
+    }
+
+    /// Whether nodes with as much memory died building lots of this backlog
+    /// too often lately for this open to build any. Asked before anything is
+    /// replayed, so that it is logged before a node replaying with none can
+    /// be killed doing so.
+    ///
+    /// An open with lots off leaves no note of its own. Where there are
+    /// notes enough to ask their age, it writes an empty object to learn the
+    /// store's time and deletes it, under a name that is no note's: one left
+    /// by a node that died between the two counts for nothing, and renews no
+    /// note's day. Where that object cannot be written or found again there
+    /// is nothing to tell an age by, and lots are built.
+    async fn off(&mut self) -> bool {
+        let listed = self.listed().await;
+        if listed.iter().filter(|file| self.of_ours(&file.key)).count() < ATTEMPTS_WITH_LOTS {
+            return false;
+        }
+        let probe = format!("{}now-{}", self.prefix, uuid::Uuid::new_v4());
+        let put = self.blobs.put(&probe, Bytes::new());
+        let listed = match within_a_note("ask the store's time", put).await {
+            Some(()) => self.listed().await,
+            None => Vec::new(),
+        };
+        within_a_note("delete a note", self.blobs.delete(&probe)).await;
+        let Some(now) = listed.iter().find(|file| file.key == probe) else {
+            return false;
+        };
+        let now = now.modified;
+        let died = listed
+            .iter()
+            .filter(|file| self.of_ours(&file.key))
+            // One the store says is later than the probe is as young as any.
+            .filter(|file| {
+                let age = (now - file.modified).to_std().ok();
+                age.is_none_or(|age| age < NOTE_COUNTS_FOR)
+            })
+            .count();
+        if died < ATTEMPTS_WITH_LOTS {
+            return false;
+        }
+        tracing::warn!(
+            tenant = self.tenant,
+            died,
+            "lots are off for this tenant: starts that built them ended early, {died} within \
+             a day. Its backlog is replayed with none; if that kills the node, start it with \
+             more memory"
+        );
+        self.lots_off.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// Whether `key` is a note of lots as large as this open's, or larger.
+    fn of_ours(&self, key: &str) -> bool {
+        let name = key.strip_prefix(&self.prefix);
+        let lot = name.and_then(|name| name.split_once('-'));
+        lot.is_some_and(|(lot, _)| lot.parse().is_ok_and(|lot: usize| lot >= self.lot_bytes))
+    }
+
+    /// Note that this open begins to build lots, if it has not.
+    async fn note(&mut self) {
+        if self.noted.is_some() {
+            return;
+        }
+        let ours = self.lot_bytes;
+        let key = format!("{}{ours:020}-{}", self.prefix, uuid::Uuid::new_v4());
+        // Held before it is written: a write given up may land yet.
+        self.noted = Some(key.clone());
+        let put = self.blobs.put(&key, Bytes::new());
+        within_a_note("note an attempt", put).await;
+    }
+
+    async fn listed(&self) -> Vec<Listed> {
+        let listed = self.blobs.list(&self.prefix);
+        let listed = within_a_note("list attempts", listed).await;
+        listed.unwrap_or_default()
+    }
+
+    /// Delete the note this open left: it ended, and left no lot behind.
+    async fn forget_own(&mut self) {
+        if let Some(key) = &self.noted {
+            within_a_note("delete a note", self.blobs.delete(key)).await;
+            self.noted = None;
+        }
+    }
+
+    /// Delete every note of this backlog: it is committed.
+    async fn forget_all(&mut self) {
+        if self.noted.is_none() {
+            return;
+        }
+        for file in self.listed().await {
+            let deleted = within_a_note("delete a note", self.blobs.delete(&file.key)).await;
+            if deleted.is_none() {
+                return;
+            }
+        }
+        self.noted = None;
+    }
+}
+
+/// An open dropped part way deletes its lots, and so its note with them. One
+/// whose node dies does neither.
+impl Drop for Attempts {
+    fn drop(&mut self) {
+        let (Some(key), Ok(runtime)) = (self.noted.take(), Handle::try_current()) else {
+            return;
+        };
+        let blobs = self.blobs.clone();
+        runtime.spawn(async move {
+            within_a_note("delete a note", blobs.delete(&key)).await;
+        });
+    }
+}
+
+/// What `asked` answered, if it did within [`NOTE_WITHIN`] and did not fail.
+async fn within_a_note<T>(what: &str, asked: impl Future<Output = Result<T>>) -> Option<T> {
+    match tokio::time::timeout(NOTE_WITHIN, asked).await {
+        Ok(Ok(answer)) => Some(answer),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not {what}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("could not {what} within {NOTE_WITHIN:?}");
+            None
+        }
+    }
+}
+
 struct Staged {
     blobs: Arc<dyn Blobs>,
     keys: Vec<String>,

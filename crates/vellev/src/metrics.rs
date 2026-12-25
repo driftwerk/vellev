@@ -1093,6 +1093,13 @@ impl Collector for Counted {
                 gauge.metric_type(),
             )?)?;
         }
+        let counter = ConstCounter::new(node.replays_without_lots());
+        counter.encode(encoder.encode_descriptor(
+            "replays_without_lots",
+            "Openings of a tenant that replayed its backlog without building lots, as starts that built them ended early three times within a day: if such an open kills the node, start it with more memory. A node killed soon after may not have been scraped: the warning in its log, which names the tenant, is the reliable sign",
+            None,
+            counter.metric_type(),
+        )?)?;
         let gauge = gauge_of(node.opens_abandoned_bytes());
         gauge.encode(encoder.encode_descriptor(
             "opens_abandoned_bytes",
