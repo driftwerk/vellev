@@ -40,6 +40,9 @@ enum Fault {
     Fails,
     /// The next write fails, and then they go right again.
     FailsOnce,
+    /// Every write fails until then, as of a store that throttles for a
+    /// while, and goes right from then on.
+    FailsUntil(tokio::time::Instant),
     NeverAnswers,
     /// Each write waits for a permit from [`Store::gate`], then goes right.
     Gated,
@@ -128,7 +131,11 @@ impl Store {
         if let Some(Fault::Gated | Fault::GatedFailsOnce) = fault {
             self.gate.acquire().await.expect("gate open").forget();
         }
-        let failed = fault.is_some_and(|fault| !matches!(fault, Fault::Gated | Fault::Panics));
+        let failed = fault.is_some_and(|fault| match fault {
+            Fault::Gated | Fault::Panics => false,
+            Fault::FailsUntil(until) => tokio::time::Instant::now() < until,
+            _ => true,
+        });
         if self.failing.load(Ordering::SeqCst) || failed {
             return Err(StorageError::Blob {
                 key: key.into(),
@@ -497,6 +504,56 @@ async fn a_tenant_is_written_by_one_node_until_it_lets_go_or_its_hold_runs_out()
     ));
     back.write(vec![note(5, "ant", None)]).await.unwrap();
     assert_eq!(back.read(count), 3);
+}
+
+/// A store that throttles for a few seconds costs a write time, not the
+/// tenant its writer (DW-1170).
+#[tokio::test]
+async fn a_log_put_that_fails_for_five_seconds_is_tried_until_it_lands() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    cluster.store.fault(Some(("log", Fault::FailsUntil(until))));
+    acme.write(vec![note(2, "hen", None)])
+        .await
+        .expect("acknowledged once the store takes the file");
+    assert!(tokio::time::Instant::now() >= until);
+    assert!(Arc::ptr_eq(
+        &acme,
+        &node.tenant(&tenant("acme")).await.unwrap()
+    ));
+    acme.write(vec![note(3, "owl", None)]).await.unwrap();
+    assert_eq!(acme.read(count), 3);
+}
+
+/// The tries end within the lease, and the writer then closes (DW-1170).
+#[tokio::test]
+async fn a_log_put_that_keeps_failing_closes_the_writer_within_the_lease() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+
+    cluster.store.fault(Some(("log", Fault::Fails)));
+    let failed = tokio::time::timeout(LEASE, acme.write(vec![note(2, "hen", None)]))
+        .await
+        .expect("given up within the lease");
+    assert!(failed.is_err());
+    cluster.store.fault(None);
+    let closed = acme.write(vec![note(2, "hen", None)]).await.unwrap_err();
+    assert!(
+        matches!(&closed, NodeError::Storage(error) if matches!(error.root(), StorageError::Closed)),
+        "{closed}"
+    );
 }
 
 #[tokio::test]
