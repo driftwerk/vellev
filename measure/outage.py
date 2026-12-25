@@ -484,10 +484,13 @@ def copies(order):
     each arm run on a copy of just that: A with freed pages handed back at
     once, B without."""
     global next_first
-    looping = restarts(3, "BEFORE", more=True)
-    print(f"LOOPING {looping} of 3 starts killed at {NODE_GB}g", flush=True)
-    if looping != 3:
-        sys.exit("NOT LOOPING: no arm was run")
+    # COPY_AT_ONCE copies the node as it died, before any start of IMAGE, so
+    # that each arm is run on it whether or not IMAGE would have looped.
+    if not os.environ.get("COPY_AT_ONCE"):
+        looping = restarts(3, "BEFORE", more=True)
+        print(f"LOOPING {looping} of 3 starts killed at {NODE_GB}g", flush=True)
+        if looping != 3:
+            sys.exit("NOT LOOPING: no arm was run")
     database, failed = os.environ["db"], []
     def sql(said):
         subprocess.run(["docker", "exec", "pg", "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "postgres", "-c", said],

@@ -42,12 +42,12 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQ}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQ}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQ}
-          - {node: 2, body: 15, kind: made, run: 4, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQ}
-          - {node: 2, body: 15, kind: made, run: 5, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQ}
-          - {node: 2, body: 15, kind: made, run: 6, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQ}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQB}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQB}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQB}
+          - {node: 2, body: 15, kind: made, run: 4, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQB}
+          - {node: 2, body: 15, kind: made, run: 5, restarts: 0, unstick: "", fill: 16, decay: kept, copies: PQB}
+          - {node: 2, body: 15, kind: made, run: 6, restarts: 0, unstick: "", fill: 15, decay: kept, copies: PQB}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -84,6 +84,7 @@ jobs:
           COPIES: ${{ matrix.copies }}
           PRODUCT: vellev:product
           PRODUCT2: vellev:small
+          COPY_AT_ONCE: "1"
           FILL: ${{ matrix.fill }}
           LIMIT: "2700"
       - uses: actions/upload-artifact@v4
