@@ -656,6 +656,43 @@ async fn a_writer_in_the_rest_gets_in_once_the_long_read_ends() {
     assert_eq!(node.copies(), 0);
 }
 
+/// DW-1214. So too where the copy's memory is freed a moment after the last
+/// read of it ended, as what another thread frees is.
+#[tokio::test]
+async fn a_writer_in_the_rest_waits_for_memory_being_freed() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_millis(300);
+        told.reads_held_off_for = Duration::from_millis(100);
+        told.reads_held_off_at_most = Duration::from_secs(4);
+    });
+    let began = std::time::Instant::now();
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let held = held.unwrap();
+    let observer = held.read_sighted(|_, sighting| sighting.observer());
+    assert!(!within("the open", opening(&node, "acme")).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(4200).saturating_sub(began.elapsed())).await;
+    // The read ends, and its state is held a moment longer.
+    let (looking, looked) = std::sync::mpsc::channel();
+    let look = std::thread::spawn(move || {
+        observer.observe(|_, _| {
+            looking.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+    });
+    looked.recv().unwrap();
+    drop(held);
+    assert!(
+        within("the open in the rest", opening(&node, "acme"))
+            .await
+            .unwrap(),
+        "refused though no read was in the way"
+    );
+    look.join().unwrap();
+}
+
 /// M6-R3c. While a read waits for one tenant's writer, another tenant's
 /// open, read and sweep go on.
 #[tokio::test]
