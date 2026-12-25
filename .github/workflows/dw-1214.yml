@@ -6,7 +6,17 @@ on:
 permissions:
   contents: read
 jobs:
+  test:
+    name: No copy held while a writer replays
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p vellev-node --test open_wait
   build:
+    # The measurement, about 30 minutes: only when the commit asks for it.
+    if: contains(github.event.head_commit.message, '[measure]')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
