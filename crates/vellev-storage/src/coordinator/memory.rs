@@ -387,7 +387,7 @@ impl Coordinator for MemoryCoordinator {
         let keyed = self.keyed(&lease.key.tenant);
         let row = rows
             .get_mut(&lease.key)
-            .filter(|row| row.generation == lease.generation && !committed && !keyed);
+            .filter(|row| row.held_by(lease) && !committed && !keyed);
         let noted = row.is_some();
         if let Some(row) = row {
             row.adopting = Some((lease.generation, adoption.clone()));
@@ -399,7 +399,8 @@ impl Coordinator for MemoryCoordinator {
         let mut rows = self.rows.lock().expect("coordinator lock");
         let noted = rows.get_mut(&lease.key).filter(|row| {
             let by_it = row.adopting.as_ref();
-            by_it.is_some_and(|(by, _)| *by == lease.generation)
+            row.generation == lease.generation
+                && by_it.is_some_and(|(by, _)| *by == lease.generation)
         });
         if let Some(row) = noted {
             row.adopting = None;

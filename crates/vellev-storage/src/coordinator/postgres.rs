@@ -1153,9 +1153,9 @@ impl Coordinator for PostgresCoordinator {
             i64::from(lease.key.partition.0),
             bigint(lease.generation.0)?,
         );
-        let its = rows
-            .iter()
-            .any(|(partition, at, _, _)| (*partition, *at) == held);
+        let its = rows.iter().any(|(partition, at, _, holder)| {
+            (*partition, *at) == held && holder.as_deref() == Some(lease.holder.as_str())
+        });
         let committed = rows.iter().any(|(_, _, committed, _)| *committed);
         if !its || committed || keyed(&mut transaction, &lease.key.tenant).await? {
             return Ok(false);
