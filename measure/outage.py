@@ -5,7 +5,7 @@ KIND: made (the largest write, its vectors still to be made) | supplied (the lar
 body, its vectors with it).
 """
 import datetime
-import base64, json, random, struct, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
+import base64, json, re, random, struct, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
 
 BASE, METRICS, EMBED, CONTAINER, KIND, IMAGE, STORE = sys.argv[1:8]
 import os
@@ -399,20 +399,34 @@ def trace(label, life, opened, seen):
 
 last = {}
 
-def stored():
-    """The store's files by kind: how many, and their bytes."""
+def stored(live=False):
+    """The store's files by kind: how many, and their bytes; and how many
+    vanished as they were counted, which only a node still up (live) may cause.
+    Anything else that goes wrong ends the run."""
+    listing = "LC_ALL=C find /data/store -type f -exec stat -c '%s %n' {} +"
+    if live:
+        got = subprocess.run(["docker", "run", "--rm", "-u", "0", "-v", "data:/data", "--entrypoint", "sh", IMAGE, "-c", listing],
+                             capture_output=True, text=True)
+        errors = got.stderr.splitlines()
+        # A file or directory under the store gone between being listed and read.
+        gone = re.compile(r"(stat: cannot statx? |find: )'/data/store/[^']+': No such file or directory")
+        assert got.returncode == 0 or errors and all(gone.fullmatch(e) for e in errors), (got.returncode, got.stderr)
+        out, vanished = got.stdout, len(errors) if got.returncode else 0
+    else:
+        out, vanished = inside(listing), 0
     kinds = {}
-    for line in inside("find /data/store -type f -exec stat -c '%s %n' {} +").splitlines():
+    for line in out.splitlines():
         size, path = line.split(" ", 1)
         parent = path.rsplit("/", 2)[-2]
         kind = parent if parent in ("log", "manifest", "segment", "index", "vectors") else "other"
         count, total = kinds.get(kind, (0, 0))
         kinds[kind] = (count + 1, total + int(size))
-    return kinds
+    return kinds, vanished
 
-def said_stored(kinds):
+def said_stored(counted_):
+    kinds, vanished = counted_
     each = ", ".join(f"{kind} {n} files {b} bytes" for kind, (n, b) in sorted(kinds.items()))
-    return f"{sum(n for n, _ in kinds.values())} files {sum(b for _, b in kinds.values())} bytes ({each})"
+    return f"{sum(n for n, _ in kinds.values())} files {sum(b for _, b in kinds.values())} bytes ({each})" + (f", {vanished} vanished while counted" if vanished else "")
 
 def restarts(starts=RESTARTS, label="RESTART", more=False):
     """Each start is a life. Nothing warms a tenant the node writes for, so one
@@ -469,7 +483,7 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         print(f"{label} {n}: memory.peak {last['memory_peak']}MiB (file cache included), memory.events oom {last['oom']} "
               f"oom_kill {last['oom_kill']}, as last read{' before it died' if life['died'] else ''}", flush=True)
         # A node still up may still be writing as this is counted.
-        print(f"{label} {n}: stored after {said_stored(stored())}{'' if life['died'] else ', the node still up'}", flush=True)
+        print(f"{label} {n}: stored after {said_stored(stored(live=not life['died']))}{'' if life['died'] else ', the node still up'}", flush=True)
         if label.startswith("P-"):
             trace(label, life, opened, said_before)
         # The last is left as it is, so that its rows are counted on the node
