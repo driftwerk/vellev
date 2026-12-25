@@ -319,21 +319,15 @@ async fn a_walk_goes_on_across_checkpoints() {
     assert_rows(&cluster, &slow).await;
 }
 
-/// What the coordinator has forgotten is read ahead all the same, from the
-/// names listed.
+/// A checkpoint names the checkpoint before it, so the logs under one are
+/// not on the walk, and are not read.
 #[tokio::test(start_paused = true)]
-async fn forgotten_commits_are_read_ahead() {
-    let (cluster, slow, writer) = deep_chain(1, 3_000).await;
-    cluster.clock.advance(HOUR);
-    cluster
-        .coordinator
-        .forget_history(&cluster.key, Duration::ZERO)
-        .await
-        .unwrap();
-    slow.read_millis.store(50, Ordering::SeqCst);
-    let (deleted, calls) = deep_cleaned_within(&writer, 5).await;
-    assert!(deleted > 0);
-    assert_eq!(calls, 1);
+async fn logs_under_a_checkpoint_are_not_read() {
+    let (cluster, slow, writer) = deep_chain(5, 100).await;
+    slow.reads.store(0, Ordering::SeqCst);
+    assert!(writer.clean(HOUR).await.unwrap() > 0);
+    let reads = slow.reads.load(Ordering::SeqCst);
+    assert!(reads <= 12, "{reads} reads");
     assert_rows(&cluster, &slow).await;
 }
 
@@ -344,7 +338,7 @@ async fn large_logs_are_read_within_their_budget() {
     for n in 0..6 {
         let mut large = written(n);
         if let Mutation::Upsert { properties, .. } = &mut large {
-            properties.insert("body".to_string(), "x".repeat(3 << 19).into());
+            properties.insert("title".to_string(), "x".repeat(3 << 19).into());
         }
         writer.commit(vec![large]).await.unwrap();
     }
@@ -492,7 +486,7 @@ async fn six_hours_end_a_turn_only_while_another_waits() {
 /// new head, and deletes nothing still needed.
 #[tokio::test(start_paused = true)]
 async fn a_flush_and_a_restore_between_calls_are_walked() {
-    let (cluster, slow, writer) = deep_chain(2, 150).await;
+    let (cluster, slow, writer) = deep_chain(8, 30).await;
     let then = cluster.committed().await;
     slow.read_millis.store(19_000, Ordering::SeqCst);
     writer.clean(HOUR).await.unwrap_err();

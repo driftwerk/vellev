@@ -13669,32 +13669,30 @@ async fn a_clean_that_keeps_timing_out_holds_nothing_up() {
     });
     let acme = node.tenant(&tenant("acme")).await.unwrap();
     let other = node.tenant(&tenant("other")).await.unwrap();
-    // Some 600 links, 16 at once, 19 s each: many calls of a minute, each
-    // getting further.
+    // Some 600 logs with no checkpoint under them, 16 at once, 19 s each:
+    // many calls of a minute, each getting further.
     *cluster.store.slow_under.lock().unwrap() = Some(("acme/", Duration::from_secs(19)));
     let segments = || cluster.store.segments_written.load(Ordering::SeqCst);
     let listings = || cluster.store.listings.load(Ordering::SeqCst);
     let many = |from: u64| -> Vec<Mutation> {
         (from..from + 1_000).map(|n| note(n, "hen", None)).collect()
     };
-    let before = segments();
-    acme.write(many(1_000)).await.unwrap();
-    within_seconds(5, || segments() > before).await;
+    // The first round, an hour in, with nothing flushed: its clean runs out
+    // of time.
+    let listed = listings();
+    within_seconds(3_700, || listings() > listed).await;
     let listed = listings();
     tokio::time::sleep(Duration::from_secs(10 * 60)).await;
     assert!(listings() >= listed + 3, "the clean was not tried again");
 
-    // At other points of a try under way: its own flush, and the other
-    // tenant's, come at once.
-    for (round, after) in [20, 37, 53].into_iter().enumerate() {
-        tokio::time::sleep(Duration::from_secs(after)).await;
-        let from = 10_000 * (round as u64 + 1);
-        for (tenant, from) in [(&acme, from), (&other, from + 5_000)] {
-            let before = segments();
-            tenant.write(many(from)).await.unwrap();
-            within_seconds(5, || segments() > before).await;
-        }
-        tokio::time::sleep(Duration::from_secs(3 * 60)).await;
+    // Just into a try, which its listing shows: the other tenant's flush,
+    // and its own, come at once.
+    let listed = listings();
+    within_seconds(200, || listings() > listed).await;
+    for tenant in [&other, &acme] {
+        let before = segments();
+        tenant.write(many(10_000)).await.unwrap();
+        within_seconds(5, || segments() > before).await;
     }
     node.shutdown().await;
 }

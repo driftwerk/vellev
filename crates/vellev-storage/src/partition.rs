@@ -1021,11 +1021,13 @@ struct Listing<'a> {
 }
 
 impl Listing<'_> {
-    /// Read ahead of a walk that has reached `key`: the logs and checkpoints
-    /// listed from there down, newest first, to the newest checkpoint at or
-    /// below `floor`, a window of them, each taken in as soon as it is read,
-    /// so that a call given up keeps it. What cannot be read is left for the
-    /// walk to fetch alone, and to fail on.
+    /// Read ahead of a walk that has reached `key`: what is listed from
+    /// there down, newest first, a window of it, each taken in as soon as it
+    /// is read, so that a call given up keeps it. A log names the file
+    /// before it, so from a log it takes logs down to the next checkpoint.
+    /// A checkpoint names the checkpoint before it, never a log, so from one
+    /// it takes checkpoints down to the newest at or below `floor`. What
+    /// cannot be read is left for the walk to fetch alone, and to fail on.
     async fn read_ahead(
         &mut self,
         partition: &Partition,
@@ -1037,13 +1039,18 @@ impl Listing<'_> {
             return;
         };
         let upto = self.chain.partition_point(|(_, position)| *position <= at);
+        let from_checkpoint = crate::blobs::named_as_checkpoint(key);
         let mut next: Vec<(String, u64)> = Vec::new();
         for (file, position) in self.chain[..upto].iter().rev() {
+            let checkpoint = crate::blobs::named_as_checkpoint(&file.key);
+            if from_checkpoint && !checkpoint {
+                continue;
+            }
             if !walk.contains(&file.key) {
                 next.push((file.key.clone(), file.size));
             }
-            let checkpoint = crate::blobs::named_as_checkpoint(&file.key);
-            if next.len() >= self.window || (checkpoint && *position <= floor) {
+            let last = checkpoint && (!from_checkpoint || *position <= floor);
+            if last || next.len() >= self.window {
                 break;
             }
         }
