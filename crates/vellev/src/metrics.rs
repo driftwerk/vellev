@@ -1511,6 +1511,36 @@ pub(crate) async fn timed<F: Future>(stage: Stage, future: F) -> F::Output {
     output
 }
 
+/// A stage a request goes through in more than one part, as one that takes
+/// its reader again once its text is embedded: recorded once, the parts
+/// added up, when this is dropped.
+pub(crate) struct InParts {
+    stage: Stage,
+    took: Option<Duration>,
+}
+
+impl InParts {
+    pub(crate) fn of(stage: Stage) -> Self {
+        Self { stage, took: None }
+    }
+
+    /// `future`, as one part of the stage; not if it is dropped unfinished.
+    pub(crate) async fn timed<F: Future>(&mut self, future: F) -> F::Output {
+        let began = Instant::now();
+        let output = future.await;
+        *self.took.get_or_insert(Duration::ZERO) += began.elapsed();
+        output
+    }
+}
+
+impl Drop for InParts {
+    fn drop(&mut self) {
+        if let Some(took) = self.took {
+            record(self.stage, took);
+        }
+    }
+}
+
 /// Record what a read of the request on this task did, and that the read
 /// is over.
 pub(crate) fn read_ended(work: &Work) {
