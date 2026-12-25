@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use std::sync::atomic::AtomicU64;
 use vellev_storage::coordinator::LogPosition;
 use vellev_storage::Batch;
 
@@ -957,4 +958,361 @@ async fn drops_new_properties_and_requests_answered_hold_across_lots() {
         .commit(vec![upsert("other", 1, 1)])
         .await
         .expect("the collection made again is there");
+}
+
+/// A store as a node sees it that is killed as it puts its second segment:
+/// that put fails, and nothing it asks for afterwards is done, so that what
+/// the open would delete as it fails stays, as after a kill.
+#[derive(Debug)]
+struct Killed {
+    inner: Arc<dyn Blobs>,
+    segments: AtomicUsize,
+    dead: AtomicBool,
+}
+
+impl Killed {
+    fn alive(&self, key: &str) -> vellev_storage::Result<()> {
+        match self.dead.load(Ordering::SeqCst) {
+            false => Ok(()),
+            true => Err(StorageError::Blob {
+                key: key.into(),
+                source: "the node was killed".into(),
+            }),
+        }
+    }
+}
+
+#[async_trait]
+impl Blobs for Killed {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/segment/") && self.segments.fetch_add(1, Ordering::SeqCst) >= 1 {
+            self.dead.store(true, Ordering::SeqCst);
+        }
+        self.alive(key)?;
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.alive(key)?;
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.alive(prefix)?;
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.alive(key)?;
+        self.inner.delete(key).await
+    }
+}
+
+async fn open_on(
+    cluster: &Cluster,
+    blobs: Arc<dyn Blobs>,
+    lot_bytes: usize,
+) -> Result<Writer, StorageError> {
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    Writer::open_in_lots(blobs, coordinator, lease, &committed, lot_bytes, |w| w).await
+}
+
+/// Whether an open in lots of `lot_bytes` ends in the node's death.
+async fn killed_opening(cluster: &Cluster, lot_bytes: usize) -> bool {
+    let node = Arc::new(Killed {
+        inner: cluster.blobs.clone(),
+        segments: AtomicUsize::new(0),
+        dead: AtomicBool::new(false),
+    });
+    open_on(cluster, node.clone(), lot_bytes).await.is_err() && node.dead.load(Ordering::SeqCst)
+}
+
+/// How many of the partition's files are of `kind`.
+async fn files_of(cluster: &Cluster, kind: &str) -> usize {
+    let prefix = Layout(&cluster.key).prefix();
+    let listed = cluster.blobs.list(&prefix).await.unwrap();
+    let kind = format!("/{kind}/");
+    listed
+        .iter()
+        .filter(|file| file.key.contains(&kind))
+        .count()
+}
+
+/// A backlog that three nodes died building lots of is replayed with none,
+/// so that a node killed again and again adds no more files.
+#[tokio::test]
+async fn a_backlog_three_nodes_died_on_is_replayed_without_lots() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+    for attempt in 1..=3 {
+        assert!(
+            killed_opening(&cluster, held / 6).await,
+            "attempt {attempt}"
+        );
+        assert_eq!(files_of(&cluster, "segment").await, attempt);
+    }
+    for attempt in 4..=5 {
+        assert!(
+            !killed_opening(&cluster, held / 6).await,
+            "attempt {attempt}"
+        );
+        assert_eq!(files_of(&cluster, "segment").await, 3, "attempt {attempt}");
+    }
+    let writer = open_in_lots(&cluster, held / 6).await.unwrap();
+    assert_eq!(writer.partition().read(seen), expected);
+}
+
+/// Deaths on a node with less memory do not count against one with more,
+/// and its commit removes what told of them.
+#[tokio::test]
+async fn a_node_with_more_memory_builds_lots_again() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+    for _ in 0..3 {
+        assert!(killed_opening(&cluster, held / 6).await);
+    }
+    assert_eq!(files_of(&cluster, "replay").await, 3);
+    let before = cluster.committed().await.log_position;
+
+    let writer = open_in_lots(&cluster, held / 3).await.unwrap();
+
+    assert_eq!(writer.partition().read(seen), expected);
+    assert_eq!(cluster.committed().await.log_position.0, before.0 + 1);
+    assert_eq!(files_of(&cluster, "replay").await, 0);
+}
+
+/// The lots a killed node left go with the next clean past the commit that
+/// follows them.
+#[tokio::test]
+async fn the_lots_a_killed_node_left_are_cleaned_after_a_commit() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, _) = whole(&cluster).await;
+    assert!(killed_opening(&cluster, held / 6).await);
+    assert_eq!(files_of(&cluster, "replay").await, 1);
+
+    let writer = open_in_lots(&cluster, held / 6).await.unwrap();
+
+    assert_eq!(files_of(&cluster, "replay").await, 0);
+    let listed = manifest(&cluster).await.segments.len();
+    assert_eq!(files_of(&cluster, "segment").await, listed + 1);
+    writer.commit(vec![upsert("notes", 50, 50)]).await.unwrap();
+    writer.clean(Duration::ZERO).await.unwrap();
+    assert_eq!(files_of(&cluster, "segment").await, listed);
+}
+
+/// A node still replaying as another takes the partition over fails, and
+/// neither is kept from anything by what the other noted.
+#[tokio::test]
+async fn an_open_taken_over_part_way_holds_up_no_other() {
+    let mut cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+    let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
+    let cluster = Arc::new(cluster);
+    paused.armed.store(true, Ordering::SeqCst);
+    let first = tokio::spawn({
+        let cluster = cluster.clone();
+        async move { open_in_lots(&cluster, held / 6).await.map(|_| ()) }
+    });
+    assert_eq!(stored.recv().await, Some("stored"));
+    paused.armed.store(false, Ordering::SeqCst);
+
+    let second = open_in_lots(&cluster, held / 6).await.unwrap();
+
+    paused.release.notify_one();
+    assert!(first.await.unwrap().is_err());
+    assert_eq!(second.partition().read(seen), expected);
+    assert_eq!(files_of(&cluster, "replay").await, 0);
+}
+
+/// A store that fails, or never answers, whatever is asked of the notes of
+/// attempts.
+#[derive(Debug)]
+struct Unnoted {
+    inner: Arc<dyn Blobs>,
+    hang: bool,
+}
+
+impl Unnoted {
+    async fn asked(&self, key: &str) -> vellev_storage::Result<()> {
+        if !key.contains("/replay/") {
+            return Ok(());
+        }
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+        Err(StorageError::Blob {
+            key: key.into(),
+            source: "connection reset".into(),
+        })
+    }
+}
+
+#[async_trait]
+impl Blobs for Unnoted {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.asked(key).await?;
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.asked(key).await?;
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.asked(prefix).await?;
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.asked(key).await?;
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn an_attempt_that_cannot_be_noted_stops_no_open() {
+    for hang in [false, true] {
+        let cluster = Cluster::new().await;
+        write(&cluster.writer().await).await;
+        let (held, expected) = whole(&cluster).await;
+        let store = Arc::new(Unnoted {
+            inner: cluster.blobs.clone(),
+            hang,
+        });
+        let opening = open_on(&cluster, store, held / 6);
+
+        let writer = tokio::time::timeout(Duration::from_secs(60), opening)
+            .await
+            .expect("the open waited on a note")
+            .unwrap();
+
+        assert_eq!(writer.partition().read(seen), expected);
+        assert!(manifest(&cluster).await.segments.len() > 2);
+    }
+}
+
+/// A store that gives the files named as written `by` earlier than they were.
+#[derive(Debug)]
+struct Aged {
+    inner: Arc<dyn Blobs>,
+    old: Vec<String>,
+    by: Duration,
+}
+
+#[async_trait]
+impl Blobs for Aged {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        let mut listed = self.inner.list(prefix).await?;
+        for file in &mut listed {
+            if self.old.contains(&file.key) {
+                file.modified -= self.by;
+            }
+        }
+        Ok(listed)
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// A note of a death counts for a day: three stops that had nothing to do
+/// with the backlog, a deploy each, switch lots off for no longer.
+#[tokio::test]
+async fn a_death_noted_over_a_day_ago_counts_no_more() {
+    for (hours, lots) in [(23, false), (25, true)] {
+        let cluster = Cluster::new().await;
+        write(&cluster.writer().await).await;
+        let (held, expected) = whole(&cluster).await;
+        for _ in 0..3 {
+            assert!(killed_opening(&cluster, held / 6).await);
+        }
+        let prefix = Layout(&cluster.key).prefix();
+        let listed = cluster.blobs.list(&prefix).await.unwrap();
+        let notes = listed.into_iter().map(|file| file.key);
+        let store = Arc::new(Aged {
+            inner: cluster.blobs.clone(),
+            old: notes.filter(|key| key.contains("/replay/")).collect(),
+            by: Duration::from_secs(hours * 60 * 60),
+        });
+        let before = cluster.committed().await.log_position;
+        let off = Arc::new(AtomicU64::new(0));
+        let (lease, committed) = cluster.lease().await;
+        let coordinator = cluster.coordinator.clone();
+
+        let writer = Writer::open_in_lots(store, coordinator, lease, &committed, held / 6, |w| {
+            w.counting_lots_off(off.clone())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(writer.partition().read(seen), expected);
+        let after = cluster.committed().await.log_position;
+        assert_eq!(after.0 > before.0, lots, "noted {hours} hours ago");
+        assert_eq!(off.load(Ordering::SeqCst), u64::from(!lots));
+    }
+}
+
+/// A store that deletes no note, as for a node that dies before it deletes
+/// what it wrote.
+#[derive(Debug)]
+struct Undeleting(Arc<dyn Blobs>);
+
+#[async_trait]
+impl Blobs for Undeleting {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.0.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.0.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.0.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        if key.contains("/replay/") {
+            return Err(StorageError::Blob {
+                key: key.into(),
+                source: "the node was killed".into(),
+            });
+        }
+        self.0.delete(key).await
+    }
+}
+
+/// What an open with lots off leaves behind, should it die before deleting
+/// it, is no note of a death: it renews no day.
+#[tokio::test]
+async fn an_open_with_lots_off_leaves_nothing_that_counts() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+    for _ in 0..3 {
+        assert!(killed_opening(&cluster, held / 6).await);
+    }
+    let prefix = Layout(&cluster.key).prefix();
+    let listed = cluster.blobs.list(&prefix).await.unwrap();
+    let notes = listed.into_iter().map(|file| file.key);
+    let first = notes.filter(|key| key.contains("/replay/")).take(1);
+    let old = first.collect::<Vec<_>>();
+    let undeleting = Arc::new(Undeleting(cluster.blobs.clone()));
+    open_on(&cluster, undeleting, held / 6).await.unwrap();
+    assert_eq!(files_of(&cluster, "replay").await, 4);
+    let before = cluster.committed().await.log_position;
+    // One of the three is now over a day old: two count.
+    let store = Arc::new(Aged {
+        inner: cluster.blobs.clone(),
+        old,
+        by: Duration::from_secs(25 * 60 * 60),
+    });
+
+    let writer = open_on(&cluster, store, held / 6).await.unwrap();
+
+    assert_eq!(writer.partition().read(seen), expected);
+    assert!(cluster.committed().await.log_position.0 > before.0);
 }

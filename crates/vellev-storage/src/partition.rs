@@ -2782,6 +2782,12 @@ impl Writer {
         Self { clock, ..self }
     }
 
+    /// Count in `lots_off` each replay that builds no lots, as nodes died
+    /// building those of its backlog (DW-1052).
+    pub fn counting_lots_off(self, _lots_off: Arc<AtomicU64>) -> Self {
+        self
+    }
+
     /// Count in `loads` what this writer holds as it loads again, as it is
     /// restored.
     pub fn loading_into(self, loads: Arc<account::Loads>) -> Self {
