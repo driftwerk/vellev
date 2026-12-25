@@ -304,6 +304,26 @@ const FETCHED_FIRST: u64 = 64;
 /// few bytes they are.
 const REPLAY_FETCHED_AHEAD: usize = 64;
 
+/// What is known of how much an open has to replay.
+#[derive(Default)]
+struct Reckoned {
+    /// What the rows replayed so far took, decoded.
+    decoded: usize,
+    /// The bytes the logs replayed so far are stored as, and all of them.
+    read: usize,
+    stored: Option<usize>,
+}
+
+impl Reckoned {
+    /// About what all there is to replay takes decoded: the bytes stored, at
+    /// the rate of those replayed. `None` if that cannot be told.
+    fn whole(&self) -> Option<usize> {
+        let stored = self.stored? as u128;
+        let whole = (self.decoded as u128 * stored).checked_div(self.read as u128)?;
+        Some(usize::try_from(whole).unwrap_or(usize::MAX))
+    }
+}
+
 /// What a walk back from the head may hold of the logs it passes, in the
 /// bytes they are stored as: past it, what a log changes is not kept, and
 /// the log is read again as it is applied.
@@ -2233,21 +2253,52 @@ impl Writer {
         lease: Lease,
         committed: &Committed,
         lot_bytes: usize,
-        _whole_at_most: usize,
+        whole_at_most: usize,
         set: impl Fn(Self) -> Self,
     ) -> Result<Self> {
-        let mut partition = Partition::empty(lease.key.clone(), blobs, committed.incarnation);
-        partition.commits = Some(coordinator.clone());
-        let writer = set(Self::of(Arc::new(partition), coordinator, lease));
-        writer
-            .partition
-            .counted(|| Box::pin(writer.replay_in_lots(committed, lot_bytes.max(1))))
-            .await?;
-        Ok(writer)
+        let empty = |blobs: Arc<dyn Blobs>, lease: Lease| {
+            let mut partition = Partition::empty(lease.key.clone(), blobs, committed.incarnation);
+            partition.commits = Some(coordinator.clone());
+            set(Self::of(Arc::new(partition), coordinator.clone(), lease))
+        };
+        let mut lot_bytes = lot_bytes.max(1);
+        loop {
+            let writer = empty(blobs.clone(), lease.clone());
+            let mut reckoned = Reckoned::default();
+            let replayed = writer
+                .partition
+                .counted(|| Box::pin(writer.replay_in_lots(committed, lot_bytes, &mut reckoned)))
+                .await;
+            match replayed {
+                Ok(()) => return Ok(writer),
+                // Nothing was committed, so the open may begin again with
+                // nothing to store, which only a backlog small enough may.
+                Err(
+                    error @ (StorageError::Blob { .. }
+                    | StorageError::NoRoom { .. }
+                    | StorageError::Unsent { .. }
+                    | StorageError::NotCreated { .. }),
+                ) if lot_bytes < usize::MAX
+                    && reckoned.whole().is_some_and(|whole| whole <= whole_at_most) =>
+                {
+                    tracing::warn!(
+                        partition = %lease.key, %error,
+                        "what was replayed could not be stored; the open begins again and holds it all"
+                    );
+                    lot_bytes = usize::MAX;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Load an empty partition as `committed`, as [`Self::open_in_lots`] says.
-    async fn replay_in_lots(&self, committed: &Committed, lot_bytes: usize) -> Result<()> {
+    async fn replay_in_lots(
+        &self,
+        committed: &Committed,
+        lot_bytes: usize,
+        reckoned: &mut Reckoned,
+    ) -> Result<()> {
         use futures::stream::{FuturesOrdered, StreamExt};
         let partition = &self.partition;
         let lean = Arc::new(Lean::new(lot_bytes));
@@ -2319,6 +2370,10 @@ impl Writer {
                 sizes.insert(key, usize::try_from(size).unwrap_or(usize::MAX));
             }
         }
+        // The bytes all the logs are stored as, if each one's are known.
+        reckoned.stored = logs.iter().map(|(key, _)| sizes.get(key).copied()).sum();
+        // What the lots built held, and the bytes of the logs applied.
+        let (mut lotted, mut read) = (0, 0usize);
         let mut rest = logs.into_iter().peekable();
         let mut fetching = FuturesOrdered::new();
         let (mut costs, mut queued) = (VecDeque::new(), 0usize);
@@ -2374,6 +2429,7 @@ impl Writer {
                 let head = log.prev.clone();
                 partition.changing(|now| now.rewound(after, head));
             }
+            read = read.saturating_add(sizes.get(&key).copied().unwrap_or(0));
             run.push((key, log));
             bytes += length;
             applied += 1;
@@ -2396,8 +2452,11 @@ impl Writer {
                     partition.changing(|now| now.reached(&key, position))?;
                 }
             }
+            let unflushed = partition.read(State::unflushed_bytes);
+            (reckoned.decoded, reckoned.read) = (lotted + unflushed, read);
             // The last of the logs are left for the flush that commits.
-            if applied < total && partition.read(State::unflushed_bytes) >= lot_bytes {
+            if applied < total && unflushed >= lot_bytes {
+                lotted += unflushed;
                 built |= self.lot(committed.log_position, &mut lots).await?;
             }
         }
