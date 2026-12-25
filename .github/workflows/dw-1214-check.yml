@@ -1,0 +1,24 @@
+# DW-1214 scratch check before the branch of #366 is pushed. DO NOT MERGE.
+name: DW-1214 check
+on:
+  push:
+    branches: ['dw-1214-check-*']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: The tests this change touches
+        run: |
+          set -eu
+          cargo test --locked -p vellev-storage --lib freed::
+          cargo test --locked -p vellev-node --lib no_copy_is_opened
+          cargo test --locked -p vellev-node --test open_wait
+          cargo test --locked -p vellev-node --test unflushed -- --nocapture
+          cargo test --locked -p vellev --test api --test metrics
