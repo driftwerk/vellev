@@ -2436,7 +2436,7 @@ const RESTORE_WAITS: usize = 3;
 
 /// An open that replays much builds a segment whenever its unflushed rows
 /// come to this part of the node's bound on them.
-const LOTS_OF_THE_BOUND: usize = 4;
+const LOTS_OF_THE_BOUND: usize = 8;
 /// An open that cannot store its lots holds all there is to replay instead,
 /// if that is reckoned to take this many eighths of the node's bound on
 /// unflushed rows at the most: 96 MiB on a node of 2 GiB, where a node
