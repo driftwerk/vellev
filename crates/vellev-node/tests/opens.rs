@@ -740,6 +740,42 @@ async fn an_open_in_lots_commits_nothing_once_its_node_has_shut_down() {
     assert_eq!(committed(&shared, "one").await, before);
 }
 
+/// The same where nothing is left to build after the only lot: the commit
+/// asks once more, after the last upload, and the files uploaded go.
+#[tokio::test]
+async fn an_open_in_lots_asks_again_before_it_commits_after_a_shutdown() {
+    let shared = Shared::new();
+    shared.backlog("one", &[40, 40, 10]).await;
+    let before = committed(&shared, "one").await;
+    let node = shared.node();
+    let open = replaying(&shared, &node, "one").await;
+
+    within("the shutdown", node.shutdown()).await;
+    shared.store.set(|gate| gate.puts.clear());
+
+    let ended = within("the open", open).await.unwrap();
+    assert!(matches!(ended, Err(NodeError::Stopped)));
+    assert_eq!(committed(&shared, "one").await, before);
+    assert!(
+        shared.store.puts_for("/segment/") > 0,
+        "nothing was uploaded"
+    );
+    within("the uploaded files to go", async {
+        loop {
+            let files = shared.store.inner.list("").await.unwrap();
+            let kinds = ["/segment/", "/index/", "/vectors/"];
+            if !files
+                .iter()
+                .any(|file| kinds.iter().any(|kind| file.key.contains(kind)))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
 /// An open in lots that outlives shutdown, its lease run out and the tenant
 /// another node's since, takes nothing from that node: every row written is
 /// there once, those written after it took over among them.
