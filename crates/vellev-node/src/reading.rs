@@ -4,14 +4,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 use tokio::time::Instant;
 
 use tokio::sync::OnceCell;
 use vellev_core::{CollectionName, Embedding, TenantId};
 use vellev_embed::Embedders;
+use vellev_storage::account::Account;
 use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogPosition};
 use vellev_storage::format::FORMAT_VERSION;
-use vellev_storage::{Follower, Mutation, Observer, Partition, State, StorageError};
+use vellev_storage::{Figures, Follower, Mutation, Observer, Partition, State, StorageError};
 
 use crate::{key, Asked, Inner, Node, NodeError, Outcome, Result, Tenant};
 
@@ -173,6 +175,10 @@ impl Reader {
 pub struct Followed {
     follower: Follower,
     embedders: Arc<Embedders>,
+    /// How long it took to open.
+    pub(crate) opened_in: Duration,
+    /// Its load's account, held until the node has it among its copies.
+    handover: Mutex<Option<Arc<Account>>>,
     used: Mutex<Instant>,
     /// Where on the warm list the copy stood, while it was opened by
     /// warming and nobody has read it since (see [`Node::warming`]); else
@@ -205,10 +211,15 @@ impl Followed {
         *self.used.lock().expect("use lock")
     }
 
+    /// What the copy comes to, as it was last changed.
+    pub(crate) fn figures(&self) -> Figures {
+        self.follower.partition().figures()
+    }
+
     /// About how many bytes the copy takes in memory, as it was last
     /// changed: read without its lock.
     pub(crate) fn resident(&self) -> usize {
-        self.follower.partition().figures().resident
+        self.follower.partition().figures().counted()
     }
 
     fn reached(&self, incarnation: Incarnation, position: LogPosition) -> bool {
@@ -398,6 +409,9 @@ impl Node {
                 inner.following(&id, warmed)
             };
             let opened = following.copy.get_or_try_init(open).await.cloned();
+            if let Ok(copy) = &opened {
+                copy.handover.lock().expect("handover lock").take();
+            }
             inner.asked(&id, &following);
             opened
         })
@@ -473,23 +487,26 @@ impl Inner {
             .committed(&key(tenant))
             .await?
             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
-        let follower = self
-            .loads
-            .of(|| {
-                Box::pin(Follower::open_through(
-                    key(tenant),
-                    self.blobs.clone(),
-                    self.coordinator.clone(),
-                    &committed,
-                ))
-            })
-            .await?;
+        let begun = Instant::now();
+        let mut load = self.loads.of(|| {
+            Box::pin(Follower::open_through(
+                key(tenant),
+                self.blobs.clone(),
+                self.coordinator.clone(),
+                &committed,
+            ))
+        });
+        let account = load.account();
+        let follower = (&mut load).await?;
+        drop(load);
         follower.loading_into(self.loads.clone());
         self.copies_opened.fetch_add(1, Ordering::Relaxed);
         let followed = Arc::new(Followed {
             follower,
             embedders: self.embedders.clone(),
             used: Mutex::new(Instant::now()),
+            opened_in: begun.elapsed(),
+            handover: Mutex::new(account),
             warmed: AtomicUsize::new(warmed.unwrap_or(NOT_WARMED)),
         });
         self.bound_followers();

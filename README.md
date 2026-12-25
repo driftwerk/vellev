@@ -467,13 +467,23 @@ tenant made again under the same id within those ten seconds may still be
 reached by an old key through another node. A key on an admin route is
 answered 403.
 
-A node lets go of a tenant nobody has used for `VELLEV_TENANT_IDLE_SECS`
-(15 minutes), flushing it first, so any node can take it. `VELLEV_MEMORY_MB`
+A node lets go of a tenant nobody has used for `VELLEV_TENANT_IDLE_SECS` (15
+minutes), flushing it first, so any node can take it. `VELLEV_MEMORY_MB`
 bounds what the tenants a node holds may take in memory together; past it
-the least recently used are let go. A tenant whose merge has planned is
-kept until the merge ends, and at most 15 minutes, so the node can hold more
-than that meanwhile. It counts what the tenants hold at rest,
-not what a flush or merge copies while it runs, and with one tenant there is
+the least recently used are let go. A tenant whose merge has planned is kept
+until the merge ends, and at most 15 minutes, so the node can hold more than
+that meanwhile. It counts each tenant at what opening it took, and what
+tenants being opened hold, not what a flush or merge copies while it runs,
+nor what a restore has loaded and not yet committed. For a tenant the node
+writes for, a segment a flush or merge wrote since it was opened counts by
+its rows alone, until the tenant is opened again; a copy it reads from
+counts such a segment at what loading it took. Where opening took less than
+the rows come to, the rows still decide what is let go. What opening alone
+puts over the budget lets go no tenant used in the last 30 seconds (longer
+for one slow to open), nor the one used last: `vellev_memory_over_budget`
+says how far over the node is. A load ending while a sweep looked counts
+twice in that sweep, which can let go tenants one count would have kept, and
+read high: alert only on several sweeps in a row. With one tenant there is
 nothing to let go.
 
 `VELLEV_MERGE_BUILD_BYTES` is what all merge builds together may hold. A

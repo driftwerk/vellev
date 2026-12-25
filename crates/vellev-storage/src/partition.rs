@@ -1149,6 +1149,10 @@ impl Partition {
                         })
                         .await??;
                         self.replayed_together(together);
+                        let mut state = state;
+                        if let Some(holds) = account::net() {
+                            state.charge_memtable(holds);
+                        }
                         let replaced = self.changing(|now| std::mem::replace(now, state));
                         // What is replaced was not this load's to hold, and its
                         // going is not booked to it.
@@ -1170,6 +1174,9 @@ impl Partition {
                 // it ends: given up or not, no other replay runs beside it.
                 let (published, logs) = (self.state.clone(), tail.logs);
                 let epoch = committed.epoch;
+                // A first load's alone: a copy following along charges
+                // nothing for the logs it applies.
+                let first = ours && position == LogPosition::default();
                 #[cfg(test)]
                 let replaying = self.replaying.lock().expect("hook lock").clone();
                 let together = blocking(move || {
@@ -1200,6 +1207,9 @@ impl Partition {
                 })
                 .await??;
                 self.replayed_together(together);
+                if let Some(holds) = account::net().filter(|_| first) {
+                    self.changing(|state| state.charge_memtable(holds));
+                }
             }
         }
         Ok(committed.log_position)
@@ -1284,6 +1294,52 @@ impl Partition {
         let threads = account::Threads::of_the_current_account(decodes.slots());
         let threads = Arc::new(threads.map_err(StorageError::Background)?);
         let open = decodes.open();
+        // Segments held whose indexes a collection brought back is missing
+        // from are indexed again before any segment is read, one at a time,
+        // so that what each takes is told apart.
+        let mut held = held;
+        let mut again = 0;
+        // Which lack an index is looked at in one piece of work, not one for
+        // each segment held.
+        let mut lacking = HashSet::new();
+        if !held.is_empty() {
+            let asked = catalog.clone();
+            let wanted: HashSet<_> = manifest.segments.iter().map(|m| m.key.clone()).collect();
+            (held, lacking) = blocking(move || {
+                let lacking = held
+                    .iter()
+                    .filter(|(key, loaded)| wanted.contains(*key) && loaded.to_index_again(&asked))
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                (held, lacking)
+            })
+            .await?;
+        }
+        for meta in &manifest.segments {
+            if !lacking.contains(&meta.key) {
+                continue;
+            }
+            let Some(loaded) = held.remove(&meta.key) else {
+                continue;
+            };
+            let slot = decodes
+                .slot(open)
+                .await
+                .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
+            let (key, catalog) = (meta.key.clone(), catalog.clone());
+            let (threads, working) = (threads.clone(), decodes.clone());
+            let (indexed, took) = blocking(move || {
+                let _slot = slot;
+                working.held_here();
+                threads.run(move || loaded.indexed_again(&key, &catalog))
+            })
+            .await??;
+            again += took;
+            held.insert(meta.key.clone(), indexed);
+        }
+        // What the load holds before it reads a segment: the manifest and
+        // the log tails, which are not the segments' to be charged with.
+        let before = account::net();
         let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
         let segment = |meta: &SegmentMeta| {
             let (decodes, own) = (decodes.clone(), &own);
@@ -1349,6 +1405,7 @@ impl Partition {
                     .await?
             }
         };
+        let took = before.zip(account::net()).map(|(before, now)| now - before);
         let tokenized_on = segments
             .iter()
             .map(|loaded: &Loaded| loaded.tokenized_on)
@@ -1369,15 +1426,26 @@ impl Partition {
             Ok::<_, StorageError>((key.clone(), log))
         }))
         .await?;
+        // With the manifest's replay logs, which are not part of what is
+        // built next.
+        let read = account::net();
         let key = key.to_string();
-        let (state, together) = blocking(move || {
+        let (state, together, built) = blocking(move || {
             let (position, after) = (manifest.position, manifest.replay_after);
             threads.replay(move || {
-                State::from_manifest(&key, manifest, segments)?
-                    .replayed(&key, position, after, &replay)
+                let state = State::from_manifest(&key, manifest, segments)?;
+                // What the state holds of the segments' rows, before any log
+                // is replayed.
+                let built = read.zip(account::net()).map(|(read, now)| now - read);
+                let (state, together) = state.replayed(&key, position, after, &replay)?;
+                Ok::<_, StorageError>((state, together, built))
             })
         })
         .await??;
+        let mut state = state;
+        if let (Some(took), Some(built)) = (took, built) {
+            state.charge_segments(took, built, again);
+        }
         self.replayed_together(together);
         Ok(state)
     }
@@ -3890,6 +3958,7 @@ impl Writer {
         };
         let (file, indexes, parts, _segment, _column, _index, _probe) = held.into_inner();
         let loaded = Loaded {
+            charged: Some(0),
             file: Arc::new(file),
             vectors: Arc::new(vectors),
             indexes: Some(Arc::new(indexes)),

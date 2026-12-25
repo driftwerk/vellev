@@ -1,0 +1,1083 @@
+//! What an open took is held to the memory budget once it has ended, and while
+//! it goes on (node memory note, M6b part 2: M6-R2b and M6-R7).
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use object_store::memory::InMemory;
+use serde_json::json;
+use vellev_core::{
+    Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
+    ObjectId, Property, RequestId, TenantId,
+};
+use vellev_embed::{Embedders, Settings as EmbedSettings};
+use vellev_node::{Freshness, Node, Settings, Tenant};
+use vellev_storage::account::{note, FLOOR};
+use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
+use vellev_storage::coordinator::Point;
+use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, SystemClock};
+use vellev_storage::Mutation;
+
+/// Books to the loads' accounts, as the node's allocator does, and counts what
+/// the process holds.
+struct Noting;
+
+static HELD: AtomicIsize = AtomicIsize::new(0);
+
+/// What a load is told of each block is its size over this: above 1, a load
+/// takes less, as its account has it, than its rows come to.
+static DIVIDE: AtomicIsize = AtomicIsize::new(1);
+
+/// Accounts told a sixty-fourth of each block while this lives.
+struct Understated;
+
+impl Understated {
+    fn now() -> Self {
+        DIVIDE.store(64, Ordering::SeqCst);
+        Self
+    }
+
+    /// Told nothing at all: nothing is charged, and a tenant counts at what
+    /// its rows come to.
+    fn unsaid() -> Self {
+        DIVIDE.store(isize::MAX, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Understated {
+    fn drop(&mut self) {
+        DIVIDE.store(1, Ordering::SeqCst);
+    }
+}
+
+// SAFETY: every call goes to the system's allocator as it came.
+unsafe impl GlobalAlloc for Noting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note(layout.size() as isize / DIVIDE.load(Ordering::Relaxed));
+        HELD.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        note(-(layout.size() as isize / DIVIDE.load(Ordering::Relaxed)));
+        HELD.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static NOTING: Noting = Noting;
+
+/// One rule at a time: the count is the whole process's.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A store that counts each tenant's segments fetched, and can hold one
+/// tenant's where it is.
+#[derive(Debug)]
+struct Watched {
+    inner: ObjectBlobs,
+    holding: std::sync::Mutex<Option<&'static str>>,
+    reached: AtomicBool,
+    release: tokio::sync::Notify,
+    released: AtomicBool,
+    fetched: [AtomicUsize; 3],
+}
+
+const TENANTS: [&str; 3] = ["aaaa", "bbbb", "cccc"];
+
+/// Room in a budget above what the tenants in it count: more than one node's
+/// count of them differs from another's, and less than the [`FLOOR`] a load
+/// under way counts at.
+const MARGIN: usize = 16 * 1024;
+
+impl Watched {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: ObjectBlobs::new(Arc::new(InMemory::new())),
+            holding: Default::default(),
+            reached: AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+            released: AtomicBool::new(false),
+            fetched: Default::default(),
+        })
+    }
+
+    fn fetched(&self, tenant: usize) -> usize {
+        self.fetched[tenant].load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Blobs for Watched {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if key.ends_with(".segment") {
+            for (tenant, name) in TENANTS.iter().enumerate() {
+                if key.contains(name) {
+                    self.fetched[tenant].fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let held = *self.holding.lock().unwrap();
+            if held.is_some_and(|name| key.contains(name)) {
+                self.reached.store(true, Ordering::SeqCst);
+                while !self.released.load(Ordering::SeqCst) {
+                    let released = self.release.notified();
+                    tokio::select! {
+                        () = released => {}
+                        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+            }
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+fn node(coordinator: &Arc<dyn Coordinator>, blobs: &Arc<Watched>, memory: Option<usize>) -> Node {
+    Node::new(
+        coordinator.clone(),
+        blobs.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            lease: Duration::from_secs(30),
+            memory,
+            tenant_idle: Duration::from_secs(3600),
+            churn_window: Duration::from_secs(5),
+            ..Settings::new(NodeId::generate("node"))
+        },
+    )
+}
+
+/// The writer of `tenant` opened on `node`, what the node counts of it, and
+/// what the process came to hold by opening it.
+async fn measured_open(node: &Node, tenant: &TenantId) -> (Arc<Tenant>, usize, usize) {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = HELD.load(Ordering::Relaxed);
+    let writer = node.tenant(tenant).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+    let counted = node.resident();
+    (writer, counted, took)
+}
+
+/// A tenant of `rows` rows, each with words no other row has, flushed.
+async fn written(node: &Node, tenant: &str, rows: u128) {
+    logged(node, tenant, rows).await.flush().await.unwrap();
+}
+
+/// As [`written`], the rows left in the logs, and the writer given back.
+async fn logged(node: &Node, tenant: &str, rows: u128) -> Arc<Tenant> {
+    let tenant = TenantId::new(tenant).unwrap();
+    let notes = CollectionName::new("notes").unwrap();
+    node.create_tenant(&tenant).await.unwrap();
+    let writer = node.tenant(&tenant).await.unwrap();
+    let schema = self::schema("notes");
+    writer.write(vec![schema]).await.unwrap();
+    for from in (0..rows).step_by(500) {
+        let batch = (from..(from + 500).min(rows)).map(|n| {
+            let words: Vec<String> = (0..30).map(|word| format!("w{}", n * 30 + word)).collect();
+            Mutation::Upsert {
+                collection: notes.clone(),
+                id: ObjectId(uuid::Uuid::from_u128(n + 1)),
+                properties: json!({ "title": words.join(" ") })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                vector: Some(vec![1.0, n as f32]),
+                only_if_version: None,
+            }
+        });
+        writer.write(batch.collect::<Vec<_>>()).await.unwrap();
+    }
+    writer
+}
+
+fn schema(name: &str) -> Mutation {
+    Mutation::CreateCollection(Box::new(Collection {
+        name: CollectionName::new(name).unwrap(),
+        properties: vec![Property::new("title", DataType::Text).searchable()],
+        embedding: Embedding {
+            provider: EmbeddingProvider::None,
+            model: "stand-in".into(),
+            dimensions: 2,
+            query_prefix: None,
+            document_prefix: None,
+            properties: vec![],
+        },
+        distance: Distance::Cosine,
+        bm25: Bm25::default(),
+        access_rule: None,
+        backup: true,
+    }))
+}
+
+fn one_in(name: &str) -> Mutation {
+    let mut row = one();
+    if let Mutation::Upsert { collection, .. } = &mut row {
+        *collection = CollectionName::new(name).unwrap();
+    }
+    row
+}
+
+/// M6-R2b: the sweep's total does not fall as an open ends. What the node
+/// reckons it holds of a tenant it has just opened is what the open took.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_open_took_is_still_counted_once_it_has_ended() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 20_000).await;
+    first.shutdown().await;
+    drop(first);
+
+    let opening = node(&coordinator, &blobs, None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = HELD.load(Ordering::Relaxed);
+    let tenant = opening
+        .tenant(&TenantId::new(TENANTS[0]).unwrap())
+        .await
+        .unwrap();
+    drop(tenant);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+    opening.sweep_now().await;
+    let counted = opening.census().holding.resident;
+    assert!(
+        counted.abs_diff(took) < 500_000,
+        "the sweep counts {counted} bytes of a tenant whose open took {took}"
+    );
+}
+
+/// M6-R7: an open under way counts against the budget, and what it pushes over
+/// lets go only a tenant unused for the window, never one just used.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for (tenant, rows) in TENANTS.into_iter().zip([10, 1, 10]) {
+        written(&first, tenant, rows).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [used, idle, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+
+    // What the two hold, to set a budget they are within and a load is not.
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&idle).await.unwrap());
+    let alone = probe.resident();
+    drop(probe.tenant(&used).await.unwrap());
+    let two = probe.resident();
+    // Less than what a load under way counts at the least: with the idle one
+    // gone the node is still over, and the sweep comes to the one just used.
+    assert!(
+        alone + MARGIN < FLOOR as usize,
+        "the idle tenant counts {alone}"
+    );
+    probe.shutdown().await;
+    drop(probe);
+
+    let node = node(&coordinator, &blobs, Some(two + MARGIN));
+    drop(node.tenant(&idle).await.unwrap());
+    drop(node.tenant(&used).await.unwrap());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    drop(node.tenant(&used).await.unwrap());
+    // Past the second any tenant is kept: kept as used of late, not for that.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.sweep_now().await;
+    assert!(
+        node.over_budget() > 0,
+        "still over, so the one just used was looked at"
+    );
+
+    let before = [blobs.fetched(0), blobs.fetched(1)];
+    drop(node.tenant(&used).await.unwrap());
+    assert_eq!(
+        blobs.fetched(0),
+        before[0],
+        "the tenant just used was let go"
+    );
+    drop(node.tenant(&idle).await.unwrap());
+    assert!(blobs.fetched(1) > before[1], "the idle tenant was kept");
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+}
+
+/// What replaying logs took is counted too, for a copy as for a writer.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_replay_took_is_counted() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    let writer = logged(&first, TENANTS[0], 5_000).await;
+
+    let reading = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = HELD.load(Ordering::Relaxed);
+    drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+    let counted = reading.resident();
+    assert!(
+        counted.abs_diff(took) < 500_000,
+        "the node counts {counted} bytes of a copy whose replay took {took}"
+    );
+    drop(writer);
+    first.shutdown().await;
+    drop(first);
+    reading.shutdown().await;
+    drop(reading);
+
+    let writing = node(&coordinator, &blobs, None);
+    let (writer, counted, took) = measured_open(&writing, &tenant).await;
+    assert!(
+        counted.abs_diff(took) < 500_000,
+        "the node counts {counted} bytes of a writer whose replay took {took}"
+    );
+    drop(writer);
+}
+
+/// M6-R7: an open under way lets the tenant used last stay, past the window
+/// too, and says how far over the budget that leaves the node.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_under_way_never_lets_go_the_tenant_used_last() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 10).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [_, last, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+
+    // What the one holds, to set a budget it is within and a load is not.
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&last).await.unwrap());
+    let one = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    let node = node(&coordinator, &blobs, Some(one + 1024));
+    let began = Instant::now();
+    drop(node.tenant(&last).await.unwrap());
+    // Past its window, the longer of the node's and ten times its open, so
+    // that only being the one used last keeps it.
+    let window = Duration::from_secs(5).max(began.elapsed() * 10);
+    tokio::time::sleep(window + Duration::from_secs(1)).await;
+
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.sweep_now().await;
+    assert!(node.over_budget() > 0, "over with nothing more to let go");
+
+    let before = blobs.fetched(1);
+    drop(node.tenant(&last).await.unwrap());
+    assert_eq!(blobs.fetched(1), before, "the tenant used last was let go");
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+}
+
+/// M6-R7: a tenant used within the window is kept, though another was used
+/// since.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_under_way_keeps_a_tenant_used_within_the_window() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 10).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [older, last, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&older).await.unwrap());
+    drop(probe.tenant(&last).await.unwrap());
+    let two = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    let node = node(&coordinator, &blobs, Some(two + 1024));
+    drop(node.tenant(&older).await.unwrap());
+    // Past the second any tenant is kept, within the window of five.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    drop(node.tenant(&last).await.unwrap());
+
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.sweep_now().await;
+    assert!(node.over_budget() > 0, "over, and nothing let go");
+
+    let before = blobs.fetched(0);
+    drop(node.tenant(&older).await.unwrap());
+    assert_eq!(
+        blobs.fetched(0),
+        before,
+        "a tenant within the window was let go"
+    );
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+}
+
+/// M6-R7: a tenant slow to open is kept for ten times as long as that took,
+/// past the window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_slow_to_open_is_kept_past_the_window() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 10).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [slow, last, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&slow).await.unwrap());
+    drop(probe.tenant(&last).await.unwrap());
+    let two = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    let node = node(&coordinator, &blobs, Some(two + 1024));
+    // Held a second and a half in its load: kept fifteen seconds.
+    *blobs.holding.lock().unwrap() = Some(TENANTS[0]);
+    let slowly = tokio::spawn({
+        let (node, slow) = (node.clone(), slow.clone());
+        async move { drop(node.tenant(&slow).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    slowly.await.unwrap();
+    // Past the window of five, within the fifteen.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    drop(node.tenant(&last).await.unwrap());
+
+    blobs.released.store(false, Ordering::SeqCst);
+    blobs.reached.store(false, Ordering::SeqCst);
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.sweep_now().await;
+    assert!(node.over_budget() > 0, "over, and nothing let go");
+
+    let before = blobs.fetched(0);
+    drop(node.tenant(&slow).await.unwrap());
+    assert_eq!(
+        blobs.fetched(0),
+        before,
+        "a tenant slow to open was let go at the window"
+    );
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+}
+
+/// M6-R7: where opening took less than the rows come to, the rows still say
+/// whether the node is over, and by how much.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_is_over_by_its_rows_where_its_loads_took_less() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 5_000).await;
+    first.shutdown().await;
+    drop(first);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    // What it comes to by its rows, and what it is counted at.
+    let unsaid = Understated::unsaid();
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&tenant).await.unwrap());
+    let rows = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+    drop(unsaid);
+    let _understated = Understated::now();
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.tenant(&tenant).await.unwrap());
+    let counted = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    // More than a load under way counts at the least, so that one that
+    // lingered would not put the node over by itself.
+    let budget = counted + 512 * 1024;
+    let node = node(&coordinator, &blobs, Some(budget));
+    drop(node.tenant(&tenant).await.unwrap());
+    // Just used, so kept.
+    node.sweep_now().await;
+    assert!(node.resident() <= budget, "counted within");
+    let (over, by_rows) = (node.over_budget(), (rows - budget) as u64);
+    assert!(
+        over.abs_diff(by_rows) < 100_000,
+        "said to be {over} over, {by_rows} by its rows"
+    );
+}
+
+/// M6-R7: warming stops by the rows too where its loads took less, as a sweep
+/// lets go by them: at its share of the budget, and past the whole of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn warming_stops_by_the_rows_where_its_loads_took_less() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("warm.json");
+    let warming = |memory| {
+        Node::new(
+            coordinator.clone(),
+            blobs.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            Settings {
+                lease: Duration::from_secs(30),
+                memory,
+                tenant_idle: Duration::from_secs(3600),
+                warm: Some(list.clone()),
+                ..Settings::new(NodeId::generate("node"))
+            },
+        )
+    };
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 5_000).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let reading = warming(None);
+    for tenant in TENANTS {
+        let tenant = TenantId::new(tenant).unwrap();
+        drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
+    }
+    reading.shutdown().await;
+    drop(reading);
+    let listed = std::fs::read(&list).unwrap();
+
+    // What one copy comes to by its rows, and what it is counted at.
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let copy_of_one = || async {
+        let probe = node(&coordinator, &blobs, None);
+        drop(probe.reader(&tenant, Freshness::Eventual).await.unwrap());
+        let held = probe.resident();
+        probe.shutdown().await;
+        held
+    };
+    let unsaid = Understated::unsaid();
+    let rows = copy_of_one().await;
+    drop(unsaid);
+    let _understated = Understated::now();
+    let counted = copy_of_one().await;
+    assert!(
+        counted * 3 < rows,
+        "counted {counted}, {rows} by its rows: not far enough apart"
+    );
+
+    // Room by their rows for one copy within the share and not for two, and
+    // then not for one at all. As counted there is room for two in the first
+    // and for one in the second, so that neither stops as counted.
+    for (memory, kept) in [(rows * 2, 1), (rows / 2, 0)] {
+        assert!(counted * if kept == 1 { 2 } else { 1 } <= memory / 4 * 3);
+        // The same list each time.
+        std::fs::write(&list, &listed).unwrap();
+        let again = warming(Some(memory));
+        again.warming();
+        let ended = async {
+            while again.opens().copies == 0 || again.warming_now() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), ended)
+            .await
+            .expect("warming never ended");
+        assert_eq!(again.opens().copies, 1, "budget {memory}: went on");
+        assert_eq!(again.copies(), kept, "budget {memory}: copies kept");
+        again.shutdown().await;
+    }
+}
+
+/// M6-R7: a copy warming opened that nobody has read was not used: a load under
+/// way lets it go within the window, and keeps the tenant that was used. One
+/// that has been read is kept, as any tenant used within the window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warmed_copy_nobody_read_is_not_kept_as_used_of_late() {
+    let _alone = ALONE.lock().await;
+    for read in [false, true] {
+        warmed_then(read).await;
+    }
+}
+
+/// A copy warmed, `read` or not, then another tenant used, then an open.
+async fn warmed_then(read: bool) {
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 10).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [warmed, used, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("warm.json");
+    let reading = warming_node(&coordinator, &blobs, &list, None);
+    drop(reading.reader(&warmed, Freshness::Eventual).await.unwrap());
+    reading.shutdown().await;
+    drop(reading);
+
+    let probe = node(&coordinator, &blobs, None);
+    drop(probe.reader(&warmed, Freshness::Eventual).await.unwrap());
+    drop(probe.tenant(&used).await.unwrap());
+    let two = probe.resident();
+    probe.shutdown().await;
+    drop(probe);
+
+    let node = warming_node(&coordinator, &blobs, &list, Some(two + MARGIN));
+    node.warming();
+    warming_ended(&node).await;
+    assert_eq!(node.copies(), 1, "the copy was warmed");
+    if read {
+        drop(node.reader(&warmed, Freshness::Eventual).await.unwrap());
+    }
+    // Past the second any tenant is kept, well within the window.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    drop(node.tenant(&used).await.unwrap());
+
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.sweep_now().await;
+    assert_eq!(node.copies(), usize::from(read), "read: {read}");
+    if read {
+        assert!(
+            node.over_budget() > 0,
+            "over, so the read copy was looked at"
+        );
+    }
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+}
+
+/// Warming counts the loads under way, as a sweep does.
+#[tokio::test(flavor = "multi_thread")]
+async fn warming_counts_the_loads_under_way() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    for tenant in TENANTS {
+        written(&first, tenant, 10).await;
+    }
+    first.shutdown().await;
+    drop(first);
+    let [warmed, _, opened] = TENANTS.map(|name| TenantId::new(name).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("warm.json");
+    let reading = warming_node(&coordinator, &blobs, &list, None);
+    drop(reading.reader(&warmed, Freshness::Eventual).await.unwrap());
+    reading.shutdown().await;
+    drop(reading);
+
+    // Named on it, so that being off it later is warming's doing.
+    assert!(std::fs::read_to_string(&list).unwrap().contains(TENANTS[0]));
+
+    // A budget a load under way is past the share of by itself.
+    let node = warming_node(&coordinator, &blobs, &list, Some(FLOOR as usize));
+    *blobs.holding.lock().unwrap() = Some(TENANTS[2]);
+    let opening = tokio::spawn({
+        let (node, opened) = (node.clone(), opened.clone());
+        async move { drop(node.tenant(&opened).await.unwrap()) }
+    });
+    while !blobs.reached.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.warming();
+    // Not until warming has read the list and come to its end is what it
+    // named off it: the list is not written over before it is read. Or a
+    // copy was opened, which the assertion catches.
+    let came_to_it = async {
+        while node.opens().copies == 0 {
+            node.remember_warm().await;
+            if !std::fs::read_to_string(&list).unwrap().contains(TENANTS[0]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), came_to_it)
+        .await
+        .expect("warming never came to the list's end");
+    assert_eq!(
+        node.opens().copies,
+        0,
+        "warmed beside a load over its share"
+    );
+    blobs.released.store(true, Ordering::SeqCst);
+    blobs.release.notify_waiters();
+    opening.await.unwrap();
+}
+
+/// A node keeping its warm list at `list`.
+fn warming_node(
+    coordinator: &Arc<dyn Coordinator>,
+    blobs: &Arc<Watched>,
+    list: &std::path::Path,
+    memory: Option<usize>,
+) -> Node {
+    Node::new(
+        coordinator.clone(),
+        blobs.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            lease: Duration::from_secs(30),
+            memory,
+            tenant_idle: Duration::from_secs(3600),
+            warm: Some(list.to_path_buf()),
+            ..Settings::new(NodeId::generate("node"))
+        },
+    )
+}
+
+/// Wait until `node`, told to warm, has read its list and ended.
+async fn warming_ended(node: &Node) {
+    let ended = async {
+        // Warming may end having opened nothing: given time to begin first.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while node.warming_now() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), ended)
+        .await
+        .expect("warming never ended");
+}
+
+/// What a writer's replay took is counted until the first flush, and no longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_replay_took_goes_at_the_first_flush() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    drop(logged(&first, TENANTS[0], 5_000).await);
+    first.shutdown().await;
+    drop(first);
+
+    let writing = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = writing.tenant(&tenant).await.unwrap();
+    let replayed = writing.resident();
+    writer.flush().await.unwrap();
+    let flushed = writing.resident();
+    assert!(
+        flushed < replayed / 10 * 7,
+        "{replayed} bytes counted of the replay, {flushed} once flushed"
+    );
+}
+
+/// A row no tenant here has yet.
+fn one() -> Mutation {
+    one_of(0)
+}
+
+fn one_of(n: u128) -> Mutation {
+    Mutation::Upsert {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(u128::MAX - n)),
+        properties: json!({ "title": "one more" }).as_object().unwrap().clone(),
+        vector: Some(vec![1.0, 2.0]),
+        only_if_version: None,
+    }
+}
+
+/// What the segments' load took is theirs, and stays past a flush.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_segments_took_stays_past_a_flush() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 20_000).await;
+    first.shutdown().await;
+    drop(first);
+
+    let writing = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let (writer, counted, took) = measured_open(&writing, &tenant).await;
+    assert!(
+        counted.abs_diff(took) < 500_000,
+        "the node counts {counted} bytes of a tenant whose open took {took}"
+    );
+    let opened = writing.resident();
+    writer.write(vec![one()]).await.unwrap();
+    writer.flush().await.unwrap();
+    let flushed = writing.resident();
+    assert!(
+        opened.abs_diff(flushed) < 100_000,
+        "{opened} bytes counted as opened, {flushed} after a flush of one row"
+    );
+}
+
+/// `count` rows from `from` on, each with words no other has.
+fn rows(from: u128, count: u128) -> Vec<Mutation> {
+    (from..from + count)
+        .map(|n| {
+            let words: Vec<String> = (0..30).map(|word| format!("w{}", n * 30 + word)).collect();
+            Mutation::Upsert {
+                collection: CollectionName::new("notes").unwrap(),
+                id: ObjectId(uuid::Uuid::from_u128(n + 1)),
+                properties: json!({ "title": words.join(" ") })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                vector: Some(vec![1.0, n as f32]),
+                only_if_version: None,
+            }
+        })
+        .collect()
+}
+
+/// The share of segments a merge replaces goes with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_gives_back_the_share_of_the_segments_it_replaces() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 2_000).await;
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = first.tenant(&tenant).await.unwrap();
+    for from in [2_000, 4_000] {
+        writer.write(rows(from, 2_000)).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+    drop(writer);
+    first.shutdown().await;
+    drop(first);
+
+    let merging = node(&coordinator, &blobs, None);
+    let writer = merging.tenant(&tenant).await.unwrap();
+    let opened = merging.resident();
+    writer.write(rows(6_000, 2_000)).await.unwrap();
+    writer.flush().await.unwrap();
+    writer.writer().merge().await.unwrap();
+    assert_eq!(
+        writer.writer().partition().read(|s| s.segments().count()),
+        1
+    );
+    let merged = merging.resident();
+    assert!(
+        merged < opened / 2,
+        "{opened} bytes counted of the segments opened, {merged} once merged away"
+    );
+}
+
+/// A copy catching up onto a checkpoint keeps the share of the segments it
+/// already holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_catching_up_keeps_the_share_of_what_it_holds() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 20_000).await;
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = first.tenant(&tenant).await.unwrap();
+
+    let reading = node(&coordinator, &blobs, None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = HELD.load(Ordering::Relaxed);
+    drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+    let opened = reading.resident();
+    assert!(
+        opened.abs_diff(took) < 500_000,
+        "the node counts {opened} bytes of a copy whose open took {took}"
+    );
+    // Twice: what is charged again with each checkpoint followed shows as
+    // growth.
+    for round in 0..2 {
+        writer.write(vec![one_of(round)]).await.unwrap();
+        writer.flush().await.unwrap();
+        drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
+        let caught_up = reading.resident();
+        assert!(
+            caught_up.abs_diff(opened) < 100_000,
+            "{opened} bytes counted of the copy, {caught_up} once caught up"
+        );
+    }
+}
+
+/// A restore keeps the share of the segments it takes from what is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_keeps_the_share_of_what_it_reuses() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 20_000).await;
+    first.shutdown().await;
+    drop(first);
+
+    let restoring = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let (writer, counted, took) = measured_open(&restoring, &tenant).await;
+    assert!(
+        counted.abs_diff(took) < 500_000,
+        "the node counts {counted} bytes of a tenant whose open took {took}"
+    );
+    let at = writer.flush().await.unwrap();
+    let opened = restoring.resident();
+    writer.write(vec![one()]).await.unwrap();
+    drop(writer);
+    restoring
+        .restore(&tenant, Point::Position(at), RequestId::generate())
+        .await
+        .unwrap();
+    let restored = restoring.resident();
+    assert!(
+        restored.abs_diff(opened) < 100_000,
+        "{opened} bytes counted as opened, {restored} once restored"
+    );
+}
+
+/// A restore that brings a dropped collection back has the indexes of the
+/// segments it reuses built again, and they are counted as they are held, by
+/// the writer and by a copy from the first time it catches up: once each,
+/// whether or not the segment holds a collection that stayed.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_restore_indexes_again_is_counted() {
+    let _alone = ALONE.lock().await;
+    // What is dropped, and whether a second collection shares the segment.
+    for (dropped, shared) in [("notes", false), ("notes", true), ("other", true)] {
+        indexed_again(dropped, shared).await;
+    }
+}
+
+async fn indexed_again(dropped: &str, shared: bool) {
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    let writer = logged(&first, TENANTS[0], 5_000).await;
+    if shared {
+        writer
+            .write(vec![schema("other"), one_in("other")])
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    drop(writer);
+    first.shutdown().await;
+    drop(first);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let first = node(&coordinator, &blobs, None);
+    let writer = first.tenant(&tenant).await.unwrap();
+    let at = writer.flush().await.unwrap();
+    let held = first.resident();
+    let name = CollectionName::new(dropped).unwrap();
+    writer
+        .write(vec![Mutation::DropCollection(name)])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    drop(writer);
+    first.shutdown().await;
+    drop(first);
+
+    let writing = node(&coordinator, &blobs, None);
+    drop(writing.tenant(&tenant).await.unwrap());
+    let reading = node(&coordinator, &blobs, None);
+    drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
+    writing
+        .restore(&tenant, Point::Position(at), RequestId::generate())
+        .await
+        .unwrap();
+    let writer = writing.tenant(&tenant).await.unwrap();
+    let restored = writing.resident();
+    drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
+    let first_caught_up = reading.resident();
+    // And past the next checkpoint, which builds nothing again.
+    writer
+        .write(vec![schema("third"), one_in("third")])
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    drop(reading.reader(&tenant, Freshness::Strong).await.unwrap());
+    let caught_up = reading.resident();
+    // Where the segment held another collection, what its file takes beyond
+    // its reckoning is left out, until it is next loaded.
+    let off = if shared { 1_500_000 } else { 50_000 };
+    for (who, counted) in [
+        ("the writer", restored),
+        ("the copy", first_caught_up),
+        ("the copy past a checkpoint", caught_up),
+    ] {
+        assert!(
+            counted.abs_diff(held) < off,
+            "{dropped} dropped, shared {shared}: {held} bytes counted before, \
+             {counted} by {who} after the restore"
+        );
+    }
+}
