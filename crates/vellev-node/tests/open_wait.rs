@@ -389,7 +389,8 @@ async fn a_read_waiting_past_its_bound_is_told_to_ask_again() {
     shared.store.held.send_replace(Some("acme"));
     let writer = opening(&node, "acme");
     held_at(&shared, 1).await;
-    let read = node.reader(&tenant("acme"), Freshness::Eventual);
+    let acme = tenant("acme");
+    let read = node.reader(&acme, Freshness::Eventual);
     let refused = within("the read", read).await.err();
     assert!(
         matches!(refused, Some(NodeError::Opening { .. })),
