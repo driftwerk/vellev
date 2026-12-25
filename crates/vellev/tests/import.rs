@@ -264,6 +264,8 @@ struct Proxy {
     refusing: Arc<Mutex<Option<String>>>,
     /// The requests a rule answered instead of passing on, in order.
     unsent: Arc<Mutex<Vec<Unsent>>>,
+    /// The body of every request of changes, in order.
+    written: Arc<Mutex<Vec<String>>>,
 }
 
 /// A request as it came: what it takes to pass it on.
@@ -295,6 +297,7 @@ impl Proxy {
             asked: Arc::default(),
             refusing: Arc::default(),
             unsent: Arc::default(),
+            written: Arc::default(),
         };
         let router = axum::Router::new()
             .fallback(Self::relay)
@@ -386,6 +389,12 @@ impl Proxy {
     /// Forget what was asked so far.
     fn listen(&self) {
         self.asked.lock().unwrap().clear();
+        self.written.lock().unwrap().clear();
+    }
+
+    /// What the requests of changes made since held, in order.
+    fn written(&self) -> Vec<String> {
+        self.written.lock().unwrap().clone()
     }
 
     /// The requests asked since, in order, that have `has` in their
@@ -409,6 +418,10 @@ impl Proxy {
         let now = std::time::Instant::now();
         proxy.asked.lock().unwrap().push((now, line.clone()));
         let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        if line.contains("/changes") {
+            let held = String::from_utf8_lossy(&body).into_owned();
+            proxy.written.lock().unwrap().push(held);
+        }
         let marked = proxy.refusing.lock().unwrap().clone();
         if marked.is_some_and(|marked| {
             line.contains("/changes") && String::from_utf8_lossy(&body).contains(&marked)
@@ -1213,21 +1226,105 @@ async fn a_later_change_met_as_a_page_is_stored_is_read_from_weaviate_again() {
     let state = importing.options.state.clone();
     // Before the first page is stored, after the note of the collection,
     // note 3 changes, and an import that read it since stores it.
+    let front = importing.front.clone();
     importing.front.before(1, &APPLY, move |_| async move {
         weaviate.put(class, 3, changed(3)).await;
-        let mut since = Content::new(map(changed(3)));
-        since.vector = Some(vector(3));
-        records.put(oid(3), &since).await.unwrap();
-        let entry = json!({ "hash": "a later one", "updated": LATER, "run": last_run(&state) });
-        ledger.put(oid(3), &Content::new(map(entry))).await.unwrap();
+        let since = changed(3);
+        stored_since(&records, &ledger, &state, since, LATER).await;
+        // Only what is written from here on is looked at.
+        front.listen();
     });
     importing.run().await.unwrap();
     assert!(importing.front.spent());
+    let asked = importing.proxy.asked(&importing.object(3));
+    let all = |(_, line): &(_, String)| line.contains("consistency_level=ALL");
+    assert!(asked.iter().any(all), "{asked:?}");
+    let written = importing.front.written();
+    assert!(!written.is_empty());
+    let old = object(3)["title"].as_str().unwrap().to_string();
+    assert!(
+        written.iter().all(|body| !body.contains(&old)),
+        "{written:?}"
+    );
     let held = importing.get(3).await.unwrap().properties;
     assert_eq!(held["title"], json!("note 3 changed"));
     let entry = importing.entry(3).await.unwrap();
     assert_eq!(entry.get("foreign"), None);
     assert_ne!(entry["updated"], json!(LATER));
+}
+
+/// Note 3 as an import of this state file that read it since stored it,
+/// its entry saying it was changed at `updated`.
+async fn stored_since(
+    records: &Records,
+    ledger: &Records,
+    state: &std::path::Path,
+    properties: Value,
+    updated: i64,
+) {
+    let mut since = Content::new(map(properties));
+    since.vector = Some(vector(3));
+    records.put(oid(3), &since).await.unwrap();
+    let entry = json!({ "hash": "a later one", "updated": updated, "run": last_run(state) });
+    ledger.put(oid(3), &Content::new(map(entry))).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_entry_later_than_the_copy_asked_again_has_weaviate_asked_once_more() {
+    let Some(mut importing) = Importing::new("VellevImportStoredTwice", 10).await else {
+        return;
+    };
+    importing.options.created_as = None;
+    let (records, ledger) = (importing.records.clone(), importing.ledger());
+    let (weaviate, class) = (importing.weaviate.clone(), importing.class);
+    let state = importing.options.state.clone();
+    let mut again = changed(3);
+    again["title"] = json!("note 3 changed again");
+    let all = [importing.object(3), "consistency_level=ALL".to_string()];
+    let proxy = importing.proxy.clone();
+    importing.front.before(1, &APPLY, move |_| async move {
+        weaviate.put(class, 3, changed(3)).await;
+        stored_since(&records, &ledger, &state, changed(3), LATER).await;
+        // Once Weaviate has answered with that change, and before the
+        // run has it, the note changes and is stored once more.
+        let all = [all[0].as_str(), all[1].as_str()];
+        proxy.after(0, &all, move || async move {
+            weaviate.put(class, 3, again.clone()).await;
+            stored_since(&records, &ledger, &state, again, LATER + 1).await;
+        });
+    });
+    importing.run().await.unwrap();
+    assert!(importing.front.spent());
+    assert!(importing.proxy.spent());
+    let held = importing.get(3).await.unwrap().properties;
+    assert_eq!(held["title"], json!("note 3 changed again"));
+}
+
+#[tokio::test]
+async fn an_object_gone_when_asked_again_is_not_written() {
+    let Some(mut importing) = Importing::new("VellevImportGoneSince", 30).await else {
+        return;
+    };
+    importing.options.created_as = None;
+    let (records, ledger) = (importing.records.clone(), importing.ledger());
+    let (weaviate, class) = (importing.weaviate.clone(), importing.class);
+    let state = importing.options.state.clone();
+    let front = importing.front.clone();
+    importing.front.before(1, &APPLY, move |_| async move {
+        weaviate.delete(class, 3).await;
+        stored_since(&records, &ledger, &state, changed(3), LATER).await;
+        front.listen();
+    });
+    importing.run().await.unwrap();
+    assert!(importing.front.spent());
+    let old = object(3)["title"].as_str().unwrap().to_string();
+    let written = importing.front.written();
+    assert!(
+        written.iter().all(|body| !body.contains(&old)),
+        "{written:?}"
+    );
+    let held = importing.get(3).await.unwrap().properties;
+    assert_eq!(held["title"], json!("note 3 changed"));
 }
 
 /// A run that removes note 3, whose object and entry are written again as
@@ -1645,6 +1742,39 @@ async fn a_late_forgetting_of_a_kept_entry_is_said_to_be_perhaps_the_imports_own
     };
     assert!(stopped.contains("an entry of"), "{stopped}");
     assert!(stopped.contains("may have arrived late"), "{stopped}");
+}
+
+#[tokio::test]
+async fn reading_why_a_write_was_refused_is_given_up_after_a_time() {
+    let Some(mut importing) = Importing::new("VellevImportLooked", 10).await else {
+        return;
+    };
+    importing.run().await.unwrap();
+    importing.weaviate.delete(importing.class, 3).await;
+    importing.records.delete(oid(3)).await.unwrap();
+    // After the note of the collection, the run forgets the entry.
+    let (status, body) = (StatusCode::FORBIDDEN, json!("held"));
+    importing.front.answer(1, &APPLY, status, body);
+    let _ = importing.run().await.unwrap_err();
+    assert!(importing.front.spent());
+
+    // The forgetting arrives late, and the entry is then slow to be read.
+    importing.options.looking = Duration::from_secs(1);
+    let front = importing.front.clone();
+    let entry = format!(
+        "/collections/vellev_imported_{}/objects/{}",
+        importing.class,
+        uuid(3)
+    );
+    importing.front.before(1, &APPLY, move |_| async move {
+        front.deliver().await;
+        front.before(0, &["GET", &entry, " strong"], |_| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+    });
+    let stopped = format!("{:#}", importing.run().await.unwrap_err());
+    assert!(importing.front.spent());
+    assert!(stopped.contains("not fully established"), "{stopped}");
 }
 
 #[tokio::test]
