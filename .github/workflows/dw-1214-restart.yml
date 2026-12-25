@@ -10,7 +10,7 @@ permissions:
 env:
   MAIN: 34b2d945fafe238b2aa820ecdf1c0b0c73eedb0f
   PR347: 8a087a06e9176a49e8ed7b5d81a94660fb4b685c
-  STEP1: 4ba774eacc1958a25f1d62b1308bc468f96256a8
+  STEP1: 22cea475dd67e49353c4197a1389b12d43ef67bf
 jobs:
   prove:
     name: The row check catches a planted loss
@@ -62,7 +62,7 @@ jobs:
   measure:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -99,6 +99,47 @@ jobs:
         with:
           name: out-${{ matrix.size }}-${{ matrix.copy }}
           path: '*.out'
+  small:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        # About 8 MiB, not waited for at 2 GiB, and about 50 MiB, waited for.
+        size: [950, 6000]
+        copy: [1]
+    name: Write time, ${{ matrix.size }} rows unflushed
+    steps:
+      - name: Room for the node and its neighbours
+        run: |
+          free -g; nproc; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          docker run -d --name embed --network prove -v "$PWD/measure:/m:ro" python:3-slim python -u /m/embed.py
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Measure
+        run: |
+          set -o pipefail
+          python3 -u measure/restart.py small ${{ matrix.size }} ${{ matrix.copy }} pr347=$PR347 step1=$STEP1 | tee "${{ matrix.size }}-${{ matrix.copy }}.out"
+          { echo '```'; grep -E '^(FILL|STATE|SMALL|TIME)' "${{ matrix.size }}-${{ matrix.copy }}.out" | awk '!seen[$0]++'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: small-${{ matrix.size }}-${{ matrix.copy }}
+          path: '*.out'
   verdict:
     needs: measure
     if: always() && needs.measure.result != 'skipped'
@@ -120,7 +161,7 @@ jobs:
           for (size, image, arm), got in sorted(told.items()):
               print(f'{size} MiB {image} {arm}: of {len(got)} copies, survived {sum(s for s, _ in got)}, passed {sum(p for _, p in got)}')
           for size in sorted({k[0] for k in told}):
-              for arm in ('write', 'readwrite'):
+              for arm in ('write', 'readwrite', 'warmwrite', 'uploadsfail'):
                   got = told.get((size, 'main', arm), [])
                   lived = sum(s for s, _ in got)
                   if not got or lived:

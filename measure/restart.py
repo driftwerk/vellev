@@ -2,6 +2,7 @@
 a write, or a read and then a write.
 
 restart.py measure SIZE_MIB COPY NAME=SHA...   (images tagged vellev:NAME)
+restart.py small TAIL_ROWS COPY NAME=SHA...    (time of the first write)
 restart.py prove NAME=SHA...                   (does the row check catch a loss?)
 
 The state is made once per job, on 4 GiB, by the image named first: published
@@ -18,11 +19,15 @@ TAIL_WRITES = {256: 2, 384: 3}
 # High on the filling node, so that it takes the whole backlog: a tenant whose
 # flushes fail may hold a quarter of the bound.
 FILL_BOUND_MIB = 2048
-ARMS = ("write", "readwrite")
+# warmwrite: a warm list names the tenant, so the node opens a copy of it as it
+# starts, then a write. uploadsfail: a read then writes, while no segment can be
+# stored.
+ARMS = ("write", "readwrite", "warmwrite", "uploadsfail")
+SMALL_REPEATS = 5
 
 MODE = sys.argv[1]
-SIZE, COPY = (int(sys.argv[2]), int(sys.argv[3])) if MODE == "measure" else (0, 0)
-SHAS = dict(a.split("=", 1) for a in sys.argv[4 if MODE == "measure" else 2:])
+SIZE, COPY = (int(sys.argv[2]), int(sys.argv[3])) if MODE != "prove" else (0, 0)
+SHAS = dict(a.split("=", 1) for a in sys.argv[4 if MODE != "prove" else 2:])
 FILLER = "vellev:" + next(iter(SHAS))
 
 rng = random.Random(COPY)
@@ -66,12 +71,12 @@ def changes(first, count):
         for n in range(first, first + count)) + "]}").encode()
 
 
-def gauge(name):
+def gauge(name, label=""):
     status, said = call("GET", "/metrics", timeout=5, base=METRICS)
     if status != 200:
         return 0
     return sum(float(l.rsplit(" ", 1)[1]) for l in said.decode().splitlines()
-               if l.split("{")[0].split(" ")[0] == name)
+               if l.split("{")[0].split(" ")[0] == name and label in l)
 
 
 def create(image, gb, database, *env):
@@ -156,7 +161,7 @@ def files(kind):
     return int(inside(f"find /data/store -path '*/{kind}/*' -type f | wc -l").strip())
 
 
-def fill(published_writes, rows_a_write, tail_writes):
+def fill(published_writes, rows_a_write, tail_writes, tail_rows=None):
     """The saved state; the rows acknowledged in it and the MiB left unflushed."""
     for volume in ("data", "snap", "models"):
         sh("docker", "volume", "create", volume)
@@ -191,9 +196,9 @@ def fill(published_writes, rows_a_write, tail_writes):
     assert ready(), sh("docker", "logs", "--tail", "40", "node")
     logs_before, refused, waiting, unflushed = files("log"), 0, 0, 0
     while waiting < tail_writes and refused < 10 and running():
-        status, said = call("POST", "/v1/tenants/t0/changes", changes(next_at, rows_a_write))
+        status, said = call("POST", "/v1/tenants/t0/changes", changes(next_at, tail_rows or rows_a_write))
         if status == 200:
-            refused, waiting, next_at = 0, waiting + 1, next_at + rows_a_write
+            refused, waiting, next_at = 0, waiting + 1, next_at + (tail_rows or rows_a_write)
             # A flush that fails closes the writer, and the gauge then says
             # nothing of the logs still waiting: keep the most it has said.
             unflushed = max(unflushed, int(gauge("vellev_unflushed_bytes")) >> 20)
@@ -201,7 +206,7 @@ def fill(published_writes, rows_a_write, tail_writes):
             refused += 1
             print(f"FILL refused: {status} {said[:200]}", flush=True)
             time.sleep(3)
-    print(f"FILL backlog: {waiting} writes of {rows_a_write} rows left unflushed, {files('log') - logs_before} new logs, "
+    print(f"FILL backlog: {waiting} writes of {tail_rows or rows_a_write} rows left unflushed, {files('log') - logs_before} new logs, "
           f"unflushed {unflushed} MiB, peak anon {sampler.stop()} MiB, killed while filling {not running()}", flush=True)
     assert running() and not killed_for_memory(), "STATE NOT MADE: the filling node was killed"
     assert waiting == tail_writes, f"STATE NOT MADE: {waiting} of {tail_writes} writes left"
@@ -215,9 +220,15 @@ def fill(published_writes, rows_a_write, tail_writes):
     return next_at, unflushed
 
 
-def restore():
+def restore(arm="write"):
     sh("docker", "rm", "-f", "node", check=False)
     inside("find /data -mindepth 1 -delete && cp -a /snap/. /data/ && rm -f /data/cache/warm-tenants.json")
+    if arm == "warmwrite":
+        # As another node that read it would list it: a node warms no tenant
+        # its list says it wrote for.
+        inside("""mkdir -p /data/cache && echo '["t0"]' > /data/cache/warm-tenants.json && chown -R 10001:10001 /data/cache""")
+    if arm == "uploadsfail":
+        inside("find /data/store -type d -name segment -exec chmod 555 {} +")
     sql("drop database base with (force)")
     sql("create database base template snap_db")
     subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null", shell=True, check=True)
@@ -254,8 +265,12 @@ def one_restart(arm, acknowledged):
     sampler = start()
     began = time.time()
     came = ready()
-    first_read, writes, during = None, [], []
-    if came and running() and arm == "readwrite":
+    first_read, writes, during, warmed = None, [], [], None
+    if came and running() and arm == "warmwrite":
+        # The copy is being opened by now; the write does not wait for it.
+        time.sleep(1)
+        warmed = int(gauge("vellev_tenant_opens_total", 'kind="copy"')) if running() else None
+    if came and running() and arm in ("readwrite", "uploadsfail"):
         status, took, said = timed(read)
         first_read = (status, took)
         if status != 200:
@@ -270,7 +285,8 @@ def one_restart(arm, acknowledged):
     beside = threading.Thread(target=reads_beside, daemon=True)
     if came and running():
         beside.start()
-        while time.time() - began < 240 and running():
+        limit = 120 if arm == "uploadsfail" else 240
+        while time.time() - began < limit and running():
             status, took, said = timed(write)
             writes.append((status, took))
             if status == 200:
@@ -293,7 +309,8 @@ def one_restart(arm, acknowledged):
     if not died:
         sh("docker", "kill", "node")
     return {"died": died, "oom": oom, "ready": came, "read": first_read, "writes": writes,
-            "during": during, "peak": peak, "expected": expected, "found": found, "given_up": given_up}
+            "during": during, "peak": peak, "expected": expected, "found": found, "given_up": given_up,
+            "warmed": warmed}
 
 
 def said_of(got):
@@ -309,13 +326,16 @@ def measure():
     results = []
     for name, sha in SHAS.items():
         for arm in ARMS:
-            restore()
+            restore(arm)
             create("vellev:" + name, 2, "base")
             got = one_restart(arm, acknowledged)
             during = got["during"]
             statuses = {s: sum(1 for d in during if d[0] == s) for s in sorted({d[0] for d in during})}
             longest = max((d[1] for d in during), default=0)
             answered = bool(got["writes"]) and got["writes"][-1][0] == 200
+            # With uploads failing, "try again" is an answer too.
+            if arm == "uploadsfail":
+                answered = bool(got["writes"]) and got["writes"][-1][0] in (200, 503)
             passed = not got["died"] and answered and judge(got["expected"], got["found"]) == "rows-match"
             line = (f"RESULT size_asked={SIZE} size_reached={reached} copy={COPY} image={name} commit={sha} arm={arm} "
                     f"{'KILLED' if got['died'] else 'survived'} oom_killed={got['oom']} ready={got['ready']} "
@@ -324,10 +344,36 @@ def measure():
                     f"write_tries={','.join(said_of(w) for w in got['writes']) or '-'} "
                     f"reads_during_write={statuses} longest={longest}s "
                     f"rows_expected={got['expected']} rows_found={got['found']} {judge(got['expected'], got['found'])} "
-                    f"opens_given_up={got['given_up']} passed={passed}")
+                    f"opens_given_up={got['given_up']} copies_at_1s={got['warmed']} passed={passed}")
             print(line, flush=True)
             results.append(line)
     print("\n".join(results), flush=True)
+
+
+def small():
+    """A small backlog: how long the write that opens the writer takes."""
+    acknowledged, reached = fill(PUBLISHED_WRITES, ROWS_A_WRITE, 1, tail_rows=SIZE)
+    print(f"STATE OK: tail {SIZE} rows, {reached} MiB unflushed, {acknowledged} rows acknowledged", flush=True)
+    results = []
+    for repeat in range(SMALL_REPEATS):
+        for name, sha in SHAS.items():
+            for arm in ("write", "readwrite"):
+                restore()
+                create("vellev:" + name, 2, "base")
+                got = one_restart(arm, acknowledged)
+                line = (f"SMALL tail_rows={SIZE} unflushed={reached}MiB image={name} commit={sha} arm={arm} repeat={repeat} "
+                        f"{'KILLED' if got['died'] else 'survived'} read={said_of(got['read'])} "
+                        f"write_tries={','.join(said_of(w) for w in got['writes']) or '-'} peak_anon={got['peak']}MiB "
+                        f"{judge(got['expected'], got['found'])}")
+                print(line, flush=True)
+                results.append(line)
+    print("\n".join(results), flush=True)
+    for name in SHAS:
+        for arm in ("write", "readwrite"):
+            took = sorted(float(l.split("write_tries=")[1].split()[0].split(",")[-1].split("/")[1][:-1])
+                          for l in results if f"image={name} " in l and f"arm={arm} " in l and "write_tries=200/" in l)
+            print(f"TIME tail_rows={SIZE} image={name} arm={arm}: of {len(took)} answered first time, "
+                  f"median {took[len(took) // 2] if took else '-'} s, all {took}", flush=True)
 
 
 def prove():
@@ -352,7 +398,4 @@ def prove():
     sys.exit(0 if caught else 1)
 
 
-if MODE == "prove":
-    prove()
-else:
-    measure()
+{"prove": prove, "measure": measure, "small": small}[MODE]()
