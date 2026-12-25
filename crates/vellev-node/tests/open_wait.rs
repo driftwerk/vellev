@@ -695,6 +695,107 @@ async fn a_writer_in_the_rest_waits_for_memory_being_freed() {
     look.join().unwrap();
 }
 
+/// DW-1214. A copy over the number the node keeps is dropped while a read
+/// holds it: the writer waits for it all the same, and it is not taken back.
+#[tokio::test]
+async fn a_writer_waits_for_a_copy_dropped_over_the_number_kept() {
+    let shared = Shared::new();
+    shared.written(&["acme", "other"]).await;
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_millis(300);
+        told.followers = 1;
+    });
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let held = held.unwrap();
+    within("the other copy", reading(&node, "other"))
+        .await
+        .unwrap();
+    assert_eq!(node.copies(), 1, "the held copy was not dropped");
+    let refused = within("the open", node.tenant(&tenant("acme"))).await.err();
+    assert!(
+        matches!(refused, Some(NodeError::CopyHeld { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.copies(), 1, "the dropped copy was taken back");
+    drop(held);
+    assert!(within("the next open", opening(&node, "acme"))
+        .await
+        .unwrap());
+}
+
+/// DW-1214. So too one dropped as idle while a read still runs on it, which
+/// is how a diverged one is dropped too.
+#[tokio::test]
+async fn a_writer_waits_for_a_copy_dropped_as_idle() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_millis(300);
+        told.follow_every = Duration::from_millis(20);
+        told.follow_idle = Duration::from_millis(200);
+    });
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let held = held.unwrap();
+    within("the copy was not dropped", async {
+        while node.copies() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let refused = within("the open", node.tenant(&tenant("acme"))).await.err();
+    assert!(
+        matches!(refused, Some(NodeError::CopyHeld { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.copies(), 0, "the dropped copy was taken back");
+    drop(held);
+    assert!(within("the next open", opening(&node, "acme"))
+        .await
+        .unwrap());
+}
+
+/// DW-1214. However many writers are queued, their looks in the rest come
+/// apart, so that reads have the time between them.
+#[tokio::test]
+async fn looks_in_the_rest_are_apart_however_many_writers_queue() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_millis(300);
+        told.reads_held_off_for = Duration::from_millis(100);
+        told.reads_held_off_at_most = Duration::from_secs(4);
+    });
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let _held = held.unwrap();
+    let writers: Vec<_> = (0..16)
+        .map(|_| {
+            let node = node.clone();
+            tokio::spawn(async move {
+                while node.tenant(&tenant("acme")).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        })
+        .collect();
+    // In the rest, from at most 4.3 s in to 6 s in.
+    tokio::time::sleep(Duration::from_millis(4400)).await;
+    let before = node.opens_given_up_for_a_copy();
+    for _ in 0..6 {
+        let read = reading(&node, "acme");
+        let answered = tokio::time::timeout(Duration::from_millis(500), read).await;
+        assert!(answered.expect("held off in the rest").unwrap(), "no copy");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let looks = node.opens_given_up_for_a_copy() - before;
+    assert!(looks <= 2, "{looks} looks in 1.2 s");
+    for writer in writers {
+        writer.abort();
+    }
+}
+
 /// M6-R3c. While a read waits for one tenant's writer, another tenant's
 /// open, read and sweep go on.
 #[tokio::test]

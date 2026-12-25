@@ -2728,7 +2728,7 @@ impl Taken {
                     .get(&held.id)
                     .is_some_and(|now| Arc::ptr_eq(now, following));
                 if same && Arc::strong_count(following) == 2 && Arc::strong_count(copy) == 2 {
-                    open.followers.remove(&held.id);
+                    open.drop_copy(&held.id);
                     self.freed += held.size;
                     return true;
                 } else if same {
@@ -2791,6 +2791,8 @@ pub enum OpeningHeld {
 struct Open {
     tenants: HashMap<TenantId, Opening>,
     followers: reading::Followers,
+    /// The copies taken out of `followers` that are not yet freed.
+    dropped: HashMap<TenantId, Vec<reading::Gone>>,
     stopped: bool,
     /// The tenants a restore from another store has opened where their
     /// files in the primary store are lost, one at a time: such a tenant
@@ -3795,7 +3797,7 @@ impl Node {
     pub async fn drop_tenant(&self, tenant: &TenantId) -> Result<bool> {
         let existed = self.0.coordinator.remove(&key(tenant)).await?;
         self.0.keys.forget(tenant);
-        self.0.opened().followers.remove(tenant);
+        self.0.opened().drop_copy(tenant);
         let opening = self.0.opened().tenants.remove(tenant);
         if let Some(opened) = opening.as_ref().and_then(|opening| opening.get()) {
             opened.work.hold.lose(Lost::Dropped);
@@ -4061,7 +4063,7 @@ impl Node {
                 .get_or_try_init(move || node.opening(of, false, mark))
                 .await;
             if opened.is_ok() {
-                inner.opened().followers.remove(&id);
+                inner.opened().drop_copy(&id);
             }
             drop(replaying);
             if let Some(tell) = tell {
