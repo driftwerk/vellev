@@ -679,10 +679,12 @@ collection's id, which a restore keeps.
   and the cluster id. Identities said before it would be said again for
   content that differs, and so would the generations it gave out. **After
   every restore of the database, and every failover that lost commits, follow
-  all four steps, even when no alarm shows:** a node does not notice every
-  restore (see below). Restarting the nodes alone drops the copies they hold,
-  but the restored database goes on giving out old generation and identity
-  numbers, so only `renew-era` makes them new. In this order:
+  the four steps, even when no alarm shows (after a failover without step 2:
+  see below them):** a node does not notice every restore (see below). Restarting the nodes alone drops the copies they hold,
+  but the restored database would still give out identities it gave out
+  before. `renew-era` changes the era, which every identity starts with, so
+  they are new. It does not reset the generations, which may repeat: a lease
+  is matched by its holder as well for that reason. In this order:
   1. stop every node, or keep them from serving;
   2. restore the database;
   3. run `vellev coordinator renew-era --database-url ...` once (the
@@ -690,14 +692,18 @@ collection's id, which a restore keeps.
      where they lie, and is never changed);
   4. start the nodes. A node that was running through the restore keeps
      the era it had until its next round finds the new one and it exits.
-     That is within about 10 seconds only if the node can list the mark
-     store and write to the database (a round raises the mark with an
-     update, so a database that answers reads and refuses writes leaves the
-     node serving): if it cannot, it logs a warning ("could not mark the
-     coordinator's database") and keeps serving, with the old era.
-     If a node ran through the restore, check that it really restarted after
-     `renew-era` (its start time, or the warning above in its log), and
-     restart it by hand if not.
+     Its 10-second round ends it, within about 10 seconds, only if it can
+     list the mark store and write to the database (a round raises the mark
+     with an update, so a database that answers reads and refuses writes
+     leaves the node serving): if it cannot, it logs a warning ("could not
+     mark the coordinator's database") and keeps serving, with the old era.
+     The warning means the node may still be on the old era; no warning does
+     not mean it restarted. Check that the process started after
+     `renew-era` ran (its start time, or a later "vellev listening" in its
+     log), and restart it by hand if not.
+
+  After a failover, or if the database is already restored, do not restore
+  it again: stop every node, skip step 2, then do steps 3 and 4.
 
   A node notices most restores that skip step 3: see below.
 
@@ -719,7 +725,8 @@ identities unchanged. Alert on the mark's age (below). Nor is it noticed
 when the store is rewound with the database (a snapshot of one machine
 holding both, or both restored to one time) or swapped for an empty one, or
 when the restore is to a point when only nodes of an older release ran.
-After any of those, run `vellev coordinator renew-era` by hand as above.
+After any of those, follow the steps above by hand (skipping the restore if
+the database is already restored).
 
 **What you see.** `/health/live` is 200, `/health/ready` and every API call
 503 `unavailable`, saying the coordinator's database is behind the store. A
@@ -731,16 +738,20 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
 
 1. Confirm the database was restored or failed over, and that this is the
    one to keep. Restoring again, to a later point, may clear the alarm, but
-   all four steps above are still needed: with the nodes stopped before the
-   restore, then `renew-era`, then the nodes started.
-2. Run `vellev coordinator renew-era`, from this release's binary or a
-   later one. Nodes waiting at their start pass at their next try; a node
-   still running exits on seeing the new era, releasing its leases, and is
-   to be started again. It exits only if it can list the mark store and
-   write to the database: if it cannot, it warns ("could not mark the
-   coordinator's database") and keeps serving with its old era. Check that
-   every node that ran through the restore really restarted after
-   `renew-era`, and restart it by hand if not.
+   the steps above are still needed: the nodes stopped, `renew-era`, the
+   nodes started (and the restore first, unless the database is already
+   restored: after a failover, never restore over the promoted database).
+2. Stop every node that is still running, then run
+   `vellev coordinator renew-era`, from this release's binary or a later
+   one, and start the nodes. Nodes waiting at their start pass at their next
+   try. For a node that could not be stopped: a node still running exits on
+   seeing the new era, releasing its leases, and is to be started again. Its
+   10-second round ends it only if it can list the mark store and write to
+   the database: if it cannot, it warns ("could not mark the coordinator's
+   database") and keeps serving, and may still be on the old era; no warning
+   does not mean it restarted. Check that the process started after
+   `renew-era` ran (its start time, or a later "vellev listening" in its
+   log), and restart it by hand if not.
 3. Check what the restore took back: writes after its point, tenants made or
    removed since, keys revoked since (revoke them again).
 4. With continuous backup on, look at every tenant's backup status. A
@@ -751,9 +762,11 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
 
 **Do not roll back to get rid of the alarm.** The release before serves a
 restored database without a word. If an orchestrator would roll back a
-deploy that never turns ready, hold the rollback and run `renew-era`. A
+deploy that never turns ready, hold the rollback and follow "What to do"
+above. A
 wrong alarm, however it came (an idle cluster whose failover lost only the
-mark's own update raises one), costs one `renew-era`. There is no setting
+mark's own update raises one), costs one `renew-era` and a restart of every
+node. There is no setting
 to serve a database that is behind.
 
 A `renew-era` run for no reason restarts every node that can list the
