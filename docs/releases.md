@@ -77,7 +77,8 @@ and then gets `503 unavailable` with `Retry-After: 15`, also where reads
 are held off longer: the Rust client retries it, and a caller with no
 retries gets the error. Tries that keep giving up hold reads off for 60 s
 at most from the first; for the next 30 s a try that finds the copy in use
-gives up at once, and its `Retry-After` is what is left of the 30 s. A
+gives up within 200 ms, and its `Retry-After` is what is left of the 30 s.
+A
 read that runs longer than the write's tries last still has the write
 fail, with nothing written, until it ends.
 

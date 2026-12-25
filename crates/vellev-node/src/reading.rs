@@ -325,7 +325,8 @@ impl Replays {
     /// most, and what to tell its caller to wait should it give up. Openings
     /// queue, each with a mark reads wait on: none waits past `at_most`
     /// after the first that gave up began, and in the rest after that, half
-    /// as long, one only looks whether the copy is free.
+    /// as long, one only looks whether the copy is free, [`LOOKS_FOR`] at
+    /// most.
     fn may_wait(
         &self,
         tenant: &TenantId,
@@ -339,12 +340,14 @@ impl Replays {
         };
         let (most, rested) = (first + at_most, first + at_most + at_most / 2);
         if now >= rested {
-            (within, COPY_HELD_RETRY_AFTER)
-        } else if now >= most {
-            (Duration::ZERO, COPY_HELD_RETRY_AFTER.max(rested - now))
-        } else {
-            (within.min(most - now), COPY_HELD_RETRY_AFTER)
+            return (within, COPY_HELD_RETRY_AFTER);
         }
+        let within = within.min(LOOKS_FOR.max(most.saturating_duration_since(now)));
+        let retry_after = match now >= most {
+            true => COPY_HELD_RETRY_AFTER.max(rested - now),
+            false => COPY_HELD_RETRY_AFTER,
+        };
+        (within, retry_after)
     }
 
     /// Keep `mark`, of an opening begun at `began` that gave up on the copy,
@@ -428,6 +431,10 @@ const SMALL_OF_THE_BOUND: usize = 8;
 /// The same on a node with no bound, which has no memory limit of its own or
 /// was told none: what a node of 2 GiB has at the default.
 const SMALL_WITHOUT_A_BOUND: usize = 32 * 1024 * 1024;
+
+/// How long an opening that is to hold no read off looks for the copy to be
+/// free: long enough for what of it another thread frees.
+const LOOKS_FOR: Duration = Duration::from_millis(200);
 
 /// The `Retry-After` of a read that waited that long.
 const OPENING_RETRY_AFTER: Duration = Duration::from_secs(15);
@@ -791,17 +798,24 @@ impl Inner {
             self.replays.got_in(tenant);
             return Ok(mark);
         }
-        let still_loading = {
+        let (still_loading, unread) = {
             let mut open = self.opened();
             let back = opening
                 .upgrade()
                 .filter(|back| back.get().is_some() || back.asking.load(Ordering::Relaxed) > 0)
                 .or_else(|| Some(Arc::new(Opening::holding(made.get()?.upgrade()?))));
             let still_loading = back.as_ref().is_some_and(|back| back.get().is_none());
+            // Nothing to put back: no read holds the copy, and what is left
+            // of it is being freed.
+            let unread = back.is_none();
             if let Some(back) = back {
                 open.followers.entry(tenant.clone()).or_insert(back);
             }
-            still_loading
+            (still_loading, unread)
+        };
+        let retry_after = match unread {
+            true => COPY_HELD_RETRY_AFTER,
+            false => retry_after,
         };
         // Once the copy is back, for the reads that wait to find it.
         let held_for = self.settings.reads_held_off_for;
