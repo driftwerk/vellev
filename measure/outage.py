@@ -15,6 +15,7 @@ TENANTS, OUTAGE = int(os.environ.get("SENDERS", "20")), int(os.environ.get("OUTA
 BODY_MIB = int(os.environ.get("BODY_MIB", "32"))
 # SEED: what a data set is built from, so that sets built apart differ.
 SEED = int(os.environ.get("SEED") or "1")
+STARTED = time.time()
 rng = random.Random(SEED)
 print(f"SET case={os.environ.get('CASE', '')} seed={SEED}", flush=True)
 WORDS = [f"w{i}" for i in range(20000)]
@@ -218,6 +219,13 @@ def up():
             break
         time.sleep(0.5)
 
+BACKLOG = {}
+
+def said_backlog():
+    b = BACKLOG
+    return (f"{b.get('rows')} rows waiting in all tenants, {b.get('mib')} MiB (measured bytes a row times rows; "
+            f"the gauge said {b.get('gauge')} MiB), built on {b.get('built')} GiB")
+
 def fill():
     """FILL writes published on 4 GiB, where the node cannot be killed for them;
     then, at its own memory and with no segment able to be stored, writes until
@@ -264,13 +272,19 @@ def fill():
     remake(int(os.environ.get("BACKLOG_GB") or NODE_MEMORY))
     up()
     before = taken
+    rows_before = sum(c for spans in acked.values() for _, c in spans)
+    # What one row waiting takes, by the gauge after the first write alone.
+    per_row = None
     # TAIL_BODY_MIB: the writes left waiting are smaller, and so there are many.
     tail = os.environ.get("TAIL_BODY_MIB")
     left = max(100, count * int(tail) // BODY_MIB) if tail else count
     left = int(os.environ.get("TAIL_ROWS") or left)
     unreachable = 0
-    while refused < 10 and "running=false" not in state() and taken - before < int(os.environ.get("TAIL_WRITES", "1000000")):
+    while refused < 10 and "running=false" not in state() and taken - before < int(os.environ.get("TAIL_WRITES") or "1000000"):
         status, said = write(left)
+        if status == 200 and per_row is None:
+            got = gauges().get("vellev_unflushed_bytes", 0)
+            per_row = got / left if got else None
         if status == 200:
             refused = 0
         else:
@@ -281,6 +295,13 @@ def fill():
             print(f"FILL refused: {status} {said[:200]}", flush=True)
             time.sleep(3)
     held = gauges()
+    # The gauge counts only the tenants open for writes just then, so the label
+    # is the rows waiting in all of them, at the measured bytes a row.
+    waiting = sum(c for spans in acked.values() for _, c in spans) - rows_before
+    BACKLOG.update(rows=waiting, mib=None if per_row is None else int(waiting * per_row) >> 20,
+                   gauge=held.get("vellev_unflushed_bytes", 0) >> 20,
+                   built=os.environ.get("BACKLOG_GB") or str(NODE_MEMORY))
+    print(f"FILL label: {said_backlog()}", flush=True)
     print(f"FILL backlog: {taken - before} writes taken with no flush possible, unflushed {held.get('vellev_unflushed_bytes', 0) >> 20}MiB; {state()}", flush=True)
     # EXPECT_MIB: the backlog this case is about; another one says nothing.
     expect, got = int(os.environ.get("EXPECT_MIB") or "0"), held.get("vellev_unflushed_bytes", 0) >> 20
@@ -658,13 +679,14 @@ NEAR_LIMIT = 1945
 
 def first_starts(order):
     """Copies taken before anything is started on what was left; each gets one
-    first start. P is PRODUCT, M is IMAGE (main). A P copy passes if its write is
+    first start. P is PRODUCT, M is IMAGE (main). W is the way out: PRODUCT on
+    UNSTICK_GB until what waits is committed, then two starts at NODE_GB. A P copy passes if its write is
     answered, the node is never killed, no acknowledged row is missing and the
     sampled anonymous memory stays at or under PEAK_MOST MiB. One that would
     pass, but whose memory.peak is near the limit, or met it, or was never
     read, is UNSETTLED: the samples can miss a short spike."""
     global next_first
-    assert TENANTS == 1 and set(order) <= {"P", "M"}, (TENANTS, order)
+    assert set(order) <= {"P", "M", "W"}, order
     database, results = os.environ["db"], []
     def sql(said):
         subprocess.run(["docker", "exec", "pg", "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "postgres", "-c", said],
@@ -675,16 +697,29 @@ def first_starts(order):
     subprocess.run(["docker", "rm", "-f", CONTAINER], check=True, capture_output=True)
     volumes("cp -a /data/. /snap/")
     sql(f"create database snap_db template {database}")
-    at_copy, at_next = list(acked[names[0]]), next_first
-    print(f"COPIED before any start: {sum(c for _, c in at_copy)} rows accepted", flush=True)
+    at_copy, at_next = {name: list(acked[name]) for name in names}, next_first
+    print(f"COPIED before any start: {sum(c for spans in at_copy.values() for _, c in spans)} rows accepted", flush=True)
     for n, arm in enumerate(order, 1):
         subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True)
         volumes("find /data -mindepth 1 -delete && cp -a /snap/. /data/")
         sql(f"drop database {database} with (force)")
         sql(f"create database {database} template snap_db")
         subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null", shell=True, check=True)
-        acked[names[0]][:] = at_copy
+        for name in names:
+            acked[name][:] = at_copy[name]
         next_first = at_next
+        print(f"COPY {arm}-FIRST-{n}: {said_backlog()}", flush=True)
+        if arm == "W":
+            verdict = way_out(f"W-{n}")
+            lost = counted() if "running=false" not in state() else -1
+            if lost < 0:
+                subprocess.run(["docker", "update", "--memory=8g", "--memory-swap=8g", CONTAINER], check=True, capture_output=True)
+                subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+                time.sleep(35)
+                lost = counted()
+            print(f"COPY W-FIRST-{n}: {verdict} missing={lost}", flush=True)
+            results.append((arm, verdict, lost))
+            continue
         os.environ["image"] = os.environ["PRODUCT"] if arm == "P" else IMAGE
         remake(int(NODE_GB))
         label = f"{arm}-FIRST-{n}"
@@ -707,16 +742,49 @@ def first_starts(order):
         print(f"COPY {label}: {verdict} memory_peak={top}MiB oom={first['oom']} oom_kill={first['oom_kill']} killed={first['died']} write_answered={first['opened'] is not None} "
               f"peak={first['peak']}MiB missing={lost} counted_on={how}", flush=True)
         results.append((arm, verdict, lost))
-    for arm, name in (("P", "the fix"), ("M", "main")):
+    for arm, name in (("M", "main"), ("P", "the fix"), ("W", "the way out")):
         mine = [verdict for a, verdict, _ in results if a == arm]
         print(f"FIRST {name}: {mine.count('PASS')} passed, {mine.count('UNSETTLED')} unsettled, "
               f"{mine.count('FAIL')} failed, of {len(mine)} copies", flush=True)
-    if any(lost != 0 for _, _, lost in results) or any(v != "PASS" for a, v, _ in results if a == "P"):
-        sys.exit("FAILED: a copy of the fix failed or is unsettled, or rows are missing or uncounted")
+    if any(lost != 0 for _, _, lost in results) or any(v != "PASS" for a, v, _ in results if a in ("P", "W")):
+        sys.exit("FAILED: a copy of the fix or of the way out failed or is unsettled, or rows are missing or uncounted")
+
+def way_out(label):
+    """One start of the fix with more memory until a checkpoint is committed,
+    then NODE_GB again: PASS if neither of two starts is killed."""
+    os.environ["image"] = os.environ["PRODUCT"]
+    committed = False
+    def manifests():
+        return {name: int(inside(f"find /data/store/{name} -path '*/manifest/*' -type f | wc -l").strip()) for name in names}
+    for gb in (int(os.environ.get("UNSTICK_GB") or "4"), 8):
+        # A low flush threshold, or a tenant with little waiting opens and
+        # commits nothing.
+        remake(gb, "1000")
+        before = manifests()
+        restarts(1, f"{label}-ON-{gb}G")
+        saved = {name: n - before[name] for name, n in manifests().items()}
+        print(f"WAYOUT {label}: at {gb} GiB with flush rows 1000, killed={last['died']} new checkpoints by tenant {saved}", flush=True)
+        # Every tenant, or what is left waiting is opened again at 2 GiB.
+        committed = all(saved.values()) and not last["died"]
+        subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
+        time.sleep(35)
+        if committed:
+            break
+    if not committed:
+        print(f"WAYOUT {label}: FAIL, nothing committed", flush=True)
+        return "FAIL"
+    remake(int(NODE_GB))
+    killed_ = restarts(2, f"{label}-BACK")
+    verdict = "FAIL" if killed_ else "PASS"
+    print(f"WAYOUT {label}: {verdict}, killed in {killed_} of 2 starts on {NODE_GB} GiB after committing at {gb} GiB", flush=True)
+    return verdict
 
 if died.is_set() and os.environ.get("FIRST_STARTS"):
     time.sleep(35)
-    first_starts(os.environ["FIRST_STARTS"])
+    try:
+        first_starts(os.environ["FIRST_STARTS"])
+    finally:
+        print(f"TOOK {(time.time() - STARTED) / 60:.0f} minutes in the harness", flush=True)
     print("COPIES done", flush=True)
     done.set()
     sys.exit(2 if crashed else 0)
