@@ -1,10 +1,10 @@
 # DW-1052 design: what one tenant may hold, and what builds may take
-Draft 13. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`) and one repeat at 2 GiB, 30 MiB with a different text in every row (run 51688888883), else marked. All MiB.
+Draft 14. No product code. Code at `8c82fee1`. Figures: stage 1 (run 51676427875, 24 jobs, one sender; table in `dw-1052-stage1.md`) and one repeat at 2 GiB, 30 MiB with a different text in every row (run 51688888883), else marked. All MiB.
 
 ## Where it stands
 - **Today's code is killed:** 18 of 18 runs at 2 GiB (40 to 146 s), **5 of 6 at 4 GiB** (150 to 283 s). No acknowledged row missing in any. **4 GiB alone is no fix.**
 - **Recovery alone can kill it:** 4 of 18 at 2 GiB were killed again 13 to 16 s after the restart, with no burst running: loading the published index, replaying the log, then flushing. None of the 5 at 4 GiB. A fix has to bound recovery as well as writes.
-- **A 2 GiB node can loop:** with 250 MiB of log to replay it was killed on every one of 5 restarts, in both runs that got there (10 of 10), with no burst running. No acknowledged row was missing, but the tenant never took a write again. Smaller writes are not shown to rule it out, no way out has been tried from a loop, and 4 GiB has had no restart trial.
+- **A 2 GiB node can loop:** with 250 MiB of log to replay behind about 540 MiB of published index, it was killed on every restart, with no burst running. It takes both: behind a smaller published index the same 250 came up. No acknowledged row was missing, but the tenant took no write while it looped. Smaller writes are not shown to rule it out. Ways out have been tried on test nodes (below).
 - **Bulk moves into production stay held until a node with this backlog restarts safely** (see Production).
 - **On 2 GiB the limits below do not hold 30 MiB writes**, hold 15 MiB ones barely if at all, and hold 8 MiB writes only with three changes, together: **freed pages handed back** (a short decay), **merges capped**, and the **write line moved** (all below).
 
@@ -141,6 +141,23 @@ No acknowledged row was missing in any.
   - Load order, read in the code (`state.rs`, `from_manifest` and `attach_in`): segments load oldest first and each one's deletions and rows override older ones, which is the order the one checkpoint lists them in. Not tested with updates or deletes across lots.
   - **A read copy is not helped:** it cannot flush, so until the writer's checkpoint is committed a second replica loading the tenant holds the whole backlog.
 - **The smallest test that would settle it:** a throwaway patch that replays one lot of at most 64 MiB, flushes it, then takes the next, run on the looping state (made, 15 MiB) with 5 restarts at 2 GiB. All five up and no row lost: it works inside 2 GiB, for this state. Killed: it needs more memory, or more than lots. Its size depends on the unchecked point. (Cheaper, but only tells something if it passes: the same restarts with freed pages handed back at once.)
+
+## Stage 2: trials on test nodes
+Runs 51701398376 and 51710132245. One node each unless said. "Looping": killed on 3 of 3 starts first. No acknowledged row missing in any.
+
+| what was tried | result |
+|---|---|
+| freed pages handed back at once (`_RJEM_MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0`), no code | **2 of 2** looping nodes up on the first start (about 217 and 540 MiB published) |
+| replay in lots (throwaway patch), freed pages kept | **1 of 1** up on the first start, peak anon 1,685 against about 2,000; then 4 more starts up |
+| one start at 4 GiB, then back to 2 GiB (250 MiB backlog) | a read flushed nothing; a 10-row write did; then up 5 of 5 |
+| 4 GiB from the start, 501 to 639 MiB to replay, 400 to 800 published | **up 5 of 5 in all 3**; first start peak anon 2,766 to 3,203 against a 3,482 line |
+
+Limits:
+- Several nodes did not loop and tell nothing. A 125 MiB loop once ended by itself on the 5th start, so one node coming up can be chance.
+- More memory alone need not ask for a flush: the thresholds rise with it. With a small backlog a write may not either.
+- What the setting and the lots cost in speed: **not measured**.
+- 4 GiB was not tried with more published; by arithmetic the margin goes at about 1,500 MiB (reasoning). One 4 GiB node reached 3,872 MiB anon while its storage was failing.
+- The patch is not product code: it was not tested with updates, deletes or a kill between lots.
 
 ## Production
 **Measured** (production's own metrics, read by Desk, read-only, 2026-12-25 01:14 UTC):
