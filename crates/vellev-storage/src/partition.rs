@@ -339,7 +339,10 @@ impl<T> std::future::Future for Spawned<T> {
         std::pin::Pin::new(&mut self.0)
             .poll(context)
             .map(|ended| match ended {
-                Ok(output) => Ok(output),
+                Ok(output) => {
+                    account::stepped();
+                    Ok(output)
+                }
                 Err(failed) => match failed.try_into_panic() {
                     Ok(panic) => std::panic::resume_unwind(panic),
                     // Cancelled, as the runtime shuts down.
@@ -355,6 +358,57 @@ impl<T> Drop for Spawned<T> {
     }
 }
 
+/// How much there is to load of what is committed, as [`backlog`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backlog {
+    /// A checkpoint with no log after it, or none for it to replay.
+    None,
+    /// Logs within the size asked about.
+    Small,
+    /// More than that, or a history that could not be walked: the open says
+    /// what is wrong with it.
+    Large,
+}
+
+/// Walk back from `committed`'s head for as long as the logs passed take no
+/// more than `budget` bytes, decoded or as stored, whichever is more, and say
+/// how what an open would replay compares with that (DW-1052). What a
+/// checkpoint lists to replay counts as stored.
+pub async fn backlog(
+    blobs: Arc<dyn Blobs>,
+    coordinator: Arc<dyn Coordinator>,
+    key: &PartitionKey,
+    committed: &Committed,
+    budget: usize,
+) -> Result<Backlog> {
+    let mut partition = Partition::empty(key.clone(), blobs, committed.incarnation);
+    partition.commits = Some(coordinator);
+    let lean = Arc::new(Lean::stopping(budget));
+    let start = LogPosition::default();
+    let tail = partition
+        .tail(committed, start, None, |_| {}, Some(lean.clone()))
+        .await?;
+    let Some(tail) = tail.filter(|_| !lean.over()) else {
+        return Ok(Backlog::Large);
+    };
+    let listed = tail.checkpoint.map(|(_, manifest)| manifest.replay);
+    let listed = listed.unwrap_or_default();
+    if listed.is_empty() && tail.logs.is_empty() {
+        return Ok(Backlog::None);
+    }
+    let mut spent = lean.spent.load(Ordering::Relaxed);
+    for key in listed {
+        let Some(size) = partition.size_of(&key).await else {
+            return Ok(Backlog::Large);
+        };
+        spent = spent.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
+        if spent > budget {
+            return Ok(Backlog::Large);
+        }
+    }
+    Ok(Backlog::Small)
+}
+
 /// What a walk back from the head may hold of the logs it passes: past it,
 /// what a log changes is not kept, and the log is read again as it is applied.
 struct Lean {
@@ -367,6 +421,11 @@ struct Lean {
     /// The logs whose decoded size is counted: a head is trimmed again as
     /// the walk reaches it.
     weighed: std::sync::Mutex<HashSet<String>>,
+    /// The walk only sizes what there is to load: it ends once past the
+    /// limit, and fetches no file stored larger than that.
+    stops: bool,
+    /// Set as such a file was passed over.
+    passed_over: AtomicBool,
 }
 
 impl Lean {
@@ -377,12 +436,30 @@ impl Lean {
             stripped: Default::default(),
             sizes: Default::default(),
             weighed: Default::default(),
+            stops: false,
+            passed_over: AtomicBool::new(false),
         }
     }
 
-    /// Whether more than may be held has been read.
+    fn stopping(limit: usize) -> Self {
+        Self {
+            stops: true,
+            ..Self::new(limit)
+        }
+    }
+
+    /// Whether more than may be held has been read, or was passed over.
     fn over(&self) -> bool {
-        self.spent.load(Ordering::Relaxed) > self.limit
+        self.passed_over.load(Ordering::Relaxed) || self.spent.load(Ordering::Relaxed) > self.limit
+    }
+
+    /// Whether a walk that stops is not to fetch a file of `size` bytes.
+    fn passes_over(&self, size: Option<u64>) -> bool {
+        let over = self.stops && size.is_some_and(|size| size > self.limit as u64);
+        if over {
+            self.passed_over.store(true, Ordering::Relaxed);
+        }
+        over
     }
 
     fn read(&self, key: &str, bytes: usize) {
@@ -536,7 +613,7 @@ impl Ahead {
         let fetched = futures::stream::iter(keys)
             .map(|key| async move {
                 let size = match lean {
-                    Some(_) if several => partition.size_of(&key).await,
+                    Some(lean) if several || lean.stops => partition.size_of(&key).await,
                     _ => None,
                 };
                 (key, size)
@@ -544,6 +621,11 @@ impl Ahead {
             // Asked ahead of the reads, so that neither waits for the other.
             .buffered(SIZES_ASKED_AT_ONCE)
             .map(|(key, size)| async move {
+                // Not fetched by a walk that stops: that walk then asks for
+                // it alone, sees it is too large and ends.
+                if lean.as_ref().is_some_and(|lean| lean.passes_over(size)) {
+                    return None;
+                }
                 // Held until the bytes fetched are let go. One whose size
                 // cannot be asked is fetched alone.
                 let _room = match (lean, budget) {
@@ -579,9 +661,10 @@ impl Ahead {
                     }
                     Err(error) => Err(error),
                 };
-                (key, head)
+                Some((key, head))
             })
             .buffer_unordered(FETCHED_AT_ONCE)
+            .filter_map(futures::future::ready)
             .collect::<Vec<_>>()
             .await;
         self.fetched.extend(fetched);
@@ -1434,6 +1517,11 @@ impl Partition {
             let mut head = match ahead.take(self, &key, expected, position).await {
                 Some(head) => head?,
                 None => {
+                    if let Some(lean) = lean.as_ref().filter(|lean| lean.stops) {
+                        if lean.over() || lean.passes_over(self.size_of(&key).await) {
+                            return Ok(None);
+                        }
+                    }
                     let bytes = self.fetch(&key).await?;
                     if let Some(lean) = &lean {
                         lean.read(&key, bytes.len());
@@ -1443,6 +1531,9 @@ impl Partition {
             };
             if let Some(lean) = &lean {
                 lean.trim(&key, &mut head);
+                if lean.stops && lean.over() {
+                    return Ok(None);
+                }
             }
             let found = match &head {
                 Head::Log(log) => log.position,
@@ -1661,11 +1752,15 @@ fn working() -> Arc<tokio::sync::Semaphore> {
 /// one of its own, in its turn among at most [`WORKING_AT_ONCE`]: kept
 /// until the work ends, whoever stops waiting for it.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    let turn = working().acquire_owned().await;
+    /// Turns given back: what one waiting for a turn watches.
+    static WORKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let turn = account::while_others_get_on(&WORKED, working().acquire_owned()).await;
     let turn = turn.map_err(|error| StorageError::Background(error.to_string()))?;
     at_once(move || {
-        let _turn = turn;
-        work()
+        let done = work();
+        drop(turn);
+        WORKED.fetch_add(1, Ordering::Relaxed);
+        done
     })
     .await
 }
@@ -1674,9 +1769,11 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 /// a commit does with its writer held, which must not wait behind
 /// whatever else is being loaded or built.
 async fn at_once<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(account::carried(work))
+    let done = tokio::task::spawn_blocking(account::carried(work))
         .await
-        .map_err(|error| StorageError::Background(error.to_string()))
+        .map_err(|error| StorageError::Background(error.to_string()));
+    account::stepped();
+    done
 }
 
 /// How many times a copy fetched to local disk, and taken away before it
@@ -2472,6 +2569,7 @@ impl Writer {
             let (published, logs) = (partition.state.clone(), std::mem::take(&mut run));
             let threads = threads.clone();
             let most = blocking(move || replay_runs(&published, &logs, &threads, || {})).await??;
+            account::holding(partition.read(State::unflushed_bytes));
             together.tokenized_on = together.tokenized_on.max(most.tokenized_on);
             together.coded_on = together.coded_on.max(most.coded_on);
             bytes = 0;
@@ -2483,6 +2581,7 @@ impl Writer {
             // The last of the logs are left for the flush that commits.
             if applied < total && partition.read(State::unflushed_bytes) >= lot_bytes {
                 built |= self.lot(committed.log_position, &mut lots).await?;
+                account::holding(partition.read(State::unflushed_bytes));
             }
         }
         drop(fetching);
@@ -4306,13 +4405,19 @@ impl Writer {
             };
             let (blobs, owned) = (self.partition.blobs.clone(), key.to_string());
             let flushing = staged.flushing.clone();
-            staged.putting.push(tokio::spawn(async move {
+            let put = async move {
                 let _flushing = flushing;
                 match spill {
                     Some(spill) => blobs.put_spilled(&owned, bytes, spill).await,
                     None => blobs.put(&owned, bytes).await,
                 }
-            }));
+            };
+            // Booked as whoever builds is, where that is an open: each part
+            // that goes up is it getting on (DW-1052).
+            staged.putting.push(match account::current() {
+                Some(account) => tokio::spawn(account.of(put)),
+                None => tokio::spawn(put),
+            });
             let put = staged.putting.last_mut().expect("just pushed");
             match stopping.unless_stopped(MergeStage::Uploading, put).await {
                 Some(Ok(put)) => {

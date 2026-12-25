@@ -294,6 +294,8 @@ impl From<NodeError> for ApiError {
             | NodeError::DatabaseUnchecked(_)
             | NodeError::Busy
             | NodeError::Lost(_)
+            | NodeError::OpenStalled(_)
+            | NodeError::OpenRefused(_)
             | NodeError::MergeStopped(_)
             | NodeError::ClaimLost(_)
             | NodeError::Behind(_) => Self::unavailable(error.to_string()),
@@ -308,6 +310,7 @@ impl From<NodeError> for ApiError {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },
+            NodeError::Opening { wait, .. } => Self::unavailable(error.to_string()).after(wait),
             NodeError::TooLarge { limit, .. } => {
                 let message = error.to_string();
                 let mut error = Self::new(Code::TooLarge, message);

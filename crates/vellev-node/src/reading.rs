@@ -264,7 +264,7 @@ impl Node {
         self.0.admit(tenant, Asked::Query, 1)?;
         // Whether the coordinator was asked, here or below.
         let mut asked = false;
-        self.0.writer_opening(tenant).await;
+        self.0.writer_opening(tenant).await?;
         if let Some(writer) = self.0.held(tenant) {
             writer.touch();
             let partition = writer.work.writer.partition();
@@ -437,8 +437,11 @@ impl Inner {
     /// Wait for the writer of `tenant` if it is opening on this node and no
     /// copy of it is open, so that a read opens no copy beside it (node memory note, M6a): for as
     /// long as the open takes, which ends within its own bounds, with the
-    /// node's lock not held. It never opens a writer, so takes no lease.
-    async fn writer_opening(&self, tenant: &TenantId) {
+    /// node's lock not held. It never opens a writer, so takes no lease. An
+    /// open that may wait its turn is waited for only so long
+    /// ([`crate::Settings::open_answer_within`]): then the read is told to
+    /// ask again, and no copy is opened for it.
+    async fn writer_opening(&self, tenant: &TenantId) -> Result<()> {
         let waiting = {
             let open = self.opened();
             // With a copy open already, waiting would save nothing.
@@ -449,11 +452,13 @@ impl Inner {
                 .and_then(|opening| opening.waiting())
         };
         let Some(mut outcome) = waiting else {
-            return;
+            return Ok(());
         };
         let ended = outcome.wait_for(|outcome| *outcome != Outcome::Opening);
-        let opened = ended.await.is_ok_and(|ended| *ended == Outcome::Opened);
+        let ended = ended.await;
+        let opened = ended.is_ok_and(|ended| *ended == Outcome::Opened);
         self.reads_waited[usize::from(!opened)].fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The writer, if this node holds the tenant now.

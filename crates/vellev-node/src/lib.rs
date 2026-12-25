@@ -45,6 +45,7 @@ mod hard_line;
 mod keys;
 mod limits;
 mod mark;
+mod opens;
 mod purging;
 mod reading;
 mod unflushed;
@@ -374,6 +375,16 @@ pub struct Settings {
     /// The line on the process's measured memory past which merges are
     /// stopped, if there is one.
     pub hard_line: Option<HardLine>,
+    /// How long one asking for a tenant waits for its open before it is told
+    /// to ask again, the open going on (DW-1052).
+    pub open_answer_within: Duration,
+    /// How long an open may get no further before it is given up. `None` for
+    /// as long as a turn at a large file on local disk is waited for while
+    /// nothing moves, and a minute more.
+    pub open_stall: Option<Duration>,
+    /// How long after an open with a backlog was given up, its work still
+    /// running, before the next is let in.
+    pub open_passed_after: Duration,
 }
 
 /// The threads a node builds its merges on.
@@ -513,6 +524,9 @@ impl Settings {
             release_within: RELEASE_WITHIN,
             releases_at_once: RELEASES_AT_ONCE,
             hard_line: None,
+            open_answer_within: OPEN_ANSWER_WITHIN,
+            open_stall: None,
+            open_passed_after: OPEN_PASSED_AFTER,
         }
     }
 
@@ -733,6 +747,15 @@ pub enum NodeError {
          try again in {wait:?}"
     )]
     Full { tenant: TenantId, wait: Duration },
+    #[error("tenant {tenant}: it is still being opened; try again in {wait:?}")]
+    Opening { tenant: TenantId, wait: Duration },
+    #[error("tenant {0}: its opening got no further and was given up; try again")]
+    OpenStalled(TenantId),
+    #[error(
+        "tenant {0}: openings given up hold the memory this one needs; it is not opened here \
+         until their work ends"
+    )]
+    OpenRefused(TenantId),
     #[error(
         "tenant {tenant}: this write would hold about {reckoned} bytes in memory, and the node \
          takes {limit} at most in one write; send it in smaller batches (one object over it by \
@@ -2458,6 +2481,15 @@ const RESTORE_WAITS: usize = 3;
 /// open holds.
 const LOTS_OF_THE_BOUND: usize = 4;
 
+/// See [`Settings::open_answer_within`].
+const OPEN_ANSWER_WITHIN: Duration = Duration::from_secs(25);
+
+/// What one told that a tenant is still opening is told to wait.
+const OPENING_ASKED_AGAIN: Duration = Duration::from_secs(15);
+
+/// See [`Settings::open_passed_after`].
+const OPEN_PASSED_AFTER: Duration = Duration::from_secs(60);
+
 /// How long a tenant or copy is kept after it was last used, whatever the
 /// memory budget.
 const RESIDENT_AT_LEAST: Duration = Duration::from_secs(1);
@@ -2778,6 +2810,8 @@ struct Inner {
     flushing: Arc<FlushCounts>,
     /// The bytes of unflushed rows held across the tenants.
     unflushed: Arc<unflushed::Unflushed>,
+    /// Which opens run at once.
+    opens: Arc<opens::Queue>,
     /// The warm list, and the warming that reads it.
     warm: warm::Warm,
     /// The merge builds of every tenant this node writes for, taken in
@@ -3219,6 +3253,7 @@ impl Node {
             cluster_format: AtomicU16::new(0),
             writes_format: Arc::new(AtomicU16::new(0)),
             flushing: Arc::default(),
+            opens: Arc::default(),
             unflushed: unflushed::Unflushed::new(
                 settings.unflushed_bytes,
                 settings.hard_line.clone(),
@@ -3962,15 +3997,32 @@ impl Node {
             let tell = opening.announce();
             (opening, tell)
         };
-        let (inner, id, shared) = (self.0.clone(), tenant.clone(), opening.clone());
+        let (node, id, shared) = (self.clone(), tenant.clone(), opening.clone());
         let mut held_by_test = self.0.openings_held.subscribe();
+        // Everything an open's end calls for is done on its task: whoever
+        // asked may stop waiting.
         let opened = tokio::spawn(async move {
             let held = held_by_test.wait_for(|held| *held != OpeningHeld::Waiting);
             let dies = held.await.is_ok_and(|held| *held == OpeningHeld::Dies);
             assert!(!dies, "an opening's task ends, as a test asks");
-            let opened = shared.get_or_try_init(|| inner.opening(&id, false)).await;
-            if opened.is_ok() {
-                inner.opened().followers.remove(&id);
+            let opened = shared.get_or_try_init(|| node.0.opening(&id, false)).await;
+            let opened = opened.cloned();
+            match &opened {
+                Ok(held) => {
+                    node.0.opened().followers.remove(&id);
+                    held.touch();
+                    node.bound();
+                }
+                Err(_) => {
+                    let mut open = node.0.opened();
+                    let unopened = open
+                        .tenants
+                        .get(&id)
+                        .is_some_and(|held| Arc::ptr_eq(held, &shared) && held.get().is_none());
+                    if unopened {
+                        open.tenants.remove(&id);
+                    }
+                }
             }
             if let Some(tell) = tell {
                 tell.send_replace(match opened {
@@ -3978,28 +4030,17 @@ impl Node {
                     Err(_) => Outcome::Failed,
                 });
             }
-            opened.cloned()
-        })
-        .await
-        .unwrap_or_else(|stopped| match stopped.try_into_panic() {
+            opened
+        });
+        opened.await.unwrap_or_else(|stopped| match stopped.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
             Err(_) => Err(NodeError::Stopped),
-        });
-        if let Ok(tenant) = &opened {
-            tenant.touch();
-            self.bound();
-        }
-        if opened.is_err() {
-            let mut open = self.0.opened();
-            let unopened = open
-                .tenants
-                .get(tenant)
-                .is_some_and(|held| Arc::ptr_eq(held, &opening) && held.get().is_none());
-            if unopened {
-                open.tenants.remove(tenant);
-            }
-        }
-        opened
+        })
+    }
+
+    /// The bytes held by openings given up whose work has not ended.
+    pub fn opens_abandoned_bytes(&self) -> usize {
+        self.0.opens.abandoned_bytes()
     }
 
     /// Test hook: from now on, have each writer's opening wait before it
@@ -4181,6 +4222,7 @@ impl Node {
         let openings: Vec<Opening> = {
             let mut open = self.0.opened();
             open.stopped = true;
+            self.0.opens.look_again();
             self.0.renewals_stopped.store(true, Ordering::SeqCst);
             open.followers.clear();
             open.tenants.drain().map(|(_, opening)| opening).collect()

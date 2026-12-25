@@ -1093,6 +1093,13 @@ impl Collector for Counted {
                 gauge.metric_type(),
             )?)?;
         }
+        let gauge = gauge_of(node.opens_abandoned_bytes());
+        gauge.encode(encoder.encode_descriptor(
+            "opens_abandoned_bytes",
+            "About how many bytes are held by openings of tenants given up for getting no further, whose work has not ended: while they leave no room, tenants with a backlog are not opened",
+            None,
+            gauge.metric_type(),
+        )?)?;
         if let Some(budget) = node.memory_budget() {
             let gauge = gauge_of(budget);
             gauge.encode(encoder.encode_descriptor(
