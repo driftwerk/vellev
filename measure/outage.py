@@ -553,9 +553,9 @@ def copies(order):
             # Does the data fit 2 GiB at all once nothing is waiting: opened
             # and flushed on 8 GiB, then started twice on 2.
             remake(8)
-            up()
-            time.sleep(120)
-            print(f"ARM P: on 8 GiB, unflushed {gauges().get('vellev_unflushed_bytes', 0) >> 20}MiB, new checkpoints {checkpoints() - before}; {state()}", flush=True)
+            # A write, so that the writer opens and commits what it replays.
+            on_8 = restarts(1, "P-ON-8G", more=True)
+            print(f"ARM P: on 8 GiB killed {on_8} times, new checkpoints {checkpoints() - before}", flush=True)
             remake(int(NODE_GB))
             print(f"ARM P: flushed, then killed in {restarts(2, 'P-FLUSHED', more=True)} of 2 starts on {NODE_GB} GiB", flush=True)
         how = "its own settings"

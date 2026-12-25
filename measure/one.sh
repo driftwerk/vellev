@@ -26,6 +26,6 @@ for kind in ${KIND:-made}; do
   grep -v "^ROW" "$out.out"
   docker logs node > "$out.node.log" 2>&1
 done
-summary=$(grep -h "^SWEEP\|^OUTAGE\|^NODE\|^ROWS\|^after counting" "$here"/one-*.out)
+summary=$(grep -h "^FILL backlog\|^LOOPING\|^ARM \|^SWEEP\|^OUTAGE\|^NODE\|^ROWS\|^after counting" "$here"/one-*.out)
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '```\n%s\n```\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
 exit $void
