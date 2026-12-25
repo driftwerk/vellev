@@ -1221,6 +1221,7 @@ async fn a_later_change_met_as_a_page_is_stored_is_read_from_weaviate_again() {
         return;
     };
     importing.options.created_as = None;
+    let hash = hash_of(&importing, "laterhash", changed(3)).await;
     let (records, ledger) = (importing.records.clone(), importing.ledger());
     let (weaviate, class) = (importing.weaviate.clone(), importing.class);
     let state = importing.options.state.clone();
@@ -1229,8 +1230,8 @@ async fn a_later_change_met_as_a_page_is_stored_is_read_from_weaviate_again() {
     let front = importing.front.clone();
     importing.front.before(1, &APPLY, move |_| async move {
         weaviate.put(class, 3, changed(3)).await;
-        let since = changed(3);
-        stored_since(&records, &ledger, &state, since, LATER).await;
+        let since = (changed(3), hash, LATER);
+        stored_since(&records, &ledger, &state, since).await;
         // Only what is written from here on is looked at.
         front.listen();
     });
@@ -1253,19 +1254,38 @@ async fn a_later_change_met_as_a_page_is_stored_is_read_from_weaviate_again() {
     assert_ne!(entry["updated"], json!(LATER));
 }
 
-/// Note 3 as an import of this state file that read it since stored it,
-/// its entry saying it was changed at `updated`.
+/// The hash an import gives note 3 with `properties`, as one into a
+/// tenant of its own, `named`, notes it. The note is then put back.
+async fn hash_of(importing: &Importing, named: &str, properties: Value) -> Value {
+    let (weaviate, class) = (&importing.weaviate, importing.class);
+    weaviate.put(class, 3, properties).await;
+    let other = tenant(
+        &importing.front.url,
+        &format!("{named}{}", class.to_lowercase()),
+    )
+    .await;
+    let mut options = importing.options.clone();
+    options.state.set_file_name(format!("{named}.json"));
+    let source = source(&importing.proxy.url);
+    import::weaviate(&source, &other, &options).await.unwrap();
+    let ledger = CollectionName::new(format!("vellev_imported_{class}")).unwrap();
+    let entry = other.collection(&ledger).get(oid(3)).await.unwrap();
+    weaviate.put(class, 3, object(3)).await;
+    entry.unwrap().properties["hash"].clone()
+}
+
+/// Note 3 as an import of this state file that read it since stored it:
+/// its properties, their hash, and when it says they were changed.
 async fn stored_since(
     records: &Records,
     ledger: &Records,
     state: &std::path::Path,
-    properties: Value,
-    updated: i64,
+    (properties, hash, updated): (Value, Value, i64),
 ) {
     let mut since = Content::new(map(properties));
     since.vector = Some(vector(3));
     records.put(oid(3), &since).await.unwrap();
-    let entry = json!({ "hash": "a later one", "updated": updated, "run": last_run(state) });
+    let entry = json!({ "hash": hash, "updated": updated, "run": last_run(state) });
     ledger.put(oid(3), &Content::new(map(entry))).await.unwrap();
 }
 
@@ -1275,27 +1295,42 @@ async fn an_entry_later_than_the_copy_asked_again_has_weaviate_asked_once_more()
         return;
     };
     importing.options.created_as = None;
+    let mut again = changed(3);
+    again["title"] = json!("note 3 changed again");
+    let first_hash = hash_of(&importing, "firsthash", changed(3)).await;
+    let again_hash = hash_of(&importing, "againhash", again.clone()).await;
     let (records, ledger) = (importing.records.clone(), importing.ledger());
     let (weaviate, class) = (importing.weaviate.clone(), importing.class);
     let state = importing.options.state.clone();
-    let mut again = changed(3);
-    again["title"] = json!("note 3 changed again");
     let all = [importing.object(3), "consistency_level=ALL".to_string()];
-    let proxy = importing.proxy.clone();
+    let (proxy, front) = (importing.proxy.clone(), importing.front.clone());
+    importing.proxy.listen();
     importing.front.before(1, &APPLY, move |_| async move {
         weaviate.put(class, 3, changed(3)).await;
-        stored_since(&records, &ledger, &state, changed(3), LATER).await;
+        let first = (changed(3), first_hash, LATER);
+        stored_since(&records, &ledger, &state, first).await;
+        front.listen();
         // Once Weaviate has answered with that change, and before the
         // run has it, the note changes and is stored once more.
         let all = [all[0].as_str(), all[1].as_str()];
         proxy.after(0, &all, move || async move {
             weaviate.put(class, 3, again.clone()).await;
-            stored_since(&records, &ledger, &state, again, LATER + 1).await;
+            let second = (again, again_hash, LATER + 1);
+            stored_since(&records, &ledger, &state, second).await;
         });
     });
     importing.run().await.unwrap();
     assert!(importing.front.spent());
     assert!(importing.proxy.spent());
+    let asked = importing.proxy.asked(&importing.object(3));
+    let all = |(_, line): &&(_, String)| line.contains("consistency_level=ALL");
+    assert_eq!(asked.iter().filter(all).count(), 2, "{asked:?}");
+    let written = importing.front.written();
+    let middle = "note 3 changed\"";
+    assert!(
+        written.iter().all(|body| !body.contains(middle)),
+        "{written:?}"
+    );
     let held = importing.get(3).await.unwrap().properties;
     assert_eq!(held["title"], json!("note 3 changed again"));
 }
@@ -1306,13 +1341,15 @@ async fn an_object_gone_when_asked_again_is_not_written() {
         return;
     };
     importing.options.created_as = None;
+    let hash = hash_of(&importing, "gonehash", changed(3)).await;
     let (records, ledger) = (importing.records.clone(), importing.ledger());
     let (weaviate, class) = (importing.weaviate.clone(), importing.class);
     let state = importing.options.state.clone();
     let front = importing.front.clone();
     importing.front.before(1, &APPLY, move |_| async move {
         weaviate.delete(class, 3).await;
-        stored_since(&records, &ledger, &state, changed(3), LATER).await;
+        let since = (changed(3), hash, LATER);
+        stored_since(&records, &ledger, &state, since).await;
         front.listen();
     });
     importing.run().await.unwrap();
@@ -1323,8 +1360,9 @@ async fn an_object_gone_when_asked_again_is_not_written() {
         written.iter().all(|body| !body.contains(&old)),
         "{written:?}"
     );
-    let held = importing.get(3).await.unwrap().properties;
-    assert_eq!(held["title"], json!("note 3 changed"));
+    // The same run's catch-up finds it gone, and removes it.
+    assert!(importing.get(3).await.is_none());
+    assert_eq!(importing.entry(3).await, None);
 }
 
 /// A run that removes note 3, whose object and entry are written again as
@@ -1750,7 +1788,11 @@ async fn reading_why_a_write_was_refused_is_given_up_after_a_time() {
         return;
     };
     importing.run().await.unwrap();
+    // Note 3's entry is one kept for an object left: it is forgotten
+    // with no object to delete, among the notes written several at once.
+    importing.records.put(oid(3), &foreign(3)).await.unwrap();
     importing.weaviate.delete(importing.class, 3).await;
+    importing.run().await.unwrap();
     importing.records.delete(oid(3)).await.unwrap();
     // After the note of the collection, the run forgets the entry.
     let (status, body) = (StatusCode::FORBIDDEN, json!("held"));
