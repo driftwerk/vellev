@@ -6953,9 +6953,10 @@ async fn postgres_a_lease_moved_on_gives_up_nothing() {
     };
     let c = &pg.coordinator;
     let key = registered(&pg).await;
-    let (first, _) = lease(&pg, &key, &node("a")).await;
+    let holder = node("a");
+    let (first, _) = lease(&pg, &key, &holder).await;
     assert!(c.adopt_on_commit(&first, &adoption(1)).await.unwrap());
-    let (second, _) = lease(&pg, &key, &node("a")).await;
+    let (second, _) = lease(&pg, &key, &holder).await;
     assert_ne!(second.generation, first.generation);
 
     c.adopt_no_more(&first).await.unwrap();
