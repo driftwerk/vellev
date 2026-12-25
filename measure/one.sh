@@ -22,7 +22,7 @@ for kind in ${KIND:-made}; do
   export -f node; export db image MALLOC="${MALLOC_SET:-}"
   node run -d
   for _ in $(seq 600); do curl -sf http://127.0.0.1:58152/health/ready >/dev/null && break; sleep 0.5; done
-  SENDERS=1 OUTAGE=${OUTAGE:-150} timeout ${LIMIT:-1200} python3 -u "$here/outage.py" http://127.0.0.1:58152 http://127.0.0.1:58153 http://127.0.0.1:58154 node "$kind" "$image" healthy > "$out.out" 2>&1 || { echo "one.sh: the $kind case failed or cannot be used"; void=1; }
+  SENDERS=${SENDERS:-1} OUTAGE=${OUTAGE:-150} timeout ${LIMIT:-1200} python3 -u "$here/outage.py" http://127.0.0.1:58152 http://127.0.0.1:58153 http://127.0.0.1:58154 node "$kind" "$image" healthy > "$out.out" 2>&1 || { echo "one.sh: the $kind case failed or cannot be used"; void=1; }
   grep -v "^ROW" "$out.out"
   docker logs node > "$out.node.log" 2>&1
 done

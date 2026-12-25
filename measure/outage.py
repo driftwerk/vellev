@@ -215,9 +215,10 @@ def fill():
     next_at, refused, taken = 100_000, 0, 0
     def write(count=count):
         nonlocal next_at, taken
-        status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(next_at, count, pool))
+        name = names[taken % TENANTS]
+        status, said = call("POST", f"/v1/tenants/{name}/changes", changes(next_at, count, pool))
         if status == 200:
-            acked[names[0]].append((next_at, count))
+            acked[name].append((next_at, count))
             next_at += count
             taken += 1
         return status, said
@@ -382,13 +383,26 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         watched = threading.Thread(target=sample, args=(stop,), daemon=True)
         watched.start()
         began, opened, first = time.time(), None, next_first
+        wrote = {}
         next_first += 10
         while time.time() - began < WATCH and not died.is_set():
             if opened is None and call("GET", "/health/ready", timeout=5)[0] == 200:
-                status, _ = call("POST", f"/v1/tenants/{names[0]}/changes", changes(first, 10, small), 60)
-                if status == 200:
-                    opened = time.time() - began
-                    acked[names[0]].append((first, 10))
+                # Every tenant is opened at once, by a write to each.
+                answers = {}
+                def ask(name):
+                    answers[name] = call("POST", f"/v1/tenants/{name}/changes", changes(first, 10, small), 60)[0]
+                asking = [threading.Thread(target=ask, args=(name,)) for name in names if name not in wrote]
+                for one_ in asking:
+                    one_.start()
+                for one_ in asking:
+                    one_.join()
+                for name, status in answers.items():
+                    if status == 200:
+                        wrote[name] = time.time() - began
+                        acked[name].append((first, 10))
+                        print(f"{label} {n}: {name} took a write after {wrote[name]:.1f}s", flush=True)
+                if len(wrote) == len(names):
+                    opened = max(wrote.values())
             died.wait(2)
         stop.set()
         watched.join()
