@@ -396,6 +396,100 @@ def unstick():
         helped("more memory and a low flush threshold", "20000")
     remake(int(NODE_GB))
 
+def missing():
+    lost = 0
+    for name in names:
+        seen, mark = set(), None
+        while True:
+            ask = {"limit": 500, **({"after": mark} if mark else {})}
+            status, said = call("POST", f"/v1/tenants/{name}/collections/docs/list", json.dumps(ask).encode())
+            if status in (429, 503):
+                time.sleep(1); continue
+            assert status == 200, (status, said[:300])
+            rows = json.loads(said)["objects"]
+            seen.update(row["id"] for row in rows)
+            if len(rows) < 500:
+                break
+            mark = rows[-1]["id"]
+        lost += len({ident(n) for first, c in acked[name] for n in range(first, first + c)} - seen)
+    return lost
+
+def counted():
+    try:
+        return missing()
+    except Exception as e:
+        print(f"ROWS NOT COUNTED: {e!r:.300}", flush=True)
+        return -1
+
+def copies(order):
+    """The looping node's data and database, copied while it is stopped, and
+    each arm run on a copy of just that: A with freed pages handed back at
+    once, B without."""
+    global next_first
+    looping = restarts(3, "BEFORE", more=True)
+    print(f"LOOPING {looping} of 3 starts killed at {NODE_GB}g", flush=True)
+    if looping != 3:
+        print("NOT LOOPING: no arm was run", flush=True)
+        return
+    database = os.environ["db"]
+    def sql(said):
+        subprocess.run(["docker", "exec", "pg", "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "postgres", "-c", said],
+                       check=True, capture_output=True)
+    def volumes(said):
+        subprocess.run(["docker", "run", "--rm", "-u", "0", "-v", "data:/data", "-v", "snap:/snap", "--entrypoint", "sh", IMAGE, "-c", said],
+                       check=True, capture_output=True)
+    volumes("cp -a /data/. /snap/")
+    sql(f"create database snap_db template {database}")
+    at_copy, at_next = list(acked[names[0]]), next_first
+    print(f"COPIED: {sum(c for _, c in at_copy)} rows accepted; "
+          f"{inside('find /data/store -type f | wc -l').strip()} files in the store", flush=True)
+    for arm in order:
+        subprocess.run(["docker", "rm", "-f", CONTAINER], check=True, capture_output=True)
+        volumes("find /data -mindepth 1 -delete && cp -a /snap/. /data/")
+        sql(f"drop database {database} with (force)")
+        sql(f"create database {database} template snap_db")
+        subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null", shell=True, check=True)
+        acked[names[0]][:] = at_copy
+        next_first = at_next
+        setting = "dirty_decay_ms:0,muzzy_decay_ms:0" if arm == "A" else ""
+        remake(int(NODE_GB), malloc=setting)
+        before, kills, up = checkpoints(), 0, False
+        print(f"ARM {arm}: setting {setting or 'none'}, rows accepted before {sum(c for _, c in at_copy)}, "
+              f"{inside('find /data/store -type f | wc -l').strip()} files in the store", flush=True)
+        for start in range(1, 6):
+            if restarts(1, f"{arm}-START-{start}", more=True):
+                kills += 1
+            else:
+                up = True
+                break
+        saved = checkpoints() - before
+        print(f"ARM {arm}: killed {kills}, came up {up}, new checkpoints {saved}", flush=True)
+        how = "its own settings"
+        if up and arm == "A":
+            remake(int(NODE_GB))
+            stayed = 2 - restarts(2, "A-NORMAL")
+            print(f"ARM A: on the normal settings up in {stayed} of 2 starts", flush=True)
+            how = "the normal settings"
+        subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+        for _ in range(600):
+            if call("GET", "/health/ready", timeout=5)[0] == 200 or "running=false" in state():
+                break
+            time.sleep(0.5)
+        lost = counted()
+        if lost < 0:
+            subprocess.run(["docker", "update", "--memory=8g", "--memory-swap=8g", CONTAINER], check=True, capture_output=True)
+            subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+            time.sleep(15)
+            lost, how = counted(), "8 GiB of memory"
+        print(f"ARM {arm}: rows accepted {sum(c for _, c in acked[names[0]])}, missing {lost}, counted on {how}; {state()}", flush=True)
+
+if died.is_set() and os.environ.get("COPIES"):
+    time.sleep(35)
+    copies(os.environ["COPIES"])
+    print("COPIES done", flush=True)
+    done.set()
+    sys.exit(2 if crashed else 0)
+
 if died.is_set():
     # Started again for the rows it had acknowledged, after its leases run out.
     time.sleep(35)
@@ -454,23 +548,6 @@ segments = inside("find /data/store -path '*/segment/*' -type f | wc -l").strip(
 for n, life in enumerate(lives, 1):
     print(f"LIFE {n} killed={life['died']} watched={life['ran']:.1f}s peak_anon={max((r[1] for r in life['rows']), default=0)}MiB", flush=True)
 
-def missing():
-    lost = 0
-    for name in names:
-        seen, mark = set(), None
-        while True:
-            ask = {"limit": 500, **({"after": mark} if mark else {})}
-            status, said = call("POST", f"/v1/tenants/{name}/collections/docs/list", json.dumps(ask).encode())
-            if status in (429, 503):
-                time.sleep(1); continue
-            assert status == 200, (status, said[:300])
-            rows = json.loads(said)["objects"]
-            seen.update(row["id"] for row in rows)
-            if len(rows) < 500:
-                break
-            mark = rows[-1]["id"]
-        lost += len({ident(n) for first, c in acked[name] for n in range(first, first + c)} - seen)
-    return lost
 
 running = killed
 
@@ -481,12 +558,6 @@ def started():
             break
         time.sleep(0.5)
 
-def counted():
-    try:
-        return missing()
-    except Exception as e:
-        print(f"ROWS NOT COUNTED: {e!r:.300}", flush=True)
-        return -1
 
 lost = -1
 if "running=false" in state():

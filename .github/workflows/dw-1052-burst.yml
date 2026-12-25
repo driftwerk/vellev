@@ -3,7 +3,7 @@
 name: DW-1052 burst
 on:
   push:
-    branches: [dw-1052-lots]
+    branches: [dw-1052-copies]
 permissions:
   contents: read
   actions: read
@@ -11,20 +11,15 @@ jobs:
   long:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    name: ${{ matrix.node }}g ${{ matrix.unstick }}, freed pages ${{ matrix.decay }}, run ${{ matrix.run }}
+    name: copies ${{ matrix.copies }} run ${{ matrix.run }}
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
         include:
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 5, unstick: lots, fill: 17, decay: kept}
-          - {node: 2, body: 15, kind: made, run: 1, restarts: 5, unstick: lots, fill: 17, decay: zero}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 5, unstick: lots, fill: 17, decay: kept}
-          - {node: 2, body: 15, kind: made, run: 2, restarts: 5, unstick: lots, fill: 17, decay: zero}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 5, unstick: lots, fill: 17, decay: kept}
-          - {node: 2, body: 15, kind: made, run: 3, restarts: 5, unstick: lots, fill: 17, decay: zero}
-          - {node: 2, body: 15, kind: made, run: 4, restarts: 5, unstick: 4g, fill: 17, decay: kept}
-          - {node: 2, body: 15, kind: made, run: 5, restarts: 5, unstick: 4g, fill: 17, decay: kept}
+          - {node: 2, body: 15, kind: made, run: 1, restarts: 0, unstick: "", fill: 17, decay: kept, copies: AB}
+          - {node: 2, body: 15, kind: made, run: 2, restarts: 0, unstick: "", fill: 17, decay: kept, copies: AB}
+          - {node: 2, body: 15, kind: made, run: 3, restarts: 0, unstick: "", fill: 17, decay: kept, copies: BA}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -59,6 +54,7 @@ jobs:
           RESTARTS: ${{ matrix.restarts }}
           UNSTICK: ${{ matrix.unstick }}
           DECAY: ${{ matrix.decay }}
+          COPIES: ${{ matrix.copies }}
           FILL: ${{ matrix.fill }}
           LIMIT: "2700"
       - uses: actions/upload-artifact@v4
