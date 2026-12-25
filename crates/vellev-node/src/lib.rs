@@ -1600,6 +1600,13 @@ impl Tenant {
             true => (Vec::new(), 0),
             false => self.work.writer.foreseen(&batch.mutations),
         };
+        // The tenant's own capacity is held to whether or not the node has
+        // any other bound.
+        if !answered && self.capacity.is_some() && unflushed::adds_rows(&batch) {
+            if let Err(refused) = self.fits(&batch, reckoned) {
+                return Err(given_back(refused));
+            }
+        }
         let weighed = !answered && self.unflushed.weighs(&batch);
         let reckoned = if weighed { reckoned } else { 0 };
         // One write over the whole bound is refused before any of its
@@ -1616,11 +1623,6 @@ impl Tenant {
                     reckoned,
                     limit,
                 }));
-            }
-        }
-        if weighed {
-            if let Err(refused) = self.fits(&batch, reckoned) {
-                return Err(given_back(refused));
             }
         }
         // Kept with the batch until its rows are applied, and counted as

@@ -463,7 +463,7 @@ impl Unflushed {
     /// make room, and a client that declares its collections as it starts is
     /// not turned away.
     pub(crate) fn weighs(&self, batch: &Batch) -> bool {
-        (self.limit.is_some() || self.line.is_some()) && !batch.mutations.iter().all(adds_no_rows)
+        (self.limit.is_some() || self.line.is_some()) && adds_rows(batch)
     }
 
     /// Take room for a write of `bytes` to `work`'s tenant while its vectors
@@ -562,6 +562,11 @@ fn press(tenants: &[Arc<TenantWork>], sizes: &[usize], under: usize) -> Vec<Weak
         under_way += 1;
     }
     asked
+}
+
+/// Whether any of `batch` adds rows.
+pub(crate) fn adds_rows(batch: &Batch) -> bool {
+    !batch.mutations.iter().all(adds_no_rows)
 }
 
 fn adds_no_rows(mutation: &Mutation) -> bool {
