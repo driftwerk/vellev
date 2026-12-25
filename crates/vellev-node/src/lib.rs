@@ -208,9 +208,9 @@ pub struct Settings {
     /// bound.
     pub unflushed_bytes: Option<usize>,
     /// The most an open holds whole when it cannot store what it replays,
-    /// beside what [`Self::unflushed_bytes`] allows; `None` for no other
-    /// limit.
-    pub held_whole_at_most: Option<usize>,
+    /// beside what [`Self::unflushed_bytes`] allows:
+    /// [`HELD_WHOLE_AT_MOST`] unless the memory limit says less.
+    pub held_whole_at_most: usize,
     /// How long after a failed flush the tenant's next is tried, at the
     /// least: twice as long after each that fails in a row, up to 64 times
     /// this, and from this again once one goes through.
@@ -469,7 +469,7 @@ impl Settings {
             merge_builds: None,
             backlog_rows: None,
             unflushed_bytes: None,
-            held_whole_at_most: None,
+            held_whole_at_most: HELD_WHOLE_AT_MOST,
             flush_backoff: Duration::from_secs(1),
             restore_window: Duration::from_secs(14 * 24 * 60 * 60),
             grace: Duration::from_secs(60 * 60),
@@ -2447,6 +2447,9 @@ const LOTS_OF_THE_BOUND: usize = 4;
 /// unflushed rows at the most: 96 MiB on a node of 2 GiB, where a node
 /// holding as much whole was measured well short of its memory.
 const HELD_WHOLE_EIGHTHS: usize = 3;
+/// The most such an open holds whole on a node of any size: what was measured
+/// on one of 2 GiB, the only size it was.
+pub const HELD_WHOLE_AT_MOST: usize = 96 << 20;
 
 /// How long a tenant or copy is kept after it was last used, whatever the
 /// memory budget.
@@ -4713,8 +4716,8 @@ impl Inner {
         // With a bound on unflushed rows, a long replay is flushed in lots
         // as it goes, rather than held whole.
         let lots = self.unflushed.limit().map(|limit| {
-            let whole_at_most = (limit / 8 * HELD_WHOLE_EIGHTHS)
-                .min(self.settings.held_whole_at_most.unwrap_or(usize::MAX));
+            let whole_at_most =
+                (limit / 8 * HELD_WHOLE_EIGHTHS).min(self.settings.held_whole_at_most);
             (limit / LOTS_OF_THE_BOUND, whole_at_most)
         });
         let opening = async {
