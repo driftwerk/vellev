@@ -159,7 +159,7 @@ async fn over_budget_what_is_remembered_goes_and_is_counted() {
 
     let tenant = node.tenant(&acme()).await.unwrap();
     let rows = (2..2_000).map(|n| note(n, "fox ".repeat(200)));
-    tenant.write(rows.collect()).await.unwrap();
+    tenant.write(rows.collect::<Vec<_>>()).await.unwrap();
     node.sweep_now().await;
     assert_eq!(node.backup_summaries().bytes, 0);
     assert!(node.backup_summaries().unfit > 0);
