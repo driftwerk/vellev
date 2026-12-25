@@ -107,6 +107,9 @@ def one(kind, rows, tail, length):
     node()
     assert_ok(*call("PUT", "/v1/tenants/t0"))
     schema = {"name": "docs", "properties": [{"name": "body", "data_type": "text", "searchable": True}]}
+    # The API asks for an embedding in every schema. With no provider the client
+    # brings the vectors, and these writes bring none, so "text" holds no vector.
+    schema["embedding"] = {"provider": "none", "model": "client", "dimensions": 1}
     if kind == "vectors":
         schema["properties"][0]["searchable"] = False
         schema["embedding"] = {"provider": "http", "url": "http://embed:8000", "model": "fake",
