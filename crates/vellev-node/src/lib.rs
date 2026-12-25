@@ -2413,6 +2413,33 @@ pub(crate) struct WriterOpening {
     /// Told by the task that announced the opening as it ends, and closed
     /// should that task end with nothing said, which reads as failed.
     outcome: Mutex<Option<watch::Receiver<Outcome>>>,
+    /// How many callers are still asking for this opening: each from when it
+    /// takes this from the node's tenants until its task ends, counted under
+    /// the node's lock.
+    asking: AtomicUsize,
+}
+
+/// One caller's asking for a writer's opening, counted out as this is
+/// dropped. The last to go takes out an entry that never opened; one still
+/// asking opens in its turn, and its writer must be the one the node holds.
+struct AskingWriter<'a> {
+    node: &'a Inner,
+    tenant: &'a TenantId,
+    opening: &'a Opening,
+}
+
+impl Drop for AskingWriter<'_> {
+    fn drop(&mut self) {
+        let mut open = self.node.opened();
+        let last = self.opening.asking.fetch_sub(1, Ordering::Relaxed) == 1;
+        let unopened = open
+            .tenants
+            .get(self.tenant)
+            .is_some_and(|held| Arc::ptr_eq(held, self.opening) && held.get().is_none());
+        if last && unopened {
+            open.tenants.remove(self.tenant);
+        }
+    }
 }
 
 impl std::ops::Deref for WriterOpening {
@@ -3994,12 +4021,20 @@ impl Node {
                 open.tenants.remove(tenant);
             }
             let opening = open.tenants.entry(tenant.clone()).or_default().clone();
+            opening.asking.fetch_add(1, Ordering::Relaxed);
             let tell = opening.announce();
             (opening, tell)
         };
-        let (inner, id, shared) = (self.0.clone(), tenant.clone(), opening.clone());
+        let (inner, id, shared) = (self.0.clone(), tenant.clone(), opening);
         let mut held_by_test = self.0.openings_held.subscribe();
         let opened = tokio::spawn(async move {
+            // Counted out by the task, which goes on though its caller
+            // stops waiting, and however it ends.
+            let _asking = AskingWriter {
+                node: &inner,
+                tenant: &id,
+                opening: &shared,
+            };
             let held = held_by_test.wait_for(|held| *held != OpeningHeld::Waiting);
             let dies = held.await.is_ok_and(|held| *held == OpeningHeld::Dies);
             assert!(!dies, "an opening's task ends, as a test asks");
@@ -4030,16 +4065,6 @@ impl Node {
         if let Ok(tenant) = &opened {
             tenant.touch();
             self.bound();
-        }
-        if opened.is_err() {
-            let mut open = self.0.opened();
-            let unopened = open
-                .tenants
-                .get(tenant)
-                .is_some_and(|held| Arc::ptr_eq(held, &opening) && held.get().is_none());
-            if unopened {
-                open.tenants.remove(tenant);
-            }
         }
         opened
     }

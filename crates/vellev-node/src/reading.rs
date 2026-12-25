@@ -904,13 +904,14 @@ pub(crate) type Followers = HashMap<TenantId, Following>;
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use vellev_core::{NodeId, TenantId};
     use vellev_embed::{Embedders, Settings as EmbedSettings};
     use vellev_storage::blobs::ObjectBlobs;
     use vellev_storage::coordinator::MemoryCoordinator;
 
-    use crate::{Node, NodeError, Settings};
+    use crate::{Node, NodeError, OpeningHeld, Settings};
 
     /// DW-1214. A read already past its wait for the writer when the tenant
     /// is marked opens no copy.
@@ -940,5 +941,49 @@ mod tests {
         drop(mark);
         node.copy_of(&tenant).await.unwrap();
         assert_eq!(node.copies(), 1);
+    }
+
+    /// DW-1214. When every caller of an opening fails, the last to go takes
+    /// the entry out, also where a caller stopped waiting before the end.
+    #[tokio::test]
+    async fn an_opening_every_caller_of_fails_leaves_no_entry() {
+        let store = object_store::memory::InMemory::new();
+        let coordinator = Arc::new(MemoryCoordinator::default());
+        let blobs = Arc::new(ObjectBlobs::new(Arc::new(store)));
+        let node = || {
+            let settings = Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            };
+            Node::new(
+                coordinator.clone(),
+                blobs.clone(),
+                Arc::new(Embedders::new(EmbedSettings::default())),
+                settings,
+            )
+        };
+        let (holder, node) = (node(), node());
+        let tenant = TenantId::new("acme").unwrap();
+        holder.create_tenant(&tenant).await.unwrap();
+        holder.tenant(&tenant).await.unwrap();
+
+        node.hold_openings(OpeningHeld::Waiting);
+        let ask = || {
+            let (node, tenant) = (node.clone(), tenant.clone());
+            tokio::spawn(async move { node.tenant(&tenant).await.is_ok() })
+        };
+        let (first, second) = (ask(), ask());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(node.0.opened().tenants.contains_key(&tenant));
+        second.abort();
+        node.hold_openings(OpeningHeld::Not);
+        assert!(!first.await.unwrap(), "opened beside the holder");
+        // The abandoned caller's task may end after the first's.
+        let left = tokio::time::timeout(Duration::from_secs(10), async {
+            while node.0.opened().tenants.contains_key(&tenant) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(left.await.is_ok(), "an empty entry was left");
     }
 }

@@ -36,15 +36,15 @@ Bring clients up to this release before the nodes: see
 `model_unavailable` below.
 
 A node with a bound on unflushed rows that opens a tenant with much log to
-replay builds segments as it goes, rather than holding it all. A lot is a
-quarter of the unflushed bound, so at the default bound 1/32 of the node's
-memory limit: 64 MiB, decoded, on a node of 2 GiB, and 128 MiB on one of
-4. A segment is stored once what is replayed comes to a lot with more log
-still to apply, and such an open needs uploads: while the store refuses
-them, writes to the tenant are unavailable until they work again, and
-reads are answered from a read copy, which holds the whole backlog in
-memory (DW-1214), except while a try at the open is under way: see
-below. Each try lets the copy go and the next read loads it again.
+replay builds segments as it goes, rather than holding it all unflushed. A
+lot is a quarter of the unflushed bound, so at the default bound 1/32 of
+the node's memory limit: 64 MiB, decoded, on a node of 2 GiB, and 128 MiB
+on one of 4. A segment is stored once what is replayed comes to a lot with
+more log still to apply, and such an open needs uploads: while the store
+refuses them, writes to the tenant are unavailable until they work again,
+and reads are answered from a read copy, which holds the whole backlog in
+memory (DW-1214), except while a try at the open is under way: see below.
+Each try lets the copy go and the next read loads it again.
 Nothing is lost. A tenant with less waiting, or past that only by the last
 few logs applied together (up to 16), stores nothing as it opens, and
 opens as before. No size is a clean limit on memory. On 2 GiB nodes
