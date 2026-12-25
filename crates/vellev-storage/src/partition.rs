@@ -2259,16 +2259,34 @@ impl Writer {
         let total = logs.len();
         // Fetched ahead of the one applied only as far as their stored
         // bytes keep within a part of a lot, and only decoded as each is
-        // applied. The next is always fetched, however large. The sizes of
-        // the logs a checkpoint replays are not known until read: they are
-        // taken to be as the largest read, and all of them together are
-        // what was committed while one flush built, which the bound on
-        // unflushed rows holds.
+        // applied. The next is always fetched, however large. The walk back
+        // read the sizes of the logs it passed; the store is asked for those
+        // of the logs a checkpoint replays, and one it cannot say is taken
+        // to fill the part alone.
         let ahead = lot_bytes / 4;
-        let sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
+        let mut sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
+        let listed: Vec<String> = logs[..checkpointed]
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
+        let asked: Vec<(String, Option<u64>)> = futures::stream::iter(listed)
+            .map(|key| async move {
+                // One that cannot be asked after is read alone, and says
+                // there what is wrong with it.
+                let size = partition.blobs.size(&key).await.ok().flatten();
+                (key, size)
+            })
+            .buffer_unordered(REPLAY_FETCHED_AHEAD)
+            .collect()
+            .await;
+        for (key, size) in asked {
+            if let Some(size) = size {
+                sizes.insert(key, usize::try_from(size).unwrap_or(usize::MAX));
+            }
+        }
         let mut rest = logs.into_iter().peekable();
         let mut fetching = FuturesOrdered::new();
-        let (mut costs, mut queued, mut largest) = (VecDeque::new(), 0, 0);
+        let (mut costs, mut queued) = (VecDeque::new(), 0usize);
         let (mut run, mut bytes, mut applied) = (Vec::new(), 0, 0);
         let mut together = state::Together::default();
         // The files of the segments built so far, which go again if this
@@ -2276,16 +2294,12 @@ impl Writer {
         let (mut lots, mut built) = (self.staging(), false);
         loop {
             while let Some((key, held)) = rest.peek() {
-                // A log the walk did not pass is taken to be as large as
-                // the largest read so far, and before any, to fill it all.
                 let cost = match held {
                     Some(_) => 0,
-                    None => sizes.get(key).copied().unwrap_or(match largest {
-                        0 => ahead + 1,
-                        largest => largest,
-                    }),
+                    None => sizes.get(key).copied().unwrap_or(ahead + 1),
                 };
-                let full = queued + cost > ahead || fetching.len() == REPLAY_FETCHED_AHEAD;
+                let full =
+                    queued.saturating_add(cost) > ahead || fetching.len() == REPLAY_FETCHED_AHEAD;
                 if full && !fetching.is_empty() {
                     break;
                 }
@@ -2308,7 +2322,6 @@ impl Writer {
             queued -= costs.pop_front().unwrap_or(0);
             let (key, held, stored) = next?;
             let length = stored.as_ref().map_or(0, Bytes::len);
-            largest = largest.max(length);
             let (key, log) = match (held, stored) {
                 (Some(log), _) => (key, log),
                 (None, Some(stored)) => {

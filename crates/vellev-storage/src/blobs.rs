@@ -90,6 +90,11 @@ pub trait Blobs: fmt::Debug + Send + Sync {
         None
     }
     async fn get(&self, key: &str) -> Result<Bytes>;
+    /// How many bytes the file under `key` holds, where the store says so
+    /// without sending it: `None` from one that cannot.
+    async fn size(&self, _key: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// Every file whose key starts with `prefix`.
     async fn list(&self, prefix: &str) -> Result<Vec<Listed>>;
     /// As [`Self::list`], given up as failed once the store has taken
@@ -1831,6 +1836,13 @@ impl Blobs for ObjectBlobs {
     /// A file comes down a range of [`Transfers::part_bytes`] at a time,
     /// each its own request, every range after the first pinned to the
     /// version and size the first was of.
+    async fn size(&self, key: &str) -> Result<Option<u64>> {
+        let path = ObjectPath::from(key);
+        let within = self.transfers.request_within;
+        let head = bounded(StoreOp::Get, key, within, self.store.head(&path)).await?;
+        Ok(Some(head.size))
+    }
+
     async fn get(&self, key: &str) -> Result<Bytes> {
         let path = ObjectPath::from(key);
         let mut reading = Reading::whole();
@@ -2818,6 +2830,10 @@ impl Blobs for CachedBlobs {
             forgetting.blobs = None;
         }
         put.and(forgot)
+    }
+
+    async fn size(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.size(key).await
     }
 
     async fn get(&self, key: &str) -> Result<Bytes> {

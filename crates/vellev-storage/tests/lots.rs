@@ -382,6 +382,9 @@ impl Blobs for Together {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
     }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
+    }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         if !key.contains("/log/") {
             return self.inner.get(key).await;
@@ -460,6 +463,9 @@ struct Weighed {
 impl Blobs for Weighed {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.inner.put(key, bytes).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         let bytes = self.inner.get(key).await?;
