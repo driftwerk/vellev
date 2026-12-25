@@ -638,3 +638,171 @@ async fn an_open_that_cannot_upload_refuses_a_large_backlog_until_it_can() {
     let writer = open_in_lots(&cluster, held / 6).await.unwrap();
     assert_eq!(writer.partition().read(seen), expected);
 }
+
+/// Log reads under way while a segment goes up.
+#[derive(Debug)]
+struct Polled {
+    inner: Arc<dyn Blobs>,
+    reading: AtomicUsize,
+    left_waiting: AtomicUsize,
+}
+
+#[async_trait]
+impl Blobs for Polled {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/segment/") {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.left_waiting
+                .fetch_max(self.reading.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if !key.contains("/log/") {
+            return self.inner.get(key).await;
+        }
+        self.reading.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let bytes = self.inner.get(key).await;
+        self.reading.fetch_sub(1, Ordering::SeqCst);
+        bytes
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// Reads started ahead go on while a segment is built and stored: one left
+/// unpolled would be given up by a store that bounds how long it may take.
+#[tokio::test]
+async fn reads_started_ahead_go_on_while_a_segment_goes_up() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+    let polled = Arc::new(Polled {
+        inner: cluster.blobs.clone(),
+        reading: AtomicUsize::new(0),
+        left_waiting: AtomicUsize::new(0),
+    });
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    let writer = Writer::open_in_lots(
+        polled.clone(),
+        coordinator,
+        lease,
+        &committed,
+        held / 3,
+        |w| w,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(writer.partition().read(seen), expected);
+    assert_eq!(polled.left_waiting.load(Ordering::SeqCst), 0);
+}
+
+/// The walk back keeps no more than a lot of what the logs take decoded,
+/// which is past what they are stored as.
+#[tokio::test]
+async fn the_walk_back_counts_what_it_keeps_as_decoded() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    for n in 1..=40 {
+        let mut long = upsert("notes", n, i64::from(n));
+        if let Mutation::Upsert { properties, .. } = &mut long {
+            properties.insert("title".into(), "x".repeat(2000).into());
+        }
+        writer.commit(vec![long]).await.unwrap();
+    }
+    let prefix = Layout(&cluster.key).prefix();
+    let files = cluster.blobs.list(&prefix).await.unwrap();
+    let mut stored = 0;
+    for file in files.iter().filter(|file| file.key.contains("/log/")) {
+        stored += cluster.blobs.get(&file.key).await.unwrap().len();
+    }
+    let counted = Arc::new(Counted {
+        inner: cluster.blobs.clone(),
+        logs: AtomicUsize::new(0),
+        at_first_segment: AtomicUsize::new(0),
+    });
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    Writer::open_in_lots(
+        counted.clone(),
+        coordinator,
+        lease,
+        &committed,
+        stored + 1,
+        |w| w,
+    )
+    .await
+    .unwrap();
+
+    // 41 logs: any read a second time was not kept by the walk.
+    let read = counted.logs.load(Ordering::SeqCst);
+    assert!(read > 41, "{read} log reads: every log was kept decoded");
+}
+
+/// A collection dropped, a property added and a request answered part way
+/// through the log are as they were once it is replayed in lots.
+#[tokio::test]
+async fn drops_new_properties_and_requests_answered_hold_across_lots() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![create("notes"), create("other")])
+        .await
+        .unwrap();
+    for n in 1..=10 {
+        writer
+            .commit(vec![upsert("notes", n, 1), upsert("other", n, 1)])
+            .await
+            .unwrap();
+    }
+    let request = RequestId::generate();
+    let named = Batch {
+        request: Some(request),
+        mutations: vec![upsert("notes", 11, 1)],
+    };
+    writer
+        .commit_batches(vec![named], Default::default())
+        .await
+        .unwrap();
+    writer
+        .commit(vec![
+            Mutation::DropCollection(name("other")),
+            Mutation::AddProperty {
+                collection: name("notes"),
+                property: Property::new("reviewed", DataType::Bool),
+            },
+        ])
+        .await
+        .unwrap();
+    for n in 12..=40 {
+        writer.commit(vec![upsert("notes", n, 1)]).await.unwrap();
+    }
+    let (held, expected) = whole(&cluster).await;
+
+    let writer = open_in_lots(&cluster, held / 6).await.unwrap();
+
+    let state = |partition: &State| (seen(partition), partition.answered(request));
+    let (rows, answered) = writer.partition().read(state);
+    assert_eq!(rows, expected);
+    assert!(answered);
+    writer
+        .commit(vec![create("other")])
+        .await
+        .expect("the dropped collection is gone");
+    let mut reviewed = upsert("notes", 41, 1);
+    if let Mutation::Upsert { properties, .. } = &mut reviewed {
+        properties.insert("reviewed".into(), true.into());
+    }
+    writer
+        .commit(vec![reviewed])
+        .await
+        .expect("the property is there");
+}
