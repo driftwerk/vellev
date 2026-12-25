@@ -1,0 +1,147 @@
+diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
+index c0c0fbae..a0c6d9fb 100644
+--- a/crates/vellev-storage/src/partition.rs
++++ b/crates/vellev-storage/src/partition.rs
+@@ -2068,6 +2068,10 @@ impl Writer {
+         lease: Lease,
+         committed: &Committed,
+     ) -> Result<Self> {
++        // DW-1052 throwaway, DO NOT MERGE: off unless the file is there.
++        if std::path::Path::new("/data/lots").exists() {
++            return Self::open_in_lots(blobs, coordinator, lease, committed).await;
++        }
+         let partition = Arc::new(
+             Partition::load_through(lease.key.clone(), blobs, coordinator.clone(), committed)
+                 .await?,
+@@ -2075,6 +2079,97 @@ impl Writer {
+         Ok(Self::of(partition, coordinator, lease))
+     }
+ 
++    /// DW-1052 throwaway, DO NOT MERGE: the logs to replay are applied one at
++    /// a time, and whenever 64 MiB of rows are unflushed they are built into a
++    /// segment that is adopted in memory and not committed. The last of them
++    /// stay in memory, and one flush then commits every segment, with nothing
++    /// left to replay.
++    async fn open_in_lots(
++        blobs: Arc<dyn Blobs>,
++        coordinator: Arc<dyn Coordinator>,
++        lease: Lease,
++        committed: &Committed,
++    ) -> Result<Self> {
++        let mut partition = Partition::empty(lease.key.clone(), blobs, committed.incarnation);
++        partition.commits = Some(coordinator.clone());
++        let strip: fn(&mut LogSegment) = |log| {
++            log.ops = Vec::new();
++            log.answered = Vec::new();
++        };
++        let Tail { checkpoint, logs } = partition
++            .tail(committed, LogPosition::default(), None, strip)
++            .await?
++            .ok_or_else(|| {
++                StorageError::corrupt(&Layout(&partition.key).prefix(), "no history")
++            })?;
++        let newer: Vec<String> = logs.into_iter().map(|(key, _)| key).collect();
++        // The checkpoint's own logs to replay are held back with the rest.
++        let mut replay = Vec::new();
++        let mut sealed = None;
++        if let Some((key, mut manifest)) = checkpoint {
++            replay = std::mem::take(&mut manifest.replay);
++            let (position, after) = (manifest.position, manifest.replay_after);
++            let state = partition
++                .restore(&key, manifest, HashMap::new(), None)
++                .await?;
++            partition.changing(|now| *now = state);
++            if let Some(first) = replay.first() {
++                let log: LogSegment = decode(first, Kind::Log, &partition.fetch(first).await?)?;
++                partition.changing(|now| now.scratch_at(after, log.prev.clone()));
++                sealed = Some((position, key));
++            }
++        }
++        let writer = Self::of(Arc::new(partition), coordinator, lease);
++        let total = replay.len() + newer.len();
++        println!(
++            "LOTS open: {} logs of the checkpoint, {} newer",
++            replay.len(),
++            newer.len()
++        );
++        for (n, key) in replay.iter().chain(&newer).enumerate() {
++            let log: LogSegment = decode(key, Kind::Log, &writer.partition.fetch(key).await?)?;
++            writer
++                .partition
++                .applying(|state| state.apply_prepared(key, &log, state::Prepared::default()))?;
++            drop(log);
++            if n + 1 == replay.len() {
++                if let Some((position, checkpoint)) = sealed.take() {
++                    writer
++                        .partition
++                        .changing(|now| now.scratch_at(position, Some(checkpoint)));
++                }
++            }
++            let held = writer.partition.read(State::unflushed_bytes);
++            println!("LOTS applied {} of {total}, unflushed {} MiB", n + 1, held >> 20);
++            if n + 1 < total && held >= 64 << 20 {
++                writer.lot().await?;
++                println!("LOTS a lot built, not committed");
++            }
++        }
++        writer.flush().await?;
++        println!("LOTS committed");
++        Ok(writer)
++    }
++
++    /// DW-1052 throwaway: what is unflushed, built into a segment and adopted
++    /// in memory only.
++    async fn lot(&self) -> Result<()> {
++        let Some(snapshot) = self.partition.read(State::snapshot) else {
++            return Ok(());
++        };
++        let mut staged = self.staging();
++        let (snapshot, segment) = self
++            .flushing(snapshot, &mut staged, &Stopping::never(), None)
++            .await?;
++        staged.keep();
++        let kept = self.partition.read(|state| state.kept(&snapshot));
++        let discarded = self
++            .partition
++            .adopting(|state| state.scratch_lot(snapshot, segment, kept));
++        drop(discarded);
++        Ok(())
++    }
++
+     /// Start a writer at what is committed without loading it: for a
+     /// partition whose files in the store are lost, to be put back from
+     /// another store by [`Self::restore_from`] and nothing else. It knows
+diff --git a/crates/vellev-storage/src/state.rs b/crates/vellev-storage/src/state.rs
+index 114d23e0..78a289fb 100644
+--- a/crates/vellev-storage/src/state.rs
++++ b/crates/vellev-storage/src/state.rs
+@@ -4118,6 +4118,29 @@ impl State {
+         discarded
+     }
+ 
++    /// DW-1052 throwaway, DO NOT MERGE.
++    pub(crate) fn scratch_at(&mut self, position: LogPosition, head: Option<String>) {
++        self.position = position;
++        self.head = head;
++    }
++
++    /// DW-1052 throwaway: adopt a flush's segment with nothing committed, so
++    /// the position, head and checkpoint stay as they were.
++    pub(crate) fn scratch_lot(
++        &mut self,
++        snapshot: Snapshot,
++        segment: Option<Fit>,
++        kept: Kept,
++    ) -> Discarded {
++        let (position, head, checkpoint) =
++            (self.position, self.head.clone(), self.checkpoint.clone());
++        let key = head.clone().unwrap_or_default();
++        let discarded = self.flushed(&key, position, snapshot, segment, Some(kept));
++        self.head = head;
++        self.checkpoint = checkpoint;
++        discarded
++    }
++
+     /// The memtable as a flush that holds its first `held` rows leaves it:
+     /// the rows after them indexed and, past [`CODE_FROM`] versions of a
+     /// collection, coded, numbered as they will be. Made under the state's

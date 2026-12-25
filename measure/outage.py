@@ -379,7 +379,15 @@ if died.is_set():
 if died.is_set() and UNSTICK:
     looping = restarts(3, "BEFORE", more=True)
     print(f"LOOPING {looping} of 3 starts killed at {NODE_GB}g", flush=True)
-    if looping == 3:
+    if looping == 3 and UNSTICK == "lots":
+        # The same node, image and data: the file turns the patched open on.
+        inside("touch /data/lots")
+        restarts()
+        logged = subprocess.run(["docker", "logs", CONTAINER], capture_output=True, text=True).stdout
+        for line in logged.splitlines():
+            if line.startswith("LOTS"):
+                print(line)
+    elif looping == 3:
         unstick()
         restarts()
     else:
