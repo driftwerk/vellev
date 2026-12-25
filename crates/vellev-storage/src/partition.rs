@@ -476,15 +476,16 @@ impl Partition {
     /// to this state, written in `format`, with how each is embedded: for a
     /// node that only follows the partition, to see what a write would need.
     pub fn wanted(&self, mutations: &[Mutation], format: u16) -> Vec<(Embedding, String)> {
-        self.read(|state| {
-            let mut draft = Draft::new(state, format);
-            let _ = draft.batch(mutations.to_vec());
-            let (_, wanted) = draft.finish();
-            wanted
-                .into_iter()
-                .map(|wanted| (wanted.embedding, wanted.text))
-                .collect()
-        })
+        self.foreseen(mutations, format).0
+    }
+
+    /// [`State::foreseen`] of the partition as it is.
+    pub fn foreseen(
+        &self,
+        mutations: &[Mutation],
+        format: u16,
+    ) -> (Vec<(Embedding, String)>, usize) {
+        self.read(|state| state.foreseen(mutations, format))
     }
 
     pub fn key(&self) -> &PartitionKey {
@@ -1543,6 +1544,9 @@ impl Follower {
     }
 }
 
+/// How many merges passed over in a row are said.
+const SAID_PASSED_OVER: u64 = 8;
+
 /// What a test has run at a step.
 #[cfg(test)]
 #[derive(Clone)]
@@ -1677,6 +1681,8 @@ pub struct Writer {
     merge_planned_order: AtomicU64,
     /// The stale segments found over the cap, by key, each counted once.
     over_cap: std::sync::Mutex<HashSet<String>>,
+    /// How many merges in a row have been passed over for want of room.
+    passed_over: AtomicU64,
     /// Whether the writer is being let go, so that no merge or rows pass is
     /// to begin on it: set and read only under `merge_stop`'s lock, and
     /// never cleared.
@@ -2150,6 +2156,7 @@ impl Writer {
             merge_planned_mark: AtomicBool::new(false),
             merge_planned_order: AtomicU64::new(0),
             over_cap: std::sync::Mutex::default(),
+            passed_over: AtomicU64::new(0),
             merges_closed: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             merges_spared: AtomicBool::new(false),
@@ -2396,6 +2403,11 @@ impl Writer {
     /// while every other write waits.
     pub fn wanted(&self, mutations: &[Mutation]) -> Vec<(Embedding, String)> {
         self.partition.wanted(mutations, self.writes())
+    }
+
+    /// [`State::foreseen`] of a write made now.
+    pub fn foreseen(&self, mutations: &[Mutation]) -> (Vec<(Embedding, String)>, usize) {
+        self.partition.foreseen(mutations, self.writes())
     }
 
     /// As [`Self::commit_group`], using `made` for any vector the commit
@@ -4171,19 +4183,28 @@ impl Writer {
             let spilled = spills.as_ref().map(Spills::held_going_up);
             // And what its turn takes of the allowance, if there is one.
             let limited = self.merge_builds.limited();
-            let (bytes, over_cap) = self.partition.read(|state| {
-                let (merge, over_cap) = state.merge_within(&self.merging, spilled);
-                let bytes = merge.map(|merge| match limited {
+            let merging = self.merging_in_room();
+            let ((reckoned, over_cap), passed_over) = self.partition.read(|state| {
+                let (merge, over_cap) = state.merge_within(&merging, spilled);
+                // Whether the merge due was passed over for want of room,
+                // for another or for none.
+                let passed_over = merging.room != usize::MAX
+                    && state.merge_within(&self.merging, spilled).0 != merge;
+                let reckoned = merge.map(|merge| match limited {
                     true => {
-                        let above = self.merging.clustered_above;
-                        let reckoning = state.merge_reckoning(&merge, above, spilled);
-                        reckoning.peak().saturating_mul(PLANNED_FACTOR)
+                        let above = merging.clustered_above;
+                        state.merge_reckoning(&merge, above, spilled).peak()
                     }
                     false => 0,
                 });
-                (bytes, over_cap)
+                ((reckoned, over_cap), passed_over)
             });
             self.note_over_cap(over_cap);
+            self.note_passed_over(passed_over);
+            let bytes = reckoned.map(|reckoned| match limited {
+                true => reckoned.saturating_mul(PLANNED_FACTOR),
+                false => 0,
+            });
             Ok::<_, StorageError>(bytes.ok_or(MergeOutcome::Nothing))
         };
         // Ended before it asks for its turn, however it ends: the place
@@ -4697,6 +4718,33 @@ impl Writer {
         }
     }
 
+    /// [`Self::merging`], held to the room in memory there is now.
+    fn merging_in_room(&self) -> Merging {
+        Merging {
+            room: self.merge_builds.room(),
+            ..self.merging
+        }
+    }
+
+    /// Count a merge passed over for want of room, and say so once it has
+    /// been passed over [`SAID_PASSED_OVER`] times in a row, and as often
+    /// again: it is not to be stuck unseen.
+    fn note_passed_over(&self, passed_over: bool) {
+        if !passed_over {
+            self.passed_over.store(0, Ordering::SeqCst);
+            return;
+        }
+        self.merge_builds.passed_over_for_room();
+        let times = self.passed_over.fetch_add(1, Ordering::SeqCst) + 1;
+        if times.is_multiple_of(SAID_PASSED_OVER) {
+            tracing::warn!(
+                partition = %self.lease.key,
+                times,
+                "a merge due keeps being passed over: there is no room in memory for it"
+            );
+        }
+    }
+
     /// Count and tell of each stale segment of `keys`, left over the cap,
     /// the first time it is found so.
     fn note_over_cap(&self, keys: Vec<String>) {
@@ -4720,8 +4768,9 @@ impl Writer {
     fn merge_planned(&self) -> Option<MergePlanned> {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);
+        let merging = self.merging_in_room();
         self.partition.read(|state| {
-            let merge = state.merge_within(&self.merging, spilled).0?;
+            let merge = state.merge_within(&merging, spilled).0?;
             let above = self.merging.clustered_above;
             Some(MergePlanned {
                 run: state.merge_run(&merge),
@@ -6306,6 +6355,7 @@ mod tests {
         clustered_above: state::CLUSTERED_ABOVE,
         flush_rows: 50_000,
         build_at_most: usize::MAX,
+        room: usize::MAX,
     };
 
     /// A spare gives up the place or turn kept for the next merge, begins

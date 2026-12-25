@@ -12,6 +12,7 @@ pub mod allocator;
 mod api;
 pub mod audit;
 pub mod cache_watch;
+mod changed;
 pub mod config;
 pub mod database_url;
 pub mod identity;

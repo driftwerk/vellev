@@ -15,9 +15,9 @@
 //! says so, however the last try failed: see [`Error::is_unknown_outcome`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Method, StatusCode};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -242,6 +242,7 @@ impl Error {
                 | Code::NotFound
                 | Code::Conflict
                 | Code::Limited
+                | Code::TooLarge
                 | Code::Internal
                 | Code::Unknown => Fate::Final,
                 // A code added after this client was built. A failure that
@@ -279,17 +280,43 @@ pub struct Options {
     /// times and one less than there are addresses: an address that says
     /// it cannot do the request as it is set up costs no try while
     /// another has yet to say so, and an address asked whether it can
-    /// better a search ranked by the words alone costs none. A request may
-    /// so take as long as that many tries of [`Self::timeout`] each, and
-    /// the waits between, none longer than a minute. Once a node has said
-    /// it cannot do a write, each address not yet asked is asked once,
-    /// whatever the tries, and no other.
+    /// better a search ranked by the words alone costs none. Once a node
+    /// has said it cannot do a write, each address not yet asked is asked
+    /// once, whatever the tries, and no other, and nothing is waited out.
+    /// A request waiting out a node that turns it away is not held to its
+    /// tries: see [`Self::turned_away_for`]. Otherwise a request takes no
+    /// longer than [`Self::timeout`] for each time it is sent, and the
+    /// waits between, none longer than a minute.
     pub attempts: u32,
     /// How long to wait before an address is asked again; each wait after
     /// is twice the one before, up to five seconds. An address that turns
     /// a request away for asking too much says how long itself, and so
     /// may one that cannot answer just now.
     pub backoff: Duration,
+    /// How long a request turned away for asking too much goes on being
+    /// asked, whatever [`Self::attempts`] says, counted from the first
+    /// time it was turned away. Each wait is no shorter than the node
+    /// said, up to a minute. Within this time no try spends one of the
+    /// request's: not one turned away, nor, once it has been, one that
+    /// fails in another way that may pass, as while a node restarts. It
+    /// is the same request every time, and a node answers a try of a
+    /// write it has made as it did then before it can turn it away, so a
+    /// write is not made twice. A node remembers a write it has made for
+    /// 15 minutes: with a longer time than that, a write whose tries could
+    /// not reach the node for longer may be made again. The wait ends
+    /// early if a node says it cannot use the model for a write, when each
+    /// address not yet asked is asked once, or if a write is told its
+    /// tenant is not served.
+    ///
+    /// Zero, the default, keeps a caller with somebody waiting from being
+    /// held: such a request has its tries and no more. A bulk writer
+    /// should set minutes, such as
+    /// `turned_away_for(Duration::from_secs(900))`, since a node short of
+    /// memory turns writes away until it has made room. Once the time is
+    /// up, the next turning away ends the request, with
+    /// [`Error::Limited`], or [`Error::Unsettled`] if an earlier try may
+    /// have made the change. See also [`Client::patient`].
+    pub turned_away_for: Duration,
     /// The most objects [`Records::store_all`] sends in one request.
     pub batch_objects: usize,
     /// The most bytes, near enough, it sends in one request. Keep it under
@@ -345,6 +372,12 @@ impl Options {
     }
 
     #[must_use]
+    pub fn turned_away_for(mut self, turned_away_for: Duration) -> Self {
+        self.turned_away_for = turned_away_for;
+        self
+    }
+
+    #[must_use]
     pub fn batch_objects(mut self, batch_objects: usize) -> Self {
         self.batch_objects = batch_objects;
         self
@@ -369,6 +402,7 @@ impl Default for Options {
             timeout: Duration::from_secs(30),
             attempts: 4,
             backoff: Duration::from_millis(100),
+            turned_away_for: Duration::ZERO,
             batch_objects: 500,
             batch_bytes: 8 * 1024 * 1024,
             better_within: Duration::from_secs(2),
@@ -396,12 +430,15 @@ struct Inner {
     /// That the node has said it knows base64: asked for once, and kept
     /// once yes. A no is asked again, in case it was upgraded.
     base64_known: AtomicBool,
+    /// See [`Client::times_waited`].
+    waited: AtomicU64,
 }
 
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
     timeout: Duration,
+    turned_away_for: Duration,
     strong: bool,
 }
 
@@ -464,6 +501,7 @@ impl Client {
             .collect::<Result<_>>()?;
         Ok(Self {
             timeout: options.timeout,
+            turned_away_for: options.turned_away_for,
             strong: false,
             inner: Arc::new(Inner {
                 nodes,
@@ -472,13 +510,16 @@ impl Client {
                 options,
                 known: Mutex::default(),
                 base64_known: AtomicBool::new(false),
+                waited: AtomicU64::new(0),
             }),
         })
     }
 
     /// This client with `timeout` for each try of its requests, in place
     /// of [`Options::timeout`]: longer for a large write, shorter where
-    /// someone is waiting.
+    /// someone is waiting. It bounds a try, not the request: where the
+    /// client waits out a node that turns it away, take
+    /// `patient(Duration::ZERO)` as well for a caller who is waiting.
     pub fn within(&self, timeout: Duration) -> Self {
         Self {
             timeout,
@@ -495,6 +536,25 @@ impl Client {
             strong: true,
             ..self.clone()
         }
+    }
+
+    /// This client with `turned_away_for` in place of
+    /// [`Options::turned_away_for`]: for a bulk writer that shares a
+    /// client with callers who should not be kept waiting.
+    pub fn patient(&self, turned_away_for: Duration) -> Self {
+        Self {
+            turned_away_for,
+            ..self.clone()
+        }
+    }
+
+    /// How many tries have been turned away for asking too much, or have
+    /// failed while such a turning away was being waited out, of this
+    /// client and every other that shares its connections, as those made
+    /// by [`Self::patient`] do: a long wait that shows no other sign can
+    /// be told of by watching it.
+    pub fn times_waited(&self) -> u64 {
+        self.inner.waited.load(Ordering::Relaxed)
     }
 
     /// Whether the first node's process is up.
@@ -655,6 +715,8 @@ impl Client {
         let mut asking = self.clone();
         // Whether a try of a change may have made it.
         let mut unsure = false;
+        // When the request was first turned away.
+        let mut turned_away = None;
         // A node's word that it cannot use the model for this write.
         let mut cannot = None;
         loop {
@@ -690,7 +752,18 @@ impl Client {
                             _,
                             Kind::Write(_),
                         ) if cannot.is_none() => None,
-                        (Error::Limited { wait, .. }, ..) => Some(Tried::TurnedAway(*wait)),
+                        (Error::Limited { wait, .. }, ..) => {
+                            // Not waited out where each address is only
+                            // being asked once for a model.
+                            if cannot.is_none() {
+                                self.inner.waited.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let since = *turned_away.get_or_insert_with(Instant::now);
+                            Some(match since.elapsed() < self.turned_away_for {
+                                true => Tried::ToldToWait(*wait),
+                                false => Tried::TurnedAway(*wait),
+                            })
+                        }
                         (
                             Error::Api {
                                 code: Code::NotServedHere,
@@ -734,6 +807,18 @@ impl Client {
                     }
                 }
             };
+            let waited_out =
+                !self.turned_away_for.is_zero() && matches!(tried, Tried::TurnedAway(_));
+            if waited_out {
+                return settled(kept, unsure);
+            }
+            // Turned away and still waiting, however else a try fails.
+            let waiting =
+                turned_away.is_some_and(|since: Instant| since.elapsed() < self.turned_away_for);
+            if waiting && matches!(tried, Tried::MayPass | Tried::Busy(_)) {
+                schedule.spare();
+                self.inner.waited.fetch_add(1, Ordering::Relaxed);
+            }
             match schedule.after(tried) {
                 Next::GiveUp => return settled(kept, unsure),
                 Next::Ask { address, after } => {
@@ -833,6 +918,14 @@ pub struct Tenant {
 impl Tenant {
     pub fn id(&self) -> &TenantId {
         &self.id
+    }
+
+    /// This tenant through [`Client::patient`].
+    pub fn patient(&self, turned_away_for: Duration) -> Self {
+        Self {
+            client: self.client.patient(turned_away_for),
+            id: self.id.clone(),
+        }
     }
 
     /// This tenant through [`Client::strong`].

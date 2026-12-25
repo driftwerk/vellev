@@ -163,6 +163,10 @@ pub struct Options {
     /// How long a request Weaviate fails, or turns away, is asked again
     /// before the run stops: as long as a restart of it may take.
     pub patience: Duration,
+    /// How long one request vellev turns away, as a node short of memory
+    /// does, is asked again before the run stops. Each request has this
+    /// long anew, so a run goes on for as long as anything is accepted.
+    pub stall: Duration,
     /// That nothing but an import has written to a collection found
     /// without a ledger, at any time since before it was taken up: what
     /// it lacks is stored and what differs from Weaviate's is replaced,
@@ -208,6 +212,7 @@ impl Options {
             },
             confirm: Duration::from_secs(5),
             patience: Duration::from_secs(600),
+            stall: Duration::from_secs(900),
             sole_writer: false,
             delete_unknown: false,
             other_writers: false,
@@ -685,6 +690,9 @@ impl Options {
     /// Refuse what no run can be told, before anything is asked of
     /// Weaviate or the node.
     fn check(&self) -> Result<()> {
+        if self.stall.is_zero() {
+            bail!("a node that turns a write away is given some time to take it");
+        }
         if self.page == 0 {
             bail!("a page holds at least one object");
         }
@@ -761,6 +769,43 @@ fn taking_up(bound: Option<&Binding>, ledgered: bool) -> (bool, bool, bool) {
 /// catch up with what changed in Weaviate meanwhile; or, asked only to
 /// verify, compare the two.
 pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Result<Report> {
+    let patient = tenant.patient(options.stall);
+    let run = copy(source, &patient, options).await;
+    run.map_err(|error| stalled(error, options))
+}
+
+/// `error`, saying, where vellev stopped taking the run's requests, what
+/// that means and how to go on.
+fn stalled(error: eyre::Report, options: &Options) -> eyre::Report {
+    use vellev_client::Error;
+    let Some(vellev) = error.downcast_ref::<Error>() else {
+        return error;
+    };
+    let why = match (vellev.code(), vellev) {
+        (Some(Code::Limited), _) => format!(
+            "vellev was still turning a request away after {} seconds, as a node does that is short of memory, and as one does to a tenant past its rate limit or with a backlog of writes",
+            options.stall.as_secs()
+        ),
+        (Some(Code::Unavailable | Code::Uncertain), _) | (None, Error::Http(_)) => {
+            "vellev stayed out of reach or unavailable".to_string()
+        }
+        // A try in doubt, and the last one never reaching vellev.
+        (None, Error::Unsettled { source, .. }) if matches!(**source, Error::Http(_)) => {
+            "vellev stayed out of reach or unavailable".to_string()
+        }
+        // As a load balancer says of a node it cannot reach.
+        (None, Error::Status { status, .. }) if status.is_server_error() => {
+            "vellev stayed out of reach or unavailable".to_string()
+        }
+        _ => return error,
+    };
+    error.wrap_err(format!(
+        "{why}. What was stored stays. Once that is put right, run the import again with the same arguments and the same state file, {}, and it goes on from there",
+        options.state.display()
+    ))
+}
+
+async fn copy(source: &Source, tenant: &Tenant, options: &Options) -> Result<Report> {
     options.check()?;
     let weaviate = Weaviate::new(source, options.patience)?;
     let classes = weaviate.classes(&options.classes).await?;
@@ -1429,7 +1474,9 @@ fn refusal(error: &vellev_client::Error) -> Option<Refusal> {
     };
     let large =
         matches!(error, vellev_client::Error::Status { status, .. } if status.as_u16() == 413);
-    if large || error.limit_max(Bounded::BodyBytes).is_some() {
+    // Or more than the node can hold at once, however short the request.
+    let held = error.code() == Some(Code::TooLarge);
+    if large || held || error.limit_max(Bounded::BodyBytes).is_some() {
         return Some(Refusal::TooLarge);
     }
     let message = match error {
@@ -4001,6 +4048,28 @@ mod tests {
             document_prefix: None,
             properties: vec![],
         }
+    }
+
+    #[test]
+    fn a_run_stopped_by_a_node_out_of_reach_says_how_to_go_on() {
+        let options = Options::new("kept.json".into());
+        let said = |status: u16| {
+            let error = vellev_client::Error::Status {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                body: "gateway".into(),
+            };
+            format!("{:#}", stalled(error.into(), &options))
+        };
+        assert!(said(502).contains("kept.json"), "{}", said(502));
+        assert!(!said(404).contains("kept.json"), "{}", said(404));
+    }
+
+    #[test]
+    fn a_node_is_given_some_time_to_take_a_write() {
+        let mut options = Options::new("kept.json".into());
+        assert!(options.check().is_ok());
+        options.stall = Duration::ZERO;
+        assert!(options.check().is_err());
     }
 
     #[test]
