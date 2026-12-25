@@ -499,6 +499,48 @@ async fn a_small_copy_that_is_behind_is_waited_for() {
     );
 }
 
+/// DW-1214. Long reads that overlap, one in flight at every retry, do not
+/// keep a write out.
+#[tokio::test]
+async fn long_reads_that_overlap_do_not_keep_a_write_out() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_millis(300);
+    });
+    // A read holds its reader for as long as it runs.
+    let long_read = || {
+        let node = node.clone();
+        tokio::spawn(async move {
+            let reader = node.reader(&tenant("acme"), Freshness::Eventual).await;
+            reader.unwrap()
+        })
+    };
+    let mut running = vec![within("the first read", long_read()).await.unwrap()];
+    let mut held_off = Vec::new();
+    let mut written = false;
+    for _ in 0..4 {
+        if within("a write", opening(&node, "acme")).await.unwrap() {
+            written = true;
+            break;
+        }
+        // The next long read arrives before the one running ends.
+        let next = long_read();
+        a_while().await;
+        running.clear();
+        if next.is_finished() {
+            running.push(next.await.unwrap());
+        } else {
+            held_off.push(next);
+        }
+    }
+    assert!(written, "the write never got in");
+    for read in held_off {
+        within("a read held off", read).await.unwrap();
+    }
+}
+
 /// M6-R3c. While a read waits for one tenant's writer, another tenant's
 /// open, read and sweep go on.
 #[tokio::test]
