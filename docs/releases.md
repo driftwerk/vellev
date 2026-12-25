@@ -35,6 +35,21 @@ to answer a listing before it starts. See `docs/runbook.md` and
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
 
+A node with a bound on unflushed rows that opens a tenant with much log to
+replay builds segments as it goes, rather than holding it all. While the
+store refuses uploads, such a tenant opens only if what is waiting is small:
+it takes at most 64 MiB decoded, less on a node of under 2 GiB. A larger one
+is unavailable, reads included, until uploads work. No size here is a clean
+limit. On 2 GiB nodes running the code before this change, with a write as
+the first request after each restart: 62 MiB waiting, no kill seen in 9
+restarts (peak up to 1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988
+MiB; 125 MiB, 9 of 9 up (peak up to 1,536 MiB). A read followed by a write
+can still get such a node killed (DW-1214). A start can also be killed near
+the final commit and come up on the next one: seen once, at 1,908 MiB, with
+the cause suspected and not measured. A node that opens a tenant after
+dropping a lot it could not store has not been measured for memory. One
+write large enough is never split, and can kill the node on every restart.
+
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a
 restore or sending a delete with a `limit`: see `docs/compatibility.md`.
