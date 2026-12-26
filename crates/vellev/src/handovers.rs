@@ -298,9 +298,10 @@ async fn look_up(
 
 /// Who a write for `tenant` is to be sent on to, now that a holder has let
 /// it go; none if it is for this node, which takes the tenant up unless it
-/// may be unable to serve it, and then goes by who was found, `next`: one
-/// look-up does for all that waited. A tenant that cannot be had just now is
-/// not tried again by the handler: the write has waited already.
+/// may be unable to serve it, and then goes by who was found, `next`: when
+/// that is another node, one look-up does for all that waited. A tenant that
+/// cannot be had just now is not tried again by the handler: the write has
+/// waited already.
 pub(crate) async fn holder_now(
     node: &Node,
     tenant: &TenantId,

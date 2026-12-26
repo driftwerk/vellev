@@ -1898,7 +1898,9 @@ async fn a_write_whose_tenant_does_not_open_after_the_wait_is_refused_as_it_was(
     coordinator.release(&lease).await.unwrap();
 
     is_refusal(&write.await.unwrap());
-    assert!(sent.elapsed() >= Duration::from_secs(15), "it had the time");
+    let took = sent.elapsed();
+    assert!(took >= Duration::from_secs(15), "it had the time: {took:?}");
+    assert!(took < Duration::from_secs(25), "and no more: {took:?}");
     assert_eq!(waits(&peer, "let_go"), Some(1.0));
     assert_eq!(waiting(&peer), Some(0.0));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
