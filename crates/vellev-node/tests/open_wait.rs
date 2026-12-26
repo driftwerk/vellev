@@ -1098,7 +1098,7 @@ async fn a_second_write_during_an_open_goes_on_to_it_on_a_node_that_cannot_embed
     shared.store.held.send_replace(None);
     assert!(within("the open", first).await.unwrap());
     let held = node.tenant(&tenant("acme")).await.unwrap();
-    let error = held.write(batch).await.err().expect("it embedded");
+    let error = held.write(batch).await.expect_err("it embedded");
     assert!(
         matches!(&error, NodeError::Storage(error)
             if matches!(error.root(), StorageError::Embedding { lasting: Some(_), .. })),
