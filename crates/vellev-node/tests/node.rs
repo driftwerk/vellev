@@ -4302,6 +4302,7 @@ async fn a_read_asking_as_waiters_leave_a_failed_load_opens_the_copy_kept() {
     let (a, b, c, d) = tokio::join!(read_twice(), read_twice(), read_twice(), read_twice());
     *cluster.store.slow.lock().unwrap() = None;
     for again in [a, b, c, d] {
+        assert!(again.is_ok(), "the second read did not load: {again:?}");
         assert_eq!(counted(&again.unwrap()), 1);
     }
     assert_eq!(reading.copies(), 1);
