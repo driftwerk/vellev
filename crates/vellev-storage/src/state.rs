@@ -2538,7 +2538,7 @@ impl State {
             // Where those read are reckoned at nothing, as segments of
             // tombstones alone are, there are no sizes to share it by.
             let share = match read {
-                0 => excess / count,
+                0 => 0,
                 _ => excess * segment.resident as i128 / read as i128,
             };
             segment.charged = Some(share as isize);
