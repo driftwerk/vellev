@@ -361,7 +361,6 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     let backups = memory();
     let (coordinator, pool) = database.coordinator().await;
     let cluster = Cluster::new().coordinated_through(coordinator);
-    // Long enough that no backup is pruned here.
     let long = Duration::from_secs(24 * 60 * 60);
     let served = backing_up(&cluster, &backups, long).await;
     assert!(served.app.serve_from(served.node.clone()));
