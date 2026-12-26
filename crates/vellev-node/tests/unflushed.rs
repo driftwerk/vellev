@@ -35,6 +35,8 @@ struct Store {
     failing: Mutex<Vec<&'static str>>,
     holding: AtomicBool,
     held: AtomicUsize,
+    /// Writes of flushed vectors, begun.
+    vectors_put: AtomicUsize,
     /// Writes of the log wait while this is set, and are counted.
     holding_log: AtomicBool,
     held_log: AtomicUsize,
@@ -47,6 +49,7 @@ impl Store {
             failing: Mutex::default(),
             holding: AtomicBool::new(false),
             held: AtomicUsize::new(0),
+            vectors_put: AtomicUsize::new(0),
             holding_log: AtomicBool::new(false),
             held_log: AtomicUsize::new(0),
         })
@@ -61,6 +64,7 @@ impl Store {
 impl Blobs for Store {
     async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
         if key.ends_with(".vectors") {
+            self.vectors_put.fetch_add(1, Ordering::SeqCst);
             let fails = self.failing.lock().unwrap().iter().any(|t| key.contains(t));
             if fails {
                 return Err(vellev_storage::StorageError::Blob {
@@ -1892,4 +1896,41 @@ async fn a_write_waiting_on_a_flush_that_fails_is_refused_for_good() {
 
     assert!(!in_the_end(&acme, batch).await, "taken with no flush");
     assert!(node.flushing().failed > 0, "no flush was tried");
+}
+
+/// Retries refused while the flush they wait for is under way join it: they
+/// cause no more than one further flush between them.
+#[tokio::test]
+async fn retries_refused_while_a_flush_is_under_way_cause_at_most_one_more() {
+    let store = Store::new();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+    });
+    let acme = tenant(&node, "acme").await;
+    store.holding.store(true, Ordering::SeqCst);
+    let (batch, _) = until_refused(&acme).await;
+    until("no flush began", || store.held.load(Ordering::SeqCst) > 0).await;
+    // A row written beside it, which a further flush would have to take.
+    let mut corrected = note(0);
+    if let Mutation::Upsert { properties, .. } = &mut corrected {
+        properties.insert("title".into(), "b note".into());
+    }
+    acme.write(vec![corrected]).await.unwrap();
+
+    for _ in 0..50 {
+        let again = acme.write(batch.clone()).await;
+        assert!(
+            matches!(again, Err(NodeError::OwnWrites { .. })),
+            "{again:?}"
+        );
+    }
+    store.holding.store(false, Ordering::SeqCst);
+    until("the held flush never ended", || {
+        acme.read(State::unflushed) <= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let flushes = store.vectors_put.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&flushes), "{flushes} flushes");
 }
