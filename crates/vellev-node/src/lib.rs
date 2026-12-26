@@ -1621,8 +1621,7 @@ impl Tenant {
         // In this order: what a flush or a merge leaves is published, and a
         // flush counted, before it is no longer under way, so the figures
         // read after one is seen to have ended are not from before it.
-        let under_way =
-            || settling.flushing.load(Ordering::SeqCst) != 0 || self.work.writer.merge_found();
+        let under_way = || settling.flushing.load(Ordering::SeqCst) != 0;
         if under_way() {
             return false;
         }
