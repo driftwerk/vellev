@@ -768,11 +768,20 @@ async fn a_restore_from_a_source_refuses_an_index_file_of_a_newer_format() {
 
         let outcome = restored_from(&target, &writer, &frozen).await;
 
-        let said = format!("stamped as file format {version}");
+        let Err(StorageError::InvalidMutation(why)) = &outcome else {
+            panic!("{version}: {outcome:?}");
+        };
         assert!(
-            matches!(&outcome, Err(StorageError::InvalidMutation(why)) if why.contains(&said)),
-            "{version}: {outcome:?}"
+            why.contains(&format!("stamped as file format {version}")),
+            "{why}"
         );
+        let remedy = match version <= FORMAT_VERSION {
+            true => format!("If a newer node wrote it, let every node write format {version}"),
+            false => "restore with the release that wrote it".to_string(),
+        };
+        assert!(why.contains(&remedy), "{why}");
+        // Its checksum held: it is not offered as damaged.
+        assert!(!why.contains("damaged"), "{why}");
         assert_eq!(target.committed().await, before, "{version}");
     }
 }
@@ -798,7 +807,7 @@ async fn a_restore_from_a_source_refuses_a_segment_or_vectors_with_a_damaged_ver
         let outcome = restored_from(&target, &writer, &frozen).await;
 
         assert!(
-            matches!(&outcome, Err(StorageError::InvalidMutation(why)) if why.contains("stamped as file format")),
+            matches!(&outcome, Err(StorageError::InvalidMutation(why)) if why.contains("If none did, the file is damaged")),
             "{key}: {outcome:?}"
         );
         assert_eq!(target.committed().await, before, "{key}");
