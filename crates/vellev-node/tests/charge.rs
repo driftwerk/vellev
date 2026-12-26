@@ -3,7 +3,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -20,7 +20,7 @@ use vellev_storage::account::{note, FLOOR};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::Point;
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, SystemClock};
-use vellev_storage::{Mutation, Partition};
+use vellev_storage::Mutation;
 
 /// Books to the loads' accounts, as the node's allocator does, and counts what
 /// the process holds.
@@ -81,11 +81,56 @@ static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// off what the next one measures.
 fn alone(rule: impl std::future::Future<Output = ()>) {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    BEGAN.store(HELD.load(Ordering::Relaxed), Ordering::Relaxed);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(rule);
+}
+
+/// What the process held as the rule under way began.
+static BEGAN: AtomicIsize = AtomicIsize::new(0);
+
+/// The most a process holds beyond [`BEGAN`] once the node that wrote a
+/// tenant of 20,000 rows, or of 7,000 at the most, is gone: what the store
+/// and the coordinator keep of it.
+const LEFT_OF_20_000_ROWS: isize = 20_000_000;
+const LEFT_OF_7_000_ROWS: isize = 8_000_000;
+
+/// What the process holds once it has settled: moved no further than
+/// `STILL` for `QUIET`, and, where `over_at_most` says what is left once a
+/// node is gone, back to no more than that beyond [`BEGAN`]. What a node
+/// held can be freed well after every holder of it is gone, and freed while
+/// an open is measured it comes off what the open took. Fails after a
+/// minute, so that what is never freed is not waited out.
+async fn settled(over_at_most: Option<isize>) -> isize {
+    const STILL: isize = 100_000;
+    const QUIET: Duration = Duration::from_secs(2);
+    let began = Instant::now();
+    let first = HELD.load(Ordering::Relaxed);
+    let (mut level, mut since) = (first, began);
+    loop {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let held = HELD.load(Ordering::Relaxed);
+        if (held - level).abs() > STILL {
+            (level, since) = (held, Instant::now());
+        }
+        let over = held - BEGAN.load(Ordering::Relaxed);
+        let fell = first - held;
+        if since.elapsed() >= QUIET && over_at_most.is_none_or(|most| over <= most) {
+            eprintln!(
+                "settled after {:?}: {held} bytes held, {fell} fell while waited for",
+                began.elapsed()
+            );
+            return held;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "not settled after a minute: {held} bytes held, {over} more than as the rule \
+             began (at most {over_at_most:?}), {fell} fell while waited for"
+        );
+    }
 }
 
 /// A store that counts each tenant's segments fetched, and can hold one
@@ -175,55 +220,21 @@ fn node(coordinator: &Arc<dyn Coordinator>, blobs: &Arc<Watched>, memory: Option
 
 /// The writer of `tenant` opened on `node`, what the node counts of it, and
 /// what the process came to hold by opening it.
-async fn measured_open(node: &Node, tenant: &TenantId) -> (Arc<Tenant>, usize, usize) {
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let before = HELD.load(Ordering::Relaxed);
+async fn measured_open(
+    node: &Node,
+    tenant: &TenantId,
+    over_at_most: Option<isize>,
+) -> (Arc<Tenant>, usize, usize) {
+    let before = settled(over_at_most).await;
     let writer = node.tenant(tenant).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+    let took = usize::try_from(settled(None).await - before).unwrap();
     let counted = node.resident();
     (writer, counted, took)
 }
 
 /// A tenant of `rows` rows, each with words no other row has, flushed.
-async fn written(node: &Node, tenant: &str, rows: u128) -> Left {
-    let writer = logged(node, tenant, rows).await;
-    writer.flush().await.unwrap();
-    left(&writer)
-}
-
-/// What a node holds of a tenant it wrote for, weakly, to be told when it
-/// is gone.
-struct Left {
-    tenant: Weak<Tenant>,
-    rows: Weak<Partition>,
-}
-
-fn left(writer: &Arc<Tenant>) -> Left {
-    Left {
-        tenant: Arc::downgrade(writer),
-        rows: Arc::downgrade(writer.writer().partition()),
-    }
-}
-
-/// Wait until nothing holds what `left` names, and no node the store
-/// `blobs`. A node shut down and dropped may have tasks of its own still to
-/// end, and what they free while an open is measured comes off what it took.
-async fn gone(left: Left, blobs: &Arc<Watched>) {
-    let by = Instant::now() + Duration::from_secs(60);
-    loop {
-        let tenant = left.tenant.strong_count();
-        let rows = left.rows.strong_count();
-        let nodes = Arc::strong_count(blobs) - 1;
-        if (tenant, rows, nodes) == (0, 0, 0) {
-            return;
-        }
-        assert!(
-            Instant::now() < by,
-            "still held after a minute: the tenant by {tenant}, its rows by {rows}, the store by {nodes}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+async fn written(node: &Node, tenant: &str, rows: u128) {
+    logged(node, tenant, rows).await.flush().await.unwrap();
 }
 
 /// As [`written`], the rows left in the logs, and the writer given back.
@@ -289,21 +300,18 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
             Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
         let blobs = Watched::new();
         let first = node(&coordinator, &blobs, None);
-        let left = written(&first, TENANTS[0], 20_000).await;
+        written(&first, TENANTS[0], 20_000).await;
         first.shutdown().await;
         drop(first);
-        gone(left, &blobs).await;
 
         let opening = node(&coordinator, &blobs, None);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let before = HELD.load(Ordering::Relaxed);
+        let before = settled(Some(LEFT_OF_20_000_ROWS)).await;
         let tenant = opening
             .tenant(&TenantId::new(TENANTS[0]).unwrap())
             .await
             .unwrap();
         drop(tenant);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+        let took = usize::try_from(settled(None).await - before).unwrap();
         opening.sweep_now().await;
         let counted = opening.census().holding.resident;
         assert!(
@@ -397,26 +405,23 @@ fn what_a_replay_took_is_counted() {
 
         let reading = node(&coordinator, &blobs, None);
         let tenant = TenantId::new(TENANTS[0]).unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let before = HELD.load(Ordering::Relaxed);
+        let before = settled(None).await;
         drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+        let took = usize::try_from(settled(None).await - before).unwrap();
         let counted = reading.resident();
         assert!(
             counted.abs_diff(took) < 500_000,
             "the node counts {counted} bytes of a copy whose replay took {took}"
         );
-        let left = left(&writer);
         drop(writer);
         first.shutdown().await;
         drop(first);
         reading.shutdown().await;
         drop(reading);
-        gone(left, &blobs).await;
 
         let writing = node(&coordinator, &blobs, None);
-        let (writer, counted, took) = measured_open(&writing, &tenant).await;
+        let (writer, counted, took) =
+            measured_open(&writing, &tenant, Some(LEFT_OF_7_000_ROWS)).await;
         assert!(
             counted.abs_diff(took) < 500_000,
             "the node counts {counted} bytes of a writer whose replay took {took}"
@@ -933,14 +938,14 @@ fn what_the_segments_took_stays_past_a_flush() {
             Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
         let blobs = Watched::new();
         let first = node(&coordinator, &blobs, None);
-        let left = written(&first, TENANTS[0], 20_000).await;
+        written(&first, TENANTS[0], 20_000).await;
         first.shutdown().await;
         drop(first);
-        gone(left, &blobs).await;
 
         let writing = node(&coordinator, &blobs, None);
         let tenant = TenantId::new(TENANTS[0]).unwrap();
-        let (writer, counted, took) = measured_open(&writing, &tenant).await;
+        let (writer, counted, took) =
+            measured_open(&writing, &tenant, Some(LEFT_OF_20_000_ROWS)).await;
         assert!(
             counted.abs_diff(took) < 500_000,
             "the node counts {counted} bytes of a tenant whose open took {took}"
@@ -971,14 +976,13 @@ fn what_an_open_took_past_a_checkpoint_is_counted() {
         for from in (2_000..7_000).step_by(500) {
             writer.write(rows(from, 500)).await.unwrap();
         }
-        let left = left(&writer);
         drop(writer);
         first.shutdown().await;
         drop(first);
-        gone(left, &blobs).await;
 
         let writing = node(&coordinator, &blobs, None);
-        let (writer, counted, took) = measured_open(&writing, &tenant).await;
+        let (writer, counted, took) =
+            measured_open(&writing, &tenant, Some(LEFT_OF_7_000_ROWS)).await;
         let unflushed = writer.writer().partition().read(|s| s.unflushed());
         assert_eq!(unflushed, 5_000, "the rows were replayed");
         assert!(
@@ -997,16 +1001,14 @@ fn a_load_not_yet_published_is_still_counted() {
             Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
         let blobs = Watched::new();
         let first = node(&coordinator, &blobs, None);
-        let left = written(&first, TENANTS[0], 5_000).await;
+        written(&first, TENANTS[0], 5_000).await;
         first.shutdown().await;
         drop(first);
-        gone(left, &blobs).await;
         let tenant = TenantId::new(TENANTS[0]).unwrap();
 
         let node = node(&coordinator, &blobs, Some(1));
         let hold = node.holding_publishing();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let before = HELD.load(Ordering::Relaxed);
+        let before = settled(Some(LEFT_OF_7_000_ROWS)).await;
         let opening = tokio::spawn({
             let node = node.clone();
             async move { drop(node.tenant(&tenant).await.unwrap()) }
@@ -1019,8 +1021,7 @@ fn a_load_not_yet_published_is_still_counted() {
         tokio::time::timeout(Duration::from_secs(30), reached)
             .await
             .expect("the load never ended");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let took = u64::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+        let took = u64::try_from(settled(None).await - before).unwrap();
         node.sweep_now().await;
         assert_eq!(node.resident(), 0, "not yet published");
         let over = node.over_budget();
@@ -1136,11 +1137,9 @@ fn a_copy_catching_up_keeps_the_share_of_what_it_holds() {
         let writer = first.tenant(&tenant).await.unwrap();
 
         let reading = node(&coordinator, &blobs, None);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let before = HELD.load(Ordering::Relaxed);
+        let before = settled(None).await;
         drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+        let took = usize::try_from(settled(None).await - before).unwrap();
         let opened = reading.resident();
         assert!(
             opened.abs_diff(took) < 500_000,
@@ -1169,14 +1168,14 @@ fn a_restore_keeps_the_share_of_what_it_reuses() {
             Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
         let blobs = Watched::new();
         let first = node(&coordinator, &blobs, None);
-        let left = written(&first, TENANTS[0], 20_000).await;
+        written(&first, TENANTS[0], 20_000).await;
         first.shutdown().await;
         drop(first);
-        gone(left, &blobs).await;
 
         let restoring = node(&coordinator, &blobs, None);
         let tenant = TenantId::new(TENANTS[0]).unwrap();
-        let (writer, counted, took) = measured_open(&restoring, &tenant).await;
+        let (writer, counted, took) =
+            measured_open(&restoring, &tenant, Some(LEFT_OF_20_000_ROWS)).await;
         assert!(
             counted.abs_diff(took) < 500_000,
             "the node counts {counted} bytes of a tenant whose open took {took}"
