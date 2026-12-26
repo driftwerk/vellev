@@ -331,8 +331,10 @@ async fn hear(
 }
 
 /// A log fetched ahead: its key, what the walk back kept of it, and if that
-/// is nothing what it is stored as.
-type Fetched = Result<(String, Option<LogSegment>, Option<Bytes>)>;
+/// is nothing what it is stored as. The partition it was fetched through is
+/// last, so that one nobody takes lets the log go before the partition, and
+/// with it what a state is freed with (DW-1214): a tuple drops in order.
+type Fetched = Result<(String, Option<LogSegment>, Option<Bytes>, Arc<Partition>)>;
 
 /// What a walk back from the head left to apply to an empty partition, a run
 /// of logs at a time (DW-1052, DW-1214): see [`Partition::parts`].
@@ -397,14 +399,14 @@ impl InParts {
                         Some(_) => None,
                         None => Some(from.fetch(&key).await?),
                     };
-                    Ok::<_, StorageError>((key, held, bytes))
+                    Ok::<_, StorageError>((key, held, bytes, from))
                 }));
             }
             let Some(next) = self.fetching.next().await else {
                 return Ok(false);
             };
             self.queued -= self.costs.pop_front().unwrap_or(0);
-            let (key, held, stored) = next??;
+            let (key, held, stored, _) = next??;
             // One the walk kept counts what it is stored as too.
             let length = match &stored {
                 Some(bytes) => bytes.len(),
@@ -1078,10 +1080,11 @@ impl Partition {
     }
 
     /// As [`Self::advance_reusing`] for the first load of an empty
-    /// partition: the walk back keeps about `part_bytes` of the newest logs,
-    /// decoded; past that, about a quarter of `part_bytes` of stored logs is
-    /// held ahead of the one applied. No log is kept once applied
-    /// (DW-1214).
+    /// partition: the walk back keeps at most about `part_bytes` of logs,
+    /// decoded; a backlog larger than that may be read twice in full, the
+    /// second time from the disk cache where it has room. Of the logs not
+    /// kept, about a quarter of `part_bytes`, as stored, is held ahead of the
+    /// one applied. No log is kept once applied (DW-1214).
     async fn load_in_parts(
         self: &Arc<Self>,
         committed: &Committed,
@@ -2179,12 +2182,14 @@ impl Follower {
     }
 
     /// A copy's first load (DW-1214). With `part_bytes`, the walk back keeps
-    /// about that of the newest logs, decoded, those past it are read no
-    /// further ahead than a quarter of it, and no log is kept once applied,
-    /// so that a long backlog is not in memory twice over; with none, as
-    /// [`Self::open_through`]. `gone` is kept from before anything is read
-    /// (see [`Partition::closing_once_freed`]), so that what a load that
-    /// fails part way holds is waited for too.
+    /// at most about that of logs, decoded; a backlog larger than that may be
+    /// read twice in full, the second time from the disk cache where it has
+    /// room. Those not kept are read no further ahead than a quarter of
+    /// `part_bytes`, and no log is kept once applied, so that a long backlog
+    /// is not in memory twice over; with none, as [`Self::open_through`].
+    /// `gone` is kept from before anything is read (see
+    /// [`Partition::closing_once_freed`]), so that what a load that fails
+    /// part way holds is waited for too.
     pub async fn open_closing(
         key: PartitionKey,
         blobs: Arc<dyn Blobs>,
@@ -8083,6 +8088,42 @@ mod tests {
         })
         .await
         .expect("never freed");
+    }
+
+    /// Says as it is dropped whether the tracker was still held.
+    struct Looks(
+        tokio::sync::watch::Receiver<()>,
+        std::sync::mpsc::Sender<bool>,
+    );
+
+    impl Drop for Looks {
+        fn drop(&mut self) {
+            let _ = self.1.send(self.0.has_changed().is_ok());
+        }
+    }
+
+    /// DW-1214. What held work made is dropped before the tracker is let go,
+    /// also where nobody waits for it any more.
+    #[tokio::test]
+    async fn what_held_work_made_is_dropped_before_the_tracker() {
+        let whole = Arc::new(tokio::sync::watch::Sender::new(()));
+        let looks = whole.subscribe();
+        let mut gone = whole.subscribe();
+        let (begin, begun) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (saw, seen) = std::sync::mpsc::channel();
+        let waiting = tokio::spawn(blocking_held(Some(whole), move || {
+            let _ = begin.send(());
+            let _ = released.recv();
+            Looks(looks, saw)
+        }));
+        begun.await.expect("the work began");
+        waiting.abort();
+        assert!(waiting.await.is_err_and(|ended| ended.is_cancelled()));
+        release.send(()).unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(30), gone.changed());
+        assert!(closed.await.expect("never freed").is_err());
+        assert_eq!(seen.try_recv(), Ok(true), "the tracker went first");
     }
 
     /// Notes who holds `gone` as a log is read.

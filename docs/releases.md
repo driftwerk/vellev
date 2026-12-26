@@ -96,10 +96,13 @@ a text search can, may be counted twice in
 
 On a node with a bound on unflushed rows a read copy now loads in parts,
 keeping no log it has applied, so that a long backlog is not held twice as
-it loads. The first pass over a backlog keeps about a quarter of the bound;
-the part of a backlog past that is read from the object store twice. A
-writer also waits for what a failed load of a copy still holds, however
-small: the exemption for a small copy does not apply to it.
+it loads. The first pass over a backlog keeps at most about a quarter of the
+bound; a backlog larger than that may be read twice in full, the second time
+from the disk cache where it has room. A writer also waits for what a failed
+load of a copy still holds, however small: the exemption for a small copy
+does not apply to it. A read or write of the disk cache still under way as
+the load fails is not waited for, and can hold that file's bytes until the
+disk answers.
 
 Reads of a tenant that are waiting on the load of its read copy, when that
 load fails in storage, now all get its error, where before the next in line
