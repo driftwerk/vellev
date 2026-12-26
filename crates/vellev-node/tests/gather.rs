@@ -420,8 +420,9 @@ fn nothing_waits_on_a_search_on(workers: usize) {
             runtime.spawn(async move {
                 let searched = tenant("searched");
                 let reader = node.reader(&searched, Freshness::Eventual);
-                let unflushed = reader.await.unwrap().read(State::unflushed);
-                (unflushed, Instant::now())
+                let reader = reader.await.unwrap();
+                let unflushed = reader.read(State::unflushed);
+                (reader.follows(), unflushed, Instant::now())
             })
         })
         .collect();
@@ -454,9 +455,11 @@ fn nothing_waits_on_a_search_on(workers: usize) {
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(30), async {
             for read in reading {
-                let (unflushed, at) = read.await.unwrap();
+                let (follows, unflushed, at) = read.await.unwrap();
+                // Once the lease has run out, as on a machine that stalled,
+                // a read is of a copy, whose lock the search does not hold.
                 assert!(
-                    at >= searched_until,
+                    follows || at >= searched_until,
                     "a read that came while the commit waited finished before the search"
                 );
                 // NOTES: a read that got past the waiting commit, as the
@@ -473,6 +476,13 @@ fn nothing_waits_on_a_search_on(workers: usize) {
             for write in writing {
                 write.await.unwrap();
             }
+            // The writes came after the commit, so the rows it took are out
+            // of memory by now.
+            let unflushed = searched.read(State::unflushed);
+            assert!(
+                unflushed <= WRITES as usize,
+                "{unflushed} rows are unflushed after the commit"
+            );
         })
         .await
         .unwrap();
