@@ -5157,7 +5157,8 @@ mod tests {
         let mut rows: Vec<Op> = (1..200).map(|n| upsert(0, n, n as i64)).collect();
         let mut large = upsert(0, 0, 0);
         if let Op::Upsert { object, .. } = &mut large {
-            let text = Value::Text("x".repeat(100_000));
+            // Far past the small rows, each of which counts a map's node.
+            let text = Value::Text("x".repeat(1_000_000));
             object.properties.insert("k".into(), text);
         }
         rows.push(large);
