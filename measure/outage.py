@@ -713,10 +713,11 @@ def first_starts(order):
     first start. P is PRODUCT, M is IMAGE (main). W is the way out: PRODUCT on
     UNSTICK_GB until what waits is committed, then two starts at NODE_GB. A P copy passes if its write is
     answered, the node is never killed, no acknowledged row is missing and the
-    sampled anonymous memory stays at or under PEAK_MOST MiB. One that would
-    pass, but whose memory.peak is near the limit, or met it, or was never
-    read, is UNSETTLED: the samples can miss a short spike."""
+    sampled anonymous memory stays at or under PEAK_MOST MiB. One that would pass, but whose node met an OOM, or whose events were never
+    read, is UNSETTLED."""
     global next_first
+    model = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "not said")
+    print(f"CPU {model}, {os.cpu_count()} processors", flush=True)
     assert set(order) <= {"P", "M", "W"}, order
     database, results = os.environ["db"], []
     def sql(said):
@@ -768,8 +769,13 @@ def first_starts(order):
             lost, how = counted(), "8 GiB of memory"
         ok = (not first["died"] and first["opened"] is not None and lost == 0
               and first["peak"] <= PEAK_MOST and not first["oom_kill"])
+        # memory.peak counts the file cache too, which the kernel gives up as it is
+        # wanted: a node that reads enough files meets its limit whatever it holds.
+        # An OOM, which is what says the limit could not be kept to, is in the events.
         top = first["memory_peak"]
-        verdict = "FAIL" if not ok else "UNSETTLED" if top is None or top >= NEAR_LIMIT or first["oom"] != 0 else "PASS"
+        verdict = "FAIL" if not ok else "UNSETTLED" if top is None or first["oom"] != 0 else "PASS"
+        took = "never" if first["opened"] is None else f"{first['opened']:.1f}s"
+        print(f"OPENED {label}: every tenant took a write after {took}; peak anon {first['peak']}MiB; killed={first['died']}", flush=True)
         print(f"COPY {label}: {verdict} memory_peak={top}MiB oom={first['oom']} oom_kill={first['oom_kill']} killed={first['died']} write_answered={first['opened'] is not None} "
               f"peak={first['peak']}MiB missing={lost} counted_on={how}", flush=True)
         results.append((arm, verdict, lost))

@@ -1,9 +1,9 @@
 # DW-1052 scratch. DO NOT MERGE.
-# Restarts on a backlog main left: main (34b2d945) against #347 at 08d1d140.
-name: DW-1052 restarts at 08d1d140
+# The three-tenant case again, on its own: main (34b2d945) against #347 at 08d1d140, in mixed order.
+name: DW-1052 three tenants again
 on:
   push:
-    branches: [dw1052-restart-08d1]
+    branches: [dw1052-threetenants]
 permissions:
   contents: read
   actions: read
@@ -45,9 +45,7 @@ jobs:
           # Each job builds its own data set from its seed. To confirm a size:
           # three jobs of one case, seeds 1, 2 and 3, first: "PPPPPPPPPP".
           # main's copies go first. What waits is measured and printed, not named here.
-          - {case: "one write over the cap", seed: 1, published: "", rows: "29646", tail: "", writes: "1", expect: "", senders: "1", first: "MMMPPPW"}
-          - {case: "three tenants", seed: 1, published: "", rows: "", tail: "1", writes: "48", expect: "", senders: "3", first: "MMMPPPPPPPPPPW", queued: "1"}
-          - {case: "large backlog", seed: 1, published: "", rows: "", tail: "", writes: "6", expect: "", senders: "1", first: "MMMPPPW"}
+          - {case: "three tenants", seed: 1, published: "", rows: "", tail: "1", writes: "48", expect: "", senders: "3", first: "MPPMPMMPPMMP", queued: "1"}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -104,15 +102,3 @@ jobs:
         with:
           name: stage1-log-${{ strategy.job-index }}-2g-15-made-${{ matrix.seed }}
           path: measure/*.node.log
-  confirm:
-    needs: long
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: stage1-[0-9]*
-          path: got
-      - run: python3 -I measure/confirm.py got | tee -a "$GITHUB_STEP_SUMMARY"
