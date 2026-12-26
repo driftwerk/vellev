@@ -858,13 +858,20 @@ async fn a_strong_read_past_the_committed_position_asks_the_coordinator_once() {
         counting.holder_calls(),
         counting.held_calls(),
     );
-    // The writer is refused, and the read goes on to a copy: that path makes
-    // two reads of its own, of the committed state, one to open the copy
-    // (`Inner::following`) and one to catch it up (`Inner::caught_up`).
-    // The writer's own read is the one committed_held, and no holder call.
+    let (committed, holder, held) = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+    // What DW-1190 promises of the writer's path: its one read of the
+    // committed state and the holder together, and no read of the holder
+    // beside it.
+    assert_eq!(held, 1, "committed_held calls made by the read");
+    assert_eq!(holder, 0, "holder calls made by the read");
+    // The writer is refused (another node holds the lease), and the read goes
+    // on to a copy, which reads the committed state twice for itself: once to
+    // open the copy (`Inner::following`) and once to catch it up
+    // (`Inner::caught_up`). A copy's poller reads it too, every `follow_every`
+    // (a second by default), which could add one by chance: it is set to an
+    // hour above, so that the count is the read's own.
     assert_eq!(
-        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
-        (2, 0, 1),
-        "(committed, holder, committed_held) calls made by the read"
+        committed, 2,
+        "committed calls made by the read: opening the copy and catching it up"
     );
 }
