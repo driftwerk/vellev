@@ -1629,9 +1629,11 @@ impl Tenant {
         let figures = self.figures();
         figures.unflushed < self.work.flush_rows
             && !figures.merge_due
-            && settling.maintained.load(Ordering::SeqCst) >= settling.flushed.load(Ordering::SeqCst)
-            // Looked at again: one may have begun while the figures were read.
+            // Looked at again, as one may have begun while the figures were
+            // read, and before the counts, so that one that has ended since
+            // is seen there.
             && !under_way()
+            && settling.maintained.load(Ordering::SeqCst) >= settling.flushed.load(Ordering::SeqCst)
     }
 
     /// What the tenant comes to, as it was last changed: read without the
