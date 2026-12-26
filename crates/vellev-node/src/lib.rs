@@ -1630,8 +1630,12 @@ impl Tenant {
         figures.unflushed < self.work.flush_rows
             && !figures.merge_due
             // Looked at again, as one may have begun while the figures were
-            // read, and before the counts, so that one that has ended since
-            // is seen there.
+            // read, and before the counts, so that a flush the node counts
+            // that has ended since is seen there. One asked for, or a merge,
+            // adds to no count: if nearly the whole of one falls between
+            // these reads and leaves a merge due, this reading can say
+            // settled wrongly, and the next, reading it in the figures, is
+            // right.
             && !under_way()
             && settling.maintained.load(Ordering::SeqCst) >= settling.flushed.load(Ordering::SeqCst)
     }

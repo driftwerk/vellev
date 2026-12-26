@@ -3166,6 +3166,11 @@ async fn a_merge_under_way_that_the_figures_do_not_say_reads_as_unsettled() {
     let held = most_deleted_since_its_flush(&node).await;
     let builds = node.merge_builds().clone();
     builds.hold(Some(Holding::UntilLetGo));
+    assert_eq!(
+        node.unsettled(),
+        0,
+        "the figures already say a merge is due"
+    );
     // Asked of the writer, which does not look again for the figures first.
     let writer = held.writer().clone();
     let merge = tokio::spawn(async move { writer.merge().await });
