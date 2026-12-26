@@ -5,8 +5,8 @@ mod common;
 
 use common::*;
 use std::sync::atomic::AtomicU64;
-use vellev_storage::coordinator::LogPosition;
-use vellev_storage::Batch;
+use vellev_storage::coordinator::{Committed, LogPosition};
+use vellev_storage::{Batch, Follower};
 
 /// Every live object of `notes` and its `n`.
 fn seen(state: &State) -> Vec<(ObjectId, i64)> {
@@ -454,6 +454,76 @@ async fn a_replay_in_lots_builds_reads_and_commits_exactly_as_before() {
     assert_eq!(manifest.segments.len(), LOGS + 1);
     assert_eq!(manifest.replay, Vec::<String>::new());
     assert_eq!(manifest.position.0, before.0 + 1, "one commit");
+}
+
+/// What a copy of `cluster` holds, loaded in parts of `part`, or whole.
+async fn copy_held(
+    cluster: &Cluster,
+    committed: &Committed,
+    part: Option<usize>,
+) -> (Vec<(ObjectId, i64)>, usize, usize, LogPosition) {
+    let gone = Arc::new(tokio::sync::watch::Sender::new(()));
+    let (key, blobs) = (cluster.key.clone(), cluster.blobs.clone());
+    let coordinator = cluster.coordinator.clone();
+    let copy = Follower::open_closing(key, blobs, coordinator, committed, part, &gone)
+        .await
+        .unwrap();
+    let copy = copy.partition();
+    (
+        copy.read(seen),
+        copy.read(State::unflushed),
+        copy.read(State::unflushed_bytes),
+        copy.read(State::position),
+    )
+}
+
+/// That parts of a byte, where every log is read again, and parts that hold
+/// every log both come to what a whole load does.
+async fn loaded_alike(cluster: &Cluster) {
+    let committed = cluster.committed().await;
+    let whole = copy_held(cluster, &committed, None).await;
+    for part in [1, 1 << 30] {
+        let parts = copy_held(cluster, &committed, Some(part)).await;
+        assert_eq!(parts, whole, "parts of {part}");
+    }
+}
+
+/// DW-1214. A copy loaded in parts over a checkpoint, with logs of the
+/// checkpoint's own to replay, holds what one loaded whole holds: with
+/// nothing committed after it, and with later logs that change its rows.
+#[tokio::test]
+async fn a_copy_loaded_in_parts_over_a_checkpoint_holds_what_a_whole_load_does() {
+    let mut cluster = Cluster::new().await;
+    let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
+    let writer = Arc::new(cluster.writer().await);
+    writer.commit(vec![create("notes")]).await.unwrap();
+    writer.commit(vec![upsert("notes", 60, 1)]).await.unwrap();
+    paused.armed.store(true, Ordering::SeqCst);
+    let flushing = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.flush().await }
+    });
+    assert_eq!(stored.recv().await, Some("stored"));
+    paused.armed.store(false, Ordering::SeqCst);
+    for n in 1..=40 {
+        writer
+            .commit(vec![upsert("notes", n, i64::from(n))])
+            .await
+            .unwrap();
+    }
+    paused.release.notify_one();
+    flushing.await.unwrap().unwrap();
+    assert_eq!(manifest(&cluster).await.replay.len(), 40);
+    loaded_alike(&cluster).await;
+
+    for n in 1..=10 {
+        writer
+            .commit(vec![upsert("notes", n, i64::from(n) + 100)])
+            .await
+            .unwrap();
+        writer.commit(vec![delete("notes", n + 10)]).await.unwrap();
+    }
+    loaded_alike(&cluster).await;
 }
 
 /// The most log reads under way at once, each taking a while.
