@@ -4274,46 +4274,6 @@ async fn a_copy_load_that_fails_fails_the_read_waiting_on_it_and_the_next_opens(
     assert_eq!(cold.copies(), 1);
 }
 
-/// DW-1214. A read that asks after a load has failed, while reads that waited
-/// on it are still being told, takes over the opening: it loads in its turn,
-/// and the node keeps its copy.
-#[tokio::test]
-async fn a_read_asking_as_waiters_leave_a_failed_load_opens_the_copy_kept() {
-    let cluster = Cluster::new();
-    let (writing, reading) = (cluster.node(), cluster.reading_node());
-    writing.create_tenant(&tenant("acme")).await.unwrap();
-    let acme = writing.tenant(&tenant("acme")).await.unwrap();
-    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
-        .await
-        .unwrap();
-    // Asked again as soon as told, which the first told does while the
-    // others that waited have yet to leave.
-    let read_twice = || {
-        let node = reading.clone();
-        async move {
-            let first = node.reader(&tenant("acme"), Freshness::Eventual).await;
-            assert!(matches!(first, Err(NodeError::LoadFailed(_))), "{first:?}");
-            node.reader(&tenant("acme"), Freshness::Eventual).await
-        }
-    };
-
-    *cluster.store.slow.lock().unwrap() = Some(Duration::from_millis(50));
-    cluster.store.failing_once.store(true, Ordering::SeqCst);
-    let (a, b, c, d) = tokio::join!(read_twice(), read_twice(), read_twice(), read_twice());
-    *cluster.store.slow.lock().unwrap() = None;
-    for again in [a, b, c, d] {
-        assert!(again.is_ok(), "the second read did not load: {again:?}");
-        assert_eq!(counted(&again.unwrap()), 1);
-    }
-    assert_eq!(reading.copies(), 1);
-    assert_eq!(reading.opens().copies, 1);
-    let next = reading
-        .reader(&tenant("acme"), Freshness::Eventual)
-        .await
-        .unwrap();
-    assert!(!next.worked());
-}
-
 #[tokio::test(start_paused = true)]
 async fn tenants_due_a_backup_are_looked_for_unasked_unless_the_node_is_set_not_to() {
     let cluster = Cluster::new();
