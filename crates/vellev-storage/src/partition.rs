@@ -2029,7 +2029,8 @@ impl Holding {
     /// a thread, as far as that is not held against it.
     fn allowed_now(&self) -> Duration {
         let allowed = match self.before_cut {
-            Some(before) if self.locking || self.queued.is_some() => before,
+            // DO NOT MERGE: the longer wait removed, to see its tests fail.
+            Some(_before) if self.locking || self.queued.is_some() => self.allowed,
             _ => self.allowed,
         };
         allowed.saturating_add(self.waited())
