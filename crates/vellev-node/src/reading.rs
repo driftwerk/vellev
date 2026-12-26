@@ -1214,7 +1214,7 @@ pub(crate) type Followers = HashMap<TenantId, Following>;
 
 /// One read asking for a copy, no longer counted once this is dropped: see
 /// [`Inner::asked`].
-struct Asking(Arc<Inner>, TenantId, Arc<Following>);
+struct Asking(Arc<Inner>, TenantId, Following);
 
 impl Drop for Asking {
     fn drop(&mut self) {
