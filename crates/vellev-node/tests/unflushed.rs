@@ -1542,6 +1542,59 @@ async fn dead_rows_that_can_never_be_merged_away_refuse_for_good() {
     assert_eq!(node.flushing().never_fit, 1);
 }
 
+/// An insert of a row there is, too large for the room there is, is told that
+/// the row is there, and counted as no refusal for want of capacity.
+#[tokio::test]
+async fn a_write_that_cannot_be_made_is_not_counted_as_over_capacity() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    brimmed(&full, 0, note).await;
+    let before = node.flushing().over_capacity;
+    let long = serde_json::json!({ "title": "x".repeat(64 * 1024) });
+    let inserted = Mutation::Insert {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(0)),
+        properties: long.as_object().unwrap().clone(),
+        vector: Some(vec![1.0; 256]),
+    };
+
+    let refused = full.write(vec![inserted]).await;
+
+    assert!(matches!(refused, Err(NodeError::Storage(_))), "{refused:?}");
+    assert_eq!(node.flushing().over_capacity, before);
+}
+
+/// As above where dead rows that will never be merged away keep the write
+/// out: it is not counted among those refused for good.
+#[tokio::test]
+async fn a_write_that_cannot_be_made_is_not_counted_as_never_fitting() {
+    let node = node_with(|settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+        settings.merge_build_bytes = Some(1);
+    });
+    let tenant = tenant(&node, "stuck").await;
+    for from in (0..120).step_by(10) {
+        written(&tenant, from..from + 10).await;
+    }
+    tenant.flush().await.unwrap();
+    let deletes = (0..110).map(gone).collect::<Vec<_>>();
+    tenant.write(deletes).await.unwrap();
+    tenant.flush().await.unwrap();
+    let long = serde_json::json!({ "title": "x".repeat(64 * 1024) });
+    // A row that is still there.
+    let inserted = Mutation::Insert {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(115)),
+        properties: long.as_object().unwrap().clone(),
+        vector: Some(vec![1.0; 256]),
+    };
+
+    let refused = tenant.write(vec![inserted]).await;
+
+    assert!(matches!(refused, Err(NodeError::Storage(_))), "{refused:?}");
+    assert_eq!(node.flushing().never_fit, 0);
+}
+
 /// A node opening a tenant with more unflushed than it may hold builds
 /// segments as it replays, and ends with little of it unflushed.
 #[tokio::test]

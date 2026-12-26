@@ -1622,6 +1622,8 @@ impl Tenant {
                 .request
                 .is_some_and(|request| self.read(|state| state.answered(request)))
         };
+        // Nor is one that cannot be made, which is told why instead.
+        let counted = || !answered() && self.work.writer.cannot_be_made(&batch.mutations).is_none();
         let alone = match refusal {
             Refusal::Unflushed => {
                 self.unflushed.ask_flush(&self.work);
@@ -1640,7 +1642,7 @@ impl Tenant {
                 };
             }
             Refusal::Refused(refused) => {
-                if matches!(refused, NodeError::OverCapacity { .. }) && !answered() {
+                if matches!(refused, NodeError::OverCapacity { .. }) && counted() {
                     self.unflushed.over_capacity.fetch_add(1, Ordering::Relaxed);
                 }
                 return refused;
@@ -1657,7 +1659,7 @@ impl Tenant {
         if alone && self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
             // What the tenant holds, this write and those under way left out.
             let held = self.work.writer.partition().figures().resident;
-            if !answered() {
+            if counted() {
                 self.unflushed.never_fits(&self.work, held, capacity);
             }
             return NodeError::OverCapacity {
