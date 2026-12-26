@@ -691,7 +691,9 @@ A step that failed part way is finished by asking over the API again with
 the same `x-vellev-request`, **within a day**: after that the id is forgotten
 and asking starts a new step. The command draws a new request id each time,
 so running it again does not finish the first step: it starts another,
-which may commit another restore.
+which may commit another restore. The same id starts another step too where
+the run has stalled since, or where something has come past the first one's
+commit; where the run is sound it is answered with where the run is based.
 
 #### If the step is refused
 
@@ -700,7 +702,14 @@ These refusals pass:
 - the node asked does not ship, or a node of an older release is registered:
   finish the deploy (see `paused` above) and ask again;
 - commit rows were trimmed while they were read: ask once more;
-- the run is not stalled: there is nothing to do.
+- the run was not based at the position named: ask again;
+- no run of shipping has begun: it begins when a node holds the tenant and
+  flushes it (see `bootstrapping` above);
+- the request id was used for another restore: ask under a new one;
+- the backup store does not answer: ask again once it does;
+- the run is not stalled: just after a database restore the stall may not
+  have been noticed yet, so look at `backups status` again after the
+  tenant's next writes. Otherwise there is nothing to do.
 
 **The rest are permanent:** asking again is answered the same.
 
@@ -708,8 +717,7 @@ These refusals pass:
   `names no head of it` one among them;
 - the link and the commit at a fork name one head (damage), or the run
   stalled at or below a position it says is shipped;
-- no link is shipped, or the link at what is shipped is missing or cannot be
-  read;
+- no link is shipped, or the link at what is shipped is missing or damaged;
 - the commit rows needed are trimmed and what was shipped does not settle it:
   nothing is said to be shipped, the commit after it is a checkpoint, or that
   commit's row or log is missing;

@@ -353,40 +353,47 @@ impl Inner {
             });
         }
         let made = breaks::read(&store, &timeline).await?;
-        // A step already finished is answered as it was.
+        // Asked again with the run sound and at or past the commit this
+        // request made: answered with where the run is based now, and the
+        // break there, which may be a later step's. A stalled run is for a
+        // new step, whatever was made before.
         if let Some(done) = &recorded {
-            let mut finished = made.iter().filter(|found| found.before == done.position);
-            // Based there, or past it with nothing wrong since: a run past
-            // it and stalled is for a new step.
-            if let Some(found) = finished.next().filter(|_| {
-                current.position == done.position
-                    || (current.position > done.position && shipping.stalled.is_none())
-            }) {
-                return Ok(Restarted {
-                    shared: found.after,
-                    base: found.before,
-                });
+            if shipping.stalled.is_none() && current.position >= done.position {
+                if let Some(found) = made.iter().find(|found| found.before == current.position) {
+                    return Ok(Restarted {
+                        shared: found.after,
+                        base: found.before,
+                    });
+                }
             }
         }
         let Some(why) = shipping.stalled else {
             return Err(refused("the run is not stalled".into()));
         };
-        // A step cut after its break was put is finished from the two, not
-        // from where the histories parted: that may no longer be told, rows
-        // forgotten since.
-        if let Some(done) = &recorded {
-            let step = made.iter().find(|found| found.before == done.position);
-            if let Some(step) = step.filter(|step| step.before > current.position) {
-                // Not based there, its checkpoint gone: a step made afresh.
-                if self
-                    .based_past(&shipper, incarnation, &store, &timeline, *step)
-                    .await?
-                {
-                    return Ok(Restarted {
-                        shared: step.after,
-                        base: step.before,
-                    });
-                }
+        // The commit this request made, where no run was based at it, is
+        // taken up again only while nothing has come past it: not the run's
+        // base, nor a link, nor another step's break. The database may since
+        // have been restored to an earlier time, and basing the run there
+        // would ship into what is there already.
+        let newest = shipper.newest_linked(incarnation).await?;
+        let cut = recorded.map(|done| done.position).filter(|at| {
+            *at > current.position
+                && newest.is_none_or(|newest| newest < *at)
+                && made.iter().all(|found| found.before <= *at)
+        });
+        // With its break put, it is finished from the two, not from where
+        // the histories parted: that may no longer be told, rows forgotten
+        // since.
+        if let Some(step) = cut.and_then(|at| made.iter().find(|found| found.before == at)) {
+            // Not based there, its checkpoint gone: a step made afresh.
+            if self
+                .based_past(&shipper, incarnation, &store, &timeline, *step)
+                .await?
+            {
+                return Ok(Restarted {
+                    shared: step.after,
+                    base: step.before,
+                });
             }
         }
         let Some(committed) = self.coordinator.committed(&key).await? else {
@@ -396,17 +403,11 @@ impl Inner {
             .parting(incarnation, committed.log_position, shipping.shipped, &why)
             .await?
             .map_err(refused)?;
-        // A commit this request made before, its break not put. Used only
-        // while it is still past every link and the run's base: the database
-        // may since have been restored, and the run started again, past it.
-        if let Some(done) = recorded.filter(|done| {
-            done.position > parting.newest
-                && done.position > current.position
-                && made.iter().all(|found| found.before != done.position)
-        }) {
+        // With its break not put, from where they parted.
+        if let Some(before) = cut.filter(|at| made.iter().all(|found| found.before != *at)) {
             let step = Break {
                 after: parting.shared,
-                before: done.position,
+                before,
             };
             // Not based there, its checkpoint gone: a step made afresh.
             if self

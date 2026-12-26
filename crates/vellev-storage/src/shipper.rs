@@ -813,6 +813,12 @@ impl Shipper {
         }
     }
 
+    /// The newest position a link of `incarnation`'s timeline is of.
+    pub async fn newest_linked(&self, incarnation: Incarnation) -> Result<Option<LogPosition>> {
+        let links = positions(&self.backup, &self.timeline(incarnation)).await?;
+        Ok(links.last().copied())
+    }
+
     /// The position of the head `why` says is missing from the primary
     /// store, if `why` is the stall of a run that met one
     /// ([`Stall::PrimaryMissing`], as the coordinator holds it as text).
