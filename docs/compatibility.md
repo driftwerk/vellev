@@ -659,9 +659,9 @@ as for format 2. A backup that leaves something out is written as a record
 of version 2, which a build from before this cannot use; it can only be
 there once no such build can run.
 
-A backup taken since the tenant first had such a collection, dropped or
-not, is restored only where format 3 is written: the checkpoint the restore
-writes lists it.
+A backup taken since the tenant first had a collection with
+`"backup": false`, dropped or not, is restored only where format 3 is
+written: the checkpoint the restore writes lists it.
 
 In a backup that leaves something out, an index file that could not be
 read is kept as an empty one of format 1, so that it does not itself stop
