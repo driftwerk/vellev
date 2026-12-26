@@ -4709,6 +4709,8 @@ impl Inner {
                 open.may_write(tenant)?;
                 let other = open.tenants.get(tenant).and_then(|other| other.get());
                 if let Some(writer) = other.filter(|writer| writer.held()) {
+                    // Its lease is for whoever listed it to give up.
+                    opening.given_up.store(true, Ordering::Relaxed);
                     return Ok(writer.clone());
                 }
             }
@@ -5610,6 +5612,29 @@ mod tests {
         assert_eq!(node.leases().released, 0);
         let now = node.0.opened().tenants.get(&id).cloned().unwrap();
         assert!(Arc::ptr_eq(&now, &listed));
+    }
+
+    /// A retry that took a writer the node lists does not give its lease up
+    /// once that writer has been let go and its lease released (DW-1058).
+    #[tokio::test]
+    async fn a_retry_that_took_a_listed_writer_releases_nothing_of_it() {
+        let (node, _, id) = a_node_with_acme().await;
+        let writer = node.0.opening(&id, false).await.unwrap();
+        let listed = Opening::default();
+        listed.set(writer.clone()).unwrap();
+        node.0.opened().tenants.insert(id.clone(), listed);
+        let borrowing = Opening::default();
+        borrowing.unlisted.store(true, Ordering::Relaxed);
+        let taken = node.0.trying(&id, &borrowing).await.unwrap();
+        assert!(Arc::ptr_eq(&taken, &writer));
+        node.0.opened().tenants.remove(&id);
+        writer.work.hold.lose(Lost::LetGo);
+        node.0.release(writer.work.writer.lease(), true).await;
+
+        let refused = node.0.list_writer(&id, &borrowing, taken).await;
+
+        assert!(refused.is_err(), "a writer let go was returned");
+        assert_eq!(node.leases().released, 1, "one lease counted twice");
     }
 }
 
