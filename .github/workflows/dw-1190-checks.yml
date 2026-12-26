@@ -46,7 +46,7 @@ jobs:
       - name: Storage
         run: |
           set -o pipefail
-          cargo test --locked -p vellev-storage --test coordinator --test held_reads \
+          cargo test --locked --no-fail-fast -p vellev-storage --test coordinator --test held_reads \
             -- --nocapture | tee storage.log
           ! grep -q 'is not set; skipping' storage.log
           grep -q '^test postgres::the_committed_state_and_its_holder_are_read_in_one_call ... ok' storage.log
@@ -55,7 +55,7 @@ jobs:
       - name: Node
         run: |
           set -o pipefail
-          cargo test --locked -p vellev-node --test strong_read --test mark \
+          cargo test --locked --no-fail-fast -p vellev-node --test strong_read --test mark \
             -- --nocapture | tee node.log
           ! grep -q 'is not set; skipping' node.log
           grep -q '^test a_strong_read_on_the_writer_asks_the_coordinator_once ... ok' node.log
