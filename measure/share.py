@@ -1,7 +1,10 @@
-"""DW-1214 scratch: kill a 2 GiB node holding one tenant at its share, with rows
-waiting to be saved, start it again, and send a read and then a write.
+"""DW-1214 scratch: kill a 2 GiB node holding one tenant, with rows waiting to
+be saved, start it again, and send a read and then a write.
 
-share.py JOB    (images tagged vellev:merge, #348 with #366, and vellev:base, #348)
+share.py CASE JOB    (images tagged vellev:merge, #348 with #366, and vellev:base, #348)
+
+CASE full: the tenant at its share, about 50 MiB of it waiting.
+CASE backlog: little or nothing saved, and as much waiting as the node lets in.
 
 The state is made once per job by vellev:base and every start is from a copy of
 it, so both images start from the same kill: a job is one kill, however many
@@ -9,7 +12,8 @@ starts it makes of it. Only starts of vellev:merge can fail the job on what they
 do; those of vellev:base are information. A state that is not made is no result,
 and fails the job.
 """
-import json, random, re, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
+import concurrent.futures, http.client, json, random, re, subprocess, sys, threading, time, urllib.error
+import urllib.request, uuid
 
 BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
 PAIRS = 3
@@ -31,8 +35,22 @@ TAIL_WRITES, TAIL_ROWS = 12, 500
 STEP_MIB, CEILING_MIB, EARLY_FLUSH_MIB, LEAST_WAITING_MIB = 5, 115, 128, 40
 ASKED_ROWS = 10
 ANSWERED_WITHIN = 240
+# The backlog case. The node refuses a write once what it holds unflushed has
+# reached an eighth of its memory, 256 MiB (unflushed.rs:643, memory.rs:66),
+# and weighs what is held before the write, not with it: so the most that waits
+# is just under 256 MiB and then one write, itself at most a sixteenth, 128 MiB
+# (memory.rs:69, lib.rs:1780): under 384 MiB. A node flushes early past 128 MiB,
+# so flushes are made to hang: the filesystem under the tenant's segment folder
+# is frozen. The log is written beside it and goes on.
+BACKLOG_STEP_ROWS, BACKLOG_STEP_UNDER_MIB, BOUND_MIB = 1000, 247, 256
+BACKLOG_LAST_ROWS = 14_500  # weighed at about 120 MiB of the 128
+# Less than this waiting at the kill is no state: a backlog that drained.
+LEAST_BACKLOG_MIB = 340
+FROZEN = "/mnt/dw1214-segment.img"
 
-JOB = int(sys.argv[1])
+CASE, JOB = sys.argv[1], int(sys.argv[2])
+assert CASE in ("full", "backlog")
+NODE_MIB = 2048
 rng = random.Random(JOB)
 WORDS = [f"w{i}" for i in range(20000)]
 
@@ -205,7 +223,7 @@ def held_now():
 
 
 def not_made(why):
-    print(f"STATE NOT MADE (job {JOB}), NO RESULT: {why} [{held_now()}]", flush=True)
+    print(f"STATE NOT MADE (case {CASE}, job {JOB}), NO RESULT: {why} [{held_now()}]", flush=True)
     print(sh("docker", "logs", "--tail", "60", "node", check=False), flush=True)
     sys.exit(1)
 
@@ -265,13 +283,15 @@ def change_tail():
     return changed
 
 
-def fill():
-    """The saved state: the rows acknowledged, those changed last, and what was
-    waiting to be saved at the kill."""
+def volumes():
     for volume in ("data", "snap", "models"):
         sh("docker", "volume", "create", volume)
     sh("docker", "run", "--rm", "-u", "0", "-v", "data:/data", "-v", "models:/models",
        "--entrypoint", "chown", "vellev:base", "10001:10001", "/data", "/models")
+
+
+def begin():
+    """A filling node of 2 GiB with one tenant and its collection."""
     sql("create database base")
     create("vellev:base", 2, "base")
     sampler = start()
@@ -282,6 +302,23 @@ def fill():
               "embedding": {"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536,
                             "properties": ["body"]}}
     assert call("PUT", "/v1/tenants/t0/collections/docs", json.dumps(schema).encode())[0] < 300
+    return sampler
+
+
+def save():
+    """Keep what the killed node left, for every start to begin from."""
+    inside("cp -a /data/. /snap/")
+    sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'base'")
+    sql("create database snap_db template base")
+    # Past the lease the filling node held as it was killed.
+    time.sleep(35)
+
+
+def fill_full():
+    """The saved state: the rows acknowledged, those changed last, and what was
+    waiting to be saved at the kill."""
+    volumes()
+    sampler = begin()
     acknowledged, refusal, said_at = 0, None, SAID_EVERY_ROWS
     for size in FILL_ROWS:
         while True:
@@ -322,14 +359,80 @@ def fill():
         not_made(f"{rows} rows, {mib:.1f} MiB waiting at the kill, where {LEAST_WAITING_MIB} to "
                  f"{EARLY_FLUSH_MIB} MiB were to wait")
     waiting = rows, round(mib, 1)
-    print(f"STATE OK (job {JOB}): {acknowledged} rows acknowledged, {changed} of them changed last, "
+    print(f"STATE OK (case {CASE}, job {JOB}): {acknowledged} rows acknowledged, {changed} of them changed last, "
           f"waiting at the kill {waiting[0]} rows, {waiting[1]} MiB; filling peak anon {peak} MiB", flush=True)
-    inside("cp -a /data/. /snap/")
-    sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'base'")
-    sql("create database snap_db template base")
-    # Past the lease the filling node held as it was killed.
-    time.sleep(35)
+    save()
     return acknowledged, changed, waiting
+
+
+def fill_backlog():
+    """As fill_full, with flushes hanging and writes taken until the node
+    refuses one."""
+    volumes()
+    data = sh("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", "data").strip()
+    segments = f"{data}/store/t0/0/segment"  # blobs.rs:366
+    sh("sudo", "mkdir", "-p", segments)
+    sh("sudo", "truncate", "-s", "1G", FROZEN)
+    sh("sudo", "mkfs.ext4", "-q", "-F", FROZEN)
+    sh("sudo", "mount", "-o", "loop", FROZEN, segments)
+    sh("sudo", "chown", "-R", "10001:10001", f"{data}/store")
+    sampler = begin()
+    sh("sudo", "fsfreeze", "-f", segments)
+    frozen = True
+    try:
+        acknowledged, mib = 0, 0.0
+
+        def write(count):
+            nonlocal acknowledged, mib
+            status, said = taken(changes(acknowledged, count))
+            if status != 200:
+                not_made(f"a write was refused for good with {mib:.1f} MiB waiting: {said[:300]}")
+            acknowledged += count
+            SEEN["rows"] = acknowledged
+            rows, mib = waiting_now()
+            print(f"FILL backlog: {acknowledged} rows acknowledged, {rows} rows, {mib:.1f} MiB waiting", flush=True)
+            if rows != acknowledged:
+                not_made(f"{acknowledged} rows acknowledged and {rows} waiting: the backlog drained")
+
+        while mib < BACKLOG_STEP_UNDER_MIB:
+            write(BACKLOG_STEP_ROWS)
+        if mib >= BOUND_MIB:
+            not_made(f"{mib:.1f} MiB waiting before the last write, past the bound of {BOUND_MIB}")
+        write(BACKLOG_LAST_ROWS)
+        # One more, sent once: the node is to refuse it, at its bound.
+        counted = gauge("vellev_writes_held_for_memory_total"), gauge("vellev_writes_held_at_memory_line_total")
+        status, said = post(changes(acknowledged, BACKLOG_STEP_ROWS))
+        said = said.decode(errors="replace")
+        after = gauge("vellev_writes_held_for_memory_total"), gauge("vellev_writes_held_at_memory_line_total")
+        print(f"FILL the write past the bound: {status} by {refused_by(said)}: {said[:300]}; held_for_memory, "
+              f"held_at_memory_line {counted} then {after}", flush=True)
+        if status != 429 or None in counted + after or after[0] <= counted[0] or after[1] != counted[1]:
+            not_made("the node did not refuse the next write at its bound on unflushed rows")
+        rows, mib = waiting_now()
+        if not running() or killed_for_memory():
+            not_made("the filling node was killed")
+        print(f"FILL before the kill: {held_now()}", flush=True)
+        # A thread hung on the frozen filesystem ends only once it is thawed, with
+        # the kill already sent: what it was writing is never committed.
+        kill = subprocess.Popen(["docker", "kill", "node"])
+        time.sleep(3)
+        sh("sudo", "fsfreeze", "-u", segments)
+        frozen = False
+        kill.wait(120)
+        peak = sampler.stop()
+    finally:
+        if frozen:
+            sh("sudo", "fsfreeze", "-u", segments, check=False)
+    sh("sudo", "umount", segments)
+    sh("sudo", "rmdir", segments)  # root's: a node makes its own as it flushes
+    if rows != acknowledged or mib < LEAST_BACKLOG_MIB:
+        not_made(f"{rows} of {acknowledged} rows, {mib:.1f} MiB waiting at the kill, where {LEAST_BACKLOG_MIB} MiB "
+                 "or more was to wait")
+    waiting = rows, round(mib, 1)
+    print(f"STATE OK (case {CASE}, job {JOB}): {acknowledged} rows acknowledged, waiting at the kill "
+          f"{waiting[0]} rows, {waiting[1]} MiB; filling peak anon {peak} MiB", flush=True)
+    save()
+    return acknowledged, 0, waiting
 
 
 def restore():
@@ -360,19 +463,41 @@ def read():
     return call("POST", "/v1/tenants/t0/collections/docs/list", b'{"limit":1}', 150)
 
 
-def rows_present(acknowledged, changed, written):
-    """How many rows there are, and how many of those changed, before the kill or
-    at the restart, do not hold what was last acknowledged for them."""
+KEPT = threading.local()
+
+
+def get_row(n):
+    """GET row `n` on a connection kept for this thread: one for each of some
+    hundred thousand rows would run the host out of ports."""
+    for last in (False, True):
+        if not hasattr(KEPT, "conn"):
+            KEPT.conn = http.client.HTTPConnection("127.0.0.1", 58152, timeout=60)
+        try:
+            KEPT.conn.request("GET", f"/v1/tenants/t0/collections/docs/objects/{row_id(n)}",
+                              headers={"authorization": "Bearer dev-key"})
+            r = KEPT.conn.getresponse()
+            return r.status, r.read()
+        except Exception as e:
+            KEPT.conn.close()
+            del KEPT.conn
+            if last:
+                return 0, repr(e).encode()
+
+
+def rows_present(acknowledged, changed, written, upto=None):
+    """How many rows there are, and how many of the first `upto`, by default
+    every acknowledged one, do not hold what was last acknowledged for them."""
     status, said = call("POST", "/v1/tenants/t0/collections/docs/count", b"{}", 300)
     if status != 200:
         print(f"  count: {status} {said[:200]}", flush=True)
         return None, None
-    count, wrong = json.loads(said)["count"], 0
-    for n in range(max(changed, ASKED_ROWS)):
-        status, said = call("GET", f"/v1/tenants/t0/collections/docs/objects/{row_id(n)}", timeout=60)
+    count = json.loads(said)["count"]
+
+    def wrong(n):
+        status, said = get_row(n)
         if status not in (200, 404):
             print(f"  get: {status} {said[:200]}", flush=True)
-            return count, None
+            return None
         held = json.loads(said)["properties"]["body"] if status == 200 else None
         before = body_of(n, 1 if n < changed else 0)
         if n >= ASKED_ROWS or written is False:
@@ -381,8 +506,11 @@ def rows_present(acknowledged, changed, written):
             right = (body_of(n, 2),)
         else:  # sent and not acknowledged: either may be there
             right = (before, body_of(n, 2))
-        wrong += held not in right
-    return count, wrong
+        return held not in right
+
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        found = list(pool.map(wrong, range(upto or acknowledged)))
+    return count, None if None in found else sum(found)
 
 
 def one_start(image, acknowledged, changed):
@@ -426,20 +554,23 @@ def one_start(image, acknowledged, changed):
 
 
 def main():
-    acknowledged, changed, waiting = fill()
-    results, failed, proven = [], [], False
+    acknowledged, changed, waiting = fill_full() if CASE == "full" else fill_backlog()
+    results, failed, proven, margins = [], [], False, []
     for pair in range(PAIRS):
         order = ("merge", "base") if (JOB + pair) % 2 == 0 else ("base", "merge")
         for image in order:
             got = one_start(image, acknowledged, changed)
             present = got["count"] == acknowledged and got["wrong"] == 0
-            line = (f"RESULT job={JOB} start={pair + 1} image={image} {'KILLED' if got['died'] else 'survived'} "
-                    f"oom_killed={got['oom']} peak_anon={got['peak']}MiB "
+            margin = NODE_MIB - got["peak"]
+            if image == "merge":
+                margins.append(margin)
+            line = (f"RESULT case={CASE} job={JOB} start={pair + 1} image={image} {'KILLED' if got['died'] else 'survived'} "
+                    f"oom_killed={got['oom']} peak_anon={got['peak']}MiB margin={margin}MiB "
                     f"kill={JOB} waiting_at_kill={waiting[0]}rows/{waiting[1]}MiB ready={got['ready']}@{got['ready_at']}s "
                     f"read={','.join(got['reads']) or '-'} write={','.join(got['writes']) or '-'} "
                     f"read_after={','.join(got['read_after']) or '-'} rows_acknowledged={acknowledged} "
-                    f"rows_present={got['count']} changed_rows_checked={max(changed, ASKED_ROWS)} "
-                    f"changed_rows_wrong={got['wrong']} unanswered={','.join(got['unanswered']) or '-'}")
+                    f"rows_present={got['count']} rows_checked={acknowledged} "
+                    f"rows_wrong={got['wrong']} unanswered={','.join(got['unanswered']) or '-'}")
             print(line, flush=True)
             results.append(line)
             if image == "merge" and (got["died"] or not present or got["unanswered"]):
@@ -447,17 +578,18 @@ def main():
             # The check of the rows has to be able to fail: told that nothing
             # was changed, it must find the changed rows wrong.
             if not proven and not got["died"] and got["wrong"] == 0:
-                wrong = rows_present(acknowledged, 0, False)[1]
+                wrong = rows_present(acknowledged, 0, False, max(changed, ASKED_ROWS))[1]
                 print(f"  the row check, told that nothing was changed, finds {wrong} rows wrong", flush=True)
                 proven = bool(wrong)
     print("\n".join(results), flush=True)
+    print(f"RESULT case={CASE} job={JOB}: smallest margin with #366 {min(margins)} MiB of {NODE_MIB}", flush=True)
     if failed:
-        print(f"FAIL job {JOB}: {len(failed)} starts with #366 were killed, were not answered or lack acknowledged rows", flush=True)
+        print(f"FAIL case {CASE} job {JOB}: {len(failed)} starts with #366 were killed, were not answered or lack acknowledged rows", flush=True)
         sys.exit(1)
     if not proven:
-        print(f"FAIL job {JOB}: the row check was never shown able to fail", flush=True)
+        print(f"FAIL case {CASE} job {JOB}: the row check was never shown able to fail", flush=True)
         sys.exit(1)
-    print(f"PASS job {JOB}: 1 kill, {PAIRS} starts with #366, none killed, all answered, every acknowledged row "
+    print(f"PASS case {CASE} job {JOB}: 1 kill, {PAIRS} starts with #366, none killed, all answered, every acknowledged row "
           "present", flush=True)
 
 
