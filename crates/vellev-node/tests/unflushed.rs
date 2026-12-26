@@ -1226,3 +1226,65 @@ async fn a_backlog_under_one_lot_opens_while_uploads_fail() {
     let reader = third.reader(&id, Freshness::Eventual).await.unwrap();
     assert_eq!(reader.read(State::rows), 200);
 }
+
+/// A tenant opened again has forgotten that its flushes were failing, and
+/// is let write what it holds back over. However often that is done it holds
+/// no more than the bound and one write: an open with more than a lot to
+/// replay needs uploads, and takes nothing while they fail.
+#[tokio::test]
+async fn one_tenant_with_failing_uploads_reopened_never_passes_the_bound_by_more_than_one_write() {
+    const BOUND: usize = 200 * 1024;
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let on = || {
+        let settings = Settings {
+            warm: None,
+            unflushed_bytes: Some(BOUND),
+            flush_backoff: Duration::from_millis(50),
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let embedders = Arc::new(Embedders::new(EmbedSettings::default()));
+        Node::new(coordinator.clone(), store.clone(), embedders, settings)
+    };
+    let id = TenantId::new("acme").unwrap();
+    let notes = CollectionName::new("notes").unwrap();
+    store.fail(&["acme"]);
+
+    // The first writes little: under a lot, so that the next opens it.
+    let node = on();
+    let acme = tenant(&node, "acme").await;
+    written(&acme, 0..10).await;
+    let one = node.flushing().unflushed_bytes;
+    written(&acme, 10..20).await;
+    assert!(node.flushing().unflushed_bytes < BOUND / 4);
+    let mut rows = 20;
+    node.shutdown().await;
+
+    let mut opened = 0;
+    for _ in 0..4 {
+        let node = on();
+        // An open that needs uploads fails, and so nothing more is taken.
+        if let Ok(acme) = node.tenant(&id).await {
+            opened += 1;
+            let mut refused = false;
+            while !refused {
+                let held = acme.read(State::unflushed_bytes);
+                assert!(held <= BOUND + one, "{held} held, a write is {one}");
+                assert!(rows < 2_000, "never refused");
+                refused = !offered(&acme, rows..rows + 10).await;
+                if !refused {
+                    rows += 10;
+                }
+            }
+        }
+        node.shutdown().await;
+    }
+    assert!(opened > 0, "it was never opened again");
+
+    // With uploads working, every row taken is there.
+    store.fail(&[]);
+    let node = on();
+    let acme = node.tenant(&id).await.unwrap();
+    let live = acme.read(|state| state.scan(&notes).count());
+    assert_eq!(live as u128, rows);
+}

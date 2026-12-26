@@ -306,8 +306,9 @@ mod tests {
         (dir, files)
     }
 
-    /// One write holds a sixteenth at the most: a 243 MiB one, part of a
-    /// backlog no 2 GiB node could open, is refused there.
+    /// One write holds a sixteenth at the most. A restart builds a write's
+    /// log whole: with one of 243 MiB to replay, a 2 GiB node was killed on
+    /// 5 of 6 first starts, so one that large is refused there.
     #[test]
     fn one_write_holds_a_sixteenth_of_the_cgroups_limit_at_the_most() {
         let most = |max: &str| files(max, None).1.write_bytes();
