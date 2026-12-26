@@ -71,7 +71,10 @@ sent again (`vellev_opens_given_up_for_a_copy_total` counts these). It
 does not wait for a small copy that is up to date, one under 1/64 of the
 node's memory limit at the default unflushed bound, or under 32 MiB on a
 node with no bound. A text search holds no copy while its text is
-embedded. After giving up, new reads of the tenant on the node are held
+embedded. Before all that, while the open sizes what there is to replay and
+waits its turn, the node opens no new copy of the tenant: one already open
+goes on answering, and a read of a tenant with none waits for the writer,
+for the same 25 s a try. After giving up, new reads of the tenant on the node are held
 off for 15 s more, and take no copy, so that the next try finds it free
 once the reads already running end. A read held off waits 25 s at most
 and then gets `503 unavailable` with `Retry-After: 15`, also where reads

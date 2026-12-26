@@ -2817,6 +2817,10 @@ struct Open {
     followers: reading::Followers,
     /// The copies taken out of `followers` that are not yet freed.
     dropped: HashMap<TenantId, Vec<reading::Gone>>,
+    /// The tenants no new copy may be begun of, each with how many writer's
+    /// opens say so and what closes as the last of them stops: see
+    /// [`reading::NoNewCopy`].
+    held_back: HashMap<TenantId, (usize, tokio::sync::watch::Sender<()>)>,
     stopped: bool,
     /// The tenants a restore from another store has opened where their
     /// files in the primary store are lost, one at a time: such a tenant
@@ -4858,6 +4862,9 @@ impl Inner {
         });
         let deadline = Arc::new(Mutex::new(lease.deadline()));
         self.renewing(lease.clone(), hold.clone(), &deadline);
+        // No new copy of the tenant is begun from here: one loaded while this
+        // waits is memory the bound does not count (DW-1214).
+        let no_new_copy = (!lost).then(|| self.no_new_copy(tenant));
         // A tenant with a backlog waits here for its turn, its lease taken
         // and renewed. One to be restored loads nothing.
         let admission = match lost {
@@ -4881,6 +4888,8 @@ impl Inner {
                 }
             }
         }
+        // The replay's own mark holds reads off from here.
+        drop(no_new_copy);
         // What every writer of this node is set up with.
         let set = |writer: Writer| {
             let documents = Arc::new(Documents(self.embedders.clone()));

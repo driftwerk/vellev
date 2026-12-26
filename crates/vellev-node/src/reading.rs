@@ -319,7 +319,43 @@ impl Gone {
     }
 }
 
+/// Held while a writer's open of a tenant sizes its backlog and waits in
+/// line: no new copy of the tenant is begun, while one already open answers
+/// (DW-1214). Weaker than [`Replays`]' mark, which refuses that one too.
+pub(crate) struct NoNewCopy<'a> {
+    node: &'a Inner,
+    tenant: &'a TenantId,
+}
+
+impl Drop for NoNewCopy<'_> {
+    fn drop(&mut self) {
+        let mut open = self.node.opened();
+        if let Some((opens, _)) = open.held_back.get_mut(self.tenant) {
+            *opens -= 1;
+            if *opens == 0 {
+                open.held_back.remove(self.tenant);
+            }
+        }
+    }
+}
+
+impl Inner {
+    pub(crate) fn no_new_copy<'a>(&'a self, tenant: &'a TenantId) -> NoNewCopy<'a> {
+        let mut open = self.opened();
+        open.held_back.entry(tenant.clone()).or_default().0 += 1;
+        NoNewCopy { node: self, tenant }
+    }
+}
+
 impl crate::Open {
+    /// What to wait on where no copy of `tenant` is open and none may be
+    /// begun.
+    fn no_copy_yet(&self, tenant: &TenantId) -> Option<watch::Receiver<()>> {
+        let copy = self.followers.get(tenant).and_then(|copy| copy.get());
+        let held_back = self.held_back.get(tenant).filter(|_| copy.is_none());
+        held_back.map(|(_, mark)| mark.subscribe())
+    }
+
     /// Take the copy of `tenant` out of those kept, remembering it for as
     /// long as it is not freed.
     pub(crate) fn drop_copy(&mut self, tenant: &TenantId) -> Option<Following> {
@@ -688,7 +724,7 @@ impl Node {
     /// each sizes its backlog or waits in line.
     #[doc(hidden)]
     pub fn copies_held_back(&self) -> usize {
-        0
+        self.0.opened().held_back.len()
     }
 
     /// How many tenants this node keeps copies of for reads.
@@ -727,7 +763,7 @@ impl Node {
                 return Err(NodeError::Stopped);
             }
             // Under the node's lock, as the writer marks and takes.
-            if self.0.replays.marked(tenant) {
+            if self.0.replays.marked(tenant) || open.no_copy_yet(tenant).is_some() {
                 return Err(still_opening(tenant));
             }
             let following = open.followers.entry(tenant.clone()).or_default().clone();
@@ -785,8 +821,9 @@ impl Inner {
     /// memory note, M6a, and DW-1214): until `by`, with the node's lock not
     /// held. The outcome of one opening is waited for once, which
     /// `outcome_waited` remembers, so that opens failing one after another
-    /// do not keep a read from a copy; a replay is waited for every time. It
-    /// never opens a writer, so takes no lease.
+    /// do not keep a read from a copy; a replay is waited for every time, and
+    /// so is a writer that sizes its backlog or waits in line. It never opens
+    /// a writer, so takes no lease.
     async fn writer_opening(
         &self,
         tenant: &TenantId,
@@ -804,7 +841,8 @@ impl Inner {
                     .get(tenant)
                     .filter(|_| copy.is_none() && !*outcome_waited)
                     .and_then(|opening| opening.waiting());
-                (opening, self.replays.waiting(tenant))
+                let replaying = self.replays.waiting(tenant);
+                (opening, replaying.or_else(|| open.no_copy_yet(tenant)))
             };
             if let Some(mut outcome) = opening {
                 *outcome_waited = true;
@@ -963,7 +1001,7 @@ impl Inner {
     ) -> Result<Arc<Followed>> {
         // An opening that failed is tried again by the next caller, from
         // an entry a writer may have taken out since.
-        if self.replays.marked(tenant) {
+        if self.replays.marked(tenant) || self.opened().no_copy_yet(tenant).is_some() {
             return Err(still_opening(tenant));
         }
         let committed = self
