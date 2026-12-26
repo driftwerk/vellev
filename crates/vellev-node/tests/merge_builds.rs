@@ -3117,9 +3117,11 @@ async fn most_deleted_since_its_flush(node: &Node) -> Arc<vellev_node::Tenant> {
     node.create_tenant(&tenant("acme")).await.unwrap();
     let held = node.tenant(&tenant("acme")).await.unwrap();
     held.write(vec![notes()]).await.unwrap();
-    held.write((0..NOTES).map(note).collect()).await.unwrap();
+    held.write((0..NOTES).map(note).collect::<Vec<_>>())
+        .await
+        .unwrap();
     held.writer().flush().await.unwrap();
-    let deletes = (0..NOTES * 6 / 10)
+    let deletes: Vec<Mutation> = (0..NOTES * 6 / 10)
         .map(|n| Mutation::Delete {
             collection: CollectionName::new("notes").unwrap(),
             id: ObjectId(uuid::Uuid::from_u128(n)),
