@@ -6,6 +6,7 @@ mod common;
 
 use common::*;
 use vellev_storage::blobs::Created;
+use vellev_storage::breaks::{self, Break};
 use vellev_storage::chain;
 use vellev_storage::coordinator::{ClusterId, Lineage, ShipBase};
 use vellev_storage::format::{decode_head, Head as Stored};
@@ -3053,4 +3054,74 @@ async fn the_hold_is_taken_at_the_newest_checkpoint_before_a_base_is_chosen() {
         "held where the head's walk found it"
     );
     assert!(shipping.hold_from.is_some());
+}
+
+/// A break past a run's base: the batch that reaches it ships up to it and
+/// stalls, whichever of the run's batches that is (DW-1139).
+#[tokio::test]
+async fn each_batch_of_a_run_is_held_to_the_breaks() {
+    let (cluster, _writer) = written().await;
+    let base = begun(&cluster).await;
+    let backup = a_backup();
+    let shipper = shipper_of(&cluster, &backup);
+    let now = cluster.committed().await.incarnation;
+    let made = Break {
+        after: base.position,
+        before: LogPosition(base.position.0 + 100),
+    };
+    breaks::put(&backup, &shipper.timeline(now), made)
+        .await
+        .unwrap();
+    ship(&shipper, &cluster, 1).await;
+    ship(&shipper, &cluster, 100).await;
+    let run = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    let why = run.stalled.expect("stalled");
+    assert!(why.starts_with("break: "), "{why}");
+    assert_eq!(run.shipped, Some(base.position));
+    let linked = links(&backup, &shipper.timeline(now)).await;
+    assert_eq!(
+        linked.keys().copied().collect::<Vec<_>>(),
+        vec![base.position]
+    );
+}
+
+/// A run this shipper has shipped, then based again inside a break: nothing
+/// of it is shipped, however long ago the run was said to have shipped none
+/// or some (DW-1139).
+#[tokio::test]
+async fn a_run_based_again_into_a_break_is_not_shipped() {
+    let (cluster, writer) = written().await;
+    begun(&cluster).await;
+    let backup = a_backup();
+    let shipper = shipper_of(&cluster, &backup);
+    ship(&shipper, &cluster, 100).await;
+    let shipped = cluster.committed().await.log_position;
+    writer.commit(vec![upsert("notes", 7, 7)]).await.unwrap();
+    writer.flush().await.unwrap();
+    let now = cluster.committed().await.incarnation;
+    let (at, checkpoint) = newest_checkpoint(&cluster).await;
+    let made = Break {
+        after: shipped,
+        before: LogPosition(at.0 + 5),
+    };
+    breaks::put(&backup, &shipper.timeline(now), made)
+        .await
+        .unwrap();
+    let raised = ShipBase {
+        position: at,
+        checkpoint,
+        checkpoint_at: at,
+    };
+    cluster
+        .coordinator
+        .record_base(&cluster.key, now, &raised)
+        .await
+        .unwrap();
+    ship(&shipper, &cluster, 100).await;
+    let run = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    let why = run.stalled.expect("stalled");
+    assert!(why.starts_with("break: "), "{why}");
+    assert_eq!(run.shipped, None);
+    let linked = links(&backup, &shipper.timeline(now)).await;
+    assert!(!linked.contains_key(&at), "{:?}", linked.keys());
 }
