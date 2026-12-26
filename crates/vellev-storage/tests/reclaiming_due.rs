@@ -110,3 +110,48 @@ async fn a_merge_due_only_while_reclaiming_is_told_until_it_is_made() {
     assert!(writer.merge().await.unwrap().is_some());
     assert!(!due(), "read as unsettled once rewritten");
 }
+
+/// Half of a segment's rows dead and next to none of its bytes: it is due by
+/// the ordinary rule, and is rewritten while dead rows are reclaimed too.
+#[tokio::test]
+async fn many_small_dead_rows_beside_large_live_ones_are_rewritten_while_reclaiming() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await.merging_with(Merging::default());
+    let mut rows = vec![create("notes")];
+    rows.extend((0..100u8).map(|object| upsert("notes", object, object.into())));
+    rows.extend((100..120u8).map(large));
+    writer.commit(rows).await.unwrap();
+    writer.flush().await.unwrap();
+    let gone = (0..100u8).map(|object| delete("notes", object)).collect();
+    writer.commit(gone).await.unwrap();
+
+    writer.reclaim_dead();
+
+    assert!(writer.merge().await.unwrap().is_some(), "not rewritten");
+    assert!(!writer.partition().figures().merge_due);
+}
+
+/// A rewrite too large ever to build is not waited for: the tenant reads as
+/// settled, and no merge is counted as waiting for room.
+#[tokio::test]
+async fn a_rewrite_too_large_ever_to_build_settles() {
+    let cluster = Cluster::new().await;
+    let builds = MergeBuilds::new(1);
+    let merging = Merging {
+        build_at_most: 1,
+        ..Merging::default()
+    };
+    let writer = cluster.writer().await.merging_with(merging);
+    let writer = writer.merging_among(builds.clone());
+    one_large_row_dead(&writer).await;
+
+    writer.reclaim_dead();
+
+    assert!(
+        writer.merge().await.unwrap().is_none(),
+        "built past the cap"
+    );
+    assert!(writer.reclaim_never_fits());
+    assert!(!writer.partition().figures().merge_due);
+    assert_eq!(builds.waited_for_room(), 0);
+}

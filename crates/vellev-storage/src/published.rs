@@ -212,10 +212,12 @@ impl Published {
 
     /// Reclaim dead rows, and publish afresh where that changes which merges
     /// are due.
-    pub(crate) fn start_reclaiming(&self) {
-        if !self.reclaiming.swap(true, Ordering::SeqCst) {
+    pub(crate) fn start_reclaiming(&self) -> bool {
+        let started = !self.reclaiming.swap(true, Ordering::SeqCst);
+        if started {
             self.republish();
         }
+        started
     }
 
     /// Stop reclaiming, and publish what `state`, whose lock the caller holds,

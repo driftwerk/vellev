@@ -3062,6 +3062,13 @@ impl Writer {
             .read(|state| state.cannot_be_made(mutations, format))
     }
 
+    /// [`State::replaced`] of a write made now.
+    pub fn replaced(&self, mutations: &[Mutation]) -> Option<usize> {
+        let format = self.writes();
+        self.partition
+            .read(|state| state.replaced(mutations, format))
+    }
+
     /// [`State::foreseen`] of a write made now.
     pub fn foreseen(&self, mutations: &[Mutation]) -> (Vec<(Embedding, String)>, usize) {
         self.partition.foreseen(mutations, self.writes())
@@ -5058,12 +5065,12 @@ impl Writer {
         self.merges_refused.load(Ordering::SeqCst)
     }
 
-    /// Have merges rewrite a segment with even a small share of its bytes
-    /// dead, until none is left to merge: for a tenant whose dead rows take
+    /// Have merges rewrite a segment with even a small share of its rows or
+    /// bytes dead, until none is left to merge: for a tenant whose dead rows take
     /// memory it is short of. Each rewrite needs room for its build, as any
-    /// merge does.
-    pub fn reclaim_dead(&self) {
-        self.partition.state.start_reclaiming();
+    /// merge does. Says whether that was not already so.
+    pub fn reclaim_dead(&self) -> bool {
+        self.partition.state.start_reclaiming()
     }
 
     /// Whether dead rows are held that no merge will give back: a rewrite of
@@ -5073,9 +5080,8 @@ impl Writer {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);
         let merging = Merging {
-            stale: self.merging.stale.min(RECLAIMED_STALE),
             room: usize::MAX,
-            ..self.merging
+            ..self.merging.reclaiming()
         };
         self.partition.read(|state| {
             let (merge, over_cap) = state.merge_reclaiming(&merging, spilled);

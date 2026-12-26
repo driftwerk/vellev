@@ -2708,23 +2708,21 @@ impl State {
         segments + self.unflushed_bytes()
     }
 
-    /// About how many bytes the stored rows `mutations` write over take, if
-    /// every row they write is one there already: none if any adds a row.
-    /// Reckoned as [`Writer::foreseen`] reckons what they write.
-    ///
-    /// [`Writer::foreseen`]: crate::Writer::foreseen
-    pub fn replaced(&self, mutations: &[Mutation]) -> Option<usize> {
+    /// About how many bytes the stored rows that `mutations`, written now in
+    /// `format`, write over take, if every row they write is one there
+    /// already: none if any adds a row, or if they cannot be made. A row
+    /// written again as it is counts for nothing, as in [`Self::foreseen`]:
+    /// it would otherwise make room for a larger one beside it.
+    pub fn replaced(&self, mutations: &[Mutation], format: u16) -> Option<usize> {
+        let mut draft = Draft::new(self, format);
+        draft.batch(mutations).ok()?;
+        let (ops, _) = draft.finish();
         let mut bytes = 0;
-        for mutation in mutations {
-            let (collection, id) = match mutation {
-                Mutation::Upsert { collection, id, .. }
-                | Mutation::Patch { collection, id, .. }
-                | Mutation::Increment { collection, id, .. }
-                | Mutation::Append { collection, id, .. } => (collection, *id),
-                Mutation::Insert { .. } => return None,
-                _ => continue,
+        for op in &ops {
+            let Op::Upsert { collection, object } = op else {
+                continue;
             };
-            let live = self.get(collection, id)?;
+            let live = self.row(*collection, object.id)?;
             // A segment holds its rows' vectors apart from them.
             let apart = match live.object.vector {
                 Some(_) => 0,
@@ -3530,8 +3528,9 @@ impl State {
     }
 
     /// [`Self::merge_within`] while dead rows are being reclaimed: a segment
-    /// is stale by the share of its bytes that are dead, not of its rows, so
-    /// that a few large ones are not left among many small ones.
+    /// is stale by the share of its rows or of its bytes that are dead, so
+    /// that a few large ones are not left among many small ones, and what is
+    /// due by the ordinary rule is made too.
     pub(crate) fn merge_reclaiming(
         &self,
         merging: &Merging,
@@ -3548,11 +3547,12 @@ impl State {
     ) -> (Option<Merge>, Vec<String>) {
         let stale = |at: usize| {
             let segment = &self.segments[at];
-            let (all, dead) = match by_bytes {
-                true => segment.weights(),
-                false => (segment.dead.rows(), segment.dead.count()),
-            };
-            is_stale(all, dead, merging)
+            let by_rows = is_stale(segment.dead.rows(), segment.dead.count(), merging);
+            by_rows
+                || by_bytes && {
+                    let (all, dead) = segment.weights();
+                    is_stale(all, dead, merging)
+                }
         };
         let sizes = self.segments.iter();
         let sizes: Vec<(usize, usize)> = sizes
