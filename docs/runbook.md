@@ -671,11 +671,12 @@ grows.
 **For a run that has shipped nothing the window is a hard limit,** whatever
 its reason, `T8:` and `break:` among them. Commit rows older than the window
 are forgotten below the run's base, and step 2 tells where the histories
-parted from those rows. Rows from the base up are kept, so where they parted
-at or above the base a match can still be found; where they parted below it,
-once the rows are gone step 2 is refused for good. A run that has shipped keeps no older row up to the last one it shipped, and is then
-started again only if what it shipped settles it (see "If the step is
-refused").
+parted from those rows. Rows from the base up are kept, so a shipped commit
+both histories share at or above the base is still found. If the last one
+they share is below the base, step 2 is refused for good once its row is
+gone. A run that has shipped keeps no older row up to the last one it
+shipped, and is then started again only if what it shipped settles it (see
+"If the step is refused").
 
 1. **First, take back what you want of the history the database lost.**
    `vellev backup restore --shipped-latest`, while the run is still stalled,
@@ -694,7 +695,9 @@ refused").
      it first (`--shipped-position N`) if you want it, as step 2 may record a
      break that refuses it for good. `no earlier position can be asked for`
      means there is nothing to take back. Either way, then go on.
-   - a refusal that passes: ask again. A `503` passes, and so do two `409`s,
+   - a refusal that passes: ask again. A `503` passes, unless it names
+     something to do first, or says this release reads only an older file
+     format (upgrade the node): do that, then ask again. Two `409`s pass too,
      `is being backed up or restored from a backup already` and
      `is being restored already, as another request asked`;
    - any other: tell the maintainers, with the refusal.
