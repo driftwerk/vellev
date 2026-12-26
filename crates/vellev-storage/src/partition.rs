@@ -8854,6 +8854,7 @@ mod tests {
             .await
             .unwrap();
         let before = segment_files(&writer.partition);
+        assert_eq!(before.len(), 2);
 
         restored_from(&writer, source, &committed).await.unwrap();
 
@@ -9166,6 +9167,7 @@ mod tests {
         let (writer, coordinator) = flushed_twice(blobs.clone()).await;
         let (source, committed) = own_backup(&writer, &coordinator).await;
         let before = segment_files(&writer.partition);
+        assert_eq!(before.len(), 2);
         let vectors_before = vectors_named(&writer.partition);
         assert!(!vectors_before.is_empty(), "the segments have vectors");
 
@@ -9207,6 +9209,7 @@ mod tests {
         use futures::StreamExt;
         assert!(parts.count().await > 2, "the backup sends a file in parts");
         let before = segment_files(&writer.partition);
+        assert_eq!(before.len(), 2);
 
         restored_from(&writer, source, &committed).await.unwrap();
 
