@@ -13817,6 +13817,8 @@ async fn a_random_run_of_ordinary_failures_raises_no_alarm_about_the_database() 
             random ^= random << 17;
             let node = nodes[usize::try_from(random % 2).unwrap()];
             let what = usize::try_from((random >> 8) % 7).unwrap();
+            // The steps chosen: one on a node that cannot open the tenant
+            // reaches no fault.
             done[what] += 1;
             let write = || async {
                 match node.tenant(&acme).await {

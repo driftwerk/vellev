@@ -275,6 +275,8 @@ async fn a_restore_to_any_point_before_a_stop_is_noticed() {
     served.ok(Method::PUT, &object(1), Some(body.clone())).await;
     database.back_up_running(Slot::First).await;
     served.ok(Method::PUT, &object(2), Some(body)).await;
+    // So that the second copy holds a later mark than the first.
+    assert_eq!(served.node.mark_round().await, Marked::Sound);
     database.back_up_running(Slot::Second).await;
     served.stop().await;
     pool.close().await;
@@ -347,9 +349,10 @@ async fn wrote(served: &Served, tenant: &str, n: u64) {
         .await;
 }
 
-/// A database copied while there is work that would delete, written past and
-/// put back without a renewal: a node started on it serves nothing over HTTP
-/// and deletes nothing, and once renewed says no identity it said before.
+/// A database copied with a purge due, written past and put back without a
+/// renewal: a node started on it serves nothing over HTTP and purges nothing
+/// when asked to, and once renewed purges and says no identity it said
+/// before.
 #[tokio::test]
 async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     let Some(database) = Database::new().await else {
@@ -358,8 +361,7 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     let backups = memory();
     let (coordinator, pool) = database.coordinator().await;
     let cluster = Cluster::new().coordinated_through(coordinator);
-    // Backups are kept long while the work is set up, and not at all by the
-    // node started on the restored database: the older one is then due.
+    // Long enough that no backup is pruned here.
     let long = Duration::from_secs(24 * 60 * 60);
     let served = backing_up(&cluster, &backups, long).await;
     assert!(served.app.serve_from(served.node.clone()));
@@ -368,10 +370,6 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
         made(&served, tenant).await;
     }
     let tenant = |name: &str| TenantId::new(name).unwrap();
-    // Backed up twice.
-    served.node.back_up(&tenant("third")).await.unwrap();
-    wrote(&served, "third", 2).await;
-    served.node.back_up(&tenant("third")).await.unwrap();
     // Purged, made again, and backup files of the first written since.
     served.node.back_up(&tenant("swept")).await.unwrap();
     let before = kept(&backups).await;
@@ -411,7 +409,7 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     let files = (kept(&cluster.blobs()).await, kept(&backups).await);
     let (coordinator, _pool) = database.coordinator().await;
     let cluster = cluster.coordinated_through(coordinator.clone());
-    let served = backing_up(&cluster, &backups, Duration::ZERO).await;
+    let served = backing_up(&cluster, &backups, long).await;
     let starting = tokio::spawn({
         let (app, node) = (served.app.clone(), served.node.clone());
         async move { vellev::server::start_once_sound(&app, node).await }
@@ -428,6 +426,15 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
         let message = answer["error"]["message"].as_str().unwrap();
         assert!(message.contains("renew-era"), "{path}: {message}");
     }
+    // The removed tenant's purge is due, and asked for, and not made.
+    let of_gone = |files: Vec<String>| -> Vec<String> {
+        let of_it = |key: &String| key.starts_with("gone/");
+        files.into_iter().filter(of_it).collect()
+    };
+    assert!(!of_gone(files.0.clone()).is_empty(), "{files:?}");
+    tokio::time::sleep(CLAIM + Duration::from_secs(1)).await;
+    // Refused or passing over it: the files say which did no harm.
+    let _ = served.node.purge_due().await;
     assert_eq!((kept(&cluster.blobs()).await, kept(&backups).await), files);
 
     coordinator.renew_era().await.unwrap();
@@ -436,6 +443,17 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
         .expect("ready with no restart")
         .unwrap();
     served.ok(Method::GET, &note_of("acme", 1), None).await;
+    // And it was there to be made: it is, now.
+    let began = std::time::Instant::now();
+    loop {
+        served.node.purge_due().await.unwrap();
+        let left = of_gone(kept(&cluster.blobs()).await);
+        if left.is_empty() {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(30), "{left:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     for name in tenants {
         let committed = coordinator.committed(&partition(name)).await.unwrap();
         let now = committed.unwrap().epoch;

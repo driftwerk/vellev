@@ -552,6 +552,9 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
         tokio::spawn(async move {
             for round in 0..200 {
                 assert_eq!(node.mark_round().await, Marked::Sound, "{round}");
+                // Paced, so that the marks allowed for below take far
+                // longer to make than one walk of the directory.
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
     };
@@ -587,6 +590,7 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
         c.create_tenant(&id(&probe)).await.unwrap();
         c.tenant(&id(&probe)).await.unwrap();
         listings += 1;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(listings > 3, "only {listings} listings while pruning");
     // And there was pruning to list through.
@@ -1096,5 +1100,9 @@ async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     assert_eq!(now.manifest, first.manifest);
     assert_ne!(now.epoch.era, first.epoch.era);
     let refused = node.tenant(&id("acme")).await;
-    assert!(matches!(refused, Err(NodeError::Storage(_))), "{refused:?}");
+    assert!(
+        matches!(&refused, Err(NodeError::Storage(error))
+            if matches!(error.root(), StorageError::Missing { .. })),
+        "{refused:?}"
+    );
 }
