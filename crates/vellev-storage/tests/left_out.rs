@@ -410,15 +410,15 @@ async fn a_backup_after_a_restore_holds_nothing_left_out() {
 /// How many notes [`indexed`] writes: enough for an index of their own.
 const INDEXED: u32 = 4_100;
 
-/// Notes, and one object of the collection `code` makes, in one segment
-/// that has an index file.
-async fn indexed(writer: Writer, code: Mutation) -> Writer {
+/// Notes, and one object of the collection `creates_code` makes, in one
+/// segment that has an index file.
+async fn indexed(writer: Writer, creates_code: Mutation) -> Writer {
     let writer = writer.merging_with(Merging {
         clustered_above: 4_000,
         ..Merging::default()
     });
     writer
-        .commit(vec![create("notes"), code, self::code(1)])
+        .commit(vec![create("notes"), creates_code, code(1)])
         .await
         .unwrap();
     for from in (0..INDEXED).step_by(500) {
@@ -514,7 +514,9 @@ async fn a_damaged_index_does_not_stop_a_restore_where_format_1_is_written() {
         let (key, index) = indexes.next().expect("an index file is kept");
         let index: SegmentIndex = format::decode(key, Kind::Index, index).unwrap();
         assert_eq!(index.vectors.is_empty(), damaged);
-        for listed in target.blobs.list("").await.unwrap() {
+        let listed = target.blobs.list("").await.unwrap();
+        assert!(listed.iter().any(|file| file.key.contains("/index/")));
+        for listed in listed {
             let frame = target.blobs.get(&listed.key).await.unwrap();
             let stamp = u16::from_le_bytes([frame[5], frame[6]]);
             assert_eq!(stamp, DEFAULT_MAX_FORMAT, "{}", listed.key);

@@ -659,10 +659,14 @@ as for format 2. A backup that leaves something out is written as a record
 of version 2, which a build from before this cannot use; it can only be
 there once no such build can run.
 
-In such a backup, an index file that could not be read is kept as an
-empty one of format 1, which every cluster restores. A build from before
-VEL-85 stamped it format 3: a copy it made stays so, and is restored only
-where format 3 is written.
+A backup taken since the tenant first had such a collection, dropped or
+not, is restored only where format 3 is written: the checkpoint the restore
+writes lists it.
+
+In a backup that leaves something out, an index file that could not be
+read is kept as an empty one of format 1, so that it does not itself stop
+a restore. A build from before VEL-85 stamped it format 3: a copy it made
+stays so, and is restored only where format 3 is written.
 
 ## What rollback covers
 
