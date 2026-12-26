@@ -612,9 +612,8 @@ impl Drop for Database {
     fn drop(&mut self) {
         let admin = self.admin.clone();
         let names = [self.name.clone(), self.copy.clone()];
-        // From a runtime of its own: the test's cannot be blocked on. Its
-        // tasks go on meanwhile (see `new`): one of them part way through
-        // logging in would hold this up until Postgres gave up on it.
+        // From a runtime of its own: the test's cannot be blocked on. The
+        // test's tasks must go on meanwhile (see `new`).
         let dropped = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -631,7 +630,7 @@ impl Drop for Database {
 
 /// A login under way when a test's database is dropped, as a task its node
 /// left behind can have: Postgres drops no database until every login under
-/// way is over, and gives one that has gone quiet a minute.
+/// way is over, and gives each a minute from its start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
     let Some(database) = Database::new().await else {
