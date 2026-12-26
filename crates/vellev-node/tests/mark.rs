@@ -14,15 +14,17 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::sync::Semaphore;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
-    ObjectId, Partition, Property, TenantId,
+    ObjectId, Partition, Property, RequestId, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{End, Freshness, Marked, Node, NodeError, Settings, Tenant, LOOKED_OVER_EVERY};
+use vellev_node::{
+    End, Freshness, Marked, Node, NodeError, Settings, ShippedPoint, Tenant, LOOKED_OVER_EVERY,
+};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{
-    Coordinator, ManualClock, MemoryCoordinator, PartitionKey, PostgresCoordinator,
+    Coordinator, LogPosition, ManualClock, MemoryCoordinator, PartitionKey, PostgresCoordinator,
 };
-use vellev_storage::{Mutation, State};
+use vellev_storage::{Mutation, State, StorageError};
 
 /// What a store is to do at its next request of a kind.
 #[derive(Debug, Default)]
@@ -804,4 +806,137 @@ async fn a_database_restored_to_after_the_last_round_passes() {
     let (coordinator, _pool) = database.coordinator().await;
     let node = node_over(coordinator, store, |_| {});
     sound(&[&node]).await;
+}
+
+async fn committed(coordinator: &dyn Coordinator) -> LogPosition {
+    let committed = coordinator.committed(&key("acme")).await.unwrap();
+    committed.unwrap().log_position
+}
+
+/// Every object of the backup store, with its bytes.
+async fn held(backups: &Arc<dyn Blobs>) -> Vec<(String, Bytes)> {
+    let mut held = Vec::new();
+    for file in backups.list("").await.unwrap() {
+        let bytes = backups.get(&file.key).await.unwrap();
+        held.push((file.key, bytes));
+    }
+    held
+}
+
+fn not_covered<T: std::fmt::Debug>(refused: Result<T, NodeError>, what: &str) {
+    assert!(
+        matches!(
+            &refused,
+            Err(NodeError::Storage(StorageError::NotShipped { reason }))
+                if reason.contains("not covered")
+        ),
+        "{what}: {refused:?}"
+    );
+}
+
+/// DW-1139: a database restored under a tenant whose links reach past the
+/// restored position, its files intact. Shipping stalls, as the store being
+/// ahead or, where writes passed the links before it looked, as a fork. The
+/// operator's step starts it again: nothing shipped is deleted or changed,
+/// and no restore answers for the positions between the two histories.
+#[tokio::test]
+async fn shipping_is_started_again_after_the_database_is_restored() {
+    for forked in [false, true] {
+        let Some(database) = Database::new().await else {
+            return;
+        };
+        let store = Store::new();
+        let backups: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let shipping = |settings: &mut Settings| {
+            settings.backups = Some(backups.clone());
+            settings.backups_scheduled = false;
+            settings.shipping = true;
+        };
+
+        let (coordinator, pool) = database.coordinator().await;
+        let node = node_over(coordinator, store.clone(), shipping);
+        sound(&[&node]).await;
+        made(&node, "acme").await;
+        node.begin_shipping().await.unwrap();
+        node.ship_due().await.unwrap();
+        node.shutdown().await;
+        pool.close().await;
+        database.back_up().await;
+
+        // Written and shipped after the copy, and then lost to the database.
+        let (coordinator, pool) = database.coordinator().await;
+        let node = node_over(coordinator.clone(), store.clone(), shipping);
+        sound(&[&node]).await;
+        let tenant = node.tenant(&id("acme")).await.unwrap();
+        for n in 2..=4 {
+            tenant.write(vec![note(n)]).await.unwrap();
+        }
+        node.ship_due().await.unwrap();
+        let run = coordinator.shipping(&key("acme")).await.unwrap();
+        assert_eq!(run.stalled, None);
+        let newest = run.shipped.unwrap();
+        assert_eq!(newest, committed(coordinator.as_ref()).await);
+        sound(&[&node]).await;
+        drop(tenant);
+        node.shutdown().await;
+        pool.close().await;
+        database.restore().await;
+
+        let (coordinator, _pool) = database.coordinator().await;
+        coordinator.renew_era().await.unwrap();
+        let node = node_over(coordinator.clone(), store.clone(), shipping);
+        sound(&[&node]).await;
+        let restored_to = committed(coordinator.as_ref()).await;
+        assert!(restored_to < newest, "{restored_to:?} {newest:?}");
+        let tenant = node.tenant(&id("acme")).await.unwrap();
+        assert_eq!(tenant.read(count), 1, "the files are intact");
+        tenant.write(vec![note(10)]).await.unwrap();
+        let mut written = 2;
+        while forked && committed(coordinator.as_ref()).await <= newest {
+            tenant.write(vec![note(9 + written)]).await.unwrap();
+            written += 1;
+        }
+        assert_eq!(forked, committed(coordinator.as_ref()).await > newest);
+        node.ship_due().await.unwrap();
+        let why = coordinator.shipping(&key("acme")).await.unwrap().stalled;
+        let why = why.expect("stalled");
+        let starts = if forked { "fork:" } else { "T8:" };
+        assert!(why.starts_with(starts), "{why}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let between = chrono::Utc::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let current = tenant.read(count);
+        let before = held(&backups).await;
+        assert!(
+            node.restart_shipping(&id("acme")).await.unwrap(),
+            "forked: {forked}: the run is started again"
+        );
+        tenant.write(vec![note(20)]).await.unwrap();
+        node.ship_due().await.unwrap();
+        let run = coordinator.shipping(&key("acme")).await.unwrap();
+        assert_eq!(run.stalled, None);
+        let base = run.base.unwrap().position;
+        assert!(base > newest, "{base:?} {newest:?}");
+        assert_eq!(run.shipped, Some(committed(coordinator.as_ref()).await));
+        let after = held(&backups).await;
+        assert!(before.iter().all(|object| after.contains(object)));
+
+        // A position of the history the database lost, and a moment in it.
+        let lost = LogPosition(restored_to.0 + 1);
+        let asked = ShippedPoint::Position(lost);
+        let refused = node.restore_shipped(&id("acme"), asked, RequestId::generate());
+        not_covered(refused.await, "a position");
+        let asked = ShippedPoint::At(between);
+        let refused = node.restore_shipped(&id("acme"), asked, RequestId::generate());
+        not_covered(refused.await, "a moment");
+
+        let latest = node
+            .restore_shipped(&id("acme"), ShippedPoint::Latest, RequestId::generate())
+            .await
+            .unwrap();
+        assert!(latest.restored.restore.from >= base);
+        let tenant = node.tenant(&id("acme")).await.unwrap();
+        assert_eq!(tenant.read(count), current + 1);
+    }
 }
