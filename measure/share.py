@@ -286,9 +286,9 @@ def change_tail():
 
 
 def checkpoint_now(data):
-    """What a finished flush changes: the manifest the database names for the
-    tenant, committed only once its file is in the store (partition.rs:6442),
-    and the manifest files there."""
+    """The key of the tenant's newest committed file, as the database names it,
+    log or manifest (coordinator/mod.rs:103), and the manifest files in the
+    store. A finished flush has put one (partition.rs:3548, 6442)."""
     named = sh("docker", "exec", "pg", "psql", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "base",
                "-c", "select tenant, partition, manifest from vellev.partitions where tenant = 't0' order by 2").strip()
     if not named:
@@ -448,7 +448,9 @@ def fill_backlog():
         segment_files = [f for f in sh("sudo", "find", segments, "-type", "f").split() if "#" not in f]
         after = checkpoint_now(data)
         print(f"FILL after the kill: segment files {segment_files}; manifest before {before}, after {after}", flush=True)
-        if segment_files or after != before:
+        # The newest committed file moves with every write: it only has to be a log.
+        logs = all("/log/" in row.split("|")[2] for row in after[0].splitlines())
+        if segment_files or after[1] != before[1] or not logs:
             not_made("a flush finished: the backlog is not all unflushed on disk")
     finally:
         if frozen:
