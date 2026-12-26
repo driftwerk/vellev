@@ -1336,6 +1336,74 @@ async fn a_stopping_node_refuses_new_work_with_a_retry_and_finishes_what_it_was_
     assert_eq!(status, StatusCode::OK);
 }
 
+/// Wait until the node at `url` refuses new work, as one does that has
+/// begun to hand over.
+async fn refusing(http: &reqwest::Client, url: &str) {
+    let refused = async {
+        while answered(http, Method::GET, url, "/v1/limits", None).await.0
+            != StatusCode::SERVICE_UNAVAILABLE
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), refused)
+        .await
+        .expect("the stopping node begins to refuse");
+}
+
+/// DW-1267: a node that stops keeps every tenant until the last request it
+/// had taken on has ended. However long one of them takes, within what a
+/// peer waits, no write a client then makes through the peer fails: not
+/// one for the tenant of the slow request, nor for another.
+#[tokio::test]
+async fn one_slow_request_on_a_stopping_node_fails_no_write_made_through_a_peer() {
+    let (holding, leaving, staying) = leaving_and_staying().await;
+    leaving.ok(Method::PUT, "/v1/tenants/beta", None).await;
+    let beta_notes = "/v1/tenants/beta/collections/notes";
+    leaving
+        .ok(Method::PUT, beta_notes, Some(notes(supplied())))
+        .await;
+    let slow = a_write_held(&leaving, &holding).await;
+    let (http, url) = (leaving.http.clone(), leaving.url.clone());
+    let stopping = tokio::spawn(leaving.stop());
+    refusing(&http, &url).await;
+
+    // Longer than the client's tries last, told to wait a second between.
+    const HELD: Duration = Duration::from_secs(6);
+    let client = Client::connect(&[&staying.url], KEY, Options::default()).unwrap();
+    let write = |name: &'static str, n: u64| {
+        let notes = client.tenant(&tenant(name)).collection(&notes_named());
+        async move {
+            let content = content("hen", n, Some([1.0, 0.0]));
+            (name, notes.put(oid(n), &content).await.map(drop))
+        }
+    };
+    let writes = futures::future::join_all(
+        ["acme", "beta"]
+            .into_iter()
+            .flat_map(|name| (2..5).map(move |n| (name, n)))
+            .map(|(name, n)| write(name, n)),
+    );
+    let (written, ()) = tokio::join!(writes, async {
+        tokio::time::sleep(HELD).await;
+        holding.puts.release();
+    });
+    let failed: Vec<_> = written.iter().filter(|(_, wrote)| wrote.is_err()).collect();
+    assert!(
+        failed.is_empty(),
+        "writes failed while the node stopped: {failed:?}"
+    );
+
+    let (status, _, _) = slow.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "the slow write is finished");
+    stopping.await.unwrap();
+    for (name, n) in [("acme", 1), ("acme", 4), ("beta", 4)] {
+        let notes = client.tenant(&tenant(name)).collection(&notes_named());
+        let found = notes.get(oid(n)).await.unwrap();
+        assert!(found.is_some(), "{name} has object {n}");
+    }
+}
+
 /// What became of a write held in flight for ever at a node stopped as
 /// `stop` stops it.
 struct HandedOver {
