@@ -657,10 +657,17 @@ impl Unflushed {
     /// with no more than [`AT_ONCE`] under way, as [`press`] asks. One not
     /// asked for now is asked for as the write is tried again. One whose
     /// flushes are failing takes no other's place, and is tried again as its
-    /// backoff allows. One already asked for, or with nothing to flush, takes
-    /// no place and waits for none.
+    /// backoff allows. One with nothing to flush takes no place and waits for
+    /// none. One already asked for takes no other, and its flush task is woken
+    /// again: the wake-up may have been used up on a flush that failed. It is
+    /// not marked afresh, as a flush that ends meanwhile would leave it marked
+    /// with no place among those asked.
     pub(crate) fn ask_flush(&self, work: &Arc<TenantWork>) {
-        if work.pressed.load(Ordering::SeqCst) || work.writer.partition().figures().unflushed == 0 {
+        if work.writer.partition().figures().unflushed == 0 {
+            return;
+        }
+        if work.pressed.load(Ordering::SeqCst) {
+            let _ = work.flushes.try_send(());
             return;
         }
         let mut held = self.held.lock().expect("unflushed lock");
@@ -668,6 +675,7 @@ impl Unflushed {
         // asked for while this one waited for the lock, and a tenant takes
         // one place at most.
         if work.pressed.load(Ordering::SeqCst) {
+            let _ = work.flushes.try_send(());
             return;
         }
         if !work.failing() {
@@ -974,6 +982,7 @@ fn adds_no_rows(mutation: &Mutation) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -987,14 +996,11 @@ mod tests {
     use vellev_storage::Mutation;
 
     use super::{FOR_CORRECTIONS, FOR_THE_DEAD};
-    use crate::{Node, Settings};
+    use crate::{Node, Settings, Tenant};
 
-    /// Two writes of one tenant refused at once, each having seen no flush
-    /// asked for before either has the lock, take one place between them.
-    /// The runtime has one thread, which the test keeps, so the flush asked
-    /// for cannot run in between.
-    #[tokio::test]
-    async fn two_refusals_of_one_tenant_at_once_take_one_place() {
+    /// A node holding one tenant with one row not yet flushed, and no bound
+    /// that would ask for its flush.
+    async fn one_unflushed_row() -> (Node, Arc<Tenant>) {
         let store = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
         let settings = Settings {
             warm: None,
@@ -1034,6 +1040,16 @@ mod tests {
             only_if_version: None,
         };
         tenant.write(vec![collection, row]).await.unwrap();
+        (node, tenant)
+    }
+
+    /// Two writes of one tenant refused at once, each having seen no flush
+    /// asked for before either has the lock, take one place between them.
+    /// The runtime has one thread, which the test keeps, so the flush asked
+    /// for cannot run in between.
+    #[tokio::test]
+    async fn two_refusals_of_one_tenant_at_once_take_one_place() {
+        let (node, tenant) = one_unflushed_row().await;
 
         let unflushed = node.0.unflushed.clone();
         let held = unflushed.held.lock().unwrap();
@@ -1051,6 +1067,29 @@ mod tests {
         }
 
         assert_eq!(unflushed.held.lock().unwrap().asked.len(), 1);
+    }
+
+    /// A tenant already asked for, whose wake-up has been used up, is sent
+    /// one again by a refused write, and takes no second place.
+    #[tokio::test]
+    async fn a_tenant_already_asked_for_is_woken_again_and_takes_no_place() {
+        let (node, tenant) = one_unflushed_row().await;
+        // Marked, with nothing sent to its flush task: it looks by itself
+        // only after a minute or more.
+        tenant.work.pressed.store(true, Ordering::SeqCst);
+
+        node.0.unflushed.ask_flush(&tenant.work);
+
+        assert!(tenant.work.pressed.load(Ordering::SeqCst));
+        assert_eq!(node.0.unflushed.held.lock().unwrap().asked.len(), 0);
+        let flushed = async {
+            while tenant.partition().figures().unflushed != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), flushed)
+            .await
+            .expect("the flush task was not woken");
     }
 
     /// A tenant as far past its share as corrections are let, with as much of

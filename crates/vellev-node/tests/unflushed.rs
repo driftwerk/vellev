@@ -1151,6 +1151,65 @@ async fn rows_sent_again_unchanged_make_no_room_for_a_larger_one() {
     );
 }
 
+/// A tenant asked for, whose flush failed and which was then flushed from
+/// elsewhere, so that no failed flush is left to be tried again.
+async fn failed_then_flushed_elsewhere(store: &Store, node: &Node) -> Arc<Tenant> {
+    let acme = tenant(node, "acme").await;
+    store.fail(&["acme"]);
+    until_refused(&acme).await;
+    until("no flush was tried", || node.flushing().failed >= 1).await;
+    store.fail(&[]);
+    acme.flush().await.unwrap();
+    acme
+}
+
+/// The wake-up for a flush asked for is used up as the flush fails. A flush
+/// from elsewhere then goes through, and rows are there again before the
+/// tenant's flush task looks: a write refused now still has its flush.
+#[tokio::test]
+async fn a_write_refused_after_a_flush_made_elsewhere_still_gets_its_flush() {
+    let store = Store::on_disk();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+        settings.flush_backoff = Duration::from_secs(3);
+    });
+    let acme = failed_then_flushed_elsewhere(&store, &node).await;
+
+    let mut from = 5000;
+    loop {
+        let batch: Vec<Mutation> = (from..from + 10).map(note).collect();
+        match acme.write(batch).await {
+            Ok(_) => from += 10,
+            Err(NodeError::OwnWrites { .. }) => break,
+            Err(other) => panic!("{other}"),
+        }
+    }
+
+    until("the refused write had no flush", || {
+        acme.partition().figures().unflushed == 0
+    })
+    .await;
+}
+
+/// As above with no write refused, as where the client has stopped trying:
+/// the tenant is still flushed, and so gives up its place.
+#[tokio::test]
+async fn a_tenant_still_asked_for_is_flushed_with_no_write_refused_again() {
+    let store = Store::on_disk();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+        settings.flush_backoff = Duration::from_secs(3);
+    });
+    let acme = failed_then_flushed_elsewhere(&store, &node).await;
+
+    written(&acme, 5000..5010).await;
+
+    until("the tenant was never flushed", || {
+        acme.partition().figures().unflushed == 0
+    })
+    .await;
+}
+
 /// The flushes asked for writes refused until they have had one are no more
 /// at once than those asked for to make room, however many tenants wait.
 #[tokio::test]

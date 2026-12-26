@@ -5275,12 +5275,15 @@ impl Inner {
                     }
                     continue;
                 }
-                // One that failed is tried again on its own, if no write
-                // asks, but never sooner than its backoff lets it.
-                let due = std::mem::take(&mut asked) || work.flush_retried_at().is_some();
                 // Asked for before this flush, which therefore answers it:
                 // one asked for while it is under way stays asked for.
                 let early = work.pressed.load(Ordering::SeqCst);
+                // One that failed is tried again on its own, if no write
+                // asks, but never sooner than its backoff lets it. One still
+                // asked for is due on any wake: a flush made elsewhere may
+                // have ended the backoff its wake-up was used up before, and
+                // it may have a place no write will ask about again.
+                let due = std::mem::take(&mut asked) || early || work.flush_retried_at().is_some();
                 if due
                     && work.read(State::unflushed) >= work.flush_at()
                     && work.flush_may_be_tried()
