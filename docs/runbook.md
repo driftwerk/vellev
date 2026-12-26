@@ -711,14 +711,15 @@ collection's id, which a restore keeps.
      you do. The audit log says which tenants had a key revoked, but not
      which key: ask whoever revoked it. If that cannot be told, issue the
      tenant a new key, have its clients moved to it, and revoke all its older
-     ones. Then open every tenant: one removed since the dump may not open
+     ones. Keys issued since the dump are gone: issue new ones to the clients
+     that used them. Then open every tenant: one removed since the dump may not open
      (see below). Do step 4 of "What to do" below. Last, remove again the
      tenants removed since the dump. **Removing a tenant deletes every file in
      the store under its name**, so remove one again only when both of these
      hold. First, the audit log (the README's "Audit log") shows it was
      removed after the dump, when and by whom: `DELETE` on
-     `/v1/tenants/{tenant}`. Second, its owner confirms that it should still
-     be removed and that no tenant of that name was made after that. The log
+     `/v1/tenants/{tenant}` with the outcome `ok`. Second, its owner confirms
+     that it should still be removed and that no tenant of that name was made after that. The log
      cannot confirm this alone: each event is only in the log of the node that
      received the request, so read the logs of every node that ran since the
      dump, those since replaced and the runs before this restart included,
@@ -726,7 +727,7 @@ collection's id, which a restore keeps.
      same route, or by `POST` on `/v1/tenants/{tenant}/restore`: if there is
      such a line after the removal, whatever its outcome, do not remove the
      tenant. The newer tenant's files are under the same name, and would go
-     too. If either is missing, leave the tenant.
+     too. If either of the two conditions is not met, leave the tenant.
 
   After a failover, or if the database is already restored, do not restore
   it again: stop every node, skip step 2, then do steps 3 to 5.
