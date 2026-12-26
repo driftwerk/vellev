@@ -1632,6 +1632,9 @@ pub struct Writer {
     /// How many flushes have asked for the building lock: see
     /// [`Self::flushes_asked_for_building`].
     flushes_asked: AtomicUsize,
+    /// How many cleans have asked for the building lock: see
+    /// [`Self::cleans_asked_for_building`].
+    cleans_asked: AtomicUsize,
     /// A gate a checkpoint waits at once adopted, with what it took out of
     /// memory, if a test has set one: where one may be dropped. See
     /// [`Self::hold_checkpoints_once_adopted`].
@@ -2136,6 +2139,7 @@ impl Writer {
             asked_gate: std::sync::Mutex::new(None),
             rows_pass_gate: std::sync::Mutex::new(None),
             flushes_asked: AtomicUsize::new(0),
+            cleans_asked: AtomicUsize::new(0),
             adopted_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             discarded_probe: std::sync::Mutex::new(None),
@@ -2262,6 +2266,9 @@ impl Writer {
     /// The building lock, for `holder`, its wait and then its hold timed.
     async fn building(&self, holder: Holder) -> Building<'_> {
         let asked = Instant::now();
+        if holder == Holder::Clean {
+            self.cleans_asked.fetch_add(1, Ordering::SeqCst);
+        }
         if holder == Holder::Flush {
             self.flushes_asked.fetch_add(1, Ordering::SeqCst);
         }
@@ -5164,6 +5171,13 @@ impl Writer {
     #[doc(hidden)]
     pub fn flushes_asked_for_building(&self) -> usize {
         self.flushes_asked.load(Ordering::SeqCst)
+    }
+
+    /// How many cleans have asked for the building lock since the writer
+    /// opened, as [`Self::flushes_asked_for_building`] counts flushes.
+    #[doc(hidden)]
+    pub fn cleans_asked_for_building(&self) -> usize {
+        self.cleans_asked.load(Ordering::SeqCst)
     }
 
     /// Hold every checkpoint from now on once it is committed and adopted,

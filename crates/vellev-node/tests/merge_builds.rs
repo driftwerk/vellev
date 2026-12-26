@@ -1142,15 +1142,15 @@ async fn a_requested_clean_gives_way_to_a_hold_lost() {
     let before = files().await;
     let writer = held.writer().clone();
     let building = writer.building_when_free().await;
+    let asked = writer.cleans_asked_for_building();
     let request = tokio::spawn({
         let held = held.clone();
         async move { held.compact(Duration::ZERO).await }
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        !request.is_finished(),
-        "a clean waits for the building lock"
-    );
+    until(30, "the clean never asked for the building lock", || {
+        writer.cleans_asked_for_building() > asked
+    })
+    .await;
     held.lose_hold();
     drop(building);
     let answered = within(30, "the request never ended", request)
