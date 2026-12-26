@@ -433,9 +433,13 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     };
     assert!(!of_gone(files.0.clone()).is_empty(), "{files:?}");
     tokio::time::sleep(CLAIM + Duration::from_secs(1)).await;
-    // Refused or passing over it: the files say which did no harm.
-    let _ = served.node.purge_due().await;
+    // Asked of another node, never started: one found behind by a purge
+    // must end, and `served` is to go on. Whether it refuses or passes over
+    // it, the files say it did no harm.
+    let asked = backing_up(&cluster, &backups, long).await;
+    let _ = asked.node.purge_due().await;
     assert_eq!((kept(&cluster.blobs()).await, kept(&backups).await), files);
+    asked.stop().await;
 
     coordinator.renew_era().await.unwrap();
     tokio::time::timeout(Duration::from_secs(60), starting)
