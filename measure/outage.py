@@ -804,7 +804,7 @@ def first_starts(order):
         print(f"QUEUED: opens waited their turn in {len(waited)} of {len(fixed)} copies of the fix", flush=True)
         if len(waited) != len(fixed) or not fixed:
             results.append(("P", "FAIL", 0))
-    for arm, name in (("M", "main"), ("P", "08d1d140"), ("F", "08d1d140 keeping the one log"), ("W", "the way out")):
+    for arm, name in (("M", "main"), ("P", "8547a5f9"), ("F", "8547a5f9 keeping the one log"), ("W", "the way out")):
         mine = [verdict for a, verdict, _ in results if a == arm]
         print(f"FIRST {name}: {mine.count('PASS')} passed, {mine.count('UNSETTLED')} unsettled, "
               f"{mine.count('FAIL')} failed, of {len(mine)} copies", flush=True)
