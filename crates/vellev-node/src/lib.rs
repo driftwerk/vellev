@@ -4204,7 +4204,8 @@ impl Node {
         }
         // No copy is to be had while a writer's open is under way here, or
         // reads are held off after one gave up. The write goes on to it: if
-        // it then cannot embed, `give_up_if_unable` gives the tenant up.
+        // it then cannot embed, `give_up_if_unable` gives the tenant up,
+        // unless it did so in the last 60 s.
         let reader = match self.current_copy(tenant).await {
             Err(NodeError::Opening { .. }) => return Ok(()),
             reader => reader?,
