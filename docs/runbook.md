@@ -693,7 +693,12 @@ and asking starts a new step. The command draws a new request id each time,
 so running it again does not finish the first step: it starts another,
 which may commit another restore. The same id starts another step too where
 the run has stalled since, or where something has come past the first one's
-commit; where the run is sound it is answered with where the run is based.
+commit; where the run is sound it is answered with where the run is based,
+if a step based it there, and otherwise refused as not stalled.
+
+**A success answer just after a database restore does not prove that backup is
+running:** until the stall is noticed, an old request asked again is still
+answered with success. Check `backups status` after the tenant's next writes.
 
 #### If the step is refused
 
@@ -711,7 +716,12 @@ These refusals pass:
   have been noticed yet, so look at `backups status` again after the
   tenant's next writes. Otherwise there is nothing to do.
 
-**The rest are permanent:** asking again is answered the same.
+So does a `503` for the coordinator or a store not answering, another node
+holding the tenant, a lost lease, or a node stopping or restarting: ask again.
+A `500` gives no reason in its answer: it is in the node's log. A damaged
+link, break or log is answered so.
+
+**These are permanent:** asking again is answered the same.
 
 - the run is stalled for another reason than `T8:` or `fork:`, the
   `names no head of it` one among them;

@@ -375,12 +375,13 @@ impl Inner {
         // base, nor a link, nor another step's break. The database may since
         // have been restored to an earlier time, and basing the run there
         // would ship into what is there already.
-        let newest = shipper.newest_linked(incarnation).await?;
-        let cut = recorded.map(|done| done.position).filter(|at| {
-            *at > current.position
-                && newest.is_none_or(|newest| newest < *at)
-                && made.iter().all(|found| found.before <= *at)
-        });
+        let cut = match recorded.map(|done| done.position) {
+            Some(at) if at > current.position && made.iter().all(|found| found.before <= at) => {
+                let newest = shipper.newest_linked(incarnation).await?;
+                newest.is_none_or(|newest| newest < at).then_some(at)
+            }
+            _ => None,
+        };
         // With its break put, it is finished from the two, not from where
         // the histories parted: that may no longer be told, rows forgotten
         // since.
@@ -466,7 +467,8 @@ impl Inner {
 
     /// Put `step`'s break, then base the run at its checkpoint: in that
     /// order, so that no link is made past a break not said. Whether the run
-    /// is based there now.
+    /// is based there now; based past it, the step is refused, as the answer
+    /// would name a base the run is not at.
     async fn based_past(
         &self,
         shipper: &Shipper,
@@ -476,10 +478,16 @@ impl Inner {
         step: Break,
     ) -> Result<bool> {
         breaks::put(store, timeline, step).await?;
-        Ok(match shipper.rebase(incarnation, step.before).await? {
-            Begin::Based(base) | Begin::Already(base) => base.position >= step.before,
-            Begin::Idle(_) | Begin::NeedsFlush => false,
-        })
+        match shipper.rebase(incarnation, step.before).await? {
+            Begin::Based(base) | Begin::Already(base) if base.position > step.before => {
+                Err(NodeError::NotRestartable(format!(
+                    "the run was not based at position {}; ask again",
+                    step.before.0
+                )))
+            }
+            Begin::Based(base) | Begin::Already(base) => Ok(base.position == step.before),
+            Begin::Idle(_) | Begin::NeedsFlush => Ok(false),
+        }
     }
 
     /// Start the run of shipping `key` over at `checkpoint`, the one a
