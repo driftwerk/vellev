@@ -1,0 +1,69 @@
+# DW-1214 scratch. DO NOT MERGE.
+# `all` must pass. The other jobs each undo one line, and there a failing test
+# is the expected result.
+#   not-remembered  copy_load: a_writer_that_comes_after_a_failed_load_waits_for_what_it_held
+#                   and a_writer_gives_up_on_what_a_failed_load_holds_past_its_bound, by assertion
+#   late-told       node: a_read_asking_as_waiters_leave_a_failed_load_opens_the_copy_kept, which
+#                   shows its second read takes over the failed entry
+name: DW-1214 step 2
+on:
+  push:
+    branches: ['dw-1214-check-17']
+permissions:
+  contents: read
+jobs:
+  all:
+    name: All in place
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: vellev-node
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-node --no-fail-fast
+      - name: vellev-storage
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-storage --no-fail-fast
+      - name: vellev
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev --no-fail-fast
+  without:
+    name: Without ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: not-remembered
+            run: -p vellev-node --test copy_load --test open_wait
+          - name: late-told
+            run: -p vellev-node --test node -- a_read_asking_as_waiters
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - run: git apply .github/mutations/${{ matrix.name }}.patch
+      - run: cargo test --locked --no-fail-fast ${{ matrix.run }}

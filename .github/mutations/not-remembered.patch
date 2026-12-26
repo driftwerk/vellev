@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-node/src/reading.rs b/crates/vellev-node/src/reading.rs
+index 7ef84a13..df4ea743 100644
+--- a/crates/vellev-node/src/reading.rs
++++ b/crates/vellev-node/src/reading.rs
+@@ -1185,7 +1185,7 @@ impl Inner {
+             .get(tenant)
+             .is_some_and(|held| Arc::ptr_eq(held, following) && held.get().is_none());
+         if unopened && !still_asked {
+-            open.drop_copy(tenant);
++            open.followers.remove(tenant);
+         }
+     }
+ 

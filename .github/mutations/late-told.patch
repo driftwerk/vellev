@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-node/src/reading.rs b/crates/vellev-node/src/reading.rs
+index 7ef84a13..a8078058 100644
+--- a/crates/vellev-node/src/reading.rs
++++ b/crates/vellev-node/src/reading.rs
+@@ -293,7 +293,7 @@ impl Opening {
+     /// than loading again in its turn (DW-1214).
+     fn failed_since(&self, joined: u64) -> Option<NodeError> {
+         let failed = self.failed.lock().expect("failed lock");
+-        let error = failed.1.clone().filter(|_| failed.0 > joined)?;
++        let error = failed.1.clone().filter(|_| failed.0 > 0 && joined < u64::MAX)?;
+         Some(NodeError::LoadFailed(error))
+     }
+ 
