@@ -684,6 +684,13 @@ impl Node {
         self.0.replays.marks()
     }
 
+    /// How many tenants no new copy may be begun of, as a writer's open of
+    /// each sizes its backlog or waits in line.
+    #[doc(hidden)]
+    pub fn copies_held_back(&self) -> usize {
+        0
+    }
+
     /// How many tenants this node keeps copies of for reads.
     pub fn copies(&self) -> usize {
         self.0.opened().followers.len()
