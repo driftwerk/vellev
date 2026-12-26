@@ -13811,3 +13811,52 @@ async fn every_caller_of_an_overtaken_retry_is_given_the_newer_writer() {
     }
     assert_eq!(failed, 1);
 }
+
+/// A retry whose lease the coordinator of `node` will not renew as it ends:
+/// both callers are told, and the node lists no writer.
+async fn a_retry_not_renewed(slowly: Duration, fail: fn(&Unrenewing)) -> (u64, u64, u64) {
+    let cluster = Cluster::new();
+    written_and_given_up(&cluster).await;
+    let coordinator = Arc::new(Unrenewing {
+        slowly,
+        ..Unrenewing::new(cluster.coordinator.clone())
+    });
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    let callers = a_retry_under_way(&cluster, &node).await;
+    fail(&coordinator);
+    for caller in callers {
+        assert!(caller.await.unwrap().is_err());
+    }
+    assert!(!node.writes_for(&tenant("acme")), "listed");
+    let leases = node.leases();
+    (leases.acquired, leases.released, leases.lost)
+}
+
+/// DW-1058. A retry whose renewal fails gives its lease back: with the
+/// first try's, two given back and none lost.
+#[tokio::test(start_paused = true)]
+async fn a_retry_whose_renewal_fails_gives_its_lease_back() {
+    let counted = a_retry_not_renewed(Duration::ZERO, |coordinator| {
+        coordinator.failing.store(true, Ordering::SeqCst)
+    })
+    .await;
+    assert_eq!(counted, (2, 2, 0));
+}
+
+/// DW-1058. A retry whose renewal is not answered in time gives its lease
+/// back too.
+#[tokio::test(start_paused = true)]
+async fn a_retry_whose_renewal_takes_too_long_gives_its_lease_back() {
+    let counted = a_retry_not_renewed(LEASE, |_| ()).await;
+    assert_eq!(counted, (2, 2, 0));
+}
+
+/// DW-1058. A retry whose renewal is refused has lost its lease.
+#[tokio::test(start_paused = true)]
+async fn a_retry_whose_renewal_is_refused_has_lost_its_lease() {
+    let counted = a_retry_not_renewed(Duration::ZERO, |coordinator| {
+        coordinator.refusing.store(true, Ordering::SeqCst)
+    })
+    .await;
+    assert_eq!(counted, (2, 1, 1));
+}
