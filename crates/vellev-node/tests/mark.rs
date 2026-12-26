@@ -577,8 +577,12 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
             .filter_map(|file| file.key.rsplit('/').next()?.parse::<u64>().ok())
             .max()
             .expect("a mark listed");
-        // Less the two puts that may be under way, and those kept.
-        assert!(greatest >= before - 8, "{greatest} listed, {before} before");
+        // Two puts may be under way, so `before - 2` unless the walk
+        // stalls; the rest is slack for a loaded machine.
+        assert!(
+            greatest >= before.saturating_sub(8),
+            "{greatest} listed, {before} before"
+        );
         let probe = format!("probe-{listings}");
         c.create_tenant(&id(&probe)).await.unwrap();
         c.tenant(&id(&probe)).await.unwrap();
