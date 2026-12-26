@@ -77,6 +77,8 @@ jobs:
           cache-to: type=gha,mode=max
       - run: cargo build --release --locked -p vellev-bench
         if: steps.changes.outputs.needed == 'true'
+      - name: Planted failure
+        run: exit 1
       - name: Fetch the 100k slice and check it
         if: steps.changes.outputs.needed == 'true'
         run: |

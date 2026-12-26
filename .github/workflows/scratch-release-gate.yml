@@ -1,0 +1,21 @@
+name: Scratch release gate proof
+
+# Never merged: calls the gate as publish.yml does, and publishes nothing.
+on:
+  push:
+    branches: [vel-16-release-gate-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Benchmark
+    uses: ./.github/workflows/bench-gate.yml
+
+  publish:
+    name: Would publish
+    runs-on: ubuntu-latest
+    needs: [benchmark]
+    steps:
+      - run: echo "published"
