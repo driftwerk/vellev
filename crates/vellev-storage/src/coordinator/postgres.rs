@@ -1339,6 +1339,29 @@ impl Coordinator for PostgresCoordinator {
         Ok(self.row(key).await?.as_ref().map(Snapshot::committed))
     }
 
+    /// One statement on the one row: the holder is the row's, as `holder`
+    /// takes it, only while the lease has not run out by the database's own
+    /// clock, and is none after.
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>> {
+        let row = snapshot(
+            "SELECT generation, incarnation,
+                    CASE WHEN lease_expires_at > now() THEN lease_holder END AS lease_holder,
+                    lease_expires_at, log_position, manifest, restores,
+                    (SELECT era FROM vellev.cluster) AS era
+             FROM vellev.partitions WHERE tenant = $1 AND partition = $2",
+            key,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| {
+            let holder = row.lease_holder.clone().map(NodeId::from);
+            (row.committed(), holder)
+        }))
+    }
+
     async fn cleaned(&self, key: &PartitionKey) -> Result<Option<Cleaned>> {
         self.cleaned_row(key)
             .await?

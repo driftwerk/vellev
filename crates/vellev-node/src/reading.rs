@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::time::Instant;
 
 use tokio::sync::OnceCell;
-use vellev_core::{CollectionName, Embedding, TenantId};
+use vellev_core::{CollectionName, Embedding, NodeId, TenantId};
 use vellev_embed::Embedders;
 use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogPosition};
 use vellev_storage::format::FORMAT_VERSION;
@@ -279,7 +279,7 @@ impl Node {
                 // have committed what it never applied.
                 Freshness::Strong => {
                     asked = true;
-                    let committed = self.committed(tenant).await?;
+                    let (committed, holder) = self.committed_held(tenant).await?;
                     partition.readable().await;
                     let all = !writer.work.writer.is_closed()
                         && committed.generation == writer.work.writer.lease().generation
@@ -288,8 +288,9 @@ impl Node {
                     // Past what was read as committed: a commit landed since,
                     // or the database was restored and another node writes on
                     // from there, which only the holder's name tells (DW-997).
+                    // The holder is the one read with the committed state, of
+                    // the same moment, and no second call is made for it.
                     if all && partition.read(State::position) > committed.log_position {
-                        let holder = self.0.coordinator.holder(&key(tenant)).await?;
                         holder.as_ref() == Some(&self.0.settings.node)
                     } else {
                         all
@@ -360,6 +361,16 @@ impl Node {
         self.0
             .coordinator
             .committed(&key(tenant))
+            .await?
+            .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))
+    }
+
+    /// The committed state of `tenant` and who holds its lease, read in one
+    /// call of the coordinator.
+    async fn committed_held(&self, tenant: &TenantId) -> Result<(Committed, Option<NodeId>)> {
+        self.0
+            .coordinator
+            .committed_held(&key(tenant))
             .await?
             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))
     }
