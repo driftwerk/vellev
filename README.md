@@ -502,7 +502,9 @@ when the same tenant's keeps being.
 
 The rows not yet flushed are bounded in bytes too, and writes are refused
 with 429 and a `retry-after` past that bound or near the memory limit
-(`vellev_writes_held_for_memory_total`). Deletes and changes to collections,
+(`vellev_writes_held_for_memory_total`; those refused as the whole node's
+memory was at its line are counted in
+`vellev_writes_held_at_memory_line_total` too). Deletes and changes to collections,
 which add no rows, are always taken. **This does not bound the node's
 memory: large writes can still get it killed, even one sender at a time.**
 In tests on 2 GiB, 20
@@ -557,7 +559,9 @@ One tenant's data is held to a share of the node besides:
 live rows together. This is judged by what the node reckons rows take, not by
 the process's measured memory. A write that would take it past is refused with
 507 `over_capacity` (`vellev_writes_over_capacity_total`), which sending again
-does not change: delete rows first, or give the node more memory. Deletes are always taken, and a write that only
+does not change: delete rows first, or give the node more memory. Neither
+this limit nor the one on one write refuses a delete (a tenant's backlog and
+rate limits still can), and a write that only
 changes rows there are, taking no more between them than those rows did, is
 taken a twelfth past the share: it is the write's total that is judged, not
 each row. Where it is too much only with writes of the tenant's still being made,

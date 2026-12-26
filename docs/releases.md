@@ -84,7 +84,8 @@ would take a tenant's data past its share of the node with 507
 `over_capacity`, a new code that a client of 0.1 reads as unknown. A write
 refused with 413 can be sent as smaller batches. That does not help a tenant
 refused with 507, which is over its share: delete rows, or use a node with more
-memory.
+memory. The cap on one write, 128 MiB on a node of 2 GiB, is not shown to be
+safe: a write under it may still get a node killed as it restarts.
 
 A tenant's share is `VELLEV_TENANT_MEMORY_PERCENT` of the cgroup's
 `memory.max`, 25 unless set; 0 turns it off. **A tenant already over its share
@@ -93,7 +94,9 @@ delete rows, raise the share, or give the node more memory. A write that only
 changes rows there are, taking no more between them than they did, is taken a
 twelfth past it. New counters: `vellev_writes_over_capacity_total`,
 `vellev_writes_held_for_own_writes_total`,
-`vellev_writes_held_for_dead_rows_total` and
+`vellev_writes_held_for_dead_rows_total`,
+`vellev_writes_held_at_memory_line_total` (those of the writes held for memory
+that were refused at the whole node's line) and
 `vellev_writes_never_fitting_total`.
 
 **The share limits one tenant's size. It is not a promise that a node can
