@@ -1,0 +1,17 @@
+diff --git a/crates/vellev-node/src/unflushed.rs b/crates/vellev-node/src/unflushed.rs
+index 41ed968a..c15bd218 100644
+--- a/crates/vellev-node/src/unflushed.rs
++++ b/crates/vellev-node/src/unflushed.rs
+@@ -664,12 +664,6 @@ impl Unflushed {
+             return;
+         }
+         let mut held = self.held.lock().expect("unflushed lock");
+-        // Looked at again: another write of the tenant's may have had it
+-        // asked for while this one waited for the lock, and a tenant takes
+-        // one place at most.
+-        if work.pressed.load(Ordering::SeqCst) {
+-            return;
+-        }
+         if !work.failing() {
+             held.asked.retain(|asked| {
+                 asked.upgrade().is_some_and(|tenant| {
