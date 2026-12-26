@@ -1,0 +1,14 @@
+diff --git a/crates/vellev-node/src/lib.rs b/crates/vellev-node/src/lib.rs
+index db7c816c..70b1b54a 100644
+--- a/crates/vellev-node/src/lib.rs
++++ b/crates/vellev-node/src/lib.rs
+@@ -1613,8 +1613,7 @@ impl Tenant {
+                 });
+                 return NodeError::OwnWrites {
+                     tenant: self.work.id.clone(),
+-                    wait: left
+-                        .max(self.work.flush_backoff)
++                    wait: self.work.flush_backoff
+                         .max(Duration::from_secs(1)),
+                 };
+             }

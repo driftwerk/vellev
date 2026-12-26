@@ -1,0 +1,15 @@
+diff --git a/crates/vellev-node/src/unflushed.rs b/crates/vellev-node/src/unflushed.rs
+index 689db47a..e42ce296 100644
+--- a/crates/vellev-node/src/unflushed.rs
++++ b/crates/vellev-node/src/unflushed.rs
+@@ -732,9 +732,7 @@ impl Unflushed {
+         };
+         // One that adds nothing, rows sent again as they are among them,
+         // takes its tenant no further, however far past it is.
+-        if bytes == 0 {
+-            return Ok(());
+-        }
++        
+         // Published before a commit gives back the room it held.
+         let figures = work.writer.partition().figures();
+         let in_flight = work.coming.load(Ordering::SeqCst)
