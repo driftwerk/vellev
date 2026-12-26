@@ -1576,7 +1576,15 @@ async fn the_cache_counters_read_zero_before_its_budget_is_known() {
         },
     )
     .counting_cache(|| None);
-    assert!(!none.metrics().encoded().contains("vellev_cache_evictions"));
+    let text = none.metrics().encoded();
+    assert!(!text.contains("vellev_cache_evictions"));
+    for name in [
+        "vellev_cache_copy_failures",
+        "vellev_cache_vectors_held",
+        "vellev_cache_loading_wait_seconds",
+    ] {
+        assert!(!text.contains(name), "no cache, yet {name}: {text}");
+    }
 }
 
 /// What the cache's size limit has done is reported (DW-986): the budget as

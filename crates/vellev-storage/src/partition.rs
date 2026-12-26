@@ -817,13 +817,14 @@ impl Partition {
     /// With neither, a store that keeps copies fetches the file into its
     /// copy, a part at a time, and the copy is read in place. Vectors a
     /// store keeps copies of are not read whole into memory, but for the
-    /// last case below: they may be more than it holds. A copy whose disk does not answer, or does not
-    /// take the file, fails the load, to be tried again, and one that
-    /// answers slowly is waited for as long as it gets on. Only from a
-    /// store that keeps no copies at all, which a node is not run on, are
-    /// they fetched and held in memory; anywhere but on Unix, where no file
-    /// is read in place; and where each copy fetched is taken away before it
-    /// is read, which is counted ([`CacheCounts::vectors_held`]).
+    /// last case below: they may be more than it holds. A copy whose disk
+    /// does not answer, or does not take the file, fails the load, to be
+    /// tried again, and one that answers slowly is waited for as long as it
+    /// gets on. Only from a store that keeps no copies at all, which a node
+    /// is not run on, are they fetched and held in memory; anywhere but on
+    /// Unix, where no file is read in place; and where each copy fetched is
+    /// taken away before it is read, which is counted
+    /// ([`CacheCounts::vectors_held`]).
     async fn column(&self, key: &str, held: Option<Column>) -> Result<Column> {
         self.own(key)?;
         let in_place = cfg!(unix);

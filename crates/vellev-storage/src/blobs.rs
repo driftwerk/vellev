@@ -4351,7 +4351,10 @@ mod tests {
     #[tokio::test]
     async fn a_copy_the_disk_does_not_answer_for_in_time_is_counted() {
         let told = Arc::new(crate::spill::SpillsTold::default());
-        told.taken_up_in.store(1_000, Ordering::SeqCst);
+        // Far longer than a stall of the test's own thread: a step that
+        // had answered by the time the wait for it was looked at again
+        // would not be given up.
+        told.taken_up_in.store(5_000, Ordering::SeqCst);
         let disk =
             Disk::new(Duration::from_millis(100), 20 * 1024 * 1024, 4).spills_told(told.clone());
         let (_dir, cached) = cache();
@@ -4361,6 +4364,13 @@ mod tests {
         let bytes = Bytes::copy_from_slice(spill.bytes());
         cached.put_spilled(&vectors(1), bytes, spill).await.unwrap();
         assert_eq!(CacheCounts::process().copies_failed(), 1);
+        // The step given up runs on: let it end before the directory goes,
+        // or it could make it again.
+        let began = std::time::Instant::now();
+        while told.taken_up_ended.load(Ordering::SeqCst) == 0 {
+            assert!(began.elapsed() < Duration::from_secs(60), "never ended");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// DW-1174: a turn to write a copy that is not had is no copy the disk
