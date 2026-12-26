@@ -845,9 +845,9 @@ mod releasing {
     use vellev_core::{NodeId, RequestId, TenantId};
     use vellev_storage::coordinator::{
         Acquired, Adoption, Cleaned, ClusterId, Commit, Committed, Coordinator, Forgotten,
-        Generation, Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef, PartitionKey,
-        Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, ShipBase, Shipping,
-        TenantKey, Unshipped, Versions,
+        Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef, PartitionKey, Point,
+        PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, ShipBase, Shipping, TenantKey,
+        Unshipped, Versions,
     };
 
     use super::{Cluster, Gate};
@@ -1128,17 +1128,12 @@ mod releasing {
             self.inner.cluster().await
         }
 
-        async fn adopt_on_commit(
-            &self,
-            key: &PartitionKey,
-            generation: Generation,
-            adoption: &Adoption,
-        ) -> Result<bool> {
-            self.inner.adopt_on_commit(key, generation, adoption).await
+        async fn adopt_on_commit(&self, lease: &Lease, adoption: &Adoption) -> Result<bool> {
+            self.inner.adopt_on_commit(lease, adoption).await
         }
 
-        async fn adopt_no_more(&self, key: &PartitionKey, generation: Generation) -> Result<()> {
-            self.inner.adopt_no_more(key, generation).await
+        async fn adopt_no_more(&self, lease: &Lease) -> Result<()> {
+            self.inner.adopt_no_more(lease).await
         }
 
         async fn claim_backup(

@@ -24,6 +24,10 @@ from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+`vellev_tenants_unsettled` now counts every tenant with a merge due, so it
+can stay above 0 for an hour or more after a node restarts, and for as long
+as there is no room for a merge.
+
 A node notices that the coordinator's database was restored to an earlier
 time, or lost commits, and serves nothing from it until `vellev coordinator
 renew-era` is run (DW-997). A restore to about the last 10 seconds before it
@@ -524,9 +528,10 @@ whole (write beside it and rename), so that none is read half-written.
   see the README. `vellev-storage`'s `State` gains `search_counted`,
   `keyword_counted` and `hybrid_counted`, which add what a search did to a
   `Work`; the uncounted forms are unchanged.
-- **Vectors are never held in memory by a node with a cache directory.**
-  A tenant whose vectors the cache cannot take, or whose disk does not
-  answer, does not open, and is `unavailable` until it does.
+- **Vectors are never held in memory by a node with a cache directory**,
+  unless each copy fetched is taken away again before it is read. A tenant
+  whose vectors the cache cannot take, or whose disk does not answer, does
+  not open, and is `unavailable` until it does.
 - **A merge gathers its vectors in the cache directory**, in a file of its
   own that becomes the merged segment's copy: what it holds in memory falls
   by its vectors' bytes at every stage but their upload, where it holds a
@@ -544,6 +549,12 @@ whole (write beside it and rename), so that none is read half-written.
   in memory; one that forwards `put_spilled` forwards
   `spilled_up_in_parts_of` too, or its merges are reckoned to hold whole
   frames as they go up.
+- **Three things about the disk cache show in the metrics** (DW-1174):
+  `vellev_cache_copy_failures_total`, copies the cache failed to make;
+  `vellev_cache_vectors_held_total`, segments' vectors held as built or in
+  memory as their copy was taken away each time it was fetched; and
+  `vellev_cache_loading_wait_seconds`, how long each wait for a turn at a
+  large file took.
 - **Every object read carries `version`**: 32 hexadecimal characters, a
   hash of its properties and vector (docs/compatibility.md says exactly
   how), from `GET …/objects/{id}`, `/list`, `/nearest`, `/keyword` and
@@ -846,8 +857,15 @@ whole (write beside it and rename), so that none is read half-written.
   besides, what a node commits together with other writers' requests.
 - Two runs with the same state file: the second is refused. Two with
   different ones are not kept apart, but the ledger is written only over
-  what was read, at the version it was read at: a run that finds it
-  written under it stops.
+  what was read, at the version it was read at. A run that finds it
+  written under it by another import stops; one that meets a late write
+  of its own import carries on where it is copying or removing that
+  object, and otherwise stops saying to run it again. Carrying on, it
+  asks Weaviate again for an object whose entry is of a later change than
+  it read, and stops where it was removing an object Weaviate holds
+  again. A run also stops at
+  its end if the note of a collection is gone, or names no run or one
+  other than itself, unless the import of it was ended.
 - A node of 0.1 among those asked refuses a write conditional on a
   version; the run stops at it, saying so, with or without
   `--skip-refused`.

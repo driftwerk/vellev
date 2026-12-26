@@ -2731,7 +2731,7 @@ async fn a_file_a_run_has_copied_is_not_copied_again_for_the_next_checkpoint() {
 /// store.
 #[tokio::test]
 async fn a_checkpoint_file_that_is_not_a_whole_frame_is_never_linked_over() {
-    for damage in ["flipped", "truncated"] {
+    for damage in ["flipped", "truncated", "version"] {
         let (cluster, writer) = written().await;
         let base = begun(&cluster).await;
         let before = cluster.blobs.list("").await.unwrap();
@@ -2755,6 +2755,12 @@ async fn a_checkpoint_file_that_is_not_a_whole_frame_is_never_linked_over() {
                 let mut bytes = bytes.to_vec();
                 let last = bytes.len() - 1;
                 bytes[last] ^= 0xff;
+                Bytes::from(bytes)
+            }
+            // Read before the sum, it would say a newer release wrote it.
+            "version" => {
+                let mut bytes = bytes.to_vec();
+                bytes[5] = 0xff;
                 Bytes::from(bytes)
             }
             _ => bytes.slice(..bytes.len() - 1),

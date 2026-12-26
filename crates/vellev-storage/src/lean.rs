@@ -45,7 +45,6 @@ use vellev_core::Object;
 use crate::blobs::Blobs;
 use crate::format::{
     decode, encode_as, CollectionId, Kind, Manifest, Op, Row, SegmentIndex, SegmentMeta, BODY,
-    LEFT_OUT_FORMAT,
 };
 use crate::piecewise::{
     made, put_array, put_map, put_value, stamped, unwritten, Attempt, Body, Input, Source,
@@ -382,7 +381,9 @@ impl Body for Copy {
             Self::Vectors(_, version, _) => (Kind::Vectors, *version),
             Self::Index(_, version, ..) => (Kind::Index, *version),
             Self::Log(_, version, ..) => (Kind::Log, *version),
-            Self::NoIndex(_) => (Kind::Index, LEFT_OUT_FORMAT),
+            // The oldest format: it holds nothing a later one added, and a
+            // restore refuses a file stamped newer than its cluster writes.
+            Self::NoIndex(_) => (Kind::Index, 1),
         }
     }
 
