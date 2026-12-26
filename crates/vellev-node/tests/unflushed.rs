@@ -1226,7 +1226,9 @@ async fn a_tenant_with_nothing_to_flush_does_not_hold_up_one_waiting_behind_it()
         store.held.load(Ordering::SeqCst) >= 2
     })
     .await;
-    let dead = empty.write((9000..9030).map(long).collect()).await;
+    let dead = empty
+        .write((9000..9030).map(long).collect::<Vec<_>>())
+        .await;
     assert!(matches!(dead, Err(NodeError::Full { .. })), "{dead:?}");
     let third = tenant(&node, "third").await;
     until_refused(&third).await;
