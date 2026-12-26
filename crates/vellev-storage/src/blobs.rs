@@ -3111,6 +3111,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::cache_counts::CacheCounts;
 
     use object_store::memory::InMemory;
 
@@ -4120,6 +4121,71 @@ mod tests {
 
     fn frame(n: u8) -> Bytes {
         crate::format::encode(crate::format::Kind::Index, &n).unwrap()
+    }
+
+    /// DW-1174: each copy a disk does not take is counted, whichever way it
+    /// was to be made. A file stands where the cache directory would be, so
+    /// that nothing can be written under it, by root either.
+    #[tokio::test]
+    async fn each_copy_a_cache_directory_does_not_take_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("cache");
+        std::fs::write(&blocked, b"in the way").unwrap();
+        let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let cached = CachedBlobs::new(store.clone(), &blocked);
+        let failed = || CacheCounts::process().copies_failed();
+
+        cached.put(&vectors(1), frame(1)).await.unwrap();
+        assert_eq!(failed(), 1, "a file put");
+
+        store.put(&vectors(2), frame(2)).await.unwrap();
+        cached.get(&vectors(2)).await.unwrap();
+        assert_eq!(failed(), 2, "a file read");
+
+        assert!(cached.fetch_local(&vectors(2)).await.is_err());
+        assert_eq!(failed(), 3, "a file fetched to be read in place");
+
+        let spills = tempfile::tempdir().unwrap();
+        let spill = crate::spill::tests::spill_in(spills.path()).await;
+        let bytes = Bytes::copy_from_slice(spill.bytes());
+        cached.put_spilled(&vectors(3), bytes, spill).await.unwrap();
+        assert_eq!(failed(), 4, "a spill taken up");
+    }
+
+    /// DW-1174: a file the store does not give is no failed copy.
+    #[tokio::test]
+    async fn a_file_the_store_does_not_give_is_no_failed_copy() {
+        let (_dir, cached) = cache();
+        assert!(cached.fetch_local(&vectors(1)).await.is_err());
+        assert!(cached.get(&vectors(1)).await.is_err());
+        assert_eq!(CacheCounts::process().copies_failed(), 0);
+    }
+
+    /// DW-1174: how long a turn at a large file was waited for shows,
+    /// whether it was had or whoever waited gave up.
+    #[tokio::test]
+    async fn a_wait_for_a_turn_at_a_large_file_is_timed() {
+        let disk = Disk::new(Duration::from_secs(10), 20 * 1024 * 1024, 4)
+            .loading_at_once(1)
+            .unwrap();
+        let waits = || CacheCounts::process().loading_waits();
+        let held = disk.loading().await.unwrap();
+        assert_eq!(waits().count, 1);
+
+        let began = std::time::Instant::now();
+        let given_up = tokio::time::timeout(Duration::from_millis(100), disk.loading());
+        assert!(given_up.await.is_err(), "the turn is held");
+        assert_eq!(waits().count, 2);
+        assert!(waits().sum >= 0.1, "{:?}", waits());
+
+        let (had, ()) = tokio::join!(disk.loading(), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+        });
+        had.unwrap();
+        assert_eq!(waits().count, 3);
+        assert!(waits().sum >= 0.2, "{:?}", waits());
+        assert!(waits().sum <= began.elapsed().as_secs_f64() + 0.1);
     }
 
     /// A file's copy on local disk is given to another key that holds the

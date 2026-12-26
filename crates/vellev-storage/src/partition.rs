@@ -6310,6 +6310,7 @@ mod tests {
     }
     use super::*;
     use crate::blobs::ObjectBlobs;
+    use crate::cache_counts::CacheCounts;
     use crate::coordinator::{Acquired, MemoryCoordinator};
     use object_store::memory::InMemory;
     use vellev_core::{
@@ -8496,6 +8497,7 @@ mod tests {
         let column = writer.partition.column(&key, None).await;
         assert!(column.is_ok(), "{column:?}");
         assert_eq!(taking.fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(CacheCounts::process().vectors_held(), 0);
     }
 
     /// A copy taken away every time it is fetched is read from the store
@@ -8517,6 +8519,28 @@ mod tests {
         let column = writer.partition.column(&key, None).await;
         assert!(column.is_ok(), "{column:?}");
         assert_eq!(taking.fetches.load(Ordering::SeqCst), 3);
+        // DW-1174: held in memory, and counted.
+        assert_eq!(CacheCounts::process().vectors_held(), 1);
+    }
+
+    /// DW-1174: so is a segment just built, whose vectors stay in memory as
+    /// built where every copy fetched is taken away.
+    #[tokio::test]
+    async fn a_segment_built_whose_every_copy_is_taken_away_is_counted_as_held() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let cached: Arc<dyn Blobs> = Arc::new(crate::blobs::CachedBlobs::new(memory(), dir.path()));
+        let taking = Arc::new(TakesTheFirstFetch {
+            inner: cached,
+            armed: true.into(),
+            fetches: Default::default(),
+            takes: usize::MAX,
+        });
+        let (writer, _) = writer_on(taking.clone()).await;
+        writer.commit(vec![create(), upsert(1)]).await.unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(taking.fetches.load(Ordering::SeqCst), 3);
+        assert_eq!(CacheCounts::process().vectors_held(), 1);
     }
 
     /// The vectors files the partition's segments name.

@@ -1688,6 +1688,23 @@ async fn every_way_the_store_and_the_coordinator_can_fail_has_a_series_from_the_
     served.stop().await;
 }
 
+/// DW-1174: what the disk cache has had go wrong or kept it waiting is
+/// there to alert on before any of it has happened.
+#[tokio::test]
+async fn what_the_disk_cache_hides_has_a_series_from_the_start() {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    for name in [
+        "vellev_cache_copy_failures_total",
+        "vellev_cache_vectors_held_total",
+        "vellev_cache_loading_wait_seconds_count",
+        "vellev_cache_loading_wait_seconds_sum",
+    ] {
+        assert!(sample(&text, name, &[]).is_some(), "{name}: {text}");
+    }
+    served.stop().await;
+}
+
 /// DW-692: a run of continuous backup that stalls is counted, by why, so
 /// that a corrupt checkpoint file is seen without reading logs.
 #[tokio::test]

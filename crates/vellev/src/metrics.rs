@@ -33,6 +33,7 @@ use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use vellev_node::{BackupStage, Node};
+use vellev_storage::cache_counts::CacheCounts;
 use vellev_storage::failures::{CoordinatorFault, CoordinatorOp, Failures, StoreFault, StoreOp};
 use vellev_storage::timings::{CommitKind, Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
 use vellev_storage::Work;
@@ -1023,6 +1024,29 @@ impl Collector for Counted {
                 )?;
             }
         }
+        let cache = CacheCounts::process();
+        for (name, help, count) in [
+            (
+                "cache_copy_failures",
+                "Copies of files the cache failed to make on local disk, as the disk refused (full, or a directory it may not write) or did not answer in time; merges' vectors as they are gathered are counted apart, in merge_spill_failures",
+                cache.copies_failed(),
+            ),
+            (
+                "cache_vectors_held",
+                "Times vectors were kept in memory because their copy on local disk was taken away each time it was fetched, as a cache with too little room may do",
+                cache.vectors_held(),
+            ),
+        ] {
+            let counter = ConstCounter::new(count);
+            counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
+        }
+        let waits = ConstSeconds(cache.loading_waits());
+        waits.encode(encoder.encode_descriptor(
+            "cache_loading_wait_seconds",
+            "How long each wait for a turn to read or write a whole large file on local disk took, however it ended: with a turn, told to ask again, or given up by whoever waited",
+            None,
+            waits.metric_type(),
+        )?)?;
         if let Some(recall) = &self.sources.recall {
             recall.encode(&mut encoder)?;
         }
