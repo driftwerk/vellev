@@ -24,4 +24,3 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt"] }

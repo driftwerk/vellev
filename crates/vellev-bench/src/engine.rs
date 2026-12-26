@@ -4,6 +4,7 @@
 //! properties, as vellev's always do.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -200,6 +201,9 @@ pub struct Vellev {
     /// Row batches the node has accepted: what says a load still moves.
     accepted: AtomicU64,
     stalled_after: Duration,
+    /// The node's last answer turning rows away, for an error reported by
+    /// something that gave up on a load before the load did.
+    refusal: Mutex<Option<String>>,
 }
 
 impl Vellev {
@@ -212,6 +216,16 @@ impl Vellev {
             http: client()?,
             accepted: AtomicU64::new(0),
             stalled_after: STALLED_AFTER,
+            refusal: Mutex::new(None),
+        })
+    }
+
+    /// The node's last refusal of rows, as the end of an error's message;
+    /// empty if it has refused none.
+    pub(crate) fn last_refusal(&self) -> String {
+        let refusal = self.refusal.lock().unwrap_or_else(PoisonError::into_inner);
+        refusal.as_ref().map_or_else(String::new, |refusal| {
+            format!("; the node's last refusal of rows: {refusal}")
         })
     }
 
@@ -522,18 +536,20 @@ impl Engine for Vellev {
                 .send()
                 .await?;
             if let Some(wait) = retry_after(&response) {
+                // The node's own words say why it refuses.
+                let status = response.status();
+                let why = response.text().await.unwrap_or_default();
+                let refusal = format!("{status}: {}", cut(&why, 2000));
+                *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(refusal.clone());
                 let now = self.accepted.load(Ordering::Relaxed);
                 if now != accepted {
                     (accepted, stalled_since) = (now, None);
                 }
                 if stalled_since.get_or_insert_with(Instant::now).elapsed() > self.stalled_after {
-                    // The node's own words say why it refuses.
-                    let status = response.status();
-                    let why = response.text().await.unwrap_or_default();
                     bail!(
-                        "the node accepted no rows while this batch was turned away for over {:?}; its last answer: {status}: {}",
-                        self.stalled_after,
-                        cut(&why, 2000)
+                        "the node accepted no rows while this batch was turned away for over {:?}; its last answer: {refusal}",
+                        self.stalled_after
                     );
                 }
                 tokio::time::sleep(wait).await;
@@ -1128,16 +1144,20 @@ mod tests {
             let said = error.to_string();
             assert!(said.contains(busy.as_str()), "{said}");
             assert!(said.contains("short of memory"), "{said}");
+            let kept = vellev.last_refusal();
+            assert!(kept.contains("short of memory"), "{kept}");
         }
     }
 
     #[tokio::test]
     async fn a_load_refused_for_a_while_and_then_accepted_finishes() {
-        let vellev = node(
+        let mut vellev = node(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             refuses_first(2),
         )
         .await;
+        // Well past the two waits, so that a slow machine does not reach it.
+        vellev.stalled_after = Duration::from_secs(10);
         vellev.load(&[row("waits")]).await.unwrap();
     }
 
@@ -1150,22 +1170,31 @@ mod tests {
         vellev.load(&[row("waits")]).await.unwrap();
     }
 
-    /// One batch is refused for twice the limit while others go in.
+    /// One batch is refused for longer than the limit while others go in.
     #[tokio::test]
     async fn a_load_that_still_moves_is_not_given_up() {
-        let vellev = node(
+        let mut vellev = node(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            refuses_first(4),
+            refuses_first(8),
         )
         .await;
+        // Eight waits of a second run past it; one gap between two batches
+        // accepted does not come near it.
+        vellev.stalled_after = Duration::from_secs(5);
         let (waits, goes) = ([row("waits")], [row("goes")]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let waiting = async {
+            let loaded = vellev.load(&waits).await;
+            done.store(true, Ordering::SeqCst);
+            loaded
+        };
         let others = async {
-            for _ in 0..10 {
+            while !done.load(Ordering::SeqCst) {
                 vellev.load(&goes).await?;
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
             eyre::Ok(())
         };
-        tokio::try_join!(vellev.load(&waits), others).unwrap();
+        tokio::try_join!(waiting, others).unwrap();
     }
 }

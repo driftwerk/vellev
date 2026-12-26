@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use eyre::{ensure, Result, WrapErr};
 use serde::Serialize;
+use tokio::task::JoinHandle;
 
 use crate::engine::{Vellev, STALLED_AFTER};
 use crate::fixture::{Case, Query, Row};
@@ -77,6 +78,38 @@ impl Drop for Writing {
 /// How long the writer is given to finish once told to stop: longer than a
 /// load the node goes on refusing takes to give up.
 const STOP_WITHIN: Duration = Duration::from_secs(STALLED_AFTER.as_secs() + 60);
+
+/// Waits `within` for the writers to end. A writer that failed is reported
+/// even when another is still going by then, and that report ends with what
+/// `refusal` says.
+async fn stopped(
+    writers: Vec<JoinHandle<Result<()>>>,
+    within: Duration,
+    refusal: impl FnOnce() -> String,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut failed = None;
+    let mut late = false;
+    for writer in writers {
+        match tokio::time::timeout_at(deadline, writer).await {
+            Ok(joined) => {
+                let done = joined
+                    .wrap_err("a writer panicked")
+                    .and_then(|done| done.wrap_err("a writer"));
+                failed = failed.or(done.err());
+            }
+            Err(_) => late = true,
+        }
+    }
+    if !late {
+        return failed.map_or(Ok(()), Err);
+    }
+    let failed = failed.map_or_else(String::new, |failed| format!("; {failed:#}"));
+    Err(eyre::eyre!(
+        "the writers did not stop within {within:?} of being told to{failed}{}",
+        refusal()
+    ))
+}
 
 /// The least the writers must have put in over a phase that lasted
 /// `lasted`: a tenth of their own pace, or better. A phase in which writes
@@ -479,7 +512,8 @@ pub async fn run(
     {
         ensure!(
             waiting.elapsed() <= PRIME_WITHIN,
-            "not every writer had a batch in within {PRIME_WITHIN:?}"
+            "not every writer had a batch in within {PRIME_WITHIN:?}{}",
+            tenant.last_refusal()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -502,17 +536,7 @@ pub async fn run(
     // finishes putting in after.
     let written_by_end = written.load(Ordering::Relaxed);
     stop.store(true, Ordering::Relaxed);
-    let wrote =
-        match tokio::time::timeout(STOP_WITHIN, futures::future::join_all(writers_spawned)).await {
-            Ok(joined) => joined.into_iter().try_for_each(|joined| {
-                joined
-                    .wrap_err("a writer panicked")
-                    .and_then(|done| done.wrap_err("a writer"))
-            }),
-            Err(_) => Err(eyre::eyre!(
-                "the writers did not stop within {STOP_WITHIN:?} of being told to"
-            )),
-        };
+    let wrote = stopped(writers_spawned, STOP_WITHIN, || tenant.last_refusal()).await;
     // The bursts' error first, and the writers' beside it.
     let asked = match (asked, wrote) {
         (Ok(asked), Ok(())) => asked,
@@ -558,6 +582,22 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_writer_still_going_does_not_hide_why_another_failed() {
+        let writers = vec![
+            tokio::spawn(std::future::pending::<Result<()>>()),
+            tokio::spawn(async { Err(eyre::eyre!("no rows accepted")) }),
+        ];
+        let within = Duration::from_millis(200);
+        let error = stopped(writers, within, || "; short of memory".into())
+            .await
+            .unwrap_err();
+        let said = error.to_string();
+        assert!(said.contains("did not stop"), "{said}");
+        assert!(said.contains("no rows accepted"), "{said}");
+        assert!(said.contains("short of memory"), "{said}");
+    }
 
     fn text(stage: &str, counts: &[(&str, u64)]) -> String {
         counts
