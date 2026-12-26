@@ -24,6 +24,10 @@ from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+`vellev_tenants_unsettled` now counts every tenant with a merge due, so it
+can stay above 0 for an hour or more after a node restarts, and for as long
+as there is no room for a merge.
+
 A node notices that the coordinator's database was restored to an earlier
 time, or lost commits, and serves nothing from it until `vellev coordinator
 renew-era` is run (DW-997). A restore to about the last 10 seconds before it

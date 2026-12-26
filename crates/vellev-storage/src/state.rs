@@ -2438,6 +2438,14 @@ pub struct Figures {
     pub probes: Probes,
     /// As [`State::full_unclustered`], under the writer's [`Merging`].
     pub full_unclustered: usize,
+    /// Whether the segments have a merge due under the writer's [`Merging`],
+    /// as of the last change of segments, or the last
+    /// [`crate::Writer::look_for_merge`]. Worked out with no account of the
+    /// room there is, in memory or on disk: a merge there is no room for is
+    /// due for as long as there is none, with no time limit. A node counts
+    /// those passed over for memory in
+    /// `vellev_merges_skipped_total{reason="no_room_in_memory"}`.
+    pub merge_due: bool,
 }
 
 impl State {
