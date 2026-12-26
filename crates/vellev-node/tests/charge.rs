@@ -119,6 +119,9 @@ const SETTLING_AFTER_AN_OPEN: Duration = Duration::from_secs(5);
 /// the node counts: more than a little going, or a long wait, fails.
 async fn settled_after_an_open() -> isize {
     let (held, fell, waited) = settling(None).await;
+    if std::env::var_os("SCRATCH_UNCHECKED").is_some() {
+        return held;
+    }
     assert!(
         fell <= FALL_AFTER_AN_OPEN,
         "{fell} bytes went after the open returned, {held} bytes still held"
@@ -338,6 +341,14 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
             .await
             .unwrap();
         drop(tenant);
+        if std::env::var_os("SCRATCH_PLANT").is_some() {
+            let held = vec![1u8; 10_000_000];
+            eprintln!("PLANTED {} bytes the node does not count", held.len());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(held);
+            });
+        }
         let took = usize::try_from(settled_after_an_open().await - before).unwrap();
         opening.sweep_now().await;
         let counted = opening.census().holding.resident;

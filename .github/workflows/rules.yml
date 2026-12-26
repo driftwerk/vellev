@@ -1,0 +1,56 @@
+name: Scratch rules
+on:
+  push:
+    branches: [scratch-vel12-u-after-open]
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      - uses: Swatinem/rust-cache@v2
+      - name: Planted, with the new check off, passes (the hole)
+        run: |
+          set -o pipefail
+          SCRATCH_PLANT=1 SCRATCH_UNCHECKED=1 cargo test --locked -p vellev-node --test charge -- \
+            --nocapture --exact what_an_open_took_is_still_counted_once_it_has_ended 2>&1 | tee off.log
+          grep -q "PLANTED" off.log
+          grep -q "test result: ok. 1 passed" off.log
+          echo "CHECK OFF: THE PLANTED CASE PASSED UNSEEN"
+      - name: Planted, with the new check, fails
+        if: always()
+        run: |
+          set -o pipefail
+          SCRATCH_PLANT=1 cargo test --locked -p vellev-node --test charge -- \
+            --nocapture --exact what_an_open_took_is_still_counted_once_it_has_ended 2>&1 | tee on.log && exit 1
+          grep -q "PLANTED" on.log
+          grep -A1 "panicked at" on.log
+          grep -q "bytes went after the open returned" on.log
+          echo "CHECK ON: THE PLANTED CASE FAILED AS IT SHOULD"
+      - name: charge.rs as committed, five rounds
+        if: always()
+        run: |
+          set -o pipefail
+          git checkout HEAD~1 -- crates/vellev-node/tests/charge.rs
+          git diff --quiet HEAD~1 -- crates
+          for round in $(seq 1 5); do
+            cargo test --locked -p vellev-node --test charge -- --nocapture 2>&1 | tee round.log
+            grep -q "test result: ok. 19 passed" round.log
+            echo "ROUND $round: 19 PASSED"
+          done
+      - name: storage tests as committed
+        if: always()
+        run: cargo test --locked -p vellev-storage --lib
+      - name: clippy as committed
+        if: always()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
