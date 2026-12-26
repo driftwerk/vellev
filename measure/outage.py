@@ -984,7 +984,7 @@ def three_states(order):
             time.sleep(35)
             take(state_)
             kept[state_] = ({name: list(acked[name]) for name in names}, next_first)
-    results = []
+    results, missing_figures = [], []
     for n, arm in enumerate(order, 1):
         if arm not in kept:
             continue
@@ -1003,9 +1003,9 @@ def three_states(order):
             began = int(lives[len_before]["began"] * 1000)
             print(f"BEGAN {label} {began}", flush=True)
             logs = subprocess.run(["docker", "logs", CONTAINER], capture_output=True, text=True, errors="replace")
-            for line in (logs.stdout + logs.stderr).splitlines():
-                if line.startswith("MARK "):
-                    print(f"MARKS {label} {line[5:]}", flush=True)
+            marks = [line[5:] for line in (logs.stdout + logs.stderr).splitlines() if line.startswith("MARK ")]
+            for line in marks:
+                print(f"MARKS {label} {line}", flush=True)
         seen = max((r[2].get("vellev_unflushed_bytes", 0) for r in lives[-1]["rows"]), default=0) >> 20
         lost, how = -1, "its own memory"
         if "running=false" not in state():
@@ -1021,6 +1021,12 @@ def three_states(order):
         if ladder:
             said_held = max((r[2].get("vellev_tenants_resident_bytes", 0) for r in lives[len_before]["rows"]), default=0) >> 20
             took = "never" if first["opened"] is None else f"{first['opened']:.1f}s"
+            if not first["peak"]:
+                missing_figures.append(f"{label}: peak")
+            if not first["died"] and (not said_held or first["opened"] is None):
+                missing_figures.append(f"{label}: size or time to open")
+            if not marks:
+                missing_figures.append(f"{label}: log marks")
             print(f"LADDERSTART {ladder} {n}: published {PUBLISHED['bytes'] >> 20} MiB, server said {said_held or 'nothing'} MiB; "
                   f"{'KILLED' if first['died'] else 'up'}; peak anon {first['peak']} MiB; opened {took}; rows missing {lost}", flush=True)
     for arm in "ABC":
@@ -1034,8 +1040,8 @@ def three_states(order):
         killed_ = sum(r[1] for r in results)
         unanswered = sum(not r[3] and not r[1] for r in results)
         print(f"LADDER {ladder}: {PUBLISHED['bytes'] >> 20} MiB held; {len(results)} first starts, killed {killed_}, "
-              f"refused or unanswered {unanswered}", flush=True)
-        if not results or killed_ or unanswered:
+              f"refused or unanswered {unanswered}, figures missing {missing_figures}", flush=True)
+        if len(results) != len(order) or killed_ or unanswered or missing_figures:
             sys.exit("FAILED: the tenant did not reopen on every first start")
 
 if died.is_set() and os.environ.get("THREE_STATES"):

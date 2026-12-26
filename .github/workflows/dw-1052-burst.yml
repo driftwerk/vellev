@@ -1,5 +1,6 @@
 # DW-1052 scratch. DO NOT MERGE.
-# be9ddd52 on 2 GiB, nothing waiting: tenants of about 615, 760, 905 and 1,014 MiB, six first starts each.
+# The restart ladder on 2 GiB, VELLEV_MEMORY_MB 512, nothing waiting. #348 is be9ddd5205a47a109b387d3a002982b3046cb1b6,
+# main is 34b2d945fafe238b2aa820ecdf1c0b0c73eedb0f. A job is red if its node was killed or a figure is missing.
 name: DW-1052 reopening ladder
 on:
   push:
@@ -15,8 +16,8 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - {name: product, ref: be9ddd52}
-          - {name: main, ref: 34b2d945}
+          - {name: product, ref: be9ddd5205a47a109b387d3a002982b3046cb1b6}
+          - {name: main, ref: 34b2d945fafe238b2aa820ecdf1c0b0c73eedb0f}
     steps:
       - uses: actions/checkout@v5
         with:
