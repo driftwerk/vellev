@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-node/src/lib.rs b/crates/vellev-node/src/lib.rs
+index 9a620132..0dd3c5d5 100644
+--- a/crates/vellev-node/src/lib.rs
++++ b/crates/vellev-node/src/lib.rs
+@@ -1687,7 +1687,7 @@ impl Tenant {
+         self.unflushed.full_of_dead.fetch_add(1, Ordering::Relaxed);
+         NodeError::Full {
+             tenant: self.work.id.clone(),
+-            wait: next.max(Duration::from_secs(1)),
++            wait: Duration::from_secs(1),
+             why: "rows deleted or replaced still take its share of the node until they \
+                   are merged away",
+         }
