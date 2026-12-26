@@ -17,7 +17,9 @@ use vellev_core::{
     ObjectId, Partition, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{End, Freshness, Marked, Node, NodeError, Settings, Tenant, LOOKED_OVER_EVERY};
+use vellev_node::{
+    End, Freshness, Marked, Node, NodeError, Settings, Step, Tenant, LOOKED_OVER_EVERY,
+};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{
     Coordinator, ManualClock, MemoryCoordinator, PartitionKey, PostgresCoordinator,
@@ -360,6 +362,42 @@ impl Store {
             .max()
             .unwrap()
     }
+}
+
+#[tokio::test]
+async fn a_round_says_which_steps_were_made_failed_or_were_not_reached() {
+    let (_, store, a, _) = two().await;
+    let took = |step: Step| matches!(step, Step::Took(_));
+    let failed = |step: Step| matches!(step, Step::Failed(_));
+
+    let (found, steps) = a.mark_round_timed().await;
+    assert_eq!(found, Marked::Sound);
+    let made = [steps.turn, steps.list, steps.raise, steps.put];
+    assert!(made.into_iter().all(took), "{steps:?}");
+    assert_eq!(steps.deletes, Step::NotNeeded, "so few marks");
+
+    store.list.fail.store(true, Ordering::SeqCst);
+    let (_, steps) = a.mark_round_timed().await;
+    assert!(failed(steps.list), "{steps:?}");
+    let after = [steps.raise, steps.put, steps.deletes];
+    assert_eq!(after, [Step::NotReached; 3]);
+    store.list.fail.store(false, Ordering::SeqCst);
+
+    store.put.fail.store(true, Ordering::SeqCst);
+    let (_, steps) = a.mark_round_timed().await;
+    assert!(took(steps.raise) && failed(steps.put), "{steps:?}");
+    assert_eq!(steps.deletes, Step::NotReached);
+    store.put.fail.store(false, Ordering::SeqCst);
+
+    for _ in 0..10 {
+        sound(&[&a]).await;
+    }
+    let (_, steps) = a.mark_round_timed().await;
+    assert!(took(steps.deletes), "{steps:?}");
+    store.delete.fail.store(true, Ordering::SeqCst);
+    let (found, steps) = a.mark_round_timed().await;
+    assert_eq!(found, Marked::Sound, "a delete that fails only warns");
+    assert!(failed(steps.deletes), "{steps:?}");
 }
 
 #[tokio::test]

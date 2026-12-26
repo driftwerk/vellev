@@ -1452,10 +1452,19 @@ pub async fn serve(
         let marking = Instant::now();
         // What was committed since the last round, so that a restore to any
         // earlier point is noticed. A failure only warns.
-        if let Marked::Unread(why) = node.mark_round().await {
+        let (found, steps) = node.mark_round_timed().await;
+        if let Marked::Unread(why) = found {
             tracing::warn!(why, "the database was not marked as the node stopped");
         }
-        tracing::info!(took = ?marking.elapsed(), "stopping: the last round of the mark has ended");
+        tracing::info!(
+            took = ?marking.elapsed(),
+            turn = %steps.turn,
+            list = %steps.list,
+            raise = %steps.raise,
+            put = %steps.put,
+            deletes = %steps.deletes,
+            "stopping: the last round of the mark has ended"
+        );
     }
     match ended {
         Err(served) => served_by(served),

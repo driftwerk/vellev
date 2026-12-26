@@ -13,6 +13,7 @@
 //! succeed, and as long as they have been failing if they do not. Nor is a
 //! store rewound with the database.
 
+use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -53,6 +54,54 @@ pub enum Marked {
     Renewed,
     /// The store or the database could not be asked, or a mark not put: why.
     Unread(String),
+}
+
+/// How a step of a round went, and how long it took.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Step {
+    #[default]
+    NotReached,
+    /// There was nothing for it to do.
+    NotNeeded,
+    Took(Duration),
+    /// It failed, or was given up, after this long.
+    Failed(Duration),
+}
+
+impl Step {
+    /// The step that began at `began` and ends now.
+    fn ending(began: Instant, well: bool) -> Self {
+        match well {
+            true => Self::Took(began.elapsed()),
+            false => Self::Failed(began.elapsed()),
+        }
+    }
+}
+
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotReached => f.write_str("not reached"),
+            Self::NotNeeded => f.write_str("not needed"),
+            Self::Took(took) => write!(f, "{took:?}"),
+            Self::Failed(after) => write!(f, "failed after {after:?}"),
+        }
+    }
+}
+
+/// The steps of a round, in their order.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Steps {
+    /// Waiting for a round already being made to end.
+    pub turn: Step,
+    /// Listing the marks in the store.
+    pub list: Step,
+    /// Raising the mark in the database.
+    pub raise: Step,
+    /// Putting the new mark in the store.
+    pub put: Step,
+    /// Deleting old marks, all together: failed if any one was not deleted.
+    pub deletes: Step,
 }
 
 /// Why this process must end.
@@ -182,13 +231,15 @@ impl Inner {
         }
     }
 
-    async fn round(&self) -> Marked {
+    async fn round(&self, steps: &mut Steps) -> Marked {
         let Some(store) = self.settings.marks.clone() else {
             return Marked::Sound;
         };
+        let began = Instant::now();
         let _round = self.marks.round.lock().await;
+        steps.turn = Step::ending(began, true);
         let started = self.marks.era.get().is_some();
-        let found = self.rounding(store.as_ref()).await;
+        let found = self.rounding(store.as_ref(), steps).await;
         // A node yet to start is not ended: it waits to be found sound.
         if started {
             self.end_for(&found);
@@ -196,20 +247,29 @@ impl Inner {
         found
     }
 
-    async fn rounding(&self, store: &dyn Blobs) -> Marked {
-        let (prefix, stored) = match self.listed(store).await {
+    async fn rounding(&self, store: &dyn Blobs, steps: &mut Steps) -> Marked {
+        let began = Instant::now();
+        let listed = self.listed(store).await;
+        steps.list = Step::ending(began, listed.is_ok());
+        let (prefix, stored) = match listed {
             Ok(listed) => listed,
             Err(why) => return Marked::Unread(why),
         };
         let greatest = stored.first().copied().unwrap_or(0);
-        let (mark, era) = match self.coordinator.raise_mark(greatest).await {
+        let began = Instant::now();
+        let raised = self.coordinator.raise_mark(greatest).await;
+        steps.raise = Step::ending(began, raised.is_ok());
+        let (mark, era) = match raised {
             Ok(Some(raised)) => raised,
             Ok(None) => return self.found_behind(greatest).await,
             Err(error) => return Marked::Unread(error.to_string()),
         };
         let found = self.in_era(era);
         // Only after the statement that made it has committed.
-        if let Err(why) = asked(store.put(&format!("{prefix}{mark:020}"), Bytes::new())).await {
+        let began = Instant::now();
+        let put = asked(store.put(&format!("{prefix}{mark:020}"), Bytes::new())).await;
+        steps.put = Step::ending(began, put.is_ok());
+        if let Err(why) = put {
             return match found {
                 Marked::Renewed => Marked::Renewed,
                 _ => Marked::Unread(why),
@@ -222,17 +282,24 @@ impl Inner {
         // The greatest there is never among these: one is deleted only by a
         // round that listed this many greater.
         let old: Vec<u64> = stored.into_iter().skip(KEPT).take(DELETED).collect();
+        let (began, mut all) = (Instant::now(), true);
         for together in old.chunks(KEPT) {
             let deletes = together.iter().map(|mark| {
                 let key = format!("{prefix}{mark:020}");
                 async move {
-                    if let Err(why) = asked(store.delete(&key)).await {
+                    let deleted = asked(store.delete(&key)).await;
+                    if let Err(why) = &deleted {
                         tracing::warn!(key, why, "an old mark was not deleted");
                     }
+                    deleted.is_ok()
                 }
             });
-            join_all(deletes).await;
+            all &= join_all(deletes).await.into_iter().all(|deleted| deleted);
         }
+        steps.deletes = match old.is_empty() {
+            true => Step::NotNeeded,
+            false => Step::ending(began, all),
+        };
         found
     }
 
@@ -287,7 +354,14 @@ impl Node {
     /// that has had a sound round, and finds its database behind or renewed,
     /// signals that the process must end: see [`Self::ended`].
     pub async fn mark_round(&self) -> Marked {
-        self.0.round().await
+        self.mark_round_timed().await.0
+    }
+
+    /// As [`Self::mark_round`], and how its steps went.
+    pub async fn mark_round_timed(&self) -> (Marked, Steps) {
+        let mut steps = Steps::default();
+        let found = self.0.round(&mut steps).await;
+        (found, steps)
     }
 
     /// Run a round every [`MARKED_EVERY`], for as long as the node runs.
@@ -306,7 +380,7 @@ impl Node {
                 if node.marks.held.load(Ordering::SeqCst) {
                     continue;
                 }
-                if let Marked::Unread(why) = node.round().await {
+                if let Marked::Unread(why) = node.round(&mut Steps::default()).await {
                     tracing::warn!(why, "could not mark the coordinator's database");
                 }
             }
