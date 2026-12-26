@@ -1,0 +1,26 @@
+# Temporary, on a scratch branch only: never to be merged (DW-1052).
+name: DW-1052 scratch, reopen test with the limit off
+
+on:
+  push:
+    branches: [dw1052-reopen-limit-off]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  lots:
+    name: Reopen test, limit off
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - run: cargo test -p vellev-node --test unflushed --locked one_tenant_with_failing_uploads_reopened_never_passes_the_bound_by_more_than_one_write -- --exact

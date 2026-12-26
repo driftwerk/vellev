@@ -541,6 +541,9 @@ impl Unflushed {
     /// Whether a write to `work`'s tenant is refused, with what `look` says
     /// is held.
     fn refuses(&self, work: &TenantWork, look: &Look) -> bool {
+        // SCRATCH, never to be merged: the bound on writes is off.
+        return look.hard;
+        #[allow(unreachable_code)]
         let limit = self.limit.unwrap_or(usize::MAX);
         let total = look.free + look.stuck + look.reserved;
         let failing = work.failing();
