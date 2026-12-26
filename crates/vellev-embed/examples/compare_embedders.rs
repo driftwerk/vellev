@@ -9,7 +9,11 @@
 //! - for each query, how many of its ten nearest documents (exact, by
 //!   cosine) are the same when the stored vectors are TEI's and the query
 //!   is local's, and the other way about, against the nearest by local's
-//!   alone. That is what a mixed fleet does.
+//!   alone. That is what a mixed fleet does;
+//! - for texts over the 512 tokens the model reads, the cosine between the
+//!   two vectors again, and between each side's vector of a text and of the
+//!   same text with a paragraph appended. The second shows both stop reading
+//!   within the text, which also shows the text is over the limit.
 //!
 //! The limits are in `LIMITS` below. They were set before a first run, from
 //! what the fixture's GPU re-embedding showed (cosine 1.000000000 against
@@ -33,13 +37,18 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use vellev_core::HttpApi;
-use vellev_embed::{Http, Local, Provider, Purpose};
+use vellev_embed::{Http, Local, Provider, Purpose, LONGEST_TEXT};
 
 const MODEL: &str = "BAAI/bge-base-en-v1.5";
 const DIMENSIONS: u32 = 768;
 const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 const BATCH: usize = 64;
 const TOP: usize = 10;
+/// Words of prose that are well over 512 tokens: no word is less than one.
+const OVER_WORDS: usize = 600;
+/// Words of prose that are past [`LONGEST_TEXT`] characters, where local
+/// cuts a text and TEI does not.
+const CUT_WORDS: usize = 10_000;
 
 /// What must hold, and the most it may be off by.
 struct Limits {
@@ -48,11 +57,16 @@ struct Limits {
     /// Of a query's ten nearest, the share a mixed fleet finds the same,
     /// on average.
     mean_overlap: f64,
+    /// One side's vectors of a long text, with and without what is past
+    /// what it reads, may be no less alike than this: the tokens read are
+    /// the same.
+    unread_tail: f64,
 }
 
 const LIMITS: Limits = Limits {
     least_cosine: 0.999,
     mean_overlap: 0.99,
+    unread_tail: 0.999_999,
 };
 
 fn lines(path: &Path, field: &str, most: usize, stride: usize) -> Vec<String> {
@@ -116,6 +130,125 @@ fn spread(cosines: &[f64]) -> (f64, f64, f64) {
     (sorted[0], quantile(&sorted, 0.01), quantile(&sorted, 0.5))
 }
 
+/// Consecutive `texts` joined, each until it has `words` words.
+fn gathered(texts: &[String], words: usize) -> impl Iterator<Item = String> + '_ {
+    let mut left = texts.iter();
+    std::iter::from_fn(move || {
+        let mut whole = String::new();
+        while whole.split_whitespace().count() < words {
+            whole.push_str(left.next()?);
+            whole.push(' ');
+        }
+        Some(whole)
+    })
+}
+
+/// Texts over 512 tokens of one kind.
+struct Long {
+    kind: &'static str,
+    purpose: Purpose,
+    texts: Vec<String>,
+}
+
+fn long(documents: &[String]) -> Vec<Long> {
+    let prose: Vec<String> = gathered(documents, OVER_WORDS).take(32).collect();
+    let past_the_cut: Vec<String> = gathered(documents, CUT_WORDS).take(4).collect();
+    assert!(
+        prose.len() == 32
+            && past_the_cut.len() == 4
+            && past_the_cut
+                .iter()
+                .all(|text| text.chars().count() > LONGEST_TEXT),
+        "too few documents to make the long texts of"
+    );
+    let rows = |row: fn(usize) -> String| -> Vec<String> {
+        (0..8)
+            .map(|text| (0..60).map(|n| row(text * 100 + n)).collect())
+            .collect()
+    };
+    let set = |kind, purpose, texts| Long {
+        kind,
+        purpose,
+        texts,
+    };
+    vec![
+        set(
+            "queries",
+            Purpose::Query,
+            prose
+                .iter()
+                .take(8)
+                .map(|text| format!("{QUERY_PREFIX}{text}"))
+                .collect(),
+        ),
+        set("prose", Purpose::Document, prose),
+        set("past the local cut", Purpose::Document, past_the_cut),
+        set(
+            "JSON",
+            Purpose::Document,
+            rows(|n| format!(r#"{{"id":{n},"score":0.{n:04},"ok":true}}"#)),
+        ),
+        set(
+            "Chinese, accents and emoji",
+            Purpose::Document,
+            rows(|n| format!("第{n}条记录：向量数据库按相似度检索记忆。Café déjà vu 🙂 ")),
+        ),
+    ]
+}
+
+fn cosines(a: &[Vec<f32>], b: &[Vec<f32>]) -> Vec<f64> {
+    a.iter().zip(b).map(|(a, b)| cosine(a, b)).collect()
+}
+
+/// The long texts' rows of the report, and whether every one holds.
+async fn compare_long(
+    local: &dyn Provider,
+    tei: &dyn Provider,
+    documents: &[String],
+) -> (String, bool) {
+    let mut report = String::from(
+        "| over 512 tokens | texts | least cosine, local vs TEI | local, tail appended | TEI, tail appended |\n|---|---|---|---|---|\n",
+    );
+    let mut held = true;
+    for Long {
+        kind,
+        purpose,
+        texts,
+    } in long(documents)
+    {
+        let tailed: Vec<String> = texts
+            .iter()
+            .zip(documents.iter().rev())
+            .map(|(text, tail)| format!("{text} {tail}"))
+            .collect();
+        let local_whole = embed(local, &texts, purpose).await;
+        let tei_whole = embed(tei, &texts, purpose).await;
+        let columns = [
+            (cosines(&local_whole, &tei_whole), LIMITS.least_cosine),
+            (
+                cosines(&local_whole, &embed(local, &tailed, purpose).await),
+                LIMITS.unread_tail,
+            ),
+            (
+                cosines(&tei_whole, &embed(tei, &tailed, purpose).await),
+                LIMITS.unread_tail,
+            ),
+        ];
+        // A NaN is not at least any limit.
+        held &= columns
+            .iter()
+            .all(|(cosines, limit)| cosines.iter().all(|cosine| cosine >= limit));
+        let [across, local_tail, tei_tail] = columns.map(|(cosines, _)| spread(&cosines).0);
+        writeln!(
+            report,
+            "| {kind} | {} | {across:.9} | {local_tail:.9} | {tei_tail:.9} |",
+            texts.len()
+        )
+        .unwrap();
+    }
+    (report, held)
+}
+
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
@@ -148,18 +281,11 @@ async fn main() {
     let tei_docs = embed(&tei, &documents, Purpose::Document).await;
     let local_queries = embed(&local, &questions, Purpose::Query).await;
     let tei_queries = embed(&tei, &questions, Purpose::Query).await;
+    let (long_rows, long_held) = compare_long(&local, &tei, &documents).await;
     local.close().await;
 
-    let doc_cosines: Vec<f64> = local_docs
-        .iter()
-        .zip(&tei_docs)
-        .map(|(a, b)| cosine(a, b))
-        .collect();
-    let query_cosines: Vec<f64> = local_queries
-        .iter()
-        .zip(&tei_queries)
-        .map(|(a, b)| cosine(a, b))
-        .collect();
+    let doc_cosines = cosines(&local_docs, &tei_docs);
+    let query_cosines = cosines(&local_queries, &tei_queries);
 
     // Neighbours, by local's own vectors alone, are what the others are
     // held to.
@@ -186,7 +312,7 @@ async fn main() {
         .iter()
         .chain(&query_cosines)
         .all(|c| c.is_finite());
-    let held = finite && least >= LIMITS.least_cosine && mixed >= LIMITS.mean_overlap;
+    let held = long_held && finite && least >= LIMITS.least_cosine && mixed >= LIMITS.mean_overlap;
 
     let mut report = String::new();
     writeln!(report, "## Local bge-base against TEI\n").unwrap();
@@ -228,10 +354,12 @@ async fn main() {
         "| local queries on TEI documents | {local_query_tei_docs:.4} |\n"
     )
     .unwrap();
+    writeln!(report, "{long_rows}").unwrap();
     writeln!(
         report,
-        "Limits: least cosine at least {}, a mixed fleet's mean overlap at least {}.\n",
-        LIMITS.least_cosine, LIMITS.mean_overlap
+        "Limits: least cosine at least {}, a mixed fleet's mean overlap at least {}, \
+         a long text against itself with a tail appended at least {}.\n",
+        LIMITS.least_cosine, LIMITS.mean_overlap, LIMITS.unread_tail
     )
     .unwrap();
     match held {

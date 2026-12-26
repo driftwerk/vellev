@@ -4,8 +4,9 @@ name: Embedders
 # server gives? Memories are stored by one and searched by the other, and a
 # stored vector is compared with a query's directly. Runs the same public
 # text (the SQuAD recall fixture, CC BY-SA 4.0, see
-# scripts/recall-fixture/ATTRIBUTION.md) through both and fails when the
-# cosines or the nearest neighbours differ by more than the limits in
+# scripts/recall-fixture/ATTRIBUTION.md) through both, and texts over 512
+# tokens made from it and generated, and fails when the cosines or the
+# nearest neighbours differ by more than the limits in
 # crates/vellev-embed/examples/compare_embedders.rs. No memory content.
 on:
   pull_request:

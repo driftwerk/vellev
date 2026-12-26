@@ -28,7 +28,7 @@ const RUN: usize = 32;
 /// white space, control characters and characters of no width are
 /// dropped. A text with enough of those before the cut has less of it
 /// read than a model would have read of the whole.
-pub(crate) const LONGEST_TEXT: usize = 512 * 100;
+pub const LONGEST_TEXT: usize = 512 * 100;
 /// As many tokens of a text as a model reads. A byte may be a token, as
 /// in punctuation, digits and JSON, which run to three to five times the
 /// tokens of prose to the byte: so a text counts for its bytes up to
