@@ -5330,6 +5330,29 @@ mod tests {
         assert_eq!(by_bytes.map(|merge| merge.run), Some(0..1));
     }
 
+    /// While dead rows are reclaimed, a segment is rewritten past a
+    /// twentieth of it dead, and left short of that.
+    #[test]
+    fn a_segment_is_reclaimed_past_a_twentieth_of_it_dead_and_not_before() {
+        let mut built = Built::new(&["a"]);
+        built.commit((0..200).map(|n| upsert(0, n, n as i64)).collect());
+        built.flush();
+        let reclaimed = Merging {
+            stale: crate::RECLAIMED_STALE,
+            ..Merging::default()
+        };
+        let planned = |built: &Built| {
+            let planned = built.state.merge_reclaiming(&reclaimed, None).0;
+            planned.map(|merge| merge.run)
+        };
+
+        built.commit((0..9).map(|n| delete(0, n)).collect());
+        assert_eq!(planned(&built), None, "9 rows of 200 are under it");
+
+        built.commit((9..11).map(|n| delete(0, n)).collect());
+        assert_eq!(planned(&built), Some(0..1), "11 rows of 200 are past it");
+    }
+
     /// A plan is held to the cap by what its build holds as it will be
     /// built: with its vectors gathered on disk, less.
     #[test]

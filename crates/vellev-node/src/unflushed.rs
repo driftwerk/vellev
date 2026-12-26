@@ -995,7 +995,7 @@ mod tests {
     use vellev_embed::{Embedders, Settings as EmbedSettings};
     use vellev_storage::blobs::ObjectBlobs;
     use vellev_storage::coordinator::MemoryCoordinator;
-    use vellev_storage::Mutation;
+    use vellev_storage::{Mutation, Stop};
 
     use super::{FOR_CORRECTIONS, FOR_THE_DEAD};
     use crate::{Node, Settings, Tenant};
@@ -1161,6 +1161,48 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), flushed)
             .await
             .expect("the flush task was not woken");
+    }
+
+    /// A flush asked for that finds its rows taken by another gives its place
+    /// to one waiting.
+    #[tokio::test]
+    async fn a_flush_that_finds_nothing_gives_its_place_to_one_waiting() {
+        let node = empty_node();
+        let taken = unflushed_row(&node, "taken").await;
+        let busy = unflushed_row(&node, "busy").await;
+        let waits = unflushed_row(&node, "waits").await;
+        let mut building = taken.work.writer.building_when_free().await;
+        node.0.unflushed.ask_flush(&taken.work);
+        takes_a_place(&node, &busy);
+        node.0.unflushed.ask_flush(&waits.work);
+        // Long enough for the flush asked for to see the row and come to
+        // wait for the lock.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        building.flush(&Stop::new()).await.unwrap();
+        drop(building);
+
+        until("its place went to no other", || flushed(&waits)).await;
+        assert!(!taken.work.pressed.load(Ordering::SeqCst));
+    }
+
+    /// A tenant found failing from a flush made elsewhere, before its own
+    /// could be tried, gives its place to one waiting.
+    #[tokio::test]
+    async fn a_failure_elsewhere_gives_the_place_to_one_waiting() {
+        let node = empty_node();
+        let failing = unflushed_row(&node, "failing").await;
+        let busy = unflushed_row(&node, "busy").await;
+        let waits = unflushed_row(&node, "waits").await;
+        node.0.unflushed.ask_flush(&failing.work);
+        takes_a_place(&node, &busy);
+        node.0.unflushed.ask_flush(&waits.work);
+        // As a flush made elsewhere that failed leaves it.
+        let later = Instant::now() + Duration::from_secs(60);
+        *failing.work.backoff.lock().unwrap() = (1, Some(later));
+
+        until("its place went to no other", || flushed(&waits)).await;
+        assert!(!flushed(&failing));
     }
 
     /// A tenant as far past its share as corrections are let, with as much of
