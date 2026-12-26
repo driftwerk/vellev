@@ -2116,28 +2116,11 @@ impl Follower {
             .map(Self)
     }
 
-    /// As [`Self::open_through`], keeping no log it has applied, and reading
-    /// no further ahead than a quarter of `part_bytes` of them, so that a
-    /// long backlog is not in memory twice over (DW-1214).
-    pub async fn open_in_parts(
-        key: PartitionKey,
-        blobs: Arc<dyn Blobs>,
-        commits: Arc<dyn Coordinator>,
-        committed: &Committed,
-        part_bytes: usize,
-    ) -> Result<Self> {
-        let mut partition = Partition::empty(key, blobs, committed.incarnation);
-        partition.commits = Some(commits);
-        let partition = Arc::new(partition);
-        partition
-            .load_in_parts(committed, part_bytes.max(1))
-            .await?;
-        Ok(Self(partition))
-    }
-
-    /// As [`Self::open_in_parts`], or with no `part_bytes` as
-    /// [`Self::open_through`], with `gone` kept from before anything is
-    /// loaded (see [`Partition::closing_once_freed`]): what a load that
+    /// A copy's first load (DW-1214). With `part_bytes`, no log is kept once
+    /// applied, and none read further ahead than a quarter of that, so that
+    /// a long backlog is not in memory twice over; with none, as
+    /// [`Self::open_through`]. `gone` is kept from before anything is read
+    /// (see [`Partition::closing_once_freed`]), so that what a load that
     /// fails part way holds is waited for too.
     pub async fn open_closing(
         key: PartitionKey,
@@ -2147,12 +2130,19 @@ impl Follower {
         part_bytes: Option<usize>,
         gone: &Arc<tokio::sync::watch::Sender<()>>,
     ) -> Result<Self> {
-        let follower = match part_bytes {
-            Some(part) => Self::open_in_parts(key, blobs, commits, committed, part).await?,
-            None => Self::open_through(key, blobs, commits, committed).await?,
-        };
-        follower.partition().closing_once_freed(gone.clone());
-        Ok(follower)
+        let mut partition = Partition::empty(key, blobs, committed.incarnation);
+        partition.commits = Some(commits);
+        partition.closing_once_freed(gone.clone());
+        let partition = Arc::new(partition);
+        match part_bytes {
+            Some(part) => partition.load_in_parts(committed, part.max(1)).await?,
+            None => {
+                partition
+                    .advance_reusing(committed, Loading::default())
+                    .await?;
+            }
+        }
+        Ok(Self(partition))
     }
 
     pub fn partition(&self) -> &Arc<Partition> {
