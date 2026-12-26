@@ -2135,6 +2135,26 @@ impl Follower {
         Ok(Self(partition))
     }
 
+    /// As [`Self::open_in_parts`], or with no `part_bytes` as
+    /// [`Self::open_through`], with `gone` kept from before anything is
+    /// loaded (see [`Partition::closing_once_freed`]): what a load that
+    /// fails part way holds is waited for too.
+    pub async fn open_closing(
+        key: PartitionKey,
+        blobs: Arc<dyn Blobs>,
+        commits: Arc<dyn Coordinator>,
+        committed: &Committed,
+        part_bytes: Option<usize>,
+        gone: &Arc<tokio::sync::watch::Sender<()>>,
+    ) -> Result<Self> {
+        let follower = match part_bytes {
+            Some(part) => Self::open_in_parts(key, blobs, commits, committed, part).await?,
+            None => Self::open_through(key, blobs, commits, committed).await?,
+        };
+        follower.partition().closing_once_freed(gone.clone());
+        Ok(follower)
+    }
+
     pub fn partition(&self) -> &Arc<Partition> {
         &self.0
     }
@@ -7924,6 +7944,62 @@ mod tests {
             assert_eq!(partition.read(figure), whole.read(figure));
         }
         assert_eq!(partition.read(State::position), committed.log_position);
+    }
+
+    /// DW-1214. What a copy's load holds is tracked from before it reads a
+    /// log, so that one that fails part way is waited for as a copy is.
+    #[tokio::test]
+    async fn a_copy_is_tracked_as_freed_from_before_its_load_reads_anything() {
+        let gone = Arc::new(tokio::sync::watch::Sender::new(()));
+        let blobs = Arc::new(HeldAtALog {
+            inner: Arc::new(ObjectBlobs::new(Arc::new(InMemory::new()))),
+            gone: std::sync::Mutex::new(None),
+            holders: Default::default(),
+        });
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        let key = writer.lease.key.clone();
+        let committed = coordinator.committed(&key).await.unwrap().unwrap();
+        *blobs.gone.lock().unwrap() = Some(Arc::downgrade(&gone));
+
+        for part in [Some(1), None] {
+            let (key, blobs_) = (key.clone(), blobs.clone());
+            let coordinator = coordinator.clone();
+            Follower::open_closing(key, blobs_, coordinator, &committed, part, &gone)
+                .await
+                .unwrap();
+            // The test's own, and the loading copy's.
+            assert!(blobs.holders.swap(0, Ordering::SeqCst) > 1, "{part:?}");
+        }
+    }
+
+    /// Notes who holds `gone` as a log is read.
+    #[derive(Debug)]
+    struct HeldAtALog {
+        inner: Arc<dyn Blobs>,
+        gone: std::sync::Mutex<Option<std::sync::Weak<tokio::sync::watch::Sender<()>>>>,
+        holders: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for HeldAtALog {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            let gone = self.gone.lock().unwrap().clone();
+            if let Some(gone) = gone.filter(|_| key.contains("/log/")) {
+                self.holders
+                    .fetch_max(gone.strong_count(), Ordering::SeqCst);
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
     }
 
     async fn writer() -> Writer {
