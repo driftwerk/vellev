@@ -178,10 +178,12 @@ fn node(coordinator: &Arc<dyn Coordinator>, blobs: &Arc<Watched>, memory: Option
 async fn measured_open(node: &Node, tenant: &TenantId) -> (Arc<Tenant>, usize, usize) {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let before = HELD.load(Ordering::Relaxed);
+    eprintln!("HELD before {:?} {}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
     let writer = node.tenant(tenant).await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
     let counted = node.resident();
+    eprintln!("HELD end {:?} {} {:?}", std::thread::current().name(), HELD.load(Ordering::Relaxed), (counted, took));
     (writer, counted, took)
 }
 
@@ -211,11 +213,14 @@ fn left(writer: &Arc<Tenant>) -> Left {
 /// end, and what they free while an open is measured comes off what it took.
 async fn gone(left: Left, blobs: &Arc<Watched>) {
     let by = Instant::now() + Duration::from_secs(60);
+    let began = Instant::now();
+    eprintln!("HELD dropped {:?} {} {:?}", std::thread::current().name(), HELD.load(Ordering::Relaxed), (left.tenant.strong_count(), left.rows.strong_count(), Arc::strong_count(blobs) - 1));
     loop {
         let tenant = left.tenant.strong_count();
         let rows = left.rows.strong_count();
         let nodes = Arc::strong_count(blobs) - 1;
         if (tenant, rows, nodes) == (0, 0, 0) {
+            eprintln!("HELD gone {:?} {} {:?}", std::thread::current().name(), HELD.load(Ordering::Relaxed), began.elapsed());
             return;
         }
         assert!(
@@ -297,6 +302,7 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
         let opening = node(&coordinator, &blobs, None);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let before = HELD.load(Ordering::Relaxed);
+        eprintln!("HELD before {:?} {}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
         let tenant = opening
             .tenant(&TenantId::new(TENANTS[0]).unwrap())
             .await
@@ -306,6 +312,7 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
         let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
         opening.sweep_now().await;
         let counted = opening.census().holding.resident;
+        eprintln!("HELD end {:?} {} {:?}", std::thread::current().name(), HELD.load(Ordering::Relaxed), (counted, took));
         assert!(
             counted.abs_diff(took) < 500_000,
             "the sweep counts {counted} bytes of a tenant whose open took {took}"
@@ -1275,4 +1282,17 @@ async fn indexed_again(dropped: &str, shared: bool) {
              {counted} by {who} after the restore"
         );
     }
+}
+
+#[test]
+fn scratch_what_a_backtrace_keeps() {
+    let before = HELD.load(Ordering::Relaxed);
+    let caught = std::panic::catch_unwind(|| panic!("deliberate, no node opened"));
+    let message = caught.is_err();
+    drop(caught);
+    eprintln!(
+        "BACKTRACE RUST_BACKTRACE={:?} caught={message} before={before} after={}",
+        std::env::var("RUST_BACKTRACE"),
+        HELD.load(Ordering::Relaxed)
+    );
 }
