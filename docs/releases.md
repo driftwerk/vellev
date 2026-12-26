@@ -24,6 +24,10 @@ from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+`vellev_tenants_unsettled` now counts every tenant with a merge due, so it
+can stay above 0 for an hour or more after a node restarts, and for as long
+as there is no room for a merge.
+
 A node notices that the coordinator's database was restored to an earlier
 time, or lost commits, and serves nothing from it until `vellev coordinator
 renew-era` is run (DW-997). A restore to about the last 10 seconds before it
@@ -110,6 +114,46 @@ and stays up, there is nothing to do: lots are tried again after the tenant's
 next commit. If it is killed, start it with more memory. Waiting a day has lots
 tried again, and does not help a node too small to finish.
 
+A node now refuses writes it used to take. One write holding more than a
+sixteenth of the node's memory is refused with 413 `too_large`, and one that
+would take a tenant's data past its share of the node with 507
+`over_capacity`, a new code that a client of 0.1 reads as unknown. A write
+refused with 413 can be sent as smaller batches. That does not help a tenant
+refused with 507, which is over its share: delete rows, or use a node with more
+memory. The cap on one write, 128 MiB on a node of 2 GiB, is not shown to be
+safe: a write under it may still get a node killed as it restarts.
+
+A tenant's share is `VELLEV_TENANT_MEMORY_PERCENT` of the cgroup's
+`memory.max`, 25 unless set; 0 turns it off. **A tenant already over its share
+when the node is upgraded is refused writes that add to it from then on**:
+delete rows, raise the share, or give the node more memory. A write that only
+changes rows there are, taking no more between them than they did, is taken a
+twelfth past it. A tenant further past than that is refused every write that
+adds anything, one that makes a row smaller among them, as the old row stays
+until a merge leaves it out: delete rows first. Deletes, and writes that change
+nothing, are not refused for the share. New counters: `vellev_writes_over_capacity_total`,
+`vellev_writes_held_for_own_writes_total`,
+`vellev_writes_held_for_dead_rows_total`,
+`vellev_writes_held_at_memory_line_total` (those of the writes held for memory
+that were refused at the whole node's line) and
+`vellev_writes_never_fitting_total`.
+
+**The share limits one tenant's size. It is not a promise that a node can
+always be restarted.** It was measured with one tenant, of one layout of
+segments, on a node of 2 GiB. Two large tenants opening together are not
+measured, and that the same percentage holds on a larger node is assumed. A
+tenant already over its share is not helped by it: in our measurement a node
+of 2 GiB was killed while opening one holding 904 MiB, with nothing waiting to
+be saved, on 6 of 6 first starts. No rows were lost, and a node of 8 GiB
+opened a tenant of 1,094 MiB.
+Earlier releases have no limit on how much one tenant holds in total.
+
+**Nor is the share restart protection yet.** A tenant can be loaded twice: a
+read, or the warm-up, opens a copy of it, a write then opens it for writing
+beside that copy, and the copy is dropped only once that open is done. Until
+the change that lets the copy go first (#366, DW-1214), do not count on the
+share to keep a node up.
+
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
 to replay then opens as before, waiting for no other tenant's open. It can
@@ -128,10 +172,8 @@ tried again when next asked for. Should work of it that cannot be stopped
 leave no room, tenants with a backlog are refused until it ends; see
 `vellev_opens_abandoned_bytes`.
 
-This keeps a node from being killed for opening many backlogs together only
-where the tenants it has loaded come to 1,229 MiB or less, the backlog
-counted. Above that no claim is made. Small opens do not limit what is
-loaded, and neither do tenants already open.
+Taking turns does not make sure that a node is not killed as it opens: small
+opens do not limit what is loaded, and neither do tenants already open.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a
@@ -622,9 +664,10 @@ whole (write beside it and rename), so that none is read half-written.
   see the README. `vellev-storage`'s `State` gains `search_counted`,
   `keyword_counted` and `hybrid_counted`, which add what a search did to a
   `Work`; the uncounted forms are unchanged.
-- **Vectors are never held in memory by a node with a cache directory.**
-  A tenant whose vectors the cache cannot take, or whose disk does not
-  answer, does not open, and is `unavailable` until it does.
+- **Vectors are never held in memory by a node with a cache directory**,
+  unless each copy fetched is taken away again before it is read. A tenant
+  whose vectors the cache cannot take, or whose disk does not answer, does
+  not open, and is `unavailable` until it does.
 - **A merge gathers its vectors in the cache directory**, in a file of its
   own that becomes the merged segment's copy: what it holds in memory falls
   by its vectors' bytes at every stage but their upload, where it holds a
@@ -642,6 +685,12 @@ whole (write beside it and rename), so that none is read half-written.
   in memory; one that forwards `put_spilled` forwards
   `spilled_up_in_parts_of` too, or its merges are reckoned to hold whole
   frames as they go up.
+- **Three things about the disk cache show in the metrics** (DW-1174):
+  `vellev_cache_copy_failures_total`, copies the cache failed to make;
+  `vellev_cache_vectors_held_total`, segments' vectors held as built or in
+  memory as their copy was taken away each time it was fetched; and
+  `vellev_cache_loading_wait_seconds`, how long each wait for a turn at a
+  large file took.
 - **Every object read carries `version`**: 32 hexadecimal characters, a
   hash of its properties and vector (docs/compatibility.md says exactly
   how), from `GET …/objects/{id}`, `/list`, `/nearest`, `/keyword` and
@@ -944,8 +993,15 @@ whole (write beside it and rename), so that none is read half-written.
   besides, what a node commits together with other writers' requests.
 - Two runs with the same state file: the second is refused. Two with
   different ones are not kept apart, but the ledger is written only over
-  what was read, at the version it was read at: a run that finds it
-  written under it stops.
+  what was read, at the version it was read at. A run that finds it
+  written under it by another import stops; one that meets a late write
+  of its own import carries on where it is copying or removing that
+  object, and otherwise stops saying to run it again. Carrying on, it
+  asks Weaviate again for an object whose entry is of a later change than
+  it read, and stops where it was removing an object Weaviate holds
+  again. A run also stops at
+  its end if the note of a collection is gone, or names no run or one
+  other than itself, unless the import of it was ended.
 - A node of 0.1 among those asked refuses a write conditional on a
   version; the run stops at it, saying so, with or without
   `--skip-refused`.

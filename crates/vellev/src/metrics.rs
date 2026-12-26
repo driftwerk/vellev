@@ -33,6 +33,7 @@ use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use vellev_node::{BackupStage, Node};
+use vellev_storage::cache_counts::CacheCounts;
 use vellev_storage::failures::{CoordinatorFault, CoordinatorOp, Failures, StoreFault, StoreOp};
 use vellev_storage::timings::{CommitKind, Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
 use vellev_storage::Work;
@@ -1023,6 +1024,32 @@ impl Collector for Counted {
                 )?;
             }
         }
+        // As the cache's other series, only of a node that has one.
+        if self.sources.cache.is_some() {
+            let cache = CacheCounts::process();
+            for (name, help, count) in [
+                (
+                    "cache_copy_failures",
+                    "Copies of files (links of one to a new name among them) the cache failed to make on local disk, as the disk refused (full, or a directory it may not write) or did not answer in time; merges' vectors as they are gathered or read back to go up are counted apart, in merge_spill_failures. A turn to write a copy that is not had is left out, and files not copied for want of room are in cache_writes_skipped",
+                    cache.copies_failed(),
+                ),
+                (
+                    "cache_vectors_held",
+                    "Times a segment's vectors were not read from the cache's copy, taken away each time it was fetched, as a cache with too little room may do, and were held instead: read whole into memory on a load, or as built (a merge's in the mapping of the file it was gathered in)",
+                    cache.vectors_held(),
+                ),
+            ] {
+                let counter = ConstCounter::new(count);
+                counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
+            }
+            let waits = ConstSeconds(cache.loading_waits());
+            waits.encode(encoder.encode_descriptor(
+                "cache_loading_wait_seconds",
+                "How long each wait for a turn to read or write a whole large file on local disk took, however it ended: with a turn, told to ask again, or given up by whoever waited",
+                None,
+                waits.metric_type(),
+            )?)?;
+        }
         if let Some(recall) = &self.sources.recall {
             recall.encode(&mut encoder)?;
         }
@@ -1119,7 +1146,7 @@ impl Collector for Counted {
         let gauge = ConstGauge::new(i64::try_from(node.unsettled()).unwrap_or(i64::MAX));
         gauge.encode(encoder.encode_descriptor(
             "tenants_unsettled",
-            "Tenants this node writes for with a flush or merge due or under way",
+            "Tenants this node writes for with a flush or merge due or under way; a merge there is no room for stays due until there is, with no time limit (for memory, see vellev_merges_skipped_total{reason=\"no_room_in_memory\"})",
             None,
             gauge.metric_type(),
         )?)?;
@@ -1465,6 +1492,31 @@ impl Collector for Counted {
                 "writes_held_for_memory",
                 "Writes refused as the node had no memory for them",
                 flushing.full,
+            ),
+            (
+                "writes_held_at_memory_line",
+                "Those of writes_held_for_memory refused as the whole node's memory was at its line, whatever their own tenant held",
+                flushing.full_at_line,
+            ),
+            (
+                "writes_over_capacity",
+                "Writes refused for good as their tenant's data would not fit its share of the node",
+                flushing.over_capacity,
+            ),
+            (
+                "writes_held_for_own_writes",
+                "Writes refused for now as they would fit their tenant's share of the node but for its writes not yet flushed or still being made",
+                flushing.own_writes,
+            ),
+            (
+                "writes_held_for_dead_rows",
+                "Writes refused for now while rows deleted or replaced take their tenant past its share of the node",
+                flushing.full_of_dead,
+            ),
+            (
+                "writes_never_fitting",
+                "Writes refused for good as their tenant holds dead rows that no merge on this node can give back",
+                flushing.never_fit,
             ),
         ] {
             let counter = ConstCounter::new(count);

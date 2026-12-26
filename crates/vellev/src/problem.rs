@@ -309,10 +309,12 @@ impl From<NodeError> for ApiError {
             }
             NodeError::Limited { wait, .. }
             | NodeError::Backlogged { wait, .. }
-            | NodeError::Full { wait, .. } => Self {
+            | NodeError::Full { wait, .. }
+            | NodeError::OwnWrites { wait, .. } => Self {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },
+            NodeError::OverCapacity { .. } => Self::new(Code::OverCapacity, error.to_string()),
             NodeError::TooLarge { limit, .. } => {
                 let message = error.to_string();
                 let mut error = Self::new(Code::TooLarge, message);
@@ -376,6 +378,7 @@ mod tests {
         let refused = NodeError::Full {
             tenant: TenantId::new("code").unwrap(),
             wait: std::time::Duration::from_secs(1),
+            why: "the node has no memory for more writes now",
         };
         let ApiError {
             status,

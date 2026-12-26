@@ -20,9 +20,9 @@ use vellev_embed::{EmbedError, Embedders};
 use vellev_storage::account::Loads;
 use vellev_storage::blobs::{Blobs, SpillFigures};
 use vellev_storage::coordinator::{
-    Acquired, Clock, Coordinator, CoordinatorError, Generation, Lease, Lineage, LogPosition,
-    ManifestRef, PartitionKey, Point, Restore, RestorePoint, Restored, SystemClock, TenantKey,
-    Versions, MAX_RESTORE_WINDOW,
+    Acquired, Clock, Coordinator, CoordinatorError, Lease, Lineage, LogPosition, ManifestRef,
+    PartitionKey, Point, Restore, RestorePoint, Restored, SystemClock, TenantKey, Versions,
+    MAX_RESTORE_WINDOW,
 };
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION, LEFT_OUT_FORMAT};
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
@@ -49,6 +49,8 @@ mod opens;
 mod purging;
 mod reading;
 mod unflushed;
+
+use unflushed::{Refusal, Share};
 mod warm;
 
 use keys::Keys;
@@ -88,6 +90,10 @@ pub const PROTOCOL: u16 = 3;
 /// A key nothing is kept under, asked for to tell that object storage
 /// answers: that it is missing is the answer.
 const READINESS: &str = "vellev-readiness";
+
+/// How often at the most writes refused for dead rows wake the round that
+/// merges them away, once one has been woken.
+const WOKEN_EVERY: Duration = Duration::from_secs(5);
 
 /// How many commits and restores of a removed tenant are forgotten at once.
 const FORGOTTEN_AT_ONCE: usize = 10_000;
@@ -393,6 +399,15 @@ pub struct Settings {
     /// The longest reads are held off from when an opening first gave up:
     /// [`READS_HELD_OFF_AT_MOST`] unless told otherwise.
     pub reads_held_off_at_most: Duration,
+    /// The most bytes of memory one tenant's data may take on this node,
+    /// loaded and unflushed: a write that would take it past is refused for
+    /// good, [`NodeError::OverCapacity`]. None for no such line.
+    pub tenant_capacity: Option<usize>,
+    /// The most bytes one write may hold in memory, however much room
+    /// [`Self::unflushed_bytes`] has: it is kept in one log, which a restart
+    /// reads and builds whole. A larger one is refused for good,
+    /// [`NodeError::TooLarge`]. None for no such line.
+    pub write_bytes: Option<usize>,
     /// How long one asking for a tenant waits for its open before it is told
     /// to ask again, the open going on (DW-1052).
     pub open_answer_within: Duration,
@@ -546,6 +561,8 @@ impl Settings {
             copy_waited_for_from: None,
             reads_held_off_for: READS_HELD_OFF_FOR,
             reads_held_off_at_most: READS_HELD_OFF_AT_MOST,
+            tenant_capacity: None,
+            write_bytes: None,
             open_answer_within: OPEN_ANSWER_WITHIN,
             open_stall: None,
             open_passed_after: OPEN_PASSED_AFTER,
@@ -764,11 +781,34 @@ pub enum NodeError {
          until a flush goes through; try again in {wait:?}"
     )]
     Backlogged { tenant: TenantId, wait: Duration },
+    #[error("tenant {tenant}: {why}; try again in {wait:?}")]
+    Full {
+        tenant: TenantId,
+        wait: Duration,
+        /// What there is no room for.
+        why: &'static str,
+    },
+    /// There is no room for this write in the tenant's share beside its
+    /// writes not yet flushed or still being made: the node itself is not
+    /// short.
     #[error(
-        "tenant {tenant}: the node has no memory for more writes now; \
-         try again in {wait:?}"
+        "tenant {tenant}: its writes not yet flushed or still being made take the rest \
+         of its share of the node; try again in {wait:?}"
     )]
-    Full { tenant: TenantId, wait: Duration },
+    OwnWrites { tenant: TenantId, wait: Duration },
+    /// This tenant alone would not fit: sending the write again changes
+    /// nothing until rows are deleted or the node has more memory.
+    #[error(
+        "tenant {tenant}: its data takes about {held} bytes of the {capacity} \
+         a tenant may on this node, and this write would not fit; {advice}"
+    )]
+    OverCapacity {
+        tenant: TenantId,
+        held: usize,
+        capacity: usize,
+        /// What would make room.
+        advice: &'static str,
+    },
     #[error("tenant {tenant}: it is still being opened; try again in {wait:?}")]
     Opening { tenant: TenantId, wait: Duration },
     #[error("tenant {0}: its opening got no further and was given up; try again")]
@@ -951,6 +991,10 @@ pub struct Tenant {
     backlog_rows: usize,
     /// See [`Settings::unflushed_bytes`].
     unflushed: Arc<unflushed::Unflushed>,
+    /// See [`Settings::tenant_capacity`].
+    capacity: Option<usize>,
+    /// See [`Settings::write_bytes`].
+    write_bytes: Option<usize>,
     /// When the tenant was last asked for.
     used: Mutex<Instant>,
     limits: Arc<Limits>,
@@ -992,6 +1036,12 @@ struct TenantWork {
     cleaned_at: Mutex<Instant>,
     /// Failed flushes in a row, and when the next may be tried.
     backoff: Mutex<(u32, Option<Instant>)>,
+    /// When a write refused for dead rows last woke the maintenance round.
+    woken: Mutex<Option<Instant>>,
+    /// How many times one has. For tests.
+    wakes: AtomicU64,
+    /// [`WOKEN_EVERY`], but where a test sets it.
+    woken_every: Mutex<Duration>,
     /// The node's counts of flushes failed and writes refused for them.
     flushing: Arc<FlushCounts>,
     /// Whether a flush or merge is due or under way: see [`Node::unsettled`].
@@ -1061,11 +1111,13 @@ struct Settling {
     /// Flushes under way: see [`FlushUnderWay`]. A flush takes its rows out of
     /// memory before it is counted in [`Self::flushed`].
     flushing: AtomicUsize,
-    /// Flushes that went through, or were given up on before they said.
+    /// Flushes a round is to follow: those of the node's own that went
+    /// through, and any given up on before they said.
     flushed: AtomicU64,
     /// [`Self::flushed`] as it stood at the start of the last round that
-    /// went through. A round merges until a merge finds nothing to do, so
-    /// once it has followed every flush, no merge is due.
+    /// went through. A round merges until a merge finds nothing to do, which
+    /// may be for want of room: whether one is still due is read from the
+    /// segments.
     maintained: AtomicU64,
     /// Passes over its segments' rows made.
     rows_passes: AtomicU64,
@@ -1092,10 +1144,10 @@ impl<'a> FlushUnderWay<'a> {
         }
     }
 
-    /// The flush ended, having gone through or not.
-    fn ended(mut self, went_through: bool) {
+    /// The flush ended, to be counted for a round to follow or not.
+    fn ended(mut self, counted: bool) {
         self.said = true;
-        if went_through {
+        if counted {
             self.settling.flushed.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -1211,6 +1263,18 @@ impl Hold {
 impl Drop for Tenant {
     fn drop(&mut self) {
         self.work.hold.lose(Lost::Dropped);
+    }
+}
+
+/// Gives a tenant's place among the early flushes to one that waits for it,
+/// as the tenant's flush task ends.
+struct FreesAPlace(Arc<unflushed::Unflushed>);
+
+impl Drop for FreesAPlace {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.place_freed();
+        }
     }
 }
 
@@ -1466,6 +1530,20 @@ impl Tenant {
         self.work.settling.rows_passes.load(Ordering::SeqCst)
     }
 
+    /// How many times writes refused for dead rows have woken the round that
+    /// merges them away. For tests.
+    #[doc(hidden)]
+    pub fn rounds_woken_for_dead(&self) -> u64 {
+        self.work.wakes.load(Ordering::Relaxed)
+    }
+
+    /// Have refusals for dead rows wake that round only every `every`, so
+    /// that a test does not depend on how fast it runs.
+    #[doc(hidden)]
+    pub fn wake_for_dead_every(&self, every: Duration) {
+        *self.work.woken_every.lock().expect("woken lock") = every;
+    }
+
     /// The tenant's writer. For tests.
     #[doc(hidden)]
     pub fn writer(&self) -> &Arc<Writer> {
@@ -1562,6 +1640,122 @@ impl Tenant {
             })
     }
 
+    /// What `refusal` of room for `batch` comes to. Dead rows that take the
+    /// tenant past its share are what the live rows alone do not show: they
+    /// are had merged away sooner, and the write is to be tried again.
+    fn refused(&self, batch: &Batch, refusal: Refusal) -> NodeError {
+        // One refused for good may turn out to have been answered: it is
+        // then answered as it was, and is not to be counted.
+        let answered = || {
+            batch
+                .request
+                .is_some_and(|request| self.read(|state| state.answered(request)))
+        };
+        let alone = match refusal {
+            Refusal::Unflushed => {
+                self.unflushed.ask_flush(&self.work);
+                self.unflushed.own_writes.fetch_add(1, Ordering::Relaxed);
+                // What is left of the wait for a flush that failed, as a
+                // backlog is told.
+                let next = self.work.backoff.lock().expect("backoff lock").1;
+                let left = next.map_or(Duration::ZERO, |next| {
+                    next.saturating_duration_since(Instant::now())
+                });
+                return NodeError::OwnWrites {
+                    tenant: self.work.id.clone(),
+                    wait: left
+                        .max(self.work.flush_backoff)
+                        .max(Duration::from_secs(1)),
+                };
+            }
+            Refusal::Refused(refused) => {
+                if matches!(refused, NodeError::OverCapacity { .. }) && !answered() {
+                    self.unflushed.over_capacity.fetch_add(1, Ordering::Relaxed);
+                }
+                return refused;
+            }
+            Refusal::Dead { alone } => alone,
+            Refusal::LookUp => unreachable!("asked again with what was looked up"),
+        };
+        let capacity = self.capacity.unwrap_or(usize::MAX);
+        // Those still unflushed go with a flush, and those in segments with
+        // a merge. None of them unflushed, and no merge that could ever be
+        // built: trying again would change nothing. Unless the write is over
+        // only beside others under way, which may yet come to nothing, or be
+        // this very write.
+        if alone && self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
+            // What the tenant holds, this write and those under way left out.
+            let held = self.work.writer.partition().figures().resident;
+            if !answered() {
+                self.unflushed.never_fits(&self.work, held, capacity);
+            }
+            return NodeError::OverCapacity {
+                tenant: self.work.id.clone(),
+                held,
+                capacity,
+                advice: "give the node more memory: rows already deleted or replaced take \
+                         the room, and no merge it may build can give them back",
+            };
+        }
+        self.work.writer.reclaim_dead();
+        self.unflushed.ask_flush(&self.work);
+        // A round for the first refusal, and then only so often: many writes
+        // refused are not to run rounds back to back.
+        // How long until a round may be woken again, if this write woke none.
+        let next = {
+            let mut woken = self.work.woken.lock().expect("woken lock");
+            let every = *self.work.woken_every.lock().expect("woken lock");
+            let left = woken.map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
+            if left.is_zero() {
+                *woken = Some(Instant::now());
+                self.work.wakes.fetch_add(1, Ordering::Relaxed);
+                self.work.round_due.notify_one();
+            }
+            left
+        };
+        self.unflushed.full_of_dead.fetch_add(1, Ordering::Relaxed);
+        NodeError::Full {
+            tenant: self.work.id.clone(),
+            wait: next.max(Duration::from_secs(1)),
+            why: "rows deleted or replaced still take its share of the node until they \
+                  are merged away",
+        }
+    }
+
+    /// What `batch`, refused for room with `refused`, is told: one that
+    /// cannot be made as things are is told why instead, where it would
+    /// otherwise be sent away for want of room.
+    fn for_room(&self, batch: &Batch, refused: NodeError) -> NodeError {
+        if !matches!(
+            refused,
+            NodeError::OverCapacity { .. } | NodeError::TooLarge { .. }
+        ) {
+            return refused;
+        }
+        match self.work.writer.cannot_be_made(&batch.mutations) {
+            Some(why) => self.work.told(why),
+            None => refused,
+        }
+    }
+
+    /// Ask for room with `ask`, saying whether `batch` only corrects rows
+    /// there are once that is what it turns on.
+    fn asked<T>(
+        &self,
+        batch: &Batch,
+        reckoned: usize,
+        share: &mut Option<Share>,
+        mut ask: impl FnMut(Option<Share>) -> std::result::Result<T, Refusal>,
+    ) -> Result<T> {
+        let mut asked = ask(*share);
+        if let (Err(Refusal::LookUp), Some(share)) = (&asked, share.as_mut()) {
+            let replaced = self.work.writer.replaced(&batch.mutations);
+            share.corrects = Some(replaced.is_some_and(|old| reckoned <= old));
+            asked = ask(Some(*share));
+        }
+        asked.map_err(|refusal| self.refused(batch, refusal))
+    }
+
     /// Commit a batch as one atomic step, sharing the commit with whoever
     /// else is writing. A batch naming a request answered lately is
     /// answered as it was, and not made again.
@@ -1593,22 +1787,35 @@ impl Tenant {
             true => (Vec::new(), 0),
             false => self.work.writer.foreseen(&batch.mutations),
         };
-        let weighed = !answered && self.unflushed.weighs(&batch);
+        // Either limit of one write or one tenant is held to whether or not
+        // the node has any other bound.
+        let weighed = !answered
+            && unflushed::adds_rows(&batch)
+            && (self.unflushed.weighs(&batch)
+                || self.write_bytes.is_some()
+                || self.capacity.is_some());
         let reckoned = if weighed { reckoned } else { 0 };
         // One write over the whole bound is refused before any of its
         // vectors are made: what others hold, or none holding anything,
         // does not come into it. Only here, never as a log is replayed.
-        if let Some(limit) = self.unflushed.limit().filter(|limit| reckoned > *limit) {
+        let most = [self.unflushed.limit(), self.write_bytes]
+            .into_iter()
+            .flatten()
+            .min();
+        if let Some(limit) = most.filter(|limit| reckoned > *limit) {
             // A first try of it may have been answered since it was asked.
             if !batch
                 .request
                 .is_some_and(|request| self.read(|state| state.answered(request)))
             {
-                return Err(given_back(NodeError::TooLarge {
-                    tenant: self.work.id.clone(),
-                    reckoned,
-                    limit,
-                }));
+                return Err(given_back(self.for_room(
+                    &batch,
+                    NodeError::TooLarge {
+                        tenant: self.work.id.clone(),
+                        reckoned,
+                        limit,
+                    },
+                )));
             }
         }
         // Kept with the batch until its rows are applied, and counted as
@@ -1616,10 +1823,32 @@ impl Tenant {
         // and taken once they are.
         let mut coming = None;
         let mut waiting = None;
+        let mut share = self.capacity.map(|capacity| Share {
+            capacity,
+            corrects: None,
+        });
+        // A write refused for the capacity may have been answered since it
+        // was asked: it is then answered as it was, and takes no room.
+        let taken = |refused: NodeError| {
+            let answered = matches!(refused, NodeError::OverCapacity { .. })
+                && batch
+                    .request
+                    .is_some_and(|request| self.read(|state| state.answered(request)));
+            match answered {
+                true => Ok(()),
+                false => Err(given_back(self.for_room(&batch, refused))),
+            }
+        };
         if weighed {
             if wanted.is_empty() {
-                let admitted = self.unflushed.admit(&self.work, reckoned);
-                coming = Some(admitted.map_err(given_back)?);
+                let admitted = self.asked(&batch, reckoned, &mut share, |share| {
+                    self.unflushed
+                        .admit_within(&self.work, reckoned, share, &mut None)
+                });
+                match admitted {
+                    Ok(admitted) => coming = Some(admitted),
+                    Err(refused) => taken(refused)?,
+                }
             } else {
                 let mut on: Vec<Embedding> = Vec::new();
                 for (embedding, _) in &wanted {
@@ -1627,15 +1856,32 @@ impl Tenant {
                         on.push(embedding.clone());
                     }
                 }
-                let admitted = self.unflushed.wait(&self.work, reckoned, on);
-                waiting = Some(admitted.map_err(given_back)?);
+                let admitted = self.asked(&batch, reckoned, &mut share, |share| {
+                    self.unflushed.wait(&self.work, reckoned, on.clone(), share)
+                });
+                match admitted {
+                    Ok(admitted) => waiting = Some(admitted),
+                    Err(refused) => taken(refused)?,
+                }
             }
         }
         let made = self.embedded(wanted).await;
         if waiting.is_some() {
-            drop(waiting);
-            let admitted = self.unflushed.admit(&self.work, reckoned);
-            coming = Some(admitted.map_err(given_back)?);
+            // Looked up again: the rows it corrected may have gone while its
+            // vectors were made.
+            if let Some(share) = share.as_mut() {
+                share.corrects = None;
+            }
+            let admitted = self.asked(&batch, reckoned, &mut share, |share| {
+                self.unflushed
+                    .admit_within(&self.work, reckoned, share, &mut waiting)
+            });
+            match admitted {
+                Ok(admitted) => coming = Some(admitted),
+                Err(refused) => taken(refused)?,
+            }
+            // Given back already, unless the write was answered meanwhile.
+            drop(waiting.take());
         }
         let receipt = self
             .commits
@@ -1661,15 +1907,32 @@ impl Tenant {
     }
 
     /// Whether no flush or merge is due or under way: fewer rows unflushed
-    /// than a flush, no flush under way, and every flush followed by a maintenance round that went through. Rows
-    /// fewer than a flush stay in memory, searched exactly, and leave the
-    /// tenant settled.
+    /// than a flush, no flush under way, no merge due of the segments held,
+    /// whatever wrote them, and every flush the node counts followed by a
+    /// maintenance round that went through. Rows fewer than a flush stay in
+    /// memory, searched exactly, and leave the tenant settled. A merge made
+    /// due by deletes alone shows at the next flush or round, not at once.
     fn settled(&self) -> bool {
         let settling = &self.work.settling;
-        // In this order: rows a flush has taken are gone from the figures
-        // while it is still under way, and it is counted before it is not.
-        self.figures().unflushed < self.work.flush_rows
-            && settling.flushing.load(Ordering::SeqCst) == 0
+        // In this order: what a flush or a merge leaves is published, and a
+        // flush counted, before it is no longer under way, so the figures
+        // read after one is seen to have ended are not from before it.
+        let under_way =
+            || settling.flushing.load(Ordering::SeqCst) != 0 || self.work.writer.merge_found();
+        if under_way() {
+            return false;
+        }
+        let figures = self.figures();
+        figures.unflushed < self.work.flush_rows
+            && !figures.merge_due
+            // Looked at again, as one may have begun while the figures were
+            // read, and before the counts, so that a flush the node counts
+            // that has ended since is seen there. One asked for, or a merge,
+            // adds to no count: if nearly the whole of one falls between
+            // these reads and leaves a merge due, this reading can say
+            // settled wrongly, and the next, reading it in the figures, is
+            // right.
+            && !under_way()
             && settling.maintained.load(Ordering::SeqCst) >= settling.flushed.load(Ordering::SeqCst)
     }
 
@@ -1728,9 +1991,9 @@ impl Tenant {
         Ok(cleaned.unwrap_or(0))
     }
 
-    /// The generation of the lease this node writes the tenant under.
-    pub(crate) fn generation(&self) -> Generation {
-        self.work.writer.lease().generation
+    /// The lease this node writes the tenant under.
+    pub(crate) fn lease(&self) -> Lease {
+        self.work.writer.lease().clone()
     }
 
     /// Put the tenant back as it stood at `head`, as `restore` asks, and
@@ -1978,7 +2241,9 @@ impl TenantWork {
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let flushed = self.writer.flush().await;
         self.flush_tried(flushed.is_ok());
-        under_way.ended(flushed.is_ok());
+        // Not counted for a round to follow: none is asked for, and whether
+        // it left a merge due is read from the segments.
+        under_way.ended(false);
         flushed.map_err(|error| self.failed(error))
     }
 
@@ -2093,6 +2358,10 @@ impl TenantWork {
         };
         loop {
             self.not_lost()?;
+            // So that one made due by deaths since reads as due, also if it
+            // is not made this time; and one they have made no longer due
+            // does not go on reading as due.
+            self.writer.look_for_merge();
             let merged = self
                 .writer
                 .merge_giving_way(&|| self.hold.is_lost(), &|| false, flush_first)
@@ -3231,6 +3500,22 @@ pub struct Flushing {
     /// Writes refused as the node held as many bytes unflushed as it may,
     /// since it started.
     pub full: u64,
+    /// Those of them refused as the process's measured memory was at the
+    /// line, which its tenants share.
+    pub full_at_line: u64,
+    /// Writes refused for good, [`NodeError::OverCapacity`], as their
+    /// tenant's data would not fit its share of the node.
+    pub over_capacity: u64,
+    /// Writes refused for now, [`NodeError::OwnWrites`], as they would fit
+    /// their tenant's share but for its writes not yet flushed or still being
+    /// made.
+    pub own_writes: u64,
+    /// Writes refused for now, to be tried again, while dead rows take their
+    /// tenant past its share of the node.
+    pub full_of_dead: u64,
+    /// Writes refused for good, [`NodeError::OverCapacity`], for dead rows
+    /// no merge of this node's can give back.
+    pub never_fit: u64,
     /// Rows written to the tenants this node writes and not flushed yet.
     pub unflushed_rows: usize,
     /// About how many bytes those rows take in memory.
@@ -3746,6 +4031,11 @@ impl Node {
             failed: self.0.flushing.failed.load(Ordering::Relaxed),
             backlogged: self.0.flushing.backlogged.load(Ordering::Relaxed),
             full: self.0.unflushed.refused.load(Ordering::Relaxed),
+            full_at_line: self.0.unflushed.refused_at_line.load(Ordering::Relaxed),
+            over_capacity: self.0.unflushed.over_capacity.load(Ordering::Relaxed),
+            own_writes: self.0.unflushed.own_writes.load(Ordering::Relaxed),
+            full_of_dead: self.0.unflushed.full_of_dead.load(Ordering::Relaxed),
+            never_fit: self.0.unflushed.never_fit.load(Ordering::Relaxed),
             unflushed_rows: rows,
             unflushed_bytes: bytes,
         }
@@ -3753,7 +4043,8 @@ impl Node {
 
     /// How many tenants this node writes for have a flush or merge due or
     /// under way, as they are now. A node with none has nothing left to do
-    /// in the background but clean up files past their grace.
+    /// in the background but clean up files past their grace, and merges
+    /// made due by deletes alone, which show at the next flush or round.
     pub fn unsettled(&self) -> usize {
         let mut unsettled = 0;
         self.0
@@ -4990,6 +5281,9 @@ impl Inner {
             clean_at_least_every: self.settings.clean_at_least_every,
             cleaned_at: Mutex::new(Instant::now()),
             backoff: Mutex::new((0, None)),
+            woken: Mutex::default(),
+            wakes: AtomicU64::new(0),
+            woken_every: Mutex::new(WOKEN_EVERY),
             said_unclustered: AtomicBool::new(false),
             spared: Mutex::new(None),
             round_due: flushed.clone(),
@@ -5012,6 +5306,8 @@ impl Inner {
             embedders: self.embedders.clone(),
             backlog_rows: self.settings.backlog(),
             unflushed: self.unflushed.clone(),
+            capacity: self.settings.tenant_capacity,
+            write_bytes: self.settings.write_bytes,
             used: Mutex::new(Instant::now()),
             limits: self.limits.clone(),
             running: Mutex::default(),
@@ -5055,6 +5351,9 @@ impl Inner {
         let work = Arc::downgrade(work);
         let unflushed = self.unflushed.clone();
         let flushing = tokio::spawn(async move {
+            // Dropped after `ends` has lost the hold, so that a place among
+            // the early flushes this task had goes to one that waits.
+            let _frees = FreesAPlace(unflushed.clone());
             let _ends = ends;
             // A flush a write asked for, not yet looked at.
             let mut asked = false;
@@ -5080,6 +5379,9 @@ impl Inner {
                     return;
                 }
                 if !work.held() {
+                    if work.pressed.load(Ordering::SeqCst) {
+                        unflushed.place_freed();
+                    }
                     continue;
                 }
                 // One that failed is tried again on its own, if no write
@@ -5101,6 +5403,8 @@ impl Inner {
                                 flushed.notify_one();
                                 // The next tenant due an early flush.
                                 unflushed.relieve();
+                            } else if early {
+                                unflushed.place_freed();
                             }
                         }
                         // Still asked for: tried again as the backoff allows.
@@ -5111,8 +5415,14 @@ impl Inner {
                         }
                     }
                 }
-                if work.read(State::unflushed) == 0 {
-                    work.pressed.store(false, Ordering::SeqCst);
+                let freed = match work.read(State::unflushed) {
+                    0 => work.pressed.swap(false, Ordering::SeqCst),
+                    // Failing as of a flush made elsewhere: no place is held
+                    // for it.
+                    _ => work.pressed.load(Ordering::SeqCst) && work.failing(),
+                };
+                if freed {
+                    unflushed.place_freed();
                 }
             }
         });
@@ -5205,9 +5515,11 @@ impl Inner {
     ///
     /// The hold is given up once the node has shut down, and once its
     /// writer, when it is open, is closed, as by an attempt that failed or
-    /// a caller that stopped waiting part way, or has been publishing a
-    /// commit for longer than its bounds allow: a writer that can write no
-    /// more would otherwise keep the tenant from every other node.
+    /// a caller that stopped waiting part way, or has been held for longer
+    /// than its bounds allow ([`Writer::stalled`]): in publishing a commit,
+    /// or in what it does in memory once one is made, which is allowed far
+    /// less. A writer that can write no more would otherwise keep the
+    /// tenant from every other node.
     fn renewing(&self, lease: Lease, hold: Arc<Hold>, deadline: &Arc<Mutex<Instant>>) {
         let coordinator = self.coordinator.clone();
         let ttl = self.settings.lease;
@@ -5232,9 +5544,23 @@ impl Inner {
                     .writer
                     .get()
                     .and_then(Weak::upgrade)
-                    .is_some_and(|writer| writer.is_closed() || writer.stalled());
-                if unusable {
-                    tracing::warn!(partition = %lease.key, "the writer is closed or stuck; the hold on the tenant is given up");
+                    .map(|writer| (writer.stuck(), writer.is_closed()))
+                    .filter(|(stuck, closed)| stuck.is_some() || *closed);
+                if let Some((stuck, closed)) = unusable {
+                    match stuck {
+                        Some(stuck) => tracing::warn!(
+                            partition = %lease.key,
+                            held = ?stuck.held,
+                            allowed = ?stuck.allowed,
+                            commit_made = stuck.commit_made,
+                            closed,
+                            "the writer is stuck; the hold on the tenant is given up"
+                        ),
+                        None => tracing::warn!(
+                            partition = %lease.key,
+                            "the writer is closed; the hold on the tenant is given up"
+                        ),
+                    }
                     hold.lose(Lost::Lease);
                     return;
                 }

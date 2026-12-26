@@ -34,7 +34,8 @@ use crate::unflushed::Reserve;
 use crate::{key, Hold, Inner, NodeError, Result, LOTS_OF_THE_BOUND};
 
 /// How many backlogs are sized at once. Each holds [`SMALL_BYTES`] at most,
-/// but for one file the store gives no size for.
+/// but for one file the store gives no size for, and a checkpoint's manifest,
+/// whose size is not counted however large it is.
 const SIZED_AT_ONCE: usize = 4;
 
 /// How many opens with a small backlog run at once.
@@ -228,7 +229,8 @@ impl Inner {
         budget: usize,
     ) -> Result<Backlog> {
         let _turn = self.turn(tenant, hold, &self.opens.sizing).await?;
-        // Counted from here: the walk holds up to that much.
+        // Counted from here: the walk holds up to that much, and beside it a
+        // checkpoint's manifest, whose size is not counted.
         let _reserve = self.unflushed.reserve(budget, false);
         let (blobs, coordinator) = (self.blobs.clone(), self.coordinator.clone());
         let key = key(tenant);

@@ -1,6 +1,8 @@
 //! A partition's state, which can only be changed so that what it comes to
 //! is published with the change: read without the state's lock, by a node
-//! for its metrics and its memory budget, it is never behind a change made.
+//! for its metrics and its memory budget, it follows each change before the
+//! next is made, though the state's readers may be let in a moment before it
+//! is published.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
@@ -81,8 +83,15 @@ pub(crate) struct Published {
     /// reader sees of it belongs to the state it sees.
     layers: AtomicU64,
     figures: Mutex<Figures>,
-    /// How the partition's writer merges, once one has said.
-    merging: Mutex<Option<Merging>>,
+    /// How the partition's writer merges, once one has said, with what its
+    /// vectors going up hold in memory if its store spills them.
+    merging: Mutex<Option<(Merging, Option<usize>)>>,
+    /// Whether dead rows are being reclaimed (see
+    /// [`crate::Writer::reclaim_dead`]): a merge is then planned, and told
+    /// due, by [`State::merge_reclaiming`].
+    reclaiming: std::sync::atomic::AtomicBool,
+    /// Held while what the state comes to is worked out and stored.
+    publishing: Mutex<()>,
     /// What a checkpoint took out of the state still holds, until it is
     /// freed: see [`Self::freeing`].
     freeing: Arc<AtomicUsize>,
@@ -208,31 +217,74 @@ impl Published {
     }
 
     /// Change the state as `f` does, under its lock, and publish all it
-    /// then comes to, under the same lock, so that what is published
+    /// then comes to before any other change, so that what is published
     /// follows the changes in their order: for any change of its segments
     /// (a flush, a merge, curves, a restore, a state loaded in its place).
+    /// Published with the lock held only for reading, as looking for a merge
+    /// due walks the segments: searches under way or arriving go on beside
+    /// it, though not once a change waits for the lock.
     pub(crate) fn changing<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.locked_to_change();
         let changed = f(&mut state);
         self.layers.fetch_add(1, Ordering::Relaxed);
+        // No change comes between: the lock is never let go.
+        let state = RwLockWriteGuard::downgrade(state);
         self.publish(&state);
         changed
     }
 
     /// Publish what `state` comes to.
     fn publish(&self, state: &State) {
+        // One at a time, from the look at the flag to the store: under the
+        // read lock two may publish at once, and the one that looked before
+        // the flag changed must not store last.
+        let _one = self.publishing.lock().expect("publishing lock");
         let mut figures = state.figures();
-        if let Some(merging) = &*self.merging.lock().expect("merging lock") {
+        if let Some((merging, spilled)) = &*self.merging.lock().expect("merging lock") {
             figures.full_unclustered = state.full_unclustered(merging);
+            let due = match self.reclaiming() {
+                true => state.merge_reclaiming(&merging.reclaiming(), *spilled),
+                false => state.merge_within(merging, *spilled),
+            };
+            figures.merge_due = due.0.is_some();
         }
         *self.figures.lock().expect("figures lock") = figures;
     }
 
-    /// Count full segments as `merging` has them from now on.
-    pub(crate) fn merging_as(&self, merging: Merging) {
+    /// Whether dead rows are being reclaimed.
+    pub(crate) fn reclaiming(&self) -> bool {
+        self.reclaiming.load(Ordering::SeqCst)
+    }
+
+    /// Reclaim dead rows, and publish afresh where that changes which merges
+    /// are due.
+    pub(crate) fn start_reclaiming(&self) {
+        if !self.reclaiming.swap(true, Ordering::SeqCst) {
+            self.republish();
+        }
+    }
+
+    /// Stop reclaiming, and publish what `state`, whose lock the caller holds,
+    /// then comes to.
+    pub(crate) fn stop_reclaiming(&self, state: &State) {
+        if self.reclaiming.swap(false, Ordering::SeqCst) {
+            self.publish(state);
+        }
+    }
+
+    /// Count full segments, and tell a merge due, as `merging` and `spilled`
+    /// have them from now on.
+    pub(crate) fn merging_as(&self, merging: Merging, spilled: Option<usize>) {
         let state = self.locked_to_change();
-        *self.merging.lock().expect("merging lock") = Some(merging);
+        *self.merging.lock().expect("merging lock") = Some((merging, spilled));
         self.publish(&state);
+    }
+
+    /// Publish afresh what the state comes to, as for a merge that rows dead
+    /// since the last change of segments may have made due, or no longer.
+    /// Under the read lock, which every change excludes.
+    pub(crate) fn republish(&self) {
+        self.publish(&self.locked());
     }
 
     /// As [`Self::changing`], for adopting a checkpoint: what `f` takes out
@@ -254,8 +306,10 @@ impl Published {
     /// memtable and which rows are live, never the segments: what it holds
     /// and what waits for a flush are worked out afresh, and the segments'
     /// counts and probes kept as they were. So is the count of full
-    /// segments, which deaths can lower: it is as of the last change of
-    /// segments, as weighing each at every commit would be too dear.
+    /// segments, which deaths can lower, and whether a merge is due, which
+    /// they can change: both are as of the last change of segments or
+    /// [`Self::republish`], as working them out at every commit would be too
+    /// dear.
     pub(crate) fn applying<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.locked_to_change();
         let changed = f(&mut state);
@@ -263,14 +317,18 @@ impl Published {
         *figures = Figures {
             position: state.position(),
             resident: state.resident(),
+            resident_live: state.resident_live(),
             unflushed: state.unflushed(),
             unflushed_bytes: state.unflushed_bytes(),
+            unflushed_live: state.unflushed_live(),
+            unflushed_vectors: state.unflushed_vectors(),
             ..*figures
         };
         debug_assert_eq!(
             *figures,
             Figures {
                 full_unclustered: figures.full_unclustered,
+                merge_due: figures.merge_due,
                 ..state.figures()
             },
             "applying a commit changed what only a change of segments may"
