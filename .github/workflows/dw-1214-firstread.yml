@@ -40,8 +40,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        size: [256, 384]
         copy: [1, 2, 3]
-    name: First read, copy ${{ matrix.copy }}
+    name: First read, ${{ matrix.size }} MiB, copy ${{ matrix.copy }}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -65,10 +66,10 @@ jobs:
       - name: Measure
         run: |
           set -o pipefail
-          python3 -u measure/restart.py firstread 256 ${{ matrix.copy }} step1=$STEP1 step2=$STEP2 | tee "${{ matrix.copy }}.out"
-          { echo '```'; grep -E '^(FILL|STATE|RESULT)' "${{ matrix.copy }}.out" | awk '!seen[$0]++'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          python3 -u measure/restart.py firstread ${{ matrix.size }} ${{ matrix.copy }} step1=$STEP1 step2=$STEP2 | tee "${{ matrix.size }}-${{ matrix.copy }}.out"
+          { echo '```'; grep -E '^(FILL|STATE|RESULT)' "${{ matrix.size }}-${{ matrix.copy }}.out" | awk '!seen[$0]++'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: firstread-${{ matrix.copy }}
+          name: firstread-${{ matrix.size }}-${{ matrix.copy }}
           path: '*.out'
