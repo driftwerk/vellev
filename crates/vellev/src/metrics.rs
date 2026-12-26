@@ -1492,6 +1492,16 @@ impl Collector for Counted {
                 flushing.full_at_line,
             ),
             (
+                "writes_held_for_vectors",
+                "Writes refused while as many waited for their vectors to be made as may",
+                flushing.vectors_full,
+            ),
+            (
+                "writes_held_for_unflushable",
+                "Writes refused as rows that could not be flushed, their tenant's flushes failing or its hold out, held as much as they may",
+                flushing.unflushable,
+            ),
+            (
                 "writes_over_capacity",
                 "Writes refused for good as their tenant's data would not fit its share of the node",
                 flushing.over_capacity,

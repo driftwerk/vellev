@@ -78,8 +78,8 @@ pub struct Merging {
 }
 
 impl Merging {
-    /// These, while dead rows are reclaimed: a segment is rewritten for no
-    /// more than [`crate::RECLAIMED_STALE`] of it dead.
+    /// These, while dead rows are reclaimed: a segment is rewritten once
+    /// at least [`crate::RECLAIMED_STALE`] of it is dead.
     pub(crate) fn reclaiming(self) -> Self {
         Self {
             stale: self.stale.min(crate::RECLAIMED_STALE),
@@ -5364,10 +5364,10 @@ mod tests {
         assert_eq!(by_bytes.map(|merge| merge.run), Some(0..1));
     }
 
-    /// While dead rows are reclaimed, a segment is rewritten past a
+    /// While dead rows are reclaimed, a segment is rewritten with at least a
     /// twentieth of it dead, and left short of that.
     #[test]
-    fn a_segment_is_reclaimed_past_a_twentieth_of_it_dead_and_not_before() {
+    fn a_segment_is_reclaimed_at_a_twentieth_of_it_dead_and_not_before() {
         let mut built = Built::new(&["a"]);
         built.commit((0..200).map(|n| upsert(0, n, n as i64)).collect());
         built.flush();
@@ -5383,8 +5383,8 @@ mod tests {
         built.commit((0..9).map(|n| delete(0, n)).collect());
         assert_eq!(planned(&built), None, "9 rows of 200 are under it");
 
-        built.commit((9..11).map(|n| delete(0, n)).collect());
-        assert_eq!(planned(&built), Some(0..1), "11 rows of 200 are past it");
+        built.commit(vec![delete(0, 9)]);
+        assert_eq!(planned(&built), Some(0..1), "10 rows of 200 are at it");
     }
 
     /// A plan is held to the cap by what its build holds as it will be

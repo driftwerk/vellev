@@ -99,7 +99,9 @@ nothing, are not refused for the share. New counters: `vellev_writes_over_capaci
 `vellev_writes_held_for_own_writes_total`,
 `vellev_writes_held_for_dead_rows_total`,
 `vellev_writes_held_at_memory_line_total` (those of the writes held for memory
-that were refused at the whole node's line) and
+that were refused at the whole node's line),
+`vellev_writes_held_for_vectors_total`,
+`vellev_writes_held_for_unflushable_total` and
 `vellev_writes_never_fitting_total`.
 
 **The share limits one tenant's size. It is not a promise that a node can

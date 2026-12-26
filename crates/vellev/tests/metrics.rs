@@ -357,6 +357,12 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
         Some(0.0),
         "{text}"
     );
+    for name in [
+        "vellev_writes_held_for_vectors_total",
+        "vellev_writes_held_for_unflushable_total",
+    ] {
+        assert_eq!(value(name), Some(0.0), "{text}");
+    }
     assert_eq!(
         value("vellev_writes_never_fitting_total"),
         Some(0.0),

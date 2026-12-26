@@ -100,8 +100,13 @@ pub(crate) struct Unflushed {
     /// Where the process's memory is read, and writes refused by it.
     line: Option<HardLine>,
     held: Mutex<Held>,
-    /// Writes refused at the bound.
+    /// Writes refused at the bound, or at the line for the measured memory.
     pub(crate) refused: AtomicU64,
+    /// Writes refused while as many wait for their vectors as may.
+    pub(crate) vectors_full: AtomicU64,
+    /// Writes refused as what their tenant holds cannot be flushed now, and
+    /// it, or those like it, hold as much as they may meanwhile.
+    pub(crate) unflushable: AtomicU64,
     /// Writes refused for good as their tenant's data would not fit its
     /// share of the node.
     pub(crate) over_capacity: AtomicU64,
@@ -358,6 +363,8 @@ impl Unflushed {
             line,
             held: Mutex::default(),
             refused: AtomicU64::new(0),
+            vectors_full: AtomicU64::new(0),
+            unflushable: AtomicU64::new(0),
             over_capacity: AtomicU64::new(0),
             own_writes: AtomicU64::new(0),
             full_of_dead: AtomicU64::new(0),
@@ -586,7 +593,23 @@ impl Unflushed {
         if look.over || look.hard {
             held.at_line = Some(self.refused_at_line.fetch_add(1, Ordering::Relaxed) + 1);
         }
-        Err(self.full(work))
+        // Whether the node has no room, or only this tenant, and those that
+        // cannot be flushed either, have none.
+        let total = look.free + look.stuck + look.reserved;
+        let node = look.over || look.hard || self.limit.is_some_and(|limit| total >= limit);
+        match node || !(work.failing() || !work.held()) {
+            true => Err(self.full(
+                work,
+                &self.refused,
+                "the node has no memory for more writes now",
+            )),
+            false => Err(self.full(
+                work,
+                &self.unflushable,
+                "rows not yet flushed cannot be flushed now, and hold as much of the node's \
+                 memory as they may meanwhile",
+            )),
+        }
     }
 
     /// Let go of the lock every write takes, and only then say that writes
@@ -645,12 +668,12 @@ impl Unflushed {
             }
     }
 
-    fn full(&self, work: &TenantWork) -> NodeError {
-        self.refused.fetch_add(1, Ordering::Relaxed);
+    fn full(&self, work: &TenantWork, counted: &AtomicU64, why: &'static str) -> NodeError {
+        counted.fetch_add(1, Ordering::Relaxed);
         NodeError::Full {
             tenant: work.id.clone(),
             wait: work.flush_backoff.max(Duration::from_secs(1)),
-            why: "the node has no memory for more writes now",
+            why,
         }
     }
 
@@ -715,22 +738,53 @@ impl Unflushed {
                 tenant.pressed.load(Ordering::SeqCst) && !tenant.failing() && tenant.held()
             })
         });
+        // Those whose hold is out keep their turn, and are passed over.
+        let mut lapsed = Vec::new();
         while held.asked.len() < AT_ONCE {
             let Some(waits) = held.wanting.pop_front() else {
-                return;
+                break;
             };
-            let asks = |tenant: &Arc<TenantWork>| {
-                tenant.held()
-                    && !tenant.pressed.load(Ordering::SeqCst)
-                    && tenant.writer.partition().figures().unflushed > 0
-            };
-            let Some(tenant) = waits.upgrade().filter(asks) else {
+            let Some(tenant) = waits.upgrade().filter(|tenant| !tenant.hold.is_lost()) else {
                 continue;
             };
+            if !tenant.held() {
+                lapsed.push(waits);
+                continue;
+            }
+            if tenant.pressed.load(Ordering::SeqCst)
+                || tenant.writer.partition().figures().unflushed == 0
+            {
+                continue;
+            }
             tenant.press();
             if !tenant.failing() {
                 held.asked.push(waits);
             }
+        }
+        for waits in lapsed.into_iter().rev() {
+            held.wanting.push_front(waits);
+        }
+    }
+
+    /// Hold `work`, marked for an early flush and failing no more, to the
+    /// places: one marked while its flushes failed has none. It takes a free
+    /// one, or waits for one unmarked.
+    pub(crate) fn take_place(&self, work: &Arc<TenantWork>) {
+        let mine = Arc::downgrade(work);
+        let mut held = self.held.lock().expect("unflushed lock");
+        held.asked.retain(|asked| {
+            !asked.ptr_eq(&mine)
+                && asked.upgrade().is_some_and(|tenant| {
+                    tenant.pressed.load(Ordering::SeqCst) && !tenant.failing() && tenant.held()
+                })
+        });
+        if held.asked.len() < AT_ONCE {
+            held.asked.push(mine);
+            return;
+        }
+        work.pressed.store(false, Ordering::SeqCst);
+        if !held.wanting.iter().any(|waits| waits.ptr_eq(&mine)) {
+            held.wanting.push_back(mine);
         }
     }
 
@@ -858,7 +912,11 @@ impl Unflushed {
             let own = work.waiting.load(Ordering::SeqCst);
             let alone = on.iter().all(|on| !held.waiting_on.contains_key(on));
             if !alone && (held.waiting >= (limit / 2).max(1) || own >= (limit / SHARE).max(1)) {
-                return Err(Refusal::Refused(self.full(work)));
+                return Err(Refusal::Refused(self.full(
+                    work,
+                    &self.vectors_full,
+                    "as many writes wait for their vectors to be made as may",
+                )));
             }
         }
         held.waiting += bytes;
@@ -1163,6 +1221,69 @@ mod tests {
             .expect("the flush task was not woken");
     }
 
+    /// A tenant waiting for a place keeps its turn through a hold that runs
+    /// out, and then through another.
+    #[tokio::test]
+    async fn a_tenant_waiting_through_a_second_lapse_keeps_its_turn() {
+        let node = empty_node();
+        let lapsing = unflushed_row(&node, "lapsing").await;
+        let busy = unflushed_row(&node, "busy").await;
+        let also = unflushed_row(&node, "also").await;
+        let work = lapsing.work.clone();
+        let run_out = || *work.deadline.lock().unwrap() = Instant::now();
+        let come_back = || {
+            *work.deadline.lock().unwrap() = Instant::now() + Duration::from_secs(60);
+            let _ = work.flushes.try_send(());
+        };
+        let waiting = || node.0.unflushed.held.lock().unwrap().wanting.len();
+        node.0.unflushed.ask_flush(&work);
+        takes_a_place(&node, &busy);
+        run_out();
+        until("its mark stayed", || !work.pressed.load(Ordering::SeqCst)).await;
+        takes_a_place(&node, &also);
+        come_back();
+        until("it did not wait for a place", || waiting() == 1).await;
+
+        run_out();
+        let _ = work.flushes.try_send(());
+        until("the lapse was never seen", || {
+            work.flushes.capacity() == work.flushes.max_capacity()
+        })
+        .await;
+        busy.work.pressed.store(false, Ordering::SeqCst);
+        node.0.unflushed.place_freed();
+        assert_eq!(waiting(), 1);
+        assert!(!flushed(&lapsing));
+
+        come_back();
+        until("it was never flushed", || flushed(&lapsing)).await;
+    }
+
+    /// A tenant marked while its flushes failed, with no place, waits for one
+    /// once it fails no more.
+    #[tokio::test]
+    async fn a_tenant_marked_without_a_place_waits_for_one_once_it_recovers() {
+        let node = empty_node();
+        let recovered = unflushed_row(&node, "recovered").await;
+        let busy = unflushed_row(&node, "busy").await;
+        let also = unflushed_row(&node, "also").await;
+        takes_a_place(&node, &busy);
+        takes_a_place(&node, &also);
+        recovered.work.pressed.store(true, Ordering::SeqCst);
+
+        let _ = recovered.work.flushes.try_send(());
+
+        until("it did not wait for a place", || {
+            !node.0.unflushed.held.lock().unwrap().wanting.is_empty()
+        })
+        .await;
+        assert!(!recovered.work.pressed.load(Ordering::SeqCst));
+        assert!(!flushed(&recovered));
+        busy.work.pressed.store(false, Ordering::SeqCst);
+        node.0.unflushed.place_freed();
+        until("it was never flushed", || flushed(&recovered)).await;
+    }
+
     /// A flush asked for that finds its rows taken by another gives its place
     /// to one waiting.
     #[tokio::test]
@@ -1175,9 +1296,10 @@ mod tests {
         node.0.unflushed.ask_flush(&taken.work);
         takes_a_place(&node, &busy);
         node.0.unflushed.ask_flush(&waits.work);
-        // Long enough for the flush asked for to see the row and come to
-        // wait for the lock.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until("the flush asked for never came to wait", || {
+            taken.work.settling.flushing.load(Ordering::SeqCst) == 1
+        })
+        .await;
 
         building.flush(&Stop::new()).await.unwrap();
         drop(building);

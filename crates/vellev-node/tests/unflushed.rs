@@ -1172,7 +1172,7 @@ async fn a_write_refused_after_a_flush_made_elsewhere_still_gets_its_flush() {
     let store = Store::on_disk();
     let node = node_on(store.clone(), |settings| {
         settings.tenant_capacity = Some(200 * 1024);
-        settings.flush_backoff = Duration::from_secs(3);
+        settings.flush_backoff = Duration::from_secs(60);
     });
     let acme = failed_then_flushed_elsewhere(&store, &node).await;
 
@@ -1199,7 +1199,7 @@ async fn a_tenant_still_asked_for_is_flushed_with_no_write_refused_again() {
     let store = Store::on_disk();
     let node = node_on(store.clone(), |settings| {
         settings.tenant_capacity = Some(200 * 1024);
-        settings.flush_backoff = Duration::from_secs(3);
+        settings.flush_backoff = Duration::from_secs(10);
     });
     let acme = failed_then_flushed_elsewhere(&store, &node).await;
 
@@ -1341,6 +1341,50 @@ async fn a_tenant_far_past_its_share_is_taken_only_a_write_that_adds_nothing() {
         matches!(refused, Err(NodeError::OverCapacity { .. })),
         "{refused:?}"
     );
+}
+
+/// A write that only deletes, by id or by filter, is never refused for the
+/// share, however far past it its tenant is: room can always be made.
+#[tokio::test]
+async fn deletes_alone_are_taken_however_far_past_the_share() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |capacity| {
+        let settings = Settings {
+            warm: None,
+            tenant_capacity: capacity,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let embedders = Arc::new(Embedders::new(EmbedSettings::default()));
+        Node::new(coordinator.clone(), store.clone(), embedders, settings)
+    };
+    let first = node(None);
+    written(&tenant(&first, "acme").await, 0..200).await;
+    first.shutdown().await;
+    let second = node(Some(100 * 1024));
+    let id = TenantId::new("acme").unwrap();
+    let acme = second.tenant(&id).await.unwrap();
+    let refused = acme.write(vec![note(200)]).await;
+    assert!(
+        matches!(refused, Err(NodeError::OverCapacity { .. })),
+        "{refused:?}"
+    );
+
+    acme.write((0..10).map(gone).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let by_filter = Mutation::DeleteWhere {
+        collection: CollectionName::new("notes").unwrap(),
+        filter: serde_json::from_value(
+            serde_json::json!({ "eq": { "property": "title", "value": "a note" } }),
+        )
+        .unwrap(),
+        limit: None,
+    };
+    acme.write(vec![by_filter]).await.unwrap();
+
+    let notes = CollectionName::new("notes").unwrap();
+    assert_eq!(acme.read(|state| state.scan(&notes).count()), 0);
 }
 
 /// A row named twice in one write counts once towards what is corrected, by
@@ -2467,4 +2511,31 @@ async fn a_rewrite_due_once_a_write_is_refused_for_dead_rows_reads_as_unsettled(
         "{refused:?}"
     );
     assert_eq!(unsettled, 1, "read as settled with its rewrite due");
+}
+
+/// A write refused as rows that cannot be flushed hold what they may is told
+/// so, and counted apart from the node's own want of memory.
+#[tokio::test]
+async fn a_write_refused_for_failing_flushes_is_counted_apart() {
+    let store = Store::new();
+    let node = node_on(store.clone(), |settings| {
+        settings.unflushed_bytes = Some(200 * 1024);
+        settings.flush_backoff = Duration::from_secs(60);
+    });
+    let broken = tenant(&node, "broken").await;
+    store.fail(&["broken"]);
+    written(&broken, 0..90).await;
+    until("no flush ever failed", || node.flushing().failed > 0).await;
+
+    let refused = broken.write((90..100).map(note).collect::<Vec<_>>()).await;
+
+    let Err(refused) = refused else {
+        panic!("taken: {refused:?}");
+    };
+    assert!(
+        refused.to_string().contains("cannot be flushed"),
+        "{refused}"
+    );
+    assert_eq!(node.flushing().unflushable, 1);
+    assert_eq!(node.flushing().full, 0);
 }

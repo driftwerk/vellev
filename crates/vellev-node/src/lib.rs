@@ -1615,15 +1615,6 @@ impl Tenant {
     /// tenant past its share are what the live rows alone do not show: they
     /// are had merged away sooner, and the write is to be tried again.
     fn refused(&self, batch: &Batch, refusal: Refusal) -> NodeError {
-        // One refused for good may turn out to have been answered: it is
-        // then answered as it was, and is not to be counted.
-        let answered = || {
-            batch
-                .request
-                .is_some_and(|request| self.read(|state| state.answered(request)))
-        };
-        // Nor is one that cannot be made, which is told why instead.
-        let counted = || !answered() && self.work.writer.cannot_be_made(&batch.mutations).is_none();
         let alone = match refusal {
             Refusal::Unflushed => {
                 self.unflushed.ask_flush(&self.work);
@@ -1642,10 +1633,12 @@ impl Tenant {
                 };
             }
             Refusal::Refused(refused) => {
-                if matches!(refused, NodeError::OverCapacity { .. }) && counted() {
-                    self.unflushed.over_capacity.fetch_add(1, Ordering::Relaxed);
+                if !matches!(refused, NodeError::OverCapacity { .. }) {
+                    return refused;
                 }
-                return refused;
+                return self.for_good(batch, refused, || {
+                    self.unflushed.over_capacity.fetch_add(1, Ordering::Relaxed);
+                });
             }
             Refusal::Dead { alone } => alone,
             Refusal::LookUp => unreachable!("asked again with what was looked up"),
@@ -1659,16 +1652,16 @@ impl Tenant {
         if alone && self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
             // What the tenant holds, this write and those under way left out.
             let held = self.work.writer.partition().figures().resident;
-            if counted() {
-                self.unflushed.never_fits(&self.work, held, capacity);
-            }
-            return NodeError::OverCapacity {
+            let refused = NodeError::OverCapacity {
                 tenant: self.work.id.clone(),
                 held,
                 capacity,
                 advice: "give the node more memory: rows already deleted or replaced take \
                          the room, and no merge it may build can give them back",
             };
+            return self.for_good(batch, refused, || {
+                self.unflushed.never_fits(&self.work, held, capacity);
+            });
         }
         self.work.writer.reclaim_dead();
         self.unflushed.ask_flush(&self.work);
@@ -1695,19 +1688,23 @@ impl Tenant {
         }
     }
 
-    /// What `batch`, refused for room with `refused`, is told: one that
+    /// What `batch`, refused for good with `refused`, is told. One answered
+    /// meanwhile keeps the refusal, to be answered as it was. One that
     /// cannot be made as things are is told why instead, where it would
-    /// otherwise be sent away for want of room.
-    fn for_room(&self, batch: &Batch, refused: NodeError) -> NodeError {
-        if !matches!(
-            refused,
-            NodeError::OverCapacity { .. } | NodeError::TooLarge { .. }
-        ) {
+    /// otherwise be sent away for want of room. Only what is left is counted.
+    fn for_good(&self, batch: &Batch, refused: NodeError, count: impl FnOnce()) -> NodeError {
+        let answered = batch
+            .request
+            .is_some_and(|request| self.read(|state| state.answered(request)));
+        if answered {
             return refused;
         }
         match self.work.writer.cannot_be_made(&batch.mutations) {
             Some(why) => self.work.told(why),
-            None => refused,
+            None => {
+                count();
+                refused
+            }
         }
     }
 
@@ -1781,14 +1778,12 @@ impl Tenant {
                 .request
                 .is_some_and(|request| self.read(|state| state.answered(request)))
             {
-                return Err(given_back(self.for_room(
-                    &batch,
-                    NodeError::TooLarge {
-                        tenant: self.work.id.clone(),
-                        reckoned,
-                        limit,
-                    },
-                )));
+                let refused = NodeError::TooLarge {
+                    tenant: self.work.id.clone(),
+                    reckoned,
+                    limit,
+                };
+                return Err(given_back(self.for_good(&batch, refused, || ())));
             }
         }
         // Kept with the batch until its rows are applied, and counted as
@@ -1809,7 +1804,7 @@ impl Tenant {
                     .is_some_and(|request| self.read(|state| state.answered(request)));
             match answered {
                 true => Ok(()),
-                false => Err(given_back(self.for_room(&batch, refused))),
+                false => Err(given_back(refused)),
             }
         };
         if weighed {
@@ -3439,6 +3434,11 @@ pub struct Flushing {
     /// Those of them refused as the process's measured memory was at the
     /// line, which its tenants share.
     pub full_at_line: u64,
+    /// Writes refused while as many waited for their vectors as may.
+    pub vectors_full: u64,
+    /// Writes refused as rows that could not be flushed, their tenant's
+    /// flushes failing or its hold out, held as much as they may.
+    pub unflushable: u64,
     /// Writes refused for good, [`NodeError::OverCapacity`], as their
     /// tenant's data would not fit its share of the node.
     pub over_capacity: u64,
@@ -3966,6 +3966,8 @@ impl Node {
             backlogged: self.0.flushing.backlogged.load(Ordering::Relaxed),
             full: self.0.unflushed.refused.load(Ordering::Relaxed),
             full_at_line: self.0.unflushed.refused_at_line.load(Ordering::Relaxed),
+            vectors_full: self.0.unflushed.vectors_full.load(Ordering::Relaxed),
+            unflushable: self.0.unflushed.unflushable.load(Ordering::Relaxed),
             over_capacity: self.0.unflushed.over_capacity.load(Ordering::Relaxed),
             own_writes: self.0.unflushed.own_writes.load(Ordering::Relaxed),
             full_of_dead: self.0.unflushed.full_of_dead.load(Ordering::Relaxed),
@@ -5252,6 +5254,8 @@ impl Inner {
             let mut asked = false;
             // An early flush put off as the hold ran out.
             let mut put_off = false;
+            // Whether the hold was out when last looked at.
+            let mut lapsed = false;
             loop {
                 // While flushes fail, the next is tried as soon as its
                 // backoff lets it, whether or not a write asks for it. Only
@@ -5259,6 +5263,8 @@ impl Inner {
                 // would try one, and the wait would be over for good.
                 let wait = match work.upgrade() {
                     Some(work) if !work.held() => lapsed_every,
+                    // Back since it was looked at: not slept on.
+                    Some(_) if lapsed => Duration::ZERO,
                     Some(work) => work.flush_wait().map_or(every, |wait| every.min(wait)),
                     None => every,
                 };
@@ -5274,6 +5280,7 @@ impl Inner {
                     return;
                 }
                 if !work.held() {
+                    lapsed = true;
                     // Its place among the early flushes is another's while
                     // the hold is out: left marked, it would flush beside
                     // those given places meanwhile once the hold is back.
@@ -5283,9 +5290,17 @@ impl Inner {
                     }
                     continue;
                 }
-                // Asked for again, to take a place or wait for one.
-                if std::mem::take(&mut put_off) {
-                    unflushed.ask_flush(&work);
+                if std::mem::take(&mut lapsed) {
+                    // Asked for again, to take a place or wait for one.
+                    if std::mem::take(&mut put_off) {
+                        unflushed.ask_flush(&work);
+                    }
+                    // And one passed over while waiting is given a free one.
+                    unflushed.place_freed();
+                }
+                // Marked while its flushes failed, it has no place.
+                if work.pressed.load(Ordering::SeqCst) && !work.failing() {
+                    unflushed.take_place(&work);
                 }
                 // Asked for before this flush, which therefore answers it.
                 // One asked for while it is under way stays asked for only if
