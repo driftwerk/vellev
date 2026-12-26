@@ -1157,7 +1157,8 @@ async fn a_read_taking_its_reader_again_waits_no_second_time() {
     let writer = opening(&node, "acme");
     held_at(&shared, 1).await;
     let began = std::time::Instant::now();
-    let again = node.reader_again(&tenant("acme"), Freshness::Eventual, &embedded);
+    let acme = tenant("acme");
+    let again = node.reader_again(&acme, Freshness::Eventual, &embedded);
     let again = within("the second reader", again).await;
     assert!(matches!(again, Err(NodeError::Opening { .. })), "{again:?}");
     assert!(
