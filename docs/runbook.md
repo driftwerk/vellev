@@ -1075,12 +1075,15 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
    write, and for a while after it: the stall is noticed at a later sweep.
    Read its status just after that write, note `committed`, and look a minute
    after the write: backup is sound only if the status is `ok` and `shipped`
-   has reached that `committed`. Watch `vellev_shipping_partitions_stalled`
-   too. `renew-era` does not change a stall: see "Starting shipping again
-   after the database was restored". For a tenant that stalls, keep taking
-   ordinary backups until shipping has been started again and, after a new
-   write, its status passes the same check. Do not edit the shipping rows by
-   hand.
+   has reached that `committed`. A `shipped` higher than the `committed`
+   beside it is not sound either, but the two are read one after the other, so
+   a busy tenant can show that for a moment: read the status again, and take
+   it as unsound only if `shipped` stays above `committed`. Watch
+   `vellev_shipping_partitions_stalled` too. `renew-era` does not change a
+   stall: see "Starting shipping again after the database was restored". For a
+   tenant that stalls, keep taking ordinary backups until shipping has been
+   started again and, after a new write, its status passes the same check. Do
+   not edit the shipping rows by hand.
 
 **Do not roll back to get rid of the alarm.** The release before serves a
 restored database without a word. If an orchestrator would roll back a
