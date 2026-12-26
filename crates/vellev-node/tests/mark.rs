@@ -1328,7 +1328,8 @@ async fn the_step_finds_the_parting_once_history_is_forgotten_up_to_what_was_shi
 /// Refused, with nothing committed or put: a fork over one head, which is
 /// damage; a fork at or below what is said to be shipped; another reason;
 /// rows trimmed with nothing said to be shipped, or with the link of what
-/// was shipped gone or unreadable; and a record that cannot be read, which a restore does
+/// was shipped gone or unreadable; with what is said to be shipped a commit
+/// of the history lost, or followed by a checkpoint; and a record that cannot be read, which a restore does
 /// not take for no break either.
 #[tokio::test]
 async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
@@ -1339,9 +1340,12 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
         "trimmed",
         "link missing",
         "link unreadable",
+        "lost history",
+        "checkpoint next",
         "unreadable",
     ] {
-        let Some(parted) = parted(by == "shipped past the fork").await else {
+        let forked = by == "shipped past the fork" || by == "lost history";
+        let Some(parted) = parted(forked).await else {
             return;
         };
         let why = match by {
@@ -1369,6 +1373,36 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
                 .database(&parted.database.name);
             let set = format!("UPDATE vellev.shipping SET shipped = {}", parted.newest.0);
             run_on(at, set).await;
+        }
+        if by == "lost history" || by == "checkpoint next" {
+            // As a shipper caught by the restore would note it: the position
+            // after what is shared, of which the link is the lost history's.
+            let noted = parted.restored_to.0 + 1;
+            assert!(noted < parted.newest.0);
+            if by == "checkpoint next" {
+                parted.tenant.flush().await.unwrap();
+                let at = committed(parted.coordinator.as_ref()).await;
+                assert_eq!(at.0, noted + 1, "the flush's checkpoint");
+            }
+            let at = parted
+                .database
+                .admin
+                .clone()
+                .database(&parted.database.name);
+            let mut set = vec![
+                format!("UPDATE vellev.shipping SET shipped = {noted}"),
+                format!("DELETE FROM vellev.commits WHERE position <= {noted}"),
+            ];
+            if by == "lost history" {
+                set.push(format!(
+                    "UPDATE vellev.shipping SET stalled = \
+                     'fork: the link at position {} is of another commit'",
+                    noted + 1
+                ));
+            }
+            for statement in set {
+                run_on(at.clone(), statement).await;
+            }
         }
         if by == "trimmed" || by.starts_with("link ") {
             let at = parted
@@ -1422,6 +1456,8 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
             "damage" => not_restartable(refused, "damage"),
             "another reason" => not_restartable(refused, "another reason"),
             "shipped past the fork" => not_restartable(refused, "is shipped"),
+            "lost history" => not_restartable(refused, "is not of the database's history"),
+            "checkpoint next" => not_restartable(refused, "is a checkpoint"),
             "trimmed" | "link missing" => not_restartable(refused, "trimmed"),
             "link unreadable" => assert!(
                 matches!(

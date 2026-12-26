@@ -613,8 +613,9 @@ impl Shipper {
     /// `shipped` is what the run has shipped, as the database has it. Its
     /// links up to there are of the database's own history, and
     /// `forget_history` keeps rows only from the one after: where the walk
-    /// down finds the rows trimmed, `shipped` is shared, if a link is there
-    /// and no row is kept at or below it.
+    /// down finds the rows trimmed, `shipped` is shared, if a link is there,
+    /// no row is kept at or below it, and the database's history is built on
+    /// the commit the link is of ([`Self::built_on`]).
     pub async fn parting(
         &self,
         incarnation: Incarnation,
@@ -682,8 +683,9 @@ impl Shipper {
                     return Ok(Err(trimmed()));
                 };
                 // Read, not only listed, before it is trusted.
-                link_at(&self.backup, &timeline, shared).await?;
-                return Ok(Ok(Parting { shared, newest }));
+                let link = link_at(&self.backup, &timeline, shared).await?;
+                let built = self.built_on(incarnation, shared, &link.header.key);
+                return Ok(built.await?.map(|()| Parting { shared, newest }));
             }
             let Some(row) = row_at(position).await? else {
                 continue;
@@ -706,6 +708,82 @@ impl Shipper {
             shared: LogPosition(lowest.0.saturating_sub(1)),
             newest,
         }))
+    }
+
+    /// Whether the database's history is built on the commit whose head is
+    /// `head`, at `position`, a commit whose row is not kept: by the head
+    /// committed, if that is the position, else by the `prev` of the log
+    /// committed next. `shipped` alone does not say so: it is noted without
+    /// asking whether this database has the commit, so a shipper caught by a
+    /// database restore may have noted one of the history lost. Why not, if
+    /// it is not or cannot be told.
+    async fn built_on(
+        &self,
+        incarnation: Incarnation,
+        position: LogPosition,
+        head: &str,
+    ) -> Result<std::result::Result<(), String>> {
+        let refused = |why: &str| {
+            Ok(Err(format!(
+                "it cannot be told that the commit shipped at position {} is of the database's \
+                 history: {why}",
+                position.0
+            )))
+        };
+        let other = || {
+            Ok(Err(format!(
+                "the commit shipped at position {} is not of the database's history",
+                position.0
+            )))
+        };
+        let Some(committed) = self.coordinator.committed(&self.key).await? else {
+            return refused("nothing is committed");
+        };
+        if committed.incarnation == incarnation && committed.log_position == position {
+            return match committed.manifest {
+                Some(at) if at.0 == head => Ok(Ok(())),
+                _ => other(),
+            };
+        }
+        let rows = self
+            .coordinator
+            .commits_after(&self.key, incarnation, position, 1)
+            .await?;
+        let next = LogPosition(position.0.saturating_add(1));
+        let Some(row) = rows.into_iter().next().filter(|row| row.position == next) else {
+            return refused("no commit row is kept for the position after it");
+        };
+        let key = &row.head.0;
+        match Layout(&self.key).named_by(key).map(|named| named.kind) {
+            Some("log") => {}
+            Some("manifest") => {
+                return refused(
+                    "the commit after it is a checkpoint, which does not name the commit before it",
+                )
+            }
+            _ => return refused("the commit after it names no log"),
+        }
+        // Only its start is read: it may be too large to hold.
+        let mut parts = self.primary.parts(key);
+        let mut prefix = Prefix::new(key);
+        let found = loop {
+            match parts.next().await {
+                Some(Ok(part)) => {
+                    if let Some(found) = prefix.feed(&part)? {
+                        break found;
+                    }
+                }
+                Some(Err(StorageError::Missing { .. })) => {
+                    return refused("the log after it is missing")
+                }
+                Some(Err(error)) => return Err(error),
+                None => break prefix.finish()?,
+            }
+        };
+        match found.prev.as_deref() == Some(head) {
+            true => Ok(Ok(())),
+            false => other(),
+        }
     }
 
     /// The position of the head `why` says is missing from the primary
