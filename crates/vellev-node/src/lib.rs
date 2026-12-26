@@ -2058,10 +2058,6 @@ impl TenantWork {
         };
         loop {
             self.not_lost()?;
-            // So that one made due by deaths since reads as due, also if it
-            // is not made this time; and one they have made no longer due
-            // does not go on reading as due.
-            self.writer.look_for_merge();
             let merged = self
                 .writer
                 .merge_giving_way(&|| self.hold.is_lost(), &|| false, flush_first)
