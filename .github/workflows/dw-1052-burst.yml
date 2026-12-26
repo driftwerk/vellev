@@ -31,7 +31,7 @@ jobs:
           name: image-${{ matrix.name }}
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
           retention-days: 2
-  long:
+  first:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 200
@@ -45,6 +45,77 @@ jobs:
           # three jobs of one case, seeds 1, 2 and 3, first: "PPPPPPPPPP".
           # main's copies go first. What waits is measured and printed, not named here.
           - {case: "ladder 615", seed: 1, mib: "615", fill: "17", published: "0", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "BBBBBB"}
+    steps:
+      - name: Room for the node and its neighbours
+        run: |
+          free -g; nproc
+          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( 2 + 4 ))
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker volume create models
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: One sender
+        timeout-minutes: 170
+        run: |
+          BODY_MIB=16 measure/one.sh vellev:product
+        env:
+          OUTAGE: "300"
+          KIND: made
+          NODE_GB: "2"
+          PRODUCT: vellev:product
+          FILL: ${{ matrix.fill }}
+          LADDER_MIB: ${{ matrix.mib }}
+          TAIL_BODY_MIB: ${{ matrix.tail }}
+          PUBLISH_FLUSH_ROWS: "100"
+          UNSTICK_GB: "4"
+          PUBLISHED_MIB: ${{ matrix.published }}
+          THREE_STATES: "1"
+          TAIL_ROWS: ${{ matrix.rows }}
+          TAIL_WRITES: ${{ matrix.writes }}
+          EXPECT_MIB: ${{ matrix.expect }}
+          BACKLOG_GB: "8"
+          FIRST_STARTS: ${{ matrix.first }}
+          SEED: ${{ matrix.seed }}
+          QUEUED: ${{ matrix.queued }}
+          CASE: ${{ matrix.case }}
+          SENDERS: ${{ matrix.senders }}
+          LIMIT: "9600"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage1-${{ matrix.mib }}-${{ strategy.job-index }}-2g-15-made-${{ matrix.seed }}
+          path: measure/*.out*
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage1-log-${{ matrix.mib }}-${{ strategy.job-index }}-2g-15-made-${{ matrix.seed }}
+          path: measure/*.node.log
+
+  rest:
+    needs: [build, first]
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    name: ${{ matrix.case }} seed ${{ matrix.seed }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          # Each job builds its own data set from its seed. To confirm a size:
+          # three jobs of one case, seeds 1, 2 and 3, first: "PPPPPPPPPP".
+          # main's copies go first. What waits is measured and printed, not named here.
           - {case: "ladder 760", seed: 1, mib: "760", fill: "21", published: "0", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "BBBBBB"}
           - {case: "ladder 905", seed: 1, mib: "905", fill: "25", published: "0", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "BBBBBB"}
           - {case: "ladder 1014", seed: 1, mib: "1014", fill: "28", published: "0", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "BBBBBB"}
@@ -98,10 +169,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-${{ strategy.job-index }}-2g-15-made-${{ matrix.seed }}
+          name: stage1-${{ matrix.mib }}-${{ strategy.job-index }}-2g-15-made-${{ matrix.seed }}
           path: measure/*.out*
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-log-${{ strategy.job-index }}-2g-15-made-${{ matrix.seed }}
+          name: stage1-log-${{ matrix.mib }}-${{ strategy.job-index }}-2g-15-made-${{ matrix.seed }}
           path: measure/*.node.log

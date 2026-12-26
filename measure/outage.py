@@ -996,6 +996,7 @@ def three_states(order):
         label = f"{arm}-FIRST-{n}"
         print(f"DATA {label}: log files and bytes {stored()[0].get('log')}", flush=True)
         remake(gb)
+        len_before = len(lives)
         restarts(1, label)
         first = dict(last)
         seen = max((r[2].get("vellev_unflushed_bytes", 0) for r in lives[-1]["rows"]), default=0) >> 20
@@ -1010,8 +1011,15 @@ def three_states(order):
         print(f"COPY {label}: killed={first['died']} write_answered={first['opened'] is not None} peak={first['peak']}MiB "
               f"oom={first['oom']} oom_kill={first['oom_kill']} unflushed_seen={seen}MiB missing={lost} counted_on={how}", flush=True)
         results.append((arm, first["died"], lost, first["opened"] is not None))
+        if ladder:
+            said_held = max((r[2].get("vellev_tenants_resident_bytes", 0) for r in lives[len_before]["rows"]), default=0) >> 20
+            took = "never" if first["opened"] is None else f"{first['opened']:.1f}s"
+            print(f"LADDERSTART {ladder} {n}: published {PUBLISHED['bytes'] >> 20} MiB, server said {said_held or 'nothing'} MiB; "
+                  f"{'KILLED' if first['died'] else 'up'}; peak anon {first['peak']} MiB; opened {took}; rows missing {lost}", flush=True)
     for arm in "ABC":
         mine = [r for r in results if r[0] == arm]
+        if ladder and not mine:
+            continue
         print(f"FIRST {arm} ({WAITING[arm]} rows waiting): killed {sum(r[1] for r in mine)} of {len(mine)}", flush=True)
     if any(r[2] != 0 for r in results):
         sys.exit("FAILED: rows are missing or uncounted")
