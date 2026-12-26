@@ -94,14 +94,29 @@ impl fmt::Display for Step {
 pub struct Steps {
     /// Waiting for a round already being made to end.
     pub turn: Step,
-    /// Listing the marks in the store.
+    /// Listing the marks in the store. A node's first also reads the
+    /// cluster's id from the database.
     pub list: Step,
     /// Raising the mark in the database.
     pub raise: Step,
+    /// Asking the database for its mark, once it is found behind.
+    pub behind: Step,
     /// Putting the new mark in the store.
     pub put: Step,
     /// Deleting old marks, all together: failed if any one was not deleted.
     pub deletes: Step,
+}
+
+impl Steps {
+    /// Of a node that keeps no marks.
+    const NONE: Self = Self {
+        turn: Step::NotNeeded,
+        list: Step::NotNeeded,
+        raise: Step::NotNeeded,
+        behind: Step::NotNeeded,
+        put: Step::NotNeeded,
+        deletes: Step::NotNeeded,
+    };
 }
 
 /// Why this process must end.
@@ -187,8 +202,11 @@ impl Inner {
     }
 
     /// Say that the database is behind, with what it and the store hold.
-    async fn found_behind(&self, stored: u64) -> Marked {
-        let database = match self.coordinator.mark().await {
+    async fn found_behind(&self, stored: u64, step: &mut Step) -> Marked {
+        let began = Instant::now();
+        let asked = self.coordinator.mark().await;
+        *step = Step::ending(began, asked.is_ok());
+        let database = match asked {
             Ok(Some((mark, _))) => Some(mark),
             _ => None,
         };
@@ -233,6 +251,7 @@ impl Inner {
 
     async fn round(&self, steps: &mut Steps) -> Marked {
         let Some(store) = self.settings.marks.clone() else {
+            *steps = Steps::NONE;
             return Marked::Sound;
         };
         let began = Instant::now();
@@ -261,9 +280,10 @@ impl Inner {
         steps.raise = Step::ending(began, raised.is_ok());
         let (mark, era) = match raised {
             Ok(Some(raised)) => raised,
-            Ok(None) => return self.found_behind(greatest).await,
+            Ok(None) => return self.found_behind(greatest, &mut steps.behind).await,
             Err(error) => return Marked::Unread(error.to_string()),
         };
+        steps.behind = Step::NotNeeded;
         let found = self.in_era(era);
         // Only after the statement that made it has committed.
         let began = Instant::now();
@@ -310,7 +330,7 @@ impl Inner {
         };
         match self.coordinator.mark().await {
             Ok(Some((mark, era))) if mark >= greatest => self.in_era(era),
-            Ok(_) => self.found_behind(greatest).await,
+            Ok(_) => self.found_behind(greatest, &mut Step::default()).await,
             Err(error) => Marked::Unread(error.to_string()),
         }
     }

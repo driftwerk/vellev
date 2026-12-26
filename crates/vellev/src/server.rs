@@ -1461,6 +1461,7 @@ pub async fn serve(
             turn = %steps.turn,
             list = %steps.list,
             raise = %steps.raise,
+            behind = %steps.behind,
             put = %steps.put,
             deletes = %steps.deletes,
             "stopping: the last round of the mark has ended"
