@@ -271,9 +271,40 @@ pub(crate) struct Opening {
     /// The copy opened here, kept by nothing: so that a writer which gives
     /// up waiting can put it back.
     made: Arc<OnceLock<Weak<Followed>>>,
+    /// How many loads here have failed with others waiting, and the last
+    /// one's error: see [`Self::fails`].
+    failed: Mutex<(u64, Option<Arc<StorageError>>)>,
 }
 
 impl Opening {
+    fn failures(&self) -> u64 {
+        self.failed.lock().expect("failed lock").0
+    }
+
+    /// The error of a load that failed since there had been `joined`
+    /// failures: what a read that was waiting by then is answered, rather
+    /// than loading again in its turn (DW-1214).
+    fn failed_since(&self, joined: u64) -> Option<NodeError> {
+        let failed = self.failed.lock().expect("failed lock");
+        let error = failed.1.clone().filter(|_| failed.0 > joined)?;
+        Some(NodeError::LoadFailed(error))
+    }
+
+    /// Keep the error of a load for those waiting, and give the loader's.
+    /// With none waiting it is left as it is.
+    fn fails(&self, error: NodeError) -> NodeError {
+        let NodeError::Storage(error) = error else {
+            return error;
+        };
+        if self.asking.load(Ordering::Relaxed) <= 1 {
+            return NodeError::Storage(error);
+        }
+        let error = Arc::new(error);
+        let mut failed = self.failed.lock().expect("failed lock");
+        *failed = (failed.0 + 1, Some(error.clone()));
+        NodeError::LoadFailed(error)
+    }
+
     /// The copy, once it is open.
     pub(crate) fn get(&self) -> Option<&Arc<Followed>> {
         self.copy.get()
@@ -286,6 +317,7 @@ impl Opening {
             made: Arc::new(OnceLock::from(Arc::downgrade(&followed))),
             copy: OnceCell::new_with(Some(followed)),
             asking: Default::default(),
+            failed: Default::default(),
         }
     }
 }
@@ -772,10 +804,15 @@ impl Node {
         };
         let opened = Arc::new(AtomicBool::new(false));
         let (inner, id, opening) = (self.0.clone(), tenant.clone(), opened.clone());
+        let joined = following.failures();
         let followed = tokio::spawn(async move {
-            let open = || {
+            let open = || async {
+                if let Some(error) = following.failed_since(joined) {
+                    return Err(error);
+                }
                 opening.store(true, Ordering::Relaxed);
-                inner.following(&id, warmed, &following)
+                let opened = inner.following(&id, warmed, &following).await;
+                opened.map_err(|error| following.fails(error))
             };
             let opened = following.copy.get_or_try_init(open).await.cloned();
             inner.asked(&id, &following);
