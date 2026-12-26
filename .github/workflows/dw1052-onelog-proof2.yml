@@ -1,0 +1,35 @@
+# Temporary, on a scratch branch only: never to be merged (DW-1052).
+name: DW-1052 scratch, the one log read once
+
+on:
+  push:
+    branches: [dw1052-onelog-proof2]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  proof:
+    name: before and after
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Before the fix (7d3aa545), two tests expected to fail
+        continue-on-error: true
+        run: git checkout -q 7d3aa545 && cargo test -p vellev-storage --test lots --locked --no-fail-fast
+      - name: With the fix (78cee8df)
+        run: git checkout -q 78cee8df && cargo test -p vellev-storage --lib --test lots --locked --no-fail-fast
+      - name: Clippy with the fix
+        if: always()
+        run: git checkout -q 78cee8df && cargo clippy -p vellev-storage --all-targets --locked -- -D warnings
