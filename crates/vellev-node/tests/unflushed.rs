@@ -528,10 +528,11 @@ async fn a_write_is_reckoned_at_what_it_will_be_held_at() {
         vector: None,
         only_if_version: None,
     };
-    for mutation in [patch, no_vector] {
-        let reckoned = acme.read(|state| state.bytes_to_be_held(std::slice::from_ref(&mutation)));
-        assert!(reckoned > 256 * 4, "{reckoned} for {mutation:?}");
-    }
+    // The row patched keeps its vector. The new one is in a collection that
+    // embeds nothing, and will never have one.
+    let held = |mutation: &Mutation| reckoned(&acme, std::slice::from_ref(mutation));
+    assert!(held(&patch) > 256 * 4, "{}", held(&patch));
+    assert!(held(&no_vector) < 256 * 4, "{}", held(&no_vector));
 }
 
 /// A tenant that cannot be flushed, holding all that is held, does not stop
