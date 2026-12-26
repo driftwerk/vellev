@@ -575,7 +575,7 @@ impl MergeBuilds {
     }
 
     /// How many merges have gathered what is reckoned over [`OVER_PLAN`]
-    /// times what was planned for them.
+    /// times what was planned for them, those that gathered no rows aside.
     pub fn over_plan(&self) -> u64 {
         self.over_plan.load(Ordering::SeqCst)
     }
