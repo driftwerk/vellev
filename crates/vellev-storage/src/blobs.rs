@@ -4233,6 +4233,26 @@ mod tests {
         assert_eq!(CacheCounts::process().copies_failed(), 1);
     }
 
+    /// DW-1174: taking away the copy of a file another write overtook, and
+    /// failing to, is no copy failed. A directory stands where the copy
+    /// would be, so that it cannot be taken away.
+    #[tokio::test]
+    async fn a_copy_of_an_overtaken_file_not_taken_away_is_not_counted() {
+        let (dir, cached) = cache();
+        let key = vectors(1);
+        std::fs::create_dir_all(dir.path().join(&key).join("in-the-way")).unwrap();
+        let tracked = cached.marks.track(&key);
+        cached.marks.track(&key).count_a_write();
+        assert!(!cached.remember(&key, &frame(1), tracked, true).await);
+
+        let spills = tempfile::tempdir().unwrap();
+        let spill = crate::spill::tests::spill_in(spills.path()).await;
+        let tracked = cached.marks.track(&key);
+        cached.marks.track(&key).count_a_write();
+        assert!(!cached.take_up(&key, spill, tracked).await);
+        assert_eq!(CacheCounts::process().copies_failed(), 0);
+    }
+
     /// DW-1174: a file the store does not give is no failed copy.
     #[tokio::test]
     async fn a_file_the_store_does_not_give_is_no_failed_copy() {
@@ -4257,7 +4277,8 @@ mod tests {
         let given_up = tokio::time::timeout(Duration::from_millis(100), disk.loading());
         assert!(given_up.await.is_err(), "the turn is held");
         assert_eq!(waits().count, 2);
-        assert!(waits().sum >= 0.1, "{:?}", waits());
+        // A little under: the timeout's clock starts before the wait's.
+        assert!(waits().sum >= 0.09, "{:?}", waits());
 
         let (had, ()) = tokio::join!(disk.loading(), async {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4265,7 +4286,7 @@ mod tests {
         });
         had.unwrap();
         assert_eq!(waits().count, 3);
-        assert!(waits().sum >= 0.2, "{:?}", waits());
+        assert!(waits().sum >= 0.18, "{:?}", waits());
         assert!(waits().sum <= began.elapsed().as_secs_f64() + 0.1);
     }
 
