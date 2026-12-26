@@ -1471,7 +1471,7 @@ impl Collector for Counted {
             ),
             (
                 "writes_held_for_own_writes",
-                "Writes refused for now as they would fit their tenant's share of the node but for its writes still being made",
+                "Writes refused for now as they would fit their tenant's share of the node but for its writes not yet flushed or still being made",
                 flushing.own_writes,
             ),
             (

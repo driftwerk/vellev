@@ -985,16 +985,22 @@ fn node_of_capacity(capacity: usize) -> Node {
 /// back how many were taken.
 async fn filled(tenant: &Tenant) -> u128 {
     for n in 0..1000u128 {
-        match tenant
-            .write((n * 10..n * 10 + 10).map(note).collect::<Vec<_>>())
-            .await
-        {
-            Ok(_) => {}
-            Err(NodeError::OverCapacity { capacity, held, .. }) => {
-                assert!(held <= capacity, "{held} of {capacity}");
-                return n * 10;
+        let batch: Vec<Mutation> = (n * 10..n * 10 + 10).map(note).collect();
+        let mut tries = 0;
+        loop {
+            match tenant.write(batch.clone()).await {
+                Ok(_) => break,
+                Err(NodeError::OwnWrites { .. }) => {
+                    tries += 1;
+                    assert!(tries < 2000, "told to try again for ever");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(NodeError::OverCapacity { capacity, held, .. }) => {
+                    assert!(held <= capacity, "{held} of {capacity}");
+                    return n * 10;
+                }
+                Err(other) => panic!("{other}"),
             }
-            Err(other) => panic!("{other}"),
         }
     }
     panic!("never refused");
@@ -1840,4 +1846,50 @@ async fn a_write_that_cannot_be_made_says_why_on_a_full_tenant() {
         let refused = full.write(vec![wrong]).await;
         assert!(matches!(refused, Err(NodeError::Storage(_))), "{refused:?}");
     }
+}
+
+/// Write rows ten at a time until a write is not taken, giving back that write
+/// and what was said of it.
+async fn until_refused(tenant: &Tenant) -> (Vec<Mutation>, NodeError) {
+    for n in 0..1000u128 {
+        let batch: Vec<Mutation> = (n * 10..n * 10 + 10).map(note).collect();
+        if let Err(refused) = tenant.write(batch.clone()).await {
+            return (batch, refused);
+        }
+    }
+    panic!("never refused");
+}
+
+/// Rows not yet flushed take more than they will once flushed: a write that
+/// only they keep out is told to try again, and is taken once they are.
+#[tokio::test]
+async fn a_write_that_fits_once_the_unflushed_are_flushed_is_told_to_try_again() {
+    let node = node_of_capacity(200 * 1024);
+    let acme = tenant(&node, "acme").await;
+
+    let (batch, refused) = until_refused(&acme).await;
+
+    assert!(
+        matches!(refused, NodeError::OwnWrites { .. }),
+        "{refused:?}"
+    );
+    assert!(in_the_end(&acme, batch).await, "not taken once flushed");
+    assert_eq!(node.flushing().over_capacity, 0);
+}
+
+/// Where the flush it is to wait for fails, it is refused for good instead.
+#[tokio::test]
+async fn a_write_waiting_on_a_flush_that_fails_is_refused_for_good() {
+    let store = Store::new();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+        settings.flush_backoff = Duration::from_secs(60);
+    });
+    let acme = tenant(&node, "acme").await;
+    store.fail(&["acme"]);
+
+    let (batch, _) = until_refused(&acme).await;
+
+    assert!(!in_the_end(&acme, batch).await, "taken with no flush");
+    assert!(node.flushing().failed > 0, "no flush was tried");
 }

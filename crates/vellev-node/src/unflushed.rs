@@ -105,7 +105,7 @@ pub(crate) struct Unflushed {
     /// share of the node.
     pub(crate) over_capacity: AtomicU64,
     /// Writes refused for now that would fit their tenant's share but for its
-    /// writes still being made.
+    /// writes not yet flushed or still being made.
     pub(crate) own_writes: AtomicU64,
     /// Writes refused for now while dead rows take a tenant past its share.
     pub(crate) full_of_dead: AtomicU64,
@@ -260,6 +260,9 @@ pub(crate) enum Refusal {
     /// It would not fit unless it only corrects: to be asked again with
     /// [`Share::corrects`] said.
     LookUp,
+    /// Only what its tenant's rows not yet flushed weigh keeps it out: they
+    /// are to be flushed, and the write tried again.
+    Unflushed,
     /// Dead rows take the tenant, at `held` bytes with this write and those
     /// under way, too far past its share. `alone` where this write does by
     /// itself: only then may it be refused for good.
@@ -689,6 +692,11 @@ impl Unflushed {
             // For good only where it is too much with nothing else under
             // way: that may yet come to nothing, or be this very write.
             if alone > allowed {
+                // What those rows come to once flushed is not counted here:
+                // the write may still be refused for good after the flush.
+                if alone - figures.unflushed_live <= allowed && !work.failing() {
+                    return Err(Refusal::Unflushed);
+                }
                 return Err(Refusal::Refused(NodeError::OverCapacity {
                     tenant: work.id.clone(),
                     held: figures.resident_live,

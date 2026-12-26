@@ -761,10 +761,11 @@ pub enum NodeError {
     )]
     Full { tenant: TenantId, wait: Duration },
     /// There is no room for this write in the tenant's share beside its
-    /// writes still being made: the node itself is not short.
+    /// writes not yet flushed or still being made: the node itself is not
+    /// short.
     #[error(
-        "tenant {tenant}: its writes still being made take the rest of its share of the \
-         node; try again in {wait:?}"
+        "tenant {tenant}: its writes not yet flushed or still being made take the rest \
+         of its share of the node; try again in {wait:?}"
     )]
     OwnWrites { tenant: TenantId, wait: Duration },
     /// This tenant alone would not fit: sending the write again changes
@@ -1581,6 +1582,14 @@ impl Tenant {
                 .is_some_and(|request| self.read(|state| state.answered(request)))
         };
         let (held, alone) = match refusal {
+            Refusal::Unflushed => {
+                self.work.press();
+                self.unflushed.own_writes.fetch_add(1, Ordering::Relaxed);
+                return NodeError::OwnWrites {
+                    tenant: self.work.id.clone(),
+                    wait: Duration::from_secs(1),
+                };
+            }
             Refusal::Refused(refused) => {
                 if matches!(refused, NodeError::OverCapacity { .. }) && !answered() {
                     self.unflushed.over_capacity.fetch_add(1, Ordering::Relaxed);
@@ -3341,7 +3350,8 @@ pub struct Flushing {
     /// tenant's data would not fit its share of the node.
     pub over_capacity: u64,
     /// Writes refused for now, [`NodeError::OwnWrites`], as they would fit
-    /// their tenant's share but for its writes still being made.
+    /// their tenant's share but for its writes not yet flushed or still being
+    /// made.
     pub own_writes: u64,
     /// Writes refused for now, to be tried again, while dead rows take their
     /// tenant past its share of the node.

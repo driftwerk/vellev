@@ -2520,6 +2520,8 @@ pub struct Figures {
     pub unflushed: usize,
     /// As [`State::unflushed_bytes`].
     pub unflushed_bytes: usize,
+    /// As [`State::unflushed_live`].
+    pub unflushed_live: usize,
     /// Segments with an index file, and their rows as written.
     pub clustered: usize,
     pub clustered_rows: u64,
@@ -2580,6 +2582,7 @@ impl State {
             resident_live: self.resident_live(),
             unflushed: self.unflushed(),
             unflushed_bytes: self.unflushed_bytes(),
+            unflushed_live: self.unflushed_live(),
             probes: self.probes(),
             ..Figures::default()
         };
@@ -2716,8 +2719,15 @@ impl State {
                 live_share(segment.resident, all, dead)
             })
             .sum();
+        segments + self.unflushed_live()
+    }
+
+    /// What the rows not yet flushed come to in [`Self::resident_live`]: their
+    /// vectors are held whole until they are, so this is more than they will
+    /// come to in a segment.
+    pub fn unflushed_live(&self) -> usize {
         let memtable = &self.memtable;
-        segments + live_share(self.unflushed_bytes(), memtable.bytes, memtable.dead_bytes)
+        live_share(self.unflushed_bytes(), memtable.bytes, memtable.dead_bytes)
     }
 
     /// How many rows are live. What a writer does in memory as it commits

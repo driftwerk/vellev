@@ -224,6 +224,7 @@ impl Published {
             resident_live: state.resident_live(),
             unflushed: state.unflushed(),
             unflushed_bytes: state.unflushed_bytes(),
+            unflushed_live: state.unflushed_live(),
             ..*figures
         };
         debug_assert_eq!(

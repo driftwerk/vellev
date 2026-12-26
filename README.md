@@ -560,7 +560,8 @@ the process's measured memory. A write that would take it past is refused with
 does not change: delete rows first, or give the node more memory. Deletes are always taken, and a write that only
 changes rows there are, taking no more between them than those rows did, is
 taken a twelfth past the share: it is the write's total that is judged, not
-each row. Where it is too much only with the tenant's writes still being made,
+each row. Where it is too much only with the tenant's writes not yet flushed (their
+vectors are held whole until then) or still being made,
 it is 429 and worth sending again
 (`vellev_writes_held_for_own_writes_total`). 0 for the percentage turns this off, and there is
 no such line where the cgroup has no `memory.max`. A node serving tenants with large
