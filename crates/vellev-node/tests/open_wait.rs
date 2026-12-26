@@ -26,6 +26,27 @@ struct Store {
     /// Fail the next get let through, and hold the gets after it again if
     /// this says which.
     fails: std::sync::Mutex<Option<Option<&'static str>>>,
+    /// Where set, only a get asked while it says so waits.
+    only: std::sync::Mutex<Option<Only>>,
+}
+
+struct Only(Box<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Only {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Only")
+    }
+}
+
+impl Store {
+    /// From now on let through what `node` reads before a writer of it has
+    /// marked its tenant to be replayed, the sizing of the backlog among it
+    /// (DW-1052), and hold as before what is read after.
+    fn only_once_marked(&self, node: &Node) {
+        let node = node.clone();
+        let marked = Only(Box::new(move || node.replay_marks() > 0));
+        *self.only.lock().unwrap() = Some(marked);
+    }
 }
 
 #[async_trait]
@@ -35,7 +56,11 @@ impl Blobs for Store {
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         let mut held = self.held.subscribe();
-        if held.borrow().is_some_and(|tenant| key.contains(tenant)) {
+        let holds = match &*self.only.lock().unwrap() {
+            Some(only) => (only.0)(),
+            None => true,
+        };
+        if holds && held.borrow().is_some_and(|tenant| key.contains(tenant)) {
             self.waiting.fetch_add(1, Ordering::SeqCst);
             held.wait_for(Option::is_none).await.unwrap();
             if let Some(again) = self.fails.lock().unwrap().take() {
@@ -73,6 +98,7 @@ impl Shared {
                 held: tokio::sync::watch::Sender::default(),
                 waiting: AtomicUsize::new(0),
                 fails: Default::default(),
+                only: Default::default(),
             }),
         }
     }
@@ -235,9 +261,10 @@ async fn no_copy_is_held_while_a_writer_replays() {
         reader.read_sighted(|_, sighting| sighting.observer())
     };
     assert!(copy.observe(|_, _| ()).is_some(), "no copy to let go");
+    shared.store.only_once_marked(&node);
     shared.store.held.send_replace(Some("acme"));
     let writer = opening(&node, "acme");
-    within("the open never read", async {
+    within("the replay never read", async {
         while shared.store.waiting.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -303,9 +330,12 @@ async fn a_copy_still_opening_is_waited_for_before_the_replay() {
     held_at(&shared, 1).await;
     a_while().await;
     let gets = shared.store.waiting.load(Ordering::SeqCst);
+    // The copy's get stays held; the writer sizes its backlog past it.
+    shared.store.only_once_marked(&node);
     let writer = opening(&node, "acme");
     a_while().await;
     assert!(!writer.is_finished());
+    assert_eq!(node.replay_marks(), 1, "the writer is not at the copy");
     assert_eq!(
         shared.store.waiting.load(Ordering::SeqCst),
         gets,
@@ -339,6 +369,7 @@ async fn a_read_waiting_for_a_replay_that_fails_is_answered_from_a_new_copy() {
     shared.written(&["acme"]).await;
     let node = shared.node();
     assert!(within("the copy", reading(&node, "acme")).await.unwrap());
+    shared.store.only_once_marked(&node);
     shared.store.held.send_replace(Some("acme"));
     let writer = opening(&node, "acme");
     held_at(&shared, 1).await;
@@ -462,6 +493,7 @@ async fn a_replay_waits_for_whatever_still_holds_the_copy_s_state() {
         });
     });
     looked.recv().unwrap();
+    shared.store.only_once_marked(&node);
     shared.store.held.send_replace(Some("acme"));
     let writer = opening(&node, "acme");
     a_while().await;
