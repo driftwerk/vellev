@@ -2029,8 +2029,7 @@ impl Holding {
     /// a thread, as far as that is not held against it.
     fn allowed_now(&self) -> Duration {
         let allowed = match self.before_cut {
-            // DO NOT MERGE: the longer wait removed, to see its tests fail.
-            Some(_before) if self.locking || self.queued.is_some() => self.allowed,
+            Some(before) if self.locking || self.queued.is_some() => before,
             _ => self.allowed,
         };
         allowed.saturating_add(self.waited())
@@ -5717,7 +5716,8 @@ impl Writer {
                 }
                 outcome => {
                     let committed = outcome?;
-                    turn.published();
+                    // DO NOT MERGE: `turn.published()` removed, to see its
+                    // tests fail.
                     return Ok(committed);
                 }
             }
