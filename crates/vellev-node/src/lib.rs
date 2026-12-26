@@ -5615,25 +5615,22 @@ mod tests {
     }
 
     /// A retry that took a writer the node lists does not give its lease up
-    /// once that writer has been let go and its lease released (DW-1058).
+    /// once shutdown has given it up (DW-1058).
     #[tokio::test]
     async fn a_retry_that_took_a_listed_writer_releases_nothing_of_it() {
         let (node, _, id) = a_node_with_acme().await;
-        let writer = node.0.opening(&id, false).await.unwrap();
-        let listed = Opening::default();
-        listed.set(writer.clone()).unwrap();
-        node.0.opened().tenants.insert(id.clone(), listed);
+        let writer = node.tenant(&id).await.unwrap();
+        // An entry the node dropped as a try on it failed.
         let borrowing = Opening::default();
         borrowing.unlisted.store(true, Ordering::Relaxed);
         let taken = node.0.trying(&id, &borrowing).await.unwrap();
         assert!(Arc::ptr_eq(&taken, &writer));
-        node.0.opened().tenants.remove(&id);
-        writer.work.hold.lose(Lost::LetGo);
-        node.0.release(writer.work.writer.lease(), true).await;
+        node.shutdown().await;
+        assert_eq!(node.leases().released, 1);
 
         let refused = node.0.list_writer(&id, &borrowing, taken).await;
 
-        assert!(refused.is_err(), "a writer let go was returned");
+        assert!(matches!(refused, Err(NodeError::Stopped)));
         assert_eq!(node.leases().released, 1, "one lease counted twice");
     }
 }
