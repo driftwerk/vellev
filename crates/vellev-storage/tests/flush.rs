@@ -285,13 +285,17 @@ async fn the_sizes_of_the_logs_a_checkpoint_replays_are_asked_together() {
     let mut cluster = Cluster::new().await;
     let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
     let writer = Arc::new(cluster.writer().await);
-    writer.commit(vec![create("notes")]).await.unwrap();
+    writer
+        .commit(vec![create("notes"), upsert("notes", 60, 1)])
+        .await
+        .unwrap();
     paused.armed.store(true, Ordering::SeqCst);
     let flushing = tokio::spawn({
         let writer = writer.clone();
         async move { writer.flush().await }
     });
-    assert_eq!(stored.recv().await, Some("stored"));
+    let reached = tokio::time::timeout(Duration::from_secs(10), stored.recv()).await;
+    assert_eq!(reached.expect("no segment was stored"), Some("stored"));
     paused.armed.store(false, Ordering::SeqCst);
     for n in 1..=6 {
         writer

@@ -348,7 +348,7 @@ mod tests {
     use vellev_embed::EmbedError;
     use vellev_storage::Refusal;
 
-    use vellev_core::NodeId;
+    use vellev_core::{Bm25, Collection, Distance, Embedding, EmbeddingProvider, NodeId};
     use vellev_embed::Embedders;
     use vellev_node::{Node, OpeningHeld};
     use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
@@ -803,8 +803,26 @@ mod tests {
             let first = node();
             first.create_tenant(&acme).await.unwrap();
             let held = first.tenant(&acme).await.unwrap();
-            let drop = Mutation::DropCollection(CollectionName::new("none").unwrap());
-            let _ = held.write(vec![drop]).await;
+            let notes = Collection {
+                name: CollectionName::new("notes").unwrap(),
+                properties: vec![],
+                embedding: Embedding {
+                    provider: EmbeddingProvider::None,
+                    model: "stand-in".into(),
+                    dimensions: 2,
+                    query_prefix: None,
+                    document_prefix: None,
+                    properties: vec![],
+                },
+                distance: Distance::Cosine,
+                bm25: Bm25::default(),
+                access_rule: None,
+                backup: true,
+            };
+            // Committed, and in no segment: what the next to open reads.
+            held.write(vec![Mutation::CreateCollection(Box::new(notes))])
+                .await
+                .unwrap();
             first.shutdown().await;
             *store.with.lock().unwrap() = Some(failure);
 
