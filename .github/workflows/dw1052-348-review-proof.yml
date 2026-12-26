@@ -47,6 +47,9 @@ jobs:
           cargo test --locked -p vellev-node --test unflushed dead_rows_refuse_for_good_only 2>&1 | tee before.log
           git checkout -q -- crates
           grep -q "1 failed" before.log
+      - name: Format
+        if: always()
+        run: cargo fmt --all --check
       - name: Tests
         if: always()
         run: cargo test --locked -p vellev-storage -p vellev-node -p vellev --no-fail-fast
