@@ -214,6 +214,7 @@ impl Stall {
 }
 
 /// A run as [`Shipper::ship_batch`] checked it on its first batch.
+#[derive(Debug)]
 struct RunChecked {
     run: (Incarnation, LogPosition),
     breaks: Arc<[Break]>,
