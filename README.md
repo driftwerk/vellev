@@ -553,7 +553,7 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   `vellev_writes_held_for_memory_total` rising.
 
 One tenant's data is held to a share of the node besides:
-`VELLEV_TENANT_MEMORY_PERCENT` (28) of `memory.max`, its loaded and unflushed
+`VELLEV_TENANT_MEMORY_PERCENT` (25) of `memory.max`, its loaded and unflushed
 live rows together. This is judged by what the node reckons rows take, not by
 the process's measured memory. A write that would take it past is refused with
 507 `over_capacity` (`vellev_writes_over_capacity_total`), which sending again

@@ -325,6 +325,8 @@ mod tests {
         let percent = crate::config::DEFAULT_TENANT_MEMORY_PERCENT;
         let share = 2_147_483_648 * usize::from(percent) / 100;
         assert_eq!(of("2147483648\n", percent), Some(share));
+        // The default itself: 512 MiB of live data on a node of 2 GiB.
+        assert_eq!(of("2147483648\n", percent), Some(512 << 20));
         assert_eq!(of("1000000\n", 99), Some(990_000));
         assert_eq!(of("2147483648\n", 0), None);
         assert_eq!(of("max\n", percent), None);
