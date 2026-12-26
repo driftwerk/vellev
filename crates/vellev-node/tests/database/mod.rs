@@ -45,8 +45,9 @@ impl Database {
 
     fn copy_name(&self, slot: Slot) -> String {
         match slot {
-            Slot::First => format!("{}_copy", self.name),
-            Slot::Second => format!("{}_copy2", self.name),
+            // Short: Postgres cuts a name at 63 bytes, and `name` is 58.
+            Slot::First => format!("{}_c1", self.name),
+            Slot::Second => format!("{}_c2", self.name),
         }
     }
 

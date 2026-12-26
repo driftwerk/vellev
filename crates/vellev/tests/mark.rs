@@ -294,12 +294,13 @@ async fn a_restore_to_any_point_before_a_stop_is_noticed() {
 const CLAIM: Duration = Duration::from_secs(2);
 
 /// A node that keeps marks and backups, and runs no job until it is started.
-async fn backing_up(cluster: &Cluster, backups: &Arc<dyn Blobs>) -> Served {
+async fn backing_up(cluster: &Cluster, backups: &Arc<dyn Blobs>, backups_kept: Duration) -> Served {
     let (marks, backups) = (Some(cluster.blobs()), Some(backups.clone()));
     cluster
         .unstarted_with(&[], None, &[], move |settings| Settings {
             marks,
             backups,
+            backups_kept,
             backup_claim: CLAIM,
             ..settings
         })
@@ -357,14 +358,17 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     let backups = memory();
     let (coordinator, pool) = database.coordinator().await;
     let cluster = Cluster::new().coordinated_through(coordinator);
-    let served = backing_up(&cluster, &backups).await;
+    // Backups are kept long while the work is set up, and not at all by the
+    // node started on the restored database: the older one is then due.
+    let long = Duration::from_secs(24 * 60 * 60);
+    let served = backing_up(&cluster, &backups, long).await;
     assert!(served.app.serve_from(served.node.clone()));
     assert_eq!(served.node.mark_round().await, Marked::Sound);
     for tenant in ["acme", "third", "swept", "gone"] {
         made(&served, tenant).await;
     }
     let tenant = |name: &str| TenantId::new(name).unwrap();
-    // Backed up twice: one a later prune may delete.
+    // Backed up twice.
     served.node.back_up(&tenant("third")).await.unwrap();
     wrote(&served, "third", 2).await;
     served.node.back_up(&tenant("third")).await.unwrap();
@@ -390,7 +394,7 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     // Run on, with no purge, and say what each tenant is.
     let (coordinator, pool) = database.coordinator().await;
     let cluster = cluster.coordinated_through(coordinator.clone());
-    let served = backing_up(&cluster, &backups).await;
+    let served = backing_up(&cluster, &backups, long).await;
     assert!(served.app.serve_from(served.node.clone()));
     assert_eq!(served.node.mark_round().await, Marked::Sound);
     let tenants = ["acme", "third", "swept"];
@@ -407,7 +411,7 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     let files = (kept(&cluster.blobs()).await, kept(&backups).await);
     let (coordinator, _pool) = database.coordinator().await;
     let cluster = cluster.coordinated_through(coordinator.clone());
-    let served = backing_up(&cluster, &backups).await;
+    let served = backing_up(&cluster, &backups, Duration::ZERO).await;
     let starting = tokio::spawn({
         let (app, node) = (served.app.clone(), served.node.clone());
         async move { vellev::server::start_once_sound(&app, node).await }

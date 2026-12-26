@@ -13669,6 +13669,11 @@ impl Marking {
             assert_eq!(node.ending(), None);
             assert!(!node.database_behind());
         }
+        // Sound by the marks, which are being put: not for want of any.
+        let (mark, _) = self.cluster.coordinator.mark().await.unwrap().unwrap();
+        let listed = self.cluster.store.list("_database-mark/").await.unwrap();
+        let greatest = format!("/{mark:020}");
+        assert!(listed.iter().any(|file| file.key.ends_with(&greatest)));
     }
 
     /// `acme` on the first node, with one note written.
@@ -13684,9 +13689,28 @@ impl Marking {
     }
 }
 
-/// DW-997: a commit that is refused raises no alarm.
+/// The control for what follows: these nodes do notice a mark past their
+/// database's.
+#[tokio::test]
+async fn the_marking_nodes_do_notice_a_database_behind() {
+    let marking = Marking::new().await;
+    let cluster = marking.cluster.coordinator.cluster().await.unwrap();
+    let name = format!("_database-mark/{cluster}/{:020}", 1_u64 << 40);
+    marking
+        .cluster
+        .store
+        .put(&name, Bytes::new())
+        .await
+        .unwrap();
+    for node in [&marking.a, &marking.b] {
+        assert_eq!(node.mark_round().await, Marked::Behind);
+    }
+}
+
+/// DW-997: a commit that fails raises no alarm. One refused as fenced is the
+/// taken-over lease's, below.
 #[tokio::test(start_paused = true)]
-async fn a_refused_commit_raises_no_alarm_about_the_database() {
+async fn a_failed_commit_raises_no_alarm_about_the_database() {
     let marking = Marking::new().await;
     let opened = marking.acme().await;
     let failing = &marking.coordinator.commits_failing;
@@ -13757,7 +13781,14 @@ async fn a_lease_taken_over_without_a_shutdown_raises_no_alarm_about_the_databas
     marking.cluster.clock.advance(LEASE * 2);
     let theirs = marking.b.tenant(&tenant("acme")).await.unwrap();
     theirs.write(vec![note(2, "hen", None)]).await.unwrap();
-    assert!(opened.write(vec![note(3, "owl", None)]).await.is_err());
+    let refused = opened.write(vec![note(3, "owl", None)]).await.unwrap_err();
+    assert!(
+        matches!(&refused, NodeError::Storage(error) if matches!(
+            error.root(),
+            StorageError::Coordinator(CoordinatorError::Fenced { .. })
+        )),
+        "{refused:?}"
+    );
     marking.no_alarm().await;
     assert_eq!(theirs.read(count), 2);
 }
@@ -13766,6 +13797,7 @@ async fn a_lease_taken_over_without_a_shutdown_raises_no_alarm_about_the_databas
 #[tokio::test]
 async fn a_random_run_of_ordinary_failures_raises_no_alarm_about_the_database() {
     let mut done = [0_u32; 7];
+    let mut written = 0_u32;
     for seed in 1..=8_u64 {
         let marking = Marking::new().await;
         marking.acme().await;
@@ -13780,12 +13812,16 @@ async fn a_random_run_of_ordinary_failures_raises_no_alarm_about_the_database() 
             let what = usize::try_from((random >> 8) % 7).unwrap();
             done[what] += 1;
             let write = || async {
-                if let Ok(opened) = node.tenant(&acme).await {
-                    let _ = opened.write(vec![note(step + 2, "hen", None)]).await;
+                match node.tenant(&acme).await {
+                    Ok(opened) => opened
+                        .write(vec![note(step + 2, "hen", None)])
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
                 }
             };
             match what {
-                0 => write().await,
+                0 => written += u32::from(write().await),
                 1 => {
                     let failing = &marking.coordinator.commits_failing;
                     failing.store(true, Ordering::SeqCst);
@@ -13824,4 +13860,5 @@ async fn a_random_run_of_ordinary_failures_raises_no_alarm_about_the_database() 
         marking.no_alarm().await;
     }
     assert!(done.iter().all(|times| *times > 0), "{done:?}");
+    assert!(written > 0, "writes did go through between the failures");
 }

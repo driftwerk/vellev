@@ -151,6 +151,21 @@ impl Blobs for Store {
         }
         Ok(listed)
     }
+    /// What a node asks for its marks: as [`Self::list`], of the store's own.
+    async fn list_within(
+        &self,
+        prefix: &str,
+        each: Duration,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        if marked(prefix) {
+            self.list_late.met(prefix).await?;
+        }
+        let listed = self.inner.list_within(prefix, each).await?;
+        if marked(prefix) {
+            self.list.met(prefix).await?;
+        }
+        Ok(listed)
+    }
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         if marked(key) {
             self.delete.met(key).await?;
@@ -503,12 +518,23 @@ async fn nodes_pruning_from_stale_listings_leave_the_greatest_mark() {
             async move { a.mark_round().await }
         });
         fault.wait_reached().await;
-        for _ in 0..20 {
+        // Few enough to be well inside what the held request is waited for.
+        for _ in 0..10 {
             sound(&[&b]).await;
         }
         fault.release();
         assert_eq!(late.await.unwrap(), Marked::Sound, "{held}");
         let (mark, _) = coordinator.mark().await.unwrap().unwrap();
+        // Every one of the greatest, not the greatest alone: a prune that
+        // took from the wrong end of its listing would lose some of these.
+        let names = store.marks().await;
+        for kept in mark - 7..=mark {
+            let name = format!("/{kept:020}");
+            assert!(
+                names.iter().any(|left| left.ends_with(&name)),
+                "{held}: {kept} of {names:?}"
+            );
+        }
         assert_eq!(store.greatest_named().await, mark, "{held}");
         sound(&[&a, &b]).await;
     }
@@ -533,7 +559,24 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
     let (first, second) = (rounds(a.clone()), rounds(b.clone()));
     // Checks, each a listing, as tenants are taken up.
     let c = node();
+    let cluster = coordinator.cluster().await.unwrap();
+    let under = format!("_database-mark/{cluster}/");
     for probe in 0..100 {
+        // No listing misses the greatest: it names a mark no older than the
+        // one the database had before it, less the two puts that may be under
+        // way, and some to spare.
+        let (before, _) = coordinator.mark().await.unwrap().unwrap();
+        let listed = store.list_within(&under, Duration::from_secs(5)).await;
+        let greatest = listed
+            .unwrap()
+            .iter()
+            .filter_map(|file| file.key.rsplit('/').next()?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            greatest >= before.saturating_sub(8),
+            "{greatest} listed, {before} before"
+        );
         let probe = format!("probe-{probe}");
         c.create_tenant(&id(&probe)).await.unwrap();
         c.tenant(&id(&probe)).await.unwrap();
@@ -996,9 +1039,9 @@ async fn a_restore_to_before_a_renewal_is_noticed_each_time() {
     }
 }
 
-/// A tenant removed and made again after the point gone back to: the node
-/// that holds the new one is refused, and once renewed the old one is back,
-/// under an identity neither had before.
+/// A tenant removed, purged and made again after the point gone back to: the
+/// node that holds the new one is refused, and once renewed the old one's row
+/// is back, in another era, its files gone.
 #[tokio::test]
 async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     let Some(database) = Database::new().await else {
@@ -1009,8 +1052,8 @@ async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     let node = node_over(coordinator.clone(), store.clone(), |_| {});
     sound(&[&node]).await;
     made(&node, "acme").await;
-    let first = coordinator.committed(&key("acme")).await.unwrap().unwrap();
     node.shutdown().await;
+    let first = coordinator.committed(&key("acme")).await.unwrap().unwrap();
     pool.close().await;
     database.back_up().await;
 
@@ -1018,9 +1061,10 @@ async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     let node = node_over(coordinator.clone(), store.clone(), |_| {});
     sound(&[&node]).await;
     node.drop_tenant(&id("acme")).await.unwrap();
+    // Not to be made again before it is purged.
+    node.purge_due().await.unwrap();
     let again = made(&node, "acme").await;
     again.write(vec![note(2), note(3)]).await.unwrap();
-    let second = coordinator.committed(&key("acme")).await.unwrap().unwrap();
     sound(&[&node]).await;
     database.restore().await;
 
@@ -1032,9 +1076,10 @@ async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     coordinator.renew_era().await.unwrap();
     let node = node_over(coordinator.clone(), store, |_| {});
     sound(&[&node]).await;
-    let tenant = node.tenant(&id("acme")).await.unwrap();
-    assert_eq!(tenant.read(count), 1);
+    // The old one's row is back, and names files its purge deleted: it does
+    // not open, rather than serve what the new one wrote.
     let now = coordinator.committed(&key("acme")).await.unwrap().unwrap();
-    assert_ne!(now.epoch, first.epoch);
-    assert_ne!(now.epoch, second.epoch);
+    assert_eq!(now.manifest, first.manifest);
+    assert_ne!(now.epoch.era, first.epoch.era);
+    assert!(node.tenant(&id("acme")).await.is_err());
 }
