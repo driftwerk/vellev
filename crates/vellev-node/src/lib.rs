@@ -3770,7 +3770,8 @@ impl Node {
         let existed = self.0.coordinator.remove(&key(tenant)).await?;
         self.0.keys.forget(tenant);
         self.0.opened().followers.remove(tenant);
-        let opening = {
+        // Held to the end, so that the entry is freed after the lock is.
+        let _removed = {
             let mut open = self.0.opened();
             let removed = open.tenants.remove(tenant);
             // A retry on it that opens later is not left unlisted, should
