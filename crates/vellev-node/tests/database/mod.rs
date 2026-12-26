@@ -1,0 +1,155 @@
+//! A scratch Postgres database that can be copied and put back to a copy, as
+//! a restore to an earlier time leaves it (DW-997). Shared by the node's
+//! tests and the server's.
+
+#![allow(dead_code)]
+
+use std::str::FromStr;
+use std::sync::Arc;
+
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use vellev_storage::coordinator::PostgresCoordinator;
+
+pub struct Database {
+    admin: PgConnectOptions,
+    pub name: String,
+}
+
+/// Which of a database's two copies.
+#[derive(Debug, Clone, Copy)]
+pub enum Slot {
+    First,
+    Second,
+}
+
+impl Database {
+    pub async fn new() -> Option<Self> {
+        let Ok(url) = std::env::var("VELLEV_TEST_DATABASE_URL") else {
+            eprintln!("VELLEV_TEST_DATABASE_URL is not set; skipping a Postgres test");
+            return None;
+        };
+        let name = format!(
+            "vellev_scratch_{}_{}",
+            chrono::Utc::now().timestamp(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let database = Self {
+            admin: PgConnectOptions::from_str(&url).unwrap(),
+            name,
+        };
+        database
+            .run(&format!("CREATE DATABASE {}", database.name))
+            .await;
+        Some(database)
+    }
+
+    fn copy_name(&self, slot: Slot) -> String {
+        match slot {
+            Slot::First => format!("{}_copy", self.name),
+            Slot::Second => format!("{}_copy2", self.name),
+        }
+    }
+
+    pub async fn run(&self, statement: &str) {
+        run(self.admin.clone(), statement.to_string()).await;
+    }
+
+    /// Run `statement` on this database itself.
+    pub async fn run_on(&self, statement: &str) {
+        let options = self.admin.clone().database(&self.name);
+        run(options, statement.to_string()).await;
+    }
+
+    /// A coordinator on it, and its pool, to be closed before the database
+    /// is copied or dropped.
+    pub async fn coordinator(&self) -> (Arc<PostgresCoordinator>, sqlx::PgPool) {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(self.admin.clone().database(&self.name))
+            .await
+            .unwrap();
+        let coordinator = PostgresCoordinator::with_pool(pool.clone()).await.unwrap();
+        (Arc::new(coordinator), pool)
+    }
+
+    /// Back it up: with no connection to it open.
+    pub async fn back_up(&self) {
+        self.back_up_as(Slot::First).await;
+    }
+
+    async fn back_up_as(&self, slot: Slot) {
+        self.run(&format!(
+            "CREATE DATABASE {} TEMPLATE {}",
+            self.copy_name(slot),
+            self.name
+        ))
+        .await;
+    }
+
+    /// Back it up under whoever is using it: their connections are ended,
+    /// and none is taken while the copy is made. Their pools connect anew.
+    pub async fn back_up_running(&self, slot: Slot) {
+        let name = &self.name;
+        self.run(&format!("ALTER DATABASE {name} ALLOW_CONNECTIONS false"))
+            .await;
+        self.run(&format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}'"
+        ))
+        .await;
+        self.back_up_as(slot).await;
+        self.run(&format!("ALTER DATABASE {name} ALLOW_CONNECTIONS true"))
+            .await;
+    }
+
+    /// Put it back to the copy, sequences and all.
+    pub async fn restore(&self) {
+        self.restore_to(Slot::First).await;
+    }
+
+    pub async fn restore_to(&self, slot: Slot) {
+        self.run(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
+            .await;
+        self.run(&format!(
+            "CREATE DATABASE {} TEMPLATE {}",
+            self.name,
+            self.copy_name(slot)
+        ))
+        .await;
+    }
+}
+
+async fn run(options: PgConnectOptions, statement: String) {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        let admin = self.admin.clone();
+        let names = [
+            self.name.clone(),
+            self.copy_name(Slot::First),
+            self.copy_name(Slot::Second),
+        ];
+        // From a runtime of its own: the test's cannot be blocked on.
+        let dropped = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            for name in names {
+                let statement = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
+                runtime.block_on(run(admin.clone(), statement));
+            }
+        });
+        let _ = dropped.join();
+    }
+}

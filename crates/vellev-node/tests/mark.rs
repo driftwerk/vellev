@@ -3,14 +3,15 @@
 //! round is never started here: rounds are run by hand, so that each gate is
 //! proved apart from the timer.
 
-use std::str::FromStr;
+mod database;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use database::{Database, Slot};
 use object_store::memory::InMemory;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::sync::Semaphore;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
@@ -20,9 +21,9 @@ use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{End, Freshness, Marked, Node, NodeError, Settings, Tenant, LOOKED_OVER_EVERY};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{
-    Coordinator, ManualClock, MemoryCoordinator, PartitionKey, PostgresCoordinator,
+    Coordinator, CoordinatorError, ManualClock, MemoryCoordinator, PartitionKey,
 };
-use vellev_storage::{Mutation, State};
+use vellev_storage::{Mutation, State, StorageError};
 
 /// What a store is to do at its next request of a kind.
 #[derive(Debug, Default)]
@@ -452,6 +453,124 @@ async fn a_renewed_era_ends_the_node_once_its_leases_are_released() {
     assert_eq!(coordinator.holder(&key("acme")).await.unwrap(), None);
 }
 
+/// The leases an ended node releases are another's to take at once, not
+/// once they would have run out.
+#[tokio::test]
+async fn another_node_writes_at_once_what_a_renewed_node_released() {
+    let (coordinator, store, a, _) = two().await;
+    made(&a, "acme").await;
+    coordinator.renew_era();
+    assert_eq!(a.mark_round().await, Marked::Renewed);
+    a.release_to_end(End::Renewed).await;
+
+    // The clock is the system's and the lease a minute long.
+    let next = node_over(coordinator.clone(), store, |_| {});
+    sound(&[&next]).await;
+    let tenant = next.tenant(&id("acme")).await.unwrap();
+    tenant.write(vec![note(2)]).await.unwrap();
+    assert_eq!(tenant.read(count), 2);
+}
+
+/// A store in a local directory, which a listing walks file by file.
+fn on_disk(directory: &tempfile::TempDir) -> Arc<Store> {
+    let local = object_store::local::LocalFileSystem::new_with_prefix(directory.path()).unwrap();
+    Store::over(ObjectBlobs::on_disk(
+        Arc::new(local),
+        directory.path().to_path_buf(),
+    ))
+}
+
+/// Two nodes prune from listings that name the same old marks, one of them
+/// long stale: whatever is gone already, the greatest mark stays.
+#[tokio::test]
+async fn nodes_pruning_from_stale_listings_leave_the_greatest_mark() {
+    for held in ["listing", "delete"] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = on_disk(&directory);
+        let coordinator = Arc::new(MemoryCoordinator::default());
+        let a = Arc::new(node_over(coordinator.clone(), store.clone(), |_| {}));
+        let b = node_over(coordinator.clone(), store.clone(), |_| {});
+        for _ in 0..12 {
+            sound(&[&a]).await;
+        }
+        let fault = match held {
+            "listing" => &store.list,
+            _ => &store.delete,
+        };
+        fault.hold_next();
+        let late = tokio::spawn({
+            let a = a.clone();
+            async move { a.mark_round().await }
+        });
+        fault.wait_reached().await;
+        for _ in 0..20 {
+            sound(&[&b]).await;
+        }
+        fault.release();
+        assert_eq!(late.await.unwrap(), Marked::Sound, "{held}");
+        let (mark, _) = coordinator.mark().await.unwrap().unwrap();
+        assert_eq!(store.greatest_named().await, mark, "{held}");
+        sound(&[&a, &b]).await;
+    }
+}
+
+/// Listings of a directory while another node deletes from it: none fails,
+/// and none misses the greatest mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_lists_a_directory_while_another_prunes_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = on_disk(&directory);
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let node = || Arc::new(node_over(coordinator.clone(), store.clone(), |_| {}));
+    let rounds = |node: Arc<Node>| {
+        tokio::spawn(async move {
+            for round in 0..200 {
+                assert_eq!(node.mark_round().await, Marked::Sound, "{round}");
+            }
+        })
+    };
+    let (a, b) = (node(), node());
+    let (first, second) = (rounds(a.clone()), rounds(b.clone()));
+    // Checks, each a listing, as tenants are taken up.
+    let c = node();
+    for probe in 0..100 {
+        let probe = format!("probe-{probe}");
+        c.create_tenant(&id(&probe)).await.unwrap();
+        c.tenant(&id(&probe)).await.unwrap();
+    }
+    first.await.unwrap();
+    second.await.unwrap();
+    let (mark, _) = coordinator.mark().await.unwrap().unwrap();
+    assert_eq!(mark, 400);
+    assert_eq!(store.greatest_named().await, mark);
+    assert_eq!(c.ending(), None);
+}
+
+#[tokio::test]
+async fn a_store_that_cannot_be_listed_keeps_a_backup_from_pruning() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let (store, backups) = (Store::new(), Store::new());
+    let node = node_over(coordinator, store.clone(), |settings| {
+        settings.backups = Some(backups.clone());
+        settings.backups_kept = Duration::ZERO;
+    });
+    sound(&[&node]).await;
+    let tenant = made(&node, "acme").await;
+    node.back_up(&id("acme")).await.unwrap();
+
+    store.list.fail.store(true, Ordering::SeqCst);
+    tenant.write(vec![note(2)]).await.unwrap();
+    node.back_up(&id("acme")).await.unwrap();
+    assert_eq!(node.backups(&id("acme")).await.unwrap().len(), 2);
+    assert_eq!(node.ending(), None);
+
+    // The same pass with the store listed does prune.
+    store.list.fail.store(false, Ordering::SeqCst);
+    tenant.write(vec![note(3)]).await.unwrap();
+    node.back_up(&id("acme")).await.unwrap();
+    assert_eq!(node.backups(&id("acme")).await.unwrap().len(), 1);
+}
+
 fn key(name: &str) -> PartitionKey {
     PartitionKey {
         tenant: id(name),
@@ -519,104 +638,6 @@ async fn what_is_written_after_a_purge_is_not_swept_from_a_database_behind() {
     node.purge_due().await.unwrap();
     let left = names(&backups).await;
     assert!(purged.iter().all(|key| !left.contains(key)), "{left:?}");
-}
-
-/// A scratch database that can be copied and put back to the copy.
-struct Database {
-    admin: PgConnectOptions,
-    name: String,
-    copy: String,
-}
-
-impl Database {
-    async fn new() -> Option<Self> {
-        let Ok(url) = std::env::var("VELLEV_TEST_DATABASE_URL") else {
-            eprintln!("VELLEV_TEST_DATABASE_URL is not set; skipping a Postgres node test");
-            return None;
-        };
-        let name = format!(
-            "vellev_scratch_{}_{}",
-            chrono::Utc::now().timestamp(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let database = Self {
-            admin: PgConnectOptions::from_str(&url).unwrap(),
-            copy: format!("{name}_copy"),
-            name,
-        };
-        database
-            .run(&format!("CREATE DATABASE {}", database.name))
-            .await;
-        Some(database)
-    }
-
-    async fn run(&self, statement: &str) {
-        run(self.admin.clone(), statement.to_string()).await;
-    }
-
-    /// A coordinator on it, and its pool, to be closed before the database
-    /// is copied or dropped.
-    async fn coordinator(&self) -> (Arc<PostgresCoordinator>, sqlx::PgPool) {
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(self.admin.clone().database(&self.name))
-            .await
-            .unwrap();
-        let coordinator = PostgresCoordinator::with_pool(pool.clone()).await.unwrap();
-        (Arc::new(coordinator), pool)
-    }
-
-    /// Back it up: with no connection to it open.
-    async fn back_up(&self) {
-        self.run(&format!(
-            "CREATE DATABASE {} TEMPLATE {}",
-            self.copy, self.name
-        ))
-        .await;
-    }
-
-    /// Put it back to the copy, sequences and all.
-    async fn restore(&self) {
-        self.run(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
-            .await;
-        self.run(&format!(
-            "CREATE DATABASE {} TEMPLATE {}",
-            self.name, self.copy
-        ))
-        .await;
-    }
-}
-
-async fn run(admin: PgConnectOptions, statement: String) {
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(admin)
-        .await
-        .unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(statement))
-        .execute(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
-}
-
-impl Drop for Database {
-    fn drop(&mut self) {
-        let admin = self.admin.clone();
-        let names = [self.name.clone(), self.copy.clone()];
-        // From a runtime of its own: the test's cannot be blocked on.
-        let dropped = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            for name in names {
-                let statement = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
-                runtime.block_on(run(admin.clone(), statement));
-            }
-        });
-        let _ = dropped.join();
-    }
 }
 
 /// The one that matters: a database copied, written past, and put back
@@ -724,8 +745,9 @@ async fn a_running_node_finds_its_database_restored_before_it_acts() {
             }
             "round" => assert_eq!(node.mark_round().await, Marked::Behind),
             _ => {
-                let drop = "ALTER TABLE vellev.cluster DROP COLUMN mark".to_string();
-                run(database.admin.clone().database(&database.name), drop).await;
+                database
+                    .run_on("ALTER TABLE vellev.cluster DROP COLUMN mark")
+                    .await;
                 assert_eq!(node.mark_round().await, Marked::Behind);
             }
         }
@@ -784,7 +806,8 @@ async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
     }
 }
 
-/// A restore to a point after the last round is not noticed: the limit.
+/// A restore to a point after the last round is not noticed, though it
+/// loses what was written since: the limit.
 #[tokio::test]
 async fn a_database_restored_to_after_the_last_round_passes() {
     let Some(database) = Database::new().await else {
@@ -799,9 +822,219 @@ async fn a_database_restored_to_after_the_last_round_passes() {
     sound(&[&node]).await;
     pool.close().await;
     database.back_up().await;
+
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator, store.clone(), |_| {});
+    let tenant = node.tenant(&id("acme")).await.unwrap();
+    tenant.write(vec![note(2)]).await.unwrap();
+    node.shutdown().await;
+    pool.close().await;
     database.restore().await;
 
     let (coordinator, _pool) = database.coordinator().await;
     let node = node_over(coordinator, store, |_| {});
     sound(&[&node]).await;
+    let tenant = node.tenant(&id("acme")).await.unwrap();
+    assert_eq!(tenant.read(count), 1, "the write since is gone");
+}
+
+/// A writer on a partition that lost commits: its commit is refused, as
+/// fenced if the restored row has another generation and as gone back if it
+/// has the writer's, and its clean deletes nothing.
+#[tokio::test]
+async fn a_writer_on_a_restored_partition_is_refused_and_cleans_nothing() {
+    for case in ["another generation", "its generation", "not restored"] {
+        let Some(database) = Database::new().await else {
+            return;
+        };
+        let store = Store::new();
+        let (coordinator, pool) = database.coordinator().await;
+        let node = node_over(coordinator, store.clone(), |_| {});
+        sound(&[&node]).await;
+        made(&node, "acme").await;
+        node.shutdown().await;
+        pool.close().await;
+        if case == "another generation" {
+            database.back_up().await;
+        }
+
+        let (coordinator, _pool) = database.coordinator().await;
+        let node = node_over(coordinator, store.clone(), |_| {});
+        let open = node.tenant(&id("acme")).await.unwrap();
+        if case == "its generation" {
+            database.back_up_running(Slot::First).await;
+        }
+        // Enough folded away that there is something for a clean to delete.
+        for n in 2..5 {
+            open.write(vec![note(n)]).await.unwrap();
+            open.flush().await.unwrap();
+        }
+        if case != "not restored" {
+            database.restore().await;
+        }
+        let files = store.inner.list("acme/").await.unwrap().len();
+        let cleaned = open.writer().clean(Duration::ZERO).await;
+        if case == "not restored" {
+            assert!(cleaned.unwrap() > 0, "there was something to delete");
+            continue;
+        }
+        assert!(
+            matches!(cleaned, Err(StorageError::Diverged { .. })),
+            "{case}: {cleaned:?}"
+        );
+        assert_eq!(store.inner.list("acme/").await.unwrap().len(), files);
+        let refused = open.write(vec![note(9)]).await.unwrap_err();
+        let NodeError::Storage(refused) = &refused else {
+            panic!("{case}: {refused:?}");
+        };
+        let StorageError::Coordinator(refused) = refused.root() else {
+            panic!("{case}: {refused:?}");
+        };
+        match case {
+            "another generation" => assert!(
+                matches!(refused, CoordinatorError::Fenced { .. }),
+                "{refused:?}"
+            ),
+            _ => assert!(
+                matches!(refused, CoordinatorError::Regressed { .. }),
+                "{refused:?}"
+            ),
+        }
+    }
+}
+
+/// Backup files written for a purged tenant are not swept from a database
+/// restored under the node, and are once it is renewed.
+#[tokio::test]
+async fn a_look_over_on_a_restored_database_sweeps_nothing() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let claim = Duration::from_secs(2);
+    let (store, backups) = (Store::new(), Store::new());
+    let backed_up = |settings: &mut Settings| {
+        settings.backups = Some(backups.clone());
+        settings.backup_claim = claim;
+    };
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator, store.clone(), backed_up);
+    sound(&[&node]).await;
+    made(&node, "acme").await;
+    node.back_up(&id("acme")).await.unwrap();
+    let before = names(&backups).await;
+    node.drop_tenant(&id("acme")).await.unwrap();
+    // Purged no sooner than a claim on its backups has run out.
+    tokio::time::sleep(claim + Duration::from_secs(1)).await;
+    node.purge_due().await.unwrap();
+    let after = names(&backups).await;
+    let purged: Vec<&String> = before.iter().filter(|key| !after.contains(key)).collect();
+    assert!(!purged.is_empty(), "{after:?}");
+    made(&node, "acme").await;
+    for key in &purged {
+        backups.inner.put(key, Bytes::new()).await.unwrap();
+    }
+    node.shutdown().await;
+    pool.close().await;
+    database.back_up().await;
+
+    let (coordinator, _pool) = database.coordinator().await;
+    let node = node_over(coordinator.clone(), store.clone(), backed_up);
+    for _ in 0..3 {
+        sound(&[&node]).await;
+    }
+    database.restore().await;
+    // A look over is due again a long while after the last one.
+    let due = "UPDATE vellev.purges SET looked_at = NULL";
+    database.run_on(due).await;
+    let left = names(&backups).await;
+    node.purge_due().await.unwrap();
+    assert_eq!(node.ending(), Some(End::Behind), "by the look over alone");
+    assert_eq!(names(&backups).await, left);
+
+    coordinator.renew_era().await.unwrap();
+    database.run_on(due).await;
+    let node = node_over(coordinator, store, backed_up);
+    sound(&[&node]).await;
+    node.purge_due().await.unwrap();
+    let left = names(&backups).await;
+    assert!(purged.iter().all(|key| !left.contains(key)), "{left:?}");
+}
+
+/// A restore to before an earlier renewal is noticed, however many rounds
+/// follow, and so is a second restore after one.
+#[tokio::test]
+async fn a_restore_to_before_a_renewal_is_noticed_each_time() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let store = Store::new();
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator, store.clone(), |_| {});
+    sound(&[&node]).await;
+    pool.close().await;
+    database.back_up().await;
+
+    // Renewed for no reason, and run on.
+    let (coordinator, pool) = database.coordinator().await;
+    coordinator.renew_era().await.unwrap();
+    let node = node_over(coordinator, store.clone(), |_| {});
+    sound(&[&node]).await;
+    pool.close().await;
+
+    for restore in 1..=2 {
+        database.restore().await;
+        let (coordinator, pool) = database.coordinator().await;
+        let node = node_over(coordinator.clone(), store.clone(), |_| {});
+        let restored = coordinator.mark().await.unwrap();
+        for _ in 0..20 {
+            assert_eq!(node.mark_round().await, Marked::Behind, "{restore}");
+        }
+        assert_eq!(coordinator.mark().await.unwrap(), restored, "{restore}");
+        coordinator.renew_era().await.unwrap();
+        sound(&[&node]).await;
+        pool.close().await;
+    }
+}
+
+/// A tenant removed and made again after the point gone back to: the node
+/// that holds the new one is refused, and once renewed the old one is back,
+/// under an identity neither had before.
+#[tokio::test]
+async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let store = Store::new();
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator.clone(), store.clone(), |_| {});
+    sound(&[&node]).await;
+    made(&node, "acme").await;
+    let first = coordinator.committed(&key("acme")).await.unwrap().unwrap();
+    node.shutdown().await;
+    pool.close().await;
+    database.back_up().await;
+
+    let (coordinator, _pool) = database.coordinator().await;
+    let node = node_over(coordinator.clone(), store.clone(), |_| {});
+    sound(&[&node]).await;
+    node.drop_tenant(&id("acme")).await.unwrap();
+    let again = made(&node, "acme").await;
+    again.write(vec![note(2), note(3)]).await.unwrap();
+    let second = coordinator.committed(&key("acme")).await.unwrap().unwrap();
+    sound(&[&node]).await;
+    database.restore().await;
+
+    assert!(again.write(vec![note(4)]).await.is_err());
+    assert_eq!(node.mark_round().await, Marked::Behind);
+    assert_eq!(node.ending(), Some(End::Behind));
+
+    let (coordinator, _pool) = database.coordinator().await;
+    coordinator.renew_era().await.unwrap();
+    let node = node_over(coordinator.clone(), store, |_| {});
+    sound(&[&node]).await;
+    let tenant = node.tenant(&id("acme")).await.unwrap();
+    assert_eq!(tenant.read(count), 1);
+    let now = coordinator.committed(&key("acme")).await.unwrap().unwrap();
+    assert_ne!(now.epoch, first.epoch);
+    assert_ne!(now.epoch, second.epoch);
 }
