@@ -1695,6 +1695,13 @@ impl Tenant {
         Ok(cleaned.unwrap_or(0))
     }
 
+    /// How long ago the tenant was last cleaned up all through, or opened.
+    /// For tests.
+    #[doc(hidden)]
+    pub fn cleaned_ago(&self) -> Duration {
+        self.work.cleaned_at().elapsed()
+    }
+
     /// The generation of the lease this node writes the tenant under.
     pub(crate) fn generation(&self) -> Generation {
         self.work.writer.lease().generation
@@ -2118,7 +2125,10 @@ impl TenantWork {
             let more = cleaned.map_err(|error| self.failed(error))?;
             deleted += more;
             if more < Writer::CLEANED_AT_ONCE {
-                *self.cleaned_at() = Instant::now();
+                // One that stopped with work left is not done with.
+                if !self.writer.clean_unfinished() {
+                    *self.cleaned_at() = Instant::now();
+                }
                 return Ok(deleted);
             }
         }
@@ -2179,6 +2189,35 @@ impl TenantWork {
                 Err(error) => {
                     tracing::warn!(tenant = %self.id, %error, "cleaning up beside a merge failed");
                 }
+            }
+        }
+    }
+
+    /// Clean again, between rounds, after a clean that ran out of time part
+    /// way down a long chain: it goes on from what that one read. It gives
+    /// way to anything else that waits for the building lock, and is left
+    /// while a flush is due, so it holds up neither the tenant's flushes nor
+    /// its merges; and it holds nothing that another tenant waits for.
+    async fn cleaned_again(
+        &self,
+        coordinator: &dyn Coordinator,
+        default_window: Duration,
+        grace: Duration,
+    ) -> Result<()> {
+        if self.writer.merges_spared() || self.flush_due() {
+            return Ok(());
+        }
+        let window = restore_window(coordinator, &self.id, default_window).await?;
+        let grace = window.saturating_add(grace);
+        loop {
+            self.not_lost()?;
+            let cleaned = self.writer.clean_giving_way(grace).await;
+            let deleted = cleaned.map_err(|error| self.failed(error))?;
+            if deleted < Writer::CLEANED_AT_ONCE {
+                if !self.writer.clean_unfinished() {
+                    *self.cleaned_at() = Instant::now();
+                }
+                return Ok(());
             }
         }
     }
@@ -2505,6 +2544,9 @@ pub const RELEASES_AT_ONCE: usize = 4;
 /// and how often a lapsed hold is looked at meanwhile: of none at all, they
 /// would run back to back. One longer than this is followed at once.
 const TIDIED_AT_LEAST_APART: Duration = Duration::from_secs(1);
+/// How long after a clean that ran out of time part way down a long chain it
+/// is tried again, rather than at the next round.
+const CLEAN_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
 /// The least time between sweeps that uses of tenants ask for (see
 /// `Inner::sweep_soon`). Over the budget every use asks for one, and with
@@ -4961,11 +5003,20 @@ impl Inner {
             // A flush told of in a lapse, its round yet to run. A hold back
             // by the next look would otherwise wait for `every`.
             let mut told = false;
+            // When a round was last run: cleans tried again between rounds
+            // do not put the next one off.
+            let mut rounded = Instant::now();
             loop {
+                let mut again = false;
                 let wait = match work.upgrade() {
                     Some(work) if !work.held() => lapsed_every,
                     _ if told => Duration::ZERO,
-                    _ => every,
+                    Some(work) if work.writer.clean_unfinished() => {
+                        let due = every.saturating_sub(rounded.elapsed());
+                        again = CLEAN_AGAIN_AFTER < due;
+                        due.min(CLEAN_AGAIN_AFTER)
+                    }
+                    _ => every.saturating_sub(rounded.elapsed()),
                 };
                 // Told, or only time to look: either way a round is run.
                 told |= tokio::time::timeout(wait, flushed.notified()).await.is_ok();
@@ -4976,6 +5027,13 @@ impl Inner {
                     return;
                 }
                 if !work.held() {
+                    continue;
+                }
+                if again && !told {
+                    let cleaned = work.cleaned_again(coordinator.as_ref(), restore_window, grace);
+                    if let Err(error) = cleaned.await {
+                        tracing::warn!(tenant = %work.id, %error, "cleaning up again failed");
+                    }
                     continue;
                 }
                 told = false;
@@ -4993,6 +5051,7 @@ impl Inner {
                     }
                     Err(error) => tracing::warn!(tenant = %work.id, %error, "compaction failed"),
                 }
+                rounded = Instant::now();
             }
         });
         hold.stops(maintaining.abort_handle());

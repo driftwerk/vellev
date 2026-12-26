@@ -63,6 +63,10 @@ struct Store {
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
     slow: std::sync::Mutex<Option<Duration>>,
+    /// The keys under which reads are slow, and how slow.
+    slow_under: std::sync::Mutex<Option<(&'static str, Duration)>>,
+    /// How long each delete takes, when deletes are to be slow.
+    slow_deleting: std::sync::Mutex<Option<Duration>>,
     /// The prefixes whose cached copies were dropped.
     forgotten: std::sync::Mutex<Vec<String>>,
     /// When each vectors file was asked to be written, right or wrong:
@@ -159,6 +163,12 @@ impl Blobs for Store {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        let under = *self.slow_under.lock().unwrap();
+        if let Some((prefix, delay)) = under {
+            if key.starts_with(prefix) {
+                tokio::time::sleep(delay).await;
+            }
+        }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) || once {
             return Err(StorageError::Blob {
@@ -180,6 +190,10 @@ impl Blobs for Store {
     }
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         self.deletes.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.slow_deleting.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.holding_a_delete.swap(false, Ordering::SeqCst) {
             self.delete_reached.notify_one();
             self.deletes_let_go.notified().await;
@@ -214,6 +228,8 @@ impl Cluster {
                 unreadable: AtomicBool::new(false),
                 failing_once: AtomicBool::new(false),
                 slow: std::sync::Mutex::new(None),
+                slow_under: std::sync::Mutex::new(None),
+                slow_deleting: std::sync::Mutex::new(None),
                 forgotten: std::sync::Mutex::default(),
                 vectors_written: std::sync::Mutex::default(),
                 gate: tokio::sync::Semaphore::new(0),
@@ -13612,4 +13628,110 @@ async fn a_real_backup_taken_while_the_head_is_a_log_does_not_stop_the_plan() {
     assert_eq!(report.stopped["backup_needs"], 0, "{report:?}");
     assert_eq!(report.stopped.values().sum::<u64>(), 0, "{report:?}");
     assert!(report.candidate_links >= 2, "{report:?}");
+}
+
+/// Until `done`, a second of the runtime's clock at a time, at most `within`
+/// seconds of them.
+async fn within_seconds(within: u64, done: impl Fn() -> bool) {
+    for _ in 0..within {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("not done within {within} s");
+}
+
+/// A clean of a long chain that keeps running out of time is tried again
+/// between rounds, and holds up neither its own tenant's flushes nor another
+/// tenant (DW-1171).
+#[tokio::test(start_paused = true)]
+async fn a_clean_that_keeps_timing_out_holds_nothing_up() {
+    let cluster = Cluster::new();
+    // Written by a node since gone, with no flush and so no clean, so that
+    // the node looked at here has read nothing of the chain.
+    let writing = cluster.node();
+    writing.create_tenant(&tenant("acme")).await.unwrap();
+    writing.create_tenant(&tenant("other")).await.unwrap();
+    for name in ["acme", "other"] {
+        let written = writing.tenant(&tenant(name)).await.unwrap();
+        written
+            .write(vec![schema(EmbeddingProvider::None)])
+            .await
+            .unwrap();
+    }
+    let written = writing.tenant(&tenant("acme")).await.unwrap();
+    for n in 0..600 {
+        written.write(vec![note(n, "fox", None)]).await.unwrap();
+    }
+    drop(written);
+    writing.shutdown().await;
+
+    // Rounds an hour apart, so that what is listed between them is a clean
+    // tried again.
+    let node = cluster.node_from(Settings {
+        flush_rows: 1_000,
+        restore_window: Duration::from_secs(24 * 60 * 60),
+        ..cluster.settings()
+    });
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    let other = node.tenant(&tenant("other")).await.unwrap();
+    // Some 600 logs with no checkpoint under them, 16 at once, 19 s each:
+    // many calls of a minute, each getting further.
+    *cluster.store.slow_under.lock().unwrap() = Some(("acme/", Duration::from_secs(19)));
+    let segments = || cluster.store.segments_written.load(Ordering::SeqCst);
+    let listings = || cluster.store.listings.load(Ordering::SeqCst);
+    let many = |from: u64| -> Vec<Mutation> {
+        (from..from + 1_000).map(|n| note(n, "hen", None)).collect()
+    };
+    // The first round, an hour in, with nothing flushed: its clean runs out
+    // of time.
+    let listed = listings();
+    within_seconds(3_700, || listings() > listed).await;
+    let listed = listings();
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+    assert!(listings() >= listed + 3, "the clean was not tried again");
+
+    // Just into a try, which its listing shows: the other tenant's flush,
+    // and its own, come at once.
+    let listed = listings();
+    within_seconds(200, || listings() > listed).await;
+    for tenant in [&other, &acme] {
+        let before = segments();
+        tenant.write(many(10_000)).await.unwrap();
+        within_seconds(5, || segments() > before).await;
+    }
+    node.shutdown().await;
+}
+
+/// DW-1171: a clean cut short while deleting is not taken for a tenant
+/// cleaned up.
+#[tokio::test(start_paused = true)]
+async fn a_clean_cut_short_while_deleting_is_not_counted_done() {
+    let cluster = Cluster::new();
+    // A window, so that the node's own rounds delete none of what this
+    // test is to: `compact` is given none.
+    let node = cluster.node_from(Settings {
+        restore_window: Duration::from_secs(24 * 60 * 60),
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    for n in 0..60 {
+        acme.write(vec![note(n, "fox", None)]).await.unwrap();
+    }
+    acme.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    *cluster.store.slow_deleting.lock().unwrap() = Some(Duration::from_secs(25));
+    let deleted = acme.compact(Duration::ZERO).await.unwrap();
+    assert!(deleted > 0, "nothing was there to delete");
+    assert!(acme.cleaned_ago() >= Duration::from_secs(100));
+
+    *cluster.store.slow_deleting.lock().unwrap() = None;
+    assert!(acme.compact(Duration::ZERO).await.unwrap() > 0);
+    assert!(acme.cleaned_ago() < Duration::from_secs(1));
+    node.shutdown().await;
 }
