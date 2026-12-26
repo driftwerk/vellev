@@ -74,18 +74,18 @@ node with no bound. A text search holds no copy while its text is
 embedded. Before all that, while the open sizes what there is to replay and
 waits its turn, the node opens no new copy of the tenant: one already open
 goes on answering, and a read of a tenant with none waits for the writer,
-for the same 25 s a try. After giving up, new reads of the tenant on the node are held
-off for 15 s more, and take no copy, so that the next try finds it free
-once the reads already running end. A read held off waits 25 s at most
-and then gets `503 unavailable` with `Retry-After: 15`, also where reads
-are held off longer: the Rust client retries it, and a caller with no
-retries gets the error. Tries that keep giving up hold reads off for 60 s
-at most from the first; for the next 30 s a try that finds the copy in use
-looks for it for 200 ms and gives up with what is left of the 30 s as its
-`Retry-After`, and one that comes within 1 s of such a look is refused at
-once, with `Retry-After: 5`, and holds no read off. A read that runs longer
-than the write's tries last still has the write fail, with nothing written,
-until it ends.
+for the same 25 s a try. After giving up, new reads of the tenant on the
+node are held off for 15 s more, and take no copy, so that the next try
+finds it free once the reads already running end. A read held off waits 25
+s at most and then gets `503 unavailable` with `Retry-After: 15`, also
+where reads are held off longer: the Rust client retries it, and a caller
+with no retries gets the error. Tries that keep giving up hold reads off
+for 60 s at most from the first; for the next 30 s a try that finds the
+copy in use looks for it for 200 ms and gives up with what is left of the
+30 s as its `Retry-After`, and one that comes within 1 s of such a look is
+refused at once, with `Retry-After: 5`, and holds no read off. A read that
+runs longer than the write's tries last still has the write fail, with
+nothing written, until it ends.
 
 A node that is killed while it builds those lots leaves what it stored, which
 is deleted only after a later commit. So that a node killed again and again
