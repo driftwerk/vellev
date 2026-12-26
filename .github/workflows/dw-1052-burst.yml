@@ -1,9 +1,9 @@
 # DW-1052 scratch. DO NOT MERGE.
-# Restarts on a backlog main left: main (34b2d945) against #347 at 08d1d140.
-name: DW-1052 restarts at 08d1d140
+# One 243 MiB write waiting: main, #347 at 08d1d140, and 08d1d140 keeping the one log's rows.
+name: DW-1052 the one log read twice
 on:
   push:
-    branches: [dw1052-restart-08d1]
+    branches: [dw1052-doubleread]
 permissions:
   contents: read
   actions: read
@@ -17,6 +17,7 @@ jobs:
         include:
           - {name: main, ref: 34b2d945}
           - {name: product, ref: 08d1d140197aceb03cbacd78b72c3dcee37a1277}
+          - {name: fixed, ref: 65ad7c0078424e1e609f32e0201871596ffa2699}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -35,7 +36,7 @@ jobs:
   long:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 200
     name: ${{ matrix.case }} seed ${{ matrix.seed }}
     strategy:
       fail-fast: false
@@ -45,9 +46,7 @@ jobs:
           # Each job builds its own data set from its seed. To confirm a size:
           # three jobs of one case, seeds 1, 2 and 3, first: "PPPPPPPPPP".
           # main's copies go first. What waits is measured and printed, not named here.
-          - {case: "one write over the cap", seed: 1, published: "", rows: "29646", tail: "", writes: "1", expect: "", senders: "1", first: "MMMPPPW"}
-          - {case: "three tenants", seed: 1, published: "", rows: "", tail: "1", writes: "48", expect: "", senders: "3", first: "MMMPPPPPPPPPPW", queued: "1"}
-          - {case: "large backlog", seed: 1, published: "", rows: "", tail: "", writes: "6", expect: "", senders: "1", first: "MMMPPPW"}
+          - {case: "one write over the cap", seed: 1, published: "", rows: "29646", tail: "", writes: "1", expect: "", senders: "1", first: "MPFPFMFMPMPFPFMFMP"}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -70,7 +69,7 @@ jobs:
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
       - name: One sender
-        timeout-minutes: 90
+        timeout-minutes: 170
         run: |
           BODY_MIB=16 measure/one.sh vellev:main
         env:
@@ -78,6 +77,7 @@ jobs:
           KIND: made
           NODE_GB: "2"
           PRODUCT: vellev:product
+          FIXED: vellev:fixed
           FILL: "16"
           TAIL_BODY_MIB: ${{ matrix.tail }}
           PUBLISH_FLUSH_ROWS: "15000"
@@ -93,7 +93,7 @@ jobs:
           QUEUED: ${{ matrix.queued }}
           CASE: ${{ matrix.case }}
           SENDERS: ${{ matrix.senders }}
-          LIMIT: "5100"
+          LIMIT: "9600"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -104,15 +104,3 @@ jobs:
         with:
           name: stage1-log-${{ strategy.job-index }}-2g-15-made-${{ matrix.seed }}
           path: measure/*.node.log
-  confirm:
-    needs: long
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: stage1-[0-9]*
-          path: got
-      - run: python3 -I measure/confirm.py got | tee -a "$GITHUB_STEP_SUMMARY"

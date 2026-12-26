@@ -479,6 +479,19 @@ def queued(label):
 
 queues = {}
 
+def published(label, rows):
+    """The last sample before the tenant appears in the gauges, and the first
+    with it: anonymous memory, and what the allocator holds resident and in use."""
+    at = next((i for i, r in enumerate(rows) if r[2].get("vellev_tenants_resident_bytes", 0) > 100 << 20), None)
+    unflushed = max((r[2].get("vellev_unflushed_bytes", 0) for r in rows), default=0) >> 20
+    def said(r):
+        allocator = lambda kind: r[2].get(f"vellev_allocator_{kind}_bytes", 0) >> 20
+        return f"at {r[0]}s anon={r[1]} resident={allocator('resident')} allocated={allocator('allocated')}"
+    if at is None or at == 0:
+        print(f"PUBLISH {label}: the tenant never appeared; last {said(rows[-1]) if rows else 'no sample'}; unflushed seen {unflushed}", flush=True)
+        return
+    print(f"PUBLISH {label}: before {said(rows[at - 1])} | at {said(rows[at])} | unflushed seen {unflushed}", flush=True)
+
 def restarts(starts=RESTARTS, label="RESTART", more=False):
     """Each start is a life. Nothing warms a tenant the node writes for, so one
     write of 10 rows opens it; no other load."""
@@ -501,7 +514,10 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
                 # Every tenant is opened at once, by a write to each.
                 answers = {}
                 def ask(name):
-                    answers[name] = call("POST", f"/v1/tenants/{name}/changes", changes(first, 10, small), 60)[0]
+                    asked = time.time() - began
+                    status, said = call("POST", f"/v1/tenants/{name}/changes", changes(first, 10, small), 60)
+                    answers[name] = status
+                    print(f"WRITE {label} {n}: {name} status {status} asked at {asked:.1f}s answered at {time.time() - began:.1f}s {said[:160] if status != 200 else b''!r}", flush=True)
                 asking = [threading.Thread(target=ask, args=(name,)) for name in names if name not in wrote]
                 for one_ in asking:
                     one_.start()
@@ -519,6 +535,7 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         watched.join()
         life = lives[-1]
         peak = max((r[1] for r in life["rows"]), default=0)
+        published(f"{label} {n}", life["rows"])
         most = lambda gauge: max((r[2].get(gauge, 0) for r in life["rows"]), default=0) >> 20
         replayed = f"unflushed {most('vellev_unflushed_bytes')}MiB, flush build {most('vellev_flush_build_bytes')}MiB, tenant {most('vellev_tenants_resident_bytes')}MiB"
         took = "never" if opened is None else f"after {opened:.1f}s"
@@ -535,7 +552,7 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
               f"oom_kill {last['oom_kill']}, as last read{' before it died' if life['died'] else ''}", flush=True)
         # A node still up may still be writing as this is counted.
         print(f"{label} {n}: stored after {said_stored(stored(live=not life['died']))}{'' if life['died'] else ', the node still up'}", flush=True)
-        if label.startswith("P-"):
+        if label.startswith(("P-", "F-")):
             trace(label, life, opened, said_before)
             queued(label)
         # The last is left as it is, so that its rows are counted on the node
@@ -717,7 +734,7 @@ def first_starts(order):
     pass, but whose memory.peak is near the limit, or met it, or was never
     read, is UNSETTLED: the samples can miss a short spike."""
     global next_first
-    assert set(order) <= {"P", "M", "W"}, order
+    assert set(order) <= {"P", "M", "F", "W"}, order
     database, results = os.environ["db"], []
     def sql(said):
         subprocess.run(["docker", "exec", "pg", "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "postgres", "-c", said],
@@ -740,6 +757,9 @@ def first_starts(order):
             acked[name][:] = at_copy[name]
         next_first = at_next
         print(f"COPY {arm}-FIRST-{n}: {said_backlog()}", flush=True)
+        logs = stored()[0].get("log")
+        first_logs = globals().setdefault("LOGS", logs)
+        print(f"DATA {arm}-FIRST-{n}: log files and bytes {logs}{'' if logs == first_logs else ' VOID: not the first copy data'}", flush=True)
         if arm == "W":
             verdict = way_out(f"W-{n}")
             lost = counted() if "running=false" not in state() else -1
@@ -751,12 +771,15 @@ def first_starts(order):
             print(f"COPY W-FIRST-{n}: {verdict} missing={lost}", flush=True)
             results.append((arm, verdict, lost))
             continue
-        os.environ["image"] = os.environ["PRODUCT"] if arm == "P" else IMAGE
+        os.environ["image"] = {"P": os.environ["PRODUCT"], "F": os.environ["FIXED"]}.get(arm, IMAGE)
         remake(int(NODE_GB))
         label = f"{arm}-FIRST-{n}"
         # Left running: its rows are counted on it.
         restarts(1, label)
         first = dict(last)
+        waiting = max((r[2].get("vellev_unflushed_bytes", 0) for r in lives[-1]["rows"]), default=0) >> 20
+        if waiting and abs(waiting - BACKLOG["mib"]) > 4:
+            print(f"DATA {arm}-FIRST-{n}: VOID: {waiting} MiB waiting, not {BACKLOG['mib']}", flush=True)
         # Counted on the node as it is; a dead one is given 8 GiB to count on.
         lost, how = -1, "its own memory"
         if "running=false" not in state():
@@ -781,7 +804,7 @@ def first_starts(order):
         print(f"QUEUED: opens waited their turn in {len(waited)} of {len(fixed)} copies of the fix", flush=True)
         if len(waited) != len(fixed) or not fixed:
             results.append(("P", "FAIL", 0))
-    for arm, name in (("M", "main"), ("P", "the fix"), ("W", "the way out")):
+    for arm, name in (("M", "main"), ("P", "08d1d140"), ("F", "08d1d140 keeping the one log"), ("W", "the way out")):
         mine = [verdict for a, verdict, _ in results if a == arm]
         print(f"FIRST {name}: {mine.count('PASS')} passed, {mine.count('UNSETTLED')} unsettled, "
               f"{mine.count('FAIL')} failed, of {len(mine)} copies", flush=True)
