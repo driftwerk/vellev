@@ -1,0 +1,54 @@
+# Temporary, on a scratch branch only: never to be merged (DW-1052).
+name: DW-1052 scratch, flush before refusing
+
+on:
+  push:
+    branches: [dw1052-348-flush-proof2]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  proof:
+    name: sizes, then everything
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Sizes before and after a flush
+        run: cargo test -p vellev-node --test unflushed --locked scratch_sizes -- --nocapture
+      - name: Format
+        if: always()
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: always()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: All tests
+        if: always()
+        run: cargo test --workspace --locked --no-fail-fast

@@ -1992,3 +1992,43 @@ async fn rows_without_vectors_are_refused_for_good_at_once() {
         "{refused:?}"
     );
 }
+
+/// Scratch only: the sizes just before and just after a flush.
+#[tokio::test]
+async fn scratch_sizes() {
+    for (case, store, vectors) in [
+        ("in memory, vectors", Store::new(), true),
+        ("local files, vectors", Store::on_disk(), true),
+        ("local files, no vectors", Store::on_disk(), false),
+    ] {
+        let node = node_on(store, |_| {});
+        let acme = tenant(&node, "acme").await;
+        for n in 0..15u128 {
+            let batch: Vec<Mutation> = (n * 10..n * 10 + 10)
+                .map(|n| {
+                    let mut row = note(n);
+                    if let Mutation::Upsert { vector, .. } = &mut row {
+                        if !vectors {
+                            *vector = None;
+                        }
+                    }
+                    row
+                })
+                .collect();
+            acme.write(batch).await.unwrap();
+        }
+        for when in ["before", "after"] {
+            let f = acme.read(State::figures);
+            println!(
+                "SIZES {case}, {when}: resident_live {} unflushed_live {} unflushed_vectors {} segments {}",
+                f.resident_live,
+                f.unflushed_live,
+                f.unflushed_vectors,
+                f.clustered + f.plain
+            );
+            if when == "before" {
+                acme.flush().await.unwrap();
+            }
+        }
+    }
+}
