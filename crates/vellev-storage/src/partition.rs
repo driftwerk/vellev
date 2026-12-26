@@ -1874,7 +1874,7 @@ impl BuildingHeld {
             ended: false,
         };
         let flushed = writer
-            .flushing_held(&mut flushing.building, &stopping, Some(adopted))
+            .flushing_held(&mut flushing.building, &|| false, &stopping, Some(adopted))
             .await;
         flushing.ended = true;
         flushed?;
@@ -2776,8 +2776,22 @@ impl Writer {
     /// checkpoint was committed at, or the current one when nothing needed
     /// flushing or a checkpoint made meanwhile left nothing to do.
     pub async fn flush(&self) -> Result<LogPosition> {
+        self.flush_giving_way(&|| false).await
+    }
+
+    /// As [`Self::flush`], giving way to a caller that wants no flush made
+    /// any more, as once its hold on the tenant is lost: refused with
+    /// [`StorageError::Closed`], with nothing committed and its rows left in
+    /// memory and in the log. `given_up` is asked once this flush holds the
+    /// building lock, before it builds, and again once nothing else can
+    /// commit, before its own commit. Nothing stops a build under way, which
+    /// runs to its end and is then thrown away.
+    pub async fn flush_giving_way(
+        &self,
+        given_up: &(dyn Fn() -> bool + Sync),
+    ) -> Result<LogPosition> {
         let mut building = self.building(Holder::Flush).await;
-        self.flushing_held(&mut building, &Stopping::never(), None)
+        self.flushing_held(&mut building, given_up, &Stopping::never(), None)
             .await
     }
 
@@ -2792,7 +2806,7 @@ impl Writer {
             building.built_nothing();
             return Ok(None);
         }
-        self.flushing_held(&mut building, &Stopping::never(), None)
+        self.flushing_held(&mut building, &|| false, &Stopping::never(), None)
             .await
             .map(Some)
     }
@@ -2817,14 +2831,20 @@ impl Writer {
     /// What [`Self::flush`] does once it holds the building lock, as
     /// `building`: which, if there is nothing to flush, built nothing. It
     /// gives up before its commit once `stopping` is stopped, and sets
-    /// `adopted`, if given, as its checkpoint is adopted.
+    /// `adopted`, if given, as its checkpoint is adopted. It gives way to
+    /// `given_up` as [`Self::flush_giving_way`] says.
     async fn flushing_held(
         &self,
         building: &mut Building<'_>,
+        given_up: &(dyn Fn() -> bool + Sync),
         stopping: &Stopping,
         adopted: Option<&AtomicBool>,
     ) -> Result<LogPosition> {
         self.not_lost()?;
+        if given_up() {
+            building.built_nothing();
+            return Err(StorageError::Closed);
+        }
         // Noted under the lock it is taken under, so that no rows are
         // applied between: the rows it takes are exactly those it notes.
         let taken = self.partition.read(|state| {
@@ -2840,6 +2860,9 @@ impl Writer {
         let at = Some(HeldAt::Flush);
         let (snapshot, segment) = self.flushing(snapshot, &mut staged, stopping, at).await?;
         let turn = self.turn().await?;
+        if given_up() {
+            return Err(StorageError::Closed);
+        }
         let position = following(self.partition.read(State::position))?;
         let key = Layout(&self.lease.key).manifest(position, &self.author);
         let manifest = self
@@ -4617,9 +4640,12 @@ impl Writer {
     /// the rows go with the commit, as they always did, and nothing is
     /// lost. If it closed the writer the merge ends here, as a commit
     /// would be refused once it had built the rows again. A stop can't end
-    /// it, being past where a stop ends a merge. Losing the hold aborts it
-    /// with the merge, by the same fence as any flush, and the rows are in
-    /// the log.
+    /// it, being past where a stop ends a merge, nor is it asked whether the
+    /// hold is lost, as the merge it goes before commits all the same. Losing
+    /// the hold aborts it only where it aborts the task that runs the merge,
+    /// one of the tenant's own: a request's merge goes on, this flush with
+    /// it, and commits if the lease is still this writer's. Either way the
+    /// rows are in the log.
     async fn flushed_first(
         &self,
         guard: MutexGuard<'_, ()>,
@@ -4633,7 +4659,7 @@ impl Writer {
             timed: true,
         };
         let flushed = self
-            .flushing_held(&mut building, &Stopping::never(), None)
+            .flushing_held(&mut building, &|| false, &Stopping::never(), None)
             .await;
         (flush_first.tried)(flushed.is_ok());
         match flushed {
