@@ -1653,7 +1653,7 @@ struct Memtable {
     /// looks its row up among them while the state is locked to apply it,
     /// and there may be millions: a scan would cost far more than the
     /// writer's bound in memory allows for (DW-1173).
-    tombstones: BTreeSet<RowKey>,
+    tombstones: Vec<RowKey>, // DO NOT MERGE: scanned again, to see its test fail.
     indexes: Indexes,
     /// About how many bytes `rows` take, with what indexes them.
     bytes: usize,
@@ -3253,7 +3253,9 @@ impl State {
                 Op::Upsert { collection, object } => {
                     let key = (*collection, object.id);
                     self.forget(key);
-                    self.memtable.tombstones.remove(&key);
+                    self.memtable
+                        .tombstones
+                        .retain(|tombstone| *tombstone != key);
                     let row = self.memtable.rows.len();
                     self.live.insert(key, Location::Memtable(row));
                     // A memtable is flushed long before it holds as many
@@ -3304,7 +3306,7 @@ impl State {
                 Op::Delete { collection, id } => {
                     let key = (*collection, *id);
                     if self.forget(key) {
-                        self.memtable.tombstones.insert(key);
+                        self.memtable.tombstones.push(key);
                     }
                 }
             }

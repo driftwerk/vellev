@@ -2075,8 +2075,7 @@ impl Holding {
             None => self.allowed = self.allowed.saturating_add(waited),
             Some(before) => {
                 *before = before.saturating_add(waited);
-                let again = self.since.elapsed().saturating_add(self.in_memory);
-                self.allowed = self.allowed.max(again.min(*before));
+                // DO NOT MERGE: no fresh allowance, to see its test fail.
             }
         }
     }
