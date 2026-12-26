@@ -1761,7 +1761,11 @@ struct Memtable {
     dead_bytes: usize,
     /// What the vectors of the live among `rows` take.
     vectors: usize,
-    tombstones: Vec<RowKey>,
+    /// The rows deleted since the last checkpoint. Keyed, as every upsert
+    /// looks its row up among them while the state is locked to apply it,
+    /// and there may be millions: a scan would cost far more than the
+    /// writer's bound in memory allows for (DW-1173).
+    tombstones: BTreeSet<RowKey>,
     indexes: Indexes,
     /// About how many bytes `rows` take, with what indexes them.
     bytes: usize,
@@ -3437,9 +3441,7 @@ impl State {
                 Op::Upsert { collection, object } => {
                     let key = (*collection, object.id);
                     self.forget(key);
-                    self.memtable
-                        .tombstones
-                        .retain(|tombstone| *tombstone != key);
+                    self.memtable.tombstones.remove(&key);
                     let row = self.memtable.rows.len();
                     self.live.insert(key, Location::Memtable(row));
                     // A memtable is flushed long before it holds as many
@@ -3491,7 +3493,7 @@ impl State {
                 Op::Delete { collection, id } => {
                     let key = (*collection, *id);
                     if self.forget(key) {
-                        self.memtable.tombstones.push(key);
+                        self.memtable.tombstones.insert(key);
                     }
                 }
             }
@@ -4164,7 +4166,7 @@ impl State {
             catalog: self.catalog.clone(),
             rows: Vec::with_capacity(at.len()),
             vectors,
-            tombstones: self.memtable.tombstones.clone(),
+            tombstones: self.memtable.tombstones.iter().copied().collect(),
             at,
             held: self.memtable.rows.len(),
             logs: self.since.len(),
@@ -4732,6 +4734,43 @@ mod tests {
             collection: CollectionId(collection),
             id: oid(id),
         }
+    }
+
+    /// DW-1173: what an upsert costs as it is applied, with the state locked,
+    /// does not grow with the rows deleted since the last checkpoint: after
+    /// a mass delete, a bulk write is as quick as before it. A scan of a
+    /// million delete markers for each upsert takes hundreds of times as
+    /// long, and longer than the writer's bound in memory.
+    #[test]
+    fn an_upsert_does_not_scan_the_rows_deleted_before_it() {
+        /// The quickest of three commits of 500 upserts.
+        fn quickest(built: &mut Built) -> std::time::Duration {
+            (0..3u128)
+                .map(|round| {
+                    let ops = (0..500u128)
+                        .map(|n| upsert(0, round * 500 + n, n as i64))
+                        .collect();
+                    let begun = std::time::Instant::now();
+                    built.commit(ops);
+                    begun.elapsed()
+                })
+                .min()
+                .unwrap()
+        }
+
+        let without = quickest(&mut Built::new(&["notes"]));
+        let mut built = Built::new(&["notes"]);
+        built
+            .state
+            .memtable
+            .tombstones
+            .extend((0..1_000_000u128).map(|n| (CollectionId(0), oid(1_000_000 + n))));
+        let with = quickest(&mut built);
+        // Wide margins, for a busy machine.
+        assert!(
+            with < without * 5 + std::time::Duration::from_millis(250),
+            "{with:?} with a million rows deleted, {without:?} with none"
+        );
     }
 
     /// Rows of two collections with text to search, and of one dropped

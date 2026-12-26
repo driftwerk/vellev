@@ -20,9 +20,9 @@ use vellev_embed::{EmbedError, Embedders};
 use vellev_storage::account::Loads;
 use vellev_storage::blobs::{Blobs, SpillFigures};
 use vellev_storage::coordinator::{
-    Acquired, Clock, Coordinator, CoordinatorError, Generation, Lease, Lineage, LogPosition,
-    ManifestRef, PartitionKey, Point, Restore, RestorePoint, Restored, SystemClock, TenantKey,
-    Versions, MAX_RESTORE_WINDOW,
+    Acquired, Clock, Coordinator, CoordinatorError, Lease, Lineage, LogPosition, ManifestRef,
+    PartitionKey, Point, Restore, RestorePoint, Restored, SystemClock, TenantKey, Versions,
+    MAX_RESTORE_WINDOW,
 };
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION, LEFT_OUT_FORMAT};
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
@@ -1962,9 +1962,9 @@ impl Tenant {
         Ok(cleaned.unwrap_or(0))
     }
 
-    /// The generation of the lease this node writes the tenant under.
-    pub(crate) fn generation(&self) -> Generation {
-        self.work.writer.lease().generation
+    /// The lease this node writes the tenant under.
+    pub(crate) fn lease(&self) -> Lease {
+        self.work.writer.lease().clone()
     }
 
     /// Put the tenant back as it stood at `head`, as `restore` asks, and
@@ -5408,9 +5408,11 @@ impl Inner {
     ///
     /// The hold is given up once the node has shut down, and once its
     /// writer, when it is open, is closed, as by an attempt that failed or
-    /// a caller that stopped waiting part way, or has been publishing a
-    /// commit for longer than its bounds allow: a writer that can write no
-    /// more would otherwise keep the tenant from every other node.
+    /// a caller that stopped waiting part way, or has been held for longer
+    /// than its bounds allow ([`Writer::stalled`]): in publishing a commit,
+    /// or in what it does in memory once one is made, which is allowed far
+    /// less. A writer that can write no more would otherwise keep the
+    /// tenant from every other node.
     fn renewing(&self, lease: Lease, hold: Arc<Hold>, deadline: &Arc<Mutex<Instant>>) {
         let coordinator = self.coordinator.clone();
         let ttl = self.settings.lease;
@@ -5435,9 +5437,23 @@ impl Inner {
                     .writer
                     .get()
                     .and_then(Weak::upgrade)
-                    .is_some_and(|writer| writer.is_closed() || writer.stalled());
-                if unusable {
-                    tracing::warn!(partition = %lease.key, "the writer is closed or stuck; the hold on the tenant is given up");
+                    .map(|writer| (writer.stuck(), writer.is_closed()))
+                    .filter(|(stuck, closed)| stuck.is_some() || *closed);
+                if let Some((stuck, closed)) = unusable {
+                    match stuck {
+                        Some(stuck) => tracing::warn!(
+                            partition = %lease.key,
+                            held = ?stuck.held,
+                            allowed = ?stuck.allowed,
+                            commit_made = stuck.commit_made,
+                            closed,
+                            "the writer is stuck; the hold on the tenant is given up"
+                        ),
+                        None => tracing::warn!(
+                            partition = %lease.key,
+                            "the writer is closed; the hold on the tenant is given up"
+                        ),
+                    }
                     hold.lose(Lost::Lease);
                     return;
                 }

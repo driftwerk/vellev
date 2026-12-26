@@ -248,9 +248,15 @@ impl Node {
         }
     }
 
+    /// All it has logged, or why that could not be read.
+    pub fn logged(&self) -> String {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_else(|error| format!("{}: {error}", self.log.display()))
+    }
+
     /// The end of what it logged.
     pub fn tail(&self) -> String {
-        let logged = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let logged = self.logged();
         let lines: Vec<&str> = logged.lines().collect();
         lines[lines.len().saturating_sub(40)..].join("\n")
     }
