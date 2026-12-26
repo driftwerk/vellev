@@ -108,8 +108,8 @@ async fn an_open_with_much_to_replay_flushes_in_lots_and_commits_once() {
     opened_in_lots(&cluster, 31).await;
 }
 
-#[tokio::test]
-async fn the_logs_a_checkpoint_replays_are_flushed_in_lots_too() {
+/// A backlog of 32 live rows behind a checkpoint that replays 40 logs.
+async fn checkpoint_replaying() -> Cluster {
     let mut cluster = Cluster::new().await;
     let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
     let writer = Arc::new(cluster.writer().await);
@@ -140,7 +140,28 @@ async fn the_logs_a_checkpoint_replays_are_flushed_in_lots_too() {
         writer.commit(vec![delete("notes", n + 10)]).await.unwrap();
     }
     writer.commit(vec![upsert("notes", 11, 211)]).await.unwrap();
+    cluster
+}
+
+#[tokio::test]
+async fn the_logs_a_checkpoint_replays_are_flushed_in_lots_too() {
     // Those rows and the one the checkpoint's segment holds.
+    opened_in_lots(&checkpoint_replaying().await, 32).await;
+}
+
+/// The checkpoint's manifest is not counted against a lot, so one larger than
+/// a whole lot changes nothing of how the logs it replays are applied.
+#[tokio::test]
+async fn a_replay_in_lots_goes_on_past_a_manifest_larger_than_a_lot() {
+    let cluster = checkpoint_replaying().await;
+    let head = cluster.committed().await.manifest.unwrap().0;
+    let manifest = cluster.blobs.get(&head).await.unwrap().len();
+    let lot = whole(&cluster).await.0 / 6;
+    assert!(
+        manifest > lot,
+        "a manifest of {manifest} against a lot of {lot}"
+    );
+
     opened_in_lots(&cluster, 32).await;
 }
 

@@ -1011,6 +1011,8 @@ struct TenantWork {
     woken: Mutex<Option<Instant>>,
     /// How many times one has. For tests.
     wakes: AtomicU64,
+    /// [`WOKEN_EVERY`], but where a test sets it.
+    woken_every: Mutex<Duration>,
     /// The node's counts of flushes failed and writes refused for them.
     flushing: Arc<FlushCounts>,
     /// Whether a flush or merge is due or under way: see [`Node::unsettled`].
@@ -1232,6 +1234,18 @@ impl Hold {
 impl Drop for Tenant {
     fn drop(&mut self) {
         self.work.hold.lose(Lost::Dropped);
+    }
+}
+
+/// Gives a tenant's place among the early flushes to one that waits for it,
+/// as the tenant's flush task ends.
+struct FreesAPlace(Arc<unflushed::Unflushed>);
+
+impl Drop for FreesAPlace {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.place_freed();
+        }
     }
 }
 
@@ -1494,6 +1508,13 @@ impl Tenant {
         self.work.wakes.load(Ordering::Relaxed)
     }
 
+    /// Have refusals for dead rows wake that round only every `every`, so
+    /// that a test does not depend on how fast it runs.
+    #[doc(hidden)]
+    pub fn wake_for_dead_every(&self, every: Duration) {
+        *self.work.woken_every.lock().expect("woken lock") = every;
+    }
+
     /// The tenant's writer. For tests.
     #[doc(hidden)]
     pub fn writer(&self) -> &Arc<Writer> {
@@ -1651,18 +1672,22 @@ impl Tenant {
         self.unflushed.ask_flush(&self.work);
         // A round for the first refusal, and then only so often: many writes
         // refused are not to run rounds back to back.
-        {
+        // How long until a round may be woken again, if this write woke none.
+        let next = {
             let mut woken = self.work.woken.lock().expect("woken lock");
-            if woken.is_none_or(|at| at.elapsed() >= WOKEN_EVERY) {
+            let every = *self.work.woken_every.lock().expect("woken lock");
+            let left = woken.map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
+            if left.is_zero() {
                 *woken = Some(Instant::now());
                 self.work.wakes.fetch_add(1, Ordering::Relaxed);
                 self.work.round_due.notify_one();
             }
-        }
+            left
+        };
         self.unflushed.full_of_dead.fetch_add(1, Ordering::Relaxed);
         NodeError::Full {
             tenant: self.work.id.clone(),
-            wait: Duration::from_secs(1),
+            wait: next.max(Duration::from_secs(1)),
             why: "rows deleted or replaced still take its share of the node until they \
                   are merged away",
         }
@@ -5149,6 +5174,7 @@ impl Inner {
             backoff: Mutex::new((0, None)),
             woken: Mutex::default(),
             wakes: AtomicU64::new(0),
+            woken_every: Mutex::new(WOKEN_EVERY),
             said_unclustered: AtomicBool::new(false),
             spared: Mutex::new(None),
             round_due: flushed.clone(),
@@ -5216,6 +5242,9 @@ impl Inner {
         let work = Arc::downgrade(work);
         let unflushed = self.unflushed.clone();
         let flushing = tokio::spawn(async move {
+            // Dropped after `ends` has lost the hold, so that a place among
+            // the early flushes this task had goes to one that waits.
+            let _frees = FreesAPlace(unflushed.clone());
             let _ends = ends;
             // A flush a write asked for, not yet looked at.
             let mut asked = false;
@@ -5241,6 +5270,9 @@ impl Inner {
                     return;
                 }
                 if !work.held() {
+                    if work.pressed.load(Ordering::SeqCst) {
+                        unflushed.place_freed();
+                    }
                     continue;
                 }
                 // One that failed is tried again on its own, if no write
@@ -5260,8 +5292,12 @@ impl Inner {
                             }
                             if went.is_some() {
                                 flushed.notify_one();
+                            }
+                            if went.is_some() {
                                 // The next tenant due an early flush.
                                 unflushed.relieve();
+                            } else if early {
+                                unflushed.place_freed();
                             }
                         }
                         // Still asked for: tried again as the backoff allows.
@@ -5272,8 +5308,14 @@ impl Inner {
                         }
                     }
                 }
-                if work.read(State::unflushed) == 0 {
-                    work.pressed.store(false, Ordering::SeqCst);
+                let freed = match work.read(State::unflushed) {
+                    0 => work.pressed.swap(false, Ordering::SeqCst),
+                    // Failing as of a flush made elsewhere: no place is held
+                    // for it.
+                    _ => work.pressed.load(Ordering::SeqCst) && work.failing(),
+                };
+                if freed {
+                    unflushed.place_freed();
                 }
             }
         });

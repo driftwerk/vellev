@@ -35,6 +35,8 @@ struct Store {
     failing: Mutex<Vec<&'static str>>,
     holding: AtomicBool,
     held: AtomicUsize,
+    /// Those whose held writes go on though the others wait.
+    released: Mutex<Vec<&'static str>>,
     /// Writes of flushed vectors, begun.
     vectors_put: AtomicUsize,
     /// Writes of the log wait while this is set, and are counted.
@@ -66,6 +68,7 @@ impl Store {
             failing: Mutex::default(),
             holding: AtomicBool::new(false),
             held: AtomicUsize::new(0),
+            released: Mutex::default(),
             vectors_put: AtomicUsize::new(0),
             holding_log: AtomicBool::new(false),
             held_log: AtomicUsize::new(0),
@@ -91,7 +94,14 @@ impl Blobs for Store {
             }
             if self.holding.load(Ordering::SeqCst) {
                 self.held.fetch_add(1, Ordering::SeqCst);
-                while self.holding.load(Ordering::SeqCst) {
+                while self.holding.load(Ordering::SeqCst)
+                    && !self
+                        .released
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|t| key.contains(t))
+                {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }
@@ -1175,6 +1185,61 @@ async fn flushes_asked_for_refused_writes_are_no_more_than_two_at_once() {
     }
 }
 
+/// A tenant with nothing to flush, refused for its dead rows while both
+/// places are taken, does not stand in the way of one behind it.
+#[tokio::test]
+async fn a_tenant_with_nothing_to_flush_does_not_hold_up_one_waiting_behind_it() {
+    let store = Store::on_disk();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+    });
+    let empty = tenant(&node, "empty").await;
+    // Rows of long titles and no vector, which a flush leaves in memory.
+    let long = |n: u128| {
+        let mut row = note(n);
+        if let Mutation::Upsert {
+            properties, vector, ..
+        } = &mut row
+        {
+            properties.insert("title".into(), "x".repeat(2000).into());
+            *vector = None;
+        }
+        row
+    };
+    let rows = brimmed(&empty, 0, long).await;
+    empty.flush().await.unwrap();
+    let gone = (0..rows / 2).map(|n| Mutation::Delete {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(n)),
+        only_if_version: None,
+    });
+    empty.write(gone.collect()).await.unwrap();
+    assert_eq!(empty.partition().figures().unflushed, 0);
+    store.holding.store(true, Ordering::SeqCst);
+    let mut refused = Vec::new();
+    for name in ["first", "second"] {
+        let tenant = tenant(&node, name).await;
+        until_refused(&tenant).await;
+        refused.push(tenant);
+    }
+    until("two flushes never began", || {
+        store.held.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    let dead = empty.write((9000..9030).map(long).collect()).await;
+    assert!(matches!(dead, Err(NodeError::Full { .. })), "{dead:?}");
+    let third = tenant(&node, "third").await;
+    until_refused(&third).await;
+
+    store.released.lock().unwrap().push("first");
+
+    until("the third was never flushed", || {
+        third.read(State::unflushed) == 0
+    })
+    .await;
+    store.holding.store(false, Ordering::SeqCst);
+}
+
 /// However far past its share a tenant is, a write that adds nothing is
 /// taken. One that makes a row smaller adds that row, and is not.
 #[tokio::test]
@@ -1260,11 +1325,13 @@ async fn a_write_waiting_on_a_failing_flush_is_told_what_is_left_of_the_backoff(
 
 /// Writes refused for dead rows wake the round that merges them away once,
 /// and then only so often, also where reclaiming has stopped and begun again
-/// in between.
+/// in between. One that wakes none is told how long until one may be.
 #[tokio::test]
 async fn refusals_for_dead_rows_wake_the_merging_round_only_so_often() {
     let node = node_of_capacity(200 * 1024);
     let acme = tenant(&node, "acme").await;
+    let hour = Duration::from_secs(60 * 60);
+    acme.wake_for_dead_every(hour);
     let rows = filled(&acme).await;
     let gone = |rows: std::ops::Range<u128>| {
         rows.map(|n| Mutation::Delete {
@@ -1274,23 +1341,28 @@ async fn refusals_for_dead_rows_wake_the_merging_round_only_so_often() {
         })
         .collect::<Vec<_>>()
     };
+    let notes = |from: u128, many: u128| (from..from + many).map(note).collect::<Vec<_>>();
 
-    for (deleted, added) in [(0..rows / 2, 40), (rows / 2..rows, 80)] {
-        acme.flush().await.unwrap();
-        // The round that follows the flush, before the rows die.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        acme.write(gone(deleted)).await.unwrap();
-        let from = 10_000 * added;
-        let batch: Vec<Mutation> = (from..from + added).map(note).collect();
-        let refused = acme.write(batch.clone()).await;
-        assert!(
-            matches!(refused, Err(NodeError::Full { .. })),
-            "{refused:?}"
-        );
-        assert_eq!(acme.rounds_woken_for_dead(), 1);
-        assert!(in_the_end(&acme, batch).await);
-        until("never settled", || node.unsettled() == 0).await;
+    acme.flush().await.unwrap();
+    until("never settled", || node.unsettled() == 0).await;
+    acme.write(gone(0..rows / 2)).await.unwrap();
+    let refused = acme.write(notes(10_000, 40)).await;
+    assert!(
+        matches!(refused, Err(NodeError::Full { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(acme.rounds_woken_for_dead(), 1);
+    assert!(in_the_end(&acme, notes(10_000, 40)).await);
+    until("never settled", || node.unsettled() == 0).await;
+
+    acme.flush().await.unwrap();
+    until("never settled", || node.unsettled() == 0).await;
+    acme.write(gone(rows / 2..rows)).await.unwrap();
+    match acme.write(notes(20_000, 80)).await {
+        Err(NodeError::Full { wait, .. }) => assert!(wait > hour / 2, "{wait:?}"),
+        other => panic!("{other:?}"),
     }
+    assert_eq!(acme.rounds_woken_for_dead(), 1);
 }
 
 /// Writing and deleting over and over leaves the live rows few and the dead

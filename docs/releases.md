@@ -95,7 +95,7 @@ changes rows there are, taking no more between them than they did, is taken a
 twelfth past it. A tenant further past than that is refused every write that
 adds anything, one that makes a row smaller among them, as the old row stays
 until a merge leaves it out: delete rows first. Deletes, and writes that change
-nothing, are taken. New counters: `vellev_writes_over_capacity_total`,
+nothing, are not refused for the share. New counters: `vellev_writes_over_capacity_total`,
 `vellev_writes_held_for_own_writes_total`,
 `vellev_writes_held_for_dead_rows_total`,
 `vellev_writes_held_at_memory_line_total` (those of the writes held for memory

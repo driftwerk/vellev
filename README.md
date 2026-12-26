@@ -589,7 +589,7 @@ the copy go first (#366, DW-1214), do not count on the share to keep a node up.
 A tenant more than a twelfth past its share, as one can be on upgrade, is
 refused every write that adds anything, one that makes a row smaller among
 them, as the old row stays until a merge leaves it out: delete rows first.
-Deletes, and writes that change nothing, are taken.
+Deletes, and writes that change nothing, are not refused for the share.
 
 Rows deleted or replaced stay in memory until a merge leaves them out. While
 they take a tenant more than a sixth past its share, its writes are 429 and

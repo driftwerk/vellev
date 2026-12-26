@@ -657,10 +657,14 @@ impl Unflushed {
     /// with no more than [`AT_ONCE`] under way, as [`press`] asks. One not
     /// asked for now is asked for as the write is tried again. One whose
     /// flushes are failing takes no other's place, and is tried again as its
-    /// backoff allows.
+    /// backoff allows. One already asked for, or with nothing to flush, takes
+    /// no place and waits for none.
     pub(crate) fn ask_flush(&self, work: &Arc<TenantWork>) {
+        if work.pressed.load(Ordering::SeqCst) || work.writer.partition().figures().unflushed == 0 {
+            return;
+        }
         let mut held = self.held.lock().expect("unflushed lock");
-        if !work.failing() && !work.pressed.load(Ordering::SeqCst) {
+        if !work.failing() {
             held.asked.retain(|asked| {
                 asked.upgrade().is_some_and(|tenant| {
                     tenant.pressed.load(Ordering::SeqCst) && !tenant.failing() && tenant.held()
@@ -678,6 +682,13 @@ impl Unflushed {
         work.press();
     }
 
+    /// Give a place among the flushes asked for that has come free to one
+    /// waiting for it, and press no other: a tenant whose flush came to
+    /// nothing, pressed for again, would come to nothing again at once.
+    pub(crate) fn place_freed(&self) {
+        self.ask_waiting(&mut self.held.lock().expect("unflushed lock"));
+    }
+
     /// Ask for the flushes of those [`Self::ask_flush`] had to leave waiting,
     /// the longest waiting first, as far as there is room among those asked.
     fn ask_waiting(&self, held: &mut Held) {
@@ -693,7 +704,12 @@ impl Unflushed {
             let Some(waits) = held.wanting.pop_front() else {
                 return;
             };
-            let Some(tenant) = waits.upgrade().filter(|tenant| tenant.held()) else {
+            let asks = |tenant: &Arc<TenantWork>| {
+                tenant.held()
+                    && !tenant.pressed.load(Ordering::SeqCst)
+                    && tenant.writer.partition().figures().unflushed > 0
+            };
+            let Some(tenant) = waits.upgrade().filter(asks) else {
                 continue;
             };
             tenant.press();
