@@ -1785,9 +1785,10 @@ async fn one_tenants_step_does_not_hold_up_anothers() {
             .await
     });
     hooked.breaks.wait_reached().await;
+    let other_id = id("other");
     let other = parted
         .node
-        .restart_shipping(&id("other"), RequestId::generate());
+        .restart_shipping(&other_id, RequestId::generate());
     let other = tokio::time::timeout(Duration::from_secs(30), other)
         .await
         .expect("not held up");
