@@ -515,3 +515,72 @@ async fn the_list_a_node_writes_as_it_stops_is_the_last_written() {
     first.remember_warm().await;
     assert_eq!(shared.listed(), ["acme", "beta"]);
 }
+
+/// A store whose fetches of segment files wait while it is held.
+#[derive(Debug)]
+struct SegmentsHeld {
+    inner: Arc<dyn Blobs>,
+    open: tokio::sync::watch::Sender<bool>,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Blobs for SegmentsHeld {
+    async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<bytes::Bytes> {
+        if key.ends_with(".segment") {
+            let mut open = self.open.subscribe();
+            self.waiting
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = open.wait_for(|open| *open).await;
+        }
+        self.inner.get(key).await
+    }
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> vellev_storage::Result<Vec<vellev_storage::blobs::Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// A tenant listed as a copy, and written for while warming is still opening
+/// that copy, is not loaded twice at once.
+#[tokio::test]
+async fn a_write_while_its_copy_is_warmed_does_not_load_the_tenant_twice() {
+    use std::sync::atomic::Ordering;
+    let shared = Shared::new();
+    let writer = shared.writer();
+    written(&writer, &["acme"]).await;
+    let held_writer = writer.tenant(&tenant("acme")).await.unwrap();
+    held_writer.flush().await.unwrap();
+    let first = shared.node(16);
+    read(&first, &["acme"]).await;
+    first.shutdown().await;
+    writer.shutdown().await;
+    let held = Arc::new(SegmentsHeld {
+        inner: shared.blobs.clone(),
+        open: tokio::sync::watch::channel(false).0,
+        waiting: Default::default(),
+    });
+    let again = shared.node_on(held.clone(), |_| {});
+    again.warming();
+    assert!(
+        soon(|| held.waiting.load(Ordering::SeqCst) == 1).await,
+        "warming fetched no segment"
+    );
+    let node = again.clone();
+    let write = tokio::spawn(async move {
+        let writing = node.tenant(&tenant("acme")).await.unwrap();
+        writing.write(vec![note(2)]).await.unwrap();
+    });
+    let twice = soon(|| held.waiting.load(Ordering::SeqCst) > 1).await;
+    held.open.send_replace(true);
+    write.await.unwrap();
+    assert!(!twice, "the tenant was loaded twice at once");
+}
