@@ -1,4 +1,5 @@
 # DW-1214 scratch. DO NOT MERGE.
+# On this branch: one backlog job only, to try the freeze before the full run.
 # One tenant on a 2 GiB node at the 25% share, killed with rows waiting to be
 # saved and started again: #348 with #366 against #348 alone, 12 starts each in
 # each of two cases, full (the tenant at its share) and backlog (as much waiting
@@ -21,8 +22,8 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        case: [full, backlog]
-        job: [1, 2, 3, 4]
+        case: [backlog]
+        job: [1]
     name: Restart, ${{ matrix.case }}, job ${{ matrix.job }}
     steps:
       - name: Room for the images and the node
