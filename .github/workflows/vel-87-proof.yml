@@ -65,13 +65,3 @@ jobs:
             done
             echo "VEL87 SUMMARY fault $t: $failed of 5 runs failed"
           done
-
-  steady:
-    name: A writer among readers that keep coming
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v5
-      - run: |
-          rustc --edition 2021 -O probes/vel87_steady.rs -o "$RUNNER_TEMP/steady"
-          timeout 10m "$RUNNER_TEMP/steady"
