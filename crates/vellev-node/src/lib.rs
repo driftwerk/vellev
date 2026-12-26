@@ -3732,7 +3732,16 @@ impl Node {
         let existed = self.0.coordinator.remove(&key(tenant)).await?;
         self.0.keys.forget(tenant);
         self.0.opened().followers.remove(tenant);
-        let opening = self.0.opened().tenants.remove(tenant);
+        let opening = {
+            let mut open = self.0.opened();
+            let removed = open.tenants.remove(tenant);
+            // A retry on it that opens later is not left unlisted, should
+            // the tenant be made again meanwhile.
+            if let Some(removed) = &removed {
+                removed.unlisted.store(true, Ordering::Relaxed);
+            }
+            removed
+        };
         if let Some(opened) = opening.as_ref().and_then(|opening| opening.get()) {
             opened.work.hold.lose(Lost::Dropped);
         }
@@ -4700,51 +4709,70 @@ impl Inner {
         self.opening(tenant, false).await
     }
 
-    /// List the `writer` that `opening` has, if a failed try left the entry
-    /// off the node's list, and return the writer the node has for the
-    /// tenant: of two, the one with the newer lease, as the older can commit
-    /// nothing more.
+    /// List the `writer` that `opening` has, if the node stopped listing
+    /// the entry while it was opening, and return the writer the node has
+    /// for the tenant: of two, the one with the newer lease, as the older
+    /// can commit nothing more. It is listed only if the coordinator renews
+    /// its lease: a newer lease may have been taken and given up since,
+    /// leaving nothing listed to show it.
     async fn list_writer(
         &self,
         tenant: &TenantId,
         opening: &Opening,
         writer: Arc<Tenant>,
     ) -> Result<Arc<Tenant>> {
-        let refused = {
+        // Under the node's lock, as the flag is only ever changed.
+        let listed_still = {
+            let _open = self.opened();
+            !opening.unlisted.load(Ordering::Relaxed)
+        };
+        if listed_still {
+            return Ok(writer);
+        }
+        let lease = writer.work.writer.lease().clone();
+        let ttl = self.settings.lease;
+        let renewing = self.coordinator.renew(&lease, ttl);
+        let renewed = !writer.work.hold.is_lost()
+            && matches!(tokio::time::timeout(ttl / 3, renewing).await, Ok(Ok(_)));
+        let (refused, give_up) = {
             let mut open = self.opened();
-            if !opening.unlisted.load(Ordering::Relaxed) || !writer.held() {
+            // Listed meanwhile by another caller of this opening.
+            if !opening.unlisted.load(Ordering::Relaxed) {
                 return Ok(writer);
             }
-            match open.may_write(tenant) {
-                Err(refused) => refused,
-                Ok(()) => {
-                    let other = open.tenants.get(tenant);
-                    if let Some(theirs) = other.and_then(|other| other.get()) {
-                        if theirs.generation() >= writer.generation() {
-                            let theirs = theirs.clone();
-                            if !Arc::ptr_eq(&theirs, &writer) {
-                                writer.work.hold.lose(Lost::Lease);
-                            }
-                            return Ok(theirs);
-                        }
-                        theirs.work.hold.lose(Lost::Lease);
+            // Another caller of this opening may have given it up already.
+            let lost = writer.work.hold.is_lost();
+            let theirs = open.tenants.get(tenant).and_then(|other| other.get());
+            let theirs = theirs.filter(|theirs| theirs.held()).cloned();
+            let refused = match (open.may_write(tenant), theirs) {
+                (Err(refused), _) => refused,
+                (Ok(()), Some(theirs)) if theirs.generation() >= writer.generation() => {
+                    if !Arc::ptr_eq(&theirs, &writer) {
+                        writer.work.hold.lose(Lost::LetGo);
                     }
+                    return Ok(theirs);
+                }
+                (Ok(()), _) if lost || !renewed => NodeError::Lost(tenant.clone()),
+                (Ok(()), _) => {
                     opening.unlisted.store(false, Ordering::Relaxed);
                     let replaced = open.tenants.insert(tenant.clone(), opening.clone());
-                    // Still trying, it may yet open a writer of its own.
                     if let Some(replaced) = replaced {
+                        // Still trying, it may yet open a writer of its own.
                         replaced.unlisted.store(true, Ordering::Relaxed);
+                        if let Some(older) = replaced.get() {
+                            older.work.hold.lose(Lost::LetGo);
+                        }
                     }
                     return Ok(writer);
                 }
-            }
+            };
+            writer.work.hold.lose(Lost::LetGo);
+            (refused, !lost)
         };
-        // Shutting down, or being put back from another store: nothing else
-        // knows of this writer, so its lease is given up here.
-        writer.work.hold.lose(Lost::LetGo);
-        let lease = writer.work.writer.lease();
-        self.release(lease, !writer.work.hold.lease_was_lost())
-            .await;
+        // Nothing else knows of this writer, so its lease is given up here.
+        if give_up {
+            self.release(&lease, renewed).await;
+        }
         Err(refused)
     }
 

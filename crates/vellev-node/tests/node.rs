@@ -13713,28 +13713,27 @@ async fn a_retry_ending_after_a_newer_open_leaves_the_newer_writer_listed() {
     assert!(Arc::ptr_eq(&newer, &again));
 }
 
-/// DW-1058. A retry that ends while a newer open is still under way is
-/// listed until that one ends, and then the newer writer is.
+/// DW-1058. A retry that ends before a newer open has taken its lease is
+/// listed, and the newer open takes that writer rather than make another.
 #[tokio::test(start_paused = true)]
-async fn a_retry_ending_during_a_newer_open_gives_way_to_the_newer_writer() {
+async fn a_newer_open_takes_the_writer_of_a_retry_that_ended_first() {
     let cluster = Cluster::new();
     written_and_given_up(&cluster).await;
     let node = cluster.node();
     let callers = a_retry_under_way(&cluster, &node).await;
-    // Slow as the retry is, so it takes its lease after and ends after.
+    // Held before it takes its lease, until the retry has ended.
+    node.hold_openings(OpeningHeld::Waiting);
     let newer = asking(&node);
     let retried = the_one_opened(callers).await;
     assert!(!newer.is_finished());
     assert!(node.writes_for(&tenant("acme")), "the writer is not listed");
+    node.hold_openings(OpeningHeld::Not);
     let newer = newer.await.unwrap().unwrap();
     *cluster.store.slow.lock().unwrap() = None;
+    assert!(Arc::ptr_eq(&retried, &newer), "a second writer was opened");
     let listed = node.tenant(&tenant("acme")).await.unwrap();
-    assert!(
-        Arc::ptr_eq(&newer, &listed),
-        "the newer writer is not listed"
-    );
-    newer.write(vec![note(2, "hare", None)]).await.unwrap();
-    assert!(retried.write(vec![note(3, "stoat", None)]).await.is_err());
+    assert!(Arc::ptr_eq(&retried, &listed), "the writer is not listed");
+    assert_eq!(node.opens().writers, 1);
 }
 
 /// DW-1058. Once a second writer opens, even on the same node, a write
@@ -13759,4 +13758,56 @@ async fn a_writer_is_refused_once_a_second_opens_on_its_node_and_loses_nothing_c
     second.shutdown().await;
     let after = cluster.node().tenant(&tenant("acme")).await.unwrap();
     assert_eq!(after.read(count), 3);
+}
+
+/// DW-1058. A retry whose lease another has taken and given up meanwhile is
+/// not listed, though nothing else is.
+#[tokio::test(start_paused = true)]
+async fn a_retry_fenced_while_it_opened_is_not_listed() {
+    let cluster = Cluster::new();
+    written_and_given_up(&cluster).await;
+    let settings = cluster.settings();
+    let node = cluster.node_from(settings.clone());
+    let callers = a_retry_under_way(&cluster, &node).await;
+    *cluster.store.slow.lock().unwrap() = None;
+    // Under the same node's name, so that it takes the lease over.
+    let other = cluster.node_from(settings);
+    let newer = other.tenant(&tenant("acme")).await.unwrap();
+    newer.write(vec![note(2, "hare", None)]).await.unwrap();
+    other.shutdown().await;
+    for caller in callers {
+        assert!(caller.await.unwrap().is_err());
+    }
+    assert!(
+        !node.writes_for(&tenant("acme")),
+        "a stale writer is listed"
+    );
+    let again = node.tenant(&tenant("acme")).await.unwrap();
+    assert_eq!(again.read(count), 2);
+}
+
+/// DW-1058. Every caller of a retry that a newer open has overtaken is given
+/// the newer writer, however many shared the entry.
+#[tokio::test(start_paused = true)]
+async fn every_caller_of_an_overtaken_retry_is_given_the_newer_writer() {
+    let cluster = Cluster::new();
+    written_and_given_up(&cluster).await;
+    let node = cluster.node();
+    node.hold_openings(OpeningHeld::Waiting);
+    let callers = [asking(&node), asking(&node), asking(&node)];
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cluster.store.failing_once.store(true, Ordering::SeqCst);
+    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
+    node.hold_openings(OpeningHeld::Not);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    *cluster.store.slow.lock().unwrap() = None;
+    let newer = node.tenant(&tenant("acme")).await.unwrap();
+    let mut failed = 0;
+    for caller in callers {
+        match caller.await.unwrap() {
+            Ok(writer) => assert!(Arc::ptr_eq(&newer, &writer), "given an older writer"),
+            Err(_) => failed += 1,
+        }
+    }
+    assert_eq!(failed, 1);
 }
