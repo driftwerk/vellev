@@ -306,7 +306,8 @@ impl From<NodeError> for ApiError {
             }
             NodeError::Limited { wait, .. }
             | NodeError::Backlogged { wait, .. }
-            | NodeError::Full { wait, .. } => Self {
+            | NodeError::Full { wait, .. }
+            | NodeError::OwnWrites { wait, .. } => Self {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },

@@ -1470,6 +1470,11 @@ impl Collector for Counted {
                 flushing.over_capacity,
             ),
             (
+                "writes_held_for_own_writes",
+                "Writes refused for now as they would fit their tenant's share of the node but for its writes still being made",
+                flushing.own_writes,
+            ),
+            (
                 "writes_held_for_dead_rows",
                 "Writes refused for now while rows deleted or replaced take their tenant past its share of the node",
                 flushing.full_of_dead,

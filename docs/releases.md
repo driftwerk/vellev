@@ -86,6 +86,7 @@ when the node is upgraded is refused writes that add to it from then on**:
 delete rows, raise the share, or give the node more memory. A write that only
 changes rows there are, taking no more between them than they did, is taken a
 twelfth past it. New counters: `vellev_writes_over_capacity_total`,
+`vellev_writes_held_for_own_writes_total`,
 `vellev_writes_held_for_dead_rows_total` and
 `vellev_writes_never_fitting_total`.
 

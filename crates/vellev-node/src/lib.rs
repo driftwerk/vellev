@@ -760,6 +760,13 @@ pub enum NodeError {
          try again in {wait:?}"
     )]
     Full { tenant: TenantId, wait: Duration },
+    /// There is no room for this write in the tenant's share beside its
+    /// writes still being made: the node itself is not short.
+    #[error(
+        "tenant {tenant}: its writes still being made take the rest of its share of the \
+         node; try again in {wait:?}"
+    )]
+    OwnWrites { tenant: TenantId, wait: Duration },
     /// This tenant alone would not fit: sending the write again changes
     /// nothing until rows are deleted or the node has more memory.
     #[error(
@@ -3295,6 +3302,9 @@ pub struct Flushing {
     /// Writes refused for good, [`NodeError::OverCapacity`], as their
     /// tenant's data would not fit its share of the node.
     pub over_capacity: u64,
+    /// Writes refused for now, [`NodeError::OwnWrites`], as they would fit
+    /// their tenant's share but for its writes still being made.
+    pub own_writes: u64,
     /// Writes refused for now, to be tried again, while dead rows take their
     /// tenant past its share of the node.
     pub full_of_dead: u64,
@@ -3816,6 +3826,7 @@ impl Node {
             full: self.0.unflushed.refused.load(Ordering::Relaxed),
             full_at_line: self.0.unflushed.refused_at_line.load(Ordering::Relaxed),
             over_capacity: self.0.unflushed.over_capacity.load(Ordering::Relaxed),
+            own_writes: self.0.unflushed.own_writes.load(Ordering::Relaxed),
             full_of_dead: self.0.unflushed.full_of_dead.load(Ordering::Relaxed),
             never_fit: self.0.unflushed.never_fit.load(Ordering::Relaxed),
             unflushed_rows: rows,

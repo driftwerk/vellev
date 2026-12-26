@@ -1342,7 +1342,9 @@ async fn in_the_end(tenant: &Tenant, batch: Vec<Mutation>) -> bool {
     for _ in 0..2000 {
         match tenant.write(batch.clone()).await {
             Ok(_) => return true,
-            Err(NodeError::Full { .. }) => tokio::time::sleep(Duration::from_millis(10)).await,
+            Err(NodeError::Full { .. } | NodeError::OwnWrites { .. }) => {
+                tokio::time::sleep(Duration::from_millis(10)).await
+            }
             Err(NodeError::OverCapacity { .. }) => return false,
             Err(other) => panic!("{other}"),
         }
@@ -1410,7 +1412,7 @@ async fn a_write_sent_again_while_it_commits_is_not_refused_for_good() {
     let again = tokio::time::timeout(Duration::from_secs(5), acme.write(batch.clone())).await;
 
     assert!(
-        matches!(again, Ok(Err(NodeError::Full { .. }))),
+        matches!(again, Ok(Err(NodeError::OwnWrites { .. }))),
         "{again:?}"
     );
     store.holding_log.store(false, Ordering::SeqCst);
@@ -1447,6 +1449,11 @@ async fn a_write_still_committing_counts_against_the_capacity() {
     };
     assert!(!refused.to_string().contains("no memory"), "{refused}");
     assert_eq!(node.flushing().full, 0);
+    assert!(
+        matches!(refused, NodeError::OwnWrites { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(node.flushing().own_writes, 1);
     store.holding_log.store(false, Ordering::SeqCst);
     first.await.unwrap();
 }

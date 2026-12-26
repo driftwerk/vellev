@@ -330,6 +330,11 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
         "{text}"
     );
     assert_eq!(
+        value("vellev_writes_held_for_own_writes_total"),
+        Some(0.0),
+        "{text}"
+    );
+    assert_eq!(
         value("vellev_writes_held_for_dead_rows_total"),
         Some(0.0),
         "{text}"

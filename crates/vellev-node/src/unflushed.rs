@@ -104,6 +104,9 @@ pub(crate) struct Unflushed {
     /// Writes refused for good as their tenant's data would not fit its
     /// share of the node.
     pub(crate) over_capacity: AtomicU64,
+    /// Writes refused for now that would fit their tenant's share but for its
+    /// writes still being made.
+    pub(crate) own_writes: AtomicU64,
     /// Writes refused for now while dead rows take a tenant past its share.
     pub(crate) full_of_dead: AtomicU64,
     /// Writes refused for good for dead rows no merge will give back.
@@ -351,6 +354,7 @@ impl Unflushed {
             held: Mutex::default(),
             refused: AtomicU64::new(0),
             over_capacity: AtomicU64::new(0),
+            own_writes: AtomicU64::new(0),
             full_of_dead: AtomicU64::new(0),
             never_fit: AtomicU64::new(0),
             said_never_fit: Mutex::default(),
@@ -693,7 +697,11 @@ impl Unflushed {
                 }));
             }
             if after > allowed {
-                return Err(Refusal::Refused(self.full(work)));
+                self.own_writes.fetch_add(1, Ordering::Relaxed);
+                return Err(Refusal::Refused(NodeError::OwnWrites {
+                    tenant: work.id.clone(),
+                    wait: Duration::from_secs(1),
+                }));
             }
         }
         let by_itself = figures.resident.saturating_add(bytes);
