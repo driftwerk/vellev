@@ -4,6 +4,7 @@ a write, or a read and then a write.
 restart.py measure SIZE_MIB COPY NAME=SHA...   (images tagged vellev:NAME)
 restart.py small TAIL_ROWS COPY NAME=SHA...    (time of the first write)
 restart.py prove NAME=SHA...                   (does the row check catch a loss?)
+restart.py firstread SIZE_MIB COPY NAME=SHA... (a read is the only request)
 
 The state is made once per job, on 4 GiB, by the image named first: published
 rows, then SIZE_MIB of writes that stay unflushed as no segment can be stored.
@@ -350,6 +351,49 @@ def measure():
     print("\n".join(results), flush=True)
 
 
+def first_read():
+    """A read opens the tenant on a restarted 2 GiB node: does the node live, how
+    near its limit does it come, and how long until the read is answered. No
+    write is sent, so no writer is opened and the read's copy is all there is."""
+    acknowledged, reached = fill(PUBLISHED_WRITES, ROWS_A_WRITE, TAIL_WRITES[SIZE])
+    assert reached >= SIZE * 9 // 10, f"STATE NOT MADE: {reached} of {SIZE} MiB unflushed"
+    print(f"STATE OK: size asked {SIZE} MiB, reached {reached} MiB, copy {COPY}, {acknowledged} rows acknowledged", flush=True)
+    results = []
+    for name, sha in SHAS.items():
+        restore()
+        create("vellev:" + name, 2, "base")
+        sampler = start()
+        came = ready()
+        asked, status, tries = time.time(), None, []
+        while came and time.time() - asked < 240 and running():
+            status, took, said = timed(read)
+            tries.append(f"{status}/{took}s")
+            if status == 200:
+                break
+            print(f"  read {status} {said[:200]}", flush=True)
+            time.sleep(5)
+        answered = round(time.time() - asked, 1) if status == 200 else None
+        until = time.time() + 15
+        while time.time() < until and running():
+            time.sleep(1)
+        died, oom = not running(), killed_for_memory()
+        copies = None if died else int(gauge("vellev_tenant_opens_total", 'kind="copy"'))
+        opens = None if died else int(gauge("vellev_tenant_opens_total"))
+        peak = sampler.stop()
+        assert sampler.read, f"no memory was sampled from {sampler.path}"
+        # After the peak is read, so that counting is not in it.
+        found = None if died or status != 200 else rows()
+        if not died:
+            sh("docker", "kill", "node")
+        line = (f"RESULT size_asked={SIZE} size_reached={reached} copy={COPY} image={name} commit={sha} arm=read "
+                f"{'KILLED' if died else 'survived'} oom_killed={oom} ready={came} answered_after={answered}s "
+                f"read_tries={','.join(tries) or '-'} peak_anon={peak}MiB spare={2048 - peak}MiB "
+                f"copy_opens={copies} all_opens={opens} {judge(acknowledged, found)}")
+        print(line, flush=True)
+        results.append(line)
+    print("\n".join(results), flush=True)
+
+
 def small():
     """A small backlog: how long the write that opens the writer takes."""
     acknowledged, reached = fill(PUBLISHED_WRITES, ROWS_A_WRITE, 1, tail_rows=SIZE)
@@ -398,4 +442,4 @@ def prove():
     sys.exit(0 if caught else 1)
 
 
-{"prove": prove, "measure": measure, "small": small}[MODE]()
+{"prove": prove, "measure": measure, "small": small, "firstread": first_read}[MODE]()
