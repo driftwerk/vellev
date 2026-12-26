@@ -653,10 +653,13 @@ keep node clocks on NTP, and watch for clock steps on database failover.
 The run shows `stalled` with a reason that begins `T8:` (the backup store is
 ahead) or `fork:` (writes passed the old links before a shipper looked).
 
-It begins `break:` where an earlier step's break is past where a run was
-begun, or begun again after a restore of lost primary files: the database was
-restored once more. Nothing is shipped from there. **Skip step 1** and go to
-step 2, which starts shipping past the break.
+It begins `break:` where a run came to a position an earlier step left
+uncovered: the database was restored once more. Nothing is shipped from there.
+**Try step 1 for it too:** what was shipped past that break may still be there
+to take back. Go on to step 2 once it has succeeded, or if it is refused with
+`the latest is not covered yet`, there being nothing to take back. Refused any
+other way, do not go on: step 2 would leave what was shipped past the break
+unrestorable for good.
 
 It can also read `the commit at position N names no head of it made on the
 commit before`: a shipper caught by the database restore noted as shipped a
@@ -667,6 +670,13 @@ refuses this one: see "If the step is refused".
 says where the histories parted is forgotten as the window passes. And
 while a run is stalled its files and commit rows are kept, so storage
 grows.
+
+**For `break:` the window is a hard limit.** Commit rows older than it are
+forgotten below what the run keeps: for a run that has shipped nothing, every
+row below its base; for one that has shipped, every row up to the last one it
+shipped. Step 2 tells where the histories parted from those rows. Once they
+are gone it is refused for good where the run has shipped nothing, and
+otherwise goes by what was shipped alone (see "If the step is refused").
 
 1. **First, take back what you want of the history the database lost.**
    `vellev backup restore --shipped-latest`, while the run is still stalled,

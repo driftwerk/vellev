@@ -416,8 +416,10 @@ written again.
 A shipping run started again after the coordinator's database was restored
 puts `breaks/{base:020}` in its timeline, beside `links/`: the JSON
 `{"after": n, "before": base}`, put once and never changed. Positions
-between the two are refused by every restore from what was shipped. No link
-is changed and no version moves. **A release before this one does not read
+between the two are refused by every restore from what was shipped. An empty
+`broken` is put beside them before the first, so that a shipper reads them only
+where there are some: it ships no commit inside one. No link is changed and no
+version moves. **A release before this one does not read
 breaks** and restores the old links inside one as if they were the tenant's
 history: during a rollback, ask for no restore from what was shipped of a
 tenant that has one. The step itself commits a restore, so collections'

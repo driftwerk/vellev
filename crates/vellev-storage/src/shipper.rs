@@ -64,7 +64,7 @@ use futures::StreamExt;
 use sha2::{Digest, Sha256};
 
 use crate::blobs::{Blobs, Created, Layout};
-use crate::breaks;
+use crate::breaks::{self, Break};
 use crate::coordinator::{
     ClusterId, Coordinator, CoordinatorError, Incarnation, Lineage, LogPosition, PartitionKey,
     RestorePoint, ShipBase,
@@ -135,12 +135,11 @@ pub enum Stall {
     /// is past the position committed: a verdict of the node's own
     /// ([`Self::is_local`]).
     NotListed { why: String },
-    /// The run's base, at `position`, is inside a break: a position the
+    /// The commit at `position` is inside a break: a position the
     /// database's history and what was shipped are not one at (DW-1139),
-    /// so no restore answers for what would be shipped from there. A run
-    /// begun, or based again at a restore's checkpoint, after the database
-    /// was restored once more. Starting shipping again bases it past.
-    BaseInBreak {
+    /// so no restore would answer for its link. A run of a database
+    /// restored once more. Starting shipping again takes it past.
+    InBreak {
         position: LogPosition,
         after: LogPosition,
         before: LogPosition,
@@ -160,7 +159,7 @@ pub const STALL_REASONS: [&str; 12] = [
     "newer_version",
     "store_ahead",
     "not_listed",
-    "base_in_break",
+    "in_break",
 ];
 
 static STALLS: [std::sync::atomic::AtomicU64; STALL_REASONS.len()] =
@@ -187,7 +186,7 @@ impl Stall {
             Stall::NewerVersion { .. } => 8,
             Stall::StoreAhead { .. } => 9,
             Stall::NotListed { .. } => 10,
-            Stall::BaseInBreak { .. } => 11,
+            Stall::InBreak { .. } => 11,
         }]
     }
 
@@ -214,6 +213,12 @@ impl Stall {
     }
 }
 
+/// A run as [`Shipper::ship_batch`] checked it on its first batch.
+struct RunChecked {
+    run: (Incarnation, LogPosition),
+    breaks: Arc<[Break]>,
+}
+
 /// What a checkpoint's row comes to as a base.
 enum Checked {
     /// Its file is not in the primary store.
@@ -228,8 +233,8 @@ enum Checked {
 const FORK: &str = "fork: the link at position ";
 const STORE_AHEAD: &str = "T8: ";
 
-/// How [`Stall::BaseInBreak`] begins, as the coordinator holds it.
-const IN_BREAK: &str = "break: the run's base at position ";
+/// How [`Stall::InBreak`] begins, as the coordinator holds it.
+const IN_BREAK: &str = "break: ";
 
 /// Where a run's history parted from the database's: see
 /// [`Shipper::parting`].
@@ -264,14 +269,14 @@ impl fmt::Display for Stall {
                 position.0
             ),
             Stall::PrimaryMissing { key } => write!(f, "{key}{PRIMARY_MISSING}"),
-            Stall::BaseInBreak {
+            Stall::InBreak {
                 position,
                 after,
                 before,
             } => write!(
                 f,
-                "{IN_BREAK}{} is between positions {} and {}, where the database's history \
-                 and what was shipped are not one: start shipping again",
+                "{IN_BREAK}the commit at position {} is between positions {} and {}, where the \
+                 database's history and what was shipped are not one: start shipping again",
                 position.0, after.0, before.0
             ),
             Stall::Corrupt { key, why } => write!(f, "{key} is corrupt: {why}"),
@@ -397,8 +402,10 @@ pub struct Shipper {
     lineage: Lineage,
     cluster: ClusterId,
     /// The run whose backup store this shipper has found nothing past the
-    /// committed position in, by its incarnation and base.
-    checked: Arc<Mutex<Option<(Incarnation, LogPosition)>>>,
+    /// committed position in, by its incarnation and base, and the breaks
+    /// its timeline had then. A step that puts a break bases the run anew,
+    /// which is checked anew.
+    checked: Arc<Mutex<Option<RunChecked>>>,
     /// The checkpoint files this shipper has copied, by where they are in
     /// the backup store, with the size and sum they were copied with: a
     /// checkpoint lists every segment there is, and a file is immutable
@@ -839,36 +846,6 @@ impl Shipper {
         }
     }
 
-    /// Stall the run of `incarnation`, if it has shipped nothing and is
-    /// based inside a break: it would read as sound, every restore of what
-    /// it shipped below the break's end refused. Asked before a run's first
-    /// batch, however it came to be based there, a node stopped since
-    /// among the ways. Returns the stall, if the run was stalled so.
-    pub async fn stall_in_break(&self, incarnation: Incarnation) -> Result<Option<Stall>> {
-        let shipping = self.coordinator.shipping(&self.key).await?;
-        if shipping.incarnation != incarnation
-            || shipping.stalled.is_some()
-            || shipping.shipped.is_some()
-        {
-            return Ok(None);
-        }
-        let Some(base) = shipping.base else {
-            return Ok(None);
-        };
-        let breaks = breaks::read(&self.backup, &self.timeline(incarnation)).await?;
-        let Some(found) = breaks.iter().find(|found| found.has(base.position)) else {
-            return Ok(None);
-        };
-        let stall = Stall::BaseInBreak {
-            position: base.position,
-            after: found.after,
-            before: found.before,
-        };
-        self.stall(incarnation, &base, None, None, stall.clone())
-            .await?;
-        Ok(Some(stall))
-    }
-
     /// The newest position a link of `incarnation`'s timeline is of.
     pub async fn newest_linked(&self, incarnation: Incarnation) -> Result<Option<LogPosition>> {
         let links = positions(&self.backup, &self.timeline(incarnation)).await?;
@@ -1043,15 +1020,31 @@ impl Shipper {
         // Once a run, on its first batch here: on a run's start, a re-base
         // or a handover to this shipper (bootstrap note C).
         let run = (incarnation, base.position);
-        if *self.checked.lock().expect("never poisoned") != Some(run) {
-            match self.past_committed(&timeline).await? {
-                Past::Nothing => *self.checked.lock().expect("never poisoned") = Some(run),
+        let checked = self
+            .checked
+            .lock()
+            .expect("never poisoned")
+            .as_ref()
+            .filter(|checked| checked.run == run)
+            .map(|checked| checked.breaks.clone());
+        let breaks = match checked {
+            Some(breaks) => breaks,
+            None => match self.past_committed(&timeline).await? {
+                Past::Nothing => {
+                    let breaks: Arc<[Break]> =
+                        breaks::marked(&self.backup, &timeline).await?.into();
+                    *self.checked.lock().expect("never poisoned") = Some(RunChecked {
+                        run,
+                        breaks: breaks.clone(),
+                    });
+                    breaks
+                }
                 Past::OtherIncarnation => return Ok(Batch::Idle(Idle::OtherIncarnation)),
                 Past::Stall(stall) => {
                     return self.stall(incarnation, &base, seen, None, stall).await
                 }
-            }
-        }
+            },
+        };
         // A cap left behind what was shipped, by a batch that noted and
         // then failed before raising it, is raised first.
         if let Some(shipped) = shipping
@@ -1080,6 +1073,16 @@ impl Shipper {
             .await?;
         let mut through = None;
         for row in &rows {
+            // Its link would read as shipped, and every restore of it be
+            // refused.
+            if let Some(found) = breaks.iter().find(|found| found.has(row.position)) {
+                let stall = Stall::InBreak {
+                    position: row.position,
+                    after: found.after,
+                    before: found.before,
+                };
+                return self.stall(incarnation, &base, seen, through, stall).await;
+            }
             let made = match self.ship(&timeline, &base, last.as_ref(), row).await {
                 Ok(made) => made,
                 Err(error) => {

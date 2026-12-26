@@ -570,8 +570,7 @@ impl Inner {
                 if !self.settings.served.serves(&run.key.tenant) {
                     continue;
                 }
-                let first = run.shipped.is_none();
-                match self.ship_run(&run.key, run.incarnation, first).await {
+                match self.ship_run(&run.key, run.incarnation).await {
                     Ok(Shipped::Stopped) => stopped += 1,
                     Ok(Shipped::Done) => {}
                     Err(error) => {
@@ -605,21 +604,9 @@ impl Inner {
         Ok(())
     }
 
-    /// Ship `key`'s run for up to [`BATCHES`] batches; `first`, if it has
-    /// shipped nothing.
-    async fn ship_run(
-        &self,
-        key: &PartitionKey,
-        incarnation: Incarnation,
-        first: bool,
-    ) -> Result<Shipped> {
+    /// Ship `key`'s run for up to [`BATCHES`] batches.
+    async fn ship_run(&self, key: &PartitionKey, incarnation: Incarnation) -> Result<Shipped> {
         let shipper = self.shipper(key, incarnation).await?;
-        if first {
-            if let Some(stall) = shipper.stall_in_break(incarnation).await? {
-                tracing::error!(partition = %key, reason = stall.reason(), "shipping stalled");
-                return Ok(Shipped::Done);
-            }
-        }
         for _ in 0..BATCHES {
             match shipper.ship_batch(incarnation, BATCH).await? {
                 Batch::Shipped {
