@@ -560,6 +560,13 @@ A release whose requests may hold something the previous one does not
 understand raises the protocol and sends such a request on only once
 every node registered speaks it.
 
+A node that stops refuses requests with `503`, `Retry-After`, the code
+`unavailable` and the message `the node is stopping`. A node that sent a write
+on knows by all four that the write had no effect and that the tenant is about
+to be let go, and waits for that (DW-1267). Nodes of the releases before
+refuse in the same words, so they are waited for too; the words are not to
+change. A node of a release before does not itself wait.
+
 Protocol 3 (DW-1031): a node reads links of version 2 (see "Links"). While
 a node that speaks less is registered, shipping is paused, as it is for 2,
 so that a link of version 2 is written only while every node registered

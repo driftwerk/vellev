@@ -35,6 +35,7 @@ use crate::admission::{Admission, Asked};
 use crate::allocator::Allocator;
 use crate::api;
 use crate::audit::{self, Actor, ActorSlot, AdminLabel};
+use crate::handovers::{self, HandOvers, STOPPING};
 use crate::identity::{Caller, IdentityKeys};
 use crate::memory::MemoryFiles;
 use crate::metrics::{self, Metrics, Sources, Stage};
@@ -276,6 +277,18 @@ impl App {
         self.measuring(memory)
     }
 
+    /// Wait for a node that stops to let a tenant go until `within` a
+    /// request's coming, and with no more than `room` bytes of requests
+    /// at once, in place of as long and as many as a node does.
+    #[doc(hidden)]
+    pub fn waiting_out_stops(self, within: Duration, room: usize) -> Self {
+        let memory = Sources {
+            handovers: Arc::new(HandOvers::new(within, room)),
+            ..self.memory.clone()
+        };
+        self.measuring(memory)
+    }
+
     /// Report what the cache's size limit has done, as `stats` says: none
     /// where it says none. The node passes [`crate::metrics::node_cache_stats`],
     /// which says zeros until its cache is made.
@@ -378,6 +391,7 @@ impl App {
     /// Report not ready from now on: the node is about to stop.
     pub fn stopping(&self) {
         self.stopping.store(true, Ordering::Relaxed);
+        self.memory.handovers.stop();
     }
 
     /// What the node measures of the requests it answers.
@@ -506,7 +520,7 @@ async fn live() -> Json<Health> {
 
 async fn ready(Shared(app): Shared<App>) -> Result<Json<Health>, ApiError> {
     if app.stopping.load(Ordering::Relaxed) {
-        return Err(ApiError::unavailable("the node is stopping"));
+        return Err(ApiError::unavailable(STOPPING));
     }
     app.node()?.ready().await?;
     Ok(Json(OK))
@@ -554,7 +568,7 @@ async fn admitting(Shared(app): Shared<App>, request: Request, next: Next) -> Re
     let Some(_admitted) = admitted.map(|admitted| admitted.asking(asked)) else {
         app.admission.refuse(sent_on);
         unplaced();
-        return ApiError::unavailable("the node is stopping")
+        return ApiError::unavailable(STOPPING)
             .after(HANDING_OVER_RETRY)
             .into_response();
     };
@@ -950,12 +964,15 @@ async fn served(
 
 /// Send a request for a tenant that another node holds on to that node,
 /// and answer with its answer. A request that has been sent on once goes
-/// no further: the node it reached answers for itself.
+/// no further: the node it reached answers for itself. One that node
+/// refuses because it stops waits for the tenant to be let go (see
+/// [`crate::handovers`]), but for a restore.
 async fn forwarded(
     Shared(app): Shared<App>,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    let came = tokio::time::Instant::now();
     let matched = request.extensions().get::<MatchedPath>();
     let embedded = matched.is_some_and(|route| EMBEDDED.contains(&route.as_str()));
     if embedded && !request.headers().contains_key(FORWARDED) {
@@ -1005,9 +1022,29 @@ async fn forwarded(
     };
     let (parts, body) = request.into_parts();
     let body = buffered(&app, body).await?;
-    Ok(send_on(&app, &tenant, &holder, parts, body, timeout)
-        .await?
-        .into_response())
+    let (mut holder, mut within) = (holder, timeout);
+    loop {
+        let (asked, sent) = (parts.clone(), body.clone());
+        let answer = send_on(&app, &tenant, &holder, asked, sent, within).await?;
+        let waits = timeout == FORWARD_TIMEOUT && answer.refused_by_stopping();
+        let stops = &app.memory.handovers;
+        if !waits || !(stops.let_go(node, &tenant, &holder, body.len(), came)).await {
+            return Ok(answer.into_response());
+        }
+        let by = came + FORWARD_TIMEOUT - handovers::SENT_ON_WITH;
+        let found = tokio::time::timeout_at(by, handovers::holder_now(node, &tenant)).await;
+        holder = match found {
+            Ok(Ok(Some(holder))) => holder,
+            Ok(Ok(None)) => {
+                let request = Request::from_parts(parts, Body::from(body));
+                return Ok(next.run(request).await);
+            }
+            Ok(Err(error)) => return Err(error),
+            // Too late to be sent on with time to be done.
+            Err(_) => return Ok(answer.into_response()),
+        };
+        within = FORWARD_TIMEOUT.saturating_sub(came.elapsed());
+    }
 }
 
 /// A query answered here, or by the node that holds its tenant if this one
@@ -1071,6 +1108,11 @@ struct SentOn {
 }
 
 impl SentOn {
+    /// Whether the node refused it because it stops.
+    fn refused_by_stopping(&self) -> bool {
+        handovers::refused_by_stopping(self.status, &self.headers, &self.body)
+    }
+
     /// Whether it answered the query, and not by words alone.
     fn in_full(&self) -> bool {
         #[derive(serde::Deserialize)]

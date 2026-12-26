@@ -637,6 +637,12 @@ and skips every other wait; the node still lets go of its tenants. A node
 answers `/health/live` as soon as it is up and `/health/ready` once it has reached Postgres; until then
 the API answers 503.
 
+A write another node sent on to the stopping one, for a tenant it still
+holds, is not refused at once: the node that sent it on waits up to 10
+seconds for the tenant to be let go, then sends the write to whoever holds it
+or takes the tenant up itself. `vellev_hand_over_waits_total` counts these
+waits by how they ended.
+
 ```sh
 call() { curl -sS -H 'authorization: Bearer dev-key' -H 'content-type: application/json' "$@"; }
 notes=http://127.0.0.1:8080/v1/tenants/acme/collections/notes

@@ -28,6 +28,11 @@ from main instead publishes the crates but does not name the image.
 can stay above 0 for an hour or more after a node restarts, and for as long
 as there is no room for a merge.
 
+A write sent on to a node that is stopping is no longer refused at once:
+the node that sent it on waits up to 10 seconds for the tenant to be let go,
+then sends it to whoever holds the tenant or takes the tenant up (DW-1267).
+`vellev_hand_over_waits_total` counts these waits.
+
 A node notices that the coordinator's database was restored to an earlier
 time, or lost commits, and serves nothing from it until `vellev coordinator
 renew-era` is run (DW-997). A restore to about the last 10 seconds before it
