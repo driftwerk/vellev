@@ -14,8 +14,10 @@ use object_store::{
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 use tokio::time::Instant;
+use vellev_storage::backups::Held;
 use vellev_storage::blobs::Aborts;
-use vellev_storage::{Disk, Transfers};
+use vellev_storage::coordinator::{Clock, Restore};
+use vellev_storage::{Disk, Merging, Partition, Transfers};
 
 /// Requests to the store given up after a second; parts of 16 bytes.
 const SMALL_PARTS: Transfers = Transfers {
@@ -79,6 +81,8 @@ struct Faulty {
     ranges: Mutex<Vec<(u64, Option<String>)>>,
     /// The range starting here goes wrong so, the next time it is asked for.
     range_fault: Mutex<Option<(u64, Fault)>>,
+    /// How many more answers for an index file end half way through.
+    indexes_end_early: AtomicUsize,
     silent_listing: AtomicBool,
     /// No delete is answered, and no question of how large a file is.
     silent_deletes: AtomicBool,
@@ -106,6 +110,7 @@ impl Faulty {
             silent_abort: Arc::default(),
             ranges: Mutex::default(),
             range_fault: Mutex::new(None),
+            indexes_end_early: AtomicUsize::new(0),
             silent_listing: AtomicBool::new(false),
             silent_deletes: AtomicBool::new(false),
             silent_heads: AtomicBool::new(false),
@@ -235,7 +240,14 @@ impl ObjectStore for Faulty {
             Some(Fault::Unanswered) => std::future::pending().await,
             _ => self.inner.get_opts(location, options).await?,
         };
-        if fault != Some(Fault::CutShort) {
+        let ends_early = location.as_ref().ends_with(".index")
+            && self
+                .indexes_end_early
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+        if fault != Some(Fault::CutShort) && !ends_early {
             return Ok(found);
         }
         let (meta, range, attributes) = (
@@ -245,10 +257,13 @@ impl ObjectStore for Faulty {
         );
         let bytes = found.bytes().await?;
         let half = bytes.slice(..bytes.len() / 2);
-        let cut_short =
-            futures::stream::once(async move { Ok(half) }).chain(futures::stream::pending());
+        let came = futures::stream::once(async move { Ok::<_, object_store::Error>(half) });
+        let came = match ends_early {
+            true => came.boxed(),
+            false => came.chain(futures::stream::pending()).boxed(),
+        };
         Ok(GetResult {
-            payload: GetResultPayload::Stream(cut_short.boxed()),
+            payload: GetResultPayload::Stream(came),
             meta,
             range,
             attributes,
@@ -2237,15 +2252,10 @@ async fn nothing_but_its_head_file_is_asked_of_the_store_or_the_disk_while_a_wri
     let mut cluster = Cluster::new().await;
     cluster.blobs = Arc::new(CachedBlobs::new(cluster.blobs.clone(), dir.path()));
     let watched = Watched::over(&mut cluster);
-    let writer = Arc::new(
-        cluster
-            .writer()
-            .await
-            .merging_with(vellev_storage::Merging {
-                fanout: 2,
-                ..Default::default()
-            }),
-    );
+    let writer = Arc::new(cluster.writer().await.merging_with(Merging {
+        fanout: 2,
+        ..Default::default()
+    }));
     watched.writer.set(Arc::downgrade(&writer)).unwrap();
     // The one thing a commit, a checkpoint and a restore each ask for
     // while they hold the writer: that the head they commit be stored.
@@ -2968,4 +2978,86 @@ async fn on_a_slow_disk_every_check_under_way_when_a_load_fails_is_remembered() 
         "opened again, it summed again: {:?}",
         opened.err()
     );
+}
+
+/// A right that stays held.
+struct Kept;
+
+#[async_trait]
+impl Held for Kept {
+    async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    fn still(&self) -> bool {
+        true
+    }
+}
+
+/// A restore passes over a damaged index file. One the store twice stops
+/// short of sending is not damaged: the restore stops over it, and run
+/// again keeps the index.
+#[tokio::test]
+async fn an_index_cut_short_twice_stops_a_restore_which_succeeds_run_again() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await.merging_with(Merging {
+        clustered_above: 4_000,
+        ..Merging::default()
+    });
+    writer.commit(vec![create("notes")]).await.unwrap();
+    let rows: Vec<u32> = (0..4_100).collect();
+    for batch in rows.chunks(500) {
+        let row = |n: &u32| Mutation::Upsert {
+            collection: name("notes"),
+            id: ObjectId(uuid::Uuid::from_u128(u128::from(*n) + 1)),
+            properties: json!({ "n": n }).as_object().unwrap().clone(),
+            vector: Some(vec![(*n as f32).cos(), (*n as f32).sin()]),
+            only_if_version: None,
+        };
+        writer
+            .commit(batch.iter().map(row).collect())
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    let committed = cluster.committed().await;
+    let store = Arc::new(Faulty::new("nothing"));
+    let source: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(store.clone()));
+    let files = Partition::files(cluster.key.clone(), cluster.blobs.clone(), &committed)
+        .await
+        .unwrap();
+    for key in &files {
+        let bytes = cluster.blobs.get(key).await.unwrap();
+        source.put(key, bytes).await.unwrap();
+    }
+
+    let target = Cluster::new().await;
+    let writer = target.writer().await;
+    let restore = || Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: committed.log_position,
+        from_at: target.clock.now(),
+    };
+    let head = committed.manifest.as_ref();
+
+    store.indexes_end_early.store(2, Ordering::SeqCst);
+    match writer
+        .restore_from(source.clone(), head, restore(), None, &Kept)
+        .await
+    {
+        Err(StorageError::Blob { key, .. }) => assert!(key.ends_with(".index"), "{key}"),
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("restored without the index"),
+    }
+    assert_eq!(store.indexes_end_early.load(Ordering::SeqCst), 0);
+
+    let ready = writer
+        .restore_from(source.clone(), head, restore(), None, &Kept)
+        .await
+        .unwrap();
+    ready.commit().await.unwrap();
+    let restored = target.committed().await.manifest.unwrap().0;
+    let frame = target.blobs.get(&restored).await.unwrap();
+    let manifest: Manifest = format::decode(&restored, Kind::Manifest, &frame).unwrap();
+    assert!(manifest.segments[0].index.is_some(), "the index is kept");
 }

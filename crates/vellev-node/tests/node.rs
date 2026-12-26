@@ -3539,29 +3539,21 @@ impl Coordinator for Unrenewing {
 
     async fn adopt_on_commit(
         &self,
-        key: &PartitionKey,
-        generation: vellev_storage::coordinator::Generation,
+        lease: &Lease,
         adoption: &vellev_storage::coordinator::Adoption,
     ) -> Result<bool, CoordinatorError> {
-        let noted = self
-            .inner
-            .adopt_on_commit(key, generation, adoption)
-            .await?;
+        let noted = self.inner.adopt_on_commit(lease, adoption).await?;
         let raced = noted && self.adoptions_raced.load(Ordering::SeqCst);
         if raced && self.adoptions_noted.fetch_add(1, Ordering::SeqCst) == 1 {
-            *self.commit_waits_for_giving_up.lock().unwrap() = Some(generation);
+            *self.commit_waits_for_giving_up.lock().unwrap() = Some(lease.generation);
             self.second_adoption_noted.notify_one();
         }
         self.adoption_noted.run().await;
         Ok(noted)
     }
 
-    async fn adopt_no_more(
-        &self,
-        key: &PartitionKey,
-        generation: vellev_storage::coordinator::Generation,
-    ) -> Result<(), CoordinatorError> {
-        let given_up = self.inner.adopt_no_more(key, generation).await;
+    async fn adopt_no_more(&self, lease: &Lease) -> Result<(), CoordinatorError> {
+        let given_up = self.inner.adopt_no_more(lease).await;
         self.adoption_given_up.notify_one();
         given_up
     }
@@ -7751,8 +7743,7 @@ async fn a_look_over_stops_deleting_a_lineage_once_the_tenant_of_its_name_takes_
             keys: Vec::new(),
             restore_window: None,
         };
-        let key = acme();
-        let noted = coordinator.adopt_on_commit(&key, lease.generation, &adoption);
+        let noted = coordinator.adopt_on_commit(&lease, &adoption);
         assert!(noted.await.unwrap());
         let restored = Commit {
             after: None,
@@ -8923,10 +8914,7 @@ async fn a_look_over_of_a_tenant_that_took_its_purged_lineage_up_again_lists_not
         keys: Vec::new(),
         restore_window: None,
     };
-    let key = acme();
-    let noted = cluster
-        .coordinator
-        .adopt_on_commit(&key, lease.generation, &adoption);
+    let noted = cluster.coordinator.adopt_on_commit(&lease, &adoption);
     assert!(noted.await.unwrap());
     let restored = Commit {
         after: None,
