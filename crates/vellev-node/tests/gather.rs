@@ -304,8 +304,9 @@ fn a_gather_held_on_one_worker_holds_up_no_timer_and_no_lease() {
     within_two_minutes_on(1, nothing_waits_on_a_gather_on);
 }
 
-/// How long the search of the rules below goes on for: the whole of a watch.
-const SEARCHED: Duration = Duration::from_millis(2_500);
+/// The search of the rule below goes on until the watch is over, and no
+/// longer than this, so that a rule that fails still ends.
+const SEARCHED_AT_MOST: Duration = Duration::from_secs(30);
 /// The reads and writes of the searched tenant that come while the commit
 /// waits, and the threads the runtime may have off its own.
 const REQUESTS: usize = 40;
@@ -377,8 +378,10 @@ fn nothing_waits_on_a_search_on(workers: usize) {
         }
     });
     let (began, begin) = std::sync::mpsc::channel();
+    let watch_over = Arc::new(AtomicBool::new(false));
     let search = std::thread::spawn({
         let searched = searched.clone();
+        let watch_over = watch_over.clone();
         move || {
             searched.read(|state| {
                 let collection = CollectionName::new("notes").unwrap();
@@ -388,19 +391,20 @@ fn nothing_waits_on_a_search_on(workers: usize) {
                 );
                 began.send(()).unwrap();
                 let from = Instant::now();
-                while from.elapsed() < SEARCHED {
+                while !watch_over.load(Ordering::SeqCst) && from.elapsed() < SEARCHED_AT_MOST {
                     let query = Query::nearest(&[1.0, 0.0], 5);
                     assert_eq!(state.search(&collection, &query).unwrap().len(), 5);
                 }
-                // The time is taken before the search lets go of the lock.
-                (state.unflushed(), Instant::now())
+                // Both are taken before the search lets go of the lock.
+                let outlasted = watch_over.load(Ordering::SeqCst);
+                (state.unflushed(), Instant::now(), outlasted)
             })
         }
     });
     begin.recv().unwrap();
     builds.hold(None);
     // The commit comes to the state's lock, which the search holds, and waits
-    // for it there: from then on a read is not let in.
+    // for it there: from then until the search lets go, a read is not let in.
     {
         let _runtime = runtime.enter();
         until(Duration::from_secs(30), "the commit came to wait", || {
@@ -431,8 +435,13 @@ fn nothing_waits_on_a_search_on(workers: usize) {
         .collect();
 
     let watch = watched(&other, &fired);
-    let (unflushed_as_searched, searched_until) = search.join().unwrap();
+    watch_over.store(true, Ordering::SeqCst);
+    let (unflushed_as_searched, searched_until, outlasted) = search.join().unwrap();
     firing.abort();
+    assert!(
+        outlasted,
+        "the search gave up after {SEARCHED_AT_MOST:?}, before the watch was over"
+    );
     assert!(
         watch.timer <= FIRES_WITHIN && watch.renewal <= RENEWED_EVERY + FIRES_WITHIN,
         "on {workers} workers, a {TIMER:?} timer or another tenant's lease was late \
