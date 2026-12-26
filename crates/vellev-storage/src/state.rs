@@ -5149,6 +5149,36 @@ mod tests {
         }
     }
 
+    /// Many tiny rows deleted beside one large live one give back no more than
+    /// they took: the large one is charged at least what it is alone (DW-1052).
+    #[test]
+    fn many_tiny_rows_dead_beside_a_large_one_give_back_no_more_than_they_took() {
+        let large = || {
+            let mut large = upsert(0, 0, 0);
+            if let Op::Upsert { object, .. } = &mut large {
+                let text = Value::Text("x".repeat(100_000));
+                object.properties.insert("k".into(), text);
+            }
+            large
+        };
+        let mut alone = Built::new(&["a"]);
+        alone.commit(vec![large()]);
+        alone.flush();
+        let alone = alone.state.resident_live();
+
+        let mut built = Built::new(&["a"]);
+        let mut rows: Vec<Op> = (1..=2_000).map(|n| upsert(0, n, n as i64)).collect();
+        rows.push(large());
+        built.commit(rows);
+        built.flush();
+        built.commit((1..=2_000).map(|n| delete(0, n)).collect());
+        let left = built.state.resident_live();
+        assert!(
+            left >= alone,
+            "{left} left of the {alone} the large row takes"
+        );
+    }
+
     /// While dead rows are reclaimed, a segment is rewritten for the share of
     /// its bytes that are dead, however few of its rows they are (DW-1052).
     #[test]
@@ -5157,8 +5187,7 @@ mod tests {
         let mut rows: Vec<Op> = (1..200).map(|n| upsert(0, n, n as i64)).collect();
         let mut large = upsert(0, 0, 0);
         if let Op::Upsert { object, .. } = &mut large {
-            // Far past the small rows, each of which counts a map's node.
-            let text = Value::Text("x".repeat(1_000_000));
+            let text = Value::Text("x".repeat(100_000));
             object.properties.insert("k".into(), text);
         }
         rows.push(large);
