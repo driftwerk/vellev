@@ -129,6 +129,16 @@ async fn restored_of(
     assembled: &vellev_storage::restore_shipped::Assembled,
     objects: &[u8],
 ) -> Vec<Option<i64>> {
+    let (lost, committed) = put_back(assembled).await;
+    let follower = Follower::open(lost.key.clone(), lost.blobs.clone(), &committed)
+        .await
+        .unwrap();
+    follower.partition().read(|state| ns(state, objects))
+}
+
+/// A cluster of nothing restored to what `assembled` says, and what it then
+/// has committed.
+async fn put_back(assembled: &vellev_storage::restore_shipped::Assembled) -> (Cluster, Committed) {
     let lost = Cluster {
         blobs: a_backup(),
         ..Cluster::new().await
@@ -152,10 +162,7 @@ async fn restored_of(
         .unwrap();
     ready.commit().await.unwrap();
     let committed = lost.committed().await;
-    let follower = Follower::open(lost.key.clone(), lost.blobs.clone(), &committed)
-        .await
-        .unwrap();
-    follower.partition().read(|state| ns(state, objects))
+    (lost, committed)
 }
 
 #[tokio::test]
@@ -372,8 +379,20 @@ async fn a_damaged_shipped_index_file_does_not_stop_a_restore() {
     backup.put(&index.key, Bytes::from(bytes)).await.unwrap();
 
     let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    let (lost, committed) = put_back(&assembled).await;
+    let head = &committed.manifest.as_ref().expect("a checkpoint").0;
+    let frame = lost.blobs.get(head).await.unwrap();
+    let manifest: Manifest = format::decode(head, Kind::Manifest, &frame).unwrap();
+    assert!(!manifest.segments.is_empty());
+    assert!(manifest
+        .segments
+        .iter()
+        .all(|segment| segment.index.is_none()));
+    let follower = Follower::open(lost.key.clone(), lost.blobs.clone(), &committed)
+        .await
+        .unwrap();
     assert_eq!(
-        restored_of(&assembled, &[1, 2, 3]).await,
+        follower.partition().read(|state| ns(state, &[1, 2, 3])),
         [Some(1), Some(2), Some(3)]
     );
 }

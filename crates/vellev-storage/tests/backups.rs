@@ -3213,6 +3213,14 @@ async fn index_damaged_by(damage: fn(&mut [u8]), listed: bool) {
     let backups = Backups::new(store);
     let committed = restored_from(&backups, &backup, &lost, &Claimed(true));
     let committed = committed.await.unwrap();
+    let head = &committed.manifest.as_ref().expect("a checkpoint").0;
+    let frame = lost.blobs.get(head).await.unwrap();
+    let manifest: Manifest = format::decode(head, Kind::Manifest, &frame).unwrap();
+    assert!(!manifest.segments.is_empty());
+    assert!(manifest
+        .segments
+        .iter()
+        .all(|segment| segment.index.is_none()));
     let follower = Follower::open(lost.key.clone(), lost.blobs.clone(), &committed)
         .await
         .unwrap();

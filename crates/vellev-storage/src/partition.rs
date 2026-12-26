@@ -3325,9 +3325,8 @@ impl Writer {
     /// give fails the copy, as any file it cannot give does. A whole one
     /// stamped newer than this release reads, or the index of this segment
     /// stamped newer than this writer writes, fails it too. A backup gives
-    /// an index it does not list as damaged, so that one is passed over (a
-    /// shipped history that does not list it is refused before any file is
-    /// copied). A segment whose index is passed over has none in the copy.
+    /// an index it does not list as damaged, so that one is passed over. A
+    /// segment whose index is passed over has none in the copy.
     ///
     /// The segment the live state holds under the key the source's had,
     /// `donor`, is taken for the copy if the copy is proved to be that
