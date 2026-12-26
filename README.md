@@ -1782,6 +1782,16 @@ port never serves metrics. Unset, no metrics are served.
   `vellev_cache_disk_free_bytes` and `vellev_cache_disk_bytes` are the room
   and size of the file system it writes to, spills and all: alert on the
   room, as a full disk stops the cache writing.
+  `vellev_cache_copy_failures_total` counts the copies (and links of one
+  to a new name) the disk refused or did not answer in time; merges'
+  vectors as they are gathered or read back to go up are counted apart
+  (`vellev_merge_spill_failures_total`), a turn to write a copy that is
+  not had is left out, and files not copied for want of room are in
+  `vellev_cache_writes_skipped_total`.
+  `vellev_cache_vectors_held_total` counts the times a segment's vectors
+  were held as built or in memory, their copy taken away each time it was
+  fetched; and `vellev_cache_loading_wait_seconds` how long each wait for
+  a turn to read or write a whole large file took.
   None are reported on a node with no cache.
 - Recall of real searches, with `VELLEV_RECALL_SAMPLE` above 0 (see
   "Sampling recall" below; nothing here is reported without it):
