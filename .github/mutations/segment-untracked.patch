@@ -1,14 +1,13 @@
 diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
-index 7cc3f83e..0e72ceac 100644
+index 7cc3f83e..3a0a54cd 100644
 --- a/crates/vellev-storage/src/partition.rs
 +++ b/crates/vellev-storage/src/partition.rs
-@@ -1938,7 +1938,8 @@ impl Partition {
-                         Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
-                     });
-                     // In this order: what was decoded goes first.
--                    (loaded, whole)
-+                    drop(whole);
-+                    (loaded, ())
-                 })
-                 .await?;
-                 // Held until it is decoded, unless the open ends first.
+@@ -1927,7 +1927,7 @@ impl Partition {
+                 let working = decodes.clone();
+                 // What is decoded is part of what the state is freed with,
+                 // also where the load ends first (DW-1214).
+-                let whole = self.state.whole();
++                let whole: Option<crate::freed::Whole> = None;
+                 let (loaded, _whole) = blocking(move || {
+                     // Held until the work ends, whoever stops waiting for it.
+                     let _slot = slot;
