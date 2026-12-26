@@ -4754,8 +4754,8 @@ impl Inner {
     }
 
     /// A try at the writer of `opening`. Made on an entry the node no longer
-    /// lists, after an earlier try failed, it takes a writer the node has
-    /// opened meanwhile rather than take the lease from it. It waits on no
+    /// lists, it takes a writer the node has opened meanwhile rather than
+    /// take the lease from it. It waits on no
     /// other opening, and lists nothing until it has succeeded, so that a
     /// caller arriving once a failed entry is removed never waits behind a
     /// try on it. Callers sharing one entry take turns, and one may still
