@@ -149,7 +149,7 @@ pub fn is_refused(error: &eyre::Report) -> bool {
 /// is given up. Longer than the minute `write_memories` allows on purpose: a
 /// node whose flushes keep failing waits up to 64 s (at its default backoff)
 /// before the next, and refuses writes meanwhile once its backlog is full.
-const STALLED_AFTER: Duration = Duration::from_secs(300);
+pub(crate) const STALLED_AFTER: Duration = Duration::from_secs(300);
 
 /// How long a write turned away as busy (429 or 503) asks to be waited
 /// before it is sent again; `None` if it was not turned away.
@@ -1065,11 +1065,20 @@ mod tests {
         busy: axum::http::StatusCode,
         refuses: impl Fn(&str) -> bool + Clone + Send + Sync + 'static,
     ) -> Vellev {
+        node_asking(busy, "1", refuses).await
+    }
+
+    /// `node`, asking for `retry_after` seconds before the next try.
+    async fn node_asking(
+        busy: axum::http::StatusCode,
+        retry_after: &'static str,
+        refuses: impl Fn(&str) -> bool + Clone + Send + Sync + 'static,
+    ) -> Vellev {
         let app = axum::Router::new().fallback(move |body: String| async move {
             if refuses(&body) {
                 (
                     busy,
-                    [("retry-after", "1")],
+                    [("retry-after", retry_after)],
                     r#"{"detail":"short of memory"}"#,
                 )
             } else {
@@ -1129,6 +1138,15 @@ mod tests {
             refuses_first(2),
         )
         .await;
+        vellev.load(&[row("waits")]).await.unwrap();
+    }
+
+    /// The limit is on the time refused, not on the waits asked for: one
+    /// wait longer than it is sat out, and the write then goes in.
+    #[tokio::test]
+    async fn a_load_asked_to_wait_longer_than_the_limit_is_not_given_up_at_once() {
+        let busy = axum::http::StatusCode::TOO_MANY_REQUESTS;
+        let vellev = node_asking(busy, "3", refuses_first(1)).await;
         vellev.load(&[row("waits")]).await.unwrap();
     }
 

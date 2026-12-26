@@ -18,7 +18,7 @@ use std::time::Duration;
 use eyre::{ensure, Result, WrapErr};
 use serde::Serialize;
 
-use crate::engine::Vellev;
+use crate::engine::{Vellev, STALLED_AFTER};
 use crate::fixture::{Case, Query, Row};
 use crate::run::{burst, Burst};
 
@@ -55,8 +55,10 @@ const FIRST_ID: u64 = 1 << 40;
 /// their maximum, and the p99.5 `queue + turn` needs is too.
 pub const LEAST_SAMPLES: u64 = 200;
 
-/// The longest the writers are given to put their first batches in.
-const PRIME_WITHIN: Duration = Duration::from_secs(120);
+/// The longest the writers are given to put their first batches in: longer
+/// than a refused load waits, so that its error, with the node's reason, is
+/// the one reported.
+const PRIME_WITHIN: Duration = Duration::from_secs(STALLED_AFTER.as_secs() + 60);
 
 /// The writers' stop and abort, whatever way the phase ends: a failed
 /// scrape, a failed burst or a timeout must not leave them writing.
@@ -72,9 +74,9 @@ impl Drop for Writing {
     }
 }
 
-/// How long the writer is given to finish once told to stop: a write the
-/// node turns away is tried again after up to 30 s, so longer than that.
-const STOP_WITHIN: Duration = Duration::from_secs(90);
+/// How long the writer is given to finish once told to stop: longer than a
+/// load the node goes on refusing takes to give up.
+const STOP_WITHIN: Duration = Duration::from_secs(STALLED_AFTER.as_secs() + 60);
 
 /// The least the writers must have put in over a phase that lasted
 /// `lasted`: a tenth of their own pace, or better. A phase in which writes
