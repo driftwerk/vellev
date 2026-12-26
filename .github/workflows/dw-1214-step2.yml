@@ -7,7 +7,7 @@
 name: DW-1214 step 2
 on:
   push:
-    branches: ['dw-1214-check-22']
+    branches: ['dw-1214-check-23']
 permissions:
   contents: read
 jobs:
