@@ -1840,6 +1840,8 @@ pub(crate) struct Discarded {
     pub(crate) probe: Option<Arc<Probe>>,
     /// Where a test holds its free, if it does.
     pub(crate) held: Option<Arc<FreesHeld>>,
+    /// What its free holds, to be heard of: see [`crate::freed::Whole`].
+    pub(crate) whole: Option<crate::freed::Whole>,
     rows: Vec<Row>,
     indexes: Indexes,
     segments: Vec<Segment>,
@@ -1939,7 +1941,13 @@ impl Drop for Discarded {
         if self.rows.is_empty() && self.indexes.is_empty() && self.segments.is_empty() {
             return;
         }
-        off_the_async_threads(self.taken());
+        let (whole, free) = (self.whole.take(), self.taken());
+        match whole {
+            Some(whole) => {
+                crate::freed::carrying(Some(whole), || off_the_async_threads(free));
+            }
+            None => off_the_async_threads(free),
+        }
     }
 }
 
@@ -2418,6 +2426,8 @@ pub(crate) fn curves(indexes: &Indexes) -> Vec<SegmentCurve> {
 /// the partition with it (see [`crate::Partition::figures`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Figures {
+    /// As [`State::position`].
+    pub position: LogPosition,
     /// As [`State::resident`].
     pub resident: usize,
     /// As [`State::unflushed`].
@@ -2480,6 +2490,7 @@ impl State {
     /// What the state comes to: a walk over its segments, not its rows.
     pub fn figures(&self) -> Figures {
         let mut figures = Figures {
+            position: self.position(),
             resident: self.resident(),
             unflushed: self.unflushed(),
             unflushed_bytes: self.unflushed_bytes(),
@@ -3882,6 +3893,7 @@ impl State {
             #[cfg(test)]
             probe: None,
             held: None,
+            whole: None,
             rows: Vec::new(),
             indexes: Indexes::new(),
             bytes: segments.iter().map(|segment| segment.resident).sum(),
@@ -4215,6 +4227,7 @@ impl State {
             #[cfg(test)]
             probe: None,
             held: None,
+            whole: None,
             rows: rows.drain(..held).collect(),
             indexes: std::mem::take(indexes),
             segments: Vec::new(),

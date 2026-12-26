@@ -811,6 +811,16 @@ impl Partition {
         }
     }
 
+    /// As [`Self::reached`], by the position published with the last change:
+    /// it takes no lock of the state's, so never waits behind a search.
+    pub fn reached_as_published(&self, incarnation: Incarnation, position: LogPosition) -> bool {
+        match self.incarnation.cmp(&incarnation) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => self.figures().position >= position,
+        }
+    }
+
     /// Wait, holding no thread, until [`Self::read`] would not have to for
     /// a change of the partition: a request does before it reads on an
     /// async thread.
@@ -860,6 +870,14 @@ impl Partition {
     #[doc(hidden)]
     pub fn hold_frees(&self) -> Arc<FreesHeld> {
         self.state.hold_frees()
+    }
+
+    /// Keep `gone` until this partition's state is freed with all it was
+    /// made of, what is freed on another thread included, and whoever else
+    /// still holds it has let it go. Nothing is sent on it: its receivers
+    /// see it close. Only the first given is kept.
+    pub fn closing_once_freed(&self, gone: Arc<tokio::sync::watch::Sender<()>>) {
+        self.state.closing_once_freed(gone)
     }
 
     /// Change the state as `f` does, publishing all it then comes to: see
@@ -1459,7 +1477,11 @@ impl Partition {
                         let replaced = self.changing(|now| std::mem::replace(now, state));
                         // What is replaced was not this load's to hold, and its
                         // going is not booked to it.
-                        account::unbooked(|| off_the_async_threads(move || drop(replaced)));
+                        account::unbooked(|| {
+                            crate::freed::carrying(self.state.whole(), || {
+                                off_the_async_threads(move || drop(replaced))
+                            })
+                        });
                         Ok::<_, StorageError>(())
                     })
                 })

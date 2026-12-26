@@ -820,6 +820,109 @@ async fn embedding_server(
     (url, calls)
 }
 
+/// DW-1214. A text search whose text is being embedded holds no copy, so a
+/// write of the tenant on the same node does not wait for the model.
+#[tokio::test]
+async fn a_text_search_being_embedded_holds_no_copy_against_a_write() {
+    use axum::extract::State;
+    use std::sync::Arc;
+    use tokio::sync::watch;
+
+    // Whether a text that begins "held" is answered, and how many wait.
+    let holding = Arc::new((watch::Sender::new(true), watch::Sender::new(0usize)));
+    let embed = |State(holding): State<Arc<(watch::Sender<bool>, watch::Sender<usize>)>>,
+                 axum::Json(body): axum::Json<Value>| async move {
+        let texts = body["inputs"].as_array().unwrap();
+        if texts
+            .iter()
+            .any(|text| text.as_str().unwrap().starts_with("held"))
+        {
+            holding.1.send_modify(|waiting| *waiting += 1);
+            let mut held = holding.0.subscribe();
+            held.wait_for(|held| !*held).await.unwrap();
+        }
+        axum::Json(json!(vec![[3, 1]; texts.len()]))
+    };
+    let router = axum::Router::new()
+        .route("/embed", axum::routing::post(embed))
+        .with_state(holding.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let cluster = Cluster::new();
+    let urls = std::slice::from_ref(&url);
+    let first = cluster.serve_embedding_through(urls).await;
+    first.ok(Method::PUT, "/v1/tenants/acme", None).await;
+    let embedding = json!({
+        "provider": "http",
+        "url": format!("{url}/"),
+        "model": "stand-in",
+        "dimensions": 2,
+        "properties": ["title"],
+    });
+    first.with_notes(embedding).await;
+    let fox = json!({ "properties": { "title": "fox", "n": 1 } });
+    first.ok(Method::PUT, &object(1), Some(fox)).await;
+    first.node.shutdown().await;
+
+    // A node that holds nothing, so that the search is read from a copy.
+    let second = cluster
+        .serve_embedding_adjusted(urls, |told| vellev_node::Settings {
+            copy_let_go_within: std::time::Duration::from_secs(2),
+            copy_waited_for_from: Some(0),
+            ..told
+        })
+        .await;
+    let nearest = format!("{NOTES}/nearest");
+    let asked = json!({ "text": "held fox", "limit": 1 });
+    let searched = second.ok(Method::POST, &nearest, Some(asked));
+    let written = async {
+        let mut waiting = holding.1.subscribe();
+        waiting.wait_for(|waiting| *waiting > 0).await.unwrap();
+        let hen = json!({ "properties": { "title": "hen", "n": 2 }, "vector": [1.0, 1.0] });
+        let written = second.put(&object(2), hen).await;
+        holding.0.send_replace(false);
+        written
+    };
+    let (found, (status, body)) = tokio::join!(searched, written);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ids(&found), [id(1)]);
+}
+
+/// DW-1214. A write whose open is given up for a copy still held is answered
+/// at once, not opened for a second time by its handler: two such waits are
+/// longer than a client gives a try.
+#[tokio::test]
+async fn a_write_given_up_for_a_held_copy_is_not_opened_for_twice() {
+    let cluster = Cluster::new();
+    let first = cluster.serve().await;
+    first.with_notes(supplied()).await;
+    let fox = json!({ "properties": { "title": "fox", "n": 1 }, "vector": [1.0, 0.0] });
+    first.ok(Method::PUT, &object(1), Some(fox)).await;
+    first.node.shutdown().await;
+
+    let second = cluster
+        .serve_embedding_adjusted(&[], |told| vellev_node::Settings {
+            warm: None,
+            copy_let_go_within: Duration::from_millis(500),
+            copy_waited_for_from: Some(0),
+            ..told
+        })
+        .await;
+    let acme = TenantId::new("acme").unwrap();
+    let held = second
+        .node
+        .reader(&acme, vellev_node::Freshness::Eventual)
+        .await
+        .unwrap();
+    let hen = json!({ "properties": { "title": "hen", "n": 2 }, "vector": [1.0, 1.0] });
+    let (status, body) = second.put(&object(2), hen).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(second.node.opens_given_up_for_a_copy(), 1);
+    drop(held);
+}
+
 #[tokio::test]
 async fn a_collection_that_embeds_takes_text_and_falls_back_to_words_when_it_cannot() {
     let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
