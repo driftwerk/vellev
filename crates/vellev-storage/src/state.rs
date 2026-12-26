@@ -683,8 +683,9 @@ struct Segment {
 
 impl Segment {
     /// What its rows take between them, and what those of them that are dead
-    /// do, in bytes: each row by its own size, its vector only as far as
-    /// vectors are held in memory. Both are kept as rows come and die.
+    /// do, in bytes: each row as [`Self::resident`] counts it, its vector only
+    /// as far as vectors are held in memory. Both are kept as rows come and
+    /// die.
     fn weights(&self) -> (usize, usize) {
         let vectors = self.vectors.resident();
         let values = self.vectors.values_bytes();
@@ -692,8 +693,8 @@ impl Segment {
             0 => 0,
             _ => (self.gone.values as u128 * vectors as u128 / values as u128) as usize,
         };
-        let all = self.parts.copied.saturating_add(vectors);
-        (all, self.gone.copied.saturating_add(dead_vectors).min(all))
+        let all = self.parts.held.saturating_add(vectors);
+        (all, self.gone.held.saturating_add(dead_vectors).min(all))
     }
 }
 
@@ -1128,6 +1129,8 @@ struct Walked {
 struct Gone {
     /// As [`copied_bytes`] and [`encoded_bytes`] count the rows.
     copied: usize,
+    /// As [`object_bytes`] counts them.
+    held: usize,
     encoded: usize,
     /// The bytes of their vectors' values.
     values: usize,
@@ -1147,6 +1150,7 @@ impl Gone {
         let (copied, encoded) = row_sizes(row);
         self.copied += copied;
         self.encoded += encoded;
+        self.held += object_bytes(&row.object);
         self.values += vectors.get(at).map_or(0, std::mem::size_of_val);
         let of = self.collections.entry(row.collection).or_default();
         let values = parts
@@ -1220,6 +1224,9 @@ pub(crate) struct Parts {
     count: usize,
     /// Its rows, as [`copied_bytes`] counts them.
     copied: usize,
+    /// Its rows, as [`object_bytes`] counts them: what [`Segment::resident`]
+    /// counts them by.
+    held: usize,
     /// How many tombstones it carries.
     tombstones: usize,
     /// Its frame's rows, as [`encoded_bytes`] counts them.
@@ -1251,7 +1258,8 @@ impl Parts {
             let sizes = file.rows.par_iter().map(row_sizes);
             let sizes: Vec<(usize, usize)> = sizes.collect();
             let (copied, encoded) = sizes.iter().fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
-            (copied, encoded)
+            let held = file.rows.par_iter().map(|row| object_bytes(&row.object));
+            (copied, encoded, held.sum::<usize>())
         };
         let indexed = || {
             let (mut collections, mut fields) = (Vec::new(), Vec::new());
@@ -1276,13 +1284,14 @@ impl Parts {
             }
             (collections, fields, tokens)
         };
-        let ((copied, encoded), (collections, fields, tokens)) = rayon::join(rows, indexed);
+        let ((copied, encoded, held), (collections, fields, tokens)) = rayon::join(rows, indexed);
         let blocks = tokens.into_iter().map(|tokens| Block { tokens }).collect();
         Self {
             #[cfg(test)]
             probe: None,
             count: file.rows.len(),
             copied,
+            held,
             tombstones: file.tombstones.len(),
             encoded,
             collections,

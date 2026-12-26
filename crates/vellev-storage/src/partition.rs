@@ -74,7 +74,10 @@ const FETCHED_AHEAD: usize = 2;
 /// rows are being reclaimed. Small enough that a tenant let a twelfth past its
 /// capacity to correct rows, with this much of every segment dead, is still
 /// within the sixth over that it may hold with the dead: 13/12 / 0.95 is
-/// under 7/6. Larger, such a tenant would be told to wait for ever.
+/// under 7/6. Larger, such a tenant would be told to wait for ever. A
+/// segment's indexes and what it keeps for merges do not change that: its
+/// live rows are charged the same share of all it holds as the rows' own
+/// bytes and vectors are live, so it holds under 1 / 0.95 of what is charged.
 const RECLAIMED_STALE: f64 = 0.05;
 /// How many times in all a restore from another store tries a step on
 /// local disk that did not answer in time, as it loads the state.
