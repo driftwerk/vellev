@@ -2481,7 +2481,8 @@ struct Released {
     opened: Duration,
     /// Its release, its wait for a turn included.
     released: Duration,
-    /// Whether the release was sent in time.
+    /// Whether the release was sent in time. One sent that failed or was
+    /// not answered is warned of on its own.
     sent: bool,
 }
 
@@ -4270,23 +4271,16 @@ impl Node {
                 handing.elapsed()
             }
         );
-        let mut left_opening = 0;
+        let (mut unopened, mut left_opening) = (0, 0);
         let mut released = Vec::new();
         for tenant in handed {
             match tenant {
                 HandedOver::Released(tenant) => released.push(tenant),
-                HandedOver::Unopened => {}
+                HandedOver::Unopened => unopened += 1,
                 HandedOver::LeftOpening => left_opening += 1,
             }
         }
         warn_unsent(released.iter().map(|tenant| tenant.sent), "shutdown's");
-        let ending = Instant::now();
-        self.0.released_at_the_line().await;
-        let at_the_line = ending.elapsed();
-        if let Err(error) = self.0.coordinator.depart(&self.0.settings.node).await {
-            tracing::warn!(%error, "the node could not take itself off the register");
-        }
-        let departing = ending.elapsed().saturating_sub(at_the_line);
         released.sort_by_key(|tenant| std::cmp::Reverse(tenant.released));
         for slow in released.iter().take(SLOWEST_LOGGED) {
             tracing::info!(
@@ -4299,14 +4293,26 @@ impl Node {
         }
         tracing::info!(
             tenants,
-            released = released.iter().filter(|tenant| tenant.sent).count(),
+            sent = released.iter().filter(|tenant| tenant.sent).count(),
+            unopened,
             left_opening,
             ?warm_list,
+            // These two ran at the same time.
             ?leases,
             ?backing,
+            "stopping: waited for the tenants to be handed over"
+        );
+        let ending = Instant::now();
+        self.0.released_at_the_line().await;
+        let at_the_line = ending.elapsed();
+        if let Err(error) = self.0.coordinator.depart(&self.0.settings.node).await {
+            tracing::warn!(%error, "the node could not take itself off the register");
+        }
+        let departing = ending.elapsed().saturating_sub(at_the_line);
+        tracing::info!(
             ?at_the_line,
             ?departing,
-            "stopping: the tenants have been handed over"
+            "stopping: waited to leave the register"
         );
     }
 }

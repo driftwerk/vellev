@@ -80,9 +80,9 @@ impl Admission {
         self.state.load(Ordering::SeqCst) & !DRAINING
     }
 
-    /// The last request to end since draining began, of those that said
-    /// what they asked.
-    pub(crate) fn last(&self) -> Option<Ended> {
+    /// Take the last request to end since draining began, of those that
+    /// said what they asked.
+    pub(crate) fn take_last(&self) -> Option<Ended> {
         self.last.lock().expect("last lock").take()
     }
 
@@ -199,11 +199,11 @@ mod tests {
         };
         let (before, first, second) = (asking("/before"), asking("/first"), asking("/second"));
         drop(before);
-        assert!(admission.last().is_none(), "nothing was draining");
+        assert!(admission.take_last().is_none(), "nothing was draining");
         admission.drain();
         drop(second);
         drop(first);
-        let last = admission.last().expect("two ended");
+        let last = admission.take_last().expect("two ended");
         assert_eq!(last.asked.uri.path(), "/first");
     }
 

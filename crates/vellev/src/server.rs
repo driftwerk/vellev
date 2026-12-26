@@ -1339,20 +1339,22 @@ pub async fn serve(
                 "stopping: refusing new requests"
             );
             settled.await;
+            let settling = refusing.elapsed();
             if let Some(node) = app.started() {
                 node.stop_warming().await;
             }
-            let warming = refusing.elapsed();
+            let warming = refusing.elapsed().saturating_sub(settling);
             let emptied = app.admission.emptied(stopping.drain);
             if unless(hurried, emptied).await.is_none() {
                 app.admission.cut_within(stopping.drain).await;
             }
-            let last = app.admission.last();
+            let last = app.admission.take_last();
             let asked = last.as_ref().map(|last| &last.asked);
             let tenant = asked.and_then(|asked| tenant_of(asked.uri.path()));
             tracing::info!(
                 took = ?refusing.elapsed(),
-                // Until the start had been given up and warming had stopped.
+                // Of that: the start given up, then warming stopped.
+                ?settling,
                 ?warming,
                 left = app.admission.open(),
                 last_method = asked.map(|asked| asked.method.as_str()),
@@ -1360,7 +1362,7 @@ pub async fn serve(
                 last_tenant = tenant.as_ref().map(TenantId::as_str),
                 last_sent_on = asked.map(|asked| asked.sent_on),
                 last_open_for = last.as_ref().map(|last| tracing::field::debug(last.open_for)),
-                "stopping: the requests admitted have ended"
+                "stopping: waited for the requests admitted to end"
             );
             stopping.drain
         }
@@ -1403,7 +1405,7 @@ pub async fn serve(
             let served = unless(hurried, closing).await.and_then(Result::ok);
             tracing::info!(
                 took = ?began.elapsed(),
-                all_closed = served.is_some(),
+                in_time = served.is_some(),
                 "stopping: waited for the connections to close"
             );
             served.map_or(Ok(()), served_by)
