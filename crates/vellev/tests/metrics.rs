@@ -324,6 +324,21 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
     };
     assert_eq!(value("vellev_flush_failures_total"), Some(0.0), "{text}");
     assert_eq!(value("vellev_writes_backlogged_total"), Some(0.0), "{text}");
+    assert_eq!(
+        value("vellev_writes_over_capacity_total"),
+        Some(0.0),
+        "{text}"
+    );
+    assert_eq!(
+        value("vellev_writes_held_for_own_writes_total"),
+        Some(0.0),
+        "{text}"
+    );
+    assert_eq!(
+        value("vellev_writes_held_for_dead_rows_total"),
+        Some(0.0),
+        "{text}"
+    );
     // What shows a node refusing at capacity (DW-1052): there before the
     // first refusal, so that an alert on its rise has where to rise from.
     assert_eq!(
