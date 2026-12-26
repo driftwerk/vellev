@@ -1014,10 +1014,7 @@ async fn a_tenant_takes_a_backup_up_with_the_commit_that_restores_it_and_nothing
     let (held, _) = lease(h, &key, &node("a")).await;
     let own = taken_up(h, tenant).await;
     let to_be = adoption(5);
-    assert!(c
-        .adopt_on_commit(&key, held.generation, &to_be)
-        .await
-        .unwrap());
+    assert!(c.adopt_on_commit(&held, &to_be).await.unwrap());
     assert_eq!(taken_up(h, tenant).await, own, "nothing is taken yet");
 
     // No commit but the one named is made meanwhile, and it takes nothing.
@@ -1064,10 +1061,7 @@ async fn a_tenant_takes_a_backup_up_with_the_commit_that_restores_it_and_nothing
         taken_up(h, tenant).await,
         (to_be.lineage, Vec::new(), Some(HOUR))
     );
-    assert!(!c
-        .adopt_on_commit(&key, held.generation, &adoption(9))
-        .await
-        .unwrap());
+    assert!(!c.adopt_on_commit(&held, &adoption(9)).await.unwrap());
 }
 
 async fn an_adoption_is_noted_only_for_an_empty_tenant_without_keys_by_the_lease_named(
@@ -1075,20 +1069,27 @@ async fn an_adoption_is_noted_only_for_an_empty_tenant_without_keys_by_the_lease
 ) {
     let c = h.coordinator();
     let to_be = adoption(3);
-    let noted = |key: PartitionKey, generation: Generation| {
+    let noted = |lease: Lease| {
         let to_be = to_be.clone();
-        async move { c.adopt_on_commit(&key, generation, &to_be).await.unwrap() }
+        async move { c.adopt_on_commit(&lease, &to_be).await.unwrap() }
     };
-    assert!(!noted(key(), Generation(1)).await, "no partition");
     let key = registered(h).await;
     let tenant = &key.tenant;
     let (held, _) = lease(h, &key, &node("a")).await;
-    let moved = Generation(held.generation.0 + 1);
-    assert!(!noted(key.clone(), moved).await, "not the lease held");
+    let unknown = Lease {
+        key: self::key(),
+        ..held.clone()
+    };
+    assert!(!noted(unknown).await, "no partition");
+    let moved = Lease {
+        generation: Generation(held.generation.0 + 1),
+        ..held.clone()
+    };
+    assert!(!noted(moved).await, "not the lease held");
 
     let issued = c.issue_key(tenant, uuid::Uuid::new_v4(), &[9; 32]).await;
     let issued = issued.unwrap().unwrap();
-    assert!(!noted(key.clone(), held.generation).await, "it has a key");
+    assert!(!noted(held.clone()).await, "it has a key");
     assert!(c.revoke_key(tenant, issued.id).await.unwrap());
 
     let other = beside(&key, 1);
@@ -1096,19 +1097,16 @@ async fn an_adoption_is_noted_only_for_an_empty_tenant_without_keys_by_the_lease
     let (elsewhere, _) = lease(h, &other, &node("a")).await;
     c.commit(&elsewhere, commit(1, "m1")).await.unwrap();
     assert!(
-        !noted(key.clone(), held.generation).await,
+        !noted(held.clone()).await,
         "another partition of it has committed"
     );
     assert!(c.remove(&other).await.unwrap());
-    assert!(noted(key.clone(), held.generation).await);
+    assert!(noted(held.clone()).await);
 
     let restoring = adopting_commit(3, "restored", to_be.lineage);
     assert!(c.commit(&held, restoring).await.is_ok());
     assert_eq!(identity(h, tenant).await.unwrap().lineage, to_be.lineage);
-    assert!(
-        !noted(key.clone(), held.generation).await,
-        "it has committed"
-    );
+    assert!(!noted(held.clone()).await, "it has committed");
 }
 
 async fn an_adoption_is_given_up_replaced_or_outlived_by_its_lease(h: &dyn Harness) {
@@ -1118,9 +1116,9 @@ async fn an_adoption_is_given_up_replaced_or_outlived_by_its_lease(h: &dyn Harne
     let (held, _) = lease(h, &key, &node("a")).await;
     let own = taken_up(h, &key.tenant).await;
     let to_be = adoption(4);
-    let noted = c.adopt_on_commit(&key, held.generation, &to_be);
+    let noted = c.adopt_on_commit(&held, &to_be);
     assert!(noted.await.unwrap());
-    c.adopt_no_more(&key, held.generation).await.unwrap();
+    c.adopt_no_more(&held).await.unwrap();
     let restoring = adopting_commit(4, "m4", to_be.lineage);
     assert!(unadopted(&c.commit(&held, restoring).await));
     c.commit(&held, commit(4, "m4")).await.unwrap();
@@ -1131,7 +1129,7 @@ async fn an_adoption_is_given_up_replaced_or_outlived_by_its_lease(h: &dyn Harne
     let (held, _) = lease(h, &key, &node("a")).await;
     let (first, second) = (adoption(4), adoption(7));
     for to_be in [&first, &second] {
-        let noted = c.adopt_on_commit(&key, held.generation, to_be);
+        let noted = c.adopt_on_commit(&held, to_be);
         assert!(noted.await.unwrap());
     }
     let restoring = adopting_commit(4, "first", first.lineage);
@@ -1152,7 +1150,7 @@ async fn an_adoption_is_given_up_replaced_or_outlived_by_its_lease(h: &dyn Harne
     let (held, _) = lease(h, &key, &node("a")).await;
     let own = taken_up(h, &key.tenant).await;
     let to_be = adoption(4);
-    let noted = c.adopt_on_commit(&key, held.generation, &to_be);
+    let noted = c.adopt_on_commit(&held, &to_be);
     assert!(noted.await.unwrap());
     c.release(&held).await.unwrap();
     let (next, _) = lease(h, &key, &node("b")).await;
@@ -1172,15 +1170,15 @@ async fn an_adoption_is_given_up_only_by_the_lease_it_was_noted_for(h: &dyn Harn
     // adoption up: that is nothing to the second's, which it makes.
     let (stale, _) = lease(h, &key, &node("a")).await;
     let first = adoption(4);
-    let noted = c.adopt_on_commit(&key, stale.generation, &first);
+    let noted = c.adopt_on_commit(&stale, &first);
     assert!(noted.await.unwrap());
     h.pass(&key, TTL + Duration::from_secs(1)).await;
     let (held, _) = lease(h, &key, &node("b")).await;
     assert_ne!(held.generation, stale.generation);
     let to_be = adoption(6);
-    let noted = c.adopt_on_commit(&key, held.generation, &to_be);
+    let noted = c.adopt_on_commit(&held, &to_be);
     assert!(noted.await.unwrap());
-    c.adopt_no_more(&key, stale.generation).await.unwrap();
+    c.adopt_no_more(&stale).await.unwrap();
     assert!(
         adopting(&c.commit(&held, commit(6, "plain")).await),
         "the second's adoption is noted still"
@@ -1198,12 +1196,43 @@ async fn an_adoption_is_given_up_only_by_the_lease_it_was_noted_for(h: &dyn Harn
     let (held, _) = lease(h, &key, &node("a")).await;
     let own = taken_up(h, &key.tenant).await;
     let to_be = adoption(2);
-    let noted = c.adopt_on_commit(&key, held.generation, &to_be);
+    let noted = c.adopt_on_commit(&held, &to_be);
     assert!(noted.await.unwrap());
-    c.adopt_no_more(&key, held.generation).await.unwrap();
+    c.adopt_no_more(&held).await.unwrap();
     let restoring = adopting_commit(2, "restored", to_be.lineage);
     assert!(unadopted(&c.commit(&held, restoring).await));
     assert_eq!(taken_up(h, &key.tenant).await, own);
+}
+
+/// DW-1200: after a restore two holders may have one generation, and only
+/// the one the row is leased to notes an adoption there or gives one up.
+async fn an_adoption_is_noted_and_given_up_only_by_the_holder_of_the_lease(h: &dyn Harness) {
+    let c = h.coordinator();
+    let key = registered(h).await;
+    let (held, _) = lease(h, &key, &node("b")).await;
+    let other = Lease {
+        holder: node("a"),
+        ..held.clone()
+    };
+    // Nothing of the other's is noted, so the holder commits as to any.
+    let first = adoption(1);
+    assert!(!c.adopt_on_commit(&other, &first).await.unwrap());
+    c.commit(&held, commit(1, "m1")).await.unwrap();
+
+    // Nor does it take the place of the holder's own, or give that up.
+    let key = registered(h).await;
+    let (held, _) = lease(h, &key, &node("b")).await;
+    let other = Lease {
+        holder: node("a"),
+        ..held.clone()
+    };
+    let to_be = adoption(2);
+    assert!(c.adopt_on_commit(&held, &to_be).await.unwrap());
+    assert!(!c.adopt_on_commit(&other, &adoption(3)).await.unwrap());
+    c.adopt_no_more(&other).await.unwrap();
+    let restoring = adopting_commit(2, "restored", to_be.lineage);
+    c.commit(&held, restoring).await.unwrap();
+    assert_eq!(taken_up(h, &key.tenant).await.0, to_be.lineage);
 }
 
 async fn a_commit_that_says_it_adopts_is_refused_unless_that_adoption_is_noted_for_its_lease(
@@ -1224,7 +1253,7 @@ async fn a_commit_that_says_it_adopts_is_refused_unless_that_adoption_is_noted_f
     // Noted: made only by the commit that says that lineage, at that
     // position.
     let to_be = adoption(3);
-    let noted = c.adopt_on_commit(&key, held.generation, &to_be);
+    let noted = c.adopt_on_commit(&held, &to_be);
     assert!(noted.await.unwrap());
     let restoring = adopting_commit(3, "m3", unasked);
     assert!(adopting(&c.commit(&held, restoring).await));
@@ -1278,7 +1307,7 @@ async fn a_lease_moved_on_is_told_so_whatever_its_commit_adopts_and_whatever_is_
     let key = registered(h).await;
     let (stale, _) = lease(h, &key, &node("a")).await;
     let first = adoption(2);
-    let noted = c.adopt_on_commit(&key, stale.generation, &first);
+    let noted = c.adopt_on_commit(&stale, &first);
     assert!(noted.await.unwrap());
     h.pass(&key, TTL + Duration::from_secs(1)).await;
     let (held, _) = lease(h, &key, &node("b")).await;
@@ -1295,7 +1324,7 @@ async fn a_lease_moved_on_is_told_so_whatever_its_commit_adopts_and_whatever_is_
     // An adoption noted for it: the stale lease's own, a plain commit, and
     // one saying the very lineage noted for the other.
     let to_be = adoption(2);
-    let noted = c.adopt_on_commit(&key, held.generation, &to_be);
+    let noted = c.adopt_on_commit(&held, &to_be);
     assert!(noted.await.unwrap());
     told(adopting_commit(2, "s", first.lineage), "adopting its own").await;
     told(commit(1, "p"), "plain, another noted").await;
@@ -1343,13 +1372,13 @@ async fn a_commit_is_answered_by_its_lease_then_what_it_follows_then_the_adoptio
                         let own = identity(h, &key.tenant).await.unwrap().lineage;
                         let to_be = adoption(2);
                         if noted == "for the stale lease" {
-                            let noted = c.adopt_on_commit(&key, first.generation, &to_be);
+                            let noted = c.adopt_on_commit(&first, &to_be);
                             assert_eq!(noted.await.unwrap(), !committed, "{cell}");
                         }
                         h.pass(&key, TTL + Duration::from_secs(1)).await;
                         let (current, _) = lease(h, &key, &node("b")).await;
                         if noted == "for the current lease" {
-                            let noted = c.adopt_on_commit(&key, current.generation, &to_be);
+                            let noted = c.adopt_on_commit(&current, &to_be);
                             assert_eq!(noted.await.unwrap(), !committed, "{cell}");
                         }
                         let at = u64::from(committed);
@@ -1470,7 +1499,7 @@ async fn a_tenant_given_a_key_or_written_to_elsewhere_meanwhile_takes_nothing_up
     let (held, _) = lease(h, &key, &node("a")).await;
     let own = identity(h, tenant).await.unwrap().lineage;
     let to_be = adoption(2);
-    let noted = c.adopt_on_commit(&key, held.generation, &to_be);
+    let noted = c.adopt_on_commit(&held, &to_be);
     assert!(noted.await.unwrap());
 
     let issued = c.issue_key(tenant, uuid::Uuid::new_v4(), &[9; 32]).await;
@@ -1488,7 +1517,7 @@ async fn a_tenant_given_a_key_or_written_to_elsewhere_meanwhile_takes_nothing_up
         (own, Vec::new(), None),
         "written to, it is some tenant already"
     );
-    c.adopt_no_more(&key, held.generation).await.unwrap();
+    c.adopt_no_more(&held).await.unwrap();
     c.commit(&held, commit(2, "m2")).await.unwrap();
     assert_eq!(identity(h, tenant).await.unwrap().lineage, own);
 }
@@ -1537,7 +1566,7 @@ async fn a_tenant_removed_before_it_took_a_backup_up_is_purged_as_the_tenant_it_
     let (held, _) = lease(h, &key, &node("a")).await;
     let own = identity(h, &key.tenant).await.unwrap().lineage;
     let to_be = adoption(2);
-    let noted = c.adopt_on_commit(&key, held.generation, &to_be);
+    let noted = c.adopt_on_commit(&held, &to_be);
     assert!(noted.await.unwrap());
     assert!(c.remove(&key).await.unwrap());
     let claim = purge_claimed(c, &key.tenant).await.unwrap();
@@ -3764,10 +3793,7 @@ async fn a_commit_that_adopts_a_backup_without_being_a_restore_is_refused(h: &dy
     let c = h.coordinator();
     let (held, _) = lease(h, &key, &node("a")).await;
     let to_be = adoption(2);
-    assert!(c
-        .adopt_on_commit(&key, held.generation, &to_be)
-        .await
-        .unwrap());
+    assert!(c.adopt_on_commit(&held, &to_be).await.unwrap());
     let bare = Commit {
         adopting: Some(to_be.lineage),
         ..commit(2, "m1")
@@ -3864,6 +3890,7 @@ conformance! {
     an_adoption_is_noted_only_for_an_empty_tenant_without_keys_by_the_lease_named,
     an_adoption_is_given_up_replaced_or_outlived_by_its_lease,
     an_adoption_is_given_up_only_by_the_lease_it_was_noted_for,
+    an_adoption_is_noted_and_given_up_only_by_the_holder_of_the_lease,
     a_commit_that_says_it_adopts_is_refused_unless_that_adoption_is_noted_for_its_lease,
     a_lease_moved_on_is_told_so_whatever_its_commit_adopts_and_whatever_is_noted,
     a_commit_repeated_does_not_record_its_restore_again,
@@ -6099,10 +6126,7 @@ async fn postgres_an_adoption_noted_on_a_partition_that_has_committed_is_never_m
     let (held, _) = lease(&pg, &key, &node("a")).await;
     let own = taken_up(&pg, &key.tenant).await;
     let to_be = adoption(2);
-    assert!(c
-        .adopt_on_commit(&key, held.generation, &to_be)
-        .await
-        .unwrap());
+    assert!(c.adopt_on_commit(&held, &to_be).await.unwrap());
     sqlx::query(
         "UPDATE vellev.partitions SET log_position = 1 WHERE tenant = $1 AND partition = $2",
     )
@@ -6144,7 +6168,7 @@ async fn postgres_registering_removing_and_adopting_together_leave_a_tenant_one_
                             c.acquire(&part, &node("a"), TTL).await
                         {
                             let to_be = adoption(u64::from(round) + 2);
-                            let noted = c.adopt_on_commit(&part, lease.generation, &to_be).await;
+                            let noted = c.adopt_on_commit(&lease, &to_be).await;
                             if noted.is_ok_and(|noted| noted) {
                                 let at = u64::from(round) + 2;
                                 let restoring = adopting_commit(at, "m", to_be.lineage);
@@ -6918,6 +6942,34 @@ async fn postgres_a_generation_given_out_again_fences_the_lease_that_had_it_firs
     }
     assert!(held_by(&pg, &key, &second.holder).await);
     c.commit(&second, commit(1, "m2")).await.unwrap();
+}
+
+/// A note left of a lease moved on is left by that lease giving it up, as
+/// in memory, where the unit test of the same name says so.
+#[tokio::test]
+async fn postgres_a_lease_moved_on_gives_up_nothing() {
+    let Some(pg) = Pg::connect().await else {
+        return;
+    };
+    let c = &pg.coordinator;
+    let key = registered(&pg).await;
+    let holder = node("a");
+    let (first, _) = lease(&pg, &key, &holder).await;
+    assert!(c.adopt_on_commit(&first, &adoption(1)).await.unwrap());
+    let (second, _) = lease(&pg, &key, &holder).await;
+    assert_ne!(second.generation, first.generation);
+
+    c.adopt_no_more(&first).await.unwrap();
+    let noted: bool = sqlx::query_scalar(
+        "SELECT adopting IS NOT NULL FROM vellev.partitions
+         WHERE tenant = $1 AND partition = $2",
+    )
+    .bind(key.tenant.as_str())
+    .bind(i64::from(key.partition.0))
+    .fetch_one(&pg.pool)
+    .await
+    .unwrap();
+    assert!(noted);
 }
 
 #[tokio::test]
