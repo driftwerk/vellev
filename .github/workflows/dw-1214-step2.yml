@@ -1,0 +1,39 @@
+# DW-1214 scratch. DO NOT MERGE.
+# fmt, clippy and all of vellev-node, on step 2 with the older test updated.
+name: DW-1214 step 2
+on:
+  push:
+    branches: ['dw-1214-check-16']
+permissions:
+  contents: read
+jobs:
+  all:
+    name: All in place
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: vellev-node
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-node --no-fail-fast
