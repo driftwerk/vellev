@@ -4,7 +4,7 @@
 //! begins none is, and the node waits for those admitted to end: within a
 //! bound, past which they are cut.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,9 @@ pub(crate) struct Admission {
     cut: watch::Sender<bool>,
     /// The last request to end since draining began.
     last: Mutex<Option<Ended>>,
+    /// Requests turned away since draining began: those that came here
+    /// themselves, and those another node sent on.
+    refused: [AtomicU64; 2],
 }
 
 /// A request admitted, for as long as this is held.
@@ -55,6 +58,7 @@ impl Default for Admission {
             ended: Notify::new(),
             cut: watch::channel(false).0,
             last: Mutex::new(None),
+            refused: Default::default(),
         }
     }
 }
@@ -78,6 +82,18 @@ impl Admission {
 
     pub(crate) fn open(&self) -> usize {
         self.state.load(Ordering::SeqCst) & !DRAINING
+    }
+
+    /// Count a request turned away.
+    pub(crate) fn refuse(&self, sent_on: bool) {
+        self.refused[usize::from(sent_on)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many were turned away until now: of those that came here
+    /// themselves, and of those another node sent on.
+    pub(crate) fn refused(&self) -> [u64; 2] {
+        let [direct, sent_on] = &self.refused;
+        [direct, sent_on].map(|count| count.load(Ordering::Relaxed))
     }
 
     /// Take the last request to end since draining began, of those that

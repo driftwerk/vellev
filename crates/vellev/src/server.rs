@@ -549,8 +549,10 @@ async fn admitting(Shared(app): Shared<App>, request: Request, next: Next) -> Re
         sent_on: request.headers().contains_key(FORWARDED),
         at: Instant::now(),
     };
+    let sent_on = asked.sent_on;
     let admitted = app.admission.admit();
     let Some(_admitted) = admitted.map(|admitted| admitted.asking(asked)) else {
+        app.admission.refuse(sent_on);
         unplaced();
         return ApiError::unavailable("the node is stopping")
             .after(HANDING_OVER_RETRY)
@@ -1388,6 +1390,13 @@ pub async fn serve(
     settled.await;
     if let Some(node) = app.started() {
         node.shutdown().await;
+        // No tenant is held from here on, so none is sent on because of it.
+        let [direct, sent_on] = app.admission.refused();
+        tracing::info!(
+            direct,
+            sent_on,
+            "stopping: requests refused until the tenants went"
+        );
         let marking = Instant::now();
         // What was committed since the last round, so that a restore to any
         // earlier point is noticed. A failure only warns.
@@ -1403,9 +1412,13 @@ pub async fn serve(
             let began = Instant::now();
             let closing = tokio::time::timeout(drain, &mut server);
             let served = unless(hurried, closing).await.and_then(Result::ok);
+            let [refused_direct, refused_sent_on] = app.admission.refused();
             tracing::info!(
                 took = ?began.elapsed(),
                 in_time = served.is_some(),
+                // Since refusals began, those already logged included.
+                refused_direct,
+                refused_sent_on,
                 "stopping: waited for the connections to close"
             );
             served.map_or(Ok(()), served_by)
