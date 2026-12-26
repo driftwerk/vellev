@@ -309,7 +309,8 @@ impl Cluster {
             .await
     }
 
-    async fn unstarted_with(
+    /// As [`Self::unstarted`], of settings `adjusted`.
+    pub async fn unstarted_with(
         &self,
         urls: &[String],
         advertised: Option<&str>,
