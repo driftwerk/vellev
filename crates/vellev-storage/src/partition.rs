@@ -1649,10 +1649,10 @@ pub struct Writer {
     /// What a test has run before an encode waits for its turn.
     #[cfg(test)]
     before_encoding: std::sync::Mutex<Option<Hook>>,
-    /// Run under the state's lock as a commit is applied, if a test has set
-    /// one.
+    /// Run under the state's lock as a commit that is made changes the
+    /// state, if a test has set one.
     #[cfg(test)]
-    applying_hook: std::sync::Mutex<Option<Hook>>,
+    changing_hook: std::sync::Mutex<Option<Hook>>,
     /// The stop of the merge under way, if one is: see
     /// [`Self::stop_merges`].
     merge_stop: Arc<std::sync::Mutex<Option<Stop>>>,
@@ -2188,7 +2188,7 @@ impl Writer {
             #[cfg(test)]
             before_encoding: std::sync::Mutex::new(None),
             #[cfg(test)]
-            applying_hook: std::sync::Mutex::new(None),
+            changing_hook: std::sync::Mutex::new(None),
             merge_stop: Arc::default(),
             merge_stop_at: std::sync::Mutex::new(None),
             merges_stopped: AtomicU64::new(0),
@@ -2678,7 +2678,7 @@ impl Writer {
                 let lag = self.lag.clone();
                 let wait = turn.lock_wait();
                 #[cfg(test)]
-                let hook = self.applying_hook.lock().expect("hook lock").clone();
+                let hook = self.changing_hook.lock().expect("hook lock").clone();
                 turn.at_once(move || {
                     // Coded first, while readers may still read; the apply
                     // under the lock then only stores the codes.
@@ -2948,9 +2948,15 @@ impl Writer {
                 self.publish(&turn, filed, None, None).await?;
                 let adopting = Instant::now();
                 let wait = turn.lock_wait();
+                #[cfg(test)]
+                let hook = self.changing_hook.lock().expect("hook lock").clone();
                 wait.begins();
                 let mut adopted = self.partition.adopting(|state| {
                     wait.over();
+                    #[cfg(test)]
+                    if let Some(Hook(run)) = hook {
+                        run();
+                    }
                     adopt(state)
                 });
                 adopted.count_in(self.timings.freeing_counted());
@@ -3185,9 +3191,15 @@ impl Writer {
                 // What the coordinator counted with this very commit.
                 let state = state.with_epoch(committed.epoch);
                 let wait = turn.lock_wait();
+                #[cfg(test)]
+                let hook = self.changing_hook.lock().expect("hook lock").clone();
                 wait.begins();
                 let replaced = self.partition.changing(|now| {
                     wait.over();
+                    #[cfg(test)]
+                    if let Some(Hook(run)) = hook {
+                        run();
+                    }
                     std::mem::replace(now, state)
                 });
                 self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -6221,9 +6233,18 @@ impl RestoreFrom<'_> {
                     )
                     .await?;
                 let state = state.with_epoch(committed.epoch);
-                let replaced = writer
-                    .partition
-                    .changing(|now| std::mem::replace(now, state));
+                let wait = turn.lock_wait();
+                #[cfg(test)]
+                let hook = writer.changing_hook.lock().expect("hook lock").clone();
+                wait.begins();
+                let replaced = writer.partition.changing(|now| {
+                    wait.over();
+                    #[cfg(test)]
+                    if let Some(Hook(run)) = hook {
+                        run();
+                    }
+                    std::mem::replace(now, state)
+                });
                 writer.lost.store(false, Ordering::SeqCst);
                 writer.epoch.fetch_add(1, Ordering::SeqCst);
                 writer.lag.put_back(writer.partition.read(State::unflushed));
@@ -7072,6 +7093,78 @@ mod tests {
         }
     }
 
+    /// Wait until the upload `gated` keeps has begun, failing if the commit
+    /// ends without it.
+    async fn uploading<T: std::fmt::Debug>(
+        gated: &Gated,
+        committing: &mut tokio::task::JoinHandle<T>,
+    ) {
+        tokio::select! {
+            () = gated.waiting.notified() => {}
+            ended = committing => panic!("ended with nothing uploaded: {ended:?}"),
+        }
+    }
+
+    /// Wait until a turn of `writer`'s waits for the state, from a thread of
+    /// its own, for a change made on the caller's thread; then let the reader
+    /// go. Gives the turn as it was then, or `None` if it never did wait.
+    fn watched_until_locking(
+        writer: &Writer,
+        let_go: std::sync::mpsc::Sender<()>,
+    ) -> std::thread::JoinHandle<Option<Holding>> {
+        let held = writer.held.clone();
+        std::thread::spawn(move || {
+            let by = std::time::Instant::now() + Duration::from_secs(30);
+            let seen = loop {
+                let holding = *held.lock().unwrap();
+                if holding.is_some_and(|held| held.locking) {
+                    break holding;
+                }
+                if std::time::Instant::now() > by {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let _ = let_go.send(());
+            seen
+        })
+    }
+
+    /// The turn waits for the state once its commit is made, judged against
+    /// all it was allowed, its upload's time among it.
+    fn keeps_all_it_was_allowed(writer: &Writer, held: Holding) {
+        let before = held.before_cut.expect("made");
+        assert!(
+            before >= IN_MEMORY_FLOOR + writer.publish_within(1),
+            "{held:?}"
+        );
+        assert!(held.allowed < before, "{held:?}");
+        assert_eq!(held.allowed_now(), before, "{held:?}");
+    }
+
+    /// Keep what the turn is allowed as each change after a commit begins,
+    /// under the state's lock.
+    fn seen_as_changes_begin(writer: &Writer) -> Arc<std::sync::Mutex<Vec<Holding>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (held, kept) = (writer.held.clone(), seen.clone());
+        *writer.changing_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
+            let held = held.lock().unwrap().expect("held");
+            kept.lock().unwrap().push(held);
+        })));
+        seen
+    }
+
+    /// As the change began the wait was over, and what a hang within it has
+    /// is the short bound.
+    fn has_the_short_bound(seen: &std::sync::Mutex<Vec<Holding>>) {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let held = seen[0];
+        assert!(!held.locking, "{held:?}");
+        assert_eq!(held.allowed_now(), held.allowed, "{held:?}");
+        assert!(Some(held.allowed) < held.before_cut, "{held:?}");
+    }
+
     /// A reader that keeps `writer`'s state until what is given back is
     /// sent to or dropped.
     fn reading(writer: &Writer) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
@@ -7117,7 +7210,7 @@ mod tests {
             let (let_go, kept) = std::sync::mpsc::channel::<()>();
             let kept = std::sync::Mutex::new(kept);
             let (hung, has_hung) = std::sync::mpsc::channel::<()>();
-            *writer.applying_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
+            *writer.changing_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
                 hung.send(()).unwrap();
                 let _ = kept.lock().unwrap().recv();
             })));
@@ -7152,11 +7245,11 @@ mod tests {
             let gated = Gated::keeping("/log/");
             let (writer, _) = writer_on(gated.clone()).await;
             let writer = Arc::new(writer);
-            let committing = tokio::spawn({
+            let mut committing = tokio::spawn({
                 let writer = writer.clone();
                 async move { writer.commit(vec![create()]).await }
             });
-            gated.waiting.notified().await;
+            uploading(&gated, &mut committing).await;
             let (let_go, reader) = reading(&writer);
             gated.go_on.notify_one();
             until_held(&writer, "never waited for the state", |held| held.locking).await;
@@ -7185,11 +7278,11 @@ mod tests {
             let gated = Gated::keeping("/log/");
             let (writer, _) = writer_on(gated.clone()).await;
             let writer = Arc::new(writer);
-            let committing = tokio::spawn({
+            let mut committing = tokio::spawn({
                 let writer = writer.clone();
                 async move { writer.commit(vec![create()]).await }
             });
-            gated.waiting.notified().await;
+            uploading(&gated, &mut committing).await;
             // The one thread, taken before the apply asks for it.
             let (let_go, kept) = std::sync::mpsc::channel::<()>();
             let kept = tokio::task::spawn_blocking(move || {
@@ -7224,6 +7317,7 @@ mod tests {
     async fn a_checkpoint_waiting_behind_a_reader_keeps_all_it_was_allowed() {
         let writer = Arc::new(writer().await);
         writer.commit(vec![create(), upsert(1)]).await.unwrap();
+        let changes = seen_as_changes_begin(&writer);
         let (let_go, reader) = reading(&writer);
         let flushing = tokio::spawn({
             let writer = writer.clone();
@@ -7231,13 +7325,45 @@ mod tests {
         });
         until_held(&writer, "never waited for the state", |held| held.locking).await;
         let held = writer.held.lock().unwrap().expect("held");
-        let before = held.before_cut.expect("made");
-        assert!(held.allowed < before, "{held:?}");
-        assert_eq!(held.allowed_now(), before, "{held:?}");
+        keeps_all_it_was_allowed(&writer, held);
 
         let_go.send(()).unwrap();
         reader.join().unwrap();
         flushing.await.unwrap().unwrap();
+        has_the_short_bound(&changes);
+    }
+
+    /// DW-1173: a restore from another store waiting behind a reader to be
+    /// put in place is not given up sooner than before the cut, and a hang
+    /// as it is put in place has the short bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_waiting_behind_a_reader_keeps_all_it_was_allowed() {
+        let (writer, coordinator) = writer_on(memory()).await;
+        writer.commit(vec![create(), upsert(1)]).await.unwrap();
+        let (source, committed) = own_backup(&writer, &coordinator).await;
+        let restore = Restore {
+            request: vellev_core::RequestId::generate(),
+            asked: [0; 32],
+            from: committed.log_position,
+            from_at: chrono::Utc::now(),
+        };
+        let head = committed.manifest.as_ref();
+        let ready = writer
+            .restore_from(source, head, restore, None, &Always)
+            .await
+            .unwrap();
+        let changes = seen_as_changes_begin(&writer);
+        let (let_go, reader) = reading(&writer);
+        let watching = watched_until_locking(&writer, let_go);
+        ready.commit().await.unwrap();
+
+        let held = watching
+            .join()
+            .unwrap()
+            .expect("never waited for the state");
+        reader.join().unwrap();
+        keeps_all_it_was_allowed(&writer, held);
+        has_the_short_bound(&changes);
     }
 
     /// A merge reads its vectors from a mapped spill as one reads them from
