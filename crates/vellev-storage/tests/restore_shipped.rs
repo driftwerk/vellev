@@ -10,7 +10,7 @@ use vellev_storage::format;
 use vellev_storage::link::{self, Before, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point};
 use vellev_storage::shipper::{Batch, Begin, Shipper};
-use vellev_storage::Transfers;
+use vellev_storage::{Merging, Transfers};
 
 struct Always;
 
@@ -327,6 +327,54 @@ async fn a_file_that_is_not_what_was_shipped_is_refused_not_restored() {
     assert!(
         refused.is_err(),
         "a damaged checkpoint file is not put back"
+    );
+}
+
+/// An index file damaged in the backup store, here in its version byte, is
+/// passed over: the restore goes on without it.
+#[tokio::test]
+async fn a_damaged_shipped_index_file_does_not_stop_a_restore() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await.merging_with(Merging {
+        clustered_above: 4_000,
+        ..Merging::default()
+    });
+    writer.commit(vec![create("notes")]).await.unwrap();
+    let rows: Vec<u32> = (1..=4_100).collect();
+    for batch in rows.chunks(500) {
+        let row = |n: &u32| Mutation::Upsert {
+            collection: name("notes"),
+            id: ObjectId(uuid::Uuid::from_u128(u128::from(*n))),
+            properties: json!({ "n": n }).as_object().unwrap().clone(),
+            vector: Some(vec![(*n as f32).cos(), (*n as f32).sin()]),
+            only_if_version: None,
+        };
+        writer
+            .commit(batch.iter().map(row).collect())
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    // A log after the checkpoint, for the shipper to ship.
+    writer.commit(vec![upsert("notes", 1, 1)]).await.unwrap();
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let files = backup
+        .list(&format!("{}files/", timeline.prefix()))
+        .await
+        .unwrap();
+    let index = files
+        .iter()
+        .find(|file| file.key.ends_with(".index"))
+        .expect("a shipped index file");
+    let mut bytes = backup.get(&index.key).await.unwrap().to_vec();
+    bytes[5] = 0xff;
+    backup.put(&index.key, Bytes::from(bytes)).await.unwrap();
+
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(
+        restored_of(&assembled, &[1, 2, 3]).await,
+        [Some(1), Some(2), Some(3)]
     );
 }
 

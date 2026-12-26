@@ -3319,10 +3319,12 @@ impl Writer {
     /// index, under `names`: the vectors and the segment a part at a time,
     /// the segment last, as an upload puts it, and the index, read whole
     /// and given the copy's key, one at a time of all a restore copies, by
-    /// `indexing`. An index that cannot be read as one, or that indexes
-    /// another segment, is passed over, as every load of the source passed
-    /// it over; one the source cannot give fails the copy, as any file it
-    /// cannot give does.
+    /// `indexing`. An index that cannot be read as one, that the source
+    /// gives as damaged, or that indexes another segment, is passed over,
+    /// as every load of the source passed it over; one the source cannot
+    /// give fails the copy, as any file it cannot give does. A whole one
+    /// stamped newer than this release reads, or the index of this segment
+    /// stamped newer than this writer writes, fails it too.
     ///
     /// The segment the live state holds under the key the source's had,
     /// `donor`, is taken for the copy if the copy is proved to be that
@@ -3350,22 +3352,27 @@ impl Writer {
         if let Some(index) = meta.index {
             self.still(held)?;
             let _one = indexing.lock().await;
-            let frame = source.get(&index).await?;
-            // Its stamp is believed only once the file is seen to be whole,
-            // as decoding it sees first: a damaged one that reads as newer
-            // is as unreadable as any other. A segment or its vectors
-            // damaged so fail the restore whatever their stamp says.
-            match rekeyed_index(&index, &frame, &meta.key, &names.segment) {
+            let read = match source.get(&index).await {
+                // What was shipped is summed as it is read, so that a
+                // damaged file is said here.
+                Err(error) if !matches!(error, StorageError::Corrupt { .. }) => return Err(error),
+                read => read,
+            };
+            // The stamp is acted on only once decoding has seen the file
+            // to be whole: a damaged one that reads as newer is as
+            // unreadable as any other. A segment or its vectors damaged so
+            // fail the restore whatever their stamp says.
+            let stamp = read.as_deref().ok().and_then(crate::format::stamp);
+            match read.and_then(|frame| rekeyed_index(&index, &frame, &meta.key, &names.segment)) {
                 Ok(rekeyed) => {
-                    self.copy_stamped(&index, crate::format::stamp(&frame))?;
-                    drop(frame);
+                    self.copy_stamped(&index, stamp)?;
                     blobs.put(&names.index, rekeyed).await?;
                     files.push((index, names.index));
                 }
                 Err(error) => {
                     // Whole, and written by a release newer than this one.
                     if matches!(error, StorageError::UnsupportedVersion { .. }) {
-                        self.copy_stamped(&index, crate::format::stamp(&frame))?;
+                        self.copy_stamped(&index, stamp)?;
                     }
                     tracing::warn!(key = index, %error, "a segment's index file is not copied");
                     unused = Some(index);
@@ -3406,15 +3413,23 @@ impl Writer {
     /// copy and fails the restore on one that is not whole.
     fn copy_stamped(&self, key: &str, version: Option<u16>) -> Result<()> {
         let writes = self.writes();
-        match version {
-            Some(version) if version > writes => Err(StorageError::InvalidMutation(format!(
-                "{key} is stamped as file format {version}, and this cluster writes format \
-                 {writes}: a restore from it would leave files the release before cannot \
-                 read. Let every node write format {version} (VELLEV_MAX_FORMAT={version}) \
-                 first"
-            ))),
-            _ => Ok(()),
-        }
+        let Some(version) = version.filter(|version| *version > writes) else {
+            return Ok(());
+        };
+        let remedy = match version <= FORMAT_VERSION {
+            true => {
+                format!("Let every node write format {version} (VELLEV_MAX_FORMAT={version}) first")
+            }
+            false => format!(
+                "This release reads formats up to {FORMAT_VERSION}: restore with the release \
+                 that wrote it"
+            ),
+        };
+        Err(StorageError::InvalidMutation(format!(
+            "{key} is stamped as file format {version}, and this cluster writes format \
+             {writes}: a restore from it would leave files the release before cannot read. \
+             {remedy}. If no release wrote that format, the file is damaged"
+        )))
     }
 
     /// Put the file under `from` in `source` into the partition's store

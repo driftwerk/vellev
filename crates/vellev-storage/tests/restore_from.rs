@@ -659,9 +659,10 @@ async fn a_segments_index_file_is_copied_as_its_copys_or_passed_over_as_unusable
     };
     // What becomes of the index file in the source, and whether the copy
     // then has one, or the restore fails.
-    let cases: [(&str, Option<bool>); 6] = [
+    let cases: [(&str, Option<bool>); 7] = [
         ("as it is", Some(true)),
         ("of another segment", Some(false)),
+        ("of another segment, in a format not written", Some(false)),
         ("unreadable", Some(false)),
         ("damaged to say a format no release reads", Some(false)),
         (
@@ -680,6 +681,13 @@ async fn a_segments_index_file_is_copied_as_its_copys_or_passed_over_as_unusable
                 let other = "tenant-a/0/segment/another.segment";
                 let rekeyed = format::rekeyed_index(&key, &frame, &segment, other).unwrap();
                 inner.put(&key, rekeyed).await.unwrap();
+            }
+            "of another segment, in a format not written" => {
+                let frame = inner.get(&key).await.unwrap();
+                let mut other: SegmentIndex = format::decode(&key, Kind::Index, &frame).unwrap();
+                other.segment = "tenant-a/0/segment/another.segment".to_string();
+                let newer = format::encode_as(Kind::Index, DEFAULT_MAX_FORMAT + 1, &other);
+                inner.put(&key, newer.unwrap()).await.unwrap();
             }
             "unreadable" => inner
                 .put(&key, Bytes::from_static(b"no index"))
@@ -766,6 +774,31 @@ async fn a_restore_from_a_source_refuses_an_index_file_of_a_newer_format() {
             "{version}: {outcome:?}"
         );
         assert_eq!(target.committed().await, before, "{version}");
+    }
+}
+
+/// A segment or its vectors, which a restore cannot do without, damaged in
+/// the same byte, still fails it.
+#[tokio::test]
+async fn a_restore_from_a_source_refuses_a_segment_or_vectors_with_a_damaged_version_byte() {
+    let source = Cluster::new().await;
+    indexed(&source, 1).await;
+    for of_vectors in [false, true] {
+        let frozen = frozen(&source).await;
+        let segment = &frozen.checkpoint.as_ref().unwrap().segments[0];
+        let key = match of_vectors {
+            true => segment.vectors.clone().expect("a vectors file"),
+            false => segment.key.clone(),
+        };
+        restamped(&*frozen.source.inner, &key, FORMAT_VERSION + 1).await;
+        let target = Cluster::new().await;
+        let writer = lived_in(&target).await;
+        let before = target.committed().await;
+
+        let outcome = restored_from(&target, &writer, &frozen).await;
+
+        assert!(outcome.is_err(), "{key}: {outcome:?}");
+        assert_eq!(target.committed().await, before, "{key}");
     }
 }
 
