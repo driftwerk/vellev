@@ -554,30 +554,28 @@ requests of about 30 MiB at once killed the node, and so did one sender of
 
 One tenant's data is held to a share of the node besides:
 `VELLEV_TENANT_MEMORY_PERCENT` (60) of `memory.max`, its loaded and unflushed
-live rows together. A write that would take it past is refused with 507
-`over_capacity`, which sending again does not change: delete rows first, or
+live rows together. This is judged by what the node reckons rows take, not by
+the process's measured memory. A write that would take it past is refused with
+507 `over_capacity`, which sending again does not change: delete rows first, or
 give the node more memory. Deletes are always taken, and a write that only
 changes rows there are, taking no more between them than those rows did, is
 taken a twelfth past the share: it is the write's total that is judged, not
 each row. Where it is too much only with other writes still being made, it is
 429 and worth sending again. 0 for the percentage turns this off, and there is
 no such line where the cgroup has no `memory.max`
-(`vellev_writes_over_capacity_total`).
+(`vellev_writes_over_capacity_total`). A node serving tenants with large
+writes needs at least 4 GiB; one with less starts as ever and says so in its
+log.
 
 Rows deleted or replaced stay in memory until a merge leaves them out. While
 they take a tenant more than a sixth past its share, its writes are 429 and
-they are merged away sooner (`vellev_writes_held_for_dead_rows_total`). Where
-they are in segments and no merge this node may build could ever leave them
-out, the write is 507 for good, though deleting more does not help: give the
-node more memory (`vellev_writes_never_fitting_total`, with a warning naming
-the tenant).
-This is judged by what the node reckons rows take, not by the process's
-measured memory, and 0 turns it off. Rows deleted or replaced stay in memory
-until merged away: while they take a tenant a sixth past the share, its
-writes are refused with 429 to be tried again, and it is merged sooner. A
+they are merged away sooner (`vellev_writes_held_for_dead_rows_total`). A
 merge needs room for its build; where there is none the refusals go on, and
-deletes are still taken. A node serving tenants with large writes
-needs at least 4 GiB; one with less starts as ever and says so in its log.
+deletes are still taken. A write is 507 for good here only where it is past
+that sixth by itself, none of the tenant's rows is still unflushed, and no
+merge this node may build could ever leave the dead out: give the node more
+memory (`vellev_writes_never_fitting_total`, with a warning naming the
+tenant).
 
 The client crate asks again after a 429, up to its `attempts` (4); a bulk
 load is to keep waiting and asking past that, which it does with

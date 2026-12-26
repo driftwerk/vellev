@@ -257,10 +257,12 @@ pub(crate) enum Refusal {
     /// It would not fit unless it only corrects: to be asked again with
     /// [`Share::corrects`] said.
     LookUp,
-    /// Dead rows take the tenant, at `held` bytes with this write, too far
-    /// past its share for now.
+    /// Dead rows take the tenant, at `held` bytes with this write and those
+    /// under way, too far past its share. `alone` where this write does by
+    /// itself: only then may it be refused for good.
     Dead {
         held: usize,
+        alone: bool,
     },
 }
 
@@ -694,14 +696,14 @@ impl Unflushed {
                 return Err(Refusal::Refused(self.full(work)));
             }
         }
-        let actual = figures
-            .resident
-            .saturating_add(bytes)
-            .saturating_add(in_flight);
-        if figures.resident > figures.resident_live
-            && actual > capacity.saturating_add(capacity / FOR_THE_DEAD)
-        {
-            return Err(Refusal::Dead { held: actual });
+        let by_itself = figures.resident.saturating_add(bytes);
+        let actual = by_itself.saturating_add(in_flight);
+        let most = capacity.saturating_add(capacity / FOR_THE_DEAD);
+        if figures.resident > figures.resident_live && actual > most {
+            return Err(Refusal::Dead {
+                held: actual,
+                alone: by_itself > most,
+            });
         }
         Ok(())
     }

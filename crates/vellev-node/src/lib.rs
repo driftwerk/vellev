@@ -1566,16 +1566,18 @@ impl Tenant {
     /// tenant past its share are what the live rows alone do not show: they
     /// are had merged away sooner, and the write is to be tried again.
     fn refused(&self, refusal: Refusal) -> NodeError {
-        let held = match refusal {
+        let (held, alone) = match refusal {
             Refusal::Refused(refused) => return refused,
-            Refusal::Dead { held } => held,
+            Refusal::Dead { held, alone } => (held, alone),
             Refusal::LookUp => unreachable!("asked again with what was looked up"),
         };
         let capacity = self.capacity.unwrap_or(usize::MAX);
         // Those still unflushed go with a flush, and those in segments with
         // a merge. None of them unflushed, and no merge that could ever be
-        // built: trying again would change nothing.
-        if self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
+        // built: trying again would change nothing. Unless the write is over
+        // only beside others under way, which may yet come to nothing, or be
+        // this very write.
+        if alone && self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
             self.unflushed.never_fits(&self.work, held, capacity);
             return NodeError::OverCapacity {
                 tenant: self.work.id.clone(),
