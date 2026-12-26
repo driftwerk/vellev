@@ -207,11 +207,19 @@ impl Published {
         self.reclaiming.load(Ordering::SeqCst)
     }
 
-    /// Start or stop reclaiming dead rows, and publish afresh where that
-    /// changes which merges are due.
-    pub(crate) fn set_reclaiming(&self, to: bool) {
-        if self.reclaiming.swap(to, Ordering::SeqCst) != to {
+    /// Reclaim dead rows, and publish afresh where that changes which merges
+    /// are due.
+    pub(crate) fn start_reclaiming(&self) {
+        if !self.reclaiming.swap(true, Ordering::SeqCst) {
             self.republish();
+        }
+    }
+
+    /// Stop reclaiming, and publish what `state`, whose lock the caller holds,
+    /// then comes to.
+    pub(crate) fn stop_reclaiming(&self, state: &State) {
+        if self.reclaiming.swap(false, Ordering::SeqCst) {
+            self.publish(state);
         }
     }
 
