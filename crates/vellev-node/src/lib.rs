@@ -4709,6 +4709,8 @@ impl Inner {
                 open.may_write(tenant)?;
                 let other = open.tenants.get(tenant).and_then(|other| other.get());
                 if let Some(writer) = other.filter(|writer| writer.held()) {
+                    // Its lease is for whoever listed it to give up.
+                    // (removed for the failing proof)
                     return Ok(writer.clone());
                 }
             }
@@ -4764,10 +4766,10 @@ impl Inner {
             // Before it is listed or returned, so that it is held.
             if let Some(renewed) = renewed {
                 let mut deadline = writer.work.deadline();
-                let _ = (&mut deadline, renewed);
+                *deadline = (*deadline).max(renewed);
             }
             // Listed meanwhile by another caller.
-            if !opening.unlisted.load(Ordering::Relaxed) {
+            if !opening.unlisted.load(Ordering::Relaxed) || listed_here(&open) {
                 return Ok(writer);
             }
             let theirs = open.tenants.get(tenant).and_then(|other| other.get());
@@ -4789,22 +4791,22 @@ impl Inner {
                         // Still trying, it may yet open a writer of its own.
                         replaced.unlisted.store(true, Ordering::Relaxed);
                         if let Some(older) = replaced.get() {
-                            let _ = older;
+                            older.work.hold.lose(Lost::Lease);
                         }
                     }
                     return Ok(writer);
                 }
             };
-            let lost_before = writer.work.hold.is_lost(); writer.work.hold.lose(match fenced {
-                true => Lost::LetGo,
+            writer.work.hold.lose(match fenced {
+                true => Lost::Lease,
                 false => Lost::LetGo,
             });
-            let ours = !lost_before;
+            let ours = !opening.given_up.swap(true, Ordering::Relaxed);
             (refused, ours && !writer.work.hold.lease_was_lost())
         };
         // Nothing else knows of this writer, so its lease is given up here.
         if give_up {
-            self.release(&lease, renewed.is_some()).await;
+            self.release(&lease, true).await;
         }
         Err(refused)
     }
@@ -5610,6 +5612,26 @@ mod tests {
         assert_eq!(node.leases().released, 0);
         let now = node.0.opened().tenants.get(&id).cloned().unwrap();
         assert!(Arc::ptr_eq(&now, &listed));
+    }
+
+    /// A retry that took a writer the node lists does not give its lease up
+    /// once shutdown has given it up (DW-1058).
+    #[tokio::test]
+    async fn a_retry_that_took_a_listed_writer_releases_nothing_of_it() {
+        let (node, _, id) = a_node_with_acme().await;
+        let writer = node.tenant(&id).await.unwrap();
+        // An entry the node dropped as a try on it failed.
+        let borrowing = Opening::default();
+        borrowing.unlisted.store(true, Ordering::Relaxed);
+        let taken = node.0.trying(&id, &borrowing).await.unwrap();
+        assert!(Arc::ptr_eq(&taken, &writer));
+        node.shutdown().await;
+        assert_eq!(node.leases().released, 1);
+
+        let refused = node.0.list_writer(&id, &borrowing, taken).await;
+
+        assert!(matches!(refused, Err(NodeError::Stopped)));
+        assert_eq!(node.leases().released, 1, "one lease counted twice");
     }
 }
 
