@@ -505,7 +505,7 @@ with 429 and a `retry-after` past that bound or near the memory limit
 (`vellev_writes_held_for_memory_total`; those refused as the whole node's
 memory was at its line are counted in
 `vellev_writes_held_at_memory_line_total` too). Deletes and changes to collections,
-which add no rows, are always taken. **This does not bound the node's
+which add no rows, are not refused for memory. **This does not bound the node's
 memory: large writes can still get it killed, even one sender at a time.**
 In tests on 2 GiB, 20
 requests of about 30 MiB at once killed the node, and so did one sender of
@@ -580,6 +580,16 @@ restarted. It was measured with one tenant, of one layout of segments, on a
 2 GiB node: two large tenants opening together are not measured, and that the
 same percentage holds on a larger node is assumed. A tenant already over its
 share is not helped by it: its node may need more memory to open it.
+
+Nor is it restart protection yet. A tenant can be loaded twice: a read, or the
+warm-up, opens a copy of it, a write then opens it for writing beside that copy,
+and the copy is dropped only once that open is done. Until the change that lets
+the copy go first (#366, DW-1214), do not count on the share to keep a node up.
+
+A tenant more than a twelfth past its share, as one can be on upgrade, is
+refused every write that adds anything, one that makes a row smaller among
+them, as the old row stays until a merge leaves it out: delete rows first.
+Deletes, and writes that change nothing, are taken.
 
 Rows deleted or replaced stay in memory until a merge leaves them out. While
 they take a tenant more than a sixth past its share, its writes are 429 and

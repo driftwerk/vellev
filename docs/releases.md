@@ -92,7 +92,10 @@ A tenant's share is `VELLEV_TENANT_MEMORY_PERCENT` of the cgroup's
 when the node is upgraded is refused writes that add to it from then on**:
 delete rows, raise the share, or give the node more memory. A write that only
 changes rows there are, taking no more between them than they did, is taken a
-twelfth past it. New counters: `vellev_writes_over_capacity_total`,
+twelfth past it. A tenant further past than that is refused every write that
+adds anything, one that makes a row smaller among them, as the old row stays
+until a merge leaves it out: delete rows first. Deletes, and writes that change
+nothing, are taken. New counters: `vellev_writes_over_capacity_total`,
 `vellev_writes_held_for_own_writes_total`,
 `vellev_writes_held_for_dead_rows_total`,
 `vellev_writes_held_at_memory_line_total` (those of the writes held for memory
@@ -108,6 +111,12 @@ of 2 GiB was killed while opening one holding 904 MiB, with nothing waiting to
 be saved, on 6 of 6 first starts. No rows were lost, and a node of 8 GiB
 opened a tenant of 1,094 MiB.
 Earlier releases have no limit on how much one tenant holds in total.
+
+**Nor is the share restart protection yet.** A tenant can be loaded twice: a
+read, or the warm-up, opens a copy of it, a write then opens it for writing
+beside that copy, and the copy is dropped only once that open is done. Until
+the change that lets the copy go first (#366, DW-1214), do not count on the
+share to keep a node up.
 
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
