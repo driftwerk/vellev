@@ -7333,6 +7333,35 @@ mod tests {
         has_the_short_bound(&changes);
     }
 
+    /// DW-1173: and so is a restore within the writer's own store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_in_place_waiting_behind_a_reader_keeps_all_it_was_allowed() {
+        let (writer, coordinator) = writer_on(memory()).await;
+        writer.commit(vec![create(), upsert(1)]).await.unwrap();
+        writer.flush().await.unwrap();
+        let kept = coordinator
+            .committed(&writer.lease.key)
+            .await
+            .unwrap()
+            .unwrap();
+        writer.commit(vec![upsert(2)]).await.unwrap();
+        let changes = seen_as_changes_begin(&writer);
+        let (let_go, reader) = reading(&writer);
+        let watching = watched_until_locking(&writer, let_go);
+        writer
+            .restore(kept.manifest.as_ref(), kept.log_position)
+            .await
+            .unwrap();
+
+        let held = watching
+            .join()
+            .unwrap()
+            .expect("never waited for the state");
+        reader.join().unwrap();
+        keeps_all_it_was_allowed(&writer, held);
+        has_the_short_bound(&changes);
+    }
+
     /// DW-1173: a restore from another store waiting behind a reader to be
     /// put in place is not given up sooner than before the cut, and a hang
     /// as it is put in place has the short bound.
