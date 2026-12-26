@@ -346,6 +346,7 @@ def fill():
             PUBLISHED["bytes"] = steady("published")
         merge_bytes = os.environ.get("MERGE_BYTES", "")
         os.environ["MERGE_BYTES"] = "1"
+        time.sleep(35)
         remake(4, os.environ.get("PUBLISH_FLUSH_ROWS", ""))
         up()
         flushed()
@@ -366,12 +367,20 @@ def fill():
         PUBLISHED["bytes"] = steady("published")
         # What is live is what the node says as it refuses a write at a share of 1%.
         os.environ["TENANT_PCT"] = "1"
+        time.sleep(35)
         remake(4, os.environ.get("PUBLISH_FLUSH_ROWS", ""))
         up()
-        flushed()
-        status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(9_000_000, 10, pool), 120)
+        # A write first, so that this node opens the tenant as its writer.
+        for _ in range(60):
+            status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(9_000_000, 10, pool), 120)
+            if status not in (429, 503):
+                break
+            time.sleep(3)
         print(f"BEFORE RESTART: held {steady('before restart')} bytes; {total()} rows live; "
               f"a probe answered {status} {said[:300]!r}", flush=True)
+        if status != 507:
+            print("OUTAGE VOID: the probe was not refused with the live figure", flush=True)
+            sys.exit(2)
         os.environ["TENANT_PCT"] = ""
         os.environ["MERGE_BYTES"] = merge_bytes
     held = PUBLISHED["bytes"] >> 20
@@ -1104,6 +1113,9 @@ def three_states(order):
                 missing_figures.append(f"{label}: peak")
             if not first["died"] and (not said_held or first["opened"] is None):
                 missing_figures.append(f"{label}: size or time to open")
+            opens = sum(" open: " in m for m in marks)
+            if os.environ.get("DEAD_TARGET") and opens != 1:
+                missing_figures.append(f"{label}: VOID, {opens} opens, not one")
             if not marks:
                 missing_figures.append(f"{label}: log marks")
             logs_waiting = sorted({m.split("waiting: ")[1].split()[0] for m in marks if "waiting: " in m})
