@@ -3777,12 +3777,14 @@ impl Node {
             // the tenant be made again meanwhile.
             if let Some(removed) = &removed {
                 removed.unlisted.store(true, Ordering::Relaxed);
+                // Under the lock, so that no caller finds the tenant
+                // unlisted and its writer still held.
+                if let Some(opened) = removed.get() {
+                    opened.work.hold.lose(Lost::Dropped);
+                }
             }
             removed
         };
-        if let Some(opened) = opening.as_ref().and_then(|opening| opening.get()) {
-            opened.work.hold.lose(Lost::Dropped);
-        }
         // What is left of its history is forgotten by its purge, under the
         // claim that purges it, a batch at a time.
         Ok(existed)
@@ -4731,8 +4733,9 @@ impl Inner {
     /// A try at the writer of `opening`. Made on an entry the node no longer
     /// lists, after an earlier try failed, it takes a writer the node has
     /// opened meanwhile rather than take the lease from it. It waits on no
-    /// other opening, and lists nothing until it has succeeded, so that
-    /// opens that fail never queue behind each other.
+    /// other opening, and lists nothing until it has succeeded, so that a
+    /// caller arriving after a failed open never waits behind an earlier
+    /// try. Callers already sharing one entry take turns.
     async fn trying(&self, tenant: &TenantId, opening: &Opening) -> Result<Arc<Tenant>> {
         {
             let open = self.opened();
