@@ -5411,7 +5411,7 @@ mod tests {
 
         let listed = node.0.list_writer(&id, &opening, writer.clone()).await;
 
-        let refused = listed.err().expect("the writer was not refused");
+        let refused = listed.expect_err("the writer was not refused");
         assert!(!node.0.opened().tenants.contains_key(&id), "listed");
         assert!(!writer.held(), "the hold was kept");
         assert_eq!(coordinator.holder(&key(&id)).await.unwrap(), None);
