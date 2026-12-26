@@ -2041,9 +2041,6 @@ pub struct Writer {
     merges_spared: AtomicBool,
     /// Merges refused for that.
     merges_refused: AtomicU64,
-    /// Set while dead rows are to be merged away sooner than they would be:
-    /// see [`Writer::reclaim_dead`].
-    reclaiming: AtomicBool,
     /// How many rows passes hold the writer's segments off the async
     /// threads: one begins only under `merge_stop`'s lock, and is read
     /// under it.
@@ -2790,7 +2787,6 @@ impl Writer {
             lost: AtomicBool::new(false),
             merges_spared: AtomicBool::new(false),
             merges_refused: AtomicU64::new(0),
-            reclaiming: AtomicBool::new(false),
             rows_passes: Arc::default(),
             merge_task: std::sync::Mutex::new(None),
             merge_builds: MergeBuilds::new(MERGE_BUILDS),
@@ -4919,35 +4915,37 @@ impl Writer {
             // And what its turn takes of the allowance, if there is one.
             let limited = self.merge_builds.limited();
             let (merging, reclaiming) = self.merging_in_room();
-            let ((reckoned, over_cap), passed_over) = self.partition.read(|state| {
-                let plan = |merging: &Merging| match reclaiming {
-                    true => state.merge_reclaiming(merging, spilled),
-                    false => state.merge_within(merging, spilled),
-                };
-                let (merge, over_cap) = plan(&merging);
-                // Only by a round that planned with it set: one planned
-                // before rows were to be reclaimed found nothing of theirs.
-                if merge.is_none() && reclaiming {
-                    self.reclaiming.store(false, Ordering::SeqCst);
-                }
-                // Whether the merge due was passed over for want of room,
-                // for another or for none.
-                let passed_over = merging.room != usize::MAX && {
-                    let unbounded = Merging {
-                        room: usize::MAX,
-                        ..merging
+            let ((reckoned, over_cap), passed_over, none_to_reclaim) =
+                self.partition.read(|state| {
+                    let plan = |merging: &Merging| match reclaiming {
+                        true => state.merge_reclaiming(merging, spilled),
+                        false => state.merge_within(merging, spilled),
                     };
-                    plan(&unbounded).0 != merge
-                };
-                let reckoned = merge.map(|merge| match limited {
-                    true => {
-                        let above = merging.clustered_above;
-                        state.merge_reckoning(&merge, above, spilled).peak()
-                    }
-                    false => 0,
+                    let (merge, over_cap) = plan(&merging);
+                    // Whether the merge due was passed over for want of room,
+                    // for another or for none.
+                    let passed_over = merging.room != usize::MAX && {
+                        let unbounded = Merging {
+                            room: usize::MAX,
+                            ..merging
+                        };
+                        plan(&unbounded).0 != merge
+                    };
+                    let reckoned = merge.map(|merge| match limited {
+                        true => {
+                            let above = merging.clustered_above;
+                            state.merge_reckoning(&merge, above, spilled).peak()
+                        }
+                        false => 0,
+                    });
+                    let none_to_reclaim = reclaiming && merge.is_none();
+                    ((reckoned, over_cap), passed_over, none_to_reclaim)
                 });
-                ((reckoned, over_cap), passed_over)
-            });
+            // Only by a round that planned with it set: one planned before
+            // rows were to be reclaimed found nothing of theirs.
+            if none_to_reclaim {
+                self.partition.state.set_reclaiming(false);
+            }
             self.note_over_cap(over_cap);
             self.note_passed_over(passed_over);
             let bytes = reckoned.map(|reckoned| match limited {
@@ -5064,7 +5062,7 @@ impl Writer {
     /// memory it is short of. Each rewrite needs room for its build, as any
     /// merge does.
     pub fn reclaim_dead(&self) {
-        self.reclaiming.store(true, Ordering::SeqCst);
+        self.partition.state.set_reclaiming(true);
     }
 
     /// Whether dead rows are held that no merge will give back: a rewrite of
@@ -5497,15 +5495,14 @@ impl Writer {
     /// whether dead rows are being reclaimed: a merge is then planned by
     /// [`State::merge_reclaiming`].
     fn merging_in_room(&self) -> (Merging, bool) {
-        let reclaiming = self.reclaiming.load(Ordering::SeqCst);
-        let stale = match reclaiming {
-            true => self.merging.stale.min(RECLAIMED_STALE),
-            false => self.merging.stale,
+        let reclaiming = self.partition.state.reclaiming();
+        let merging = match reclaiming {
+            true => self.merging.reclaiming(),
+            false => self.merging,
         };
         let merging = Merging {
-            stale,
             room: self.merge_builds.room(),
-            ..self.merging
+            ..merging
         };
         (merging, reclaiming)
     }

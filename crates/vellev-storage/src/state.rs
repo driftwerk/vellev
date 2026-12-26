@@ -77,6 +77,17 @@ pub struct Merging {
     pub room: usize,
 }
 
+impl Merging {
+    /// These, while dead rows are reclaimed: a segment is rewritten for no
+    /// more than [`crate::RECLAIMED_STALE`] of it dead.
+    pub(crate) fn reclaiming(self) -> Self {
+        Self {
+            stale: self.stale.min(crate::RECLAIMED_STALE),
+            ..self
+        }
+    }
+}
+
 impl Default for Merging {
     fn default() -> Self {
         Self {

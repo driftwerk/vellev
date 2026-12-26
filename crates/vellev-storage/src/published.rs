@@ -83,6 +83,10 @@ pub(crate) struct Published {
     /// How the partition's writer merges, once one has said, with what its
     /// vectors going up hold in memory if its store spills them.
     merging: Mutex<Option<(Merging, Option<usize>)>>,
+    /// Whether dead rows are being reclaimed (see
+    /// [`crate::Writer::reclaim_dead`]): a merge is then planned, and told
+    /// due, by [`State::merge_reclaiming`].
+    reclaiming: std::sync::atomic::AtomicBool,
     /// What a checkpoint took out of the state still holds, until it is
     /// freed: see [`Self::freeing`].
     freeing: Arc<AtomicUsize>,
@@ -192,9 +196,26 @@ impl Published {
         let mut figures = state.figures();
         if let Some((merging, spilled)) = &*self.merging.lock().expect("merging lock") {
             figures.full_unclustered = state.full_unclustered(merging);
-            figures.merge_due = state.merge_within(merging, *spilled).0.is_some();
+            let due = match self.reclaiming() {
+                true => state.merge_reclaiming(&merging.reclaiming(), *spilled),
+                false => state.merge_within(merging, *spilled),
+            };
+            figures.merge_due = due.0.is_some();
         }
         *self.figures.lock().expect("figures lock") = figures;
+    }
+
+    /// Whether dead rows are being reclaimed.
+    pub(crate) fn reclaiming(&self) -> bool {
+        self.reclaiming.load(Ordering::SeqCst)
+    }
+
+    /// Start or stop reclaiming dead rows, and publish afresh where that
+    /// changes which merges are due.
+    pub(crate) fn set_reclaiming(&self, to: bool) {
+        if self.reclaiming.swap(to, Ordering::SeqCst) != to {
+            self.republish();
+        }
     }
 
     /// Count full segments, and tell a merge due, as `merging` and `spilled`
