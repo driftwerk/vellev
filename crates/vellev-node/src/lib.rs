@@ -1707,7 +1707,6 @@ impl Tenant {
             .restore_recorded(head.as_ref(), restore.clone(), adopting)
             .await
             .map_err(|error| self.work.told(error))?;
-        self.work.round_for_merge_due();
         Ok(Restored {
             restore,
             incarnation: self.work.writer.partition().incarnation(),
@@ -1773,6 +1772,9 @@ impl Tenant {
                 Ok(None) => work.await,
                 Err(failure) => Err(failure),
             };
+            // Whatever it was restored from, the segments it left may have a
+            // merge due.
+            ending.tenant.work.round_for_merge_due();
             (restored, ending)
         });
         self.work.hold.stops(restoring.abort_handle());

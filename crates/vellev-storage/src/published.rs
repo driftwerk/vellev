@@ -170,7 +170,8 @@ impl Published {
     /// follows the changes in their order: for any change of its segments
     /// (a flush, a merge, curves, a restore, a state loaded in its place).
     /// Published with the lock held only for reading, as looking for a merge
-    /// due walks the segments and is not to hold up searches.
+    /// due walks the segments: searches under way or arriving go on beside
+    /// it, though not once a change waits for the lock.
     pub(crate) fn changing<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.locked_to_change();
         let changed = f(&mut state);
