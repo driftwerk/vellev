@@ -197,6 +197,9 @@ pub(crate) struct Sources {
     pub cache_stats: Option<CacheStatsSource>,
     /// The sampler of recall, if the node samples any.
     pub recall: Option<crate::sampler::Sampler>,
+    /// The node from when it is made, which may be before it is served
+    /// from: see [`crate::server::App::waiting`].
+    pub waiting: Arc<std::sync::OnceLock<Arc<Node>>>,
 }
 
 impl Default for Sources {
@@ -211,6 +214,7 @@ impl Default for Sources {
             cache: None,
             cache_stats: None,
             recall: None,
+            waiting: Arc::default(),
         }
     }
 }
@@ -1023,6 +1027,24 @@ impl Collector for Counted {
             recall.encode(&mut encoder)?;
         }
         self.memory(&mut encoder)?;
+        if let Some(node) = self.sources.waiting.get() {
+            if let Some(age) = node.mark_age() {
+                let behind = ConstGauge::new(i64::from(node.database_behind()));
+                behind.encode(encoder.encode_descriptor(
+                    "database_behind",
+                    "1 while the coordinator's database is behind the store: restored to an earlier time, or with commits lost. Nothing is served until `vellev coordinator renew-era` is run. Alert above 0",
+                    None,
+                    behind.metric_type(),
+                )?)?;
+                let age = ConstGauge::new(age.as_secs_f64());
+                age.encode(encoder.encode_descriptor(
+                    "database_mark_age_seconds",
+                    "How long since this node last put a mark of the database in the store, or since it started: a restore of the database to within that long is not noticed. Alert above 60",
+                    None,
+                    age.metric_type(),
+                )?)?;
+            }
+        }
         let Some(node) = self.node.get() else {
             return Ok(());
         };
@@ -1280,12 +1302,14 @@ impl Collector for Counted {
         )?)?;
         let mut family = encoder.encode_descriptor(
             "merges_skipped",
-            "Merges not started, by why: over_cap, a half-dead segment whose rewrite is reckoned over the cap on a merge's build, counted at most once for each opening of its tenant",
+            "Merges not started, by why: over_cap, a half-dead segment whose rewrite is reckoned over the cap on a merge's build, counted at most once for each opening of its tenant; no_room_in_memory, the merge due passed over as its build had no room, each time",
             None,
             ConstCounter::new(0u64).metric_type(),
         )?;
         ConstCounter::new(merges.over_cap)
             .encode(family.encode_family(&[("reason", "over_cap")])?)?;
+        ConstCounter::new(node.merge_builds().waited_for_room())
+            .encode(family.encode_family(&[("reason", "no_room_in_memory")])?)?;
         let counter = ConstCounter::new(merges.over_plan);
         counter.encode(encoder.encode_descriptor(
             "merge_reckoning_over_plan",
@@ -1415,6 +1439,11 @@ impl Collector for Counted {
                 "writes_backlogged",
                 "Writes refused as their tenant held as many rows unflushed as it may",
                 flushing.backlogged,
+            ),
+            (
+                "writes_held_for_memory",
+                "Writes refused as the node had no memory for them",
+                flushing.full,
             ),
         ] {
             let counter = ConstCounter::new(count);

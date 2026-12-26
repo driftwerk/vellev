@@ -6,7 +6,7 @@ use vellev_index::curve::{Curve, Source};
 
 use roaring::RoaringBitmap;
 use vellev_core::{
-    Collection, CollectionName, Distance, Object, ObjectId, RequestId, Value, Version,
+    Collection, CollectionName, Distance, Embedding, Object, ObjectId, RequestId, Value, Version,
 };
 use vellev_index::clustered::{ClusteredIndex, Unfit};
 use vellev_index::filter::{Filter, Predicate, RowIndex, RowValues};
@@ -19,7 +19,9 @@ use vellev_index::vector::{BinaryIndex, Coded, Skipped, Ties, VectorIndex};
 use crate::answers::Answers;
 use crate::catalog::Catalog;
 use crate::column::{frame_bytes, Column, Gathering};
-use crate::coordinator::{Epoch, LogPosition};
+use crate::coordinator::{Committed, Epoch, LogPosition};
+use crate::draft::Draft;
+use crate::format::FORMAT_VERSION;
 use crate::format::{
     Answer, CollectionId, LogSegment, Manifest, Op, Row, SegmentCurve, SegmentFile, SegmentIndex,
     SegmentMeta,
@@ -29,6 +31,7 @@ use crate::gate::Charge;
 use crate::merge_builds::FlushShare;
 use crate::merge_builds::MergeBuilds;
 use crate::merge_builds::OnPool;
+use crate::mutation::Mutation;
 use crate::published::FreesHeld;
 use crate::spill::{SpillAsked, SPILLED_AT_ONCE};
 use crate::stopping::{MergeStage, Stopping};
@@ -68,6 +71,10 @@ pub struct Merging {
     /// The most a merge's build is reckoned to hold at its peak, in bytes,
     /// as it is planned: [`usize::MAX`] for no cap.
     pub build_at_most: usize,
+    /// The most a run planned now may be reckoned to hold, for want of room
+    /// in memory (DW-1052): [`usize::MAX`] for no such want. Unlike the cap
+    /// it says nothing of which segments are full or over it.
+    pub room: usize,
 }
 
 impl Default for Merging {
@@ -79,6 +86,7 @@ impl Default for Merging {
             clustered_above: CLUSTERED_ABOVE,
             flush_rows: 50_000,
             build_at_most: usize::MAX,
+            room: usize::MAX,
         }
     }
 }
@@ -127,11 +135,14 @@ fn planned_run(
         if dead == 0 || (dead as f64) < rows as f64 * merging.stale {
             continue;
         }
-        if reckoned(at..at + 1) <= cap {
+        let alone = reckoned(at..at + 1);
+        if alone <= cap.min(merging.room) {
             planned.run = Some(at..at + 1);
             return planned;
         }
-        planned.over_cap.push(at);
+        if alone > cap {
+            planned.over_cap.push(at);
+        }
     }
     // A segment is small while it holds under half a merge's worth of rows,
     // and is reckoned under half the cap: one that is not is full, and left
@@ -151,7 +162,7 @@ fn planned_run(
         while end < segments.len()
             && small[end]
             && rows + segments[end].1 <= merging.rows
-            && reckoned(start..end + 1) <= cap
+            && reckoned(start..end + 1) <= cap.min(merging.room)
         {
             rows += segments[end].1;
             end += 1;
@@ -1549,12 +1560,19 @@ fn indexes_bytes(indexes: &Indexes) -> usize {
         .sum()
 }
 
+/// What a row takes in [`row_bytes`] beside its own text and values.
+const ROW_BYTES: usize = 160 + 64;
+
 /// About how many bytes a row takes in memory, with its place among the
 /// live rows and what the filter and keyword indexes hold of it: about as
 /// much again as its text, and a little for each value.
 fn row_bytes(Row { object, .. }: &Row) -> usize {
     touch();
-    const ROW: usize = 160 + 64;
+    object_bytes(object)
+}
+
+/// As [`row_bytes`], of an object.
+pub(crate) fn object_bytes(object: &Object) -> usize {
     let properties: usize = object
         .properties
         .iter()
@@ -1568,7 +1586,7 @@ fn row_bytes(Row { object, .. }: &Row) -> usize {
                 }
         })
         .sum();
-    ROW + properties + object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
+    ROW_BYTES + properties + object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
 }
 
 /// What the memtable's rows come to, added to as each is applied, dead or
@@ -2663,6 +2681,16 @@ impl State {
         self.segments.iter().map(|segment| &segment.meta)
     }
 
+    /// Whether the state holds all of `committed`: it is past it, or at it
+    /// with its head. At one position under another head, the two are of
+    /// histories that parted, as a restore of the coordinator's database
+    /// makes (DW-997).
+    pub fn holds(&self, committed: &Committed) -> bool {
+        let head = committed.manifest.as_ref().map(|head| head.0.as_str());
+        self.position > committed.log_position
+            || (self.position == committed.log_position && self.head.as_deref() == head)
+    }
+
     pub(crate) fn at(&self) -> (LogPosition, Option<String>) {
         (self.position, self.head.clone())
     }
@@ -2673,6 +2701,36 @@ impl State {
 
     pub fn collection(&self, name: &CollectionName) -> Option<&Collection> {
         self.catalog.get(name).map(|(_, schema)| schema)
+    }
+
+    /// What [`Self::foreseen`] says `mutations` will add to what is held.
+    pub fn bytes_to_be_held(&self, mutations: &[Mutation]) -> usize {
+        self.foreseen(mutations, FORMAT_VERSION).1
+    }
+
+    /// What `mutations`, written now in `format`, will want: the vectors
+    /// to be made, and about the most bytes they will add to what is held
+    /// until the next flush (DW-1052). Counted from the rows the commit
+    /// would hold, so a row changed in part is counted whole, once for each
+    /// change of it, one written again as it is not at all, and one with no
+    /// vector yet as if it had one.
+    pub fn foreseen(
+        &self,
+        mutations: &[Mutation],
+        format: u16,
+    ) -> (Vec<(Embedding, String)>, usize) {
+        let mut draft = Draft::new(self, format);
+        // One that cannot be made now adds nothing: its commit refuses it,
+        // unless another write makes it possible in between, and then it is
+        // taken uncounted.
+        let _ = draft.batch(mutations);
+        let bytes = draft.held_bytes();
+        let (_, wanted) = draft.finish();
+        let wanted = wanted
+            .into_iter()
+            .map(|wanted| (wanted.embedding, wanted.text))
+            .collect();
+        (wanted, bytes)
     }
 
     pub fn get(&self, collection: &CollectionName, id: ObjectId) -> Option<Live<'_>> {
@@ -3287,7 +3345,7 @@ impl State {
             .collect();
         let planned = planned_run(&sizes, merging, &|run| {
             // Nothing is reckoned with no cap to hold it to.
-            if merging.build_at_most == usize::MAX {
+            if merging.build_at_most == usize::MAX && merging.room == usize::MAX {
                 return 0;
             }
             let merge = Merge {
@@ -4347,6 +4405,28 @@ mod tests {
         }
     }
 
+    /// A row still waiting for its vector when its collection is dropped in
+    /// the same write never gets one, and is not counted with one (DW-1052).
+    #[test]
+    fn a_row_dropped_before_it_has_a_vector_is_not_counted_with_one() {
+        let mut wide = schema("wide");
+        wide.embedding.dimensions = 4096;
+        let name = wide.name.clone();
+        let row = Mutation::Upsert {
+            collection: name.clone(),
+            id: oid(1),
+            properties: Default::default(),
+            vector: None,
+            only_if_version: None,
+        };
+        let create = Mutation::CreateCollection(Box::new(wide));
+        let kept = State::default().bytes_to_be_held(&[create.clone(), row.clone()]);
+        let drop = Mutation::DropCollection(name);
+        let dropped = State::default().bytes_to_be_held(&[create, row, drop]);
+        assert!(kept >= 4096 * 4, "{kept}");
+        assert!(dropped < 4096, "{dropped}");
+    }
+
     fn without_vector(collection: u64, id: u128) -> Op {
         match upsert(collection, id, id as i64) {
             Op::Upsert {
@@ -4932,6 +5012,25 @@ mod tests {
     /// As [`planned_run`], with no cap: the run.
     fn uncapped(sizes: &[(usize, usize)], merging: &Merging) -> Option<std::ops::Range<usize>> {
         planned_run(sizes, merging, &|_| 0).run
+    }
+
+    /// A rewrite there is no room for is passed over for the next merge
+    /// that fits, and is not said to be over the cap.
+    #[test]
+    fn a_merge_with_no_room_gives_way_to_one_that_fits() {
+        let segments = [(1000, 400), (100, 100), (100, 100), (100, 100), (100, 100)];
+        let rows = |run: std::ops::Range<usize>| segments[run].iter().map(|s| s.0).sum();
+        let merging = |room| Merging {
+            flush_rows: 100,
+            room,
+            ..Merging::default()
+        };
+        let plan = planned_run(&segments, &merging(usize::MAX), &rows);
+        assert_eq!(plan.run, Some(0..1));
+        let plan = planned_run(&segments, &merging(500), &rows);
+        assert_eq!(plan.run, Some(1..5));
+        assert!(plan.over_cap.is_empty(), "{:?}", plan.over_cap);
+        assert_eq!(planned_run(&segments, &merging(0), &rows).run, None);
     }
 
     /// A tenant of the benchmark: its segments' live rows, oldest first, and

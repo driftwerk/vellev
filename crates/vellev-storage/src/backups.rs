@@ -74,6 +74,7 @@ use crate::coordinator::{
 use crate::format::{CollectionId, Framed};
 use crate::lean::{self, Lean};
 use crate::partition::Partition;
+use crate::piecewise::Attempt;
 use crate::{Result, StorageError};
 
 /// How many times a backup starts again when a file it needs is deleted
@@ -596,8 +597,10 @@ impl Backups {
             let copied = format!("{prefix}{kept}");
             async move {
                 let put = match &lean {
-                    // Made whole in memory, from files read whole: one at a
-                    // time, in every place there is. Waiting for them all, it
+                    // Made a piece at a time, from files read more than once
+                    // and a row decoded: one at a time, in every place there
+                    // is, as it holds more than a plain copy does. Waiting for
+                    // them all, it
                     // keeps those who ask after it waiting, but only until the
                     // files and plans that asked before it are done, and then
                     // its own one file: one lean file asks at a time on the
@@ -605,14 +608,8 @@ impl Backups {
                     Some(lean) => {
                         let _one = asking.lock().await;
                         let _places = self.places.take(u32::MAX).await;
-                        match lean.copy_of(lean::original(&kept)).await {
-                            Ok(bytes) => match still(held, &backup.tenant) {
-                                Ok(()) => self.store.put(&copied, bytes).await.map(|()| true),
-                                Err(unheld) => Err(unheld),
-                            },
-                            Err(StorageError::Missing { .. }) => Ok(false),
-                            Err(error) => Err(error),
-                        }
+                        self.copy_lean(lean, &kept, &copied, held, &backup.tenant)
+                            .await
                     }
                     None => {
                         let _place = self.places.take(1).await;
@@ -680,6 +677,55 @@ impl Backups {
         let unread = AtomicBool::new(false);
         let whole = !kept.ends_with(".index");
         let parts = checked(primary.parts(kept), kept, whole, &unread);
+        match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
+            Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),
+            put => put.map(|()| true),
+        }
+    }
+
+    /// Put under `copied` the copy `lean` makes of the file kept as `kept`,
+    /// a part at a time. `false` if the primary no longer has what it is made
+    /// from.
+    async fn copy_lean(
+        &self,
+        lean: &Lean,
+        kept: &str,
+        copied: &str,
+        held: &dyn Held,
+        tenant: &TenantId,
+    ) -> Result<bool> {
+        let attempt = Attempt::reading_local(true);
+        let put = self.put_lean(lean, kept, copied, held, tenant, &attempt);
+        match put.await {
+            Err(_) if attempt.local_at_fault() => {
+                let attempt = Attempt::reading_local(false);
+                self.put_lean(lean, kept, copied, held, tenant, &attempt)
+                    .await
+            }
+            put => put,
+        }
+    }
+
+    /// One try at [`Self::copy_lean`].
+    async fn put_lean(
+        &self,
+        lean: &Lean,
+        kept: &str,
+        copied: &str,
+        held: &dyn Held,
+        tenant: &TenantId,
+        attempt: &Arc<Attempt>,
+    ) -> Result<bool> {
+        let _wanted = attempt.while_wanted();
+        let parts = match lean.copy_of(lean::original(kept), attempt).await {
+            Ok(parts) => parts,
+            Err(StorageError::Missing { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let unread = AtomicBool::new(false);
+        let parts = parts
+            .inspect_err(|_| unread.store(true, Ordering::SeqCst))
+            .boxed();
         match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
             Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),
             put => put.map(|()| true),
@@ -816,7 +862,112 @@ impl Backups {
             usable,
             unusable,
             reads,
+            incomplete: false,
         })
+    }
+
+    /// As [`Self::kept`], from what `cache` already knows of the records, and
+    /// reading at most `reads_at_most` of them: one listing, then a read of
+    /// each record that is new, was written again, or could not be used. A
+    /// listing is applied only when all of it came: if it fails, nothing is
+    /// dropped and the answer is incomplete. So is it while records remain
+    /// unread, and when one listed is gone when read (pruned between); that
+    /// one is not unusable, and the next listing settles it. Reads only.
+    pub async fn kept_cached(
+        &self,
+        owner: &Owner,
+        cache: &mut crate::retention::RecordsCache,
+        reads_at_most: usize,
+    ) -> Result<crate::retention::Records> {
+        use crate::retention::{ship_prefix, CachedRecord, Kept, Known};
+        let under = of_lineage(&owner.tenant, owner.lineage);
+        let listed = match self.store.list(&under).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::warn!(%error, "the backup records were not listed; the list kept stands");
+                cache.filling = true;
+                return Ok(cached_records(cache, 1, true));
+            }
+        };
+        let listed: std::collections::BTreeMap<String, DateTime<Utc>> = listed
+            .into_iter()
+            .filter(|listed| listed.key.ends_with(COMPLETE))
+            .map(|listed| (listed.key, listed.modified))
+            .collect();
+        cache.entries.retain(|key, _| listed.contains_key(key));
+        let mut wanted: Vec<String> = listed
+            .iter()
+            .filter(|(key, modified)| match cache.entries.get(*key) {
+                Some(known) => {
+                    known.modified != **modified || matches!(known.known, Known::Unusable)
+                }
+                None => true,
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut incomplete = wanted.len() > reads_at_most;
+        wanted.truncate(reads_at_most);
+        let reads = 1 + wanted.len();
+        let results: Vec<Asked> = stream::iter(wanted.iter().cloned().map(|key| async move {
+            let got = read(self.store.as_ref(), key.clone()).await;
+            (key, got)
+        }))
+        .buffer_unordered(AT_ONCE)
+        .collect()
+        .await;
+        let prefix = ship_prefix(&owner.tenant);
+        let mut failed = None;
+        for (asked, result) in results {
+            match result {
+                Ok(Some((key, record))) => {
+                    let modified = listed[&key];
+                    let known = match record.and_then(|backup| placed(&key, &owner.tenant, backup))
+                    {
+                        Ok(backup) => {
+                            let data = backup.home().files();
+                            // Every key of a link, frame or file of a
+                            // timeline is under the shipped prefix, and
+                            // only those can be a candidate's: the keys
+                            // of the record, and as the backup store keeps
+                            // them, are looked at one by one and only
+                            // those are collected, to take no more room
+                            // than they need.
+                            let mut files: Vec<String> = Vec::new();
+                            for file in backup.files() {
+                                for key in [file.clone(), format!("{data}{file}")] {
+                                    if key.starts_with(&prefix) {
+                                        files.push(key);
+                                    }
+                                }
+                            }
+                            files.shrink_to_fit();
+                            Known::Usable(Kept {
+                                id: backup.id,
+                                position: backup.position(),
+                                files,
+                            })
+                        }
+                        Err(why) => {
+                            tracing::error!(key, %why, "a backup record cannot be used");
+                            Known::Unusable
+                        }
+                    };
+                    cache.entries.insert(key, CachedRecord { modified, known });
+                }
+                // Listed and gone when read: pruned between. Not kept,
+                // whatever it was, a record written again included.
+                Ok(None) => {
+                    cache.entries.remove(&asked);
+                    incomplete = true;
+                }
+                Err(error) => failed = failed.or(Some(error)),
+            }
+        }
+        cache.filling = incomplete || failed.is_some();
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        Ok(cached_records(cache, reads, incomplete))
     }
 
     /// The records kept in `home` whose keys end in `ending`, but those
@@ -1208,7 +1359,7 @@ fn checked<'a>(
 
 /// The copy on local disk `local` of the file under `key`, a piece at a time.
 /// It is held open from the first, so a copy evicted meanwhile still reads.
-fn local_parts<'a>(local: Local, key: &'a str) -> BoxStream<'a, Result<Bytes>> {
+pub(crate) fn local_parts<'a>(local: Local, key: &'a str) -> BoxStream<'a, Result<Bytes>> {
     let reading = (local, None::<std::fs::File>);
     stream::try_unfold(reading, move |(local, file)| async move {
         let path = local.path.clone();
@@ -1457,6 +1608,34 @@ enum Unusable {
     Tenant(TenantId),
     #[error("it is of another tenant of the name, or by another cluster, than where it lies says")]
     Misplaced,
+}
+
+/// A record asked for by its key, as it was read: gone, or what it is.
+type Asked = (
+    String,
+    Result<Option<(String, std::result::Result<Backup, Unusable>)>>,
+);
+
+/// What `cache` holds, as the plan asks for it: the usable ones and the keys
+/// of those that cannot be used, in key order.
+fn cached_records(
+    cache: &crate::retention::RecordsCache,
+    reads: usize,
+    incomplete: bool,
+) -> crate::retention::Records {
+    use crate::retention::Known;
+    let mut records = crate::retention::Records {
+        reads,
+        incomplete,
+        ..Default::default()
+    };
+    for (key, record) in &cache.entries {
+        match &record.known {
+            Known::Usable(kept) => records.usable.push(kept.clone()),
+            Known::Unusable => records.unusable.push(key.clone()),
+        }
+    }
+    records
 }
 
 /// `backup`, read from a record in `home`, if it belongs there.

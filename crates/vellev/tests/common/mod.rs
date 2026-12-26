@@ -54,16 +54,25 @@ pub struct Cluster {
     clock: Arc<Passing>,
     coordinator: Arc<dyn Coordinator>,
     blobs: Arc<dyn Blobs>,
+    /// The largest request body its nodes take.
+    body: usize,
 }
 
 impl Cluster {
     pub fn new() -> Self {
         let clock = Arc::new(Passing::default());
         Self {
+            body: MAX_BODY,
             coordinator: Arc::new(MemoryCoordinator::new(clock.clone())),
             clock,
             blobs: memory(),
         }
+    }
+
+    /// Nodes that take a request body of up to `body` bytes.
+    pub fn taking(mut self, body: usize) -> Self {
+        self.body = body;
+        self
     }
 
     /// The same cluster as a node reaches it through another store.
@@ -285,6 +294,14 @@ impl Cluster {
         served
     }
 
+    /// As [`Self::unstarted`], keeping marks of its database in the
+    /// cluster's store.
+    pub async fn unstarted_marking(&self) -> Served {
+        let marks = Some(self.blobs.clone());
+        self.unstarted_with(&[], None, &[], |settings| Settings { marks, ..settings })
+            .await
+    }
+
     /// A node that is listening but has not yet reached what it serves
     /// from.
     pub async fn unstarted(&self, urls: &[String], advertised: Option<&str>) -> Served {
@@ -364,7 +381,7 @@ impl Cluster {
         ));
         let limits = Limits {
             results: MAX_LIMIT,
-            body: MAX_BODY,
+            body: self.body,
             embedding_urls: urls.into(),
             reads: READS,
             reads_wait: Duration::from_millis(50),

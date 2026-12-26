@@ -338,6 +338,13 @@ pub struct Config {
     /// do not count, being the operating system's to page out.
     #[arg(long, env = "VELLEV_MEMORY_MB")]
     pub memory_mb: Option<usize>,
+    /// About how many megabytes of unflushed rows the node holds across its
+    /// tenants: past half of it the tenants holding the most are flushed
+    /// early, and at all of it writes are refused (429) until a flush frees
+    /// room. Unset, an eighth of the cgroup's `memory.max`, or no bound
+    /// where the cgroup has no limit. 0 for no bound.
+    #[arg(long, env = "VELLEV_UNFLUSHED_MB")]
+    pub unflushed_mb: Option<usize>,
     /// The share, from 0 to 1, of vector searches that are run again,
     /// exactly, in the background, and the nearest ten each found compared:
     /// the recall of real queries, reported per tenant and collection (see
@@ -762,6 +769,8 @@ impl Config {
             .await
             .wrap_err("connecting to Postgres")?;
         let blobs: Arc<dyn Blobs> = Arc::new(store);
+        // Marks go to the store itself: nothing of them belongs in a cache.
+        let marks = blobs.clone();
         let blobs = match &self.cache_dir {
             Some(dir) => {
                 self.cache_is_alone(
@@ -790,7 +799,8 @@ impl Config {
             .wrap_err("opening the backup store")?
             .map(|store| Arc::new(store) as Arc<dyn Blobs>);
         let node = NodeId::reachable_at(address.trim_end_matches('/'), &host);
-        let settings = self.settings(node, backups)?;
+        let mut settings = self.settings(node, backups)?;
+        settings.marks = Some(marks);
         match &settings.hard_line {
             Some(line) => tracing::info!(bytes = line.at, "the hard memory line is set"),
             None => tracing::info!("no hard memory line: it is off, or there is no memory.max"),
@@ -886,6 +896,11 @@ impl Config {
                 .memory_mb
                 .map(|megabytes| megabytes.saturating_mul(1024 * 1024)),
             served: self.served()?,
+            unflushed_bytes: match self.unflushed_mb {
+                Some(0) => None,
+                Some(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
+                None => memory.unflushed_bytes(),
+            },
             hard_line: memory.hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };

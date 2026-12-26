@@ -476,15 +476,16 @@ impl Partition {
     /// to this state, written in `format`, with how each is embedded: for a
     /// node that only follows the partition, to see what a write would need.
     pub fn wanted(&self, mutations: &[Mutation], format: u16) -> Vec<(Embedding, String)> {
-        self.read(|state| {
-            let mut draft = Draft::new(state, format);
-            let _ = draft.batch(mutations.to_vec());
-            let (_, wanted) = draft.finish();
-            wanted
-                .into_iter()
-                .map(|wanted| (wanted.embedding, wanted.text))
-                .collect()
-        })
+        self.foreseen(mutations, format).0
+    }
+
+    /// [`State::foreseen`] of the partition as it is.
+    pub fn foreseen(
+        &self,
+        mutations: &[Mutation],
+        format: u16,
+    ) -> (Vec<(Embedding, String)>, usize) {
+        self.read(|state| state.foreseen(mutations, format))
     }
 
     pub fn key(&self) -> &PartitionKey {
@@ -1543,6 +1544,9 @@ impl Follower {
     }
 }
 
+/// How many merges passed over in a row are said.
+const SAID_PASSED_OVER: u64 = 8;
+
 /// What a test has run at a step.
 #[cfg(test)]
 #[derive(Clone)]
@@ -1677,6 +1681,8 @@ pub struct Writer {
     merge_planned_order: AtomicU64,
     /// The stale segments found over the cap, by key, each counted once.
     over_cap: std::sync::Mutex<HashSet<String>>,
+    /// How many merges in a row have been passed over for want of room.
+    passed_over: AtomicU64,
     /// Whether the writer is being let go, so that no merge or rows pass is
     /// to begin on it: set and read only under `merge_stop`'s lock, and
     /// never cleared.
@@ -2152,6 +2158,7 @@ impl Writer {
             merge_planned_mark: AtomicBool::new(false),
             merge_planned_order: AtomicU64::new(0),
             over_cap: std::sync::Mutex::default(),
+            passed_over: AtomicU64::new(0),
             merges_closed: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             merges_spared: AtomicBool::new(false),
@@ -2381,7 +2388,7 @@ impl Writer {
     pub fn creates(&self, mutations: &[Mutation]) -> Vec<vellev_core::Collection> {
         self.partition.read(|state| {
             let mut draft = Draft::new(state, self.writes());
-            let _ = draft.batch(mutations.to_vec());
+            let _ = draft.batch(mutations);
             let (ops, _) = draft.finish();
             ops.into_iter()
                 .filter_map(|op| match op {
@@ -2399,6 +2406,11 @@ impl Writer {
     /// while every other write waits.
     pub fn wanted(&self, mutations: &[Mutation]) -> Vec<(Embedding, String)> {
         self.partition.wanted(mutations, self.writes())
+    }
+
+    /// [`State::foreseen`] of a write made now.
+    pub fn foreseen(&self, mutations: &[Mutation]) -> (Vec<(Embedding, String)>, usize) {
+        self.partition.foreseen(mutations, self.writes())
     }
 
     /// As [`Self::commit_group`], using `made` for any vector the commit
@@ -2512,8 +2524,8 @@ impl Writer {
                         .iter()
                         .zip(decided)
                         .map(|(batch, decided)| match decided {
-                            false => draft.batch(batch.mutations.clone()),
-                            true => draft.batch(Vec::new()),
+                            false => draft.batch(&batch.mutations),
+                            true => draft.batch(&[]),
                         })
                         .collect();
                     (state.at(), outcomes, draft.finish())
@@ -2585,6 +2597,9 @@ impl Writer {
                 })
             })
             .collect();
+        // Nothing after this reads them: not held while the log is encoded
+        // and applied, which each take a copy of their own.
+        drop(batches);
         let position = if ops.is_empty() && answered.is_empty() {
             position
         } else {
@@ -4174,19 +4189,28 @@ impl Writer {
             let spilled = spills.as_ref().map(Spills::held_going_up);
             // And what its turn takes of the allowance, if there is one.
             let limited = self.merge_builds.limited();
-            let (bytes, over_cap) = self.partition.read(|state| {
-                let (merge, over_cap) = state.merge_within(&self.merging, spilled);
-                let bytes = merge.map(|merge| match limited {
+            let merging = self.merging_in_room();
+            let ((reckoned, over_cap), passed_over) = self.partition.read(|state| {
+                let (merge, over_cap) = state.merge_within(&merging, spilled);
+                // Whether the merge due was passed over for want of room,
+                // for another or for none.
+                let passed_over = merging.room != usize::MAX
+                    && state.merge_within(&self.merging, spilled).0 != merge;
+                let reckoned = merge.map(|merge| match limited {
                     true => {
-                        let above = self.merging.clustered_above;
-                        let reckoning = state.merge_reckoning(&merge, above, spilled);
-                        reckoning.peak().saturating_mul(PLANNED_FACTOR)
+                        let above = merging.clustered_above;
+                        state.merge_reckoning(&merge, above, spilled).peak()
                     }
                     false => 0,
                 });
-                (bytes, over_cap)
+                ((reckoned, over_cap), passed_over)
             });
             self.note_over_cap(over_cap);
+            self.note_passed_over(passed_over);
+            let bytes = reckoned.map(|reckoned| match limited {
+                true => reckoned.saturating_mul(PLANNED_FACTOR),
+                false => 0,
+            });
             Ok::<_, StorageError>(bytes.ok_or(MergeOutcome::Nothing))
         };
         // Ended before it asks for its turn, however it ends: the place
@@ -4700,6 +4724,33 @@ impl Writer {
         }
     }
 
+    /// [`Self::merging`], held to the room in memory there is now.
+    fn merging_in_room(&self) -> Merging {
+        Merging {
+            room: self.merge_builds.room(),
+            ..self.merging
+        }
+    }
+
+    /// Count a merge passed over for want of room, and say so once it has
+    /// been passed over [`SAID_PASSED_OVER`] times in a row, and as often
+    /// again: it is not to be stuck unseen.
+    fn note_passed_over(&self, passed_over: bool) {
+        if !passed_over {
+            self.passed_over.store(0, Ordering::SeqCst);
+            return;
+        }
+        self.merge_builds.passed_over_for_room();
+        let times = self.passed_over.fetch_add(1, Ordering::SeqCst) + 1;
+        if times.is_multiple_of(SAID_PASSED_OVER) {
+            tracing::warn!(
+                partition = %self.lease.key,
+                times,
+                "a merge due keeps being passed over: there is no room in memory for it"
+            );
+        }
+    }
+
     /// Count and tell of each stale segment of `keys`, left over the cap,
     /// the first time it is found so.
     fn note_over_cap(&self, keys: Vec<String>) {
@@ -4723,8 +4774,9 @@ impl Writer {
     fn merge_planned(&self) -> Option<MergePlanned> {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);
+        let merging = self.merging_in_room();
         self.partition.read(|state| {
-            let merge = state.merge_within(&self.merging, spilled).0?;
+            let merge = state.merge_within(&merging, spilled).0?;
             let above = self.merging.clustered_above;
             Some(MergePlanned {
                 run: state.merge_run(&merge),
@@ -5434,7 +5486,11 @@ impl Writer {
             .chain(cap)
             .fold(position, std::cmp::min);
         let mut cursor = head;
-        let mut checkpoints: Vec<(String, Manifest)> = Vec::new();
+        // What is kept of the checkpoints walked: the files they list, and
+        // the oldest one's key and position. Not the checkpoints, each of
+        // which holds every answer remembered when it was made (DW-1052).
+        let mut kept: HashSet<String> = HashSet::new();
+        let mut oldest: Option<(String, LogPosition)> = None;
         // Whether the walk has passed the checkpoint a clean recorded it
         // deleted below: past it, and only there, a checkpoint missing is a
         // clean's work.
@@ -5448,39 +5504,34 @@ impl Writer {
                         missing = key,
                         "a clean's walk ends where an earlier clean deleted"
                     );
-                    break checkpoints.pop();
+                    break oldest;
                 }
                 fetched => fetched?,
             };
             cursor = match decode_head(&key, &frame)? {
                 Head::Log(log) => log.prev,
                 Head::Manifest(manifest) if manifest.position <= floor => {
-                    break Some((key, manifest))
+                    kept.extend(listed_by(&manifest).map(str::to_string));
+                    break Some((key, manifest.position));
                 }
                 Head::Manifest(manifest) => {
                     passed |= recorded
                         .as_ref()
                         .is_some_and(|recorded| recorded.base.0 == key);
-                    let prev = manifest.prev.clone();
-                    checkpoints.push((key, manifest));
-                    prev
+                    kept.extend(listed_by(&manifest).map(str::to_string));
+                    oldest = Some((key, manifest.position));
+                    manifest.prev
                 }
             };
         };
         let Some((base_key, base)) = base else {
             return Ok(Unneeded::default());
         };
-        let kept: HashSet<&str> = checkpoints
-            .iter()
-            .map(|(_, manifest)| manifest)
-            .chain([&base])
-            .flat_map(listed_by)
-            .collect();
         let merging = self.keeping.lock().expect("keeping lock").clone();
         let orphans = files
             .iter()
             .filter(|(file, at)| {
-                *at < base.position
+                *at < base
                     && file.modified < cutoff
                     && !kept.contains(file.key.as_str())
                     && !merging.contains(&file.key)
@@ -5492,7 +5543,7 @@ impl Writer {
             orphans,
             below: Some(Below {
                 base: ManifestRef(base_key),
-                position: base.position,
+                position: base,
                 recorded,
                 passed,
             }),
@@ -6336,6 +6387,7 @@ mod tests {
         clustered_above: state::CLUSTERED_ABOVE,
         flush_rows: 50_000,
         build_at_most: usize::MAX,
+        room: usize::MAX,
     };
 
     /// A spare gives up the place or turn kept for the next merge, begins
@@ -7045,7 +7097,8 @@ mod tests {
     #[tokio::test]
     async fn a_turn_at_a_large_file_is_kept_until_its_thread_is_done_whoever_stops_waiting() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = Disk::new(Duration::from_secs(60), 20 * 1024 * 1024, 4)
+        // Threads to spare, so that the load never waits for one.
+        let disk = Disk::new(Duration::from_secs(60), 20 * 1024 * 1024, 64)
             .loading_at_once(1)
             .unwrap();
         let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
@@ -7066,7 +7119,24 @@ mod tests {
         let made = std::process::Command::new("mkfifo").arg(&copy).status();
         assert!(made.unwrap().success());
         let opening = tokio::spawn(async move { Partition::load(key, blobs, &committed).await });
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Until the load has the turn. It starts the thread that reads in the
+        // same poll, a thread of the disk's being free and this runtime one
+        // thread, so whoever sees the turn taken sees its thread started.
+        let asked = std::time::Instant::now();
+        while tokio::time::timeout(Duration::ZERO, disk.loading())
+            .await
+            .is_ok()
+        {
+            if opening.is_finished() {
+                let ended = opening.await.unwrap().err();
+                panic!("the load ended without a turn: {ended:?}");
+            }
+            assert!(
+                asked.elapsed() < Duration::from_secs(30),
+                "the load takes the turn"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         opening.abort();
         assert!(opening.await.unwrap_err().is_cancelled());
 
@@ -7074,10 +7144,14 @@ mod tests {
         // turn on the disk is its own still.
         let another = tokio::time::timeout(Duration::from_millis(300), disk.loading());
         assert!(another.await.is_err(), "the turn is kept");
-        // Until the thread is done.
-        drop(std::fs::File::options().read(true).write(true).open(&copy));
+        // Until the thread is done. It may not have come to open the pipe
+        // yet, so the pipe is held open until then: dropped at once, a thread
+        // that came after would wait for good.
+        let pipe = std::fs::File::options().read(true).write(true).open(&copy);
+        let pipe = pipe.expect("the pipe opens");
         let freed = tokio::time::timeout(Duration::from_secs(30), disk.loading());
         drop(freed.await.expect("the turn is let go").unwrap());
+        drop(pipe);
     }
 
     #[tokio::test]

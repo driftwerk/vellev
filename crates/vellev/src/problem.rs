@@ -289,6 +289,9 @@ impl From<NodeError> for ApiError {
             | NodeError::OlderNode { .. }
             | NodeError::Outdated { .. }
             | NodeError::Stopped
+            | NodeError::DatabaseBehind
+            | NodeError::DatabaseRenewed
+            | NodeError::DatabaseUnchecked(_)
             | NodeError::Busy
             | NodeError::Lost(_)
             | NodeError::MergeStopped(_)
@@ -299,10 +302,18 @@ impl From<NodeError> for ApiError {
                 let lasting = error.lasting();
                 Self::unembedded(error, lasting)
             }
-            NodeError::Limited { wait, .. } | NodeError::Backlogged { wait, .. } => Self {
+            NodeError::Limited { wait, .. }
+            | NodeError::Backlogged { wait, .. }
+            | NodeError::Full { wait, .. } => Self {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },
+            NodeError::TooLarge { limit, .. } => {
+                let message = error.to_string();
+                let mut error = Self::new(Code::TooLarge, message);
+                error.problem.limit = Some(Limit::new(Bounded::HeldBytes, limit as u64));
+                error
+            }
             NodeError::Storage(error) => error.into(),
             NodeError::KeyLookup(error) => error.as_ref().into(),
             NodeError::KeyLookupPanicked => {
@@ -351,6 +362,30 @@ mod tests {
             told(refused),
             (StatusCode::MISDIRECTED_REQUEST, Code::NotServedHere)
         );
+    }
+
+    /// What a node at capacity says of a write (DW-1052): that it may be
+    /// sent again, and when.
+    #[test]
+    fn a_write_there_is_no_memory_for_is_refused_for_now_and_says_to_try_again() {
+        let refused = NodeError::Full {
+            tenant: TenantId::new("code").unwrap(),
+            wait: std::time::Duration::from_secs(1),
+        };
+        let ApiError {
+            status,
+            problem,
+            retry_after,
+        } = refused.into();
+        assert_eq!(
+            (status, problem.code, retry_after),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Code::Limited,
+                Some(std::time::Duration::from_secs(1))
+            )
+        );
+        assert!(problem.message.contains("try again"), "{problem:?}");
     }
 
     #[test]

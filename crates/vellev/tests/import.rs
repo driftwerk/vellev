@@ -1128,6 +1128,27 @@ async fn a_refusal_that_no_other_writer_explains_stops_the_run() {
 }
 
 #[tokio::test]
+async fn a_page_the_node_cannot_hold_at_once_is_stored_an_object_at_a_time() {
+    let Some(importing) = Importing::new("VellevImportHeld", 10).await else {
+        return;
+    };
+    let large = json!({ "error": {
+        "code": "too_large",
+        "message": "this write would hold more than the node takes at once",
+        "limit": { "name": "held_bytes", "max": 1 },
+    } });
+    // The first request to change the tenant, which sees to its
+    // collections, is let through.
+    let changes = ["POST", "/changes"];
+    importing
+        .front
+        .answer(1, &changes, StatusCode::PAYLOAD_TOO_LARGE, large);
+    importing.run().await.unwrap();
+    assert!(importing.front.spent(), "no page was refused");
+    importing.assert_same().await;
+}
+
+#[tokio::test]
 async fn a_class_that_gained_a_property_goes_on_being_imported_with_it() {
     let Some(importing) = Importing::new("VellevImportGrown", 10).await else {
         return;
@@ -2414,6 +2435,82 @@ async fn an_imported_object_whose_replacement_is_refused_is_counted_once() {
     assert_eq!(copied.refused.keys().collect::<Vec<_>>(), [&uuid(0)]);
     assert!(copied.caught_up(), "{copied:?}");
     assert_eq!(report.outcome(false), Outcome::Unsettled);
+}
+
+/// A node short of memory turns a write away, saying to wait.
+fn turned_away() -> (StatusCode, Value) {
+    let body = json!({ "error": { "code": "limited", "message": "stand-in: no room" } });
+    (StatusCode::TOO_MANY_REQUESTS, body)
+}
+
+#[tokio::test]
+async fn an_import_goes_on_past_more_refusals_than_a_client_has_tries() {
+    let Some(importing) = Importing::new("VellevImportTurnedAway", 3).await else {
+        return;
+    };
+    // Past the note of where the class came from: its page is turned
+    // away more often than the client tries.
+    let (status, body) = turned_away();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    for _ in 0..5 {
+        importing.front.answer(0, &APPLY, status, body.clone());
+    }
+    assert_eq!(importing.counts().await, ([3, 0, 0, 0, 0], [3; 3]));
+    assert!(importing.front.spent());
+    importing.assert_same().await;
+}
+
+#[tokio::test]
+async fn an_import_goes_on_through_spells_longer_together_than_it_waits_for_one() {
+    let Some(mut importing) = Importing::new("VellevImportSpells", 3).await else {
+        return;
+    };
+    importing.options.page = 1;
+    importing.options.stall = Duration::from_secs(5);
+    // Two pages are turned away three times each, a second or more apart,
+    // with a page accepted between.
+    let (status, body) = turned_away();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    for skip in [0, 0, 1, 0, 0] {
+        importing.front.answer(skip, &APPLY, status, body.clone());
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(importing.counts().await, ([3, 0, 0, 0, 0], [3; 3]));
+    assert!(importing.front.spent());
+    assert!(started.elapsed() > importing.options.stall);
+    importing.assert_same().await;
+}
+
+#[tokio::test]
+async fn an_import_into_a_node_that_never_has_room_stops_and_says_how_to_go_on() {
+    let Some(mut importing) = Importing::new("VellevImportNoRoom", 3).await else {
+        return;
+    };
+    importing.options.stall = Duration::from_secs(3);
+    let (status, body) = turned_away();
+    importing.front.answer(1, &APPLY, status, body.clone());
+    for _ in 0..30 {
+        importing.front.answer(0, &APPLY, status, body.clone());
+    }
+    let stopped = tokio::time::timeout(Duration::from_secs(60), importing.run())
+        .await
+        .expect("the run stops")
+        .unwrap_err();
+    let said = format!("{stopped:#}");
+    for part in [
+        "still turning",
+        "state file",
+        "state.json",
+        "stand-in: no room",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!importing.front.spent(), "it did not go on for ever");
+
+    // And with room again, the same run finishes what was left.
+    importing.front.rules.lock().unwrap().clear();
+    assert_eq!(importing.counts().await, ([3, 0, 0, 0, 0], [3; 3]));
+    importing.assert_same().await;
 }
 
 #[tokio::test]

@@ -6,9 +6,13 @@ use crate::mutation::{Batch, Mutation, Receipt, Weight};
 use crate::partition::{Embedded, Writer};
 use crate::{Result, StorageError};
 
+/// Kept until a batch's commit has ended, or the batch is given up.
+pub type Held = Box<dyn std::any::Any + Send>;
+
 struct Request {
     batch: Batch,
     made: Embedded,
+    held: Option<Held>,
     reply: oneshot::Sender<Result<Receipt>>,
 }
 
@@ -85,11 +89,13 @@ impl GroupCommitter {
                     group.push(next);
                 }
                 let mut made = Embedded::new();
+                let mut held = Vec::new();
                 let (batches, replies): (Vec<_>, Vec<_>) = group
                     .into_iter()
                     .filter(|request| !request.reply.is_closed())
                     .map(|request| {
                         made.extend(request.made);
+                        held.extend(request.held);
                         (request.batch, request.reply)
                     })
                     .unzip();
@@ -117,6 +123,9 @@ impl GroupCommitter {
                         Err(error) => (shared(error), true),
                     },
                 };
+                // Applied or not, what was held for the group is let go
+                // before a caller hears of it.
+                drop(held);
                 for (reply, result) in replies.into_iter().zip(results) {
                     let _ = reply.send(result);
                 }
@@ -161,8 +170,24 @@ impl GroupCommitter {
     /// As [`Self::submit_with`], for a batch that may name its request: see
     /// [`Writer::commit_batches`].
     pub async fn submit_batch(&self, batch: Batch, made: Embedded) -> Result<Receipt> {
+        self.submit_holding(batch, made, None).await
+    }
+
+    /// As [`Self::submit_batch`], keeping `held` until the batch's commit
+    /// has ended, whether or not the caller still waits for it.
+    pub async fn submit_holding(
+        &self,
+        batch: Batch,
+        made: Embedded,
+        held: Option<Held>,
+    ) -> Result<Receipt> {
         let (reply, outcome) = oneshot::channel();
-        let request = Request { batch, made, reply };
+        let request = Request {
+            batch,
+            made,
+            held,
+            reply,
+        };
         self.queue
             .send(request)
             .await

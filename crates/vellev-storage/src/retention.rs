@@ -46,6 +46,10 @@
 //! at [`Stopped::Budget`] every time (which says so); and more candidates than
 //! `Limits::candidates` are counted up to it and the plan says it was capped.
 //!
+//! The kept backups' records are read with a budget of their own
+//! ([`Limits::records`]) and kept between plans ([`RecordsCache`]); while some
+//! is not known the plan lists nothing ([`Stopped::BackupRecordsIncomplete`]).
+//!
 //! A kept backup holds its files in its own copy, so none is under the
 //! shipped prefix; if a record says otherwise, or names the key of a
 //! candidate's link or spilled frame in the backup store, the plan stops and
@@ -67,6 +71,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use uuid::Uuid;
+use vellev_core::TenantId;
 
 use crate::blobs::{Blobs, Listed};
 use crate::coordinator::LogPosition;
@@ -93,6 +98,9 @@ pub struct Limits {
     pub bytes: u64,
     pub requests: usize,
     pub candidates: usize,
+    /// How many backup records one plan reads at most, apart from
+    /// `requests`: what is left is read at the tenant's next turn.
+    pub records: usize,
 }
 
 impl Default for Limits {
@@ -101,6 +109,7 @@ impl Default for Limits {
             bytes: 256 * 1024 * 1024,
             requests: 2_000,
             candidates: 20_000,
+            records: 4_000,
         }
     }
 }
@@ -240,8 +249,90 @@ pub struct Kept {
 pub struct Records {
     pub usable: Vec<Kept>,
     pub unusable: Vec<String>,
-    /// Requests it took to read them, which a plan bills to its budget.
+    /// Requests it took to read them. Not part of a plan's own budget: the
+    /// records have their own, [`Limits::records`].
     pub reads: usize,
+    /// Some record is not known yet (more than the budget for them, a
+    /// listing that failed, or a record listed and gone when read): the
+    /// plan lists nothing until the next listing settles it.
+    pub incomplete: bool,
+}
+
+/// The shipped timeline's prefix of `tenant` in the backup store: every key
+/// of a link, a spilled frame or a copied file of a timeline is under it.
+pub fn ship_prefix(tenant: &TenantId) -> String {
+    format!("_backups/{tenant}/ship/")
+}
+
+/// What a node keeps of one tenant's kept backups between plans: for each
+/// complete record, when its file was last written, and what the plan needs
+/// of it, which is the keys it lists under [`ship_prefix`] and nothing else
+/// (every key a candidate has is under it, so no other can be one).
+///
+/// A turn lists the records once, and reads only those it does not know, or
+/// that were written again, or that could not be used; what is no longer
+/// listed is dropped, but only when the whole listing came. A list kept is
+/// stale for as long as it is between turns: a backup taken since cannot
+/// list a shipped key, and one pruned since only makes a plan stop, which the
+/// next listing settles. It is never a ground to delete on.
+#[derive(Debug, Clone, Default)]
+pub struct RecordsCache {
+    pub(crate) entries: BTreeMap<String, CachedRecord>,
+    pub(crate) filling: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedRecord {
+    pub(crate) modified: DateTime<Utc>,
+    pub(crate) known: Known,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Known {
+    Usable(Kept),
+    Unusable,
+}
+
+impl RecordsCache {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// An estimate of what it holds in memory, in bytes: each record's key
+    /// and time, what a tree node (its slack, the key's header, the record
+    /// inline) costs besides, and the keys it lists, by the room they take
+    /// and not only by what they hold. About 350 bytes a record, which is
+    /// about 1.2 MB for the 3,360 records of a backup every fifteen minutes
+    /// for thirty-five days.
+    pub fn bytes(&self) -> usize {
+        const NODE: usize = 120;
+        const TIME: usize = 12;
+        const KEPT: usize = 16 + 8 + 24;
+        const STRING: usize = 24;
+        self.entries
+            .iter()
+            .map(|(key, record)| {
+                let listed = match &record.known {
+                    Known::Usable(kept) => {
+                        KEPT + kept.files.capacity() * STRING
+                            + kept.files.iter().map(|f| f.capacity()).sum::<usize>()
+                    }
+                    Known::Unusable => 0,
+                };
+                NODE + key.len() + TIME + listed
+            })
+            .sum()
+    }
+
+    /// Whether the last turn left a record unread: it is still being filled,
+    /// and is not to be dropped for another's.
+    pub fn filling(&self) -> bool {
+        self.filling
+    }
 }
 
 /// Why a plan lists nothing. The names are a closed set, for a metric.
@@ -273,11 +364,13 @@ pub enum Stopped {
     BackupNeeds { backup: Uuid, key: String },
     /// A backup record could not be read.
     BackupUnreadable { key: String },
+    /// Some backup record is not known yet.
+    BackupRecordsIncomplete,
 }
 
 impl Stopped {
     /// Every name [`Self::name`] gives.
-    pub const NAMES: [&'static str; 11] = [
+    pub const NAMES: [&'static str; 12] = [
         "unsupported",
         "nothing_shipped",
         "nothing_old_enough",
@@ -289,6 +382,7 @@ impl Stopped {
         "gap_broken",
         "backup_needs",
         "backup_unreadable",
+        "backup_records_incomplete",
     ];
 
     /// The reason, as a name that carries no position or key.
@@ -305,6 +399,7 @@ impl Stopped {
             Self::GapBroken => Self::NAMES[8],
             Self::BackupNeeds { .. } => Self::NAMES[9],
             Self::BackupUnreadable { .. } => Self::NAMES[10],
+            Self::BackupRecordsIncomplete => Self::NAMES[11],
         }
     }
 }
@@ -328,6 +423,9 @@ pub struct Candidate {
 pub struct KeptReport {
     pub id: Uuid,
     pub position: LogPosition,
+    /// How many keys are kept of it: of the plan's own reading of a record,
+    /// the keys under the shipped prefix, which are the only keys the plan
+    /// compares (the list kept holds no other).
     pub files: usize,
     /// How many of its files lie under the shipped prefix: none, for any
     /// record this release writes.
@@ -490,7 +588,7 @@ fn needed_by(
     candidates: &[Candidate],
     backups: &[Kept],
 ) -> Option<(Uuid, String)> {
-    let shipped = format!("_backups/{}/ship/", timeline.tenant);
+    let shipped = ship_prefix(&timeline.tenant);
     let mut listed: std::collections::BTreeMap<&String, Uuid> = std::collections::BTreeMap::new();
     for backup in backups {
         for file in &backup.files {
@@ -555,15 +653,16 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     if let Some((backup, key)) = needed_by(timeline, &[], &ask.backups.usable) {
         return stopped(Stopped::BackupNeeds { backup, key });
     }
+    if ask.backups.incomplete {
+        return stopped(Stopped::BackupRecordsIncomplete);
+    }
     let Some(shipped) = ask.shipped else {
         return stopped(Stopped::NothingShipped);
     };
     let limits = &ask.limits;
-    // What reading the backup records took is part of what this plan spent.
-    let mut spent = Spent {
-        requests: ask.backups.reads,
-        bytes: 0,
-    };
+    // What reading the backup records took is not: they have their own
+    // budget, [`Limits::records`].
+    let mut spent = Spent::default();
     let links = format!("{}links/", timeline.prefix());
 
     // The cutoff, from the newest link's time and not the clock alone.

@@ -151,6 +151,11 @@ pub enum Code {
     /// to a node that serves the tenant. A client of 0.1 reads it as
     /// `Unknown`.
     NotServedHere = 13,
+    /// The write is more than the node takes in one, by what it would hold
+    /// in memory; nothing of it was stored. Sending it again changes
+    /// nothing: send it in smaller batches. A client of 0.1 reads it as
+    /// `Unknown`.
+    TooLarge = 14,
     /// A code this client does not know, from a newer node.
     #[serde(other)]
     Unknown = 9,
@@ -176,6 +181,7 @@ impl Code {
             // Misdirected Request: the request reached a node that will
             // not answer for its tenant, and nothing was done.
             Code::NotServedHere => 421,
+            Code::TooLarge => 413,
             Code::Internal | Code::Unknown => 500,
         }
     }
@@ -280,6 +286,9 @@ pub enum Bounded {
     /// request asks for more of these than it may: a node answering as
     /// many says `unavailable`, to be asked again.
     ReadsAtOnce,
+    /// Bytes one write would hold in memory until it is flushed, as the
+    /// node reckons them.
+    HeldBytes,
     /// Something this client does not know, from a newer node.
     #[serde(other)]
     Unknown,
@@ -359,6 +368,8 @@ impl Limits {
             Bounded::RestoreWindowSecs => self.restore_window_secs,
             Bounded::Deleted => self.deleted,
             Bounded::ReadsAtOnce => self.reads_at_once,
+            // Told by the refusal alone: it follows the node's memory.
+            Bounded::HeldBytes => 0,
             Bounded::Unknown => 0,
         };
         (said > 0).then_some(said)
@@ -2387,6 +2398,7 @@ mod tests {
             (Code::Uncertain, 503),
             (Code::ModelUnavailable, 501),
             (Code::NotServedHere, 421),
+            (Code::TooLarge, 413),
             (Code::Internal, 500),
             (Code::Unknown, 500),
         ];
@@ -2409,6 +2421,7 @@ mod tests {
             Code::Empty,
             Code::Purging,
             Code::NotServedHere,
+            Code::TooLarge,
         ];
         for (number, code) in numbered.into_iter().enumerate() {
             assert_eq!(code as usize, number, "{code:?}");

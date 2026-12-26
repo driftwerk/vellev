@@ -575,6 +575,15 @@ a restore while one has been heard from within a lease. Migration
 `0013_restore_epoch.sql` only adds two columns, each with a default, so
 that a node of the release before goes on working beside it.
 
+The database's mark (DW-997): migration `0014_database_mark.sql` only adds
+a column with a default. A node of the release before neither reads nor
+writes it, and raises and checks no mark, so it serves a restored database
+without a word: **upgrade every node, then treat detection as on.** Its
+`renew-era` changes the era and not the mark, so nodes of this release stay
+behind until this release's is run. A database restored to before 0014 gets
+the column again at nothing and is behind. Rolling back and upgrading again
+passes.
+
 A restore is made once only by a node that records it under the request
 that named it (`x-vellev-request`). A node of a release before that ignores
 the header, so while such a node holds a tenant, a restore tried again
