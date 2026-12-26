@@ -146,8 +146,10 @@ pub fn is_refused(error: &eyre::Report) -> bool {
 }
 
 /// How long rows may go on being refused with none accepted before the load
-/// is given up.
-const STALLED_AFTER: Duration = Duration::from_secs(60);
+/// is given up. Longer than the minute `write_memories` allows on purpose: a
+/// node whose flushes keep failing waits up to 64 s (at its default backoff)
+/// before the next, and refuses writes meanwhile once its backlog is full.
+const STALLED_AFTER: Duration = Duration::from_secs(300);
 
 /// How long a write turned away as busy (429 or 503) asks to be waited
 /// before it is sent again; `None` if it was not turned away.
