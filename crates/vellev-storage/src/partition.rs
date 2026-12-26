@@ -5405,8 +5405,8 @@ impl Writer {
         // again that the partition is this writer's still and where it has
         // it: see `current`.
         let blobs = &self.partition.blobs;
-        let given_up = tokio::time::sleep(CLEANING_WITHIN);
-        tokio::pin!(given_up);
+        let out_of_time = tokio::time::sleep(CLEANING_WITHIN);
+        tokio::pin!(out_of_time);
         let mut deleted = 0;
         for lot in orphans.chunks(CLEANING_AT_ONCE) {
             self.current().await?;
@@ -5414,7 +5414,7 @@ impl Writer {
             let deleting = try_join_all(lot.iter().map(|key| blobs.delete(key)));
             tokio::select! {
                 biased;
-                () = &mut given_up => break,
+                () = &mut out_of_time => break,
                 done = deleting => done.map(|_| deleted += lot.len())?,
             }
         }
