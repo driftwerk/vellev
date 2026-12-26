@@ -553,7 +553,7 @@ impl Database {
     }
 
     async fn run(&self, statement: &str) {
-        run(self.admin.clone(), statement.to_string()).await;
+        run_on(self.admin.clone(), statement.to_string()).await;
     }
 
     /// A coordinator on it, and its pool, to be closed before the database
@@ -589,7 +589,7 @@ impl Database {
     }
 }
 
-async fn run(admin: PgConnectOptions, statement: String) {
+async fn run_on(admin: PgConnectOptions, statement: String) {
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(admin)
@@ -614,7 +614,7 @@ impl Drop for Database {
                 .unwrap();
             for name in names {
                 let statement = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
-                runtime.block_on(run(admin.clone(), statement));
+                runtime.block_on(run_on(admin.clone(), statement));
             }
         });
         let _ = dropped.join();
@@ -727,7 +727,7 @@ async fn a_running_node_finds_its_database_restored_before_it_acts() {
             "round" => assert_eq!(node.mark_round().await, Marked::Behind),
             _ => {
                 let drop = "ALTER TABLE vellev.cluster DROP COLUMN mark".to_string();
-                run(database.admin.clone().database(&database.name), drop).await;
+                run_on(database.admin.clone().database(&database.name), drop).await;
                 assert_eq!(node.mark_round().await, Marked::Behind);
             }
         }
@@ -836,12 +836,19 @@ fn not_covered<T: std::fmt::Debug>(refused: Result<T, NodeError>, what: &str) {
 
 #[tokio::test]
 async fn shipping_is_started_again_after_a_restored_database_leaves_the_store_ahead() {
-    restored_then_started_again(false).await;
+    restored_then_started_again(false, false).await;
 }
 
 #[tokio::test]
 async fn shipping_is_started_again_after_writes_to_a_restored_database_fork_the_run() {
-    restored_then_started_again(true).await;
+    restored_then_started_again(true, false).await;
+}
+
+/// The step stopped after its record is put and before the run is based
+/// again, here by a database that refuses the new base, and asked again.
+#[tokio::test]
+async fn shipping_is_started_again_after_a_step_cut_between_the_record_and_the_re_base() {
+    restored_then_started_again(false, true).await;
 }
 
 /// DW-1139: a database restored under a tenant whose links reach past the
@@ -850,7 +857,7 @@ async fn shipping_is_started_again_after_writes_to_a_restored_database_fork_the_
 /// fork. The operator's step starts it again: nothing shipped is deleted or
 /// changed, and no restore answers for the positions between the histories.
 /// Then the database is restored a second time, to before both.
-async fn restored_then_started_again(forked: bool) {
+async fn restored_then_started_again(forked: bool, cut: bool) {
     let Some(database) = Database::new().await else {
         return;
     };
@@ -885,6 +892,12 @@ async fn restored_then_started_again(forked: bool) {
     assert_eq!(run.stalled, None);
     let newest = run.shipped.unwrap();
     assert_eq!(newest, committed(coordinator.as_ref()).await);
+    // A run that is not stalled is left as it is.
+    let before = held(&backups).await;
+    let refused = node.restart_shipping(&id("acme")).await;
+    assert!(!matches!(refused, Ok(true)), "{refused:?}");
+    assert_eq!(coordinator.shipping(&key("acme")).await.unwrap(), run);
+    assert_eq!(held(&backups).await, before);
     sound(&[&node]).await;
     drop(tenant);
     node.shutdown().await;
@@ -917,9 +930,48 @@ async fn restored_then_started_again(forked: bool) {
 
     let current = tenant.read(count);
     let before = held(&backups).await;
+    if cut {
+        let refuse = [
+            "CREATE FUNCTION vellev.no_rebase() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'cut here'; END $$",
+            "CREATE TRIGGER no_rebase BEFORE UPDATE OF ship_base ON vellev.partitions \
+             FOR EACH ROW EXECUTE FUNCTION vellev.no_rebase()",
+        ];
+        for statement in refuse {
+            let at = database.admin.clone().database(&database.name);
+            run_on(at, statement.to_string()).await;
+        }
+        let failed = node.restart_shipping(&id("acme")).await;
+        assert!(
+            failed.is_err(),
+            "the step is cut at the re-base: {failed:?}"
+        );
+        let objects = held(&backups).await;
+        assert!(objects.iter().any(|(key, _)| key.contains("/breaks/")));
+        let stalled = coordinator.shipping(&key("acme")).await.unwrap().stalled;
+        assert!(stalled.is_some());
+        let at = database.admin.clone().database(&database.name);
+        let allow = "DROP TRIGGER no_rebase ON vellev.partitions".to_string();
+        run_on(at, allow).await;
+    }
     assert!(
         node.restart_shipping(&id("acme")).await.unwrap(),
         "the run is started again (forked: {forked})"
+    );
+    // Before the new base's link ships, the latest is not quietly the last
+    // position both histories share: it is refused, and names it.
+    let acme = id("acme");
+    let asked = ShippedPoint::Latest;
+    let refused = node.restore_shipped(&acme, asked, RequestId::generate());
+    let refused = refused.await;
+    let named = format!("position {}", restored_to.0);
+    assert!(
+        matches!(
+            &refused,
+            Err(NodeError::Storage(StorageError::NotShipped { reason }))
+                if reason.contains(&named)
+        ),
+        "{refused:?}"
     );
     tenant.write(vec![note(20)]).await.unwrap();
     node.ship_due().await.unwrap();
@@ -932,7 +984,6 @@ async fn restored_then_started_again(forked: bool) {
     assert!(before.iter().all(|object| after.contains(object)));
 
     // A position of the history the database lost, and a moment in it.
-    let acme = id("acme");
     let lost = LogPosition(restored_to.0 + 1);
     let asked = ShippedPoint::Position(lost);
     let refused = node.restore_shipped(&acme, asked, RequestId::generate());
