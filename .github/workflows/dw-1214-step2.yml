@@ -1,0 +1,43 @@
+# DW-1214 scratch. DO NOT MERGE.
+name: DW-1214 step 2
+on:
+  push:
+    branches: ['dw-1214-check-*']
+permissions:
+  contents: read
+jobs:
+  at:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: before-move, ref: 75206d20, lots: true}
+          - {name: parts-stub, ref: 3489e0c3, unit: true}
+          - {name: shared-error-before, ref: db054603, wait: true}
+          - {name: freed-before, ref: ac6618c5, unit: true}
+          - {name: all, ref: 50b8b0dd, lint: true, lots: true, unit: true, wait: true}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: git checkout --detach ${{ matrix.ref }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - if: ${{ matrix.lint }}
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() && matrix.lint }}
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: Lots tests
+        if: ${{ !cancelled() && matrix.lots }}
+        run: cargo test --locked -p vellev-storage --test lots --no-fail-fast
+      - name: Partition unit tests
+        if: ${{ !cancelled() && matrix.unit }}
+        run: cargo test --locked -p vellev-storage --lib partition::tests
+      - name: Open wait tests
+        if: ${{ !cancelled() && matrix.wait }}
+        run: cargo test --locked -p vellev-node --test open_wait
