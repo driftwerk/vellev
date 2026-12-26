@@ -14,8 +14,8 @@ use vellev_api::{
     Changes, Code, Collections, Consistency, Content, Counted, Counting,
     Described as CollectionDescribed, Failure, Found, Hybrid, IssuedKey, Keyword, Limits, Missing,
     Nearest, ObjectQuery, Objects, OnlyIf, Outcome, Page, RestorePoint, RestorePoints, RestoreTo,
-    RestoreWindow, Restored, Results, Shipped, Stored, TenantKey, TenantKeys, TenantPage, Tenants,
-    VectorFormat, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
+    RestoreWindow, Restored, Results, Shipped, ShippingRestarted, Stored, TenantKey, TenantKeys,
+    TenantPage, Tenants, VectorFormat, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
 };
 use vellev_core::{
     Collection, CollectionName, Object, ObjectId, Property, RequestId, TenantId, Version,
@@ -735,6 +735,33 @@ pub async fn backup_status(
     status.stalled = made.stalled;
     status.begins = made.begins.map(|position| position.0);
     Ok(Json(status))
+}
+
+/// Start the tenant's shipping again after the coordinator's database was
+/// restored to an earlier time and left it stalled. Nothing shipped is
+/// deleted or changed. The tenant is given a checkpoint past what was
+/// shipped, counted as a restore, so its collections' identities change and
+/// clients fetch them again; no restore is answered from what was shipped
+/// for the positions between the two histories. Refused as a conflict unless
+/// the run is stalled for a database restored. Made by the node that writes
+/// the tenant; a request named by `x-vellev-request` that failed part way is
+/// finished by asking again.
+#[utoipa::path(
+    post,
+    path = "/v1/tenants/{tenant}/backups/shipping-restart",
+    params(WriteHeaders, ("tenant" = TenantId, Path,)),
+    responses((status = OK, body = ShippingRestarted), (status = "4XX", body = Failure),
+        (status = "5XX", body = Failure)
+    )
+)]
+pub async fn restart_shipping(
+    Shared(app): Shared<App>,
+    Named(tenant): Named<TenantId>,
+    Requested(request): Requested,
+) -> Answer<ShippingRestarted> {
+    let request = request.unwrap_or_else(RequestId::generate);
+    let made = app.node()?.restart_shipping(&tenant, request).await?;
+    Ok(Json(ShippingRestarted::new(made.shared.0, made.base.0)))
 }
 
 /// A backup as the API describes it.

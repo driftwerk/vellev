@@ -39,7 +39,7 @@ pub use backing::{
     BackupReport, BackupStage, ShippedPoint, ShippedRestored, LANDED_AFTER, WORST_BACKUPS,
 };
 pub use log_plan::LogPlanReport;
-pub use shipping::{ShippingReport, ShippingState, ShippingStatus};
+pub use shipping::{Restarted, ShippingReport, ShippingState, ShippingStatus};
 mod claim_clock;
 mod hard_line;
 mod keys;
@@ -697,6 +697,8 @@ pub enum NodeError {
         node: NodeId,
         seen_at: chrono::DateTime<chrono::Utc>,
     },
+    #[error("shipping is not started again: {0}")]
+    NotRestartable(String),
     #[error("the node is stopping")]
     Stopped,
     #[error(

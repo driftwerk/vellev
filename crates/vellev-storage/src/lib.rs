@@ -4,6 +4,7 @@ pub mod account;
 mod answers;
 pub mod backups;
 pub mod blobs;
+pub mod breaks;
 pub mod budget;
 mod catalog;
 pub mod chain;

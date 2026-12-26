@@ -648,6 +648,40 @@ keep node clocks on NTP, and watch for clock steps on database failover.
   wrote: a restored tenant's files differ only in their names. It brings
   the old hazard back for as long as the older release runs.
 
+### Starting shipping again after the database was restored (DW-1139)
+
+The run shows `stalled` with a reason that begins `T8:` (the backup store is
+ahead) or `fork:` (writes passed the old links before a shipper looked).
+
+1. **First, take back what you want of the history the database lost.**
+   `vellev backup restore --shipped-latest`, while the run is still stalled,
+   puts the newest state shipped before the database restore back as a new
+   commit. It replaces the current state, writes made since the database
+   restore included. After step 2 those links are kept and nothing restores
+   them.
+2. Run `vellev backup --node <url> --key <admin key> --tenant <tenant>
+   shipping-restart`
+   (`POST /v1/tenants/{tenant}/backups/shipping-restart`). It deletes and
+   changes nothing shipped. It answers `shared`, the last position the two
+   histories share, and `base`, where shipping starts again.
+3. **Expect every client of the tenant to fetch everything again:** the step
+   commits a restore, so collections' identities change.
+4. See `backups status` go back to `ok`. Until the link at `base` is
+   shipped, `--shipped-latest` is refused, naming `shared`.
+
+From then on the positions between `shared` and `base` are refused as not
+covered, as is a moment between the two commits. `shared` and earlier, and
+`base` and later, restore as before.
+
+A step that failed part way is finished by running it again (over the API,
+with the same `x-vellev-request`). It is refused unless the run is stalled
+for one of the two reasons above, where the link and the commit at a fork
+name one head (damage), and where the commit rows needed to tell where the
+histories parted are trimmed.
+
+**Before shipped history is ever cleared by retention, retention must be
+checked against breaks:** nothing is to switch it on until then.
+
 ## Collection identities, restores and the coordinator's database
 
 Every collection is described (`GET /v1/tenants/{t}/collections` and the
@@ -727,9 +761,9 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
    removed since, keys revoked since (revoke them again).
 4. With continuous backup on, look at every tenant's backup status. A
    tenant whose shipped links reach past its restored position shows
-   `stalled`, which `renew-era` does not change and nothing yet clears: its
-   continuous backup stays off, so take an ordinary backup. Do not edit the
-   shipping rows by hand.
+   `stalled`, which `renew-era` does not change: see "Starting shipping
+   again after the database was restored". Do not edit the shipping rows by
+   hand.
 
 **Do not roll back to get rid of the alarm.** The release before serves a
 restored database without a word. If an orchestrator would roll back a

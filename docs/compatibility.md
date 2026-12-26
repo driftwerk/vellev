@@ -411,6 +411,18 @@ Its tests carry fixtures of every link version under
 writes back byte for byte. The fixtures of a released version are never
 written again.
 
+### Breaks (DW-1139)
+
+A shipping run started again after the coordinator's database was restored
+puts `breaks/{base:020}` in its timeline, beside `links/`: the JSON
+`{"after": n, "before": base}`, put once and never changed. Positions
+between the two are refused by every restore from what was shipped. No link
+is changed and no version moves. **A release before this one does not read
+breaks** and restores the old links inside one as if they were the tenant's
+history: during a rollback, ask for no restore from what was shipped of a
+tenant that has one. The step itself commits a restore, so collections'
+identities change and clients fetch everything again.
+
 ## The API
 
 Clients and nodes of different releases talk to each other.

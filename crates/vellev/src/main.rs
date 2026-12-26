@@ -112,6 +112,11 @@ enum BackupAction {
     /// Show what shipping the tenant's history is doing: how far it has
     /// got, and how long what waits has waited. Changes nothing.
     Status,
+    /// Start the tenant's shipping again after the coordinator's database
+    /// was restored to an earlier time and left it stalled. Read the runbook
+    /// first: what is wanted of the history the database lost is restored
+    /// before this, and clients fetch everything again after it.
+    ShippingRestart,
     /// Put the tenant back as it stood at a moment, a commit, a backup, or what was shipped.
     #[command(group(clap::ArgGroup::new("to").required(true)))]
     Restore {
@@ -542,6 +547,9 @@ async fn main() -> Result<ExitCode> {
                 BackupAction::List => serde_json::to_value(tenant.backups().await?)?,
                 BackupAction::Points => serde_json::to_value(tenant.restore_points().await?)?,
                 BackupAction::Status => serde_json::to_value(tenant.backup_status().await?)?,
+                BackupAction::ShippingRestart => {
+                    serde_json::to_value(tenant.restart_shipping().await?)?
+                }
                 BackupAction::Restore {
                     at,
                     position,

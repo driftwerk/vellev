@@ -26,8 +26,8 @@ use vellev_api::{
     After, Backup, BackupRequest, BackupStatus, Backups, Batch, Bounded, Change, Changes, Code,
     Collections, Content, Counted, Described, Failure, Hybrid, IssuedKey, Keyword, Limit, Limits,
     Missing, Nearest, Objects, Page, Reason, RestorePoints, RestoreTo, RestoreWindow, Restored,
-    Results, Stored, TenantKey, TenantKeys, Tenants, VectorFormat, Written, AFTER, CONSISTENCY,
-    REQUEST, ROOT,
+    Results, ShippingRestarted, Stored, TenantKey, TenantKeys, Tenants, VectorFormat, Written,
+    AFTER, CONSISTENCY, REQUEST, ROOT,
 };
 use vellev_core::{Collection, CollectionName, ObjectId, Property, RequestId, TenantId, Version};
 use vellev_index::filter::Filter;
@@ -1049,6 +1049,15 @@ impl Tenant {
     pub async fn backups(&self) -> Result<Vec<Backup>> {
         let listed: Backups = self.read(Method::GET, "/backups", None::<&()>).await?;
         Ok(listed.backups)
+    }
+
+    /// Start this tenant's shipping again after the coordinator's database
+    /// was restored to an earlier time and left it stalled; needs an admin
+    /// key. Named as a restore is, so that a try sent again finishes or is
+    /// answered as the first.
+    pub async fn restart_shipping(&self) -> Result<ShippingRestarted> {
+        self.named(Method::POST, "/backups/shipping-restart", None::<&()>)
+            .await
     }
 
     /// What shipping this tenant's history to the backup store is doing:

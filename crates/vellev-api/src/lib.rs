@@ -553,6 +553,25 @@ pub enum BackupState {
     Stalled,
 }
 
+/// A tenant's shipping started again after the coordinator's database was
+/// restored to an earlier time: the positions between `shared` and `base`
+/// are restored from nothing shipped.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ShippingRestarted {
+    /// The last position the database's history and what was shipped share.
+    pub shared: u64,
+    /// The position the run is based at now.
+    pub base: u64,
+}
+
+impl ShippingRestarted {
+    pub fn new(shared: u64, base: u64) -> Self {
+        Self { shared, base }
+    }
+}
+
 /// What shipping a tenant's history to the backup store is doing, as the
 /// coordinator has it, so that it is the same from any node and whether or
 /// not one holds the tenant. It reports what is shipped, which is not the

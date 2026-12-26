@@ -71,6 +71,7 @@ use crate::coordinator::{
 use crate::format::{decode_head, Framed, Head as Stored, Kind, Manifest};
 use crate::link::{self, Before, Body, Gap, Head, Header, Needed, Sum, Timeline, Unlinkable};
 use crate::prefix::{Found, Prefix};
+use crate::restore_shipped::{link_at, positions};
 use crate::{Result, StorageError};
 
 /// How many times the backup store is asked what is past the committed
@@ -207,6 +208,21 @@ enum Checked {
     /// Its restore starts below what the run keeps rows for.
     Below,
     Base(ShipBase),
+}
+
+/// How [`Stall::Fork`] and [`Stall::StoreAhead`] begin, as the coordinator
+/// holds them.
+const FORK: &str = "fork: the link at position ";
+const STORE_AHEAD: &str = "T8: ";
+
+/// Where a run's history parted from the database's: see
+/// [`Shipper::parting`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parting {
+    /// The last position both share.
+    pub shared: LogPosition,
+    /// The newest position any link is of.
+    pub newest: LogPosition,
 }
 
 /// What [`Stall::PrimaryMissing`] says after the key.
@@ -587,6 +603,80 @@ impl Shipper {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Where the run stalled as `why` says, at the committed position
+    /// `committed`, parted from the database's history (DW-1139): none, and
+    /// why, where the stall is not of a database restored, or it cannot be
+    /// told where the two parted.
+    pub async fn parting(
+        &self,
+        incarnation: Incarnation,
+        committed: LogPosition,
+        why: &str,
+    ) -> Result<std::result::Result<Parting, String>> {
+        let timeline = self.timeline(incarnation);
+        let row_at = |position: LogPosition| async move {
+            let before = LogPosition(position.0.saturating_sub(1));
+            let rows = self
+                .coordinator
+                .commits_after(&self.key, incarnation, before, 1)
+                .await?;
+            Ok::<_, StorageError>(rows.into_iter().next())
+        };
+        if let Some(rest) = why.strip_prefix(FORK) {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let Ok(position) = digits.parse().map(LogPosition) else {
+                return Ok(Err(format!("the stall names no position: {why}")));
+            };
+            // The same head under other fields is damage, not two histories.
+            let link = link_at(&self.backup, &timeline, position).await?;
+            let row = row_at(position)
+                .await?
+                .filter(|row| row.position == position);
+            if row.is_none_or(|row| row.head.0 == link.header.key) {
+                return Ok(Err(format!(
+                    "the link at position {} and the commit there do not name two heads: \
+                     this is damage, not a database restored",
+                    position.0
+                )));
+            }
+        } else if !why.starts_with(STORE_AHEAD) {
+            return Ok(Err(format!(
+                "the run stalled for another reason than a database restored: {why}"
+            )));
+        }
+        let links = positions(&self.backup, &timeline).await?;
+        let (Some(lowest), Some(newest)) = (links.first().copied(), links.last().copied()) else {
+            return Ok(Err("no link is shipped".into()));
+        };
+        let Some(oldest_row) = row_at(LogPosition(1)).await? else {
+            return Ok(Err("no commit row is kept".into()));
+        };
+        for position in links.into_iter().rev().filter(|at| *at <= committed) {
+            if position < oldest_row.position {
+                return Ok(Err(format!(
+                    "the commit rows needed to tell where the histories parted are trimmed: \
+                     the oldest kept is at position {}",
+                    oldest_row.position.0
+                )));
+            }
+            let Some(row) = row_at(position).await? else {
+                continue;
+            };
+            if row.position == position
+                && link_at(&self.backup, &timeline, position).await?.header.key == row.head.0
+            {
+                return Ok(Ok(Parting {
+                    shared: position,
+                    newest,
+                }));
+            }
+        }
+        Ok(Ok(Parting {
+            shared: LogPosition(lowest.0.saturating_sub(1)),
+            newest,
+        }))
     }
 
     /// The position of the head `why` says is missing from the primary

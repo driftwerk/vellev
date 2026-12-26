@@ -25,14 +25,19 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::SubsecRound;
+use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
-use vellev_core::TenantId;
+use vellev_core::{RequestId, TenantId};
 use vellev_storage::blobs::Blobs;
-use vellev_storage::coordinator::{Incarnation, LogPosition, PartitionKey};
+use vellev_storage::breaks::{self, Break};
+use vellev_storage::coordinator::{Incarnation, LogPosition, PartitionKey, Restore};
+use vellev_storage::link::Timeline;
 use vellev_storage::shipper::{Batch, Begin, Idle, Shipper};
+use vellev_storage::StorageError;
 
 use crate::backing::Within;
-use crate::{Inner, Node, Result, PROTOCOL};
+use crate::{Inner, Lost, Node, NodeError, Result, Tenant, PROTOCOL};
 
 /// How many commits a shipper ships in a batch.
 const BATCH: usize = 100;
@@ -116,12 +121,29 @@ pub struct ShippingStatus {
     pub begins: Option<LogPosition>,
 }
 
+/// A run of shipping started again: see [`Node::restart_shipping`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Restarted {
+    /// The last position the database's history and what was shipped share.
+    pub shared: LogPosition,
+    /// The position the run is based at now: what lies between the two is
+    /// restored from nothing shipped.
+    pub base: LogPosition,
+}
+
+/// What a request to start a run again records its commit as asking.
+fn restart_digest() -> [u8; 32] {
+    Sha256::digest(b"shipping-restart").into()
+}
+
 /// What a node keeps for shipping.
 #[derive(Debug, Default)]
 pub(crate) struct Shipping {
     shippers: Mutex<HashMap<PartitionKey, (Incarnation, Shipper)>>,
     report: Mutex<ShippingReport>,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// One run is started again at a time.
+    restarting: tokio::sync::Mutex<()>,
 }
 
 impl Node {
@@ -148,11 +170,44 @@ impl Node {
         self.0.shipping_status(&crate::key(tenant)).await
     }
 
-    /// Start `tenant`'s run of shipping again after a restore of the
-    /// coordinator's database left it stalled (DW-1139). **Not built yet:**
-    /// it does nothing and says so, for the test of it to fail on.
-    pub async fn restart_shipping(&self, _tenant: &TenantId) -> Result<bool> {
-        Ok(false)
+    /// Start `tenant`'s run of shipping again after the coordinator's
+    /// database was restored to an earlier time and left it stalled
+    /// (DW-1139). Nothing shipped is deleted or changed: the partition is
+    /// given a checkpoint past every link there is, where the histories
+    /// parted is put beside the links ([`vellev_storage::breaks`]), and the
+    /// run is based at the checkpoint. The checkpoint is counted as a
+    /// restore, so collections' identities change.
+    ///
+    /// Made by the node that holds the tenant's writer. A step that failed
+    /// is finished by asking again with the same `request`.
+    pub async fn restart_shipping(
+        &self,
+        tenant: &TenantId,
+        request: RequestId,
+    ) -> Result<Restarted> {
+        if !self.0.may_ship().await? {
+            return Err(NodeError::NotRestartable(
+                "this node does not ship, or a node of an older release is registered".into(),
+            ));
+        }
+        self.no_older_node_runs().await?;
+        let opened = self.tenant(tenant).await?;
+        let (node, held) = (self.clone(), opened.clone());
+        // On a task of its own, which goes on whoever stops waiting, until
+        // this node's hold on the tenant is lost.
+        let task = tokio::spawn(async move {
+            let made = node.0.restarted(&held, request).await;
+            if held.work.writer.is_closed() {
+                held.work.hold.lose(Lost::Lease);
+            }
+            made
+        });
+        opened.work.hold.stops(task.abort_handle());
+        match task.await {
+            Ok(made) => made,
+            Err(stopped) if stopped.is_cancelled() => Err(NodeError::Lost(tenant.clone())),
+            Err(stopped) => Err(StorageError::Background(stopped.to_string()).into()),
+        }
     }
 
     /// One sweep of the runs with commits to ship. Does nothing unless
@@ -234,14 +289,7 @@ impl Inner {
             return Err(crate::NodeError::UnknownTenant(key.tenant.clone()));
         };
         let cluster = self.coordinator.cluster().await?;
-        let within = self.settings.request_bounds.store;
-        let backup: Arc<dyn Blobs> = Arc::new(Within::new(
-            self.settings
-                .backups
-                .clone()
-                .ok_or(crate::NodeError::NoBackups)?,
-            within,
-        ));
+        let backup = self.shipped_to()?;
         let shipper = Shipper::new(
             self.blobs.clone(),
             backup,
@@ -256,6 +304,149 @@ impl Inner {
             .expect("shippers")
             .insert(key.clone(), (incarnation, shipper.clone()));
         Ok(shipper)
+    }
+
+    /// The backup store, as shipping asks it.
+    fn shipped_to(&self) -> Result<Arc<dyn Blobs>> {
+        let backups = self.settings.backups.clone();
+        Ok(Arc::new(Within::new(
+            backups.ok_or(NodeError::NoBackups)?,
+            self.settings.request_bounds.store,
+        )))
+    }
+
+    /// The work of [`Node::restart_shipping`], on the tenant `opened`.
+    async fn restarted(&self, opened: &Tenant, request: RequestId) -> Result<Restarted> {
+        let _one = self.shipping.restarting.lock().await;
+        let tenant = opened.id();
+        let key = crate::key(tenant);
+        let refused = |why: String| NodeError::NotRestartable(why);
+        let incarnation = opened.work.writer.partition().incarnation();
+        let shipper = self.shipper(&key, incarnation).await?;
+        let timeline = shipper.timeline(incarnation);
+        let store = self.shipped_to()?;
+        let shipping = self.coordinator.shipping(&key).await?;
+        let Some(current) = shipping
+            .base
+            .filter(|_| shipping.incarnation == incarnation)
+        else {
+            return Err(refused("no run of shipping has begun".into()));
+        };
+        let recorded = self.coordinator.restored(&key, request).await?;
+        if recorded
+            .as_ref()
+            .is_some_and(|done| done.restore.asked != restart_digest())
+        {
+            return Err(NodeError::Reused {
+                tenant: tenant.clone(),
+                request,
+            });
+        }
+        let made = breaks::read(&store, &timeline).await?;
+        // A step already finished is answered as it was.
+        if let Some(done) = &recorded {
+            let mut finished = made.iter().filter(|found| found.before == done.position);
+            if let Some(found) = finished
+                .next()
+                .filter(|_| current.position >= done.position)
+            {
+                return Ok(Restarted {
+                    shared: found.after,
+                    base: found.before,
+                });
+            }
+        }
+        let Some(why) = shipping.stalled else {
+            return Err(refused("the run is not stalled".into()));
+        };
+        let Some(committed) = self.coordinator.committed(&key).await? else {
+            return Err(NodeError::UnknownTenant(tenant.clone()));
+        };
+        let parting = shipper
+            .parting(incarnation, committed.log_position, &why)
+            .await?
+            .map_err(refused)?;
+        // A commit this request made before, and no run based at it yet.
+        if let Some(done) = recorded {
+            let shared = made
+                .iter()
+                .find(|found| found.before == done.position)
+                .map_or(parting.shared, |found| found.after);
+            let step = Break {
+                after: shared,
+                before: done.position,
+            };
+            // Not based there, its checkpoint gone: a step made afresh.
+            if self
+                .based_past(&shipper, incarnation, &store, &timeline, step)
+                .await?
+            {
+                return Ok(Restarted {
+                    shared,
+                    base: step.before,
+                });
+            }
+        }
+        // Past every position anything has been shipped or said of: a
+        // break whose link is not shipped yet among them.
+        let floor = made
+            .last()
+            .map_or(LogPosition(0), |found| found.before)
+            .max(parting.newest)
+            .max(committed.log_position);
+        let restore = Restore {
+            request,
+            asked: restart_digest(),
+            from: committed.log_position,
+            from_at: self.settings.clock.now().trunc_subsecs(6),
+        };
+        let before = opened
+            .work
+            .writer
+            .checkpoint_past(floor, restore)
+            .await
+            .map_err(|error| opened.work.told(error))?;
+        let step = Break {
+            after: parting.shared,
+            before,
+        };
+        if !self
+            .based_past(&shipper, incarnation, &store, &timeline, step)
+            .await?
+        {
+            return Err(refused(format!(
+                "the run was not based at position {}; ask again",
+                before.0
+            )));
+        }
+        tracing::warn!(
+            partition = %key,
+            shared = step.after.0,
+            base = step.before.0,
+            "shipping starts again after the database was restored; the positions between are restored from nothing shipped"
+        );
+        Ok(Restarted {
+            shared: step.after,
+            base: step.before,
+        })
+    }
+
+    /// Put `step`'s break, then base the run at its checkpoint: in that
+    /// order, so that no link is made past a break not said. Whether the run
+    /// is based there now.
+    async fn based_past(
+        &self,
+        shipper: &Shipper,
+        incarnation: Incarnation,
+        store: &Arc<dyn Blobs>,
+        timeline: &Timeline,
+        step: Break,
+    ) -> Result<bool> {
+        breaks::put(store, timeline, step).await?;
+        Ok(match shipper.rebase(incarnation, step.before).await? {
+            Begin::Based(base) | Begin::Already(base) => base.position >= step.before,
+            Begin::Idle(_) | Begin::NeedsFlush => false,
+        })
     }
 
     /// Start the run of shipping `key` over at `checkpoint`, the one a
