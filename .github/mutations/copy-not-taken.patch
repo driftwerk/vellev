@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-node/src/reading.rs b/crates/vellev-node/src/reading.rs
+index 363d24df..f8aaebed 100644
+--- a/crates/vellev-node/src/reading.rs
++++ b/crates/vellev-node/src/reading.rs
+@@ -897,7 +897,7 @@ impl Inner {
+         let (mark, following, mut waits) = {
+             let mut open = self.opened();
+             let mark = self.replays.mark(tenant);
+-            let following = open.drop_copy(tenant);
++            let following: Option<Following> = None;
+             let waits = open.dropped.get(tenant).cloned().unwrap_or_default();
+             (mark, following, waits)
+         };

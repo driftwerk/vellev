@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-node/src/lib.rs b/crates/vellev-node/src/lib.rs
+index 1dda3569..ff2c90e0 100644
+--- a/crates/vellev-node/src/lib.rs
++++ b/crates/vellev-node/src/lib.rs
+@@ -4864,7 +4864,7 @@ impl Inner {
+         self.renewing(lease.clone(), hold.clone(), &deadline);
+         // No new copy of the tenant is begun from here: one loaded while this
+         // waits is memory the bound does not count (DW-1214).
+-        let no_new_copy = (!lost).then(|| self.no_new_copy(tenant));
++        let no_new_copy = (false && !lost).then(|| self.no_new_copy(tenant));
+         // A tenant with a backlog waits here for its turn, its lease taken
+         // and renewed. One to be restored loads nothing.
+         let admission = match lost {

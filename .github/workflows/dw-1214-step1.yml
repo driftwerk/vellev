@@ -1,0 +1,53 @@
+# DW-1214 scratch. DO NOT MERGE.
+name: DW-1214 step 1
+on:
+  push:
+    branches: ['dw-1214-check-*']
+permissions:
+  contents: read
+jobs:
+  full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: Node tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-node --no-fail-fast
+      - name: API and metrics tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev --test api --test metrics --no-fail-fast
+  without:
+    name: without ${{ matrix.removed }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - removed: no-mark
+            wait: a_read_held_off_a_second_caller_s_sizing_is_told_to_ask_again a_read_waits_for_a_second_caller_s_replay_and_opens_no_copy
+            opens: no_new_copy_is_begun_in_line_though_the_caller_is_dropped a_copy_already_open_answers_while_the_writer_waits_in_line
+          - removed: mark-refuses-an-open-copy
+            opens: a_copy_already_open_answers_while_the_writer_waits_in_line
+          - removed: copy-not-taken
+            wait: no_copy_is_held_while_a_writer_replays a_copy_still_opening_is_waited_for_before_the_replay a_replay_waits_for_whatever_still_holds_the_copy_s_state
+          - removed: reads-not-held
+            wait: a_read_waiting_for_a_replay_that_fails_is_answered_from_a_new_copy
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.removed }}
+      - run: git apply .github/mutations/${{ matrix.removed }}.patch
+      - name: Open wait tests
+        if: ${{ !cancelled() && matrix.wait }}
+        run: cargo test --locked -p vellev-node --test open_wait -- --exact ${{ matrix.wait }}
+      - name: Opens tests
+        if: ${{ !cancelled() && matrix.opens }}
+        run: cargo test --locked -p vellev-node --test opens -- --exact ${{ matrix.opens }}

@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-node/src/reading.rs b/crates/vellev-node/src/reading.rs
+index 363d24df..f8517e2e 100644
+--- a/crates/vellev-node/src/reading.rs
++++ b/crates/vellev-node/src/reading.rs
+@@ -352,7 +352,7 @@ impl crate::Open {
+     /// begun.
+     fn no_copy_yet(&self, tenant: &TenantId) -> Option<watch::Receiver<()>> {
+         let copy = self.followers.get(tenant).and_then(|copy| copy.get());
+-        let held_back = self.held_back.get(tenant).filter(|_| copy.is_none());
++        let held_back = self.held_back.get(tenant).filter(|_| copy.is_none() || true);
+         held_back.map(|(_, mark)| mark.subscribe())
+     }
+ 
