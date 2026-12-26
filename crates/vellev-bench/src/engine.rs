@@ -201,9 +201,10 @@ pub struct Vellev {
     /// Row batches the node has accepted: what says a load still moves.
     accepted: AtomicU64,
     stalled_after: Duration,
-    /// The node's last answer turning rows away, for an error reported by
-    /// something that gave up on a load before the load did.
-    refusal: Mutex<Option<String>>,
+    /// The node's last answer turning rows away and when it came, for an
+    /// error reported by something that gave up on a load before the load
+    /// did.
+    refusal: Mutex<Option<(Instant, String)>>,
 }
 
 impl Vellev {
@@ -220,12 +221,14 @@ impl Vellev {
         })
     }
 
-    /// The node's last refusal of rows, as the end of an error's message;
-    /// empty if it has refused none.
+    /// The node's last refusal of rows and how long ago it was, as the end
+    /// of an error's message; empty if it has refused none. It may be older
+    /// than what is wrong now, hence the age.
     pub(crate) fn last_refusal(&self) -> String {
         let refusal = self.refusal.lock().unwrap_or_else(PoisonError::into_inner);
-        refusal.as_ref().map_or_else(String::new, |refusal| {
-            format!("; the node's last refusal of rows: {refusal}")
+        refusal.as_ref().map_or_else(String::new, |(at, refusal)| {
+            let age = at.elapsed().as_secs();
+            format!("; the node's last refusal of rows ({age} s ago): {refusal}")
         })
     }
 
@@ -541,7 +544,7 @@ impl Engine for Vellev {
                 let why = response.text().await.unwrap_or_default();
                 let refusal = format!("{status}: {}", cut(&why, 2000));
                 *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(refusal.clone());
+                    Some((Instant::now(), refusal.clone()));
                 let now = self.accepted.load(Ordering::Relaxed);
                 if now != accepted {
                     (accepted, stalled_since) = (now, None);
@@ -1146,6 +1149,7 @@ mod tests {
             assert!(said.contains("short of memory"), "{said}");
             let kept = vellev.last_refusal();
             assert!(kept.contains("short of memory"), "{kept}");
+            assert!(kept.contains(" s ago)"), "{kept}");
         }
     }
 

@@ -56,9 +56,8 @@ const FIRST_ID: u64 = 1 << 40;
 /// their maximum, and the p99.5 `queue + turn` needs is too.
 pub const LEAST_SAMPLES: u64 = 200;
 
-/// The longest the writers are given to put their first batches in: longer
-/// than a refused load waits, so that its error, with the node's reason, is
-/// the one reported.
+/// The longest the writers are given to put their first batches in: a minute
+/// more than a load goes on being refused with nothing accepted.
 const PRIME_WITHIN: Duration = Duration::from_secs(STALLED_AFTER.as_secs() + 60);
 
 /// The writers' stop and abort, whatever way the phase ends: a failed
@@ -75,8 +74,8 @@ impl Drop for Writing {
     }
 }
 
-/// How long the writer is given to finish once told to stop: longer than a
-/// load the node goes on refusing takes to give up.
+/// How long the writer is given to finish once told to stop: a minute more
+/// than a load goes on being refused with nothing accepted.
 const STOP_WITHIN: Duration = Duration::from_secs(STALLED_AFTER.as_secs() + 60);
 
 /// Waits `within` for the writers to end. A writer that failed is reported
