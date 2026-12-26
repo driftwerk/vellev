@@ -908,6 +908,18 @@ impl Partition {
         Ok(partition)
     }
 
+    /// As [`Self::advance_reusing`] for the first load of an empty
+    /// partition, holding about a quarter of `part_bytes` of stored logs
+    /// ahead of the one applied, and no log once applied (DW-1214).
+    async fn load_in_parts(
+        self: &Arc<Self>,
+        committed: &Committed,
+        _part_bytes: usize,
+    ) -> Result<()> {
+        self.advance_reusing(committed, Loading::default()).await?;
+        Ok(())
+    }
+
     /// Load the partition as committed, taking the segments `loading`
     /// holds as loaded already rather than reading them again.
     async fn load_reusing(
@@ -7724,6 +7736,75 @@ mod tests {
         at_encoding(&writer, move || seen.store(true, Ordering::SeqCst));
         assert_eq!(writer.merge().await.unwrap(), None);
         assert!(!encoded.load(Ordering::SeqCst), "encoded though stopped");
+    }
+
+    /// How many logs have been read through it.
+    #[derive(Debug)]
+    struct LogsRead {
+        inner: Arc<dyn Blobs>,
+        logs: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for LogsRead {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            if key.contains("/log/") {
+                self.logs.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// DW-1214. A first load in parts keeps no log it has applied: each is
+    /// read by the walk back, dropped, and read again as it is applied, one
+    /// ahead at a time when a part is this small. It holds what a load made
+    /// whole holds.
+    #[tokio::test]
+    async fn a_load_in_parts_reads_each_log_again_as_it_applies_it() {
+        const LOGS: usize = 12;
+        let blobs = Arc::new(LogsRead {
+            inner: Arc::new(ObjectBlobs::new(Arc::new(InMemory::new()))),
+            logs: Default::default(),
+        });
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        for n in 1..LOGS {
+            writer.commit(vec![upsert(n as u8)]).await.unwrap();
+        }
+        let key = writer.lease.key.clone();
+        let committed = coordinator.committed(&key).await.unwrap().unwrap();
+        blobs.logs.store(0, Ordering::SeqCst);
+
+        let mut partition = Partition::empty(key, blobs.clone(), committed.incarnation);
+        partition.commits = Some(coordinator);
+        let at_apply: Arc<std::sync::Mutex<Vec<usize>>> = Arc::default();
+        let (seen, read) = (at_apply.clone(), blobs.clone());
+        *partition.replaying.lock().unwrap() = Some(Hook(Arc::new(move || {
+            seen.lock().unwrap().push(read.logs.load(Ordering::SeqCst));
+        })));
+        let partition = Arc::new(partition);
+        partition.load_in_parts(&committed, 1).await.unwrap();
+
+        assert_eq!(blobs.logs.load(Ordering::SeqCst), 2 * LOGS);
+        let at_apply = at_apply.lock().unwrap().clone();
+        assert_eq!(at_apply.len(), LOGS, "{at_apply:?}");
+        for (run, logs) in at_apply.iter().enumerate() {
+            assert!(*logs <= LOGS + run + 1, "{at_apply:?}");
+        }
+        let whole = writer.partition();
+        for figure in [State::unflushed, State::unflushed_bytes] {
+            assert_eq!(partition.read(figure), whole.read(figure));
+        }
+        assert_eq!(partition.read(State::position), committed.log_position);
     }
 
     async fn writer() -> Writer {
