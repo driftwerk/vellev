@@ -1,0 +1,18 @@
+# DW-1214 scratch. DO NOT MERGE.
+# The review's tests on a head without their fixes: the three named last are
+# expected to fail, and every other test of open_wait to pass.
+name: DW-1214 review tests
+on:
+  push:
+    branches: ['dw-1214-check-12']
+permissions:
+  contents: read
+jobs:
+  without:
+    name: Tests without the fixes
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p vellev-node --test open_wait --no-fail-fast
