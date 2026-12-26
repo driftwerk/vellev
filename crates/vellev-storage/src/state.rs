@@ -2547,7 +2547,7 @@ impl State {
         }
         // With none read, it is no segment's. One read is reckoned at some
         // bytes even with no rows, so it has a size to take its share by.
-        if read == 0 {
+        if read == usize::MAX {
             self.built_took += excess as isize;
         }
     }
