@@ -4,13 +4,15 @@
 mod common;
 
 use common::*;
+use vellev_storage::Merging;
 
 /// One large row dead among many small ones is due to be rewritten for its
 /// bytes, and only while dead rows are reclaimed: by its rows it never is.
 #[tokio::test]
 async fn a_merge_due_only_while_reclaiming_is_told_until_it_is_made() {
     let cluster = Cluster::new().await;
-    let writer = cluster.writer().await;
+    // A writer says whether a merge is due only once told how it merges.
+    let writer = cluster.writer().await.merging_with(Merging::default());
     let mut rows = vec![create("notes")];
     rows.extend((1..200u8).map(|object| upsert("notes", object, object.into())));
     let mut large = upsert("notes", 0, 0);
