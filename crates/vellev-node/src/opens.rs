@@ -184,7 +184,9 @@ impl Admission {
 }
 
 impl Inner {
-    fn lot_bytes(&self) -> Option<usize> {
+    /// The most a part of a backlog holds: of a writer's replay, and of a
+    /// copy's first load (DW-1214). `None` with no bound on unflushed rows.
+    pub(crate) fn lot_bytes(&self) -> Option<usize> {
         let limit = self.unflushed.limit()?;
         Some(limit / LOTS_OF_THE_BOUND)
     }
