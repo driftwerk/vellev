@@ -5085,41 +5085,6 @@ async fn a_restore_from_a_backup_pruned_since_is_answered_as_it_was() {
     ));
 }
 
-/// DW-1042: a restore from a backup that leaves a merge due reads as
-/// unsettled.
-#[tokio::test]
-async fn a_restore_from_a_backup_with_a_merge_due_is_unsettled() {
-    let cluster = Cluster::new();
-    let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
-    let node = cluster.node_from(Settings {
-        backups: Some(store),
-        ..cluster.settings()
-    });
-    let acme = tenant("acme");
-    node.create_tenant(&acme).await.unwrap();
-    let opened = node.tenant(&acme).await.unwrap();
-    opened
-        .write(vec![schema(EmbeddingProvider::None)])
-        .await
-        .unwrap();
-    // Flushed past the node's own paths, so that no round merges them first.
-    for n in 0..4 {
-        opened.write(vec![note(n, "fox", None)]).await.unwrap();
-        opened.writer().flush().await.unwrap();
-    }
-    let backup = node.back_up(&acme).await.unwrap();
-    opened.compact(Duration::ZERO).await.unwrap();
-    assert_eq!(opened.read(|state| state.segments().count()), 1);
-
-    node.restore_backup(&acme, backup.id, RequestId::generate())
-        .await
-        .unwrap();
-    let restored = node.tenant(&acme).await.unwrap();
-    assert_eq!(restored.read(|state| state.segments().count()), 4);
-    assert_eq!(node.unsettled(), 1, "read as settled with its merge due");
-    node.shutdown().await;
-}
-
 /// A node with a backup store, and the shipping of its tenant's commits
 /// done by hand: begun and shipped through what is committed.
 async fn shipped_through(

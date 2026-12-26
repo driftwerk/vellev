@@ -3084,6 +3084,32 @@ async fn a_tenant_opened_with_a_merge_due_is_unsettled_until_it_is_made() {
     second.shutdown().await;
 }
 
+/// DW-1042: a restore from a backup that leaves a merge due reads as
+/// unsettled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_from_a_backup_with_a_merge_due_is_unsettled() {
+    let backups: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let node = node(|settings| {
+        settings.backups = Some(backups);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let held = four_checkpoints_uncounted(&node).await;
+    let backup = node.back_up(&tenant("acme")).await.unwrap();
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    assert_eq!(held.read(|state| state.segments().count()), 1);
+    assert_eq!(node.unsettled(), 0);
+
+    node.restore_backup(&tenant("acme"), backup.id, RequestId::generate())
+        .await
+        .unwrap();
+    let restored = node.tenant(&tenant("acme")).await.unwrap();
+    assert_eq!(restored.read(|state| state.segments().count()), 4);
+    assert_eq!(node.unsettled(), 1, "read as settled with its merge due");
+    node.shutdown().await;
+}
+
 /// DW-1042: an explicit flush that leaves no merge due leaves its tenant
 /// settled as it returns, not unsettled until the next look.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
