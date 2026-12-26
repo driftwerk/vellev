@@ -13800,6 +13800,33 @@ async fn every_caller_of_an_overtaken_retry_is_given_the_newer_writer() {
     assert_eq!(failed, 1);
 }
 
+/// DW-1058. Callers sharing a retried open renew its writer's lease once
+/// between them.
+#[tokio::test(start_paused = true)]
+async fn callers_of_a_retried_open_renew_its_lease_once_between_them() {
+    let cluster = Cluster::new();
+    written_and_given_up(&cluster).await;
+    let coordinator = Arc::new(Unrenewing {
+        slowly: Duration::from_secs(1),
+        ..Unrenewing::new(cluster.coordinator.clone())
+    });
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    node.hold_openings(OpeningHeld::Waiting);
+    let callers = [asking(&node), asking(&node), asking(&node)];
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cluster.store.failing_once.store(true, Ordering::SeqCst);
+    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
+    node.hold_openings(OpeningHeld::Not);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    *cluster.store.slow.lock().unwrap() = None;
+    let mut opened = 0;
+    for caller in callers {
+        opened += usize::from(caller.await.unwrap().is_ok());
+    }
+    assert_eq!(opened, 2);
+    assert_eq!(coordinator.lease_renewals.load(Ordering::SeqCst), 1);
+}
+
 /// A retry whose lease the coordinator of `node` will not renew as it ends:
 /// both callers are told, and the node lists no writer.
 async fn a_retry_not_renewed(slowly: Duration, fail: fn(&Unrenewing)) -> (u64, u64, u64) {
