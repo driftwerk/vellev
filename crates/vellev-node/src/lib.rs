@@ -2467,7 +2467,7 @@ const SLOWEST_LOGGED: usize = 3;
 /// What became of a tenant's opening as its node shut down.
 enum HandedOver {
     Released(Released),
-    /// It had not opened, so there was no lease to give up.
+    /// It had not opened: there was no lease, or its opening gave it up.
     Unopened,
     /// It was still opening when the releases were over.
     LeftOpening,

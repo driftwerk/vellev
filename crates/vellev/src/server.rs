@@ -1390,12 +1390,13 @@ pub async fn serve(
     settled.await;
     if let Some(node) = app.started() {
         node.shutdown().await;
-        // No tenant is held from here on, so none is sent on because of it.
+        // Each try counts. Tries still sent on after this say that a lease
+        // was left behind.
         let [direct, sent_on] = app.admission.refused();
         tracing::info!(
             direct,
             sent_on,
-            "stopping: requests refused until the tenants went"
+            "stopping: tries refused until the tenants went"
         );
         let marking = Instant::now();
         // What was committed since the last round, so that a restore to any

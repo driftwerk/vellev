@@ -84,7 +84,7 @@ impl Admission {
         self.state.load(Ordering::SeqCst) & !DRAINING
     }
 
-    /// Count a request turned away.
+    /// Count a try of a request turned away.
     pub(crate) fn refuse(&self, sent_on: bool) {
         self.refused[usize::from(sent_on)].fetch_add(1, Ordering::Relaxed);
     }
@@ -198,6 +198,15 @@ mod tests {
             admission.admit().is_none(),
             "draining does not end with them"
         );
+    }
+
+    #[test]
+    fn what_is_refused_is_counted_by_how_it_came() {
+        let admission = admission();
+        admission.refuse(false);
+        admission.refuse(true);
+        admission.refuse(true);
+        assert_eq!(admission.refused(), [1, 2], "direct, then sent on");
     }
 
     #[test]
