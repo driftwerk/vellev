@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -34,6 +34,10 @@ pub struct Account {
     /// both are looked at, so that no look sees it in neither: across those
     /// few atomics only, never a read, a wait or an allocation.
     moves: Mutex<()>,
+    /// Steps the work booked here has finished.
+    steps: AtomicU64,
+    /// The bytes of rows it holds applied and not yet in a segment.
+    holding: AtomicUsize,
 }
 
 thread_local! {
@@ -59,7 +63,22 @@ impl Account {
             counts: std::array::from_fn(|_| Count::default()),
             pending: AtomicIsize::new(0),
             moves: Mutex::new(()),
+            steps: AtomicU64::new(0),
+            holding: AtomicUsize::new(0),
         })
+    }
+
+    /// How many steps the work booked here has finished: a request to the
+    /// store, a step on local disk, a task of its own. An open that stops
+    /// adding to it has got no further (DW-1052).
+    pub fn steps(&self) -> u64 {
+        self.steps.load(Ordering::Relaxed)
+    }
+
+    /// The bytes of rows the open booked here holds applied and not yet in
+    /// a segment, as it last said.
+    pub fn holds(&self) -> usize {
+        self.holding.load(Ordering::Relaxed)
     }
 
     /// The bytes booked and not yet freed: below zero if more was freed
@@ -127,6 +146,50 @@ pub fn current() -> Option<Arc<Account>> {
         Arc::from_raw(account)
     })
 }
+
+/// The work this thread does for an account, if any, finished a step.
+pub(crate) fn stepped() {
+    let account = CURRENT.with(Cell::get);
+    // SAFETY: as in [`current`].
+    if let Some(account) = unsafe { account.as_ref() } {
+        account.steps.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The open this thread works for holds `bytes` of rows in memory now.
+pub(crate) fn holding(bytes: usize) {
+    let account = CURRENT.with(Cell::get);
+    // SAFETY: as in [`current`].
+    if let Some(account) = unsafe { account.as_ref() } {
+        account.holding.store(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Wait for `turn` at something shared, `moved` counting what those who
+/// have their turn get done with it: while that goes up, the one waiting
+/// counts as getting on too.
+pub(crate) async fn while_others_get_on<F: Future>(moved: &AtomicU64, turn: F) -> F::Output {
+    let mut turn = std::pin::pin!(turn);
+    let mut seen = moved.load(Ordering::Relaxed);
+    loop {
+        match tokio::time::timeout(LOOKED_AT_EVERY, turn.as_mut()).await {
+            Ok(given) => {
+                stepped();
+                return given;
+            }
+            Err(_) => {
+                let now = moved.load(Ordering::Relaxed);
+                if now != seen {
+                    seen = now;
+                    stepped();
+                }
+            }
+        }
+    }
+}
+
+/// How often one waiting its turn looks whether others get on.
+const LOOKED_AT_EVERY: Duration = Duration::from_millis(100);
 
 /// Tell the account this thread works for, if it works for one, that `by`
 /// bytes were allocated, or freed if below zero. For a global allocator: it
@@ -626,6 +689,13 @@ impl Drop for Entered {
     fn drop(&mut self) {
         // Before the account is let go of, with the fields.
         CURRENT.with(|current| current.set(self.before));
+    }
+}
+
+impl<F> Accounted<F> {
+    /// The account it books to, if it books.
+    pub fn account(&self) -> Option<Arc<Account>> {
+        self.account.clone()
     }
 }
 

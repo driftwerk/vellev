@@ -50,8 +50,9 @@ few logs applied together (up to 16), stores nothing as it opens, and
 opens as before. No size is a clean limit on memory. On 2 GiB nodes
 running the code before this change, with a write as the first request
 after each restart: 62 MiB waiting, no kill seen in 9 restarts (peak up to
-1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988 MiB; 125 MiB, 9 of
-9 up (peak up to 1,536 MiB). A read followed by a write can still get such
+1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988 MiB; 125 MiB in 16
+small writes, 9 of 9 up (peak up to 1,536 MiB), while one write of 125 MiB
+was killed three times. A read followed by a write can still get such
 a node killed (DW-1214). A start can also be killed near the final commit
 and come up on the next one: seen once, at 1,908 MiB, with the cause
 suspected and not measured. One write large enough is never split, and can
@@ -62,6 +63,45 @@ sixteenth of the node's memory is refused with 413 `too_large`, and one that
 would take a tenant's data past its share of the node with 507
 `over_capacity`, a new code that a client of 0.1 reads as unknown. Send large
 loads in smaller batches.
+
+A node that is killed while it builds those lots leaves what it stored, which
+is deleted only after a later commit. So that a node killed again and again
+does not go on adding to it, lots are switched off for a tenant once three
+starts within a day, on nodes with at least as much memory, have had their node
+killed, or stopped, while building them or committing what they built. A start
+that fails with its node still running does not count, unless the store also
+refuses to delete its note; if it fails at or after the final upload its files
+stay until a later commit. The next starts replay the whole backlog into
+memory, as before this change, and so hold as much memory as the backlog takes,
+with no bound. That is logged as a warning naming the tenant, and counted in
+`vellev_replays_without_lots_total`; a node killed soon after may not have been
+scraped, so the warning is the reliable sign. If such a node opens the tenant
+and stays up, there is nothing to do: lots are tried again after the tenant's
+next commit. If it is killed, start it with more memory. Waiting a day has lots
+tried again, and does not help a node too small to finish.
+
+A node no longer opens every tenant with a backlog of log at once. It first
+sizes what each has to replay, four tenants at a time. A tenant with nothing
+to replay then opens as before, waiting for no other tenant's open. It can
+wait for the sizing: should the store stop answering for the logs of four
+tenants being sized, no other tenant with anything written is opened until
+the requests of one time out, which takes some minutes at the default
+settings. At most
+four with up to 16 MiB (or a lot, if less) open at once. The rest open one at
+a time, in turn, and with
+a bound on unflushed rows only once a lot fits under it; writes are refused
+with 429 where they would take that room. A request for a tenant still
+opening after 25 seconds, a read with no read copy among them, is answered
+503 with a `retry-after`, while the open goes on. An open that gets no
+further, for about eleven minutes at the default settings, is given up and
+tried again when next asked for. Should work of it that cannot be stopped
+leave no room, tenants with a backlog are refused until it ends; see
+`vellev_opens_abandoned_bytes`.
+
+This keeps a node from being killed for opening many backlogs together only
+where the tenants it has loaded come to 1,229 MiB or less, the backlog
+counted. Above that no claim is made. Small opens do not limit what is
+loaded, and neither do tenants already open.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a
