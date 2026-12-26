@@ -3110,6 +3110,76 @@ async fn a_restore_from_a_backup_with_a_merge_due_is_unsettled() {
     node.shutdown().await;
 }
 
+/// Tenant "acme" of `node` with one segment of `NOTES` notes, most of them
+/// deleted since: a rewrite is due by its deletes alone, which no change of
+/// segments has told.
+async fn most_deleted_since_its_flush(node: &Node) -> Arc<vellev_node::Tenant> {
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let held = node.tenant(&tenant("acme")).await.unwrap();
+    held.write(vec![notes()]).await.unwrap();
+    held.write((0..NOTES).map(note).collect()).await.unwrap();
+    held.writer().flush().await.unwrap();
+    let deletes = (0..NOTES * 6 / 10)
+        .map(|n| Mutation::Delete {
+            collection: CollectionName::new("notes").unwrap(),
+            id: ObjectId(uuid::Uuid::from_u128(n)),
+            only_if_version: None,
+        })
+        .collect();
+    held.write(deletes).await.unwrap();
+    assert_eq!(held.read(|state| state.segments().count()), 1);
+    held
+}
+
+/// DW-1042: a rewrite that deletes made due reads as unsettled once a round
+/// looks for it, and still does if it is stopped before it is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_due_by_deletes_reads_as_unsettled_until_it_is_made() {
+    let node = node(|settings| settings.tenant_idle = Duration::from_secs(60 * 60));
+    let held = most_deleted_since_its_flush(&node).await;
+    assert_eq!(node.unsettled(), 0, "deletes alone tell nothing");
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    let request = tokio::spawn({
+        let held = held.clone();
+        async move { held.compact(Duration::from_secs(60 * 60)).await }
+    });
+    until(30, "the rewrite never came to build", || builds.held() == 1).await;
+    assert_eq!(node.unsettled(), 1, "read as settled as its rewrite builds");
+    held.writer().stop_merges();
+    builds.hold(None);
+    let stopped = within(30, "the request never ended", request).await;
+    assert!(matches!(stopped.unwrap(), Err(NodeError::MergeStopped(_))));
+    assert_eq!(node.unsettled(), 1, "read as settled with its rewrite due");
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    assert_eq!(node.unsettled(), 0);
+    node.shutdown().await;
+}
+
+/// DW-1042: a merge under way reads as unsettled, though the figures do not
+/// say it is due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_under_way_that_the_figures_do_not_say_reads_as_unsettled() {
+    let node = node(|settings| settings.tenant_idle = Duration::from_secs(60 * 60));
+    let held = most_deleted_since_its_flush(&node).await;
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    // Asked of the writer, which does not look again for the figures first.
+    let writer = held.writer().clone();
+    let merge = tokio::spawn(async move { writer.merge().await });
+    until(30, "the rewrite never came to build", || builds.held() == 1).await;
+    assert_eq!(
+        node.unsettled(),
+        1,
+        "read as settled with a merge under way"
+    );
+    builds.hold(None);
+    let made = within(30, "the merge never ended", merge).await;
+    assert!(made.unwrap().unwrap().is_some());
+    assert_eq!(node.unsettled(), 0);
+    node.shutdown().await;
+}
+
 /// DW-1042: an explicit flush that leaves no merge due leaves its tenant
 /// settled as it returns, not unsettled until the next look.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

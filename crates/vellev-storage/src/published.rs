@@ -1,6 +1,8 @@
 //! A partition's state, which can only be changed so that what it comes to
 //! is published with the change: read without the state's lock, by a node
-//! for its metrics and its memory budget, it is never behind a change made.
+//! for its metrics and its memory budget, it follows each change before the
+//! next is made, though the state's readers may be let in a moment before it
+//! is published.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
