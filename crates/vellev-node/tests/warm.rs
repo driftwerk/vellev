@@ -549,10 +549,20 @@ impl Blobs for SegmentsHeld {
     }
 }
 
-/// A tenant listed as a copy, and written for while warming is still opening
-/// that copy, is not loaded twice at once.
+/// The control: the same set-up and hold with no write fetches once.
 #[tokio::test]
-async fn a_write_while_its_copy_is_warmed_does_not_load_the_tenant_twice() {
+async fn a_copy_warmed_and_not_written_for_is_fetched_once() {
+    use std::sync::atomic::Ordering;
+    let (_shared, held, _again) = warming_held().await;
+    let twice = soon(|| held.waiting.load(Ordering::SeqCst) > 1).await;
+    assert!(!twice, "fetched twice with no write");
+    assert_eq!(held.waiting.load(Ordering::SeqCst), 1);
+    held.open.send_replace(true);
+}
+
+/// `acme`, listed as a copy, on a node whose warming of it is held at its
+/// segment file.
+async fn warming_held() -> (Shared, Arc<SegmentsHeld>, Node) {
     use std::sync::atomic::Ordering;
     let shared = Shared::new();
     let writer = shared.writer();
@@ -574,13 +584,27 @@ async fn a_write_while_its_copy_is_warmed_does_not_load_the_tenant_twice() {
         soon(|| held.waiting.load(Ordering::SeqCst) == 1).await,
         "warming fetched no segment"
     );
+    (shared, held, again)
+}
+
+/// A tenant listed as a copy, and written for while warming is still opening
+/// that copy, is not loaded twice at once.
+#[tokio::test]
+async fn a_write_while_its_copy_is_warmed_does_not_load_the_tenant_twice() {
+    use std::sync::atomic::Ordering;
+    let (_shared, held, again) = warming_held().await;
     let node = again.clone();
     let write = tokio::spawn(async move {
         let writing = node.tenant(&tenant("acme")).await.unwrap();
         writing.write(vec![note(2)]).await.unwrap();
     });
     let twice = soon(|| held.waiting.load(Ordering::SeqCst) > 1).await;
+    let answered = write.is_finished();
     held.open.send_replace(true);
     write.await.unwrap();
+    let fetched = held.waiting.load(Ordering::SeqCst);
+    println!("write answered while held: {answered}; segment fetches in all: {fetched}");
     assert!(!twice, "the tenant was loaded twice at once");
+    assert!(!answered, "the write did not wait");
+    assert_eq!(fetched, 2, "the writer never loaded");
 }
