@@ -2373,11 +2373,20 @@ async fn a_run_that_has_shipped_does_not_ship_on_into_a_break() {
         .await
         .unwrap();
     assert!(made.base >= step.base, "{made:?} {step:?}");
+    // Shared by this database and what was shipped, and inside the earlier
+    // step's break all the same.
+    assert!(step.shared < newest, "{newest:?} {step:?}");
+    assert_eq!(made.shared, newest);
     tenant.write(vec![note(101)]).await.unwrap();
     node.ship_due().await.unwrap();
     let run = coordinator.shipping(&acme).await.unwrap();
     assert_eq!(run.stalled, None);
     assert_eq!(run.shipped, Some(committed(coordinator.as_ref()).await));
+    let asked = ShippedPoint::Position(made.shared);
+    let refused = node
+        .restore_shipped(&id("acme"), asked, RequestId::generate())
+        .await;
+    not_covered(refused, "shared, and inside an earlier break");
 }
 
 /// The primary files lost and put back from the shipped log after a step,

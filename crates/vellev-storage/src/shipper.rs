@@ -404,8 +404,10 @@ pub struct Shipper {
     cluster: ClusterId,
     /// The run whose backup store this shipper has found nothing past the
     /// committed position in, by its incarnation and base, and the breaks
-    /// its timeline had then. A step that puts a break bases the run anew,
-    /// which is checked anew.
+    /// its timeline had then. A step puts its break before it bases the
+    /// run anew, which is checked anew. A node that keeps running through a
+    /// database restore back to the same base keeps its old list until it
+    /// exits.
     checked: Arc<Mutex<Option<RunChecked>>>,
     /// The checkpoint files this shipper has copied, by where they are in
     /// the backup store, with the size and sum they were copied with: a
@@ -1031,15 +1033,17 @@ impl Shipper {
         let breaks = match checked {
             Some(breaks) => breaks,
             None => match self.past_committed(&timeline).await? {
-                Past::Nothing => {
-                    let breaks: Arc<[Break]> =
-                        breaks::marked(&self.backup, &timeline).await?.into();
-                    *self.checked.lock().expect("never poisoned") = Some(RunChecked {
-                        run,
-                        breaks: breaks.clone(),
-                    });
-                    breaks
-                }
+                Past::Nothing => match self.breaks_of(&timeline).await? {
+                    Ok(read) => {
+                        let breaks: Arc<[Break]> = read.into();
+                        *self.checked.lock().expect("never poisoned") = Some(RunChecked {
+                            run,
+                            breaks: breaks.clone(),
+                        });
+                        breaks
+                    }
+                    Err(stall) => return self.stall(incarnation, &base, seen, None, stall).await,
+                },
                 Past::OtherIncarnation => return Ok(Batch::Idle(Idle::OtherIncarnation)),
                 Past::Stall(stall) => {
                     return self.stall(incarnation, &base, seen, None, stall).await
@@ -1110,6 +1114,24 @@ impl Shipper {
             through,
             stalled: None,
         })
+    }
+
+    /// The breaks of `timeline`, read only where a first file is listed
+    /// under them: one short request where there is none. A listing that
+    /// fails is never read as there being no break.
+    async fn breaks_of(
+        &self,
+        timeline: &Timeline,
+    ) -> Result<std::result::Result<Vec<Break>, Stall>> {
+        let under = breaks::prefix(timeline);
+        match self.backup.list_from(&under, &under, 1).await {
+            Ok(listed) if listed.is_empty() => Ok(Ok(Vec::new())),
+            Ok(_) => Ok(Ok(breaks::read(&self.backup, timeline).await?)),
+            Err(StorageError::NotListed { reason, .. }) => {
+                Ok(Err(Stall::NotListed { why: reason }))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether the backup store holds anything of `timeline` past the

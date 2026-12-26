@@ -6,9 +6,7 @@
 //!
 //! One file for each, `breaks/{before:020}` beside the links, put once and
 //! never changed. A release before this one does not read them. A position
-//! is covered by a timeline only if no break has it. An empty `broken`
-//! beside them says that there is a break to read, so that a shipper finds
-//! that out in one read and lists nothing where there is none.
+//! is covered by a timeline only if no break has it.
 
 use std::sync::Arc;
 
@@ -91,7 +89,7 @@ impl Break {
     }
 }
 
-fn prefix(timeline: &Timeline) -> String {
+pub(crate) fn prefix(timeline: &Timeline) -> String {
     format!("{}breaks/", timeline.prefix())
 }
 
@@ -110,20 +108,6 @@ async fn at(store: &Arc<dyn Blobs>, timeline: &Timeline, name: &str) -> Result<B
         return Err(StorageError::corrupt(name, "not the break its name says"));
     }
     Ok(found)
-}
-
-fn mark(timeline: &Timeline) -> String {
-    format!("{}broken", timeline.prefix())
-}
-
-/// The breaks of `timeline`, as [`read`], for a shipper: nothing is listed
-/// unless [`put`] has marked the timeline.
-pub(crate) async fn marked(store: &Arc<dyn Blobs>, timeline: &Timeline) -> Result<Vec<Break>> {
-    match store.get(&mark(timeline)).await {
-        Ok(_) => read(store, timeline).await,
-        Err(StorageError::Missing { .. }) => Ok(Vec::new()),
-        Err(error) => Err(error),
-    }
 }
 
 /// The breaks of `timeline`, oldest `before` first. A listing that fails,
@@ -151,8 +135,6 @@ pub async fn put(store: &Arc<dyn Blobs>, timeline: &Timeline, made: Break) -> Re
         before: made.before.0,
     };
     let bytes = serde_json::to_vec(&written).expect("two numbers encode");
-    // Before the break: no break is ever there unmarked.
-    store.put_new(&mark(timeline), Bytes::new()).await?;
     if let Created::AlreadyThere = store.put_new(&name, Bytes::from(bytes)).await? {
         if at(store, timeline, &name).await? != made {
             return Err(StorageError::corrupt(&name, "another break is there"));

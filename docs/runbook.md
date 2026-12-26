@@ -655,11 +655,8 @@ ahead) or `fork:` (writes passed the old links before a shipper looked).
 
 It begins `break:` where a run came to a position an earlier step left
 uncovered: the database was restored once more. Nothing is shipped from there.
-**Try step 1 for it too:** what was shipped past that break may still be there
-to take back. Go on to step 2 once it has succeeded, or if it is refused with
-`the latest is not covered yet`, there being nothing to take back. Refused any
-other way, do not go on: step 2 would leave what was shipped past the break
-unrestorable for good.
+Step 1 is for it too: what was shipped past that break may still be there to
+take back.
 
 It can also read `the commit at position N names no head of it made on the
 commit before`: a shipper caught by the database restore noted as shipped a
@@ -671,12 +668,13 @@ says where the histories parted is forgotten as the window passes. And
 while a run is stalled its files and commit rows are kept, so storage
 grows.
 
-**For `break:` the window is a hard limit.** Commit rows older than it are
-forgotten below what the run keeps: for a run that has shipped nothing, every
-row below its base; for one that has shipped, every row up to the last one it
-shipped. Step 2 tells where the histories parted from those rows. Once they
-are gone it is refused for good where the run has shipped nothing, and
-otherwise goes by what was shipped alone (see "If the step is refused").
+**For a run that has shipped nothing the window is a hard limit,** whatever
+its reason, `T8:` and `break:` among them. Commit rows older than the window
+are forgotten below the run's base, step 2 tells where the histories parted
+from those rows, and once they are gone it is refused for good. A run that
+has shipped keeps no older row up to the last one it shipped, and is then
+started again only if what it shipped settles it (see "If the step is
+refused").
 
 1. **First, take back what you want of the history the database lost.**
    `vellev backup restore --shipped-latest`, while the run is still stalled,
@@ -684,6 +682,19 @@ otherwise goes by what was shipped alone (see "If the step is refused").
    commit. It replaces the current state, writes made since the database
    restore included. After step 2 those links are kept and nothing restores
    them.
+
+   **It is your choice.** If you do not want what was lost, or not at the
+   price of those writes, go straight to step 2.
+
+   If you do want it and step 1 is refused, do not go on to step 2 yet:
+
+   - `the latest is not covered yet`: read the end of the refusal.
+     `position N can be asked for` names an older state still there: restore
+     it first (`--shipped-position N`) if you want it, as step 2 may record a
+     break that refuses it for good. `no earlier position can be asked for`
+     means there is nothing to take back. Either way, then go on.
+   - a refusal that passes, such as a `503`: ask again;
+   - any other: tell the maintainers, with the refusal.
 2. **Straight after step 1,** run `vellev backup --node <url> --key <admin
    key> --tenant <tenant> shipping-restart`
    (`POST /v1/tenants/{tenant}/backups/shipping-restart`). It deletes and
@@ -700,7 +711,7 @@ otherwise goes by what was shipped alone (see "If the step is refused").
 
 From then on the positions between `shared` and `base` are refused as not
 covered, as is a moment between the two commits. `shared` and earlier, and
-`base` and later, restore as before.
+`base` and later, restore as before, unless an earlier break covers them.
 
 A step that failed part way is finished by asking over the API again with
 the same `x-vellev-request`, **within a day**: after that the id is forgotten

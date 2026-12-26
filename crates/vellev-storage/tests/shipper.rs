@@ -1821,12 +1821,13 @@ async fn a_shipper_checks_what_is_past_the_committed_position_once_a_run_and_nev
     let counted = Counted::over(a_backup());
     let backup: Arc<dyn Blobs> = counted.clone();
     let shipper = shipper_of(&cluster, &backup);
-    // Its first batch of the run checks, and its next do not. The first
+    // Its first batch of the run checks, asking past the committed position
+    // and for a first break (DW-1139), and its next do not. The first
     // link of a run also asks the store whether there is a link below it,
     // to declare the positions between as lost if there are (DW-1031): a
     // run with none below asks once. Only the first link of a run does.
     ship(&shipper, &cluster, 1).await;
-    assert_eq!(counted.listed(), 2);
+    assert_eq!(counted.listed(), 3);
     let committed = cluster.committed().await.log_position;
     let shipped = ship(&shipper, &cluster, 100).await;
     assert_eq!(
@@ -1856,18 +1857,19 @@ async fn a_shipper_checks_what_is_past_the_committed_position_once_a_run_and_nev
     // one for whether there is any, and one more here for the one position
     // between it and the base. They grow with the positions between, and
     // are asked once, for the run's first link.
-    assert_eq!(counted.listed(), 3);
+    assert_eq!(counted.listed(), 4);
     // And so is a run another shipper takes over, as on a handover: it
     // resumes after a link shipped and asks nothing about below.
     let taken_over = shipper_of(&cluster, &backup);
     ship(&taken_over, &cluster, 100).await;
-    assert_eq!(counted.listed(), 1);
+    assert_eq!(counted.listed(), 2);
 }
 
 /// A backup store whose `n`th request to list from a key (counting from
 /// zero, over its life) is refused as `refusal` says, and every other is
 /// answered: the first of a run's batch is the check past the committed
-/// position, the second the ask that finds what is below.
+/// position, the second the ask for a first break, the third the ask that
+/// finds what is below.
 #[derive(Debug)]
 struct ListRefused {
     inner: Arc<dyn Blobs>,
@@ -1972,7 +1974,7 @@ async fn a_run_started_again_declares_the_positions_between_and_a_failed_ask_is_
     let refusing = Arc::new(ListRefused {
         inner: inner.clone(),
         asked: AtomicUsize::new(0),
-        nth: 1,
+        nth: 2,
         not_listed: false,
     });
     let backup: Arc<dyn Blobs> = refusing.clone();
@@ -2011,7 +2013,7 @@ async fn a_store_that_cannot_say_what_is_below_stops_this_node_and_no_link_is_ma
     let backup: Arc<dyn Blobs> = Arc::new(ListRefused {
         inner: inner.clone(),
         asked: AtomicUsize::new(0),
-        nth: 1,
+        nth: 2,
         not_listed: true,
     });
     let shipper = shipper_of(&cluster, &backup);
@@ -3124,4 +3126,59 @@ async fn a_run_based_again_into_a_break_is_not_shipped() {
     assert_eq!(run.shipped, None);
     let linked = links(&backup, &shipper.timeline(now)).await;
     assert!(!linked.contains_key(&at), "{:?}", linked.keys());
+}
+
+/// A batch that meets a break part-way records what it shipped before it, in
+/// one step with the stall (DW-1139).
+#[tokio::test]
+async fn a_batch_that_meets_a_break_part_way_records_what_it_shipped() {
+    let (cluster, _writer) = written().await;
+    let base = begun(&cluster).await;
+    let backup = a_backup();
+    let shipper = shipper_of(&cluster, &backup);
+    let now = cluster.committed().await.incarnation;
+    let made = Break {
+        after: base.position,
+        before: LogPosition(base.position.0 + 100),
+    };
+    breaks::put(&backup, &shipper.timeline(now), made)
+        .await
+        .unwrap();
+    let stall = Stall::InBreak {
+        position: LogPosition(base.position.0 + 1),
+        after: made.after,
+        before: made.before,
+    };
+    assert_eq!(
+        ship(&shipper, &cluster, 100).await,
+        Batch::Shipped {
+            through: Some(base.position),
+            stalled: Some(stall)
+        }
+    );
+    let run = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(run.shipped, Some(base.position));
+    assert!(run.stalled.is_some());
+}
+
+/// The ask for a first break fails: the batch is an error with nothing
+/// linked, not a run of a timeline with no break (DW-1139).
+#[tokio::test]
+async fn a_failed_ask_for_a_break_is_not_read_as_none() {
+    let (cluster, _writer) = written().await;
+    let base = begun(&cluster).await;
+    let inner = a_backup();
+    let refusing: Arc<dyn Blobs> = Arc::new(ListRefused {
+        inner: inner.clone(),
+        asked: AtomicUsize::new(0),
+        nth: 1,
+        not_listed: false,
+    });
+    let shipper = shipper_of(&cluster, &refusing);
+    let now = cluster.committed().await.incarnation;
+    assert!(shipper.ship_batch(now, 100).await.is_err());
+    let at = shipper.timeline(now).link(base.position);
+    assert!(inner.get(&at).await.is_err(), "no link made");
+    let run = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(run.stalled, None);
 }
