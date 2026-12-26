@@ -13,7 +13,7 @@ for kind in ${KIND:-made}; do
   docker rm -f node >/dev/null 2>&1; docker volume rm data >/dev/null 2>&1; docker volume create data >/dev/null
   docker run --rm -u 0 -v data:/data -v models:/models --entrypoint chown "$image" 10001:10001 /data /models
   docker run --rm -u 0 -v data:/data --entrypoint sh "$image" -c "mkdir -p /data/prof /data/first && chown 10001:10001 /data/prof"
-  node() { docker "$@" --name node --network prove --memory=${NODE_GB:-2}g --memory-swap=${NODE_GB:-2}g --cpus=3 ${MERGE_BYTES:+-e VELLEV_MERGE_BUILD_BYTES=$MERGE_BYTES} ${FLUSH_ROWS:+-e VELLEV_FLUSH_ROWS=$FLUSH_ROWS} ${UNFLUSHED_MB:+-e VELLEV_UNFLUSHED_MB=$UNFLUSHED_MB} \
+  node() { docker "$@" --name node --network prove --memory=${NODE_GB:-2}g --memory-swap=${NODE_GB:-2}g --cpus=3 ${MERGE_BYTES:+-e VELLEV_MERGE_BUILD_BYTES=$MERGE_BYTES} ${FLUSH_ROWS:+-e VELLEV_FLUSH_ROWS=$FLUSH_ROWS} ${TENANT_PCT:+-e VELLEV_TENANT_MEMORY_PERCENT=$TENANT_PCT} ${UNFLUSHED_MB:+-e VELLEV_UNFLUSHED_MB=$UNFLUSHED_MB} \
     -p 127.0.0.1:58152:8080 -p 127.0.0.1:58153:9464 -v data:/data -v models:/var/lib/vellev/models \
     -e _RJEM_MALLOC_CONF="$MALLOC" -e VELLEV_DATABASE_URL=postgres://vellev:vellev@pg:5432/$db -e VELLEV_STORE=file:///data/store \
     -e VELLEV_CACHE_DIR=/data/cache -e VELLEV_API_KEYS=dev-key -e VELLEV_MEMORY_MB=512 \

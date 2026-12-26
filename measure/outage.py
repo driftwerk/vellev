@@ -330,6 +330,50 @@ def fill():
         held = flushed()
     assert not target or held >= target - 3, f"holds {held} MiB, not {target}"
     PUBLISHED["bytes"] = steady("published")
+    # DEAD_TARGET "held:live", in MiB: publish on to `held`, then delete the oldest rows
+    # of every write, merges off so that they stay, until `live` is left.
+    if os.environ.get("DEAD_TARGET"):
+        held_mib, live_mib = map(int, os.environ["DEAD_TARGET"].split(":"))
+        total = lambda: sum(c for spans in acked.values() for _, c in spans)
+        for _ in range(5):
+            h = PUBLISHED["bytes"]
+            extra = ((held_mib << 20) - h) * total() // h
+            if extra < 500:
+                break
+            status, said = write(min(count, extra))
+            assert status == 200, (status, said[:300])
+            flushed()
+            PUBLISHED["bytes"] = steady("published")
+        merge_bytes = os.environ.get("MERGE_BYTES", "")
+        os.environ["MERGE_BYTES"] = "1"
+        remake(4, os.environ.get("PUBLISH_FLUSH_ROWS", ""))
+        up()
+        flushed()
+        h, rows = steady("before deleting"), total()
+        dead = rows * (h - (live_mib << 20)) // h
+        for name in names:
+            left = []
+            for first, c in acked[name]:
+                k = c * dead // rows
+                for at in range(first, first + k, 10000):
+                    ids = range(at, min(at + 10000, first + k))
+                    body = json.dumps({"changes": [{"op": "delete", "collection": "docs", "id": ident(n)} for n in ids]})
+                    status, said = call("POST", f"/v1/tenants/{name}/changes", body.encode(), 300)
+                    assert status == 200, (status, said[:300])
+                left.append((first + k, c - k))
+            acked[name][:] = left
+        flushed()
+        PUBLISHED["bytes"] = steady("published")
+        # What is live is what the node says as it refuses a write at a share of 1%.
+        os.environ["TENANT_PCT"] = "1"
+        remake(4, os.environ.get("PUBLISH_FLUSH_ROWS", ""))
+        up()
+        flushed()
+        status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(9_000_000, 10, pool), 120)
+        print(f"BEFORE RESTART: held {steady('before restart')} bytes; {total()} rows live; "
+              f"a probe answered {status} {said[:300]!r}", flush=True)
+        os.environ["TENANT_PCT"] = ""
+        os.environ["MERGE_BYTES"] = merge_bytes
     held = PUBLISHED["bytes"] >> 20
     print(f"FILL held after publishing: {held} MiB ({PUBLISHED['bytes']} bytes), none of it unflushed", flush=True)
     print(f"FILL published on 4 GiB: {taken + 1} writes of {count} rows; {state()}", flush=True)
