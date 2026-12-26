@@ -394,9 +394,9 @@ whole (write beside it and rename), so that none is read half-written.
 - **A text is cut to 51,200 characters before a local model is given
   it.** No model here reads more than 512 tokens of a text, so most
   vectors are unchanged. One can differ where much of the text before
-  the cut is what a tokenizer makes one token of or none: words longer
-  than a hundred characters (long hex, base64, URLs without a break),
-  white space, control characters and characters of no width. A
+  the cut is what a tokenizer makes one token of or none: unbroken runs
+  of more than a hundred letters and digits, such as long hex, white
+  space, control characters and characters of no width. A
   text-embeddings-inference server is given the whole text, so of such a
   text it reads further than a local model does.
 - **Bedrock calls are the node's**, ten in all, shared among the regions

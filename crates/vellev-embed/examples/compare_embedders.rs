@@ -15,14 +15,16 @@
 //!   same text with a paragraph appended. The second shows both stop reading
 //!   within the text, which also shows the text is over the limit.
 //!
-//! Not compared: a text of which much before its first 51,200 characters
-//! makes no token. TEI is given all of it and reads further than local,
-//! which cuts it there (docs/releases.md).
+//! Not compared: a text much of whose first 51,200 characters makes no
+//! token, or is unbroken runs of over a hundred letters and digits, which
+//! make one token each. TEI is given all of it and reads further than
+//! local, which cuts it there (docs/releases.md).
 //!
-//! The limits are in `LIMITS` below. They were set before a first run, from
-//! what the fixture's GPU re-embedding showed (cosine 1.000000000 against
-//! the CPU's): a limit is raised only by a finding that says why the
-//! difference does not matter, never to pass.
+//! The limits are in `LIMITS` below. Those of the short texts were set
+//! before a first run, from what the fixture's GPU re-embedding showed
+//! (cosine 1.000000000 against the CPU's), and that of the long texts was
+//! tightened after one: a limit is raised only by a finding that says why
+//! the difference does not matter, never to pass.
 //!
 //! ```sh
 //! cargo run --release -p vellev-embed --example compare_embedders -- \
@@ -61,10 +63,10 @@ struct Limits {
     /// Of a query's ten nearest, the share a mixed fleet finds the same,
     /// on average.
     mean_overlap: f64,
-    /// The same for a text over what a model reads, between the sides and
-    /// between one side's vectors with and without a tail. Closer than for
-    /// short texts, as a side that cuts one token short of the other is
-    /// still 0.9999 alike.
+    /// The least cosine of a long text, between the sides and between one
+    /// side's vectors of it with and without a tail. Closer than for short
+    /// texts, as a side that cuts one token short of the other can still be
+    /// over 0.9999 alike.
     long_cosine: f64,
 }
 
@@ -193,6 +195,8 @@ fn scrambled(seed: usize, length: usize, alphabet: &[u8]) -> String {
 fn unbroken(seed: usize) -> String {
     const HEX: &[u8] = b"0123456789abcdef";
     const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // Without BASE64's punctuation, at which a tokenizer splits a word.
+    let (letters_and_digits, _) = BASE64.split_at(62);
     format!(
         "{} {}= https://example.com/{}/{}?token={} {}\n",
         scrambled(seed * 5, 64, HEX),
@@ -200,13 +204,14 @@ fn unbroken(seed: usize) -> String {
         scrambled(seed * 5 + 2, 16, HEX),
         scrambled(seed * 5 + 3, 24, BASE64),
         scrambled(seed * 5 + 4, 32, HEX),
-        scrambled(seed * 5, 160, BASE64),
+        scrambled(seed * 5, 160, letters_and_digits),
     )
 }
 
-/// Accented text in the model's vocabulary once its accents are stripped, a
-/// language to a text.
-const ACCENTED: [&str; 8] = [
+/// A language to a text: accented Latin, which is in the model's vocabulary
+/// once its accents are stripped, and Chinese with emoji, much of which is
+/// unknown to it.
+const LANGUAGES: [&str; 9] = [
     "Le garçon a mangé une crêpe à côté de la fenêtre.",
     "Die Bäume blühen früh, während die Vögel südwärts fliegen.",
     "El niño pidió un café después de la reunión en Málaga.",
@@ -215,6 +220,7 @@ const ACCENTED: [&str; 8] = [
     "Sjöfåglar häckar på öarna när våren äntligen återvänder.",
     "Zażółć gęślą jaźń, powiedział stary rybak nad rzeką.",
     "Az árvíztűrő tükörfúrógép a műhely sarkában pihen.",
+    "向量数据库按相似度检索记忆。🙂🚀",
 ];
 
 /// Texts over 512 tokens of one kind.
@@ -268,9 +274,9 @@ fn long(documents: &[String]) -> Vec<Long> {
         set("past the local cut", Purpose::Document, past_the_cut),
         set("JSON", Purpose::Document, json),
         set(
-            "accented Latin",
+            "accented Latin, Chinese and emoji",
             Purpose::Document,
-            ACCENTED
+            LANGUAGES
                 .iter()
                 .map(|sentence| (0..60).map(|n| format!("{n}. {sentence} ")).collect())
                 .collect(),

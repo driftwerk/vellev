@@ -22,9 +22,9 @@ const RUN: usize = 32;
 /// more than 512 tokens of a text, and a word of text is seldom less
 /// than a token: so for most texts what comes after these is read by
 /// none. Not for all. What a tokenizer makes one token of, or none,
-/// however long it is, takes up characters here and few tokens there: a
-/// word of more than a hundred characters, as a long run of hex, base64
-/// or a URL without a break is, is one token whatever its length; and
+/// however long it is, takes up characters here and few tokens there: an
+/// unbroken run of more than a hundred letters and digits, such as long
+/// hex, is one token whatever its length; and
 /// white space, control characters and characters of no width are
 /// dropped. A text with enough of those before the cut has less of it
 /// read than a model would have read of the whole.

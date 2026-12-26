@@ -1456,9 +1456,9 @@ What holds on a local model:
   most texts nothing a model would have read is lost. A text's vector
   can differ from what the uncut text gave before where much of its
   first 51,200 characters is what a tokenizer makes one token of or
-  none: words longer than a hundred characters, as long runs of hex or
-  base64 and URLs without a break are, which are one token each
-  whatever their length; and white space, control characters and
+  none: unbroken runs of more than a hundred letters and digits, such
+  as long hex, which are one token each whatever their length; and
+  white space, control characters and
   characters of no width, which are dropped.
 
 What holds on Bedrock and HTTP endpoints:
