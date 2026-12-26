@@ -1,9 +1,9 @@
 # DW-1052 scratch. DO NOT MERGE.
-# One write at #348's cap: main, #348 at 8547a5f9, and 8547a5f9 keeping the one log's rows.
-name: DW-1052 one write at the cap
+# be9ddd52 on 2 GiB: one tenant of about 1,080 MiB with 126 MiB, 16 MiB or nothing waiting.
+name: DW-1052 the cap on a tenant that fits
 on:
   push:
-    branches: [dw1052-atcap-8547]
+    branches: [dw1052-atcap-be9]
 permissions:
   contents: read
   actions: read
@@ -15,9 +15,7 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - {name: main, ref: 34b2d945}
-          - {name: product, ref: 8547a5f9797feb790d40aeb8a97f55a8a72c888e}
-          - {name: fixed, ref: 1b90f349c963cda39df8e192fec9774b7d389aff}
+          - {name: product, ref: be9ddd52}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -46,7 +44,7 @@ jobs:
           # Each job builds its own data set from its seed. To confirm a size:
           # three jobs of one case, seeds 1, 2 and 3, first: "PPPPPPPPPP".
           # main's copies go first. What waits is measured and printed, not named here.
-          - {case: "one large write at the cap", seed: 1, published: "1090", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "MPFFPPFFPPFMFPPFFPPFFPM"}
+          - {case: "one large write at the cap", seed: 1, published: "1080", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "ABCCBAABCBCACABBAC"}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -68,35 +66,25 @@ jobs:
           docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
           sleep 10
           until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: The write left waiting is one 8547a5f9 takes
-        timeout-minutes: 10
-        run: BODY_MIB=16 measure/one.sh vellev:product
-        env:
-          PRECHECK: "1"
-          KIND: made
-          NODE_GB: "2"
-          TAIL_ROWS: ${{ matrix.rows }}
-          EXPECT_MIB: ${{ matrix.expect }}
       - name: One sender
         timeout-minutes: 170
         run: |
-          BODY_MIB=16 measure/one.sh vellev:main
+          BODY_MIB=16 measure/one.sh vellev:product
         env:
           OUTAGE: "300"
           KIND: made
           NODE_GB: "2"
           PRODUCT: vellev:product
-          FIXED: vellev:fixed
           FILL: "16"
           TAIL_BODY_MIB: ${{ matrix.tail }}
           PUBLISH_FLUSH_ROWS: "100"
           UNSTICK_GB: "4"
           PUBLISHED_MIB: ${{ matrix.published }}
+          THREE_STATES: "1"
           TAIL_ROWS: ${{ matrix.rows }}
           TAIL_WRITES: ${{ matrix.writes }}
           EXPECT_MIB: ${{ matrix.expect }}
           BACKLOG_GB: "8"
-          RESTART_IMAGE: vellev:main
           FIRST_STARTS: ${{ matrix.first }}
           SEED: ${{ matrix.seed }}
           QUEUED: ${{ matrix.queued }}

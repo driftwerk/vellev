@@ -257,6 +257,8 @@ def flushed():
     print(f"OUTAGE VOID: still {int(seen.get('vellev_unflushed_bytes', 0)) >> 20} MiB unflushed after publishing", flush=True)
     sys.exit(2)
 
+PUBLISHED = {}
+
 def fill():
     """FILL writes published on 4 GiB, where the node cannot be killed for them;
     then, at its own memory and with no segment able to be stored, writes until
@@ -289,16 +291,21 @@ def fill():
     # PUBLISHED_MIB: publish on until the tenant holds this much, the last writes smaller.
     target = int(os.environ.get("PUBLISHED_MIB") or "0")
     held = flushed()
-    while target and held < target and tries < 400:
+    while target and held < target - 3 and tries < 400:
         tries += 1
-        gap = target - held
-        status, said = write(count if gap > 50 else max(100, count * gap // 50))
+        rows = sum(c for spans in acked.values() for _, c in spans)
+        status, said = write(min(count, max(100, (target - held) * rows // held)))
         if status != 200:
             print(f"FILL publishing: {status} {said[:200]}", flush=True)
         held = flushed()
-    assert not target or held >= target, f"holds {held} MiB, not {target}"
-    print(f"FILL held after publishing: {held} MiB, none of it unflushed", flush=True)
+    assert not target or held >= target - 3, f"holds {held} MiB, not {target}"
+    PUBLISHED["bytes"] = int(gauges().get("vellev_tenants_resident_bytes", 0))
+    print(f"FILL held after publishing: {held} MiB ({PUBLISHED['bytes']} bytes), none of it unflushed", flush=True)
     print(f"FILL published on 4 GiB: {taken + 1} writes of {count} rows; {state()}", flush=True)
+    if os.environ.get("THREE_STATES"):
+        subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
+        died.set()
+        return
     inside("; ".join(f"chmod 555 {b}" for b in blocks))
     remake(int(os.environ.get("BACKLOG_GB") or NODE_MEMORY))
     up()
@@ -859,6 +866,139 @@ def way_out(label):
     verdict = "FAIL" if killed_ else "PASS"
     print(f"WAYOUT {label}: {verdict}, killed in {killed_} of 2 starts on {NODE_GB} GiB after committing at {gb} GiB", flush=True)
     return verdict
+
+# A node's share for one tenant at the default 60% of NODE_GB, and what the
+# 15,390-row write is reckoned at, as be9ddd52 says in refusing 20 rows more.
+SHARE_BYTES = NODE_MEMORY * (1 << 30) * 60 // 100
+CAP_WRITE = 134_309_052 * 15390 // 15410
+WAITING = {"A": 15390, "B": 0, "C": 1925}
+
+def three_states(order):
+    """One published tenant, three states of it: A with the write at the cap
+    waiting, C with one of about 16 MiB, B with nothing. A's and C's writes are
+    taken by a NODE_GB node that holds the tenant. Then first starts on copies,
+    in the order given."""
+    global next_first
+    database, gb = os.environ["db"], NODE_MEMORY
+    os.environ["image"] = os.environ["PRODUCT"]
+    def sql(said):
+        subprocess.run(["docker", "exec", "pg", "psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "postgres", "-c", said],
+                       check=True, capture_output=True)
+    def volumes(said):
+        subprocess.run(["docker", "run", "--rm", "-u", "0", "-v", "data:/data", "-v", "snap:/snap", "--entrypoint", "sh", IMAGE, "-c", said],
+                       check=True, capture_output=True)
+    def take(state_):
+        subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True)
+        volumes(f"rm -rf /snap/{state_} && mkdir -p /snap/{state_} && cp -a /data/. /snap/{state_}/")
+        sql(f"create database snap_{state_.lower()} template {database}")
+    def put_back(state_):
+        subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True)
+        volumes(f"find /data -mindepth 1 -delete && cp -a /snap/{state_}/. /data/")
+        sql(f"drop database {database} with (force)")
+        sql(f"create database {database} template snap_{state_.lower()}")
+    take("B")
+    kept = {"B": ({name: list(acked[name]) for name in names}, next_first)}
+    for state_ in ("A", "C"):
+        rows = WAITING[state_]
+        put_back("B")
+        for name in names:
+            acked[name][:] = kept["B"][0][name]
+        inside("; ".join(f"chmod 555 {b}" for b in blocks))
+        remake(gb)
+        died.clear()
+        stop = threading.Event()
+        subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+        watched = threading.Thread(target=sample, args=(stop,), daemon=True)
+        watched.start()
+        began, status, said, refusals = time.time(), None, b"", 0
+        while time.time() - began < 600 and not died.is_set() and refusals < 10:
+            if call("GET", "/health/ready", timeout=5)[0] != 200:
+                time.sleep(1)
+                continue
+            # A small read first opens the tenant, so the write meets a node holding it.
+            listed = call("POST", f"/v1/tenants/{names[0]}/collections/docs/list", json.dumps({"limit": 1}).encode(), 60)[0]
+            held = gauges().get("vellev_tenants_resident_bytes", 0)
+            if listed != 200 or not held:
+                time.sleep(2)
+                continue
+            if status is None:
+                # Opened for writes, by a small one, before the one in question.
+                opened = call("POST", f"/v1/tenants/{names[0]}/changes", changes(4_000_000, 1, small), 60)
+                print(f"STATE {state_}: the node holds the tenant at {held} bytes ({held >> 20} MiB); a one-row write: {opened[0]}", flush=True)
+                if opened[0] == 200:
+                    acked[names[0]].append((4_000_000, 1))
+                else:
+                    refusals += 1
+                    print(f"STATE {state_}: one-row write refused {opened[0]} {opened[1][:300]!r}", flush=True)
+                    time.sleep(3)
+                    continue
+            status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(1_000_000, rows, pool), 300)
+            now = gauges()
+            print(f"STATE {state_}: {rows} rows: {status} {said[:400] if status != 200 else b''!r}; unflushed {now.get('vellev_unflushed_bytes', 0) >> 20}MiB; "
+                  f"held {now.get('vellev_tenants_resident_bytes', 0) >> 20}MiB; "
+                  f"refusal counters { {k: v for k, v in now.items() if k.startswith('vellev_writes_held')} }", flush=True)
+            if status == 200:
+                break
+            refusals += 1
+            time.sleep(3)
+        stop.set()
+        watched.join()
+        peak = max((r[1] for r in lives[-1]["rows"]), default=0)
+        print(f"STATE {state_}: taken={status == 200}; node {'died' if died.is_set() else 'up'}; peak anon {peak}MiB; {state()}", flush=True)
+        if status == 200:
+            acked[names[0]].append((1_000_000, rows))
+        subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
+        inside("; ".join(f"chmod 755 {b}" for b in blocks))
+        if status == 200:
+            time.sleep(35)
+            take(state_)
+            kept[state_] = ({name: list(acked[name]) for name in names}, next_first)
+    results = []
+    for n, arm in enumerate(order, 1):
+        if arm not in kept:
+            continue
+        put_back(arm)
+        subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null", shell=True, check=True)
+        for name in names:
+            acked[name][:] = kept[arm][0][name]
+        next_first = kept[arm][1]
+        label = f"{arm}-FIRST-{n}"
+        print(f"DATA {label}: log files and bytes {stored()[0].get('log')}", flush=True)
+        remake(gb)
+        restarts(1, label)
+        first = dict(last)
+        seen = max((r[2].get("vellev_unflushed_bytes", 0) for r in lives[-1]["rows"]), default=0) >> 20
+        lost, how = -1, "its own memory"
+        if "running=false" not in state():
+            lost = counted()
+        if lost < 0:
+            subprocess.run(["docker", "update", "--memory=8g", "--memory-swap=8g", CONTAINER], check=True, capture_output=True)
+            subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+            time.sleep(35)
+            lost, how = counted(), "8 GiB of memory"
+        print(f"COPY {label}: killed={first['died']} write_answered={first['opened'] is not None} peak={first['peak']}MiB "
+              f"oom={first['oom']} oom_kill={first['oom_kill']} unflushed_seen={seen}MiB missing={lost} counted_on={how}", flush=True)
+        results.append((arm, first["died"], lost))
+    for arm in "ABC":
+        mine = [r for r in results if r[0] == arm]
+        print(f"FIRST {arm} ({WAITING[arm]} rows waiting): killed {sum(r[1] for r in mine)} of {len(mine)}", flush=True)
+    if any(r[2] != 0 for r in results):
+        sys.exit("FAILED: rows are missing or uncounted")
+
+if died.is_set() and os.environ.get("THREE_STATES"):
+    time.sleep(35)
+    held = PUBLISHED["bytes"]
+    print(f"GATE: {held} bytes published; with the write at the cap {held + CAP_WRITE} of the share's {SHARE_BYTES}", flush=True)
+    if held + CAP_WRITE > SHARE_BYTES or held < 1050 << 20:
+        print("OUTAGE VOID: the published tenant is not one the write at the cap fits beside", flush=True)
+        sys.exit(2)
+    try:
+        three_states(os.environ["FIRST_STARTS"])
+    finally:
+        print(f"TOOK {(time.time() - STARTED) / 60:.0f} minutes in the harness", flush=True)
+    print("COPIES done", flush=True)
+    done.set()
+    sys.exit(2 if crashed else 0)
 
 if died.is_set() and os.environ.get("FIRST_STARTS"):
     time.sleep(35)
