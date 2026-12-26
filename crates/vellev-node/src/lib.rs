@@ -1069,11 +1069,13 @@ struct Settling {
     /// Flushes under way: see [`FlushUnderWay`]. A flush takes its rows out of
     /// memory before it is counted in [`Self::flushed`].
     flushing: AtomicUsize,
-    /// Flushes that went through, or were given up on before they said.
+    /// Flushes a round is to follow: those of the node's own that went
+    /// through, and any given up on before they said.
     flushed: AtomicU64,
     /// [`Self::flushed`] as it stood at the start of the last round that
-    /// went through. A round merges until a merge finds nothing to do, so
-    /// once it has followed every flush, no merge is due.
+    /// went through. A round merges until a merge finds nothing to do, which
+    /// may be for want of room: whether one is still due is read from the
+    /// segments.
     maintained: AtomicU64,
     /// Passes over its segments' rows made.
     rows_passes: AtomicU64,
@@ -1100,10 +1102,10 @@ impl<'a> FlushUnderWay<'a> {
         }
     }
 
-    /// The flush ended, having gone through or not.
-    fn ended(mut self, went_through: bool) {
+    /// The flush ended, to be counted for a round to follow or not.
+    fn ended(mut self, counted: bool) {
         self.said = true;
-        if went_through {
+        if counted {
             self.settling.flushed.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -1810,15 +1812,32 @@ impl Tenant {
     }
 
     /// Whether no flush or merge is due or under way: fewer rows unflushed
-    /// than a flush, no flush under way, and every flush followed by a maintenance round that went through. Rows
-    /// fewer than a flush stay in memory, searched exactly, and leave the
-    /// tenant settled.
+    /// than a flush, no flush under way, no merge due of the segments held,
+    /// whatever wrote them, and every flush the node counts followed by a
+    /// maintenance round that went through. Rows fewer than a flush stay in
+    /// memory, searched exactly, and leave the tenant settled. A merge made
+    /// due by deletes alone shows at the next flush or round, not at once.
     fn settled(&self) -> bool {
         let settling = &self.work.settling;
-        // In this order: rows a flush has taken are gone from the figures
-        // while it is still under way, and it is counted before it is not.
-        self.figures().unflushed < self.work.flush_rows
-            && settling.flushing.load(Ordering::SeqCst) == 0
+        // In this order: what a flush or a merge leaves is published, and a
+        // flush counted, before it is no longer under way, so the figures
+        // read after one is seen to have ended are not from before it.
+        let under_way =
+            || settling.flushing.load(Ordering::SeqCst) != 0 || self.work.writer.merge_found();
+        if under_way() {
+            return false;
+        }
+        let figures = self.figures();
+        figures.unflushed < self.work.flush_rows
+            && !figures.merge_due
+            // Looked at again, as one may have begun while the figures were
+            // read, and before the counts, so that a flush the node counts
+            // that has ended since is seen there. One asked for, or a merge,
+            // adds to no count: if nearly the whole of one falls between
+            // these reads and leaves a merge due, this reading can say
+            // settled wrongly, and the next, reading it in the figures, is
+            // right.
+            && !under_way()
             && settling.maintained.load(Ordering::SeqCst) >= settling.flushed.load(Ordering::SeqCst)
     }
 
@@ -2127,7 +2146,9 @@ impl TenantWork {
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let flushed = self.writer.flush().await;
         self.flush_tried(flushed.is_ok());
-        under_way.ended(flushed.is_ok());
+        // Not counted for a round to follow: none is asked for, and whether
+        // it left a merge due is read from the segments.
+        under_way.ended(false);
         flushed.map_err(|error| self.failed(error))
     }
 
@@ -2242,6 +2263,10 @@ impl TenantWork {
         };
         loop {
             self.not_lost()?;
+            // So that one made due by deaths since reads as due, also if it
+            // is not made this time; and one they have made no longer due
+            // does not go on reading as due.
+            self.writer.look_for_merge();
             let merged = self
                 .writer
                 .merge_giving_way(&|| self.hold.is_lost(), &|| false, flush_first)
@@ -3884,7 +3909,8 @@ impl Node {
 
     /// How many tenants this node writes for have a flush or merge due or
     /// under way, as they are now. A node with none has nothing left to do
-    /// in the background but clean up files past their grace.
+    /// in the background but clean up files past their grace, and merges
+    /// made due by deletes alone, which show at the next flush or round.
     pub fn unsettled(&self) -> usize {
         let mut unsettled = 0;
         self.0

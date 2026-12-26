@@ -1490,15 +1490,20 @@ impl Reading {
     }
 
     /// Whether what was received reaches exactly `upto` or the file's end.
+    /// An answer that reaches short of it or past it is the store failing,
+    /// not the file damaged: what reads it may pass over a damaged file.
     fn reached(&self, key: &str, upto: u64) -> Result<()> {
         let wanted = self.size().map_or(upto, |size| size.min(upto));
-        match self.at() == wanted {
-            true => Ok(()),
-            false => Err(StorageError::corrupt(
-                key,
-                format!("{} bytes came where {wanted} were asked for", self.at()),
-            )),
-        }
+        let kind = match self.at().cmp(&wanted) {
+            std::cmp::Ordering::Equal => return Ok(()),
+            std::cmp::Ordering::Less => std::io::ErrorKind::UnexpectedEof,
+            std::cmp::Ordering::Greater => std::io::ErrorKind::InvalidData,
+        };
+        let came = format!("{} bytes came where {wanted} were asked for", self.at());
+        Err(StorageError::Blob {
+            key: key.to_string(),
+            source: std::io::Error::new(kind, came).into(),
+        })
     }
 }
 
