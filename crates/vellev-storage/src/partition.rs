@@ -78,7 +78,8 @@ const FETCHED_AHEAD: usize = 2;
 /// segment's indexes and what it keeps for merges do not change that: its
 /// live rows are charged the same share of all it holds as the rows' own
 /// bytes and vectors are live, so it holds under 1 / 0.95 of what is charged.
-const RECLAIMED_STALE: f64 = 0.05;
+#[doc(hidden)]
+pub const RECLAIMED_STALE: f64 = 0.05;
 /// How many times in all a restore from another store tries a step on
 /// local disk that did not answer in time, as it loads the state.
 const RELOAD_TRIES: usize = 3;

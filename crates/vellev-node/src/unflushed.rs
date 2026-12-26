@@ -867,3 +867,18 @@ fn adds_no_rows(mutation: &Mutation) -> bool {
             | Mutation::AddProperty { .. }
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{FOR_CORRECTIONS, FOR_THE_DEAD};
+
+    /// A tenant as far past its share as corrections are let, with as much of
+    /// every segment dead as reclaiming leaves, is within what it may hold with
+    /// the dead: past that it would be told to wait with no merge coming.
+    #[test]
+    fn what_reclaiming_leaves_fits_beside_the_corrections() {
+        let corrected = 1.0 + 1.0 / FOR_CORRECTIONS as f64;
+        let held = corrected / (1.0 - vellev_storage::RECLAIMED_STALE);
+        assert!(held < 1.0 + 1.0 / FOR_THE_DEAD as f64, "{held}");
+    }
+}

@@ -1441,10 +1441,12 @@ async fn a_write_still_committing_counts_against_the_capacity() {
     let second: Vec<Mutation> = (100..200).map(note).collect();
     let second = tokio::time::timeout(Duration::from_secs(5), acme.write(second)).await;
 
-    assert!(
-        matches!(second, Ok(Err(NodeError::Full { .. }))),
-        "taken while the first committed: {second:?}"
-    );
+    // Refused for now, and not said or counted as the node out of memory.
+    let Ok(Err(refused)) = second else {
+        panic!("taken while the first committed: {second:?}");
+    };
+    assert!(!refused.to_string().contains("no memory"), "{refused}");
+    assert_eq!(node.flushing().full, 0);
     store.holding_log.store(false, Ordering::SeqCst);
     first.await.unwrap();
 }
@@ -1645,4 +1647,190 @@ async fn dead_rows_refuse_for_good_only_a_write_too_much_by_itself() {
         "{alone:?}"
     );
     assert_eq!(node.flushing().never_fit, 1);
+}
+
+/// An endpoint that makes a vector for each text asked of it, once `held` is
+/// let go, and how many requests it has had.
+async fn making_vectors(held: Arc<AtomicBool>) -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (held, counted) = (held.clone(), counted.clone());
+            tokio::spawn(async move {
+                let mut read = Vec::new();
+                let texts = loop {
+                    let mut part = [0; 65536];
+                    let n = socket.read(&mut part).await.unwrap();
+                    assert!(n > 0, "the request ended early");
+                    read.extend_from_slice(&part[..n]);
+                    let Some(at) = read.windows(4).position(|four| four == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let body = &read[at + 4..];
+                    if let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) {
+                        break body["inputs"].as_array().unwrap().len();
+                    }
+                };
+                counted.fetch_add(1, Ordering::SeqCst);
+                while held.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let made = serde_json::to_string(&vec![vec![1.0; 256]; texts]).unwrap();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{made}",
+                    made.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (url, asked)
+}
+
+/// A write waiting for its vectors is counted once when it comes to be
+/// committed, not as waiting and again as coming.
+#[tokio::test]
+async fn an_embedded_write_of_more_than_half_the_room_is_taken() {
+    let (url, _) = making_vectors(Arc::default()).await;
+    let capacity = 200 * 1024;
+    let node = node_of_capacity(capacity);
+    let acme = embedding_tenant(&node, "acme", &url).await;
+    let rows: Vec<Mutation> = unembedded(0..90);
+    assert!(reckoned(&acme, &rows) > capacity / 2);
+    assert!(reckoned(&acme, &rows) <= capacity);
+
+    acme.write(rows).await.unwrap();
+}
+
+/// A tenant of a hundred notes on a node whose share for it they are just past,
+/// as after an upgrade, so that it may only correct them.
+async fn past_its_share(url: &str) -> (Node, Arc<Tenant>) {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let on = |capacity| {
+        let settings = Settings {
+            warm: None,
+            tenant_capacity: capacity,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let embedders = Arc::new(Embedders::new(EmbedSettings::default()));
+        Node::new(coordinator.clone(), store.clone(), embedders, settings)
+    };
+    let first = on(None);
+    let acme = embedding_tenant(&first, "acme", url).await;
+    written(&acme, 0..100).await;
+    acme.flush().await.unwrap();
+    let held = acme.read(State::resident_live);
+    let id = acme.id().clone();
+    drop(acme);
+    first.shutdown().await;
+
+    let second = on(Some(held * 24 / 25));
+    let acme = second.tenant(&id).await.unwrap();
+    (second, acme)
+}
+
+/// The first note with its title changed for one as long, its vector to be
+/// made.
+fn corrected() -> Mutation {
+    let mut row = unembedded(0..1).remove(0);
+    if let Mutation::Upsert { properties, .. } = &mut row {
+        properties.insert("title".into(), "b note".into());
+    }
+    row
+}
+
+/// A write that corrected a row when it was asked and adds one by the time it
+/// has its vector is judged as adding one.
+#[tokio::test]
+async fn a_write_whose_row_was_deleted_as_it_was_embedded_is_judged_as_new() {
+    let held = Arc::new(AtomicBool::new(true));
+    let (url, asked) = making_vectors(held.clone()).await;
+    let (_node, acme) = past_its_share(&url).await;
+    let write = tokio::spawn({
+        let acme = acme.clone();
+        async move { acme.write(vec![corrected()]).await }
+    });
+    until("the embedder was never asked", || {
+        asked.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    acme.write(vec![gone(0)]).await.unwrap();
+    held.store(false, Ordering::SeqCst);
+
+    let written = write.await.unwrap();
+
+    assert!(
+        matches!(written, Err(NodeError::OverCapacity { .. })),
+        "{written:?}"
+    );
+    assert_eq!(acme.read(State::rows), 99);
+}
+
+/// A write refused for the capacity that turns out to have been answered is
+/// answered, and not counted as refused.
+#[tokio::test]
+async fn a_write_answered_after_all_is_not_counted_as_refused() {
+    let held = Arc::new(AtomicBool::new(true));
+    let (url, asked) = making_vectors(held.clone()).await;
+    let (node, acme) = past_its_share(&url).await;
+    let request = Some(RequestId::generate());
+    let write = tokio::spawn({
+        let acme = acme.clone();
+        let batch = Batch {
+            request,
+            mutations: vec![corrected()],
+        };
+        async move { acme.write(batch).await }
+    });
+    until("the embedder was never asked", || {
+        asked.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    // The request is answered meanwhile, and by what takes the row away.
+    let answered = Batch {
+        request,
+        mutations: vec![gone(0)],
+    };
+    let first = acme.write(answered).await.unwrap();
+    held.store(false, Ordering::SeqCst);
+
+    assert_eq!(write.await.unwrap().unwrap(), first);
+    assert_eq!(node.flushing().over_capacity, 0);
+}
+
+/// An insert of a row there is and a patch of one there is not say so, on a
+/// tenant with no room as on any other.
+#[tokio::test]
+async fn a_write_that_cannot_be_made_says_why_on_a_full_tenant() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    brimmed(&full, 0, note).await;
+    let long = serde_json::json!({ "title": "x".repeat(16 * 1024) });
+    let long = long.as_object().unwrap().clone();
+    let notes = || CollectionName::new("notes").unwrap();
+    let inserted = Mutation::Insert {
+        collection: notes(),
+        id: ObjectId(uuid::Uuid::from_u128(0)),
+        properties: long.clone(),
+        vector: Some(vec![1.0; 256]),
+    };
+    let patched = Mutation::Patch {
+        collection: notes(),
+        id: ObjectId(uuid::Uuid::from_u128(1 << 100)),
+        properties: long,
+        vector: Some(vec![1.0; 256]),
+        only_if: None,
+        only_if_version: None,
+    };
+
+    for wrong in [inserted, patched] {
+        let refused = full.write(vec![wrong]).await;
+        assert!(matches!(refused, Err(NodeError::Storage(_))), "{refused:?}");
+    }
 }

@@ -5207,7 +5207,7 @@ mod tests {
         assert!(built.state.resident_live() < before / 2);
 
         let reclaimed = Merging {
-            stale: 0.05,
+            stale: crate::RECLAIMED_STALE,
             ..Merging::default()
         };
         let by_rows = built.state.merge_within(&reclaimed, None).0;
