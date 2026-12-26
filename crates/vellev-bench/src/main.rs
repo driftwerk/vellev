@@ -810,8 +810,9 @@ fn resources(runs: &[(&str, &EngineRun)], matches: &[report::Match]) -> String {
             .map(|b| b.refused)
             .sum();
         let hybrid: u64 = run.hybrid.iter().map(|h| h.refused).sum();
+        let keyword: u64 = run.keyword.iter().map(|k| k.refused).sum();
         out.push_str(&format!(
-            "- {name}: {points} of the single queries, {bursts} in bursts, {hybrid} hybrid, {} warm-up, {} of the empty collection\n",
+            "- {name}: {points} of the single queries, {bursts} in bursts, {hybrid} hybrid, {keyword} keyword, {} warm-up, {} of the empty collection\n",
             run.phases.warmup_refused, run.floor.refused
         ));
     }

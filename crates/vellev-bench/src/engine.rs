@@ -629,7 +629,6 @@ impl Engine for Vellev {
             .map(|result| {
                 let score = result["keyword"]
                     .as_f64()
-                    .or(result["score"].as_f64())
                     .ok_or_else(|| eyre!("a keyword result with no score: {result}"))?;
                 Ok((
                     id_of(result["id"].as_str().unwrap_or_default())?,
@@ -775,11 +774,8 @@ impl Weaviate {
             )
             .await?;
         graphql_answered(&answer)?;
-        match answer
-            .pointer_mut(&format!("/data/Get/{name}"))
-            .map(Value::take)
-        {
-            Some(Value::Array(found)) => Ok(found),
+        match answer.pointer_mut(&format!("/data/Get/{name}")) {
+            Some(Value::Array(found)) => Ok(std::mem::take(found)),
             _ => bail!("no results: {answer}"),
         }
     }
@@ -1160,7 +1156,7 @@ mod tests {
         let url = answering(
             r#""text":"a fox""#,
             format!(
-                r#"{{"results":[{{"id":"{first}","score":2.5}},{{"id":"{second}","score":1.5}}]}}"#
+                r#"{{"results":[{{"id":"{first}","keyword":2.5}},{{"id":"{second}","keyword":1.5}}]}}"#
             ),
         )
         .await;
