@@ -553,7 +553,7 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   `vellev_writes_held_for_memory_total` rising.
 
 One tenant's data is held to a share of the node besides:
-`VELLEV_TENANT_MEMORY_PERCENT` (60) of `memory.max`, its loaded and unflushed
+`VELLEV_TENANT_MEMORY_PERCENT` (29) of `memory.max`, its loaded and unflushed
 live rows together. This is judged by what the node reckons rows take, not by
 the process's measured memory. A write that would take it past is refused with
 507 `over_capacity` (`vellev_writes_over_capacity_total`), which sending again
@@ -567,6 +567,12 @@ it is 429 and worth sending again
 no such line where the cgroup has no `memory.max`. A node serving tenants with large
 writes needs at least 4 GiB; one with less starts as ever and says so in its
 log.
+
+The share limits one tenant's size. It is no promise that a node can always be
+restarted. It was measured with one tenant, of one layout of segments, on a
+2 GiB node: two large tenants opening together are not measured, and that the
+same percentage holds on a larger node is assumed. A tenant already over its
+share is not helped by it: its node may need more memory to open it.
 
 Rows deleted or replaced stay in memory until a merge leaves them out. While
 they take a tenant more than a sixth past its share, its writes are 429 and

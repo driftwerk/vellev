@@ -322,10 +322,12 @@ mod tests {
     #[test]
     fn a_tenants_capacity_is_a_share_of_the_cgroups_limit() {
         let of = |max: &str, percent| files(max, None).1.tenant_capacity(percent);
-        assert_eq!(of("2147483648\n", 60), Some(1_288_490_188));
+        let percent = crate::config::DEFAULT_TENANT_MEMORY_PERCENT;
+        let share = 2_147_483_648 * usize::from(percent) / 100;
+        assert_eq!(of("2147483648\n", percent), Some(share));
         assert_eq!(of("1000000\n", 99), Some(990_000));
         assert_eq!(of("2147483648\n", 0), None);
-        assert_eq!(of("max\n", 60), None);
+        assert_eq!(of("max\n", percent), None);
     }
 
     /// The hard line is the share asked of the cgroup's limit, acting again

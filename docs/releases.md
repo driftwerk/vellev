@@ -81,7 +81,7 @@ would take a tenant's data past its share of the node with 507
 loads in smaller batches.
 
 A tenant's share is `VELLEV_TENANT_MEMORY_PERCENT` of the cgroup's
-`memory.max`, 60 unless set; 0 turns it off. **A tenant already over its share
+`memory.max`, 29 unless set; 0 turns it off. **A tenant already over its share
 when the node is upgraded is refused writes that add to it from then on**:
 delete rows, raise the share, or give the node more memory. A write that only
 changes rows there are, taking no more between them than they did, is taken a
@@ -90,11 +90,14 @@ twelfth past it. New counters: `vellev_writes_over_capacity_total`,
 `vellev_writes_held_for_dead_rows_total` and
 `vellev_writes_never_fitting_total`.
 
-**The share is not a promise that a restart works.** A tenant the limit allows
-can still stop a node of 2 GiB restarting. In our measurement one holding
-1,094 MiB, inside its share, with nothing waiting to be saved, had its node
-killed for memory while it was being opened, on 6 of 6 first starts. No rows
-were lost, and a node of 8 GiB opened it.
+**The share limits one tenant's size. It is not a promise that a node can
+always be restarted.** It was measured with one tenant, of one layout of
+segments, on a node of 2 GiB. Two large tenants opening together are not
+measured, and that the same percentage holds on a larger node is assumed. A
+tenant already over its share is not helped by it: in our measurement a node
+of 2 GiB was killed while opening one holding 904 MiB, with nothing waiting to
+be saved, on 6 of 6 first starts. No rows were lost, and a node of 8 GiB
+opened a tenant of 1,094 MiB.
 Earlier releases have no limit on how much one tenant holds in total.
 
 A node no longer opens every tenant with a backlog of log at once. It first
@@ -115,10 +118,8 @@ tried again when next asked for. Should work of it that cannot be stopped
 leave no room, tenants with a backlog are refused until it ends; see
 `vellev_opens_abandoned_bytes`.
 
-This keeps a node from being killed for opening many backlogs together only
-where the tenants it has loaded come to 1,229 MiB or less, the backlog
-counted. Above that no claim is made. Small opens do not limit what is
-loaded, and neither do tenants already open.
+Taking turns does not make sure that a node is not killed as it opens: small
+opens do not limit what is loaded, and neither do tenants already open.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a

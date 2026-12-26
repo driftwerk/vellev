@@ -25,6 +25,12 @@ use vellev_storage::coordinator::{Bounded, PostgresCoordinator};
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
 use vellev_storage::{Disk, Transfers};
 
+/// `VELLEV_TENANT_MEMORY_PERCENT` where it is not set. Measured with one
+/// tenant of one layout of segments, opened alone on a 2 GiB node (DW-1052).
+/// Two large tenants opening together are not measured, a tenant already over
+/// its share is not helped, and that it holds on larger nodes is assumed.
+pub const DEFAULT_TENANT_MEMORY_PERCENT: u8 = 29;
+
 #[derive(Clone, clap::Args)]
 pub struct Config {
     /// Postgres, for the record of who writes each tenant and how far.
@@ -376,8 +382,10 @@ pub struct Config {
     /// The most one tenant's data may take in memory, loaded and unflushed,
     /// as a percentage of the cgroup's `memory.max`: a write that would take
     /// it past is refused with `over_capacity` (507). 1 to 99, or 0 for no
-    /// such line; none either where the cgroup has no limit.
-    #[arg(long, env = "VELLEV_TENANT_MEMORY_PERCENT", default_value_t = 60, value_parser = clap::value_parser!(u8).range(0..=99))]
+    /// such line; none either where the cgroup has no limit. It limits one
+    /// tenant's size, and is no promise that a node can open what it holds:
+    /// see [`DEFAULT_TENANT_MEMORY_PERCENT`].
+    #[arg(long, env = "VELLEV_TENANT_MEMORY_PERCENT", default_value_t = DEFAULT_TENANT_MEMORY_PERCENT, value_parser = clap::value_parser!(u8).range(0..=99))]
     pub tenant_memory_percent: u8,
     /// The tenants this node serves, by id, comma separated; `*`, the
     /// default, for every one. A request for any other is refused with
@@ -1739,7 +1747,8 @@ pub(crate) mod tests {
             let settings = settings.unwrap();
             (settings.tenant_capacity, settings.write_bytes)
         };
-        assert_eq!(limits(&[]), (Some(1_288_490_188), Some(128 << 20)));
+        let share = 2_147_483_648 * usize::from(DEFAULT_TENANT_MEMORY_PERCENT) / 100;
+        assert_eq!(limits(&[]), (Some(share), Some(128 << 20)));
         assert_eq!(
             limits(&["--tenant-memory-percent", "0"]),
             (None, Some(128 << 20))
