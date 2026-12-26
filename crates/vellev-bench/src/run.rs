@@ -404,14 +404,14 @@ pub struct Floor {
 }
 
 pub async fn floor(engine: &dyn Engine, queries: &[Query], reps: usize) -> Result<Floor> {
-    let asked = asked(queries, reps, "the empty collection", |query| {
+    let empty = asked(queries, reps, "the empty collection", |query| {
         engine.floor(&query.vector)
     })
     .await?;
     Ok(Floor {
-        p50_ms: asked.p50_ms,
-        p99_ms: asked.p99_ms,
-        refused: asked.refused,
+        p50_ms: empty.p50_ms,
+        p99_ms: empty.p99_ms,
+        refused: empty.refused,
     })
 }
 
@@ -419,7 +419,6 @@ pub async fn floor(engine: &dyn Engine, queries: &[Query], reps: usize) -> Resul
 struct Asked<T> {
     p50_ms: Repeated,
     p99_ms: Repeated,
-    /// Every answer of every repetition.
     answers: Vec<T>,
     refused: u64,
 }
@@ -473,27 +472,36 @@ pub struct KeywordPoint {
     pub refused: u64,
 }
 
-/// Keyword-only latency under each case of the plan; nothing for a gate,
+/// Keyword-only latency under each case of the plan, or under `matched_only`
+/// the broad one alone, as hybrid is cut to one point; nothing for a gate,
 /// which is not held to it.
 pub async fn keyword(
     engine: &dyn Engine,
     queries: &[Query],
     plan: &Plan,
 ) -> Result<Vec<KeywordPoint>> {
+    if plan.defaults_only {
+        return Ok(Vec::new());
+    }
+    let cases: &[Case] = if plan.matched_only {
+        &[Case::Broad]
+    } else {
+        &plan.cases
+    };
     let mut measured = Vec::new();
-    for &case in plan.cases.iter().filter(|_| !plan.defaults_only) {
+    for &case in cases {
         let what = format!("keyword searches under {}", case.name());
-        let asked = asked(queries, plan.reps, &what, |query| {
+        let found = asked(queries, plan.reps, &what, |query| {
             engine.keyword(&query.text, Filter::of(case, query.owner), 10)
         })
         .await?;
-        let results: usize = asked.answers.iter().map(Vec::len).sum();
+        let results: usize = found.answers.iter().map(Vec::len).sum();
         let point = KeywordPoint {
             case,
-            results_per_query: results as f64 / asked.answers.len() as f64,
-            p50_ms: asked.p50_ms,
-            p99_ms: asked.p99_ms,
-            refused: asked.refused,
+            results_per_query: results as f64 / found.answers.len() as f64,
+            p50_ms: found.p50_ms,
+            p99_ms: found.p99_ms,
+            refused: found.refused,
         };
         eprintln!(
             "{} keyword {}: {:.1} results a query, p50 {:.2} ms p99 {:.2} ms",
@@ -845,6 +853,142 @@ mod tests {
         })
         .await;
         assert!(failed.is_err());
+    }
+
+    /// An engine asked for keyword searches only: it keeps what each asked
+    /// for, turns "query 1" away, and finds two rows for any other.
+    #[derive(Default)]
+    struct Words {
+        asked: std::sync::Mutex<Vec<(String, Filter, usize)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Engine for Words {
+        fn name(&self) -> &'static str {
+            "words"
+        }
+
+        async fn keyword(
+            &self,
+            text: &str,
+            filter: Filter,
+            limit: usize,
+        ) -> Result<Vec<(u64, f32)>> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((text.into(), filter, limit));
+            match text {
+                "query 1" => Err(busy()),
+                _ => Ok(vec![(1, 2.0), (2, 1.0)]),
+            }
+        }
+
+        async fn create(&self) -> Result<()> {
+            unreachable!("keyword searches only")
+        }
+
+        async fn load(&self, _: &[crate::fixture::Row]) -> Result<()> {
+            unreachable!("keyword searches only")
+        }
+
+        async fn settled(&self) -> Result<bool> {
+            unreachable!("keyword searches only")
+        }
+
+        fn points(&self, _: usize) -> Vec<Knob> {
+            unreachable!("keyword searches only")
+        }
+
+        async fn set(&self, _: Knob) -> Result<()> {
+            unreachable!("keyword searches only")
+        }
+
+        async fn nearest(&self, _: &[f32], _: Filter, _: usize, _: Knob) -> Result<Vec<u64>> {
+            unreachable!("keyword searches only")
+        }
+
+        async fn hybrid(
+            &self,
+            _: &str,
+            _: &[f32],
+            _: Filter,
+            _: usize,
+            _: Knob,
+        ) -> Result<Vec<u64>> {
+            unreachable!("keyword searches only")
+        }
+
+        async fn floor(&self, _: &[f32]) -> Result<()> {
+            unreachable!("keyword searches only")
+        }
+
+        async fn settings(&self) -> Result<serde_json::Value> {
+            unreachable!("keyword searches only")
+        }
+    }
+
+    fn plan(defaults_only: bool, matched_only: bool) -> Plan {
+        Plan {
+            rows: 0,
+            limits: vec![10],
+            cases: Case::ALL.to_vec(),
+            reps: 2,
+            batch: 1,
+            in_flight: 1,
+            settle_within: Duration::ZERO,
+            defaults_only,
+            matched_only,
+            disk_report: false,
+            burst_sizes: Vec::new(),
+            bursts: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn keyword_searches_are_timed_under_the_cases_the_plan_asks_for() {
+        let queries: Vec<Query> = queries(3)
+            .into_iter()
+            .map(|query| Query {
+                owner: query.id as i64 + 5,
+                ..query
+            })
+            .collect();
+        for (matched_only, cases) in [(false, &Case::ALL[..]), (true, &[Case::Broad][..])] {
+            let engine = Words::default();
+            let measured = keyword(&engine, &queries, &plan(false, matched_only))
+                .await
+                .unwrap();
+            assert_eq!(
+                measured.iter().map(|point| point.case).collect::<Vec<_>>(),
+                cases
+            );
+            for point in &measured {
+                assert_eq!(point.results_per_query, 2.0);
+                assert_eq!(point.refused, 2);
+            }
+            let wanted: Vec<(String, Filter, usize)> = cases
+                .iter()
+                .flat_map(|&case| {
+                    queries
+                        .iter()
+                        .cycle()
+                        .take(2 * queries.len())
+                        .map(move |query| (query.text.clone(), Filter::of(case, query.owner), 10))
+                })
+                .collect();
+            assert_eq!(*engine.asked.lock().unwrap(), wanted);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gate_times_no_keyword_searches() {
+        let engine = Words::default();
+        let measured = keyword(&engine, &queries(3), &plan(true, false))
+            .await
+            .unwrap();
+        assert!(measured.is_empty());
+        assert!(engine.asked.lock().unwrap().is_empty());
     }
 
     #[test]

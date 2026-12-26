@@ -1123,55 +1123,64 @@ mod tests {
                 )
             }
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = serving(app).await;
         let mut vellev = Vellev::new(&url, &url, "key", "tenant").unwrap();
         vellev.stalled_after = Duration::from_secs(2);
         vellev
     }
 
-    /// A server that answers `answer` to a request whose body holds `asked`,
-    /// and fails any other.
-    async fn answering(asked: &'static str, answer: String) -> String {
-        let app = axum::Router::new().fallback(move |body: String| {
-            let answer = answer.clone();
-            async move {
-                match body.contains(asked) {
-                    true => (axum::http::StatusCode::OK, answer),
-                    false => (axum::http::StatusCode::BAD_REQUEST, body),
-                }
-            }
-        });
+    /// The address `app` is served at.
+    async fn serving(app: axum::Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         url
     }
 
+    /// A server that answers `answer` to a POST to `path` of exactly `asked`,
+    /// and fails any other request.
+    async fn answering(path: &str, asked: Value, answer: String) -> String {
+        let route = axum::routing::post(move |body: String| {
+            let (asked, answer) = (asked.clone(), answer.clone());
+            async move {
+                match serde_json::from_str::<Value>(&body).ok() == Some(asked) {
+                    true => (axum::http::StatusCode::OK, answer),
+                    false => (axum::http::StatusCode::BAD_REQUEST, body),
+                }
+            }
+        });
+        serving(axum::Router::new().route(path, route)).await
+    }
+
     #[tokio::test]
     async fn each_engine_is_asked_for_words_alone_and_its_scores_are_read() {
-        let broad = Filter::of(crate::fixture::Case::Broad, 0);
+        let owned = Filter::of(crate::fixture::Case::Owner, 4);
         let (first, second) = (uuid_of(7), uuid_of(3));
         let url = answering(
-            r#""text":"a fox""#,
+            "/v1/tenants/tenant/collections/Passages/keyword",
+            json!({"text": "a fox", "limit": 10, "filter": Vellev::filter(owned)}),
             format!(
                 r#"{{"results":[{{"id":"{first}","keyword":2.5}},{{"id":"{second}","keyword":1.5}}]}}"#
             ),
         )
         .await;
         let vellev = Vellev::new(&url, &url, "key", "tenant").unwrap();
-        let found = vellev.keyword("a fox", broad, 10).await.unwrap();
+        let found = vellev.keyword("a fox", owned, 10).await.unwrap();
         assert_eq!(found, [(7, 2.5), (3, 1.5)]);
+        let query = format!(
+            "{{ Get {{ Passages(bm25: {{query: \"a fox\", properties: [\"text\"]}}, limit: 10, where: {}) {{ text bucket owner deleted _additional {{ id score }} }} }} }}",
+            Weaviate::filter(owned)
+        );
         let url = answering(
-            r#"bm25: {query: \"a fox\""#,
+            "/v1/graphql",
+            json!({ "query": query }),
             format!(
                 r#"{{"data":{{"Get":{{"Passages":[{{"_additional":{{"id":"{first}","score":"2.5"}}}},{{"_additional":{{"id":"{second}","score":"1.5"}}}}]}}}}}}"#
             ),
         )
         .await;
         let weaviate = Weaviate::new(&url, json!({})).unwrap();
-        let found = weaviate.keyword("a fox", broad, 10).await.unwrap();
+        let found = weaviate.keyword("a fox", owned, 10).await.unwrap();
         assert_eq!(found, [(7, 2.5), (3, 1.5)]);
     }
 
