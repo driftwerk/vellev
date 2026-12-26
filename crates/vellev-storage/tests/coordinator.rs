@@ -363,6 +363,54 @@ async fn a_held_lease_is_reported_until_it_expires(h: &dyn Harness) {
     assert!(second.generation > first.generation);
 }
 
+/// The state and who holds the lease come in one call, so that they are of
+/// one moment (DW-1190): the state as `committed` says it, the holder as
+/// `holder` does, with a lease that has run out by the coordinator's own
+/// clock counted as held by nobody.
+async fn the_committed_state_and_its_holder_are_read_in_one_call(h: &dyn Harness) {
+    let c = h.coordinator();
+    assert_eq!(
+        c.committed_held(&key()).await.unwrap(),
+        None,
+        "a partition not registered"
+    );
+
+    let key = registered(h).await;
+    let (state, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(Some(state), c.committed(&key).await.unwrap());
+    assert_eq!(holder, None, "nobody has taken it");
+
+    let (held, _) = lease(h, &key, &node("a")).await;
+    let (state, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(Some(state), c.committed(&key).await.unwrap());
+    assert_eq!(holder, Some(held.holder.clone()));
+
+    c.commit(&held, commit(1, "m1")).await.unwrap();
+    let (state, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(state.log_position, LogPosition(1));
+    assert_eq!(state.manifest, Some(ManifestRef("m1".into())));
+    assert_eq!(holder, Some(held.holder.clone()));
+
+    h.pass(&key, TTL).await;
+    let (after, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(after, state, "its running out changes nothing it says");
+    assert_eq!(holder, None, "run out, by the coordinator's clock");
+    assert_eq!(holder, c.holder(&key).await.unwrap());
+
+    c.renew(&held, TTL).await.unwrap();
+    let (_, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(
+        holder,
+        Some(held.holder.clone()),
+        "renewed after it ran out"
+    );
+
+    c.release(&held).await.unwrap();
+    let (released, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(released.log_position, LogPosition(1));
+    assert_eq!(holder, None, "given up");
+}
+
 async fn the_holder_can_take_its_own_lease_again_and_the_old_one_is_fenced(h: &dyn Harness) {
     let c = h.coordinator();
     let key = registered(h).await;
@@ -3843,6 +3891,7 @@ conformance! {
     the_first_lease_starts_a_fresh_generation_at_position_zero,
     the_holder_is_named_without_the_lease_being_touched,
     a_held_lease_is_reported_until_it_expires,
+    the_committed_state_and_its_holder_are_read_in_one_call,
     the_holder_can_take_its_own_lease_again_and_the_old_one_is_fenced,
     a_zero_ttl_lease_is_expired_at_once,
     a_ttl_beyond_the_maximum_is_refused,

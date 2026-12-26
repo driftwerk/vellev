@@ -3,12 +3,16 @@
 //! round is never started here: rounds are run by hand, so that each gate is
 //! proved apart from the timer.
 
+#[path = "../../vellev-storage/tests/counting/mod.rs"]
+mod counting;
+
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use counting::Counting;
 use object_store::memory::InMemory;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::sync::Semaphore;
@@ -804,4 +808,56 @@ async fn a_database_restored_to_after_the_last_round_passes() {
     let (coordinator, _pool) = database.coordinator().await;
     let node = node_over(coordinator, store, |_| {});
     sound(&[&node]).await;
+}
+
+/// The same database restored under an open writer as above, with the
+/// writer's own position past what is committed: the case that needs the
+/// holder besides the committed state. It is asked for in the one call that
+/// reads the committed state, and not by a second one (DW-1190).
+#[tokio::test]
+async fn a_strong_read_past_the_committed_position_asks_the_coordinator_once() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let store = Store::new();
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator, store.clone(), |_| {});
+    sound(&[&node]).await;
+    made(&node, "acme").await;
+    node.shutdown().await;
+    pool.close().await;
+    database.back_up().await;
+
+    let (coordinator, _pool) = database.coordinator().await;
+    let counting = Arc::new(Counting::over(coordinator));
+    let a = node_over(counting.clone(), store.clone(), |_| {});
+    let open = a.tenant(&id("acme")).await.unwrap();
+    open.write(vec![note(2)]).await.unwrap();
+    open.write(vec![note(5)]).await.unwrap();
+    database.restore().await;
+
+    let (coordinator, _pool) = database.coordinator().await;
+    let b = node_over(coordinator.clone(), store, |_| {});
+    let other = b.tenant(&id("acme")).await.unwrap();
+    other.write(vec![note(3), note(4), note(6)]).await.unwrap();
+    let committed = coordinator.committed(&key("acme")).await.unwrap().unwrap();
+    assert!(committed.log_position < open.read(State::position));
+
+    let before = (
+        counting.committed_calls(),
+        counting.holder_calls(),
+        counting.held_calls(),
+    );
+    let read = a.reader(&id("acme"), Freshness::Strong).await.unwrap();
+    assert_eq!(read.read(count), 4, "not answered from the writer");
+    let after = (
+        counting.committed_calls(),
+        counting.holder_calls(),
+        counting.held_calls(),
+    );
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+        (0, 0, 1),
+        "(committed, holder, committed_held) calls made by the read"
+    );
 }
