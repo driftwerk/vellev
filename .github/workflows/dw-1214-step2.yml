@@ -1,0 +1,84 @@
+# DW-1214 scratch. DO NOT MERGE.
+# `all` must pass. Each other job takes one change out and runs the test files
+# that hold the tests for it, so there a failing test is the expected result.
+#
+# Predicted, before the first run:
+#   not-shared       copy_load: both reads_are_all_told_*; open_wait:
+#                    reads_waiting_on_a_copy_load_that_fails_all_get_its_error
+#   freed-after-load copy_load: a_writer_waits_until_what_a_failed_load_held_is_freed;
+#                    partition unit: a_copy_is_tracked_as_freed_from_before_its_load_reads_anything
+#   not-rewound      lots: a_copy_loaded_in_parts_over_a_checkpoint_holds_what_a_whole_load_does,
+#                    and perhaps the writer's checkpoint test, which shares the loop
+#   parts-whole      partition unit: a_load_in_parts_reads_each_log_again_as_it_applies_it
+#   copy-whole       copy_load: both reads_are_all_told_*, on the count of reads
+name: DW-1214 step 2
+on:
+  push:
+    branches: ['dw-1214-check-15']
+permissions:
+  contents: read
+jobs:
+  all:
+    name: All in place
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: vellev-node
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-node --no-fail-fast
+      - name: vellev-storage
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-storage --no-fail-fast
+      - name: vellev
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev --no-fail-fast
+  without:
+    name: Without ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: not-shared
+            first: -p vellev-node --test copy_load --test open_wait
+          - name: freed-after-load
+            first: -p vellev-node --test copy_load
+            second: -p vellev-storage --lib partition::tests
+          - name: not-rewound
+            first: -p vellev-storage --test lots
+          - name: parts-whole
+            first: -p vellev-storage --lib partition::tests
+          - name: copy-whole
+            first: -p vellev-node --test copy_load
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - run: git apply .github/mutations/${{ matrix.name }}.patch
+      - run: cargo test --locked --no-fail-fast ${{ matrix.first }}
+      - if: ${{ !cancelled() && matrix.second }}
+        run: cargo test --locked --no-fail-fast ${{ matrix.second }}

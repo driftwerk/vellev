@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-node/src/reading.rs b/crates/vellev-node/src/reading.rs
+index 9e5b3cbe..f284d929 100644
+--- a/crates/vellev-node/src/reading.rs
++++ b/crates/vellev-node/src/reading.rs
+@@ -812,7 +812,7 @@ impl Node {
+                 }
+                 opening.store(true, Ordering::Relaxed);
+                 let opened = inner.following(&id, warmed, &following).await;
+-                opened.map_err(|error| following.fails(error))
++                opened
+             };
+             let opened = following.copy.get_or_try_init(open).await.cloned();
+             inner.asked(&id, &following);

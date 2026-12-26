@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
+index 217db404..a031a027 100644
+--- a/crates/vellev-storage/src/partition.rs
++++ b/crates/vellev-storage/src/partition.rs
+@@ -1063,7 +1063,7 @@ impl Partition {
+         part_bytes: usize,
+     ) -> Result<()> {
+         // Nothing committed, so nothing to hold in parts.
+-        if committed.manifest.is_none() {
++        if true || committed.manifest.is_none() {
+             self.advance_reusing(committed, Loading::default()).await?;
+             return Ok(());
+         }
