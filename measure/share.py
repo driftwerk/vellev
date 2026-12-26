@@ -13,17 +13,22 @@ import json, random, re, subprocess, sys, threading, time, urllib.error, urllib.
 
 BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
 PAIRS = 3
-# New rows, to the share: large writes, then small ones for what is left.
+# New rows, to the share: large writes, then small ones for what is left. A row
+# flushed is charged about 2,490 bytes, so 512 MiB is about 216,000 of them;
+# one that refuses nothing by MOST_ROWS (about 710 MiB) is a finding.
 FILL_ROWS = (5000, 1000)
-# Rows changed and left waiting, a write at a time. A node flushes early past
-# half its bound on unflushed rows, 128 MiB on 2 GiB, so no write is sent that
-# would take what waits past CEILING_MIB. A tenant is refused once its live and
-# dead rows pass seven sixths of its share, 85 MiB over a share of 512, so the
-# changes, each leaving about as much dead as it adds, stop at DEAD_ROOM_MIB.
-# Less waiting than LEAST_WAITING_MIB at the kill is no state.
-TAIL_WRITES, TAIL_ROWS = 12, 1500
-DEAD_ROOM_MIB = 80
-STEP_MIB, CEILING_MIB, EARLY_FLUSH_MIB, LEAST_WAITING_MIB = 13, 115, 128, 40
+MOST_ROWS, SAID_EVERY_ROWS = 300_000, 25_000
+# Rows changed and left waiting, a write at a time. A changed row waits, and is
+# weighed, at about 8,700 bytes, its vector whole; it adds about 6,200 to the
+# live rows, its old 2,490 no longer counted. A change may take the live rows a
+# twelfth past the share (42.7 MiB on 512) and no further: past that it is
+# refused, and the refusal asks for a flush, which empties what waits. So
+# TAIL_WRITES of TAIL_ROWS: 6,000 rows, about 49 MiB waiting, the last weighed
+# at most 37 MiB past a full share. A node also flushes early past 128 MiB
+# waiting, so no write is sent that would take it past CEILING_MIB. Less than
+# LEAST_WAITING_MIB at the kill is no state.
+TAIL_WRITES, TAIL_ROWS = 12, 500
+STEP_MIB, CEILING_MIB, EARLY_FLUSH_MIB, LEAST_WAITING_MIB = 5, 115, 128, 40
 ASKED_ROWS = 10
 ANSWERED_WITHIN = 240
 
@@ -167,8 +172,40 @@ def sql(said):
     return sh("docker", "exec", "pg", "psql", "-q", "-t", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "postgres", "-c", said)
 
 
+# What the filling node was last seen to hold, for every line that says why not.
+SEEN = {"rows": 0, "resident": "not read", "refused": "not read", "kinds": set()}
+# Who refused a write, by what each refusal says (NodeError at 6e259494).
+REFUSALS = (
+    ("its data takes about", "the share"),
+    ("its writes not yet flushed", "the share, for writes not yet flushed"),
+    ("rows deleted or replaced", "the share, for dead rows"),
+    ("no memory for more writes now", "the node: its memory line, or its bound on unflushed rows"),
+    ("as many rows unflushed", "the tenant's flush backlog"),
+)
+# The node's own counts of them since it started. held_at_memory_line is those
+# of held_for_memory that were the memory line's; the rest of those, the bound's.
+COUNTED = ("held_for_memory", "held_at_memory_line", "over_capacity", "held_for_own_writes", "held_for_dead_rows")
+
+
+def refused_by(said):
+    return next((who for words, who in REFUSALS if words in said), "something else")
+
+
+def held_now():
+    """The rows acknowledged, what the node's last sweep, at most about 10 s old,
+    found its tenants to hold, and the writes it has refused."""
+    resident = gauge("vellev_tenants_resident_bytes")
+    if resident is not None:
+        SEEN["resident"] = f"{resident >> 20} MiB"
+    counts = [(name, gauge(f"vellev_writes_{name}_total")) for name in COUNTED]
+    if all(count is not None for _, count in counts):
+        SEEN["refused"] = " ".join(f"{name}={count}" for name, count in counts)
+    return (f"{SEEN['rows']} rows acknowledged, vellev_tenants_resident_bytes {SEEN['resident']}, "
+            f"writes refused: {SEEN['refused']}")
+
+
 def not_made(why):
-    print(f"STATE NOT MADE (job {JOB}), NO RESULT: {why}", flush=True)
+    print(f"STATE NOT MADE (job {JOB}), NO RESULT: {why} [{held_now()}]", flush=True)
     print(sh("docker", "logs", "--tail", "60", "node", check=False), flush=True)
     sys.exit(1)
 
@@ -178,12 +215,17 @@ def taken(body):
     was said."""
     for _ in range(100):
         status, said = post(body)
+        said = said.decode(errors="replace")
+        who = refused_by(said)
+        if status != 200 and who not in SEEN["kinds"]:
+            SEEN["kinds"].add(who)
+            print(f"FILL first write refused by {who}: {status} {said[:300]}; {held_now()}", flush=True)
         if status in (200, 507):
-            return status, said.decode(errors="replace")
+            return status, said
         if status not in (429, 503) or not running():
-            not_made(f"a write was answered {status} {said[:300]}")
+            not_made(f"a write was answered {status}, refused by {who}: {said[:300]}")
         time.sleep(3)
-    not_made(f"a write was still refused after 100 tries: {status} {said[:300]}")
+    not_made(f"a write was still refused after 100 tries, the last by {who}: {status} {said[:300]}")
 
 
 def waiting_now():
@@ -200,13 +242,19 @@ def change_tail():
     # STEP_MIB until a write has shown what one adds.
     changed, step, seen = 0, STEP_MIB, 0
     rows, mib = waiting_now()
-    print(f"FILL before the changes: {rows} rows, {mib:.1f} MiB waiting", flush=True)
+    print(f"FILL before the changes: {rows} rows, {mib:.1f} MiB waiting; {held_now()}", flush=True)
     for n in range(TAIL_WRITES):
-        if mib + step > CEILING_MIB or (n + 1) * step > DEAD_ROOM_MIB:
+        if mib + step > CEILING_MIB:
             break
         status, said = post(changes(n * TAIL_ROWS, TAIL_ROWS, version=1))
         if status != 200:
-            print(f"FILL change {n} refused, no more are sent: {status} {said[:200]}", flush=True)
+            said = said.decode(errors="replace")
+            print(f"FILL change {n} refused by {refused_by(said)}, no more are sent: {status} {said[:300]}",
+                  flush=True)
+            # A refusal can ask for a flush: what counts is what still waits.
+            time.sleep(30)
+            rows, mib = waiting_now()
+            print(f"FILL 30 s after the refusal: {rows} rows, {mib:.1f} MiB waiting; {held_now()}", flush=True)
             break
         changed += TAIL_ROWS
         before = mib
@@ -234,7 +282,7 @@ def fill():
               "embedding": {"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536,
                             "properties": ["body"]}}
     assert call("PUT", "/v1/tenants/t0/collections/docs", json.dumps(schema).encode())[0] < 300
-    acknowledged, refusal = 0, None
+    acknowledged, refusal, said_at = 0, None, SAID_EVERY_ROWS
     for size in FILL_ROWS:
         while True:
             status, said = taken(changes(acknowledged, size))
@@ -242,8 +290,14 @@ def fill():
                 refusal = said
                 break
             acknowledged += size
-            if acknowledged > 200_000:
-                not_made("200,000 rows were taken and the share never refused one")
+            SEEN["rows"] = acknowledged
+            if acknowledged >= said_at:
+                print(f"FILL {held_now()}", flush=True)
+                said_at += SAID_EVERY_ROWS
+            if acknowledged >= MOST_ROWS:
+                time.sleep(12)  # past the next sweep, for what is held now
+                not_made(f"the share of #348 refused nothing by {MOST_ROWS} rows, about 710 MiB: a finding about "
+                         "#348's limit, not about the harness")
     found = re.search(r"about (\d+) bytes of the (\d+)", refusal)
     if not found:
         not_made(f"the refusal does not say what is held: {refusal[:300]}")
@@ -255,11 +309,13 @@ def fill():
     while time.time() < until and gauge("vellev_tenants_unsettled") != 0:
         time.sleep(2)
     time.sleep(10)
+    print(f"FILL settled: tenants unsettled {gauge('vellev_tenants_unsettled')}; {held_now()}", flush=True)
     changed = change_tail()
     time.sleep(5)
     rows, mib = waiting_now()
     if not running() or killed_for_memory():
         not_made("the filling node was killed")
+    print(f"FILL before the kill: {held_now()}", flush=True)
     sh("docker", "kill", "node")
     peak = sampler.stop()
     if not rows or not LEAST_WAITING_MIB <= mib < EARLY_FLUSH_MIB:
