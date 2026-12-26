@@ -670,9 +670,10 @@ grows.
 
 **For a run that has shipped nothing the window is a hard limit,** whatever
 its reason, `T8:` and `break:` among them. Commit rows older than the window
-are forgotten below the run's base, step 2 tells where the histories parted
-from those rows, and once they are gone it is refused for good. A run that
-has shipped keeps no older row up to the last one it shipped, and is then
+are forgotten below the run's base, and step 2 tells where the histories
+parted from those rows. Rows from the base up are kept, so where they parted
+at or above the base a match can still be found; where they parted below it,
+once the rows are gone step 2 is refused for good. A run that has shipped keeps no older row up to the last one it shipped, and is then
 started again only if what it shipped settles it (see "If the step is
 refused").
 
@@ -693,8 +694,13 @@ refused").
      it first (`--shipped-position N`) if you want it, as step 2 may record a
      break that refuses it for good. `no earlier position can be asked for`
      means there is nothing to take back. Either way, then go on.
-   - a refusal that passes, such as a `503`: ask again;
+   - a refusal that passes: ask again. A `503` passes, and so do two `409`s,
+     `is being backed up or restored from a backup already` and
+     `is being restored already, as another request asked`;
    - any other: tell the maintainers, with the refusal.
+
+   The restore window above keeps running while you ask again or wait for the
+   maintainers.
 2. **Straight after step 1,** run `vellev backup --node <url> --key <admin
    key> --tenant <tenant> shipping-restart`
    (`POST /v1/tenants/{tenant}/backups/shipping-restart`). It deletes and
@@ -706,8 +712,9 @@ refused").
 3. **Expect every client of the tenant to fetch everything again:** the step
    commits a restore, so collections' identities change.
 4. See `backups status` go back to `ok`. Until the link at `base` is
-   shipped, `--shipped-latest` is refused, naming `shared`, or saying that no
-   earlier position can be asked for.
+   shipped, `--shipped-latest` is refused as not covered yet; the end of the
+   refusal says which earlier position can be asked for, if any: `shared`, or
+   a lower one where an earlier break covers `shared`.
 
 From then on the positions between `shared` and `base` are refused as not
 covered, as is a moment between the two commits. `shared` and earlier, and

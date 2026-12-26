@@ -3161,6 +3161,63 @@ async fn a_batch_that_meets_a_break_part_way_records_what_it_shipped() {
     assert!(run.stalled.is_some());
 }
 
+/// A backup store that refuses to list under `breaks/`, as `not_listed`
+/// says, and answers every other request.
+#[derive(Debug)]
+struct BreaksRefused {
+    inner: Arc<dyn Blobs>,
+    not_listed: bool,
+}
+
+#[async_trait]
+impl Blobs for BreaksRefused {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn put_new(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<Created> {
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: futures::stream::BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.inner.put_parts(key, parts).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        if !prefix.ends_with("breaks/") {
+            return self.inner.list_from(prefix, after, limit).await;
+        }
+        Err(match self.not_listed {
+            true => StorageError::NotListed {
+                prefix: prefix.into(),
+                reason: "this store does not list from a key".into(),
+            },
+            false => StorageError::Blob {
+                key: prefix.into(),
+                source: "the listing failed".into(),
+            },
+        })
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
 /// The ask for a first break fails: the batch is an error with nothing
 /// linked, not a run of a timeline with no break (DW-1139).
 #[tokio::test]
@@ -3168,15 +3225,40 @@ async fn a_failed_ask_for_a_break_is_not_read_as_none() {
     let (cluster, _writer) = written().await;
     let base = begun(&cluster).await;
     let inner = a_backup();
-    let refusing: Arc<dyn Blobs> = Arc::new(ListRefused {
+    let refusing: Arc<dyn Blobs> = Arc::new(BreaksRefused {
         inner: inner.clone(),
-        asked: AtomicUsize::new(0),
-        nth: 1,
         not_listed: false,
     });
     let shipper = shipper_of(&cluster, &refusing);
     let now = cluster.committed().await.incarnation;
     assert!(shipper.ship_batch(now, 100).await.is_err());
+    let at = shipper.timeline(now).link(base.position);
+    assert!(inner.get(&at).await.is_err(), "no link made");
+    let run = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    assert_eq!(run.stalled, None);
+}
+
+/// A store that cannot list from a key, met at the ask for a first break:
+/// this node's verdict, so it stops, with the run not stalled and nothing
+/// linked (DW-1139).
+#[tokio::test]
+async fn a_store_that_cannot_say_whether_there_is_a_break_stops_this_node() {
+    let (cluster, _writer) = written().await;
+    let base = begun(&cluster).await;
+    let inner = a_backup();
+    let refusing: Arc<dyn Blobs> = Arc::new(BreaksRefused {
+        inner: inner.clone(),
+        not_listed: true,
+    });
+    let shipper = shipper_of(&cluster, &refusing);
+    let now = cluster.committed().await.incarnation;
+    match shipper.ship_batch(now, 100).await.unwrap() {
+        Batch::Stopped {
+            through: None,
+            why: Stall::NotListed { .. },
+        } => {}
+        other => panic!("{other:?}"),
+    }
     let at = shipper.timeline(now).link(base.position);
     assert!(inner.get(&at).await.is_err(), "no link made");
     let run = cluster.coordinator.shipping(&cluster.key).await.unwrap();
