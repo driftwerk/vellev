@@ -17,7 +17,7 @@ jobs:
         include:
           - {name: main, ref: 34b2d945}
           - {name: product, ref: 08d1d140197aceb03cbacd78b72c3dcee37a1277}
-          - {name: fixed, ref: 65ad7c0078424e1e609f32e0201871596ffa2699}
+          - {name: fixed, ref: 78cee8dfc0b506f1f5bbf7ce86943eecf6487679}
     steps:
       - uses: actions/checkout@v5
         with:
