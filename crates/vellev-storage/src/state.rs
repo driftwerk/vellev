@@ -1833,7 +1833,10 @@ impl LiveRows for HashMap<RowKey, Location> {
 /// committed files.
 #[derive(Debug, Clone, Default)]
 pub struct State {
-    /// What the load that last charged the segments took for those it read.
+    /// What the load that last charged the segments took for those it read,
+    /// and to index again those held already; where it read none, less what
+    /// went to [`Self::built_took`]. The memtable's share is worked out from
+    /// it.
     segments_took: isize,
     /// What the load that made this state took to build what it holds over
     /// every row, its row map among it: no one segment's, and made afresh by
@@ -2518,7 +2521,7 @@ impl State {
     }
 
     /// What building the state over its rows took, scaled by the rows live
-    /// now against those live when it was measured, so that deletes and
+    /// now against those live as the load charged it, so that deletes and
     /// dropped collections take their part of it with them; and never more
     /// than was measured, however many rows are written since. The state's
     /// whole charge can still rise above what the load took: where rows the

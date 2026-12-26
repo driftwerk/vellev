@@ -76,9 +76,10 @@ static NOTING: Noting = Noting;
 /// One rule at a time: the count is the whole process's.
 static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Run `rule` alone, on a runtime of its own that is torn down, with all its
-/// tasks still hold, before the next rule begins: freed later, that would come
-/// off what the next one measures.
+/// Run `rule` with no other rule running, on a runtime of its own. The runtime
+/// is torn down before the next rule begins, so that its tasks, and what they
+/// hold, are gone by then: freed while the next rule measures, that would come
+/// off what it measures.
 fn alone(rule: impl std::future::Future<Output = ()>) {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     BEGAN.store(HELD.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -100,11 +101,37 @@ const LEFT_OF_7_000_ROWS: isize = 8_000_000;
 
 /// What the process holds once it has settled: moved no further than
 /// `STILL` for `QUIET`, and, where `over_at_most` says what is left once a
-/// node is gone, back to no more than that beyond [`BEGAN`]. What a node
-/// held can be freed well after every holder of it is gone, and freed while
+/// node is gone, back to no more than that beyond [`BEGAN`]. Memory can be
+/// freed after a node's `shutdown` and `drop` have returned, and freed while
 /// an open is measured it comes off what the open took. Fails after a
 /// minute, so that what is never freed is not waited out.
 async fn settled(over_at_most: Option<isize>) -> isize {
+    settling(over_at_most).await.0
+}
+
+/// The most that may go while an open is settled, and the longest that may
+/// take.
+const FALL_AFTER_AN_OPEN: isize = 100_000;
+const SETTLING_AFTER_AN_OPEN: Duration = Duration::from_secs(5);
+
+/// As [`settled`], for the reading once an open has returned. Memory that goes
+/// while this waits is not in the reading, so it would not be missed from what
+/// the node counts: more than a little going, or a long wait, fails.
+async fn settled_after_an_open() -> isize {
+    let (held, fell, waited) = settling(None).await;
+    assert!(
+        fell <= FALL_AFTER_AN_OPEN,
+        "{fell} bytes went after the open returned, {held} bytes still held"
+    );
+    assert!(
+        waited <= SETTLING_AFTER_AN_OPEN,
+        "settling after the open took {waited:?}: {held} bytes held, {fell} fell"
+    );
+    held
+}
+
+/// [`settled`], with how much fell while it waited, and how long it waited.
+async fn settling(over_at_most: Option<isize>) -> (isize, isize, Duration) {
     const STILL: isize = 100_000;
     const QUIET: Duration = Duration::from_secs(2);
     let began = Instant::now();
@@ -123,7 +150,7 @@ async fn settled(over_at_most: Option<isize>) -> isize {
                 "settled after {:?}: {held} bytes held, {fell} fell while waited for",
                 began.elapsed()
             );
-            return held;
+            return (held, fell, began.elapsed());
         }
         assert!(
             began.elapsed() < Duration::from_secs(60),
@@ -227,7 +254,7 @@ async fn measured_open(
 ) -> (Arc<Tenant>, usize, usize) {
     let before = settled(over_at_most).await;
     let writer = node.tenant(tenant).await.unwrap();
-    let took = usize::try_from(settled(None).await - before).unwrap();
+    let took = usize::try_from(settled_after_an_open().await - before).unwrap();
     let counted = node.resident();
     (writer, counted, took)
 }
@@ -311,7 +338,7 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
             .await
             .unwrap();
         drop(tenant);
-        let took = usize::try_from(settled(None).await - before).unwrap();
+        let took = usize::try_from(settled_after_an_open().await - before).unwrap();
         opening.sweep_now().await;
         let counted = opening.census().holding.resident;
         assert!(
@@ -407,7 +434,7 @@ fn what_a_replay_took_is_counted() {
         let tenant = TenantId::new(TENANTS[0]).unwrap();
         let before = settled(None).await;
         drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
-        let took = usize::try_from(settled(None).await - before).unwrap();
+        let took = usize::try_from(settled_after_an_open().await - before).unwrap();
         let counted = reading.resident();
         assert!(
             counted.abs_diff(took) < 500_000,
@@ -1021,7 +1048,7 @@ fn a_load_not_yet_published_is_still_counted() {
         tokio::time::timeout(Duration::from_secs(30), reached)
             .await
             .expect("the load never ended");
-        let took = u64::try_from(settled(None).await - before).unwrap();
+        let took = u64::try_from(settled_after_an_open().await - before).unwrap();
         node.sweep_now().await;
         assert_eq!(node.resident(), 0, "not yet published");
         let over = node.over_budget();
@@ -1139,7 +1166,7 @@ fn a_copy_catching_up_keeps_the_share_of_what_it_holds() {
         let reading = node(&coordinator, &blobs, None);
         let before = settled(None).await;
         drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
-        let took = usize::try_from(settled(None).await - before).unwrap();
+        let took = usize::try_from(settled_after_an_open().await - before).unwrap();
         let opened = reading.resident();
         assert!(
             opened.abs_diff(took) < 500_000,

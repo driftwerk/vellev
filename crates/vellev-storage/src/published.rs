@@ -227,11 +227,10 @@ impl Published {
     /// memtable and which rows are live, never the segments: what it holds,
     /// its charge, which goes with the live rows, and what waits for a flush
     /// are worked out afresh, and the segments' counts and probes kept as
-    /// they were. So is the count of full
-    /// segments, which deaths can lower, and whether a merge is due, which
-    /// they can change: both are as of the last change of segments or
-    /// [`Self::republish`], as working them out at every commit would be too
-    /// dear.
+    /// they were. So is the count of full segments, which deaths can lower,
+    /// and whether a merge is due, which they can change: both are as of the
+    /// last change of segments or [`Self::republish`], as working them out at
+    /// every commit would be too dear.
     pub(crate) fn applying<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.locked_to_change();
         let changed = f(&mut state);
