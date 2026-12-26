@@ -1172,9 +1172,11 @@ impl Inner {
 
     /// Count one read as no longer asking for the copy of `tenant` that
     /// `following` is or was to be, and let go of an opening that failed
-    /// if it is still the one kept and no other read is asking for it:
-    /// one that is, opens the copy in its turn, and its copy must be the
-    /// one kept.
+    /// if it is still the one kept and no other read is asking for it.
+    /// One still asking is told the failure it waited on, or, having asked
+    /// after it, opens the copy in its turn, and that copy must be the one
+    /// kept. What is let go is remembered as a copy is: what a failed load
+    /// built may still be held, and a writer waits for that (DW-1214).
     fn asked(&self, tenant: &TenantId, following: &Following) {
         let mut open = self.opened();
         let still_asked = following.asking.fetch_sub(1, Ordering::Relaxed) > 1;
@@ -1183,7 +1185,7 @@ impl Inner {
             .get(tenant)
             .is_some_and(|held| Arc::ptr_eq(held, following) && held.get().is_none());
         if unopened && !still_asked {
-            open.followers.remove(tenant);
+            open.drop_copy(tenant);
         }
     }
 

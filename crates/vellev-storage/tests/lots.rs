@@ -498,6 +498,7 @@ async fn a_copy_loaded_in_parts_over_a_checkpoint_holds_what_a_whole_load_does()
     let writer = Arc::new(cluster.writer().await);
     writer.commit(vec![create("notes")]).await.unwrap();
     writer.commit(vec![upsert("notes", 60, 1)]).await.unwrap();
+    writer.commit(vec![upsert("notes", 61, 1)]).await.unwrap();
     paused.armed.store(true, Ordering::SeqCst);
     let flushing = tokio::spawn({
         let writer = writer.clone();
@@ -523,6 +524,9 @@ async fn a_copy_loaded_in_parts_over_a_checkpoint_holds_what_a_whole_load_does()
             .unwrap();
         writer.commit(vec![delete("notes", n + 10)]).await.unwrap();
     }
+    // And to the rows in the flushed segment.
+    writer.commit(vec![upsert("notes", 60, 101)]).await.unwrap();
+    writer.commit(vec![delete("notes", 61)]).await.unwrap();
     loaded_alike(&cluster).await;
 }
 

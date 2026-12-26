@@ -14,7 +14,7 @@ use vellev_core::{
     ObjectId, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{Freshness, Node, Settings};
+use vellev_node::{Freshness, Node, NodeError, Settings};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
 use vellev_storage::Mutation;
@@ -152,12 +152,17 @@ impl Shared {
     }
 
     fn node(&self, unflushed_bytes: Option<usize>) -> Node {
-        let settings = Settings {
+        self.node_with(unflushed_bytes, |_| {})
+    }
+
+    fn node_with(&self, unflushed_bytes: Option<usize>, told: impl FnOnce(&mut Settings)) -> Node {
+        let mut settings = Settings {
             warm: None,
             purge_after: Duration::ZERO,
             unflushed_bytes,
             ..Settings::new(NodeId::generate("node"))
         };
+        told(&mut settings);
         Node::new(
             self.coordinator.clone(),
             self.store.clone(),
@@ -305,4 +310,66 @@ async fn a_writer_waits_until_what_a_failed_load_held_is_freed() {
     );
     shared.store.sticks.store(false, Ordering::SeqCst);
     within("the open", writer).await.unwrap().unwrap();
+}
+
+/// A read of `acme` that has failed with the fetch of a later log still
+/// stuck, holding what its load had built.
+async fn failed_and_still_held(shared: &Shared, node: &Node) {
+    *shared.store.fails.lock().unwrap() = Some(How::Fetch);
+    shared.store.sticks.store(true, Ordering::SeqCst);
+    let read = reading(node);
+    until("the load did not come to the two logs", || {
+        shared.store.failing.load(Ordering::SeqCst) && shared.store.stuck.load(Ordering::SeqCst)
+    })
+    .await;
+    shared.store.let_fail.send_replace(true);
+    let error = within("the read", read).await.unwrap().unwrap_err();
+    assert!(error.contains("connection reset"), "{error}");
+}
+
+/// A writer that comes once the read has been told, when the failed opening
+/// is let go of, waits all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_that_comes_after_a_failed_load_waits_for_what_it_held() {
+    let shared = Shared::written().await;
+    let node = shared.node(Some(BOUND));
+    let _unstick = Unstick(shared.store.clone());
+    failed_and_still_held(&shared, &node).await;
+    let writer = tokio::spawn({
+        let node = node.clone();
+        async move { node.tenant(&tenant()).await.map(|_| ()) }
+    });
+    a_while().await;
+    assert!(
+        !writer.is_finished(),
+        "the writer replayed beside what the failed load holds"
+    );
+    shared.store.sticks.store(false, Ordering::SeqCst);
+    within("the open", writer).await.unwrap().unwrap();
+}
+
+/// Held past the writer's bound, it gives up and is told to try again, and
+/// gets in once what the load held is freed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_gives_up_on_what_a_failed_load_holds_past_its_bound() {
+    let shared = Shared::written().await;
+    let node = shared.node_with(Some(BOUND), |told| {
+        told.copy_let_go_within = Duration::from_millis(500);
+    });
+    let _unstick = Unstick(shared.store.clone());
+    failed_and_still_held(&shared, &node).await;
+    let refused = within("the open", node.tenant(&tenant())).await.err();
+    assert!(
+        matches!(
+            refused,
+            Some(NodeError::CopyHeld { wait, .. }) if wait == Duration::from_secs(5)
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(node.opens_given_up_for_a_copy(), 1);
+    shared.store.sticks.store(false, Ordering::SeqCst);
+    a_while().await;
+    within("the next open", node.tenant(&tenant()))
+        .await
+        .unwrap();
 }

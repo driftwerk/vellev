@@ -94,11 +94,18 @@ giving up can hold reads off for another 60 s. A read that waits twice, as
 a text search can, may be counted twice in
 `vellev_reads_waited_for_writer_total`.
 
+On a node with a bound on unflushed rows a read copy now loads in parts,
+keeping no log it has applied, so that a long backlog is not held twice as
+it loads. A backlog past what the first pass over it keeps, about a quarter
+of the bound, is read from the object store twice.
+
 Reads of a tenant that are waiting on the load of its read copy, when that
-load fails, now all get its error, where before the next in line loaded
-again. So one brief fault of the object store answers every one of them
-`503 unavailable`, with no `Retry-After`; the Rust client retries it. A
-read asking afterwards loads afresh.
+load fails in storage, now all get its error, where before the next in line
+loaded again. A fault of the object store, or of the coordinator as the load
+asks it, answers every one of them `503 unavailable` with no `Retry-After`,
+which the Rust client retries. A file that is missing or corrupt answers
+every one of them `500`, which it does not retry. A read asking afterwards
+loads afresh.
 
 A node that is killed while it builds those lots leaves what it stored, which
 is deleted only after a later commit. So that a node killed again and again

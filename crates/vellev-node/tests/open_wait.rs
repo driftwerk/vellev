@@ -1204,3 +1204,27 @@ async fn a_read_taking_its_reader_again_waits_no_second_time() {
     shared.store.held.send_replace(None);
     assert!(within("the open", writer).await.unwrap());
 }
+
+/// DW-1214. A copy's load that failed before it loaded anything holds nothing,
+/// and a writer that comes after it does not wait.
+#[tokio::test]
+async fn a_writer_does_not_wait_for_a_load_that_failed_before_loading() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    shared.store.held.send_replace(Some("acme"));
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move {
+            node.reader(&tenant("acme"), Freshness::Eventual)
+                .await
+                .is_ok()
+        }
+    });
+    held_at(&shared, 1).await;
+    *shared.store.fails.lock().unwrap() = Some(None);
+    shared.store.held.send_replace(None);
+    assert!(!within("the read", read).await.unwrap(), "it loaded");
+    assert!(within("the open", opening(&node, "acme")).await.unwrap());
+    assert_eq!(node.opens_given_up_for_a_copy(), 0);
+}

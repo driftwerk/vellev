@@ -1055,8 +1055,10 @@ impl Partition {
     }
 
     /// As [`Self::advance_reusing`] for the first load of an empty
-    /// partition, holding about a quarter of `part_bytes` of stored logs
-    /// ahead of the one applied, and no log once applied (DW-1214).
+    /// partition: the walk back keeps about `part_bytes` of the newest logs,
+    /// decoded; past that, about a quarter of `part_bytes` of stored logs is
+    /// held ahead of the one applied. No log is kept once applied
+    /// (DW-1214).
     async fn load_in_parts(
         self: &Arc<Self>,
         committed: &Committed,
@@ -2126,9 +2128,10 @@ impl Follower {
             .map(Self)
     }
 
-    /// A copy's first load (DW-1214). With `part_bytes`, no log is kept once
-    /// applied, and none read further ahead than a quarter of that, so that
-    /// a long backlog is not in memory twice over; with none, as
+    /// A copy's first load (DW-1214). With `part_bytes`, the walk back keeps
+    /// about that of the newest logs, decoded, those past it are read no
+    /// further ahead than a quarter of it, and no log is kept once applied,
+    /// so that a long backlog is not in memory twice over; with none, as
     /// [`Self::open_through`]. `gone` is kept from before anything is read
     /// (see [`Partition::closing_once_freed`]), so that what a load that
     /// fails part way holds is waited for too.

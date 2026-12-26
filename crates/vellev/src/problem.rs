@@ -369,6 +369,35 @@ mod tests {
         );
     }
 
+    /// DW-1214. A read told of the load it waited on is answered as the one
+    /// that loaded: by what failed, with no time to wait.
+    #[test]
+    fn a_failed_load_is_answered_as_the_storage_error_it_is() {
+        let answered = |error| {
+            let ApiError {
+                status,
+                problem,
+                retry_after,
+            } = NodeError::LoadFailed(Arc::new(error)).into();
+            (status, problem.code, retry_after)
+        };
+        let unfetched = StorageError::Blob {
+            key: "acme/0/log/1".into(),
+            source: "connection reset".into(),
+        };
+        assert_eq!(
+            answered(unfetched),
+            (StatusCode::SERVICE_UNAVAILABLE, Code::Unavailable, None)
+        );
+        let gone = StorageError::Missing {
+            key: "acme/0/log/1".into(),
+        };
+        assert_eq!(
+            answered(gone),
+            (StatusCode::INTERNAL_SERVER_ERROR, Code::Internal, None)
+        );
+    }
+
     /// What a node at capacity says of a write (DW-1052): that it may be
     /// sent again, and when.
     #[test]
