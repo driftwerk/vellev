@@ -540,8 +540,8 @@ async fn nodes_pruning_from_stale_listings_leave_the_greatest_mark() {
     }
 }
 
-/// Listings of a directory while another node deletes from it: none fails,
-/// and none misses the greatest mark.
+/// Listings of a directory while other nodes delete from it: none fails or
+/// comes back empty, and each names a recent mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_lists_a_directory_while_another_prunes_it() {
     let directory = tempfile::tempdir().unwrap();
@@ -561,26 +561,30 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
     let c = node();
     let cluster = coordinator.cluster().await.unwrap();
     let under = format!("_database-mark/{cluster}/");
-    for probe in 0..100 {
-        // No listing comes back without the recent marks. It need not name
-        // the very greatest: puts may be under way, and a walk that stalls
-        // sees the newest of what it began with pruned.
-        let (before, _) = coordinator.mark().await.unwrap().unwrap();
+    let marked_to = || async { coordinator.mark().await.unwrap().unwrap().0 };
+    // Not before marks are being pruned, and well past what is allowed for
+    // below, so that no listing passes by naming nothing.
+    while marked_to().await < 20 && !first.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let mut listings = 0;
+    while !first.is_finished() || !second.is_finished() {
+        let before = marked_to().await;
         let listed = store.list_within(&under, Duration::from_secs(5)).await;
         let greatest = listed
-            .unwrap()
+            .expect("a listing")
             .iter()
             .filter_map(|file| file.key.rsplit('/').next()?.parse::<u64>().ok())
             .max()
-            .unwrap_or(0);
-        assert!(
-            greatest >= before.saturating_sub(50),
-            "{greatest} listed, {before} before"
-        );
-        let probe = format!("probe-{probe}");
+            .expect("a mark listed");
+        // Less the two puts that may be under way, and those kept.
+        assert!(greatest >= before - 8, "{greatest} listed, {before} before");
+        let probe = format!("probe-{listings}");
         c.create_tenant(&id(&probe)).await.unwrap();
         c.tenant(&id(&probe)).await.unwrap();
+        listings += 1;
     }
+    assert!(listings > 10, "only {listings} listings while pruning");
     first.await.unwrap();
     second.await.unwrap();
     let (mark, _) = coordinator.mark().await.unwrap().unwrap();
