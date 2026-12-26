@@ -978,7 +978,11 @@ async fn forwarded(
         match node.tenant(&tenant).await {
             Err(NodeError::Elsewhere { holder, .. }) => holder,
             // Waited for long enough: not waited for again by the handler.
-            Err(error @ NodeError::Opening { .. }) => return Err(error.into()),
+            // A second wait for a held copy would outlast a client's try
+            // (DW-1214).
+            Err(error @ (NodeError::Opening { .. } | NodeError::CopyHeld { .. })) => {
+                return Err(error.into())
+            }
             _ => return Ok(next.run(request).await),
         }
     };
