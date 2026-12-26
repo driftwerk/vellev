@@ -5385,6 +5385,53 @@ mod tests {
             ))
         );
     }
+
+    /// Have `refuse` make the node refuse writers once a retried open has
+    /// one on an entry it no longer lists, and list it: the refusal, the
+    /// writer not listed, its hold lost and its lease given up (DW-1058).
+    async fn a_retried_writer_refused(refuse: impl FnOnce(&mut Open, &TenantId)) -> NodeError {
+        let store = object_store::memory::InMemory::new();
+        let coordinator = Arc::new(vellev_storage::coordinator::MemoryCoordinator::default());
+        let node = Node::new(
+            coordinator.clone(),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let id = TenantId::new("acme").unwrap();
+        node.create_tenant(&id).await.unwrap();
+        let writer = node.0.opening(&id, false).await.unwrap();
+        let opening = Opening::default();
+        opening.unlisted.store(true, Ordering::Relaxed);
+        assert!(coordinator.holder(&key(&id)).await.unwrap().is_some());
+        refuse(&mut node.0.opened(), &id);
+
+        let listed = node.0.list_writer(&id, &opening, writer.clone()).await;
+
+        let refused = listed.err().expect("the writer was not refused");
+        assert!(!node.0.opened().tenants.contains_key(&id), "listed");
+        assert!(!writer.held(), "the hold was kept");
+        assert_eq!(coordinator.holder(&key(&id)).await.unwrap(), None);
+        refused
+    }
+
+    #[tokio::test]
+    async fn a_retried_writer_of_a_stopping_node_gives_its_lease_up() {
+        let refused = a_retried_writer_refused(|open, _| open.stopped = true).await;
+        assert!(matches!(refused, NodeError::Stopped), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn a_retried_writer_of_a_tenant_being_put_back_gives_its_lease_up() {
+        let refused = a_retried_writer_refused(|open, id| {
+            open.lost.insert(id.clone());
+        })
+        .await;
+        assert!(matches!(refused, NodeError::Restoring(_)), "{refused:?}");
+    }
 }
 
 #[cfg(test)]
