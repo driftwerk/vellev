@@ -178,6 +178,8 @@ struct Held {
     pub(crate) walks: usize,
     /// The tenants last asked to flush early.
     asked: Vec<Weak<TenantWork>>,
+    /// Those a refused write waits on that there was no room to ask for.
+    wanting: std::collections::VecDeque<Weak<TenantWork>>,
     /// The room counted for opens.
     reserved: Vec<Weak<Reserve>>,
 }
@@ -444,10 +446,12 @@ impl Unflushed {
     /// Ask for early flushes if more than half of what can be freed of the
     /// bound is held, or the memory is at the line for writes.
     pub(crate) fn relieve(&self) {
+        let mut held = self.held.lock().expect("unflushed lock");
+        // Before any pressed for to make room: a write waits on each.
+        self.ask_waiting(&mut held);
         if self.limit.is_none() && self.line.is_none() {
             return;
         }
-        let mut held = self.held.lock().expect("unflushed lock");
         self.press_afresh(&mut held);
     }
 
@@ -664,11 +668,40 @@ impl Unflushed {
                 })
             });
             if held.asked.len() >= AT_ONCE {
+                let work = Arc::downgrade(work);
+                if !held.wanting.iter().any(|waits| waits.ptr_eq(&work)) {
+                    held.wanting.push_back(work);
+                }
                 return;
             }
             held.asked.push(Arc::downgrade(work));
         }
         work.press();
+    }
+
+    /// Ask for the flushes of those [`Self::ask_flush`] had to leave waiting,
+    /// the longest waiting first, as far as there is room among those asked.
+    fn ask_waiting(&self, held: &mut Held) {
+        if held.wanting.is_empty() {
+            return;
+        }
+        held.asked.retain(|asked| {
+            asked.upgrade().is_some_and(|tenant| {
+                tenant.pressed.load(Ordering::SeqCst) && !tenant.failing() && tenant.held()
+            })
+        });
+        while held.asked.len() < AT_ONCE {
+            let Some(waits) = held.wanting.pop_front() else {
+                return;
+            };
+            let Some(tenant) = waits.upgrade().filter(|tenant| tenant.held()) else {
+                continue;
+            };
+            tenant.press();
+            if !tenant.failing() {
+                held.asked.push(waits);
+            }
+        }
     }
 
     /// The most bytes of unflushed rows held, and so the most of one write.
@@ -697,6 +730,11 @@ impl Unflushed {
         let Some(Share { capacity, corrects }) = share else {
             return Ok(());
         };
+        // One that adds nothing, rows sent again as they are among them,
+        // takes its tenant no further, however far past it is.
+        if bytes == 0 {
+            return Ok(());
+        }
         // Published before a commit gives back the room it held.
         let figures = work.writer.partition().figures();
         let in_flight = work.coming.load(Ordering::SeqCst)

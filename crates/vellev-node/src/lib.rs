@@ -1009,6 +1009,8 @@ struct TenantWork {
     backoff: Mutex<(u32, Option<Instant>)>,
     /// When a write refused for dead rows last woke the maintenance round.
     woken: Mutex<Option<Instant>>,
+    /// How many times one has. For tests.
+    wakes: AtomicU64,
     /// The node's counts of flushes failed and writes refused for them.
     flushing: Arc<FlushCounts>,
     /// Whether a flush or merge is due or under way: see [`Node::unsettled`].
@@ -1485,6 +1487,13 @@ impl Tenant {
         self.work.settling.rows_passes.load(Ordering::SeqCst)
     }
 
+    /// How many times writes refused for dead rows have woken the round that
+    /// merges them away. For tests.
+    #[doc(hidden)]
+    pub fn rounds_woken_for_dead(&self) -> u64 {
+        self.work.wakes.load(Ordering::Relaxed)
+    }
+
     /// The tenant's writer. For tests.
     #[doc(hidden)]
     pub fn writer(&self) -> &Arc<Writer> {
@@ -1596,10 +1605,17 @@ impl Tenant {
             Refusal::Unflushed => {
                 self.unflushed.ask_flush(&self.work);
                 self.unflushed.own_writes.fetch_add(1, Ordering::Relaxed);
+                // What is left of the wait for a flush that failed, as a
+                // backlog is told.
+                let next = self.work.backoff.lock().expect("backoff lock").1;
+                let left = next.map_or(Duration::ZERO, |next| {
+                    next.saturating_duration_since(Instant::now())
+                });
                 return NodeError::OwnWrites {
                     tenant: self.work.id.clone(),
-                    // As long as a flush that failed is first put off.
-                    wait: self.work.flush_backoff.max(Duration::from_secs(1)),
+                    wait: left
+                        .max(self.work.flush_backoff)
+                        .max(Duration::from_secs(1)),
                 };
             }
             Refusal::Refused(refused) => {
@@ -1618,6 +1634,8 @@ impl Tenant {
         // only beside others under way, which may yet come to nothing, or be
         // this very write.
         if alone && self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
+            // What the tenant holds, this write and those under way left out.
+            let held = self.work.writer.partition().figures().resident;
             if !answered() {
                 self.unflushed.never_fits(&self.work, held, capacity);
             }
@@ -1629,14 +1647,15 @@ impl Tenant {
                          the room, and no merge it may build can give them back",
             };
         }
-        let started = self.work.writer.reclaim_dead();
+        self.work.writer.reclaim_dead();
         self.unflushed.ask_flush(&self.work);
         // A round for the first refusal, and then only so often: many writes
         // refused are not to run rounds back to back.
         {
             let mut woken = self.work.woken.lock().expect("woken lock");
-            if started || woken.is_none_or(|at| at.elapsed() >= WOKEN_EVERY) {
+            if woken.is_none_or(|at| at.elapsed() >= WOKEN_EVERY) {
                 *woken = Some(Instant::now());
+                self.work.wakes.fetch_add(1, Ordering::Relaxed);
                 self.work.round_due.notify_one();
             }
         }
@@ -5129,6 +5148,7 @@ impl Inner {
             cleaned_at: Mutex::new(Instant::now()),
             backoff: Mutex::new((0, None)),
             woken: Mutex::default(),
+            wakes: AtomicU64::new(0),
             said_unclustered: AtomicBool::new(false),
             spared: Mutex::new(None),
             round_due: flushed.clone(),

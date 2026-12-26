@@ -87,6 +87,8 @@ pub(crate) struct Published {
     /// [`crate::Writer::reclaim_dead`]): a merge is then planned, and told
     /// due, by [`State::merge_reclaiming`].
     reclaiming: std::sync::atomic::AtomicBool,
+    /// Held while what the state comes to is worked out and stored.
+    publishing: Mutex<()>,
     /// What a checkpoint took out of the state still holds, until it is
     /// freed: see [`Self::freeing`].
     freeing: Arc<AtomicUsize>,
@@ -193,6 +195,10 @@ impl Published {
 
     /// Publish what `state` comes to.
     fn publish(&self, state: &State) {
+        // One at a time, from the look at the flag to the store: under the
+        // read lock two may publish at once, and the one that looked before
+        // the flag changed must not store last.
+        let _one = self.publishing.lock().expect("publishing lock");
         let mut figures = state.figures();
         if let Some((merging, spilled)) = &*self.merging.lock().expect("merging lock") {
             figures.full_unclustered = state.full_unclustered(merging);
@@ -212,12 +218,10 @@ impl Published {
 
     /// Reclaim dead rows, and publish afresh where that changes which merges
     /// are due.
-    pub(crate) fn start_reclaiming(&self) -> bool {
-        let started = !self.reclaiming.swap(true, Ordering::SeqCst);
-        if started {
+    pub(crate) fn start_reclaiming(&self) {
+        if !self.reclaiming.swap(true, Ordering::SeqCst) {
             self.republish();
         }
-        started
     }
 
     /// Stop reclaiming, and publish what `state`, whose lock the caller holds,

@@ -2718,11 +2718,18 @@ impl State {
         draft.batch(mutations).ok()?;
         let (ops, _) = draft.finish();
         let mut bytes = 0;
-        for op in &ops {
-            let Op::Upsert { collection, object } = op else {
-                continue;
+        // A row changed more than once counts once, by its last change.
+        let mut seen = std::collections::HashSet::new();
+        for op in ops.iter().rev() {
+            let (collection, id, object) = match op {
+                Op::Upsert { collection, object } => (*collection, object.id, Some(object)),
+                Op::Delete { collection, id } => (*collection, *id, None),
+                _ => continue,
             };
-            let live = self.row(*collection, object.id)?;
+            if !seen.insert((collection, id)) || object.is_none() {
+                continue;
+            }
+            let live = self.row(collection, id)?;
             // A segment holds its rows' vectors apart from them.
             let apart = match live.object.vector {
                 Some(_) => 0,

@@ -1385,6 +1385,12 @@ impl Drop for Awaited<'_> {
 
 #[async_trait::async_trait]
 impl Blobs for Within {
+    fn keeps_local(&self) -> bool {
+        self.inner.keeps_local()
+    }
+    async fn local(&self, key: &str) -> vellev_storage::Result<Option<vellev_storage::Local>> {
+        self.inner.local(key).await
+    }
     fn spilled_up_in_parts_of(&self) -> Option<usize> {
         self.inner.spilled_up_in_parts_of()
     }
@@ -1509,6 +1515,12 @@ struct Deleting {
 
 #[async_trait::async_trait]
 impl Blobs for Deleting {
+    fn keeps_local(&self) -> bool {
+        self.inner.keeps_local()
+    }
+    async fn local(&self, key: &str) -> vellev_storage::Result<Option<vellev_storage::Local>> {
+        self.inner.local(key).await
+    }
     fn spilled_up_in_parts_of(&self) -> Option<usize> {
         self.inner.spilled_up_in_parts_of()
     }

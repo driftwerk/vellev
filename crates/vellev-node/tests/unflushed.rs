@@ -1165,8 +1165,130 @@ async fn flushes_asked_for_refused_writes_are_no_more_than_two_at_once() {
     assert_eq!(store.held.load(Ordering::SeqCst), 2);
 
     store.holding.store(false, Ordering::SeqCst);
+    // The third is remembered, and asked for as one of the two ends.
+    until("the third was never flushed", || {
+        refused[2].0.read(State::unflushed) == 0
+    })
+    .await;
     for (tenant, batch) in refused {
         assert!(in_the_end(&tenant, batch).await, "not taken once flushed");
+    }
+}
+
+/// However far past its share a tenant is, a write that adds nothing is
+/// taken. One that makes a row smaller adds that row, and is not.
+#[tokio::test]
+async fn a_tenant_far_past_its_share_is_taken_only_a_write_that_adds_nothing() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |capacity| {
+        let settings = Settings {
+            warm: None,
+            tenant_capacity: capacity,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let embedders = Arc::new(Embedders::new(EmbedSettings::default()));
+        Node::new(coordinator.clone(), store.clone(), embedders, settings)
+    };
+    let first = node(None);
+    written(&tenant(&first, "acme").await, 0..200).await;
+    first.shutdown().await;
+    // As on an upgrade: the same rows, on a node that lets a tenant less.
+    let second = node(Some(100 * 1024));
+    let id = TenantId::new("acme").unwrap();
+    let acme = second.tenant(&id).await.unwrap();
+
+    written(&acme, 0..5).await;
+
+    let mut smaller = note(0);
+    if let Mutation::Upsert { properties, .. } = &mut smaller {
+        properties.insert("title".into(), "".into());
+    }
+    let refused = acme.write(vec![smaller]).await;
+    assert!(
+        matches!(refused, Err(NodeError::OverCapacity { .. })),
+        "{refused:?}"
+    );
+}
+
+/// A row named twice in one write counts once towards what is corrected, by
+/// its last change: its two changes are not the correction of two rows.
+#[tokio::test]
+async fn a_row_changed_twice_in_one_write_counts_once_as_corrected() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    let rows = filled(&full).await;
+    brimmed(&full, rows, note).await;
+    let titled = |title: &str| {
+        let mut row = note(0);
+        if let Mutation::Upsert { properties, .. } = &mut row {
+            properties.insert("title".into(), title.into());
+        }
+        row
+    };
+
+    let refused = full.write(vec![titled("b note"), titled("c note")]).await;
+
+    assert!(
+        matches!(refused, Err(NodeError::OverCapacity { .. })),
+        "{refused:?}"
+    );
+}
+
+/// A write told to try again while flushes fail is told what is left of the
+/// wait before the next one, which grows as they go on failing.
+#[tokio::test]
+async fn a_write_waiting_on_a_failing_flush_is_told_what_is_left_of_the_backoff() {
+    let store = Store::on_disk();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+        settings.flush_backoff = Duration::from_secs(1);
+    });
+    let acme = tenant(&node, "acme").await;
+    store.fail(&["acme"]);
+    let (batch, _) = until_refused(&acme).await;
+    until("no second flush was tried", || node.flushing().failed >= 2).await;
+
+    match acme.write(batch).await {
+        Err(NodeError::OwnWrites { wait, .. }) => {
+            assert!(wait > Duration::from_secs(1), "{wait:?}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Writes refused for dead rows wake the round that merges them away once,
+/// and then only so often, also where reclaiming has stopped and begun again
+/// in between.
+#[tokio::test]
+async fn refusals_for_dead_rows_wake_the_merging_round_only_so_often() {
+    let node = node_of_capacity(200 * 1024);
+    let acme = tenant(&node, "acme").await;
+    let rows = filled(&acme).await;
+    let gone = |rows: std::ops::Range<u128>| {
+        rows.map(|n| Mutation::Delete {
+            collection: CollectionName::new("notes").unwrap(),
+            id: ObjectId(uuid::Uuid::from_u128(n)),
+            only_if_version: None,
+        })
+        .collect::<Vec<_>>()
+    };
+
+    for (deleted, added) in [(0..rows / 2, 40), (rows / 2..rows, 80)] {
+        acme.flush().await.unwrap();
+        // The round that follows the flush, before the rows die.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        acme.write(gone(deleted)).await.unwrap();
+        let from = 10_000 * added;
+        let batch: Vec<Mutation> = (from..from + added).map(note).collect();
+        let refused = acme.write(batch.clone()).await;
+        assert!(
+            matches!(refused, Err(NodeError::Full { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(acme.rounds_woken_for_dead(), 1);
+        assert!(in_the_end(&acme, batch).await);
+        until("never settled", || node.unsettled() == 0).await;
     }
 }
 
@@ -1277,6 +1399,8 @@ async fn dead_rows_that_can_never_be_merged_away_refuse_for_good() {
     };
 
     assert!(held > capacity, "refused for the live rows alone: {held}");
+    let resident = tenant.partition().figures().resident;
+    assert_eq!(held, resident, "the write refused is counted in it");
     assert_eq!(node.flushing().never_fit, 1);
 }
 

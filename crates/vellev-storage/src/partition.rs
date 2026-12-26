@@ -476,8 +476,12 @@ impl Lean {
     }
 
     /// Whether a walk that stops is not to fetch a file of `size` bytes.
-    fn passes_over(&self, size: Option<u64>) -> bool {
-        let over = self.stops && size.is_some_and(|size| size > self.limit as u64);
+    /// A checkpoint's manifest is never passed over, nor counted: it says
+    /// where the replay begins and is no part of it, however large.
+    fn passes_over(&self, key: &str, size: Option<u64>) -> bool {
+        let over = self.stops
+            && !crate::blobs::named_as_checkpoint(key)
+            && size.is_some_and(|size| size > self.limit as u64);
         if over {
             self.passed_over.store(true, Ordering::Relaxed);
         }
@@ -485,7 +489,9 @@ impl Lean {
     }
 
     fn read(&self, key: &str, bytes: usize) {
-        self.spent.fetch_add(bytes, Ordering::Relaxed);
+        if !crate::blobs::named_as_checkpoint(key) {
+            self.spent.fetch_add(bytes, Ordering::Relaxed);
+        }
         let mut sizes = self.sizes.lock().expect("sizes lock");
         sizes.insert(key.to_string(), bytes);
     }
@@ -645,7 +651,7 @@ impl Ahead {
             .map(|(key, size)| async move {
                 // Not fetched by a walk that stops: that walk then asks for
                 // it alone, sees it is too large and ends.
-                if lean.as_ref().is_some_and(|lean| lean.passes_over(size)) {
+                if lean.as_ref().is_some_and(|lean| lean.passes_over(&key, size)) {
                     return None;
                 }
                 // Held until the bytes fetched are let go. One whose size
@@ -1548,7 +1554,7 @@ impl Partition {
                 Some(head) => head?,
                 None => {
                     if let Some(lean) = lean.as_ref().filter(|lean| lean.stops) {
-                        if lean.over() || lean.passes_over(self.size_of(&key).await) {
+                        if lean.over() || lean.passes_over(&key, self.size_of(&key).await) {
                             return Ok(None);
                         }
                     }
@@ -5068,9 +5074,9 @@ impl Writer {
     /// Have merges rewrite a segment with even a small share of its rows or
     /// bytes dead, until none is left to merge: for a tenant whose dead rows take
     /// memory it is short of. Each rewrite needs room for its build, as any
-    /// merge does. Says whether that was not already so.
-    pub fn reclaim_dead(&self) -> bool {
-        self.partition.state.start_reclaiming()
+    /// merge does.
+    pub fn reclaim_dead(&self) {
+        self.partition.state.start_reclaiming();
     }
 
     /// Whether dead rows are held that no merge will give back: a rewrite of
@@ -5543,7 +5549,7 @@ impl Writer {
                 tracing::warn!(
                     partition = %self.lease.key,
                     segment = %key,
-                    "a segment half dead is not rewritten: its rewrite is reckoned over the cap"
+                    "a segment with dead rows is not rewritten: its rewrite is reckoned over the cap"
                 );
             }
         }
