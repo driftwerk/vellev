@@ -1191,7 +1191,8 @@ async fn a_tenant_far_past_its_share_is_taken_only_a_write_that_adds_nothing() {
         Node::new(coordinator.clone(), store.clone(), embedders, settings)
     };
     let first = node(None);
-    written(&tenant(&first, "acme").await, 0..200).await;
+    let acme = tenant(&first, "acme").await;
+    written(&acme, 0..200).await;
     first.shutdown().await;
     // As on an upgrade: the same rows, on a node that lets a tenant less.
     let second = node(Some(100 * 1024));

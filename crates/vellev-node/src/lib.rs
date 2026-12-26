@@ -1601,7 +1601,7 @@ impl Tenant {
                 .request
                 .is_some_and(|request| self.read(|state| state.answered(request)))
         };
-        let (held, alone) = match refusal {
+        let alone = match refusal {
             Refusal::Unflushed => {
                 self.unflushed.ask_flush(&self.work);
                 self.unflushed.own_writes.fetch_add(1, Ordering::Relaxed);
@@ -1624,7 +1624,7 @@ impl Tenant {
                 }
                 return refused;
             }
-            Refusal::Dead { held, alone } => (held, alone),
+            Refusal::Dead { alone } => alone,
             Refusal::LookUp => unreachable!("asked again with what was looked up"),
         };
         let capacity = self.capacity.unwrap_or(usize::MAX);

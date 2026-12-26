@@ -265,11 +265,10 @@ pub(crate) enum Refusal {
     /// Only the vectors of its tenant's rows not yet flushed keep it out: they
     /// are to be flushed, and the write tried again.
     Unflushed,
-    /// Dead rows take the tenant, at `held` bytes with this write and those
-    /// under way, too far past its share. `alone` where this write does by
-    /// itself: only then may it be refused for good.
+    /// Dead rows take the tenant, with this write and those under way, too
+    /// far past its share. `alone` where this write does by itself: only
+    /// then may it be refused for good.
     Dead {
-        held: usize,
         alone: bool,
     },
 }
@@ -785,7 +784,6 @@ impl Unflushed {
         let most = capacity.saturating_add(capacity / FOR_THE_DEAD);
         if figures.resident > figures.resident_live && actual > most {
             return Err(Refusal::Dead {
-                held: actual,
                 alone: by_itself > most,
             });
         }
