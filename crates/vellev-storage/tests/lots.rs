@@ -423,7 +423,7 @@ async fn a_replay_in_lots_builds_reads_and_commits_exactly_as_before() {
     for n in 1..=LOGS {
         let n = n as u8;
         writer
-            .commit(vec![upsert("notes", n.into(), i64::from(n))])
+            .commit(vec![upsert("notes", n, i64::from(n))])
             .await
             .unwrap();
     }
