@@ -146,6 +146,7 @@ pub fn hybrid_matched(points: &[crate::run::HybridPoint]) -> Option<crate::run::
 pub fn summary(
     matches: &[Match],
     hybrids: &[(&str, Option<crate::run::HybridPoint>)],
+    keywords: &[(&str, &[crate::run::KeywordPoint])],
     floors: &[(&str, crate::run::Floor)],
     gate: &Gate,
     rows: u64,
@@ -191,6 +192,22 @@ pub fn summary(
                 p.p99_ms.max
             )),
             None => out.push_str(&format!("| {engine} | not reached | | | |\n")),
+        }
+    }
+    out.push_str(
+        "\n## Keyword-only latency (limit 10)\n\nThe words of each measured question with no vector, one at a time. Each engine tokenizes and ranks its own way, so their results are not compared.\n\n| Engine | Case | Results per query | p50 ms | p99 ms |\n|---|---|---|---|---|\n",
+    );
+    for (engine, points) in keywords {
+        for p in *points {
+            out.push_str(&format!(
+                "| {engine} | {} | {:.1} | {:.2} | {:.2} ({:.2}–{:.2}) |\n",
+                p.case.name(),
+                p.results_per_query,
+                p.p50_ms.median,
+                p.p99_ms.median,
+                p.p99_ms.min,
+                p.p99_ms.max
+            ));
         }
     }
     out.push_str(
@@ -329,6 +346,36 @@ mod tests {
         let measured = vec![at(Case::Broad, Knob::VellevDefault, 10_000, 1_000, 1.0)];
         let gate = gate(&measured, &[Case::Broad], vec![check]);
         assert!(!gate.passed);
+    }
+
+    #[test]
+    fn keyword_latency_has_a_row_for_each_engine_and_case() {
+        let r = |v| Repeated {
+            median: v,
+            min: v,
+            max: v,
+        };
+        let points = [crate::run::KeywordPoint {
+            case: Case::Mid,
+            results_per_query: 7.5,
+            p50_ms: r(1.0),
+            p99_ms: r(2.0),
+            refused: 0,
+        }];
+        let gate = gate(&[], &[], vec![]);
+        let out = summary(
+            &[],
+            &[],
+            &[("vellev", &points), ("weaviate", &points)],
+            &[],
+            &gate,
+            10,
+            "",
+        );
+        for engine in ["vellev", "weaviate"] {
+            let row = format!("| {engine} | mid | 7.5 | 1.00 | 2.00 (2.00–2.00) |");
+            assert!(out.contains(&row), "{out}");
+        }
     }
 
     #[test]

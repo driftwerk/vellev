@@ -83,6 +83,9 @@ pub trait Engine: Send + Sync {
         limit: usize,
         knob: Knob,
     ) -> Result<Vec<u64>>;
+    /// The best `limit` rows for the words of `text` alone that pass
+    /// `filter`, with their keyword scores.
+    async fn keyword(&self, text: &str, filter: Filter, limit: usize) -> Result<Vec<(u64, f32)>>;
     /// A search of the empty collection, as the measured searches are
     /// asked but with nothing to score.
     async fn floor(&self, vector: &[f32]) -> Result<()>;
@@ -93,6 +96,14 @@ pub trait Engine: Send + Sync {
     async fn layout(&self) -> Result<Value> {
         Ok(Value::Null)
     }
+}
+
+/// The ids of the objects a GraphQL search found.
+fn ids(found: &[Value]) -> Result<Vec<u64>> {
+    found
+        .iter()
+        .map(|object| id_of(object["_additional"]["id"].as_str().unwrap_or_default()))
+        .collect()
 }
 
 /// At most `n` bytes of `text`, cut at a character.
@@ -395,37 +406,6 @@ impl Vellev {
             .collect()
     }
 
-    /// The best `limit` rows for the words of `text` that pass `filter`,
-    /// with their keyword scores: a hybrid search's keyword leg.
-    pub async fn keyword(
-        &self,
-        text: &str,
-        filter: Filter,
-        limit: usize,
-    ) -> Result<Vec<(u64, f32)>> {
-        let body = json!({ "text": text, "limit": limit, "filter": Vellev::filter(filter) });
-        let path = format!(
-            "/v1/tenants/{}/collections/{COLLECTION}/keyword",
-            self.tenant
-        );
-        let answer = self.call(reqwest::Method::POST, &path, Some(&body)).await?;
-        answer["results"]
-            .as_array()
-            .ok_or_else(|| eyre!("no results: {answer}"))?
-            .iter()
-            .map(|result| {
-                let score = result["keyword"]
-                    .as_f64()
-                    .or(result["score"].as_f64())
-                    .ok_or_else(|| eyre!("a keyword result with no score: {result}"))?;
-                Ok((
-                    id_of(result["id"].as_str().unwrap_or_default())?,
-                    score as f32,
-                ))
-            })
-            .collect()
-    }
-
     /// The node's metrics, as Prometheus text.
     pub async fn metrics(&self) -> Result<String> {
         let response = self
@@ -635,6 +615,30 @@ impl Engine for Vellev {
             .collect()
     }
 
+    async fn keyword(&self, text: &str, filter: Filter, limit: usize) -> Result<Vec<(u64, f32)>> {
+        let body = json!({ "text": text, "limit": limit, "filter": Vellev::filter(filter) });
+        let path = format!(
+            "/v1/tenants/{}/collections/{COLLECTION}/keyword",
+            self.tenant
+        );
+        let answer = self.call(reqwest::Method::POST, &path, Some(&body)).await?;
+        answer["results"]
+            .as_array()
+            .ok_or_else(|| eyre!("no results: {answer}"))?
+            .iter()
+            .map(|result| {
+                let score = result["keyword"]
+                    .as_f64()
+                    .or(result["score"].as_f64())
+                    .ok_or_else(|| eyre!("a keyword result with no score: {result}"))?;
+                Ok((
+                    id_of(result["id"].as_str().unwrap_or_default())?,
+                    score as f32,
+                ))
+            })
+            .collect()
+    }
+
     async fn floor(&self, vector: &[f32]) -> Result<()> {
         let broad = Filter::of(crate::fixture::Case::Broad, 0);
         let found = self
@@ -761,6 +765,25 @@ impl Weaviate {
         Ok(())
     }
 
+    /// The objects of `name` that the GraphQL `query` found.
+    async fn get(&self, name: &str, query: &str) -> Result<Vec<Value>> {
+        let mut answer = self
+            .call(
+                reqwest::Method::POST,
+                "/v1/graphql",
+                Some(&json!({ "query": query })),
+            )
+            .await?;
+        graphql_answered(&answer)?;
+        match answer
+            .pointer_mut(&format!("/data/Get/{name}"))
+            .map(Value::take)
+        {
+            Some(Value::Array(found)) => Ok(found),
+            _ => bail!("no results: {answer}"),
+        }
+    }
+
     async fn nearest_in(
         &self,
         name: &str,
@@ -774,20 +797,7 @@ impl Weaviate {
             vector.join(","),
             Weaviate::filter(filter),
         );
-        let answer = self
-            .call(
-                reqwest::Method::POST,
-                "/v1/graphql",
-                Some(&json!({ "query": query })),
-            )
-            .await?;
-        crate::engine::graphql_answered(&answer)?;
-        answer["data"]["Get"][name]
-            .as_array()
-            .ok_or_else(|| eyre!("no results: {answer}"))?
-            .iter()
-            .map(|result| id_of(result["_additional"]["id"].as_str().unwrap_or_default()))
-            .collect()
+        ids(&self.get(name, &query).await?)
     }
 }
 
@@ -899,19 +909,28 @@ impl Engine for Weaviate {
             vector.join(","),
             Weaviate::filter(filter),
         );
-        let answer = self
-            .call(
-                reqwest::Method::POST,
-                "/v1/graphql",
-                Some(&json!({ "query": query })),
-            )
-            .await?;
-        crate::engine::graphql_answered(&answer)?;
-        answer["data"]["Get"][COLLECTION]
-            .as_array()
-            .ok_or_else(|| eyre!("no results: {answer}"))?
+        ids(&self.get(COLLECTION, &query).await?)
+    }
+
+    async fn keyword(&self, text: &str, filter: Filter, limit: usize) -> Result<Vec<(u64, f32)>> {
+        let query = format!(
+            "{{ Get {{ {COLLECTION}(bm25: {{query: {}, properties: [\"text\"]}}, limit: {limit}, where: {}) {{ text bucket owner deleted _additional {{ id score }} }} }} }}",
+            serde_json::to_string(text)?,
+            Weaviate::filter(filter),
+        );
+        self.get(COLLECTION, &query)
+            .await?
             .iter()
-            .map(|result| id_of(result["_additional"]["id"].as_str().unwrap_or_default()))
+            .map(|result| {
+                let score = result["_additional"]["score"]
+                    .as_str()
+                    .and_then(|score| score.parse().ok())
+                    .ok_or_else(|| eyre!("a keyword result with no score: {result}"))?;
+                Ok((
+                    id_of(result["_additional"]["id"].as_str().unwrap_or_default())?,
+                    score,
+                ))
+            })
             .collect()
     }
 
@@ -1114,6 +1133,47 @@ mod tests {
         let mut vellev = Vellev::new(&url, &url, "key", "tenant").unwrap();
         vellev.stalled_after = Duration::from_secs(2);
         vellev
+    }
+
+    /// A server that answers `answer` to a request whose body holds `asked`,
+    /// and fails any other.
+    async fn answering(asked: &'static str, answer: String) -> String {
+        let app = axum::Router::new().fallback(move |body: String| async move {
+            match body.contains(asked) {
+                true => (axum::http::StatusCode::OK, answer),
+                false => (axum::http::StatusCode::BAD_REQUEST, body),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn each_engine_is_asked_for_words_alone_and_its_scores_are_read() {
+        let broad = Filter::of(crate::fixture::Case::Broad, 0);
+        let (first, second) = (uuid_of(7), uuid_of(3));
+        let url = answering(
+            r#""text":"a fox""#,
+            format!(
+                r#"{{"results":[{{"id":"{first}","score":2.5}},{{"id":"{second}","score":1.5}}]}}"#
+            ),
+        )
+        .await;
+        let vellev = Vellev::new(&url, &url, "key", "tenant").unwrap();
+        let found = vellev.keyword("a fox", broad, 10).await.unwrap();
+        assert_eq!(found, [(7, 2.5), (3, 1.5)]);
+        let url = answering(
+            r#"bm25: {query: \"a fox\""#,
+            format!(
+                r#"{{"data":{{"Get":{{"Passages":[{{"_additional":{{"id":"{first}","score":"2.5"}}}},{{"_additional":{{"id":"{second}","score":"1.5"}}}}]}}}}}}"#
+            ),
+        )
+        .await;
+        let weaviate = Weaviate::new(&url, json!({})).unwrap();
+        let found = weaviate.keyword("a fox", broad, 10).await.unwrap();
+        assert_eq!(found, [(7, 2.5), (3, 1.5)]);
     }
 
     fn row(text: &str) -> Row {

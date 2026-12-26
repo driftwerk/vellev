@@ -404,25 +404,108 @@ pub struct Floor {
 }
 
 pub async fn floor(engine: &dyn Engine, queries: &[Query], reps: usize) -> Result<Floor> {
+    let asked = asked(queries, reps, "the empty collection", |query| {
+        engine.floor(&query.vector)
+    })
+    .await?;
+    Ok(Floor {
+        p50_ms: asked.p50_ms,
+        p99_ms: asked.p99_ms,
+        refused: asked.refused,
+    })
+}
+
+/// What asking every query, one at a time, `reps` times came to.
+struct Asked<T> {
+    p50_ms: Repeated,
+    p99_ms: Repeated,
+    /// Every answer of every repetition.
+    answers: Vec<T>,
+    refused: u64,
+}
+
+async fn asked<'a, T, F>(
+    queries: &'a [Query],
+    reps: usize,
+    what: &str,
+    ask: impl Fn(&'a Query) -> F,
+) -> Result<Asked<T>>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
     let (mut p50s, mut p99s) = (Vec::new(), Vec::new());
+    let mut answers = Vec::new();
     let mut refused = 0;
     for _ in 0..reps {
         let mut took = Vec::with_capacity(queries.len());
         for query in queries {
-            match timed(engine.floor(&query.vector)).await? {
-                Some((_, ms)) => took.push(ms),
+            match timed(ask(query)).await? {
+                Some((answer, ms)) => {
+                    took.push(ms);
+                    answers.push(answer);
+                }
                 None => refused += 1,
             }
         }
-        let (p50, p99) = quantiles(&took, "the empty collection")?;
+        let (p50, p99) = quantiles(&took, what)?;
         p50s.push(p50);
         p99s.push(p99);
     }
-    Ok(Floor {
+    Ok(Asked {
         p50_ms: Repeated::of(&p50s),
         p99_ms: Repeated::of(&p99s),
+        answers,
         refused,
     })
+}
+
+/// Keyword-only searches, the words of each query with no vector, under
+/// one case at limit 10. Never compared by recall: each engine tokenizes
+/// and ranks its own way.
+#[derive(Debug, Clone, Serialize)]
+pub struct KeywordPoint {
+    pub case: Case,
+    /// Results an answer held, on average: a search that finds nothing is
+    /// timed doing nothing.
+    pub results_per_query: f64,
+    pub p50_ms: Repeated,
+    pub p99_ms: Repeated,
+    pub refused: u64,
+}
+
+/// Keyword-only latency under each case of the plan; nothing for a gate,
+/// which is not held to it.
+pub async fn keyword(
+    engine: &dyn Engine,
+    queries: &[Query],
+    plan: &Plan,
+) -> Result<Vec<KeywordPoint>> {
+    let mut measured = Vec::new();
+    for &case in plan.cases.iter().filter(|_| !plan.defaults_only) {
+        let what = format!("keyword searches under {}", case.name());
+        let asked = asked(queries, plan.reps, &what, |query| {
+            engine.keyword(&query.text, Filter::of(case, query.owner), 10)
+        })
+        .await?;
+        let results: usize = asked.answers.iter().map(Vec::len).sum();
+        let point = KeywordPoint {
+            case,
+            results_per_query: results as f64 / asked.answers.len() as f64,
+            p50_ms: asked.p50_ms,
+            p99_ms: asked.p99_ms,
+            refused: asked.refused,
+        };
+        eprintln!(
+            "{} keyword {}: {:.1} results a query, p50 {:.2} ms p99 {:.2} ms",
+            engine.name(),
+            case.name(),
+            point.results_per_query,
+            point.p50_ms.median,
+            point.p99_ms.median
+        );
+        measured.push(point);
+    }
+    Ok(measured)
 }
 
 /// How many results each leg of a hybrid search offers for fusing: both
@@ -715,6 +798,53 @@ mod tests {
                 Knob::Oversample(4)
             ]
         );
+    }
+
+    fn queries(n: u64) -> Vec<Query> {
+        (0..n)
+            .map(|id| Query {
+                id,
+                text: format!("query {id}"),
+                owner: 0,
+                vector: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn busy() -> eyre::Report {
+        crate::engine::Refused {
+            what: "a search".into(),
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+        }
+        .into()
+    }
+
+    #[tokio::test]
+    async fn every_query_is_asked_each_repetition_and_refusals_are_counted_apart() {
+        let queries = queries(3);
+        let found = asked(&queries, 2, "test", |query| async move {
+            match query.id {
+                1 => Err(busy()),
+                id => Ok(id),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(found.answers, [0, 2, 0, 2]);
+        assert_eq!(found.refused, 2);
+    }
+
+    #[tokio::test]
+    async fn a_repetition_all_refused_or_any_failure_ends_the_run() {
+        let queries = queries(2);
+        let refused = asked(&queries, 1, "test", |_| async { Err::<(), _>(busy()) }).await;
+        assert!(refused.is_err());
+        let failed = asked(&queries, 1, "test", |query| async move {
+            eyre::ensure!(query.id == 0, "broken");
+            eyre::Ok(())
+        })
+        .await;
+        assert!(failed.is_err());
     }
 
     #[test]

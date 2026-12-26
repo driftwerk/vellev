@@ -202,6 +202,7 @@ struct EngineRun {
     floor: run::Floor,
     hybrid: Vec<run::HybridPoint>,
     hybrid_reference: &'static str,
+    keyword: Vec<run::KeywordPoint>,
     memory: Value,
     opened: Vec<run::Opened>,
     image: Value,
@@ -452,6 +453,8 @@ async fn vellev(
         sampler.phase("hybrid");
         let reference = run::vellev_reference(&engine, queries, truth).await?;
         let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only || plan.matched_only).await?;
+        sampler.phase("keyword");
+        let keyword = run::keyword(engine.as_ref(), queries, plan).await?;
         let mut settings = engine.settings().await?;
         // The segments once the writes settled, beside those after
         // measuring: the gate holds them to be the same.
@@ -539,6 +542,7 @@ async fn vellev(
             measured,
             floor,
             hybrid,
+            keyword,
             hybrid_reference: "the truth's exact top 100 as the vector leg, vellev's keyword search as the keyword leg, fused by vellev's own fusion (vellev_index::fusion::fuse) at alpha 0.75 with relative scores; fused in f32 from f64 cosines, so fused scores within about 1e-6 may swap at the 10th place",
             memory,
             opened,
@@ -584,6 +588,8 @@ async fn weaviate(
         sampler.phase("hybrid");
         let reference = run::weaviate_reference(engine.as_ref(), queries, plan.rows).await?;
         let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only || plan.matched_only).await?;
+        sampler.phase("keyword");
+        let keyword = run::keyword(engine.as_ref(), queries, plan).await?;
         let settings = engine.settings().await?;
         sampler.phase("open");
         engine.set(engine.points(10)[0]).await?;
@@ -607,6 +613,7 @@ async fn weaviate(
             measured,
             floor,
             hybrid,
+            keyword,
             hybrid_reference: "Weaviate's own hybrid (alpha 0.75, relativeScoreFusion) with ef set to the number of rows: near-exhaustive, not proven exact",
             memory,
             opened,
@@ -902,7 +909,7 @@ async fn alone(
         "vellev_diagnosis_env": args.vellev_env,
         "engine": {
             "image": run.image, "settings": run.settings, "phases": run.phases, "points": run.measured,
-            "query_floor": run.floor, "memory": run.memory, "opened": run.opened, "hybrid": run.hybrid,
+            "query_floor": run.floor, "memory": run.memory, "opened": run.opened, "hybrid": run.hybrid, "keyword": run.keyword,
         },
         "many_tenants": many,
     });
@@ -961,7 +968,7 @@ async fn gate_only(
         "The pull-request gate: vellev at its defaults, limit 10. Segments once measured: {} clustered ({} rows), {} without a clustered index ({} rows).",
         segments["clustered"], segments["clustered_rows"], segments["plain"], segments["plain_rows"]
     );
-    let summary = report::summary(&[], &[], &[], &gate, args.rows, &header);
+    let summary = report::summary(&[], &[], &[], &[], &gate, args.rows, &header);
     std::fs::write(args.out.join("summary.md"), &summary)?;
     println!("{summary}");
     Vellev::same_segments(&settled, &segments)?;
@@ -1107,6 +1114,7 @@ async fn main() -> Result<()> {
             "phases": run.phases,
             "notes": run.extra,
             "query_floor": run.floor,
+            "keyword": run.keyword,
             "memory": run.memory,
             "opened": run.opened,
             "hybrid": { "reference": run.hybrid_reference, "points": run.hybrid, "matched_0_99": report::hybrid_matched(&run.hybrid) },
@@ -1154,7 +1162,13 @@ async fn main() -> Result<()> {
         ("vellev", report::hybrid_matched(&vellev_run.hybrid)),
         ("weaviate", report::hybrid_matched(&weaviate_run.hybrid)),
     ];
-    let mut summary = report::summary(&matches, &hybrids, &floors, &gate, args.rows, &header);
+    let keywords = [
+        ("vellev", vellev_run.keyword.as_slice()),
+        ("weaviate", weaviate_run.keyword.as_slice()),
+    ];
+    let mut summary = report::summary(
+        &matches, &hybrids, &keywords, &floors, &gate, args.rows, &header,
+    );
     if !vellev_many.is_empty() || !weaviate_many.is_empty() {
         summary.push_str("\n## Many tenants\n\n200 tenants of 593 rows and one of 50,000, each query asking a tenant drawn with a fixed seed, limit 10. The cost of opening an idle tenant is not published: Weaviate has no equivalent of letting a tenant go once idle.\n\n| Engine | Headline | p50 ms | p99 ms | anon MiB | load s |\n|---|---|---|---|---|---|\n");
         for m in vellev_many.iter().chain(&weaviate_many) {
