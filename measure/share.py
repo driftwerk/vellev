@@ -1,0 +1,364 @@
+"""DW-1214 scratch: kill a 2 GiB node holding one tenant at its share, with rows
+waiting to be saved, start it again, and send a read and then a write.
+
+share.py JOB    (images tagged vellev:merge, #348 with #366, and vellev:base, #348)
+
+The state is made once per job by vellev:base and every start is from a copy of
+it, so both images start from the same kill. Only starts of vellev:merge can
+fail the job; those of vellev:base are information.
+"""
+import json, random, re, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
+
+BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
+PAIRS = 3
+# New rows, to the share: large writes, then small ones for what is left.
+FILL_ROWS = (5000, 1000)
+# Rows changed and left waiting: as many writes as these are taken.
+TAIL_WRITES, TAIL_ROWS = 4, 1500
+ASKED_ROWS = 10
+ANSWERED_WITHIN = 240
+
+JOB = int(sys.argv[1])
+rng = random.Random(JOB)
+WORDS = [f"w{i}" for i in range(20000)]
+
+
+def sh(*args, check=True):
+    got = subprocess.run(args, capture_output=True, text=True)
+    if check and got.returncode:
+        sys.exit(f"{args}: {got.returncode}: {got.stderr}")
+    return got.stdout
+
+
+def call(method, path, body=None, timeout=600, base=BASE):
+    headers = {"authorization": "Bearer dev-key", "content-type": "application/json",
+               "x-vellev-request": str(uuid.uuid4())}
+    req = urllib.request.Request(base + path, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception as e:  # a node dying mid-answer raises more than OSError
+        return 0, repr(e).encode()
+
+
+def text(length):
+    words, size = [], 0
+    while size < length:
+        words.append(rng.choice(WORDS))
+        size += len(words[-1]) + 1
+    return " ".join(words)[:length]
+
+
+POOL = [text(940) for _ in range(500)]
+
+
+def body_of(n, version):
+    """What row `n` holds after its `version`th change: all of one length."""
+    return POOL[(n + version) % len(POOL)]
+
+
+def row_id(n):
+    return str(uuid.UUID(int=n + 1))
+
+
+def changes(first, count, version=0):
+    return json.dumps({"changes": [
+        {"op": "upsert", "collection": "docs", "id": row_id(n), "properties": {"body": body_of(n, version)}}
+        for n in range(first, first + count)]}).encode()
+
+
+def post(body):
+    return call("POST", "/v1/tenants/t0/changes", body, 150)
+
+
+def gauge(name):
+    status, said = call("GET", "/metrics", timeout=5, base=METRICS)
+    if status != 200:
+        return None
+    values = [float(l.rsplit(" ", 1)[1]) for l in said.decode().splitlines()
+              if l.split("{")[0].split(" ")[0] == name]
+    return int(sum(values)) if values else None
+
+
+def create(image, gb, database):
+    sh("docker", "rm", "-f", "node", check=False)
+    sh("docker", "create", "--name", "node", "--network", "prove", f"--memory={gb}g", f"--memory-swap={gb}g",
+       "--cpus=3", "-p", "127.0.0.1:58152:8080", "-p", "127.0.0.1:58153:9464",
+       "-v", "data:/data", "-v", "models:/var/lib/vellev/models",
+       "-e", f"VELLEV_DATABASE_URL=postgres://vellev:vellev@pg:5432/{database}",
+       "-e", "VELLEV_STORE=file:///data/store", "-e", "VELLEV_CACHE_DIR=/data/cache",
+       "-e", "VELLEV_API_KEYS=dev-key", "-e", "VELLEV_EMBEDDING_URLS=http://embed:8000",
+       "-e", "VELLEV_METRICS_LISTEN=0.0.0.0:9464", image)
+
+
+def inspect(what):
+    return sh("docker", "inspect", "-f", what, "node").strip()
+
+
+def running():
+    return inspect("{{.State.Running}}") == "true"
+
+
+def killed_for_memory():
+    return inspect("{{.State.OOMKilled}}") == "true"
+
+
+class Sampler:
+    """The node's anonymous memory, read from its cgroup on the host, often."""
+
+    def __init__(self):
+        self.peak, self.done, self.read = 0, threading.Event(), 0
+        self.path = f"/sys/fs/cgroup/system.slice/docker-{inspect('{{.Id}}')}.scope/memory.stat"
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        while not self.done.is_set():
+            try:
+                with open(self.path) as f:
+                    for line in f:
+                        if line.startswith("anon "):
+                            self.peak = max(self.peak, int(line.split()[1]))
+                            self.read += 1
+            except OSError:
+                pass
+            self.done.wait(0.02)
+
+    def stop(self):
+        self.done.set()
+        self.thread.join()
+        assert self.read, f"no memory was sampled from {self.path}"
+        return self.peak >> 20
+
+
+def start():
+    sh("docker", "start", "node")
+    return Sampler()
+
+
+def ready(seconds=300):
+    began = time.time()
+    while time.time() - began < seconds:
+        if call("GET", "/health/ready", timeout=5)[0] == 200:
+            return True
+        if not running():
+            return False
+        time.sleep(0.1)
+    return False
+
+
+def inside(command):
+    return sh("docker", "run", "--rm", "-u", "0", "-v", "data:/data", "-v", "snap:/snap",
+              "--entrypoint", "sh", "vellev:base", "-c", command)
+
+
+def sql(said):
+    return sh("docker", "exec", "pg", "psql", "-q", "-t", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "postgres", "-c", said)
+
+
+def not_made(why):
+    print(f"STATE NOT MADE (job {JOB}): {why}", flush=True)
+    print(sh("docker", "logs", "--tail", "60", "node", check=False), flush=True)
+    sys.exit(1)
+
+
+def taken(body):
+    """Send a write until it is taken or refused for good: 200, or 507 and what
+    was said."""
+    for _ in range(100):
+        status, said = post(body)
+        if status in (200, 507):
+            return status, said.decode(errors="replace")
+        if status not in (429, 503) or not running():
+            not_made(f"a write was answered {status} {said[:300]}")
+        time.sleep(3)
+    not_made(f"a write was still refused after 100 tries: {status} {said[:300]}")
+
+
+def fill():
+    """The saved state: the rows acknowledged, those changed last, and what was
+    waiting to be saved at the kill."""
+    for volume in ("data", "snap", "models"):
+        sh("docker", "volume", "create", volume)
+    sh("docker", "run", "--rm", "-u", "0", "-v", "data:/data", "-v", "models:/models",
+       "--entrypoint", "chown", "vellev:base", "10001:10001", "/data", "/models")
+    sql("create database base")
+    create("vellev:base", 2, "base")
+    sampler = start()
+    if not ready():
+        not_made("the filling node did not become ready")
+    assert call("PUT", "/v1/tenants/t0")[0] < 300
+    schema = {"name": "docs", "properties": [{"name": "body", "data_type": "text", "searchable": True}],
+              "embedding": {"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536,
+                            "properties": ["body"]}}
+    assert call("PUT", "/v1/tenants/t0/collections/docs", json.dumps(schema).encode())[0] < 300
+    acknowledged, refusal = 0, None
+    for size in FILL_ROWS:
+        while True:
+            status, said = taken(changes(acknowledged, size))
+            if status == 507:
+                refusal = said
+                break
+            acknowledged += size
+            if acknowledged > 200_000:
+                not_made("200,000 rows were taken and the share never refused one")
+    found = re.search(r"about (\d+) bytes of the (\d+)", refusal)
+    if not found:
+        not_made(f"the refusal does not say what is held: {refusal[:300]}")
+    held, capacity = (int(v) >> 20 for v in found.groups())
+    print(f"FILL share: {acknowledged} rows acknowledged, held {held} MiB of {capacity} MiB", flush=True)
+    if not (480 <= capacity <= 520 and held * 10 >= capacity * 9):
+        not_made("the tenant is not at a 25% share of 2 GiB")
+    until = time.time() + 300
+    while time.time() < until and gauge("vellev_tenants_unsettled") != 0:
+        time.sleep(2)
+    time.sleep(10)
+    changed = 0
+    for n in range(TAIL_WRITES):
+        status, said = taken(changes(n * TAIL_ROWS, TAIL_ROWS, version=1))
+        if status == 507:
+            print(f"FILL change {n} refused: {said[:200]}", flush=True)
+            break
+        changed += TAIL_ROWS
+    if not changed:
+        not_made("no change was taken, so nothing of the tail is known to wait")
+    waiting = gauge("vellev_unflushed_rows"), gauge("vellev_unflushed_bytes")
+    if not running() or killed_for_memory():
+        not_made("the filling node was killed")
+    sh("docker", "kill", "node")
+    peak = sampler.stop()
+    if not waiting[0] or not waiting[1]:
+        not_made(f"nothing was waiting to be saved at the kill ({waiting}): such a start does not count")
+    waiting = waiting[0], waiting[1] >> 20
+    print(f"STATE OK (job {JOB}): {acknowledged} rows acknowledged, {changed} of them changed last, "
+          f"waiting at the kill {waiting[0]} rows, {waiting[1]} MiB; filling peak anon {peak} MiB", flush=True)
+    inside("cp -a /data/. /snap/")
+    sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'base'")
+    sql("create database snap_db template base")
+    # Past the lease the filling node held as it was killed.
+    time.sleep(35)
+    return acknowledged, changed, waiting
+
+
+def restore():
+    sh("docker", "rm", "-f", "node", check=False)
+    inside("find /data -mindepth 1 -delete && cp -a /snap/. /data/")
+    sql("drop database if exists base with (force)")
+    sql("create database base template snap_db")
+    subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null", shell=True, check=True)
+
+
+def until_answered(ask, began):
+    """Ask until a 200: each try's answer, when it was sent and how long it took."""
+    tries = []
+    while running() and time.time() - began < ANSWERED_WITHIN:
+        sent = time.time()
+        status, said = ask()
+        tries.append(f"{status}@{sent - began:.1f}s+{time.time() - sent:.1f}s")
+        if status == 200:
+            return True, tries
+        print(f"  {status} {said[:200]}", flush=True)
+        time.sleep(3)
+    return False, tries
+
+
+def read():
+    return call("POST", "/v1/tenants/t0/collections/docs/list", b'{"limit":1}', 150)
+
+
+def rows_present(acknowledged, changed, written):
+    """How many rows there are, and how many changed rows do not hold what was
+    last acknowledged for them."""
+    status, said = call("POST", "/v1/tenants/t0/collections/docs/count", b"{}", 300)
+    if status != 200:
+        print(f"  count: {status} {said[:200]}", flush=True)
+        return None, None
+    count, wrong = json.loads(said)["count"], 0
+    for n in range(changed):
+        status, said = call("GET", f"/v1/tenants/t0/collections/docs/objects/{row_id(n)}", timeout=60)
+        if status not in (200, 404):
+            print(f"  get: {status} {said[:200]}", flush=True)
+            return count, None
+        held = json.loads(said)["properties"]["body"] if status == 200 else None
+        if n >= ASKED_ROWS or written is False:
+            right = (body_of(n, 1),)
+        elif written:
+            right = (body_of(n, 2),)
+        else:  # sent and not acknowledged: either may be there
+            right = (body_of(n, 1), body_of(n, 2))
+        wrong += held not in right
+    return count, wrong
+
+
+def one_start(image, acknowledged, changed):
+    restore()
+    create("vellev:" + image, 2, "base")
+    sampler = start()
+    began = time.time()
+    came = ready()
+    ready_at = round(time.time() - began, 1)
+    reads, writes, read_after = [], [], []
+    written = False
+    if came:
+        _, reads = until_answered(read, began)
+        ok, writes = until_answered(lambda: post(changes(0, ASKED_ROWS, version=2)), time.time())
+        if writes:
+            written = True if ok else None
+        _, read_after = until_answered(read, time.time())
+    until = time.time() + 15
+    while time.time() < until and running():
+        time.sleep(1)
+    died, oom = not running(), killed_for_memory()
+    peak = sampler.stop()
+    if died:
+        # Counted on a node with room, so that a kill says nothing of the rows.
+        sh("docker", "logs", "--tail", "20", "node", check=False)
+        create("vellev:" + image, 8, "base")
+        sh("docker", "start", "node")
+        time.sleep(35)
+        if not ready():
+            return dict(died=died, oom=oom, peak=peak, ready=came, ready_at=ready_at, reads=reads,
+                        writes=writes, read_after=read_after, count=None, wrong=None, written=written)
+    count, wrong = rows_present(acknowledged, changed, written)
+    return dict(died=died, oom=oom, peak=peak, ready=came, ready_at=ready_at, reads=reads, writes=writes,
+                read_after=read_after, count=count, wrong=wrong, written=written)
+
+
+def main():
+    acknowledged, changed, waiting = fill()
+    results, failed, proven = [], [], False
+    for pair in range(PAIRS):
+        order = ("merge", "base") if (JOB + pair) % 2 == 0 else ("base", "merge")
+        for image in order:
+            got = one_start(image, acknowledged, changed)
+            present = got["count"] == acknowledged and got["wrong"] == 0
+            line = (f"RESULT job={JOB} start={pair + 1} image={image} {'KILLED' if got['died'] else 'survived'} "
+                    f"oom_killed={got['oom']} peak_anon={got['peak']}MiB "
+                    f"waiting_at_kill={waiting[0]}rows/{waiting[1]}MiB ready={got['ready']}@{got['ready_at']}s "
+                    f"read={','.join(got['reads']) or '-'} write={','.join(got['writes']) or '-'} "
+                    f"read_after={','.join(got['read_after']) or '-'} rows_acknowledged={acknowledged} "
+                    f"rows_present={got['count']} changed_rows_checked={changed} changed_rows_wrong={got['wrong']}")
+            print(line, flush=True)
+            results.append(line)
+            if image == "merge" and (got["died"] or not present):
+                failed.append(line)
+            # The check of the rows has to be able to fail: asked to find the
+            # first row as it was before the change, it must say it is wrong.
+            if not proven and not got["died"] and got["wrong"] == 0:
+                status, said = call("GET", f"/v1/tenants/t0/collections/docs/objects/{row_id(0)}", timeout=60)
+                assert status == 200 and json.loads(said)["properties"]["body"] != body_of(0, 0), \
+                    "the row check could not tell a lost change"
+                proven = True
+    print("\n".join(results), flush=True)
+    if failed:
+        print(f"FAIL job {JOB}: {len(failed)} starts with #366 were killed or lack acknowledged rows", flush=True)
+        sys.exit(1)
+    if not proven:
+        print(f"FAIL job {JOB}: the row check was never shown able to fail", flush=True)
+        sys.exit(1)
+    print(f"PASS job {JOB}: {PAIRS} starts with #366, none killed, every acknowledged row present", flush=True)
+
+
+main()

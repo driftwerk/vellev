@@ -1,0 +1,54 @@
+# DW-1214 scratch. DO NOT MERGE.
+# One tenant at the 25% share of a 2 GiB node, killed with rows waiting to be
+# saved and started again: #348 with #366 against #348 alone, 12 starts each.
+# Pushing a branch of this name starts it.
+name: DW-1214 restart at the share
+on:
+  push:
+    branches: ['dw-1214-share-*']
+permissions:
+  contents: read
+env:
+  MERGE: 6375d90e8c3c86e84ef0910c5244e477228e342c
+  BASE: 6e25949488d170bea5bb4298c67eafdd923e6715
+jobs:
+  restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        job: [1, 2, 3, 4]
+    name: Restart at the share, job ${{ matrix.job }}
+    steps:
+      - name: Room for the images and the node
+        run: |
+          free -g; nproc; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build both images
+        run: |
+          set -euo pipefail
+          cp -r measure "$RUNNER_TEMP/measure"
+          for arm in merge:$MERGE base:$BASE; do
+            git checkout -q "${arm#*:}"
+            docker build -q -t "vellev:${arm%%:*}" .
+          done
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          docker run -d --name embed --network prove -v "$RUNNER_TEMP/measure:/m:ro" python:3-slim python -u /m/embed.py
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Restart
+        run: |
+          set -o pipefail
+          status=0
+          python3 -u "$RUNNER_TEMP/measure/share.py" ${{ matrix.job }} | tee share.out || status=$?
+          { echo '```'; grep -E '^(FILL|STATE|RESULT|PASS|FAIL)' share.out | awk '!seen[$0]++'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
