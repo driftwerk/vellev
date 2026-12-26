@@ -629,8 +629,9 @@ impl Drop for Database {
 }
 
 /// A login under way when a test's database is dropped, as a task its node
-/// left behind can have: Postgres drops no database until every login under
-/// way is over, and gives each a minute from its start.
+/// left behind can have: Postgres drops no database while it waits for the
+/// answer to a login, for up to its `authentication_timeout`, a minute unless
+/// set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
     let Some(database) = Database::new().await else {
@@ -649,7 +650,8 @@ async fn a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
     login.read_i32().await.unwrap();
     assert_ne!(login.read_i32().await.unwrap(), 0, "no password asked for");
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Long enough for the drop to have begun, on a slow runner too.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         drop(login);
     });
 
