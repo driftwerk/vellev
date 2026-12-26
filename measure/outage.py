@@ -999,6 +999,13 @@ def three_states(order):
         len_before = len(lives)
         restarts(1, label)
         first = dict(last)
+        if ladder:
+            began = int(lives[len_before]["began"] * 1000)
+            print(f"BEGAN {label} {began}", flush=True)
+            logs = subprocess.run(["docker", "logs", CONTAINER], capture_output=True, text=True, errors="replace")
+            for line in (logs.stdout + logs.stderr).splitlines():
+                if line.startswith("MARK "):
+                    print(f"MARKS {label} {line[5:]}", flush=True)
         seen = max((r[2].get("vellev_unflushed_bytes", 0) for r in lives[-1]["rows"]), default=0) >> 20
         lost, how = -1, "its own memory"
         if "running=false" not in state():
