@@ -1,0 +1,78 @@
+# Throwaway: never merged. The proof for VEL-44.
+name: VEL-44 proof
+on:
+  push:
+    branches: [vel-44-proof]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  FIXED: a0134091b8e05e79083a66b3fbce66705d46e6eb
+  BEFORE: 6ada7ab3
+  FILE: crates/vellev-storage/src/partition.rs
+  TEST: partition::tests::a_copy_that_cannot_be_streamed_back_is_decoded_and_not_taken_as_held
+jobs:
+  runs:
+    name: ${{ matrix.code }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        code: [before, after]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: git checkout "$([ '${{ matrix.code }}' = before ] && echo $BEFORE || echo $FIXED)" -- "$FILE"
+      - run: cargo test --locked -p vellev-storage --lib --no-run
+      - name: Count the failures
+        shell: bash
+        run: |
+          count() {
+            local label=$1 seconds=$2 runs=0 failed=0; shift 2
+            local end=$((SECONDS + seconds))
+            while [ $SECONDS -lt $end ]; do
+              runs=$((runs + 1))
+              cargo test -q --locked -p vellev-storage --lib -- "$@" > out.log 2>&1 || true
+              grep -q "test result:" out.log || { cat out.log; exit 1; }
+              if grep -q "^---- $TEST" out.log; then
+                failed=$((failed + 1))
+                [ $failed -gt 1 ] || grep -A6 "^---- $TEST" out.log
+              fi
+            done
+            echo "PROOF $label: $failed of $runs runs failed in the test"
+          }
+          count alone 180 --exact "$TEST"
+          count whole-lib 1200
+  planted:
+    name: planted ${{ matrix.bug }}
+    strategy:
+      fail-fast: false
+      matrix:
+        bug: [none, taken-unproved, never-taken]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Plant
+        run: |
+          python3 - "${{ matrix.bug }}" <<'P'
+          import os, re, sys
+          p = os.environ["FILE"]; s = open(p).read()
+          if sys.argv[1] == "taken-unproved":
+              s, n = re.subn(r'("a copy read back is not proved whole"\);)\s*return Ok\(None\);', r'\1', s)
+          elif sys.argv[1] == "never-taken":
+              s, n = re.subn(r'Ok\(Some\(donor\.loaded\)\)', 'drop(donor);\n        Ok(None)', s)
+          else:
+              n = 1
+          assert n == 1, n
+          open(p, "w").write(s)
+          P
+          git diff
+      - name: Run the tests that compare segments
+        run: |
+          cargo test --locked -p vellev-storage --lib -- "$TEST" \
+            as_they_are sums_every_part vectors_are_not_linked vectors_under_another_key \
+            2>&1 | tee out.log || true
+          grep -q "test result:" out.log
