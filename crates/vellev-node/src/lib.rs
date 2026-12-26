@@ -4779,7 +4779,8 @@ impl Inner {
         let lease = writer.work.writer.lease().clone();
         // Asked once for all the callers of this entry, which wait for the
         // one answer rather than each renew the same lease.
-        let renewal = opening.renewal.get_or_init(|| async {
+        let once = OnceCell::new();
+        let renewal = once.get_or_init(|| async {
             if writer.work.hold.is_lost() {
                 return (None, false);
             }
