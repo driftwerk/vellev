@@ -3946,7 +3946,8 @@ impl State {
 
     /// Whether every segment's dead rows are just those the live map does
     /// not lead to, and counted as many: what a segment's [`DeadRows`] must
-    /// always be. For tests.
+    /// always be. And whether the memtable's counts of its dead rows' bytes
+    /// and of its live rows' vectors are what its rows come to. For tests.
     #[doc(hidden)]
     pub fn dead_rows_agree(&self) -> bool {
         let memtable = &self.memtable;
@@ -3954,6 +3955,12 @@ impl State {
         let dead = dead.filter(|(_, dead)| **dead);
         let dead: usize = dead.map(|(row, _)| object_bytes(&row.object)).sum();
         if dead != memtable.dead_bytes {
+            return false;
+        }
+        let live = memtable.rows.iter().zip(&memtable.dead);
+        let live = live.filter(|(_, dead)| !**dead);
+        let live: usize = live.map(|(row, _)| vector_bytes(&row.object)).sum();
+        if live != memtable.vectors {
             return false;
         }
         self.segments.iter().enumerate().all(|(at, segment)| {
@@ -7466,10 +7473,12 @@ mod tests {
 
         /// A segment's dead rows are just those the live map does not lead
         /// to, and counted as many, after any run of writes, deletes,
-        /// flushes and merges: what a scan and a walk read them by.
+        /// flushes and merges: what a scan and a walk read them by. So are
+        /// the memtable's counts of its dead rows' bytes and of its live
+        /// rows' vectors.
         #[test]
         fn a_segments_dead_rows_are_what_the_live_map_leaves_after_anything(
-            steps in proptest::collection::vec((0u8..4, 0u128..90), 1..120),
+            steps in proptest::collection::vec((0u8..5, 0u128..90), 1..120),
         ) {
             let mut built = Built::new(&["notes"]);
             for (step, id) in steps {
@@ -7477,6 +7486,7 @@ mod tests {
                     0 => built.commit(vec![upsert(0, id, id as i64)]),
                     1 => built.commit(vec![delete(0, id)]),
                     2 => built.flush(),
+                    3 => built.commit(vec![without_vector(0, id)]),
                     _ => {
                         built.merge();
                     }
