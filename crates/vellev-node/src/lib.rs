@@ -2391,6 +2391,10 @@ pub(crate) struct WriterOpening {
     /// Told by the task that announced the opening as it ends, and closed
     /// should that task end with nothing said, which reads as failed.
     outcome: Mutex<Option<watch::Receiver<Outcome>>>,
+    /// Set as the node stops listing an entry that others may still be
+    /// trying to open: the writer one of them then opens has to be listed
+    /// again (see `Inner::list_writer`). Read and written under the node's lock.
+    unlisted: AtomicBool,
 }
 
 impl std::ops::Deref for WriterOpening {
@@ -2726,6 +2730,21 @@ struct Open {
     /// is never among `tenants`, and a read or write of it is told a
     /// restore is running (`Node::tenant`) until the restore lets go.
     lost: HashSet<TenantId>,
+}
+
+impl Open {
+    /// Refuse to open or list a writer of `tenant` now.
+    fn may_write(&self, tenant: &TenantId) -> Result<()> {
+        if self.stopped {
+            return Err(NodeError::Stopped);
+        }
+        // Being put back from another store: opening it now would take the
+        // lease from the restore that holds it.
+        if self.lost.contains(tenant) {
+            return Err(NodeError::Restoring(tenant.clone()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -3933,14 +3952,7 @@ impl Node {
         self.0.served(tenant)?;
         let (opening, tell) = {
             let mut open = self.0.opened();
-            if open.stopped {
-                return Err(NodeError::Stopped);
-            }
-            // Being put back from another store: opening it now would take
-            // the lease from the restore that holds it.
-            if open.lost.contains(tenant) {
-                return Err(NodeError::Restoring(tenant.clone()));
-            }
+            open.may_write(tenant)?;
             let lost = open
                 .tenants
                 .get(tenant)
@@ -3961,7 +3973,16 @@ impl Node {
             let held = held_by_test.wait_for(|held| *held != OpeningHeld::Waiting);
             let dies = held.await.is_ok_and(|held| *held == OpeningHeld::Dies);
             assert!(!dies, "an opening's task ends, as a test asks");
-            let opened = shared.get_or_try_init(|| inner.opening(&id, false)).await;
+            let opened = shared
+                .get_or_try_init(|| inner.trying(&id, &shared))
+                .await
+                .cloned();
+            // Here, on the task that runs to its end whoever stops waiting,
+            // and before reads are told, so that they find the writer.
+            let opened = match opened {
+                Ok(writer) => inner.list_writer(&id, &shared, writer).await,
+                failed => failed,
+            };
             if opened.is_ok() {
                 inner.opened().followers.remove(&id);
             }
@@ -3971,7 +3992,7 @@ impl Node {
                     Err(_) => Outcome::Failed,
                 });
             }
-            opened.cloned()
+            opened
         })
         .await
         .unwrap_or_else(|stopped| match stopped.try_into_panic() {
@@ -3989,6 +4010,7 @@ impl Node {
                 .get(tenant)
                 .is_some_and(|held| Arc::ptr_eq(held, &opening) && held.get().is_none());
             if unopened {
+                opening.unlisted.store(true, Ordering::Relaxed);
                 open.tenants.remove(tenant);
             }
         }
@@ -4657,6 +4679,73 @@ impl Inner {
             }
             None => tracing::warn!(partition = %lease.key, "releasing a lease took too long"),
         }
+    }
+
+    /// A try at the writer of `opening`. Made on an entry the node no longer
+    /// lists, after an earlier try failed, it takes a writer the node has
+    /// opened meanwhile rather than take the lease from it. It waits on no
+    /// other opening, and lists nothing until it has succeeded, so that
+    /// opens that fail never queue behind each other.
+    async fn trying(&self, tenant: &TenantId, opening: &Opening) -> Result<Arc<Tenant>> {
+        {
+            let open = self.opened();
+            if opening.unlisted.load(Ordering::Relaxed) {
+                open.may_write(tenant)?;
+                let other = open.tenants.get(tenant).and_then(|other| other.get());
+                if let Some(writer) = other.filter(|writer| writer.held()) {
+                    return Ok(writer.clone());
+                }
+            }
+        }
+        self.opening(tenant, false).await
+    }
+
+    /// List the `writer` that `opening` has, if a failed try left the entry
+    /// off the node's list, and return the writer the node has for the
+    /// tenant: of two, the one with the newer lease, as the older can commit
+    /// nothing more.
+    async fn list_writer(
+        &self,
+        tenant: &TenantId,
+        opening: &Opening,
+        writer: Arc<Tenant>,
+    ) -> Result<Arc<Tenant>> {
+        let refused = {
+            let mut open = self.opened();
+            if !opening.unlisted.load(Ordering::Relaxed) || !writer.held() {
+                return Ok(writer);
+            }
+            match open.may_write(tenant) {
+                Err(refused) => refused,
+                Ok(()) => {
+                    let other = open.tenants.get(tenant);
+                    if let Some(theirs) = other.and_then(|other| other.get()) {
+                        if theirs.generation() >= writer.generation() {
+                            let theirs = theirs.clone();
+                            if !Arc::ptr_eq(&theirs, &writer) {
+                                writer.work.hold.lose(Lost::Lease);
+                            }
+                            return Ok(theirs);
+                        }
+                        theirs.work.hold.lose(Lost::Lease);
+                    }
+                    opening.unlisted.store(false, Ordering::Relaxed);
+                    let replaced = open.tenants.insert(tenant.clone(), opening.clone());
+                    // Still trying, it may yet open a writer of its own.
+                    if let Some(replaced) = replaced {
+                        replaced.unlisted.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(writer);
+                }
+            }
+        };
+        // Shutting down, or being put back from another store: nothing else
+        // knows of this writer, so its lease is given up here.
+        writer.work.hold.lose(Lost::LetGo);
+        let lease = writer.work.writer.lease();
+        self.release(lease, !writer.work.hold.lease_was_lost())
+            .await;
+        Err(refused)
     }
 
     /// Open `tenant`, taking its lease and loading what is committed; or,
