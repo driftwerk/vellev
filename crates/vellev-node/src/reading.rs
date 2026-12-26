@@ -964,15 +964,21 @@ impl Inner {
             .committed(&key(tenant))
             .await?
             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
+        // In parts of what a writer's replay holds, where the node has a
+        // bound, so that the logs are not in memory beside the rows (DW-1214).
+        let (of, part) = (key(tenant), self.lot_bytes());
+        let (blobs, commits) = (self.blobs.clone(), self.coordinator.clone());
         let follower = self
             .loads
             .of(|| {
-                Box::pin(Follower::open_through(
-                    key(tenant),
-                    self.blobs.clone(),
-                    self.coordinator.clone(),
-                    &committed,
-                ))
+                Box::pin(async {
+                    match part {
+                        Some(part) => {
+                            Follower::open_in_parts(of, blobs, commits, &committed, part).await
+                        }
+                        None => Follower::open_through(of, blobs, commits, &committed).await,
+                    }
+                })
             })
             .await?;
         follower.loading_into(self.loads.clone());
