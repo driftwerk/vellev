@@ -37,9 +37,11 @@ struct Member {
 }
 
 struct Deployment {
-    shared: Shared,
     balancer: Balancer,
     members: Vec<Member>,
+    /// Holds the directory the nodes' logs are in, so it is after
+    /// `members`: a node dropped as the test fails still reads its log.
+    shared: Shared,
     before: PathBuf,
     started: usize,
     /// The builds that held a tenant while both were running.
@@ -72,13 +74,18 @@ impl Deployment {
         let mut old = std::mem::replace(&mut self.members[at], new);
         let began = Instant::now();
         let status = old.node.stop().await;
+        let took = began.elapsed();
         assert!(status.success(), "{}: {status}", old.node.name);
         self.balancer.remove(&old.node.url);
         eprintln!(
-            "{} stopped in {:?}, {} in its place",
-            old.node.name,
-            began.elapsed(),
-            self.members[at].node.name
+            "{} stopped in {took:?}, {} in its place",
+            old.node.name, self.members[at].node.name
+        );
+        // All it logged, the stop included: it is gone once this returns.
+        eprintln!(
+            "--- {name} stopped, its log ---\n{}\n--- end of the log of {name} ---",
+            old.node.logged(),
+            name = old.node.name
         );
         assert_eq!(self.write_named(&request).await, answered, "made again");
     }
