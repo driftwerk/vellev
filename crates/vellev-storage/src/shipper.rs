@@ -678,10 +678,12 @@ impl Shipper {
         };
         for position in links.iter().copied().rev().filter(|at| *at <= committed) {
             if oldest.is_none_or(|oldest| position < oldest) {
-                return Ok(match by_shipped {
-                    Some(shared) => Ok(Parting { shared, newest }),
-                    None => Err(trimmed()),
-                });
+                let Some(shared) = by_shipped else {
+                    return Ok(Err(trimmed()));
+                };
+                // Read, not only listed, before it is trusted.
+                link_at(&self.backup, &timeline, shared).await?;
+                return Ok(Ok(Parting { shared, newest }));
             }
             let Some(row) = row_at(position).await? else {
                 continue;

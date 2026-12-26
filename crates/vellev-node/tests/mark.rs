@@ -1328,7 +1328,7 @@ async fn the_step_finds_the_parting_once_history_is_forgotten_up_to_what_was_shi
 /// Refused, with nothing committed or put: a fork over one head, which is
 /// damage; a fork at or below what is said to be shipped; another reason;
 /// rows trimmed with nothing said to be shipped, or with the link of what
-/// was shipped gone; and a record that cannot be read, which a restore does
+/// was shipped gone or unreadable; and a record that cannot be read, which a restore does
 /// not take for no break either.
 #[tokio::test]
 async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
@@ -1338,6 +1338,7 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
         "another reason",
         "trimmed",
         "link missing",
+        "link unreadable",
         "unreadable",
     ] {
         let Some(parted) = parted(by == "shipped past the fork").await else {
@@ -1369,7 +1370,7 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
             let set = format!("UPDATE vellev.shipping SET shipped = {}", parted.newest.0);
             run_on(at, set).await;
         }
-        if by == "trimmed" || by == "link missing" {
+        if by == "trimmed" || by.starts_with("link ") {
             let at = parted
                 .database
                 .admin
@@ -1396,6 +1397,13 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
             let link = shipped.iter().find(|(key, _)| key.ends_with(&named));
             parted.backups.delete(&link.unwrap().0).await.unwrap();
         }
+        if by == "link unreadable" {
+            let named = format!("/links/{:020}.link", parted.restored_to.0);
+            let shipped = held(&parted.backups).await;
+            let link = shipped.iter().find(|(key, _)| key.ends_with(&named));
+            let junk = Bytes::from_static(b"?");
+            parted.backups.put(&link.unwrap().0, junk).await.unwrap();
+        }
         if by == "unreadable" {
             let shipped = held(&parted.backups).await;
             let link = shipped.iter().find(|(key, _)| key.contains("/links/"));
@@ -1415,6 +1423,13 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
             "another reason" => not_restartable(refused, "another reason"),
             "shipped past the fork" => not_restartable(refused, "is shipped"),
             "trimmed" | "link missing" => not_restartable(refused, "trimmed"),
+            "link unreadable" => assert!(
+                matches!(
+                    refused,
+                    Err(NodeError::Storage(StorageError::Corrupt { .. }))
+                ),
+                "{refused:?}"
+            ),
             _ => {
                 assert!(
                     matches!(
