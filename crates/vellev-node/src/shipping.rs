@@ -142,8 +142,9 @@ pub(crate) struct Shipping {
     shippers: Mutex<HashMap<PartitionKey, (Incarnation, Shipper)>>,
     report: Mutex<ShippingReport>,
     task: Mutex<Option<JoinHandle<()>>>,
-    /// One run is started again at a time.
-    restarting: tokio::sync::Mutex<()>,
+    /// A run is started again by one asking at a time; one tenant's does
+    /// not hold up another's.
+    restarting: Mutex<HashMap<PartitionKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Node {
@@ -317,9 +318,17 @@ impl Inner {
 
     /// The work of [`Node::restart_shipping`], on the tenant `opened`.
     async fn restarted(&self, opened: &Tenant, request: RequestId) -> Result<Restarted> {
-        let _one = self.shipping.restarting.lock().await;
         let tenant = opened.id();
         let key = crate::key(tenant);
+        let one = self
+            .shipping
+            .restarting
+            .lock()
+            .expect("restarting")
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let _one = one.lock().await;
         let refused = |why: String| NodeError::NotRestartable(why);
         let incarnation = opened.work.writer.partition().incarnation();
         let shipper = self.shipper(&key, incarnation).await?;
@@ -359,6 +368,23 @@ impl Inner {
         let Some(why) = shipping.stalled else {
             return Err(refused("the run is not stalled".into()));
         };
+        // A step cut after its break was put is finished from the two, not
+        // from where the histories parted: that may no longer be told, rows
+        // forgotten since.
+        if let Some(done) = &recorded {
+            if let Some(step) = made.iter().find(|found| found.before == done.position) {
+                // Not based there, its checkpoint gone: a step made afresh.
+                if self
+                    .based_past(&shipper, incarnation, &store, &timeline, *step)
+                    .await?
+                {
+                    return Ok(Restarted {
+                        shared: step.after,
+                        base: step.before,
+                    });
+                }
+            }
+        }
         let Some(committed) = self.coordinator.committed(&key).await? else {
             return Err(NodeError::UnknownTenant(tenant.clone()));
         };
@@ -366,14 +392,12 @@ impl Inner {
             .parting(incarnation, committed.log_position, shipping.shipped, &why)
             .await?
             .map_err(refused)?;
-        // A commit this request made before, and no run based at it yet.
-        if let Some(done) = recorded {
-            let shared = made
-                .iter()
-                .find(|found| found.before == done.position)
-                .map_or(parting.shared, |found| found.after);
+        // A commit this request made before, its break not put.
+        if let Some(done) =
+            recorded.filter(|done| made.iter().all(|found| found.before != done.position))
+        {
             let step = Break {
-                after: shared,
+                after: parting.shared,
                 before: done.position,
             };
             // Not based there, its checkpoint gone: a step made afresh.
@@ -382,7 +406,7 @@ impl Inner {
                 .await?
             {
                 return Ok(Restarted {
-                    shared,
+                    shared: step.after,
                     base: step.before,
                 });
             }

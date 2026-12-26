@@ -79,7 +79,12 @@ pub use reading::{Freshness, Reader, Sighting};
 /// node registered reads it. A restore is made while no node of a lower
 /// protocol has been heard from within a lease, as for 2: a deploy that
 /// adds 3 is finished before one is asked for.
-pub const PROTOCOL: u16 = 3;
+///
+/// 4: a node reads the breaks of a shipped timeline, which say what no
+/// restore from it answers for (DW-1139). Shipping, and so starting it again,
+/// is paused while a node that speaks less is registered, and no restore is
+/// made while one has been heard from within a lease.
+pub const PROTOCOL: u16 = 4;
 
 /// A key nothing is kept under, asked for to tell that object storage
 /// answers: that it is missing is the answer.
@@ -690,7 +695,7 @@ pub enum NodeError {
     #[error("tenant {tenant} is written by {holder}")]
     Elsewhere { tenant: TenantId, holder: NodeId },
     #[error(
-        "no restore is made while node {node}, of a release that does not count restores, \
+        "no restore is made while node {node}, of an older release, \
          runs: it was last heard from at {seen_at}; stop it or upgrade it, and ask again"
     )]
     OlderNode {

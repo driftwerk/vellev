@@ -41,17 +41,47 @@ impl Break {
         position > self.after && position < self.before
     }
 
-    /// The refusal of a restore of `what`, which this break does not cover.
-    pub(crate) fn refusal(&self, what: &str) -> StorageError {
+    /// The run of positions refused that holds this break's: breaks of
+    /// `breaks` that overlap it, and those that overlap them, are one.
+    fn joined(&self, breaks: &[Break]) -> Break {
+        let mut run = *self;
+        while let Some(found) = breaks.iter().find(|found| {
+            found.after < run.before
+                && run.after < found.before
+                && (found.after < run.after || found.before > run.before)
+        }) {
+            run.after = run.after.min(found.after);
+            run.before = run.before.max(found.before);
+        }
+        run
+    }
+
+    /// The refusal of a restore of `what`, which this break does not cover,
+    /// `breaks` being all of the timeline's: what it names as restorable is
+    /// inside none of them.
+    pub(crate) fn refusal(&self, what: &str, breaks: &[Break]) -> StorageError {
+        let run = self.joined(breaks);
+        let earlier = breaks.iter().map(|found| found.before);
+        let earlier = earlier.filter(|before| *before <= run.after).max();
+        let earlier = match earlier {
+            Some(from) if from == run.after => format!("position {}", from.0),
+            Some(from) => format!("positions {} to {}", from.0, run.after.0),
+            None => format!("position {} and earlier", run.after.0),
+        };
+        let later = breaks.iter().map(|found| found.after);
+        let later = later.filter(|after| *after >= run.before).min();
+        let later = match later {
+            Some(to) if to == run.before => format!("position {}", to.0),
+            Some(to) => format!("positions {} to {}", run.before.0, to.0),
+            None => format!("position {} and later", run.before.0),
+        };
         StorageError::NotShipped {
             reason: format!(
                 "{what} is not covered: the database was restored to an earlier time, and \
-                 positions {} to {} are not of one history with what was shipped. Position {} \
-                 and earlier, and {} and later, can be restored",
-                self.after.0.saturating_add(1),
-                self.before.0.saturating_sub(1),
-                self.after.0,
-                self.before.0
+                 positions {} to {} are not of one history with what was shipped. Can be \
+                 restored: {earlier}, and {later}",
+                run.after.0.saturating_add(1),
+                run.before.0.saturating_sub(1),
             ),
         }
     }
@@ -105,4 +135,44 @@ pub async fn put(store: &Arc<dyn Blobs>, timeline: &Timeline, made: Break) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn made(after: u64, before: u64) -> Break {
+        Break {
+            after: LogPosition(after),
+            before: LogPosition(before),
+        }
+    }
+
+    /// What a refusal of `found` says can be restored.
+    fn restorable(found: Break, breaks: &[Break]) -> String {
+        let said = found.refusal("that", breaks).to_string();
+        said.split("Can be restored: ").nth(1).unwrap().to_string()
+    }
+
+    #[test]
+    fn a_refusal_names_no_position_another_break_refuses() {
+        // Overlapping, as after a second restore to the same point or one
+        // inside the first: one run, whichever of them is asked about.
+        for breaks in [[made(3, 8), made(3, 12)], [made(3, 8), made(7, 12)]] {
+            for found in breaks {
+                let said = restorable(found, &breaks);
+                assert_eq!(said, "position 3 and earlier, and position 12 and later");
+            }
+        }
+        // Apart: what lies between is named as it is, and no more.
+        let apart = [made(3, 8), made(10, 15)];
+        let said = restorable(apart[0], &apart);
+        assert_eq!(said, "position 3 and earlier, and positions 8 to 10");
+        let said = restorable(apart[1], &apart);
+        assert_eq!(said, "positions 8 to 10, and position 15 and later");
+        // Meeting at a position both histories have: it can be restored.
+        let meeting = [made(3, 8), made(8, 12)];
+        let said = restorable(meeting[0], &meeting);
+        assert_eq!(said, "position 3 and earlier, and position 8");
+    }
 }

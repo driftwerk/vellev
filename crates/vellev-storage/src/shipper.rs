@@ -677,10 +677,18 @@ impl Shipper {
             ),
             None => "no commit row is kept".into(),
         };
+        // Why `shipped` does not say where they parted, its row not kept.
+        let unsaid = || match unrowed.filter(|at| links.binary_search(at).is_err()) {
+            Some(at) => format!(
+                "no link is at position {}, which is said to be shipped",
+                at.0
+            ),
+            None => trimmed(),
+        };
         for position in links.iter().copied().rev().filter(|at| *at <= committed) {
             if oldest.is_none_or(|oldest| position < oldest) {
                 let Some(shared) = by_shipped else {
-                    return Ok(Err(trimmed()));
+                    return Ok(Err(unsaid()));
                 };
                 // Read, not only listed, before it is trusted.
                 let link = link_at(&self.backup, &timeline, shared).await?;
@@ -702,7 +710,23 @@ impl Shipper {
         // No row at all, or shipped, its row not kept, and no link of it:
         // nothing below is guessed.
         if oldest.is_none() || (unrowed.is_some() && by_shipped.is_none()) {
-            return Ok(Err(trimmed()));
+            return Ok(Err(unsaid()));
+        }
+        // `forget_history` may have taken rows since `oldest` was read, a
+        // matching one among them: nothing was then found because it is gone.
+        if row_at(LogPosition(1)).await?.map(|row| row.position) != oldest {
+            return Ok(Err(
+                "commit rows were trimmed while they were read: ask again".into(),
+            ));
+        }
+        // What is shipped is of this database's history, so a row should
+        // have matched a link at or below it.
+        if let Some(shipped) = shipped.filter(|shipped| lowest <= *shipped) {
+            return Ok(Err(format!(
+                "no commit row names the commit of any link up to position {}, which is said \
+                 to be shipped: it cannot be told where the histories parted",
+                shipped.0
+            )));
         }
         Ok(Ok(Parting {
             shared: LogPosition(lowest.0.saturating_sub(1)),

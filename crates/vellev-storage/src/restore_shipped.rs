@@ -157,7 +157,7 @@ async fn unbroken(
     for found in breaks {
         match point {
             Point::Position(wanted) if found.has(wanted) => {
-                return Err(found.refusal(&format!("position {}", wanted.0)))
+                return Err(found.refusal(&format!("position {}", wanted.0), breaks))
             }
             // Which history was current cannot be told between the commit
             // both share and the one shipping started again at.
@@ -175,7 +175,7 @@ async fn unbroken(
                 };
                 let after_shared = made(found.after).await?.is_none_or(|at| moment > at);
                 if after_shared && made(found.before).await?.is_none_or(|at| moment < at) {
-                    return Err(found.refusal("that moment"));
+                    return Err(found.refusal("that moment", breaks));
                 }
             }
             _ => {}
@@ -300,7 +300,7 @@ pub async fn assemble(
     let mut broken = None;
     for target in resolved(store, timeline, candidates, point).await? {
         if let Some(found) = breaks.iter().find(|found| found.has(target)) {
-            return Err(found.refusal(&format!("position {}", target.0)));
+            return Err(found.refusal(&format!("position {}", target.0), &breaks));
         }
         match assembled(store, timeline, &positions, target, newest_shipped).await {
             Ok(assembled) => return Ok(assembled),

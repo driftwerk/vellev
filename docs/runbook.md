@@ -306,9 +306,9 @@ deletes nothing, begins no run, and does not turn shipping on or off.
 | --- | --- | --- |
 | `ok` | Shipped, or nothing waits, or what waits has waited under three sweeps (6 seconds at the default `ship_every` of 2). | Nothing. |
 | `behind` | A commit has waited three sweeps or more. | A few under write load are normal. If it stays, look at `vellev_shipping_failures_total` and the backup store. |
-| `stalled` | The run stopped and `stalled` says why. It never skips a commit, and ships nothing more until it is looked into. | Page. See the reason; do not clear it by restoring over the tenant. |
+| `stalled` | The run stopped and `stalled` says why. It never skips a commit, and ships nothing more until it is looked into. | Page. See the reason. After the coordinator's database was restored, see "Starting shipping again after the database was restored"; otherwise do not clear it by restoring over the tenant. |
 | `bootstrapping` | Committed, and the run has yet to begin: it begins at a checkpoint, and waits for the tenant to be flushed. | If it stays for an hour, no node holds the tenant: it begins when one does. |
-| `paused` | A node of a release before protocol 3 is registered, and nothing is shipped while one is. What was shipped stays. | Finish the roll. |
+| `paused` | A node of a release before protocol 4 is registered, and the node asked ships nothing while one is; old nodes still running go on shipping. A node that crashed stays registered for up to a day. What was shipped stays. | Finish the roll. |
 | `off` | The node asked does not ship: shipping is not on, or there is no backup store. | Nothing, unless it is meant to ship. |
 
 `committed` is the position of the tenant's last commit, `shipped` the
@@ -653,6 +653,16 @@ keep node clocks on NTP, and watch for clock steps on database failover.
 The run shows `stalled` with a reason that begins `T8:` (the backup store is
 ahead) or `fork:` (writes passed the old links before a shipper looked).
 
+It can also read `the commit at position N names no head of it made on the
+commit before`: a shipper caught by the database restore noted as shipped a
+position of the lost history, and new writes then passed it. The step
+refuses this one: see "If the step is refused".
+
+**Do this promptly, within the restore window** (14 days by default). What
+says where the histories parted is forgotten as the window passes. And
+while a run is stalled its files and commit rows are kept, so storage
+grows.
+
 1. **First, take back what you want of the history the database lost.**
    `vellev backup restore --shipped-latest`, while the run is still stalled,
    puts the newest state shipped before the database restore back as a new
@@ -673,12 +683,30 @@ From then on the positions between `shared` and `base` are refused as not
 covered, as is a moment between the two commits. `shared` and earlier, and
 `base` and later, restore as before.
 
-A step that failed part way is finished by running it again (over the API,
-with the same `x-vellev-request`). It is refused unless the run is stalled
-for one of the two reasons above, where the link and the commit at a fork
-name one head (damage), at a fork at or below what is shipped, and where
-the commit rows needed to tell where the histories parted are trimmed and
-what was shipped does not settle it.
+A step that failed part way is finished by asking over the API again with
+the same `x-vellev-request`. The command draws a new request id each time,
+so running it again does not finish the first step: it starts another,
+which may commit another restore.
+
+#### If the step is refused
+
+It is refused unless the run is stalled with `T8:` or `fork:`, where the
+link and the commit at a fork name one head (damage), at a fork at or below
+what is shipped, and where it cannot be told where the histories parted:
+the commit rows needed are trimmed and what was shipped does not settle it.
+It also refuses while this node does not ship or a node of an older release
+is registered; finish the deploy and ask again. An answer that says rows
+were trimmed while they were read is worth asking once more.
+
+Otherwise there is no supported way to restart continuous backup of this
+tenant yet:
+
+- **Take an ordinary backup now** (`vellev backup ... take`), and see that
+  backups are taken as often as the tenant's recovery point needs: scheduled
+  ones are every `VELLEV_BACKUP_EVERY_SECS`, a day by default. Continuous
+  backup stays off for it.
+- **Tell the maintainers,** with the stall's reason and the refusal.
+- Do not edit the shipping rows, and delete or change nothing shipped.
 
 **Before shipped history is ever cleared by retention, retention must be
 checked against breaks:** nothing is to switch it on until then.

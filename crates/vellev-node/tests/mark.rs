@@ -26,6 +26,7 @@ use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{
     Coordinator, LogPosition, ManualClock, MemoryCoordinator, PartitionKey, PostgresCoordinator,
 };
+use vellev_storage::shipper::Shipper;
 use vellev_storage::{Mutation, State, StorageError};
 
 /// What a store is to do at its next request of a kind.
@@ -1109,9 +1110,18 @@ async fn started_again_and_restored_twice(forked: bool) {
     parted.ships_from(second.base).await;
     let after = held(&parted.backups).await;
     assert!(before.iter().all(|object| after.contains(object)));
+    // The two breaks overlap: nothing inside either is named as restorable.
+    let from = format!("position {} and later", second.base.0);
     for lost in [lost, made.base] {
         let refused = parted.restored(ShippedPoint::Position(lost)).await;
-        not_covered(refused, "not covered");
+        assert!(
+            matches!(
+                &refused,
+                Err(NodeError::Storage(StorageError::NotShipped { reason }))
+                    if reason.contains(&from)
+            ),
+            "{from}: {refused:?}"
+        );
     }
     let asked = ShippedPoint::Position(restored_to);
     parted.restored(asked).await.unwrap();
@@ -1325,12 +1335,132 @@ async fn the_step_finds_the_parting_once_history_is_forgotten_up_to_what_was_shi
     parted.ships_from(made.base).await;
 }
 
+/// A step cut after its break was put is finished from the two, though by
+/// then where the histories parted can no longer be told: a checkpoint is
+/// at `shipped + 1`, and the row at `shipped` is forgotten.
+#[tokio::test]
+async fn a_cut_step_is_finished_from_its_break_where_the_parting_cannot_be_told() {
+    let Some(parted) = parted(false).await else {
+        return;
+    };
+    let request = RequestId::generate();
+    refuse_rebase(&parted.database).await;
+    let failed = parted.step(request).await;
+    assert!(failed.is_err(), "{failed:?}");
+    let cut_at = committed(parted.coordinator.as_ref()).await;
+    allow_rebase(&parted.database).await;
+    assert_eq!(cut_at.0, parted.newest.0 + 1, "the step's checkpoint");
+    let at = parted
+        .database
+        .admin
+        .clone()
+        .database(&parted.database.name);
+    let noted = parted.newest.0;
+    for statement in [
+        format!("UPDATE vellev.shipping SET shipped = {noted}"),
+        format!("DELETE FROM vellev.commits WHERE position <= {noted}"),
+    ] {
+        run_on(at.clone(), statement).await;
+    }
+    // Another request has only the parting to go by.
+    let refused = parted.step(RequestId::generate()).await;
+    not_restartable(refused, "is a checkpoint");
+
+    let made = parted.step(request).await.unwrap();
+    assert_eq!(made.base, cut_at);
+    assert_eq!(made.shared, parted.restored_to);
+    parted.tenant.write(vec![note(50)]).await.unwrap();
+    parted.ships_from(made.base).await;
+}
+
+/// A backup store in which commit rows are forgotten as one file is read.
+#[derive(Debug)]
+struct Forgetting {
+    inner: Arc<dyn Blobs>,
+    /// The end of the key whose first read forgets them.
+    at: String,
+    database: PgConnectOptions,
+    statement: std::sync::Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl Blobs for Forgetting {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if key.ends_with(&self.at) {
+            let statement = self.statement.lock().unwrap().take();
+            if let Some(statement) = statement {
+                run_on(self.database.clone(), statement).await;
+            }
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// The row at `shipped` is forgotten after the oldest row was read, so the
+/// walk down passes the link it would have matched: refused, and not taken
+/// as the histories having parted below every link.
+#[tokio::test]
+async fn rows_forgotten_while_the_parting_is_looked_for_refuse_it() {
+    let Some(parted) = parted(false).await else {
+        return;
+    };
+    let acme = key("acme");
+    let run = parted.coordinator.shipping(&acme).await.unwrap();
+    let restored_to = parted.restored_to;
+    assert_eq!(run.shipped, Some(restored_to));
+    let identity = parted.coordinator.identity(&id("acme")).await.unwrap();
+    let cluster = parted.coordinator.cluster().await.unwrap();
+    let forgetting = Arc::new(Forgetting {
+        inner: parted.backups.clone(),
+        // The link of the lost history, the first the walk reads.
+        at: format!("/links/{:020}.link", restored_to.0 + 1),
+        database: parted
+            .database
+            .admin
+            .clone()
+            .database(&parted.database.name),
+        statement: std::sync::Mutex::new(Some(format!(
+            "DELETE FROM vellev.commits WHERE position <= {}",
+            restored_to.0
+        ))),
+    });
+    let shipper = Shipper::new(
+        parted.store.clone(),
+        forgetting.clone(),
+        parted.coordinator.clone(),
+        acme,
+        identity.unwrap().lineage,
+        cluster,
+    );
+    let at = committed(parted.coordinator.as_ref()).await;
+    let why = run.stalled.unwrap();
+    let found = shipper
+        .parting(run.incarnation, at, run.shipped, &why)
+        .await
+        .unwrap();
+    assert!(forgetting.statement.lock().unwrap().is_none(), "forgotten");
+    assert!(
+        matches!(&found, Err(refused) if refused.contains("trimmed while")),
+        "{found:?}"
+    );
+}
+
 /// Refused, with nothing committed or put: a fork over one head, which is
 /// damage; a fork at or below what is said to be shipped; another reason;
 /// rows trimmed with nothing said to be shipped, or with the link of what
 /// was shipped gone or unreadable; with what is said to be shipped a commit
-/// of the history lost, or followed by a checkpoint; and a record that cannot be read, which a restore does
-/// not take for no break either.
+/// of the history lost, or followed by a checkpoint; no row naming any link
+/// up to what is said to be shipped; and a record that cannot be read, which
+/// a restore does not take for no break either.
 #[tokio::test]
 async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
     for by in [
@@ -1342,9 +1472,10 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
         "link unreadable",
         "lost history",
         "checkpoint next",
+        "no row matches",
         "unreadable",
     ] {
-        let forked = by == "shipped past the fork" || by == "lost history";
+        let forked = by == "shipped past the fork";
         let Some(parted) = parted(forked).await else {
             return;
         };
@@ -1379,30 +1510,38 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
             // after what is shared, of which the link is the lost history's.
             let noted = parted.restored_to.0 + 1;
             assert!(noted < parted.newest.0);
+            // The commit at `noted + 1`: a log, or a checkpoint.
             if by == "checkpoint next" {
                 parted.tenant.flush().await.unwrap();
-                let at = committed(parted.coordinator.as_ref()).await;
-                assert_eq!(at.0, noted + 1, "the flush's checkpoint");
+            } else {
+                parted.tenant.write(vec![note(60)]).await.unwrap();
             }
+            let at = committed(parted.coordinator.as_ref()).await;
+            assert_eq!(at.0, noted + 1);
             let at = parted
                 .database
                 .admin
                 .clone()
                 .database(&parted.database.name);
-            let mut set = vec![
+            // The stall stays `T8:`, of the store ahead.
+            for statement in [
                 format!("UPDATE vellev.shipping SET shipped = {noted}"),
                 format!("DELETE FROM vellev.commits WHERE position <= {noted}"),
-            ];
-            if by == "lost history" {
-                set.push(format!(
-                    "UPDATE vellev.shipping SET stalled = \
-                     'fork: the link at position {} is of another commit'",
-                    noted + 1
-                ));
-            }
-            for statement in set {
+            ] {
                 run_on(at.clone(), statement).await;
             }
+        }
+        if by == "no row matches" {
+            let at = parted
+                .database
+                .admin
+                .clone()
+                .database(&parted.database.name);
+            let rename = format!(
+                "UPDATE vellev.commits SET head = head || 'x' WHERE position <= {}",
+                parted.restored_to.0
+            );
+            run_on(at, rename).await;
         }
         if by == "trimmed" || by.starts_with("link ") {
             let at = parted
@@ -1458,7 +1597,9 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
             "shipped past the fork" => not_restartable(refused, "is shipped"),
             "lost history" => not_restartable(refused, "is not of the database's history"),
             "checkpoint next" => not_restartable(refused, "is a checkpoint"),
-            "trimmed" | "link missing" => not_restartable(refused, "trimmed"),
+            "no row matches" => not_restartable(refused, "no commit row names"),
+            "trimmed" => not_restartable(refused, "trimmed"),
+            "link missing" => not_restartable(refused, "no link is at position"),
             "link unreadable" => assert!(
                 matches!(
                     refused,
