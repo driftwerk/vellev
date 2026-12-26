@@ -2863,6 +2863,12 @@ impl State {
         (wanted, bytes)
     }
 
+    /// Why `mutations`, written now in `format`, could not be made, if they
+    /// could not.
+    pub fn cannot_be_made(&self, mutations: &[Mutation], format: u16) -> Option<StorageError> {
+        Draft::new(self, format).batch(mutations).err()
+    }
+
     pub fn get(&self, collection: &CollectionName, id: ObjectId) -> Option<Live<'_>> {
         self.row(self.catalog.get(collection)?.0, id)
     }

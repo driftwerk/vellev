@@ -1616,6 +1616,22 @@ impl Tenant {
         }
     }
 
+    /// What `batch`, refused for room with `refused`, is told: one that
+    /// cannot be made as things are is told why instead, where it would
+    /// otherwise be sent away for want of room.
+    fn for_room(&self, batch: &Batch, refused: NodeError) -> NodeError {
+        if !matches!(
+            refused,
+            NodeError::OverCapacity { .. } | NodeError::TooLarge { .. }
+        ) {
+            return refused;
+        }
+        match self.work.writer.cannot_be_made(&batch.mutations) {
+            Some(why) => self.work.told(why),
+            None => refused,
+        }
+    }
+
     /// Ask for room with `ask`, saying whether `batch` only corrects rows
     /// there are once that is what it turns on.
     fn asked<T>(
@@ -1686,11 +1702,14 @@ impl Tenant {
                 .request
                 .is_some_and(|request| self.read(|state| state.answered(request)))
             {
-                return Err(given_back(NodeError::TooLarge {
-                    tenant: self.work.id.clone(),
-                    reckoned,
-                    limit,
-                }));
+                return Err(given_back(self.for_room(
+                    &batch,
+                    NodeError::TooLarge {
+                        tenant: self.work.id.clone(),
+                        reckoned,
+                        limit,
+                    },
+                )));
             }
         }
         // Kept with the batch until its rows are applied, and counted as
@@ -1711,7 +1730,7 @@ impl Tenant {
                     .is_some_and(|request| self.read(|state| state.answered(request)));
             match answered {
                 true => Ok(()),
-                false => Err(given_back(refused)),
+                false => Err(given_back(self.for_room(&batch, refused))),
             }
         };
         if weighed {

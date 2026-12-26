@@ -3044,6 +3044,13 @@ impl Writer {
         self.partition.wanted(mutations, self.writes())
     }
 
+    /// [`State::cannot_be_made`] of a write made now.
+    pub fn cannot_be_made(&self, mutations: &[Mutation]) -> Option<StorageError> {
+        let format = self.writes();
+        self.partition
+            .read(|state| state.cannot_be_made(mutations, format))
+    }
+
     /// [`State::foreseen`] of a write made now.
     pub fn foreseen(&self, mutations: &[Mutation]) -> (Vec<(Embedding, String)>, usize) {
         self.partition.foreseen(mutations, self.writes())
