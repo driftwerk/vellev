@@ -1829,6 +1829,8 @@ async fn a_write_waits_for_a_second_holder_that_stops_too_and_is_applied_once() 
     assert_eq!(waiting(&peer), Some(0.0));
 }
 
+/// Of the node that waits only: the stand-in reads all of what it refuses,
+/// and a node that stops does not.
 #[tokio::test]
 async fn a_large_write_waits_at_its_size_and_is_sent_whole() {
     const SPACES: usize = 2 * 1024 * 1024;

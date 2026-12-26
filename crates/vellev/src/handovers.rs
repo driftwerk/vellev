@@ -50,7 +50,8 @@ const LOOKED_UP_EVERY: Duration = Duration::from_millis(250);
 /// How many look-ups writes that wait have made at once, whatever the
 /// tenants: so that they leave the database's connections to the leases and
 /// commits. Each keeps its turn until the coordinator has answered or has
-/// given it up (`VELLEV_DATABASE_TIMEOUT_SECS`), whoever still waits for it.
+/// given it up (`VELLEV_DATABASE_TIMEOUT_SECS`), whoever still waits for it;
+/// one given up may keep its connection until the database answers.
 /// What [`holder_now`] asks after a wait is not counted.
 const LOOKED_UP_AT_ONCE: usize = 2;
 /// The most bytes of requests' bodies that wait at once.
