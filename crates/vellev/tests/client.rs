@@ -856,8 +856,8 @@ mod releasing {
     pub(super) struct Releasing {
         inner: Arc<dyn Coordinator>,
         pub(super) releases: Gate,
-        /// Its look-ups of who holds a tenant.
-        pub(super) looks: Gate,
+        /// Whether look-ups of who holds a tenant are held, every one.
+        pub(super) looks_held: tokio::sync::watch::Sender<bool>,
     }
 
     impl Releasing {
@@ -865,7 +865,7 @@ mod releasing {
             Arc::new(Self {
                 inner: cluster.coordinator(),
                 releases: Gate::default(),
-                looks: Gate::default(),
+                looks_held: tokio::sync::watch::Sender::new(false),
             })
         }
     }
@@ -912,7 +912,8 @@ mod releasing {
         }
 
         async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>> {
-            self.looks.pass(&key.tenant.to_string()).await;
+            let mut held = self.looks_held.subscribe();
+            let _ = held.wait_for(|held| !*held).await;
             self.inner.holder(key).await
         }
         async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
@@ -1663,16 +1664,15 @@ async fn a_write_a_stopping_holder_refused_is_sent_to_the_next_and_applied_once(
     const CHANGES: &str = "/v1/tenants/acme/changes";
     let add_one = json!({ "changes": increment() });
     let http = patient();
+    coordinator.looks_held.send_replace(true);
     let write = answered(&http, Method::POST, &peer.url, CHANGES, Some(add_one));
     let hand_over = async {
         while asked.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        coordinator.looks.arm("acme");
-        coordinator.looks.held().await;
         first.stop().await;
         next.ok(Method::PUT, &object(2), Some(stored())).await;
-        coordinator.looks.release();
+        coordinator.looks_held.send_replace(false);
     };
     let both = async { tokio::join!(write, hand_over) };
     let ((status, _, body), ()) = tokio::time::timeout(Duration::from_secs(60), both)

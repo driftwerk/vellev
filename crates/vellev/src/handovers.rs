@@ -43,7 +43,8 @@ pub(crate) const SENT_ON_WITH: Duration = Duration::from_secs(10);
 /// How often the holder of a tenant is looked up, however many wait for it.
 const LOOKED_UP_EVERY: Duration = Duration::from_millis(250);
 /// How many look-ups are made at once, whatever the tenants: so that they
-/// leave the database's connections to the leases and commits.
+/// leave the database's connections to the leases and commits. One given up
+/// may keep its connection until the database answers.
 const LOOKED_UP_AT_ONCE: usize = 2;
 /// How long a look-up may take, so that one that hangs does not keep the
 /// others from being made.
@@ -203,7 +204,10 @@ impl Look {
                         tracing::debug!(%tenant, %error, "the holder of a tenant was not looked up");
                         Some(holder.clone())
                     }
-                    Err(_) => Some(holder.clone()),
+                    Err(_) => {
+                        tracing::debug!(%tenant, "looking up the holder of a tenant took too long");
+                        Some(holder.clone())
+                    }
                 };
                 *last = Some((Instant::now(), found.clone()));
                 found
