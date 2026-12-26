@@ -45,6 +45,9 @@ const LOOKED_UP_EVERY: Duration = Duration::from_millis(250);
 /// How many look-ups are made at once, whatever the tenants: so that they
 /// leave the database's connections to the leases and commits.
 const LOOKED_UP_AT_ONCE: usize = 2;
+/// How long a look-up may take, so that one that hangs does not keep the
+/// others from being made.
+const LOOKED_UP_WITHIN: Duration = Duration::from_secs(2);
 /// The most bytes of requests' bodies that wait at once.
 const ROOM: usize = 64 * 1024 * 1024;
 /// The least a request that waits is counted as, whatever its body: so that
@@ -193,10 +196,15 @@ impl Look {
             Some((at, found)) if at.elapsed() < LOOKED_UP_EVERY => found.clone(),
             _ => {
                 let _turn = looking.acquire().await;
-                let found = node.holder(tenant).await.unwrap_or_else(|error| {
-                    tracing::debug!(%tenant, %error, "the holder of a tenant was not looked up");
-                    Some(holder.clone())
-                });
+                let looked_up = tokio::time::timeout(LOOKED_UP_WITHIN, node.holder(tenant));
+                let found = match looked_up.await {
+                    Ok(Ok(found)) => found,
+                    Ok(Err(error)) => {
+                        tracing::debug!(%tenant, %error, "the holder of a tenant was not looked up");
+                        Some(holder.clone())
+                    }
+                    Err(_) => Some(holder.clone()),
+                };
                 *last = Some((Instant::now(), found.clone()));
                 found
             }

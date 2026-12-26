@@ -641,8 +641,8 @@ When the stopping node refuses a write another node sent on to it, for a
 tenant it still holds, the node that sent it on waits up to 10 seconds for
 the tenant to be let go, then sends the write to whoever holds it or takes
 the tenant up itself. The refusal is passed back at once if that node is
-stopping too, if 1,024 writes or 64 MiB of them wait there already, or if it
-is a restore.
+stopping too, if it has no room for the write to wait (64 MiB in all, each
+write counted as at least 64 KiB), or if it is a restore.
 
 ```sh
 call() { curl -sS -H 'authorization: Bearer dev-key' -H 'content-type: application/json' "$@"; }
