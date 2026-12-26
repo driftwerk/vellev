@@ -1172,6 +1172,13 @@ mod tests {
         let busy = axum::http::StatusCode::TOO_MANY_REQUESTS;
         let vellev = node_asking(busy, "3", refuses_first(1)).await;
         vellev.load(&[row("waits")]).await.unwrap();
+        // The refusal kept is as old as the wait that followed it, at least.
+        let kept = vellev.last_refusal();
+        let age = kept
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(" s ago)"))
+            .and_then(|(age, _)| age.parse::<u64>().ok());
+        assert!(age.is_some_and(|age| age >= 3), "{kept}");
     }
 
     /// One batch is refused for longer than the limit while others go in.
