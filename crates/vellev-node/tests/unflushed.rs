@@ -1992,3 +1992,43 @@ async fn rows_without_vectors_are_refused_for_good_at_once() {
         "{refused:?}"
     );
 }
+
+/// A write refused for dead rows starts reclaiming them: the rewrite that
+/// makes due, which the ordinary rule does not, reads as unsettled at once,
+/// before anything has run for it.
+#[tokio::test]
+async fn a_rewrite_due_once_a_write_is_refused_for_dead_rows_reads_as_unsettled() {
+    let node = node_of_capacity(900 * 1024);
+    let acme = tenant(&node, "acme").await;
+    let titled = |n: u128, bytes: usize| {
+        let mut row = note(n);
+        if let Mutation::Upsert { properties, .. } = &mut row {
+            properties.insert("title".into(), "x".repeat(bytes).into());
+        }
+        row
+    };
+    let mut rows: Vec<Mutation> = (1..21).map(note).collect();
+    rows.push(titled(0, 400_000));
+    acme.write(rows).await.unwrap();
+    acme.flush().await.unwrap();
+    acme.write(vec![Mutation::Delete {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(0)),
+        only_if_version: None,
+    }])
+    .await
+    .unwrap();
+    acme.flush().await.unwrap();
+    until("never settled", || node.unsettled() == 0).await;
+
+    let refused = acme.write(vec![titled(30, 150_000)]).await;
+
+    // Nothing is awaited from the refusal to here, and the runtime has one
+    // thread: no flush and no merge round has run.
+    let unsettled = node.unsettled();
+    assert!(
+        matches!(refused, Err(NodeError::Full { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(unsettled, 1, "read as settled with its rewrite due");
+}
