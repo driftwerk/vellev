@@ -64,6 +64,7 @@ use futures::StreamExt;
 use sha2::{Digest, Sha256};
 
 use crate::blobs::{Blobs, Created, Layout};
+use crate::breaks::{self, Break};
 use crate::coordinator::{
     ClusterId, Coordinator, CoordinatorError, Incarnation, Lineage, LogPosition, PartitionKey,
     RestorePoint, ShipBase,
@@ -71,6 +72,7 @@ use crate::coordinator::{
 use crate::format::{decode_head, Framed, Head as Stored, Kind, Manifest};
 use crate::link::{self, Before, Body, Gap, Head, Header, Needed, Sum, Timeline, Unlinkable};
 use crate::prefix::{Found, Prefix};
+use crate::restore_shipped::{link_at, positions};
 use crate::{Result, StorageError};
 
 /// How many times the backup store is asked what is past the committed
@@ -133,10 +135,19 @@ pub enum Stall {
     /// is past the position committed: a verdict of the node's own
     /// ([`Self::is_local`]).
     NotListed { why: String },
+    /// The commit at `position` is inside a break: a position the
+    /// database's history and what was shipped are not one at (DW-1139),
+    /// so no restore would answer for its link. A run of a database
+    /// restored once more. Starting shipping again takes it past.
+    InBreak {
+        position: LogPosition,
+        after: LogPosition,
+        before: LogPosition,
+    },
 }
 
 /// Every [`Stall::reason`], in the order [`stalls_taken`] counts them.
-pub const STALL_REASONS: [&str; 11] = [
+pub const STALL_REASONS: [&str; 12] = [
     "fork",
     "base_row_missing",
     "not_created",
@@ -148,6 +159,7 @@ pub const STALL_REASONS: [&str; 11] = [
     "newer_version",
     "store_ahead",
     "not_listed",
+    "in_break",
 ];
 
 static STALLS: [std::sync::atomic::AtomicU64; STALL_REASONS.len()] =
@@ -174,6 +186,7 @@ impl Stall {
             Stall::NewerVersion { .. } => 8,
             Stall::StoreAhead { .. } => 9,
             Stall::NotListed { .. } => 10,
+            Stall::InBreak { .. } => 11,
         }]
     }
 
@@ -200,6 +213,13 @@ impl Stall {
     }
 }
 
+/// A run as [`Shipper::ship_batch`] checked it on its first batch.
+#[derive(Debug)]
+struct RunChecked {
+    run: (Incarnation, LogPosition),
+    breaks: Arc<[Break]>,
+}
+
 /// What a checkpoint's row comes to as a base.
 enum Checked {
     /// Its file is not in the primary store.
@@ -207,6 +227,24 @@ enum Checked {
     /// Its restore starts below what the run keeps rows for.
     Below,
     Base(ShipBase),
+}
+
+/// How [`Stall::Fork`] and [`Stall::StoreAhead`] begin, as the coordinator
+/// holds them.
+const FORK: &str = "fork: the link at position ";
+const STORE_AHEAD: &str = "T8: ";
+
+/// How [`Stall::InBreak`] begins, as the coordinator holds it.
+const IN_BREAK: &str = "break: ";
+
+/// Where a run's history parted from the database's: see
+/// [`Shipper::parting`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parting {
+    /// The last position both share.
+    pub shared: LogPosition,
+    /// The newest position any link is of.
+    pub newest: LogPosition,
 }
 
 /// What [`Stall::PrimaryMissing`] says after the key.
@@ -232,6 +270,16 @@ impl fmt::Display for Stall {
                 position.0
             ),
             Stall::PrimaryMissing { key } => write!(f, "{key}{PRIMARY_MISSING}"),
+            Stall::InBreak {
+                position,
+                after,
+                before,
+            } => write!(
+                f,
+                "{IN_BREAK}the commit at position {} is between positions {} and {}, where the \
+                 database's history and what was shipped are not one: start shipping again",
+                position.0, after.0, before.0
+            ),
             Stall::Corrupt { key, why } => write!(f, "{key} is corrupt: {why}"),
             Stall::NotTheRowsHead { position } => write!(
                 f,
@@ -355,8 +403,12 @@ pub struct Shipper {
     lineage: Lineage,
     cluster: ClusterId,
     /// The run whose backup store this shipper has found nothing past the
-    /// committed position in, by its incarnation and base.
-    checked: Arc<Mutex<Option<(Incarnation, LogPosition)>>>,
+    /// committed position in, by its incarnation and base, and the breaks
+    /// its timeline had then. A step puts its break before it bases the
+    /// run anew, which is checked anew. A node that keeps running through a
+    /// database restore back to the same base keeps its old list until it
+    /// exits.
+    checked: Arc<Mutex<Option<RunChecked>>>,
     /// The checkpoint files this shipper has copied, by where they are in
     /// the backup store, with the size and sum they were copied with: a
     /// checkpoint lists every segment there is, and a file is immutable
@@ -589,6 +641,220 @@ impl Shipper {
         }
     }
 
+    /// Where the run stalled as `why` says, at the committed position
+    /// `committed`, parted from the database's history (DW-1139): none, and
+    /// why, where the stall is not of a database restored, or it cannot be
+    /// told where the two parted.
+    ///
+    /// `shipped` is what the run has shipped, as the database has it. Its
+    /// links up to there are of the database's own history, and
+    /// `forget_history` keeps rows only from the one after: where the walk
+    /// down finds the rows trimmed, `shipped` is shared, if a link is there,
+    /// no row is kept at or below it, and the database's history is built on
+    /// the commit the link is of ([`Self::built_on`]).
+    pub async fn parting(
+        &self,
+        incarnation: Incarnation,
+        committed: LogPosition,
+        shipped: Option<LogPosition>,
+        why: &str,
+    ) -> Result<std::result::Result<Parting, String>> {
+        let timeline = self.timeline(incarnation);
+        let row_at = |position: LogPosition| async move {
+            let before = LogPosition(position.0.saturating_sub(1));
+            let rows = self
+                .coordinator
+                .commits_after(&self.key, incarnation, before, 1)
+                .await?;
+            Ok::<_, StorageError>(rows.into_iter().next())
+        };
+        if let Some(rest) = why.strip_prefix(FORK) {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let Ok(position) = digits.parse().map(LogPosition) else {
+                return Ok(Err(format!("the stall names no position: {why}")));
+            };
+            // The same head under other fields is damage, not two histories.
+            let link = link_at(&self.backup, &timeline, position).await?;
+            let row = row_at(position)
+                .await?
+                .filter(|row| row.position == position);
+            if row.is_none_or(|row| row.head.0 == link.header.key) {
+                return Ok(Err(format!(
+                    "the link at position {} and the commit there do not name two heads: \
+                     this is damage, not a database restored",
+                    position.0
+                )));
+            }
+            if let Some(shipped) = shipped.filter(|shipped| position <= *shipped) {
+                return Ok(Err(format!(
+                    "the run stalled at position {} though it says position {} is shipped: \
+                     it cannot be told where the histories parted",
+                    position.0, shipped.0
+                )));
+            }
+        } else if !why.starts_with(STORE_AHEAD) && !why.starts_with(IN_BREAK) {
+            return Ok(Err(format!(
+                "the run stalled for another reason than a database restored: {why}"
+            )));
+        }
+        let links = positions(&self.backup, &timeline).await?;
+        let (Some(lowest), Some(newest)) = (links.first().copied(), links.last().copied()) else {
+            return Ok(Err("no link is shipped".into()));
+        };
+        let oldest = row_at(LogPosition(1)).await?.map(|row| row.position);
+        // What was shipped, where its row is no longer kept.
+        let unrowed = shipped.filter(|at| oldest.is_none_or(|oldest| *at < oldest));
+        let by_shipped = unrowed.filter(|at| *at <= committed && links.binary_search(at).is_ok());
+        let trimmed = || match oldest {
+            Some(oldest) => format!(
+                "the commit rows needed to tell where the histories parted are trimmed: \
+                 the oldest kept is at position {}",
+                oldest.0
+            ),
+            None => "no commit row is kept".into(),
+        };
+        // Why `shipped` does not say where they parted, its row not kept.
+        let unsaid = || match unrowed.filter(|at| links.binary_search(at).is_err()) {
+            Some(at) => format!(
+                "no link is at position {}, which is said to be shipped",
+                at.0
+            ),
+            None => trimmed(),
+        };
+        for position in links.iter().copied().rev().filter(|at| *at <= committed) {
+            if oldest.is_none_or(|oldest| position < oldest) {
+                let Some(shared) = by_shipped else {
+                    return Ok(Err(unsaid()));
+                };
+                // Read, not only listed, before it is trusted.
+                let link = link_at(&self.backup, &timeline, shared).await?;
+                let built = self.built_on(incarnation, shared, &link.header.key);
+                return Ok(built.await?.map(|()| Parting { shared, newest }));
+            }
+            let Some(row) = row_at(position).await? else {
+                continue;
+            };
+            if row.position == position
+                && link_at(&self.backup, &timeline, position).await?.header.key == row.head.0
+            {
+                return Ok(Ok(Parting {
+                    shared: position,
+                    newest,
+                }));
+            }
+        }
+        // No row at all, or shipped, its row not kept, and no link of it:
+        // nothing below is guessed.
+        if oldest.is_none() || (unrowed.is_some() && by_shipped.is_none()) {
+            return Ok(Err(unsaid()));
+        }
+        // `forget_history` may have taken rows since `oldest` was read, a
+        // matching one among them: nothing was then found because it is gone.
+        if row_at(LogPosition(1)).await?.map(|row| row.position) != oldest {
+            return Ok(Err(
+                "commit rows were trimmed while they were read: ask again".into(),
+            ));
+        }
+        // What is shipped is of this database's history, so a row should
+        // have matched a link at or below it.
+        if let Some(shipped) = shipped.filter(|shipped| lowest <= *shipped) {
+            return Ok(Err(format!(
+                "no commit row names the commit of any link up to position {}, which is said \
+                 to be shipped: it cannot be told where the histories parted",
+                shipped.0
+            )));
+        }
+        // The database went back to before the first link: none is shared.
+        Ok(Ok(Parting {
+            shared: LogPosition(0),
+            newest,
+        }))
+    }
+
+    /// Whether the database's history is built on the commit whose head is
+    /// `head`, at `position`, a commit whose row is not kept: by the head
+    /// committed, if that is the position, else by the `prev` of the log
+    /// committed next. `shipped` alone does not say so: it is noted without
+    /// asking whether this database has the commit, so a shipper caught by a
+    /// database restore may have noted one of the history lost. Why not, if
+    /// it is not or cannot be told.
+    async fn built_on(
+        &self,
+        incarnation: Incarnation,
+        position: LogPosition,
+        head: &str,
+    ) -> Result<std::result::Result<(), String>> {
+        let refused = |why: &str| {
+            Ok(Err(format!(
+                "it cannot be told that the commit shipped at position {} is of the database's \
+                 history: {why}",
+                position.0
+            )))
+        };
+        let other = || {
+            Ok(Err(format!(
+                "the commit shipped at position {} is not of the database's history",
+                position.0
+            )))
+        };
+        let Some(committed) = self.coordinator.committed(&self.key).await? else {
+            return refused("nothing is committed");
+        };
+        if committed.incarnation == incarnation && committed.log_position == position {
+            return match committed.manifest {
+                Some(at) if at.0 == head => Ok(Ok(())),
+                _ => other(),
+            };
+        }
+        let rows = self
+            .coordinator
+            .commits_after(&self.key, incarnation, position, 1)
+            .await?;
+        let next = LogPosition(position.0.saturating_add(1));
+        let Some(row) = rows.into_iter().next().filter(|row| row.position == next) else {
+            return refused("no commit row is kept for the position after it");
+        };
+        let key = &row.head.0;
+        match Layout(&self.key).named_by(key).map(|named| named.kind) {
+            Some("log") => {}
+            Some("manifest") => {
+                return refused(
+                    "the commit after it is a checkpoint, which does not name the commit before it",
+                )
+            }
+            _ => return refused("the commit after it names no log"),
+        }
+        // All of it is read, a part at a time and not held, as it may be
+        // large: what its start says is used only once its checksum holds.
+        let mut parts = self.primary.parts(key);
+        let mut prefix = Prefix::new(key);
+        let mut framed = Framed::default();
+        while let Some(part) = parts.next().await {
+            let part = match part {
+                Ok(part) => part,
+                Err(StorageError::Missing { .. }) => return refused("the log after it is missing"),
+                Err(error) => return Err(error),
+            };
+            framed.update(&part);
+            prefix.feed(&part)?;
+        }
+        framed.came(key, Kind::Log)?;
+        let found = prefix.finish()?;
+        if found.position != next {
+            return refused("the log after it says it is of another position");
+        }
+        match found.prev.as_deref() == Some(head) {
+            true => Ok(Ok(())),
+            false => other(),
+        }
+    }
+
+    /// The newest position a link of `incarnation`'s timeline is of.
+    pub async fn newest_linked(&self, incarnation: Incarnation) -> Result<Option<LogPosition>> {
+        let links = positions(&self.backup, &self.timeline(incarnation)).await?;
+        Ok(links.last().copied())
+    }
+
     /// The position of the head `why` says is missing from the primary
     /// store, if `why` is the stall of a run that met one
     /// ([`Stall::PrimaryMissing`], as the coordinator holds it as text).
@@ -757,15 +1023,33 @@ impl Shipper {
         // Once a run, on its first batch here: on a run's start, a re-base
         // or a handover to this shipper (bootstrap note C).
         let run = (incarnation, base.position);
-        if *self.checked.lock().expect("never poisoned") != Some(run) {
-            match self.past_committed(&timeline).await? {
-                Past::Nothing => *self.checked.lock().expect("never poisoned") = Some(run),
+        let checked = self
+            .checked
+            .lock()
+            .expect("never poisoned")
+            .as_ref()
+            .filter(|checked| checked.run == run)
+            .map(|checked| checked.breaks.clone());
+        let breaks = match checked {
+            Some(breaks) => breaks,
+            None => match self.past_committed(&timeline).await? {
+                Past::Nothing => match self.breaks_of(&timeline).await? {
+                    Ok(read) => {
+                        let breaks: Arc<[Break]> = read.into();
+                        *self.checked.lock().expect("never poisoned") = Some(RunChecked {
+                            run,
+                            breaks: breaks.clone(),
+                        });
+                        breaks
+                    }
+                    Err(stall) => return self.stall(incarnation, &base, seen, None, stall).await,
+                },
                 Past::OtherIncarnation => return Ok(Batch::Idle(Idle::OtherIncarnation)),
                 Past::Stall(stall) => {
                     return self.stall(incarnation, &base, seen, None, stall).await
                 }
-            }
-        }
+            },
+        };
         // A cap left behind what was shipped, by a batch that noted and
         // then failed before raising it, is raised first.
         if let Some(shipped) = shipping
@@ -794,6 +1078,16 @@ impl Shipper {
             .await?;
         let mut through = None;
         for row in &rows {
+            // Its link would read as shipped, and every restore of it be
+            // refused.
+            if let Some(found) = breaks.iter().find(|found| found.has(row.position)) {
+                let stall = Stall::InBreak {
+                    position: row.position,
+                    after: found.after,
+                    before: found.before,
+                };
+                return self.stall(incarnation, &base, seen, through, stall).await;
+            }
             let made = match self.ship(&timeline, &base, last.as_ref(), row).await {
                 Ok(made) => made,
                 Err(error) => {
@@ -820,6 +1114,24 @@ impl Shipper {
             through,
             stalled: None,
         })
+    }
+
+    /// The breaks of `timeline`, read only where a first file is listed
+    /// under them: one short request where there is none. A listing that
+    /// fails is never read as there being no break.
+    async fn breaks_of(
+        &self,
+        timeline: &Timeline,
+    ) -> Result<std::result::Result<Vec<Break>, Stall>> {
+        let under = breaks::prefix(timeline);
+        match self.backup.list_from(&under, &under, 1).await {
+            Ok(listed) if listed.is_empty() => Ok(Ok(Vec::new())),
+            Ok(_) => Ok(Ok(breaks::read(&self.backup, timeline).await?)),
+            Err(StorageError::NotListed { reason, .. }) => {
+                Ok(Err(Stall::NotListed { why: reason }))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether the backup store holds anything of `timeline` past the

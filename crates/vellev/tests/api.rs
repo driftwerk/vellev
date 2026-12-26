@@ -697,8 +697,15 @@ async fn the_description_covers_every_route_that_needs_a_key() {
                 .map(move |method| (method.to_uppercase(), path.clone()))
         })
         .collect();
-    // 28: the backup status is one operation more (DW-668).
-    assert_eq!(operations.len(), 28, "{operations:?}");
+    // 29: starting shipping again is one operation more (DW-1139), and only
+    // an admin's.
+    let restart = "/v1/tenants/{tenant}/backups/shipping-restart";
+    assert!(
+        operations.contains(&("POST".to_string(), restart.to_string())),
+        "{operations:?}"
+    );
+    assert!(vellev::server::ADMIN_ONLY.contains(&restart));
+    assert_eq!(operations.len(), 29, "{operations:?}");
 
     served.with_notes(supplied()).await;
     for (method, path) in &operations {

@@ -230,3 +230,26 @@ async fn a_restore_is_not_sent_on_while_a_node_of_the_release_before_runs() {
         .await;
     assert_eq!(titles(&holding).await, ["note 1"]);
 }
+
+/// DW-1139: starting shipping again commits a restore, so it is not sent on
+/// to the holder while a node of protocol 3 runs: the holder may be it.
+#[tokio::test]
+async fn starting_shipping_again_is_not_sent_on_while_a_node_of_protocol_3_runs() {
+    let cluster = Cluster::new();
+    let (holding, other) = (cluster.serve().await, cluster.serve().await);
+    holding.with_notes(supplied()).await;
+    holding.put(&object(1), titled(1)).await;
+    let old = vellev_core::NodeId::generate("old");
+    // Written as a number: this protocol must stay past it.
+    let before = vellev_storage::coordinator::Versions {
+        format: 1,
+        protocol: 3,
+    };
+    cluster.coordinator().announce(&old, before).await.unwrap();
+
+    let (status, body) = other
+        .post("/v1/tenants/acme/backups/shipping-restart", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.to_string().contains("old-"), "names the node: {body}");
+}

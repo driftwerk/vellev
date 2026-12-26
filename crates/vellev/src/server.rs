@@ -572,7 +572,7 @@ fn same(a: &str, b: &str) -> bool {
 /// The routes only an admin key reaches: the tenants themselves, their
 /// keys, backing them up and putting them back as they were. Every other
 /// route that needs a key is one tenant's, or one of [`EVERY_KEY`].
-pub const ADMIN_ONLY: [&str; 9] = [
+pub const ADMIN_ONLY: [&str; 10] = [
     "/v1/tenants",
     "/v1/tenants/{tenant}",
     "/v1/tenants/{tenant}/keys",
@@ -582,6 +582,13 @@ pub const ADMIN_ONLY: [&str; 9] = [
     "/v1/tenants/{tenant}/restore",
     "/v1/tenants/{tenant}/backups",
     "/v1/tenants/{tenant}/backups/status",
+    "/v1/tenants/{tenant}/backups/shipping-restart",
+];
+
+/// The routes that commit a restore, and take as long as one.
+const RESTORING: [&str; 2] = [
+    "/v1/tenants/{tenant}/restore",
+    "/v1/tenants/{tenant}/backups/shipping-restart",
 ];
 
 /// The routes every key reaches, which say nothing of any tenant: what the
@@ -985,13 +992,14 @@ async fn forwarded(
     }
     // A restore sent on is made by the holder, which may be a node of the
     // release before that would not count it: no restore is asked of it
-    // while one runs (DW-672).
-    if matched.is_some_and(|route| route.as_str() == "/v1/tenants/{tenant}/restore") {
+    // while one runs (DW-672). Starting shipping again commits one.
+    let restoring = matched.is_some_and(|route| RESTORING.contains(&route.as_str()));
+    if restoring {
         node.no_older_node_runs().await?;
     }
-    let timeout = match matched {
-        Some(route) if route.as_str() == "/v1/tenants/{tenant}/restore" => RESTORE_TIMEOUT,
-        _ => FORWARD_TIMEOUT,
+    let timeout = match restoring {
+        true => RESTORE_TIMEOUT,
+        false => FORWARD_TIMEOUT,
     };
     let (parts, body) = request.into_parts();
     let body = buffered(&app, body).await?;
@@ -1169,6 +1177,7 @@ fn described() -> (Router<App>, OpenApi) {
         .routes(routes!(api::set_restore_window))
         .routes(routes!(api::back_up, api::backups))
         .routes(routes!(api::backup_status))
+        .routes(routes!(api::restart_shipping))
         .routes(routes!(api::revoke_key))
         .routes(routes!(api::changes))
         .routes(routes!(api::collections))

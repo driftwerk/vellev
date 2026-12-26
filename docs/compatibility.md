@@ -411,6 +411,18 @@ Its tests carry fixtures of every link version under
 writes back byte for byte. The fixtures of a released version are never
 written again.
 
+### Breaks (DW-1139)
+
+A shipping run started again after the coordinator's database was restored
+puts `breaks/{base:020}` in its timeline, beside `links/`: the JSON
+`{"after": n, "before": base}`, put once and never changed. Positions
+between the two are refused by every restore from what was shipped. No link
+is changed and no version moves. **A release before this one does not read
+breaks** and restores the old links inside one as if they were the tenant's
+history: during a rollback, ask for no restore from what was shipped of a
+tenant that has one. The step itself commits a restore, so collections'
+identities change and clients fetch everything again.
+
 ## The API
 
 Clients and nodes of different releases talk to each other.
@@ -559,6 +571,32 @@ registers the protocol it speaks.
 A release whose requests may hold something the previous one does not
 understand raises the protocol and sends such a request on only once
 every node registered speaks it.
+
+Protocol 4 (DW-1139): a node reads the breaks of a shipped timeline (see
+"Breaks"). While a node of protocol 3 is live, as in a rolling deploy:
+
+- **Every restore of every tenant is refused** by nodes of this release, a
+  restore from a backup or to a point of the window as much as one from
+  what was shipped, and so is reopening a tenant whose files are lost. This
+  lasts until the old node was last heard from longer ago than the asking
+  node's lease (`VELLEV_LEASE_SECS`, 30 seconds by default), or than 10
+  seconds where the lease is shorter.
+- **Nodes of this release ship nothing, for any tenant,** and refuse
+  `shipping-restart`, while a node of protocol 3 is registered. Nodes of
+  protocol 3 that are still running go on shipping as before. A node that
+  stops cleanly leaves at once; **one that crashed stays registered, and
+  holds the pause, for up to a day**, so that with no old node left running
+  nothing is shipped for any tenant until then.
+- **If a restore is needed urgently during a deploy,** stop every node of
+  protocol 3, wait that long after they were last heard from, and ask a node
+  of this release. Do not ask a node of protocol 3: where it holds the
+  tenant it does not refuse, and it does not read breaks. (Where it does not
+  hold the tenant it sends the request on, and a holder of this release
+  refuses it.)
+- **Rolling back to protocol 3 once a break has been recorded:** the old
+  nodes restore and ship as before, but they do not read the break. A restore from what was shipped of that tenant can
+  then give back history the database lost, as if it were the tenant's: ask
+  for none until every node is on protocol 4 again.
 
 Protocol 3 (DW-1031): a node reads links of version 2 (see "Links"). While
 a node that speaks less is registered, shipping is paused, as it is for 2,

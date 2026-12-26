@@ -3121,25 +3121,47 @@ impl Writer {
         restore: Restore,
         adopting: Option<Lineage>,
     ) -> Result<LogPosition> {
-        self.put_back(head, restore.from, Some(restore), adopting)
+        let to = Some((head, restore.from));
+        self.put_back(to, LogPosition(0), Some(restore), adopting)
             .await
+    }
+
+    /// Commit a checkpoint of the partition as it is, with nothing to
+    /// replay, at a position past `floor`, recording `restore` with it
+    /// (DW-1139). Nothing the partition holds changes: what it is put back
+    /// to is read with writes already refused. Returns the position the
+    /// commit was made at.
+    pub async fn checkpoint_past(
+        &self,
+        floor: LogPosition,
+        restore: Restore,
+    ) -> Result<LogPosition> {
+        self.put_back(None, floor, Some(restore), None).await
     }
 
     async fn put_back(
         &self,
-        head: Option<&ManifestRef>,
-        position: LogPosition,
+        // None for the partition as it is.
+        to: Option<(Option<&ManifestRef>, LogPosition)>,
+        floor: LogPosition,
         restore: Option<Restore>,
         adopting: Option<Lineage>,
     ) -> Result<LogPosition> {
         self.not_lost()?;
         let _restoring = Restoring::begun(self).await;
         self.abreast().await?;
+        let (position, head) = match to {
+            Some((head, position)) => (position, head.cloned()),
+            None => {
+                let (position, head) = self.partition.read(State::at);
+                (position, head.map(ManifestRef))
+            }
+        };
         let at = Committed {
             generation: self.lease.generation,
             incarnation: self.partition.incarnation,
             log_position: position,
-            manifest: head.cloned(),
+            manifest: head,
             epoch: Default::default(),
         };
         let loading = Loading {
@@ -3166,7 +3188,7 @@ impl Writer {
         // would be a young file there, and a clean would walk past it to
         // the checkpoint before, which an earlier clean may have deleted.
         let current = self.partition.read(State::position);
-        let restored = following(current.max(position))?;
+        let restored = following(current.max(position).max(floor))?;
         let segment = match target.read(State::snapshot) {
             Some(mut snapshot) => {
                 target.read(|state| state.copy_rows(&mut snapshot, usize::MAX));

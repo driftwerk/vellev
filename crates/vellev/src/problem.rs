@@ -278,6 +278,7 @@ impl From<NodeError> for ApiError {
             NodeError::BackingUp(_)
             | NodeError::Restoring(_)
             | NodeError::NotLost(_)
+            | NodeError::NotRestartable(_)
             | NodeError::Keyed(_) => Self::new(Code::Conflict, error.to_string()),
             NodeError::Purging { wait, .. } => {
                 Self::new(Code::Purging, error.to_string()).after(wait)

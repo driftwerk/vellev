@@ -34,6 +34,7 @@ use futures::StreamExt;
 use sha2::{Digest, Sha256};
 
 use crate::blobs::{Blobs, Listed};
+use crate::breaks::{self, Break};
 use crate::chain;
 use crate::coordinator::{LogPosition, ManifestRef};
 use crate::format::{decode_head, Head as Stored, Manifest};
@@ -85,7 +86,10 @@ pub struct Assembled {
 }
 
 /// The positions the timeline has links for, oldest first.
-async fn positions(store: &Arc<dyn Blobs>, timeline: &Timeline) -> Result<Vec<LogPosition>> {
+pub(crate) async fn positions(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+) -> Result<Vec<LogPosition>> {
     let prefix = format!("{}links/", timeline.prefix());
     let mut positions: Vec<LogPosition> = store
         .list(&prefix)
@@ -129,6 +133,55 @@ pub(crate) async fn frame_of(
             "its shipped frame is not the one its link sums",
         )),
     }
+}
+
+/// The last position at or below `newest`'s share that no break has.
+fn covered_below(breaks: &[Break], newest: Break) -> LogPosition {
+    let mut position = newest.after;
+    while let Some(found) = breaks.iter().find(|found| found.has(position)) {
+        position = found.after;
+    }
+    position
+}
+
+/// Refuse `point` where a break of the timeline has it (DW-1139), before
+/// anything else is made of it: the link a break's history starts again
+/// with declares a gap of its own, which is not what is to be said.
+async fn unbroken(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    positions: &[LogPosition],
+    breaks: &[Break],
+    point: Point,
+) -> Result<()> {
+    for found in breaks {
+        match point {
+            Point::Position(wanted) if found.has(wanted) => {
+                return Err(found.refusal(&format!("position {}", wanted.0), breaks))
+            }
+            // Which history was current cannot be told between the commit
+            // both share and the one shipping started again at.
+            Point::At(moment) => {
+                let made = |position: LogPosition| async move {
+                    Ok::<_, StorageError>(match positions.binary_search(&position) {
+                        Ok(_) => Some(
+                            link_at(store, timeline, position)
+                                .await?
+                                .header
+                                .committed_at,
+                        ),
+                        Err(_) => None,
+                    })
+                };
+                let after_shared = made(found.after).await?.is_none_or(|at| moment > at);
+                if after_shared && made(found.before).await?.is_none_or(|at| moment < at) {
+                    return Err(found.refusal("that moment", breaks));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Resolve `point` among `positions`, which are not empty.
@@ -224,8 +277,33 @@ pub async fn assemble(
             reason: "no link was shipped of this tenant".into(),
         });
     };
+    let breaks = breaks::read(store, timeline).await?;
+    unbroken(store, timeline, &positions, &breaks, point).await?;
+    let mut candidates = positions.as_slice();
+    if let (Point::Latest, Some(newest)) = (point, breaks.last()) {
+        // Never below where shipping started again: that would give an
+        // older state as the latest without saying so.
+        let from = positions.partition_point(|position| *position < newest.before);
+        candidates = &positions[from..];
+        if candidates.is_empty() {
+            let earlier = match covered_below(&breaks, *newest).0 {
+                0 => "no earlier position can be asked for".to_string(),
+                position => format!("position {position} can be asked for"),
+            };
+            return Err(StorageError::NotShipped {
+                reason: format!(
+                    "the latest is not covered yet: nothing is shipped from position {} on, \
+                     where shipping started again after the database was restored; {earlier}",
+                    newest.before.0,
+                ),
+            });
+        }
+    }
     let mut broken = None;
-    for target in resolved(store, timeline, &positions, point).await? {
+    for target in resolved(store, timeline, candidates, point).await? {
+        if let Some(found) = breaks.iter().find(|found| found.has(target)) {
+            return Err(found.refusal(&format!("position {}", target.0), &breaks));
+        }
         match assembled(store, timeline, &positions, target, newest_shipped).await {
             Ok(assembled) => return Ok(assembled),
             // Only the newest, by `Latest`, is looked past.
