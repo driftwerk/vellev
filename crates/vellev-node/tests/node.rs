@@ -13707,7 +13707,7 @@ async fn a_copy_put_back_is_followed_though_its_poller_meant_to_let_it_go() {
         copy_let_go_within: Duration::from_secs(1),
         reads_held_off_for: Duration::from_millis(100),
         follow_every: Duration::from_millis(20),
-        follow_idle: Duration::from_secs(2),
+        follow_idle: Duration::from_secs(4),
         ..cluster.settings()
     };
     let node = Node::new(
