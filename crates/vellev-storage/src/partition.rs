@@ -811,6 +811,16 @@ impl Partition {
         }
     }
 
+    /// As [`Self::reached`], by the position published with the last change:
+    /// it takes no lock of the state's, so never waits behind a search.
+    pub fn reached_as_published(&self, incarnation: Incarnation, position: LogPosition) -> bool {
+        match self.incarnation.cmp(&incarnation) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => self.figures().position >= position,
+        }
+    }
+
     /// Wait, holding no thread, until [`Self::read`] would not have to for
     /// a change of the partition: a request does before it reads on an
     /// async thread.

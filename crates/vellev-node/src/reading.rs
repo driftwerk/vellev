@@ -58,6 +58,9 @@ pub struct Reader {
     /// turned away having had none of it done was no query to count; see
     /// [`Node::unread`].
     worked: AtomicBool,
+    /// Until when the read waits for a writer's opening, so that one which
+    /// takes a reader again waits no longer than one which does not.
+    answer_by: Instant,
 }
 
 #[derive(Debug)]
@@ -71,6 +74,7 @@ impl Reader {
         Self {
             from,
             worked: AtomicBool::new(worked),
+            answer_by: Instant::now(),
         }
     }
 
@@ -169,6 +173,7 @@ impl Reader {
             embedding,
             embedders: embedders.clone(),
             worked: AtomicBool::new(self.worked()),
+            answer_by: self.answer_by,
         })
     }
 }
@@ -181,6 +186,8 @@ pub struct QueryEmbedding {
     embedders: Arc<Embedders>,
     /// The reader's [`Reader::worked`], and whether the text was sent.
     worked: AtomicBool,
+    /// The reader's: see [`Node::reader_again`].
+    answer_by: Instant,
 }
 
 impl QueryEmbedding {
@@ -356,6 +363,13 @@ impl crate::Open {
         held_back.map(|(_, mark)| mark.subscribe())
     }
 
+    /// Whether `followed` is the copy of `tenant` kept.
+    fn follows(&self, tenant: &TenantId, followed: &Arc<Followed>) -> bool {
+        let kept = self.followers.get(tenant);
+        kept.and_then(|following| following.get())
+            .is_some_and(|held| Arc::ptr_eq(held, followed))
+    }
+
     /// Take the copy of `tenant` out of those kept, remembering it for as
     /// long as it is not freed.
     pub(crate) fn drop_copy(&mut self, tenant: &TenantId) -> Option<Following> {
@@ -515,8 +529,9 @@ pub const COPY_LET_GO_WITHIN: Duration = Duration::from_secs(15);
 pub const READS_HELD_OFF_FOR: Duration = Duration::from_secs(15);
 
 /// The longest they are held off from when a writer first gave up, unless
-/// [`crate::Settings::reads_held_off_at_most`] says otherwise: past the start
-/// of the last of the Rust client's four tries.
+/// [`crate::Settings::reads_held_off_at_most`] says otherwise. The last of the
+/// Rust client's four tries begins just after this, in the rest, where it only
+/// looks whether the copy is free.
 pub const READS_HELD_OFF_AT_MOST: Duration = Duration::from_secs(60);
 
 /// A writer does not wait for a copy under this part of the node's bound on
@@ -573,12 +588,14 @@ impl Node {
     async fn reader_found(&self, tenant: &TenantId, fresh: Freshness) -> Result<Reader> {
         self.0.served(tenant)?;
         self.0.admit(tenant, Asked::Query, 1)?;
-        self.answering(tenant, fresh).await
+        let by = Instant::now() + self.0.settings.open_answer_within;
+        self.answering(tenant, fresh, by).await
     }
 
     /// As [`Self::reader`], for a read that let its reader go while its text
     /// was embedded and takes another: the same query, so not counted
-    /// against the tenant again.
+    /// against the tenant again, and waiting for a writer's opening only
+    /// until the first reader would have.
     pub async fn reader_again(
         &self,
         tenant: &TenantId,
@@ -586,7 +603,7 @@ impl Node {
         embedded: &QueryEmbedding,
     ) -> Result<Reader> {
         let worked = embedded.worked.load(Ordering::Relaxed);
-        match self.answering(tenant, fresh).await {
+        match self.answering(tenant, fresh, embedded.answer_by).await {
             Ok(reader) => {
                 reader.worked.fetch_or(worked, Ordering::Relaxed);
                 reader.readable().await;
@@ -602,10 +619,8 @@ impl Node {
     }
 
     /// [`Self::answered_from`] the writer or a copy, waiting while a writer
-    /// of the tenant opens here, for [`crate::Settings::open_answer_within`]
-    /// at most in all.
-    async fn answering(&self, tenant: &TenantId, fresh: Freshness) -> Result<Reader> {
-        let by = Instant::now() + self.0.settings.open_answer_within;
+    /// of the tenant opens here, until `by` at the latest.
+    async fn answering(&self, tenant: &TenantId, fresh: Freshness, by: Instant) -> Result<Reader> {
         let (mut outcome_waited, mut worked) = (false, false);
         loop {
             self.0
@@ -614,7 +629,12 @@ impl Node {
             match self.answered_from(tenant, fresh, &mut worked).await {
                 // A writer began to replay since: wait for it.
                 Err(NodeError::Opening { .. }) => continue,
-                answer => return answer,
+                answer => {
+                    return answer.map(|reader| Reader {
+                        answer_by: by,
+                        ..reader
+                    })
+                }
             }
         }
     }
@@ -884,7 +904,13 @@ impl Inner {
             limit.map_or(SMALL_WITHOUT_A_BOUND, |limit| limit / SMALL_OF_THE_BOUND)
         });
         let small = |copy: &Followed| {
-            copy.resident() < from && copy.reached(committed.incarnation, committed.log_position)
+            // Neither takes the copy's lock: this is asked under the node's,
+            // which must not wait behind a search of one tenant.
+            copy.resident() < from
+                && copy
+                    .follower
+                    .partition()
+                    .reached_as_published(committed.incarnation, committed.log_position)
         };
         // Refused with no mark, and the copy left where reads find it.
         if self.replays.just_looked(tenant, at_most) && self.copy_held(tenant, small) {
@@ -1051,9 +1077,15 @@ impl Inner {
                 let (Some(inner), Some(copy)) = (inner.upgrade(), followed.upgrade()) else {
                     return;
                 };
-                if !inner.follows(&tenant, &copy) {
+                // Both under one look: a writer that took the copy out puts
+                // it back under this lock, and its mark goes only after.
+                let (follows, marked) = {
+                    let open = inner.opened();
+                    (open.follows(&tenant, &copy), inner.replays.marked(&tenant))
+                };
+                if !follows {
                     // A writer that took it out may put it back.
-                    if inner.replays.marked(&tenant) {
+                    if marked {
                         continue;
                     }
                     return;
@@ -1089,11 +1121,7 @@ impl Inner {
 
     /// Whether `followed` is still the copy of `tenant` the node keeps.
     fn follows(&self, tenant: &TenantId, followed: &Arc<Followed>) -> bool {
-        self.opened()
-            .followers
-            .get(tenant)
-            .and_then(|following| following.get())
-            .is_some_and(|held| Arc::ptr_eq(held, followed))
+        self.opened().follows(tenant, followed)
     }
 
     /// Let go of the copy of `tenant` if it is still `followed`, so that the
