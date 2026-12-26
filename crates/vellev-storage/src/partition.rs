@@ -8523,6 +8523,16 @@ mod tests {
         assert_eq!(CacheCounts::process().vectors_held(), 1);
     }
 
+    /// DW-1174: vectors a store that keeps no copies reads into memory had
+    /// no copy to vanish.
+    #[tokio::test]
+    async fn vectors_of_a_store_that_keeps_no_copies_are_not_counted_as_held() {
+        let (writer, _) = flushed_twice(memory()).await;
+        let key = vectors_named(&writer.partition).pop().unwrap();
+        writer.partition.column(&key, None).await.unwrap();
+        assert_eq!(CacheCounts::process().vectors_held(), 0);
+    }
+
     /// DW-1174: so is a segment just built, whose vectors stay in memory as
     /// built where every copy fetched is taken away.
     #[tokio::test]

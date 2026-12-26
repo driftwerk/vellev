@@ -1692,8 +1692,16 @@ async fn every_way_the_store_and_the_coordinator_can_fail_has_a_series_from_the_
 /// there to alert on before any of it has happened.
 #[tokio::test]
 async fn what_the_disk_cache_hides_has_a_series_from_the_start() {
-    let (served, _) = embedded().await;
-    let text = served.app.metrics().encoded();
+    let dir = tempfile::tempdir().unwrap();
+    let limits = vellev::server::Limits {
+        results: MAX_LIMIT,
+        body: MAX_BODY,
+        embedding_urls: Arc::from(Vec::new()),
+        reads: READS,
+        reads_wait: Duration::from_millis(50),
+    };
+    let app = vellev::server::App::new([KEY.to_string()].into(), limits).watching_cache(dir.path());
+    let text = app.metrics().encoded();
     for name in [
         "vellev_cache_copy_failures_total",
         "vellev_cache_vectors_held_total",
@@ -1702,7 +1710,6 @@ async fn what_the_disk_cache_hides_has_a_series_from_the_start() {
     ] {
         assert!(sample(&text, name, &[]).is_some(), "{name}: {text}");
     }
-    served.stop().await;
 }
 
 /// DW-692: a run of continuous backup that stalls is counted, by why, so

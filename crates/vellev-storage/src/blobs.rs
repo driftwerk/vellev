@@ -4152,6 +4152,87 @@ mod tests {
         assert_eq!(failed(), 4, "a spill taken up");
     }
 
+    /// A store whose file, as it is read, finds the copy being written of
+    /// it disturbed: a directory put where it was, or its directory gone.
+    #[derive(Debug)]
+    struct Disturbs {
+        inner: ObjectBlobs,
+        parent: PathBuf,
+        gone: bool,
+    }
+
+    #[async_trait]
+    impl Blobs for Disturbs {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            if self.gone {
+                std::fs::remove_dir_all(&self.parent).unwrap();
+            } else {
+                for entry in std::fs::read_dir(&self.parent).unwrap() {
+                    let path = entry.unwrap().path();
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                }
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// DW-1174: a part the disk does not take is counted, and one with
+    /// nowhere left to go, its directory forgotten meanwhile, is not.
+    #[tokio::test]
+    async fn a_part_of_a_fetched_copy_the_disk_does_not_take_is_counted() {
+        for (gone, counted) in [(false, 1), (true, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let key = vectors(1);
+            let store = Disturbs {
+                inner: ObjectBlobs::new(Arc::new(InMemory::new())),
+                parent: dir.path().join(&key).parent().unwrap().to_path_buf(),
+                gone,
+            };
+            store.put(&key, frame(1)).await.unwrap();
+            let cached = CachedBlobs::new(Arc::new(store), dir.path());
+            assert!(cached.fetch_local(&key).await.is_err(), "gone: {gone}");
+            assert_eq!(CacheCounts::process().copies_failed(), counted);
+        }
+    }
+
+    /// DW-1174: so is a fetched copy that cannot be put in its place.
+    #[tokio::test]
+    async fn a_fetched_copy_that_cannot_be_put_in_place_is_counted() {
+        let (dir, cached) = cache();
+        cached.inner.put(&vectors(1), frame(1)).await.unwrap();
+        std::fs::create_dir_all(dir.path().join(vectors(1)).join("in-the-way")).unwrap();
+        assert!(cached.fetch_local(&vectors(1)).await.is_err());
+        assert_eq!(CacheCounts::process().copies_failed(), 1);
+    }
+
+    /// DW-1174: a link the disk does not make is counted, and one of a copy
+    /// that is not there is not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_the_disk_does_not_make_is_counted() {
+        let (dir, cached) = cache();
+        let (from, to) = (vectors(1), vectors(2));
+        let linked = cached.link_local(&from, &to).await.unwrap();
+        assert!(matches!(linked, Linked::Unlinked));
+        assert_eq!(CacheCounts::process().copies_failed(), 0);
+
+        cached.put(&from, frame(1)).await.unwrap();
+        std::fs::create_dir_all(dir.path().join(&to).join("in-the-way")).unwrap();
+        let linked = cached.link_local(&from, &to).await.unwrap();
+        assert!(matches!(linked, Linked::Unlinked));
+        assert_eq!(CacheCounts::process().copies_failed(), 1);
+    }
+
     /// DW-1174: a file the store does not give is no failed copy.
     #[tokio::test]
     async fn a_file_the_store_does_not_give_is_no_failed_copy() {
