@@ -6,11 +6,13 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use object_store::memory::InMemory;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
@@ -617,6 +619,37 @@ impl Drop for Database {
         });
         let _ = dropped.join();
     }
+}
+
+/// A login under way when a test's database is dropped, as a task its node
+/// left behind can have: Postgres drops no database until every login under
+/// way is over, and gives one that has gone quiet a minute.
+#[tokio::test]
+async fn a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let admin = &database.admin;
+    let mut login = TcpStream::connect((admin.get_host(), admin.get_port()))
+        .await
+        .unwrap();
+    let asked = format!("user\0{}\0\0", admin.get_username());
+    login.write_i32(8 + asked.len() as i32).await.unwrap();
+    login.write_i32(3 << 16).await.unwrap();
+    login.write_all(asked.as_bytes()).await.unwrap();
+    // The kind of the answer, its length, and what it asks for: 0 is nothing.
+    assert_eq!(login.read_u8().await.unwrap(), b'R');
+    login.read_i32().await.unwrap();
+    assert_ne!(login.read_i32().await.unwrap(), 0, "no password asked for");
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(login);
+    });
+
+    let began = Instant::now();
+    drop(database);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(30), "{took:?}");
 }
 
 /// The one that matters: a database copied, written past, and put back
