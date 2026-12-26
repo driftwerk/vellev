@@ -13736,5 +13736,12 @@ async fn a_copy_put_back_is_followed_though_its_poller_meant_to_let_it_go() {
     assert_eq!(node.copies(), 1, "the copy was not put back");
     drop(held);
     // Only its poller lets an idle copy go.
-    until("the idle copy let go", || node.copies() == 0).await;
+    // This wait must outlast `follow_idle`, which `until` hardly does.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while node.copies() != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the idle copy was never let go");
 }
