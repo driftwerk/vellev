@@ -679,7 +679,7 @@ collection's id, which a restore keeps.
   and the cluster id. Identities said before it would be said again for
   content that differs, and so would the generations it gave out. **After
   every restore of the database, and every failover that lost commits,
-  follow the four steps, even when no alarm shows (after a failover without
+  follow the five steps, even when no alarm shows (after a failover without
   step 2: see below them):** a node does not notice every restore (see
   below). Restarting the nodes alone drops the copies they hold,
   but the restored database would still give out identities it gave out
@@ -687,9 +687,9 @@ collection's id, which a restore keeps.
   they are new. It does not reset the generations, which may repeat. From
   pull request #329 a lease is matched by its holder as well as its
   generation for that reason; before it, by generation alone. In this order:
-  1. stop every node. On a build without #329, keeping one from serving is
-     not enough: it may go on renewing a lease the restored database still
-     names;
+  1. stop every node. Keeping one from serving is not enough, on any build:
+     a node that has held a lease since before the dump still matches the
+     restored row, by holder and by generation, and may go on renewing it;
   2. restore the database (skip this after a failover, or if it is already
      restored);
   3. run `vellev coordinator renew-era --database-url ...` once (the
@@ -702,16 +702,18 @@ collection's id, which a restore keeps.
      to the database (a round raises the mark with an update, so a database
      that answers reads and refuses writes leaves the node serving): if it
      cannot, it logs a warning ("could not mark the coordinator's
-     database") and keeps serving, with the old era. A node left running
-     may keep the old era for any tenant it has open: restart every node
-     (from the code; no drill tried it).
+     database") and keeps serving, with the old era.
      The warning means the node may still be on the old era; no warning does
      not mean it restarted. Check that the process started after
      `renew-era` ran (its start time, or a later "vellev listening" in its
-     log), and restart it by hand if not.
+     log), and restart it by hand if not;
+  5. open every tenant, revoke again the keys revoked since the dump, remove
+     again the tenants removed since, and do step 4 of "What to do" below.
+     Removing a tenant deletes its data: confirm for each one that it was
+     really removed after the dump, and by whom, before you remove it again.
 
   After a failover, or if the database is already restored, do not restore
-  it again: stop every node, skip step 2, then do steps 3 and 4.
+  it again: stop every node, skip step 2, then do steps 3 to 5.
 
   A node notices most restores that skip step 3 only from the release that
   has the marks: see below. Before it, `renew-era` is the only protection.
@@ -722,16 +724,18 @@ collection's id, which a restore keeps.
   after it is lost, an update after it is reverted, a delete after it is
   undone, and the files those writes made stay in the store. Two cases may
   not open, for missing files: a tenant removed after the dump (its files
-  and backups are purged from 10 minutes after the removal by default), and
+  are purged from 10 minutes after the removal by default, and its files and
+  backups from 15 where there is a backup store), and
   any tenant if the dump is older than its restore window and the grace.
   Open every tenant before saying it is back. Keys revoked after the dump
   work again: revoke them again.
 
   By the code (`Writer::clean` in `crates/vellev-storage/src/partition.rs`;
-  not tried in the drill), ordinary clean-up deletes those files once the
-  tenant's new history has a checkpoint past their positions and they are
-  older than the restore window plus the grace (by default 14 days and 1
-  hour). Continuous backup may hold them longer. The files of a tenant made
+  not tried in the drill), ordinary clean-up deletes those files only once
+  they, and a checkpoint of the tenant's new history past their positions,
+  are older than the restore window plus the grace (by default 14 days and
+  1 hour). Continuous backup may hold them longer, and a stalled run holds
+  them for as long as it is stalled. The files of a tenant made
   after the dump are not cleaned: the database has no row for it. Write down
   what the database was at the dump, and tell the tenants what was lost.
 
@@ -765,15 +769,23 @@ collection's id, which a restore keeps.
 pull requests: #329 added the `mark` column (migration 0014) and the lease
 fence by holder, and #339 made nodes raise and check marks. The column
 stays after a rollback, so it does not show that a node is protected. Look
-for `vellev_database_mark_age_seconds` in the metrics of every running node:
-a node without it checks no mark. The version number does not tell builds
+for `vellev_database_mark_age_seconds` in a running node's metrics. It shows
+that the node's build checks marks, and a value that stays under 60 shows that
+they are being put. Its absence proves nothing by itself: metrics are served
+only where `VELLEV_METRICS_LISTEN` is set, and not this one until the node
+has connected to its database. Without it, take the commit from
+`vellev commit`, or from `commit` in the "vellev listening" log line, and
+check that #339's merge is in it: `git merge-base --is-ancestor a50118af
+<commit>`. If the commit is `unknown` or not given, take the node as not
+protected. The version number does not tell builds
 apart (both are 0.2.0). The image tagged
 `sha-3fdd13b630d49091b7ad1e4bc0e8bc38c9ac0eca` has neither pull request
 (checked with `git merge-base --is-ancestor`), and a drill on it noticed
 nothing. On a build without #339, everything below about the mark does not
 happen, and **`renew-era` after every restore is the only protection**:
-nothing detects a skipped one, and a node left running keeps its old era
-until it is restarted.
+nothing detects a skipped one, and a node left running may keep the old era
+for any tenant it has open: restart every node (from the code; no drill
+tried it).
 
 The coordinator keeps a counter, the mark. Every node raises it every 10
 seconds and then puts an empty object named for the value in the primary
@@ -819,11 +831,13 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
    log), and restart it by hand if not.
 3. Check what the restore took back: writes after its point, tenants made or
    removed since, keys revoked since (revoke them again).
-4. With continuous backup on, look at every tenant's backup status. A
-   tenant whose shipped links reach past its restored position shows
-   `stalled`, which `renew-era` does not change and nothing yet clears: its
-   continuous backup stays off, so take an ordinary backup. Do not edit the
-   shipping rows by hand.
+4. With continuous backup on, take an ordinary backup of every tenant now,
+   whatever its status says. A tenant whose shipped links reach past its
+   restored position will stall, but it may show `ok` until its first new
+   write. Look at its status again after that write, and watch
+   `vellev_shipping_partitions_stalled`. `renew-era` does not change a stall
+   and nothing yet clears it: that tenant's continuous backup stays off, so
+   keep taking ordinary backups. Do not edit the shipping rows by hand.
 
 **Do not roll back to get rid of the alarm.** The release before serves a
 restored database without a word. If an orchestrator would roll back a
@@ -880,16 +894,20 @@ own.
    `vellev.partitions` (generation, log position) and `vellev.cluster`
    (its era). Write nothing between this and the dump.
 2. Dump the database as the nightly backup does:
-   `pg_dump -h <host> -U vellev -d vellev -Fc -f vellev.dump`, then
+   `pg_dump -h <copy's host> -U vellev -d vellev -Fc -f vellev.dump`, then
    `pg_restore --list vellev.dump`. Then write more, in every tenant: new
    objects, an update, a delete.
-3. Stop every node. Copy the store whole, after those writes: the copy is
-   ahead of the dump, as in a real restore.
-4. In a fresh, empty database restore the dump:
+3. Stop every node of the drill, and none of the live cluster. Copy the
+   store whole, after those writes: the copy is ahead of the dump, as in a
+   real restore.
+4. Check first that the host is the drill's: `--clean` drops what is there.
+   In a fresh, empty database restore the dump:
    `pg_restore -h <drill host> -U vellev -d vellev --clean --if-exists
-   --no-owner vellev.dump`. Check the host first: `--clean` drops what is
-   there. It must exit 0.
-5. Run `vellev coordinator renew-era --database-url ...`: it prints
+   --no-owner vellev.dump`. It must exit 0.
+5. Check that the URL is the drill database's, and always give it: without
+   the flag the command uses `VELLEV_DATABASE_URL`, which may be the live
+   one. Run `vellev coordinator renew-era --database-url <drill database>`:
+   it prints
    `the coordinator's era is now <era>`. Write that down.
 6. Start a node on the copy of the store and the restored database.
 7. Check: `/health/ready` is 200 and every tenant opens; each count, the
