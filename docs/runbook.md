@@ -720,6 +720,23 @@ collection's id, which a restore keeps.
   checked to name them. Write down what the database was at the dump, and
   tell the tenants what was lost.
 
+  **Leases after a restore.** The rows of `vellev.partitions` come back with
+  the lease holder and expiry they had at the dump. By the code (`acquire` in
+  `crates/vellev-storage/src/coordinator/postgres.rs`), a node takes a
+  tenant's lease at once if the row's expiry is not after the restored
+  database's own clock, or if the row names the node itself; otherwise it is
+  refused, told which holder the row names, until the expiry passes. In a
+  drill whose dump was some minutes old, with a lease of 30 seconds, the node
+  took both tenants with no wait. A lease still current at the restored
+  database's clock was not tried.
+
+  The generations come back too. That a lease taken afterwards may be given
+  a generation the lost history already used comes from reading the code,
+  not from the drill: a generation is taken from a sequence the restore puts
+  back (`nextval('vellev.generations')` in `acquire`). A file's name carries
+  the writer as well as the generation (`Layout::named` in
+  `crates/vellev-storage/src/blobs.rs`), so such files do not meet.
+
 ## A database restored to an earlier time (DW-997)
 
 **Which release.** Noticing a restore by the mark came with DW-997 (pull
