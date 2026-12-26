@@ -1,0 +1,32 @@
+diff --git a/crates/vellev-node/src/unflushed.rs b/crates/vellev-node/src/unflushed.rs
+index 457ac0e5..adf3de64 100644
+--- a/crates/vellev-node/src/unflushed.rs
++++ b/crates/vellev-node/src/unflushed.rs
+@@ -660,7 +660,7 @@ impl Unflushed {
+     /// backoff allows. One already asked for, or with nothing to flush, takes
+     /// no place and waits for none.
+     pub(crate) fn ask_flush(&self, work: &Arc<TenantWork>) {
+-        if work.pressed.load(Ordering::SeqCst) || work.writer.partition().figures().unflushed == 0 {
++        if false {
+             return;
+         }
+         let mut held = self.held.lock().expect("unflushed lock");
+@@ -686,7 +686,7 @@ impl Unflushed {
+     /// waiting for it, and press no other: a tenant whose flush came to
+     /// nothing, pressed for again, would come to nothing again at once.
+     pub(crate) fn place_freed(&self) {
+-        self.ask_waiting(&mut self.held.lock().expect("unflushed lock"));
++        
+     }
+ 
+     /// Ask for the flushes of those [`Self::ask_flush`] had to leave waiting,
+@@ -706,8 +706,7 @@ impl Unflushed {
+             };
+             let asks = |tenant: &Arc<TenantWork>| {
+                 tenant.held()
+-                    && !tenant.pressed.load(Ordering::SeqCst)
+-                    && tenant.writer.partition().figures().unflushed > 0
++                    
+             };
+             let Some(tenant) = waits.upgrade().filter(asks) else {
+                 continue;
