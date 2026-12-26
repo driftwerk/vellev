@@ -3,8 +3,86 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use common::*;
-use vellev_storage::Merging;
+use vellev_storage::{MergeBuilds, Merging, Room, Writer};
+
+/// Room in memory for merges, as much as the test says.
+#[derive(Debug)]
+struct Says(AtomicUsize);
+
+impl Room for Says {
+    fn bytes(&self) -> Option<usize> {
+        Some(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// A row of a hundred kilobytes.
+fn large(object: u8) -> Mutation {
+    let mut row = upsert("notes", object, object.into());
+    if let Mutation::Upsert { properties, .. } = &mut row {
+        properties.insert("title".into(), "x".repeat(100_000).into());
+    }
+    row
+}
+
+/// A segment of 199 small rows and two large ones, the first of these dead:
+/// due to be rewritten only while dead rows are reclaimed.
+async fn one_large_row_dead(writer: &Writer) {
+    let mut rows = vec![create("notes")];
+    rows.extend((1..200u8).map(|object| upsert("notes", object, object.into())));
+    rows.extend([large(0), large(200)]);
+    writer.commit(rows).await.unwrap();
+    writer.flush().await.unwrap();
+    writer.commit(vec![delete("notes", 0)]).await.unwrap();
+}
+
+/// A rewrite there is no room for is still to be made: reclaiming goes on, and
+/// the figures go on telling it due, until there is room and it is made.
+#[tokio::test]
+async fn a_rewrite_passed_over_for_room_stays_due_and_is_made_once_there_is_room() {
+    let cluster = Cluster::new().await;
+    let builds = MergeBuilds::new(1);
+    let room = Arc::new(Says(AtomicUsize::new(0)));
+    builds.fitting_in(room.clone());
+    let writer = cluster.writer().await.merging_with(Merging::default());
+    let writer = writer.merging_among(builds.clone());
+    one_large_row_dead(&writer).await;
+    let due = || writer.partition().figures().merge_due;
+    writer.reclaim_dead();
+
+    for _ in 0..3 {
+        assert!(writer.merge().await.unwrap().is_none(), "made with no room");
+        assert!(due(), "read as settled with its rewrite still to be made");
+    }
+    assert!(builds.waited_for_room() > 0, "not passed over for room");
+
+    room.0.store(usize::MAX, Ordering::SeqCst);
+    assert!(
+        writer.merge().await.unwrap().is_some(),
+        "reclaiming given up"
+    );
+    assert!(!due(), "read as unsettled once rewritten");
+}
+
+/// With nothing left to reclaim, reclaiming stops: a row that dies afterwards
+/// is judged by the ordinary rule again.
+#[tokio::test]
+async fn reclaiming_stops_once_nothing_is_left_to_reclaim() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await.merging_with(Merging::default());
+    one_large_row_dead(&writer).await;
+    writer.reclaim_dead();
+    assert!(writer.merge().await.unwrap().is_some());
+    assert!(writer.merge().await.unwrap().is_none(), "nothing left");
+
+    writer.commit(vec![delete("notes", 200)]).await.unwrap();
+
+    assert!(writer.merge().await.unwrap().is_none(), "still reclaiming");
+    assert!(!writer.partition().figures().merge_due);
+}
 
 /// One large row dead among many small ones is due to be rewritten for its
 /// bytes, and only while dead rows are reclaimed: by its rows it never is.

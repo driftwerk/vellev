@@ -4921,12 +4921,6 @@ impl Writer {
                     false => state.merge_within(merging, spilled),
                 };
                 let (merge, over_cap) = plan(&merging);
-                // Only by a round that planned with it set: one planned
-                // before rows were to be reclaimed found nothing of theirs.
-                // Under this read, so that no delete comes between.
-                if reclaiming && merge.is_none() {
-                    self.partition.state.stop_reclaiming(state);
-                }
                 // Whether the merge due was passed over for want of room,
                 // for another or for none.
                 let passed_over = merging.room != usize::MAX && {
@@ -4936,6 +4930,14 @@ impl Writer {
                     };
                     plan(&unbounded).0 != merge
                 };
+                // Only by a round that planned with it set: one planned
+                // before rows were to be reclaimed found nothing of theirs.
+                // And only where none is left with all the room there could
+                // be: one passed over is still to be made. Under this read,
+                // so that no delete comes between.
+                if reclaiming && merge.is_none() && !passed_over {
+                    self.partition.state.stop_reclaiming(state);
+                }
                 let reckoned = merge.map(|merge| match limited {
                     true => {
                         let above = merging.clustered_above;
