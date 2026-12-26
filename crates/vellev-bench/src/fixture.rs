@@ -259,11 +259,17 @@ impl Fixture {
             .into_iter()
             .flatten()
             .collect();
+        let asked: Vec<String> = lines(&self.dir.join("text").join(format!("{set}.jsonl")))?
+            .collect::<std::io::Result<_>>()?;
+        ensure!(
+            asked.len() == vectors.len(),
+            "{set}: {} questions and {} vectors",
+            asked.len(),
+            vectors.len()
+        );
         let mut queries = Vec::new();
-        for (line, vector) in
-            lines(&self.dir.join("text").join(format!("{set}.jsonl")))?.zip(vectors)
-        {
-            let line: QueryLine = serde_json::from_str(&line?)?;
+        for (line, vector) in asked.into_iter().zip(vectors) {
+            let line: QueryLine = serde_json::from_str(&line)?;
             let owner = *owners
                 .get(&line.title)
                 .ok_or_else(|| eyre!("query {}: no passage of {:?}", line.id, line.title))?;
@@ -415,6 +421,14 @@ mod tests {
             assert_eq!(queries[0].vector, vec![1.0; dimensions]);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_manifest_that_does_not_fit_the_vectors_is_an_error() {
+        let dir = written(Some(r#"{"dimensions":2}"#), 4);
+        let fixture = Fixture::at(&dir).unwrap();
+        assert!(fixture.queries("queries").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

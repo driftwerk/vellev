@@ -7,8 +7,9 @@ equal scores ordered by row id. Every case leaves out deleted rows.
 TEXT holds passages.jsonl and queries.jsonl, as prepare.py writes them;
 VECTORS holds passages/ and queries/, NNNNN.f32 shards of little-endian
 f32s, as embed_shards writes them, and manifest.json, whose `dimensions` says
-how many a row has (768, the published fixture's, where there is none). It
-writes to OUT:
+how many a row has (768, the published fixture's, where there is none;
+embed_shards writes no manifest, so vectors of another size need one written
+with them). It writes to OUT:
 
   truth.jsonl        {query, case, ids, scores}, by query, then case
   truth-<N>.jsonl    the same over the first N passages only: the slice a

@@ -40,6 +40,7 @@ on:
       - .github/workflows/scale.yml
       - scripts/bench-scale/**
       - scripts/bench-fixture/scale.py
+      - scripts/bench-fixture/truth.py
 
 permissions:
   contents: read
@@ -205,6 +206,7 @@ jobs:
           sha256sum --check --strict wanted.sha256
           zstd -q -d --long=31 passages.jsonl.zst -o "$F/text/passages.jsonl"
           mv queries.jsonl warmup.jsonl "$F/text/"
+          mv manifest.json "$F/vectors/"
           for part in $parts vectors-queries.tar.zst; do
             zstd -q -dc "$part" | tar -C "$F/vectors" -xf - --exclude='._*' --warning=no-unknown-keyword
             rm "$part"

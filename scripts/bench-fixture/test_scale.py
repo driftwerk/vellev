@@ -21,10 +21,10 @@ D = truth.DIMENSIONS
 ROWS = 30
 
 
-def source(root):
+def source(root, dimensions=D):
     """A 30 row fixture in two shards of 20 and 10, owners 0..7, one deleted."""
     rng = np.random.default_rng(3)
-    v = rng.standard_normal((ROWS, D))
+    v = rng.standard_normal((ROWS, dimensions))
     v = (v / np.linalg.norm(v, axis=1, keepdims=True)).astype("<f4")
     (root / "text").mkdir(parents=True)
     (root / "vectors" / "passages").mkdir(parents=True)
@@ -160,6 +160,18 @@ class ScaleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             scale.main(self.src, self.dst, copies=2, noise=0.0, seed=5)
 
+
+class Dimensions(unittest.TestCase):
+    def test_a_source_of_other_dimensions_is_scaled_at_them_and_says_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "src", Path(tmp) / "dst"
+            source(src, 1024)
+            (src / "vectors" / "manifest.json").write_text('{"dimensions": 1024}')
+            said = scale.main(src, dst, 2, 0.3, 1)
+            self.assertEqual(truth.dimensions_of(dst / "vectors"), 1024)
+            self.assertEqual(said["rows"], 2 * ROWS)
+            self.assertEqual(truth.read_rows(dst / "vectors" / "passages", dimensions=1024).shape,
+                             (2 * ROWS, 1024))
 
 if __name__ == "__main__":
     unittest.main()

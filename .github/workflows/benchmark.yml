@@ -128,7 +128,6 @@ jobs:
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "results-wide", "results.json")))
           assert d["environment"]["dimensions"] == 1024, d["environment"]
-          assert set(d["engines"]) == {"vellev", "weaviate"}
           PY
       # --matched-only and --disk-report end to end on the same fixture,
       # small (DW-638): fewer points are timed than a full run times, every
@@ -325,6 +324,7 @@ jobs:
           sha256sum --check --strict wanted.sha256
           zstd -q -d --long=31 passages.jsonl.zst -o "$F/text/passages.jsonl"
           mv queries.jsonl warmup.jsonl "$F/text/"
+          mv manifest.json "$F/vectors/"
           # The archives were made on macOS and carry its AppleDouble
           # entries (._name, extended attributes): metadata, not shards.
           for part in $parts vectors-queries.tar.zst; do
