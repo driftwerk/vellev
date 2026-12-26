@@ -922,7 +922,9 @@ def three_states(order):
         sql(f"create database {database} template snap_{state_.lower()}")
     take("B")
     kept = {"B": ({name: list(acked[name]) for name in names}, next_first)}
-    for state_ in ("A", "C"):
+    # LADDER_MIB: one size with nothing waiting, so only state B.
+    ladder = int(os.environ.get("LADDER_MIB") or "0")
+    for state_ in () if ladder else ("A", "C"):
         rows = WAITING[state_]
         put_back("B")
         for name in names:
@@ -1007,18 +1009,30 @@ def three_states(order):
             lost, how = counted(), "8 GiB of memory"
         print(f"COPY {label}: killed={first['died']} write_answered={first['opened'] is not None} peak={first['peak']}MiB "
               f"oom={first['oom']} oom_kill={first['oom_kill']} unflushed_seen={seen}MiB missing={lost} counted_on={how}", flush=True)
-        results.append((arm, first["died"], lost))
+        results.append((arm, first["died"], lost, first["opened"] is not None))
     for arm in "ABC":
         mine = [r for r in results if r[0] == arm]
         print(f"FIRST {arm} ({WAITING[arm]} rows waiting): killed {sum(r[1] for r in mine)} of {len(mine)}", flush=True)
     if any(r[2] != 0 for r in results):
         sys.exit("FAILED: rows are missing or uncounted")
+    if ladder:
+        killed_ = sum(r[1] for r in results)
+        unanswered = sum(not r[3] and not r[1] for r in results)
+        print(f"LADDER {ladder}: {PUBLISHED['bytes'] >> 20} MiB held; {len(results)} first starts, killed {killed_}, "
+              f"refused or unanswered {unanswered}", flush=True)
+        if not results or killed_ or unanswered:
+            sys.exit("FAILED: the tenant did not reopen on every first start")
 
 if died.is_set() and os.environ.get("THREE_STATES"):
     time.sleep(35)
     held = PUBLISHED["bytes"]
     print(f"GATE: {held} bytes published; with the write at the cap {held + CAP_WRITE} of the share's {SHARE_BYTES}", flush=True)
-    if held + CAP_WRITE > SHARE_BYTES or held < 1050 << 20:
+    ladder = int(os.environ.get("LADDER_MIB") or "0")
+    if ladder:
+        if abs((held >> 20) - ladder) > 40:
+            print(f"OUTAGE VOID: {held >> 20} MiB published, not about {ladder}", flush=True)
+            sys.exit(2)
+    elif held + CAP_WRITE > SHARE_BYTES or held < 1050 << 20:
         print("OUTAGE VOID: the published tenant is not one the write at the cap fits beside", flush=True)
         sys.exit(2)
     try:

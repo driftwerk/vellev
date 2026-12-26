@@ -1,9 +1,9 @@
 # DW-1052 scratch. DO NOT MERGE.
-# be9ddd52 on 2 GiB: one tenant of about 1,080 MiB with 126 MiB, 16 MiB or nothing waiting.
-name: DW-1052 the cap on a tenant that fits
+# be9ddd52 on 2 GiB, nothing waiting: tenants of about 615, 760, 905 and 1,014 MiB, six first starts each.
+name: DW-1052 reopening ladder
 on:
   push:
-    branches: [dw1052-atcap-be9]
+    branches: [dw1052-ladder]
 permissions:
   contents: read
   actions: read
@@ -44,7 +44,10 @@ jobs:
           # Each job builds its own data set from its seed. To confirm a size:
           # three jobs of one case, seeds 1, 2 and 3, first: "PPPPPPPPPP".
           # main's copies go first. What waits is measured and printed, not named here.
-          - {case: "one large write at the cap", seed: 1, published: "0", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "ABCCBAABCBCACABBAC"}
+          - {case: "ladder 615", seed: 1, mib: "615", fill: "17", published: "0", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "BBBBBB"}
+          - {case: "ladder 760", seed: 1, mib: "760", fill: "21", published: "0", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "BBBBBB"}
+          - {case: "ladder 905", seed: 1, mib: "905", fill: "25", published: "0", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "BBBBBB"}
+          - {case: "ladder 1014", seed: 1, mib: "1014", fill: "28", published: "0", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "BBBBBB"}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -75,7 +78,8 @@ jobs:
           KIND: made
           NODE_GB: "2"
           PRODUCT: vellev:product
-          FILL: "30"
+          FILL: ${{ matrix.fill }}
+          LADDER_MIB: ${{ matrix.mib }}
           TAIL_BODY_MIB: ${{ matrix.tail }}
           PUBLISH_FLUSH_ROWS: "100"
           UNSTICK_GB: "4"
