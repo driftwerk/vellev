@@ -1,0 +1,54 @@
+diff --git a/crates/vellev-node/src/lib.rs b/crates/vellev-node/src/lib.rs
+index 389ccc33..25b19e50 100644
+--- a/crates/vellev-node/src/lib.rs
++++ b/crates/vellev-node/src/lib.rs
+@@ -1647,13 +1647,13 @@ impl Tenant {
+                          the room, and no merge it may build can give them back",
+             };
+         }
+-        self.work.writer.reclaim_dead();
++        let started = self.work.writer.reclaim_dead();
+         self.unflushed.ask_flush(&self.work);
+         // A round for the first refusal, and then only so often: many writes
+         // refused are not to run rounds back to back.
+         {
+             let mut woken = self.work.woken.lock().expect("woken lock");
+-            if woken.is_none_or(|at| at.elapsed() >= WOKEN_EVERY) {
++            if started || woken.is_none_or(|at| at.elapsed() >= WOKEN_EVERY) {
+                 *woken = Some(Instant::now());
+                 self.work.wakes.fetch_add(1, Ordering::Relaxed);
+                 self.work.round_due.notify_one();
+diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
+index ea464cda..a0e31662 100644
+--- a/crates/vellev-storage/src/partition.rs
++++ b/crates/vellev-storage/src/partition.rs
+@@ -5075,8 +5075,8 @@ impl Writer {
+     /// bytes dead, until none is left to merge: for a tenant whose dead rows take
+     /// memory it is short of. Each rewrite needs room for its build, as any
+     /// merge does.
+-    pub fn reclaim_dead(&self) {
+-        self.partition.state.start_reclaiming();
++    pub fn reclaim_dead(&self) -> bool {
++        self.partition.state.start_reclaiming()
+     }
+ 
+     /// Whether dead rows are held that no merge will give back: a rewrite of
+diff --git a/crates/vellev-storage/src/published.rs b/crates/vellev-storage/src/published.rs
+index d61820a3..4e53ee66 100644
+--- a/crates/vellev-storage/src/published.rs
++++ b/crates/vellev-storage/src/published.rs
+@@ -218,10 +218,12 @@ impl Published {
+ 
+     /// Reclaim dead rows, and publish afresh where that changes which merges
+     /// are due.
+-    pub(crate) fn start_reclaiming(&self) {
+-        if !self.reclaiming.swap(true, Ordering::SeqCst) {
++    pub(crate) fn start_reclaiming(&self) -> bool {
++        let started = !self.reclaiming.swap(true, Ordering::SeqCst);
++        if started {
+             self.republish();
+         }
++        started
+     }
+ 
+     /// Stop reclaiming, and publish what `state`, whose lock the caller holds,
