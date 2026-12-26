@@ -441,11 +441,11 @@ struct Lean {
     stops: bool,
     /// Set as such a file was passed over.
     passed_over: AtomicBool,
-    /// The committed head. Where it is a log with only a checkpoint before
-    /// it, or nothing, it is not stripped however large: as the one log to
-    /// replay it is read whole to be applied whatever is done here, and
-    /// reading it again would cost its memory twice.
-    head: Option<String>,
+    /// The committed head, told by the walk. Where it is a log with only a
+    /// checkpoint before it, or nothing, it is not stripped however large:
+    /// as the one log to replay it is read whole to be applied whatever is
+    /// done here, and reading it again would cost its memory twice.
+    head: std::sync::OnceLock<String>,
     /// Set as that log was kept past the limit.
     kept_alone: AtomicBool,
 }
@@ -460,7 +460,7 @@ impl Lean {
             weighed: Default::default(),
             stops: false,
             passed_over: AtomicBool::new(false),
-            head: None,
+            head: Default::default(),
             kept_alone: AtomicBool::new(false),
         }
     }
@@ -527,18 +527,25 @@ impl Lean {
             self.spent.fetch_add(past, Ordering::Relaxed);
         }
         if let (true, Head::Log(log)) = (self.over(), head) {
-            let first = log.prev.as_deref();
-            if self.head.as_deref() == Some(key)
-                && first.is_none_or(crate::blobs::named_as_checkpoint)
+            let before = log.prev.as_deref();
+            // A walk that stops keeps nothing, and ends here.
+            if !self.stops
+                && self.head.get().is_some_and(|head| head == key)
+                && before.is_none_or(crate::blobs::named_as_checkpoint)
             {
                 self.kept_alone.store(true, Ordering::Relaxed);
                 return;
             }
-            log.ops = Vec::new();
-            log.answered = Vec::new();
-            let mut stripped = self.stripped.lock().expect("stripped lock");
-            stripped.insert(key.to_string());
+            self.strip(key, log);
         }
+    }
+
+    /// Take out of `log` what it changes, to be read again as it is applied.
+    fn strip(&self, key: &str, log: &mut LogSegment) {
+        log.ops = Vec::new();
+        log.answered = Vec::new();
+        let mut stripped = self.stripped.lock().expect("stripped lock");
+        stripped.insert(key.to_string());
     }
 }
 
@@ -1536,6 +1543,9 @@ impl Partition {
         let mut expected = committed.log_position;
         let mut ahead = Ahead::new(committed);
         ahead.lean = lean.clone();
+        if let (Some(lean), Some(head)) = (&lean, &cursor) {
+            lean.head.get_or_init(|| head.clone());
+        }
         let checkpoint = loop {
             let key = match cursor {
                 reached if reached.as_deref() == known && expected == position => break None,
@@ -1585,6 +1595,17 @@ impl Partition {
             }
         };
         logs.reverse();
+        // A head log kept as the one to replay is not, where the checkpoint
+        // lists logs of its own: it is stripped after all, before the
+        // checkpoint's segments are loaded beside it.
+        let behind = checkpoint
+            .as_ref()
+            .is_some_and(|(_, manifest)| !manifest.replay.is_empty());
+        if let Some(lean) = lean.filter(|lean| behind && lean.kept_alone.load(Ordering::Relaxed)) {
+            if let Some((key, log)) = logs.last_mut() {
+                lean.strip(key, log);
+            }
+        }
         Ok(Some(Tail { checkpoint, logs }))
     }
 
@@ -2474,13 +2495,9 @@ impl Writer {
     ) -> Result<bool> {
         use futures::stream::{FuturesOrdered, StreamExt};
         let partition = &self.partition;
-        let head = committed.manifest.as_ref().map(|head| head.0.clone());
-        let lean = Arc::new(Lean {
-            head,
-            ..Lean::new(lot_bytes)
-        });
+        let lean = Arc::new(Lean::new(lot_bytes));
         let start = LogPosition::default();
-        let mut tail = partition
+        let tail = partition
             .tail(committed, start, None, |_| {}, Some(lean.clone()))
             .await?
             .ok_or_else(|| {
@@ -2494,21 +2511,6 @@ impl Writer {
         let has_logs = !tail.logs.is_empty()
             || checkpoint.is_some_and(|(_, manifest)| !manifest.replay.is_empty());
         let lots_off = has_logs && attempts.off().await;
-        // A head log kept as the one to replay is not, where the checkpoint
-        // lists logs of its own: it is stripped after all, before the
-        // checkpoint's segments are loaded beside it.
-        let behind = tail
-            .checkpoint
-            .as_ref()
-            .is_some_and(|(_, manifest)| !manifest.replay.is_empty());
-        if lean.kept_alone.load(Ordering::Relaxed) && (behind || tail.logs.len() > 1) {
-            if let Some((key, log)) = tail.logs.last_mut() {
-                log.ops = Vec::new();
-                log.answered = Vec::new();
-                let mut stripped = lean.stripped.lock().expect("stripped lock");
-                stripped.insert(key.clone());
-            }
-        }
         let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
         let threads = Arc::new(threads.map_err(StorageError::Background)?);
         let stripped = std::mem::take(&mut *lean.stripped.lock().expect("stripped lock"));
