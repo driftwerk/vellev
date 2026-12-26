@@ -483,11 +483,6 @@ pub const READS_HELD_OFF_FOR: Duration = Duration::from_secs(15);
 /// of the last of the Rust client's four tries.
 pub const READS_HELD_OFF_AT_MOST: Duration = Duration::from_secs(60);
 
-/// How long one try of a read waits for a writer's opening, unless
-/// [`crate::Settings::writer_waited_for`] says otherwise. Under the 30 s the
-/// Rust client gives a try.
-pub const WRITER_WAITED_FOR: Duration = Duration::from_secs(25);
-
 /// A writer does not wait for a copy under this part of the node's bound on
 /// unflushed rows: at the default bound 1/64 of the node's memory, 32 MiB at
 /// 2 GiB, so that the copy and the writer together are within 1/32, which is
@@ -505,16 +500,13 @@ const LOOKS_FOR: Duration = Duration::from_millis(200);
 /// How long after one such opening gave up the next may look for a held copy.
 const LOOKS_APART: Duration = Duration::from_secs(1);
 
-/// The `Retry-After` of a read that waited that long.
-const OPENING_RETRY_AFTER: Duration = Duration::from_secs(15);
-
 /// The `Retry-After` of an open given up for a copy still held.
 const COPY_HELD_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 fn still_opening(tenant: &TenantId) -> NodeError {
     NodeError::Opening {
         tenant: tenant.clone(),
-        wait: OPENING_RETRY_AFTER,
+        wait: crate::OPENING_ASKED_AGAIN,
     }
 }
 
@@ -574,10 +566,10 @@ impl Node {
     }
 
     /// [`Self::answered_from`] the writer or a copy, waiting while a writer
-    /// of the tenant opens here, for [`crate::Settings::writer_waited_for`]
+    /// of the tenant opens here, for [`crate::Settings::open_answer_within`]
     /// at most in all.
     async fn answering(&self, tenant: &TenantId, fresh: Freshness) -> Result<Reader> {
-        let by = Instant::now() + self.0.settings.writer_waited_for;
+        let by = Instant::now() + self.0.settings.open_answer_within;
         let (mut outcome_waited, mut worked) = (false, false);
         loop {
             self.0

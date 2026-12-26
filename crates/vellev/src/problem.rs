@@ -297,6 +297,8 @@ impl From<NodeError> for ApiError {
             | NodeError::DatabaseUnchecked(_)
             | NodeError::Busy
             | NodeError::Lost(_)
+            | NodeError::OpenStalled(_)
+            | NodeError::OpenRefused(_)
             | NodeError::MergeStopped(_)
             | NodeError::ClaimLost(_)
             | NodeError::Behind(_) => Self::unavailable(error.to_string()),

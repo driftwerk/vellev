@@ -388,7 +388,7 @@ async fn a_read_waits_for_a_second_caller_s_replay_and_opens_no_copy() {
 async fn a_read_waiting_past_its_bound_is_told_to_ask_again() {
     let shared = Shared::new();
     shared.written(&["acme"]).await;
-    let node = shared.node_with(|told| told.writer_waited_for = Duration::from_millis(300));
+    let node = shared.node_with(|told| told.open_answer_within = Duration::from_millis(300));
     shared.store.held.send_replace(Some("acme"));
     let writer = opening(&node, "acme");
     held_at(&shared, 1).await;
@@ -401,7 +401,15 @@ async fn a_read_waiting_past_its_bound_is_told_to_ask_again() {
     );
     assert_eq!(node.copies(), 0);
     shared.store.held.send_replace(None);
-    assert!(within("the open", writer).await.unwrap());
+    // Whoever asked for the writer is bound as the read is (DW-1052), and the
+    // open goes on.
+    assert!(!within("the open", writer).await.unwrap());
+    within("the open did not go on", async {
+        while node.opens().writers == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
 }
 
 /// DW-1214. The replay waits until the copy's state is freed, so also for

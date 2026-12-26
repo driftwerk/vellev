@@ -45,6 +45,7 @@ mod hard_line;
 mod keys;
 mod limits;
 mod mark;
+mod opens;
 mod purging;
 mod reading;
 mod unflushed;
@@ -61,7 +62,7 @@ pub use mark::{End, Marked, MARKED_EVERY};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
 pub use reading::{
     Freshness, QueryEmbedding, Reader, Sighting, COPY_LET_GO_WITHIN, READS_HELD_OFF_AT_MOST,
-    READS_HELD_OFF_FOR, WRITER_WAITED_FOR,
+    READS_HELD_OFF_FOR,
 };
 
 /// The node-to-node protocol this release speaks: what a request one node
@@ -392,9 +393,16 @@ pub struct Settings {
     /// The longest reads are held off from when an opening first gave up:
     /// [`READS_HELD_OFF_AT_MOST`] unless told otherwise.
     pub reads_held_off_at_most: Duration,
-    /// How long one try of a read waits for a writer's opening:
-    /// [`WRITER_WAITED_FOR`] unless told otherwise.
-    pub writer_waited_for: Duration,
+    /// How long one asking for a tenant waits for its open before it is told
+    /// to ask again, the open going on (DW-1052).
+    pub open_answer_within: Duration,
+    /// How long an open may get no further before it is given up. `None` for
+    /// as long as a turn at a large file on local disk is waited for while
+    /// nothing moves, and a minute more.
+    pub open_stall: Option<Duration>,
+    /// How long after an open with a backlog was given up, its work still
+    /// running, before the next is let in.
+    pub open_passed_after: Duration,
 }
 
 /// The threads a node builds its merges on.
@@ -538,7 +546,9 @@ impl Settings {
             copy_waited_for_from: None,
             reads_held_off_for: READS_HELD_OFF_FOR,
             reads_held_off_at_most: READS_HELD_OFF_AT_MOST,
-            writer_waited_for: WRITER_WAITED_FOR,
+            open_answer_within: OPEN_ANSWER_WITHIN,
+            open_stall: None,
+            open_passed_after: OPEN_PASSED_AFTER,
         }
     }
 
@@ -759,6 +769,15 @@ pub enum NodeError {
          try again in {wait:?}"
     )]
     Full { tenant: TenantId, wait: Duration },
+    #[error("tenant {tenant}: it is still being opened; try again in {wait:?}")]
+    Opening { tenant: TenantId, wait: Duration },
+    #[error("tenant {0}: its opening got no further and was given up; try again")]
+    OpenStalled(TenantId),
+    #[error(
+        "tenant {0}: openings given up hold the memory this one needs; it is not opened here \
+         until their work ends"
+    )]
+    OpenRefused(TenantId),
     #[error(
         "tenant {tenant}: this write would hold about {reckoned} bytes in memory, and the node \
          takes {limit} at most in one write; send it in smaller batches (one object over it by \
@@ -771,10 +790,6 @@ pub enum NodeError {
     },
     #[error("this node's hold on tenant {0} was lost; ask again")]
     Lost(TenantId),
-    /// A read waited [`Settings::writer_waited_for`] for the tenant's writer
-    /// to open here. Nothing was done.
-    #[error("tenant {tenant} is opening to be written on this node; try again in {wait:?}")]
-    Opening { tenant: TenantId, wait: Duration },
     /// A writer's opening waited [`Settings::copy_let_go_within`] for the
     /// node's copy of the tenant to go, and replayed nothing.
     #[error(
@@ -2522,6 +2537,15 @@ const RESTORE_WAITS: usize = 3;
 /// open holds.
 const LOTS_OF_THE_BOUND: usize = 4;
 
+/// See [`Settings::open_answer_within`].
+const OPEN_ANSWER_WITHIN: Duration = Duration::from_secs(25);
+
+/// What one told that a tenant is still opening is told to wait.
+const OPENING_ASKED_AGAIN: Duration = Duration::from_secs(15);
+
+/// See [`Settings::open_passed_after`].
+const OPEN_PASSED_AFTER: Duration = Duration::from_secs(60);
+
 /// How long a tenant or copy is kept after it was last used, whatever the
 /// memory budget.
 const RESIDENT_AT_LEAST: Duration = Duration::from_secs(1);
@@ -2844,10 +2868,14 @@ struct Inner {
     /// and a node that wrote older would fail to checkpoint a tenant
     /// another had given what only the newer format holds.
     writes_format: Arc<AtomicU16>,
+    /// See [`Node::replays_without_lots`].
+    replays_without_lots: Arc<AtomicU64>,
     /// Flushes failed and writes refused for them, on every tenant.
     flushing: Arc<FlushCounts>,
     /// The bytes of unflushed rows held across the tenants.
     unflushed: Arc<unflushed::Unflushed>,
+    /// Which opens run at once.
+    opens: Arc<opens::Queue>,
     /// The warm list, and the warming that reads it.
     warm: warm::Warm,
     /// The merge builds of every tenant this node writes for, taken in
@@ -3290,7 +3318,9 @@ impl Node {
             dropped: Mutex::default(),
             cluster_format: AtomicU16::new(0),
             writes_format: Arc::new(AtomicU16::new(0)),
+            replays_without_lots: Default::default(),
             flushing: Arc::default(),
+            opens: Arc::default(),
             unflushed: unflushed::Unflushed::new(
                 settings.unflushed_bytes,
                 settings.hard_line.clone(),
@@ -4042,13 +4072,15 @@ impl Node {
             let tell = opening.announce();
             (opening, tell)
         };
-        let (inner, id, shared) = (self.0.clone(), tenant.clone(), opening);
+        let (node, id, shared) = (self.clone(), tenant.clone(), opening);
         let mut held_by_test = self.0.openings_held.subscribe();
+        // Everything an open's end calls for is done on its task: whoever
+        // asked may stop waiting.
         let opened = tokio::spawn(async move {
             // Counted out by the task, which goes on though its caller
             // stops waiting, and however it ends.
             let _asking = AskingWriter {
-                node: &inner,
+                node: &node.0,
                 tenant: &id,
                 opening: &shared,
             };
@@ -4058,12 +4090,15 @@ impl Node {
             // The mark the opening makes is kept until the writer is set,
             // so that no read finds neither.
             let mut replaying = None;
-            let (node, of, mark) = (&*inner, &id, &mut replaying);
+            let (inner, of, mark) = (&*node.0, &id, &mut replaying);
             let opened = shared
-                .get_or_try_init(move || node.opening(of, false, mark))
+                .get_or_try_init(move || inner.opening(of, false, mark))
                 .await;
-            if opened.is_ok() {
-                inner.opened().drop_copy(&id);
+            let opened = opened.cloned();
+            if let Ok(held) = &opened {
+                node.0.opened().drop_copy(&id);
+                held.touch();
+                node.bound();
             }
             drop(replaying);
             if let Some(tell) = tell {
@@ -4072,18 +4107,30 @@ impl Node {
                     Err(_) => Outcome::Failed,
                 });
             }
-            opened.cloned()
-        })
-        .await
-        .unwrap_or_else(|stopped| match stopped.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => Err(NodeError::Stopped),
+            opened
         });
-        if let Ok(tenant) = &opened {
-            tenant.touch();
-            self.bound();
+        match tokio::time::timeout(self.0.settings.open_answer_within, opened).await {
+            Ok(ended) => ended.unwrap_or_else(|stopped| match stopped.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => Err(NodeError::Stopped),
+            }),
+            Err(_) => Err(NodeError::Opening {
+                tenant: tenant.clone(),
+                wait: OPENING_ASKED_AGAIN,
+            }),
         }
-        opened
+    }
+
+    /// How many replays built no lots, as nodes died building those of the
+    /// same backlog within a day. The count goes with the process: the line
+    /// logged is the sure sign.
+    pub fn replays_without_lots(&self) -> u64 {
+        self.0.replays_without_lots.load(Ordering::SeqCst)
+    }
+
+    /// The bytes held by openings given up whose work has not ended.
+    pub fn opens_abandoned_bytes(&self) -> usize {
+        self.0.opens.abandoned_bytes()
     }
 
     /// Test hook: from now on, have each writer's opening wait before it
@@ -4265,6 +4312,7 @@ impl Node {
         let openings: Vec<Opening> = {
             let mut open = self.0.opened();
             open.stopped = true;
+            self.0.opens.look_again();
             self.0.renewals_stopped.store(true, Ordering::SeqCst);
             open.followers.clear();
             open.tenants.drain().map(|(_, opening)| opening).collect()
@@ -4810,6 +4858,19 @@ impl Inner {
         });
         let deadline = Arc::new(Mutex::new(lease.deadline()));
         self.renewing(lease.clone(), hold.clone(), &deadline);
+        // A tenant with a backlog waits here for its turn, its lease taken
+        // and renewed. One to be restored loads nothing.
+        let admission = match lost {
+            true => Ok(opens::Admission::default()),
+            false => self.admitted(tenant, &committed, &hold).await,
+        };
+        let admission = match admission {
+            Ok(admission) => admission,
+            Err(error) => {
+                self.release(&lease, !hold.lease_was_lost()).await;
+                return Err(error);
+            }
+        };
         // Only with the lease: a tenant another node holds keeps its copy.
         if !lost {
             match self.let_copy_go(tenant, &committed).await {
@@ -4826,6 +4887,8 @@ impl Inner {
             writer
                 .loading_into(self.loads.clone())
                 .writing_format(self.writes_format.clone())
+                .counting_lots_off(self.replays_without_lots.clone())
+                .opening_until(self.renewals_stopped.clone())
                 .merging_with(Merging {
                     flush_rows: *flush_rows,
                     build_at_most: self.settings.build_at_most(),
@@ -4860,7 +4923,14 @@ impl Inner {
                     .map(set),
             }
         };
-        let opened = self.loads.of(|| Box::pin(opening)).await;
+        let load = self.loads.of(|| Box::pin(opening));
+        let opened = match self.watched(tenant, &hold, &admission, load).await {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.release(&lease, !hold.lease_was_lost()).await;
+                return Err(error);
+            }
+        };
         let still_held =
             !hold.is_lost() && Instant::now() < *deadline.lock().expect("deadline lock");
         let writer = match opened {
@@ -4868,7 +4938,10 @@ impl Inner {
                 self.writers_opened.fetch_add(1, Ordering::Relaxed);
                 Arc::new(writer)
             }
-            Ok(_) if self.opened().stopped => {
+            _ if self.opened().stopped => {
+                if let Err(error) = &opened {
+                    tracing::warn!(%tenant, %error, "a load failed as the node shut down");
+                }
                 self.release(&lease, !hold.lease_was_lost()).await;
                 return Err(NodeError::Stopped);
             }

@@ -775,6 +775,7 @@ impl Progress {
         }
         self.0.fetch_add(bytes as u64, Ordering::Relaxed);
         self.1.fetch_add(1, Ordering::Relaxed);
+        crate::account::stepped();
     }
 
     fn so_far(&self) -> u64 {
@@ -1018,7 +1019,10 @@ impl Disk {
                         ),
                     ))
                 }
-                Err(_) => seen = self.moved.load(Ordering::Relaxed),
+                Err(_) => {
+                    seen = self.moved.load(Ordering::Relaxed);
+                    crate::account::stepped();
+                }
             }
         }
     }
@@ -1644,7 +1648,12 @@ async fn bounded<T>(
     request: impl std::future::Future<Output = object_store::Result<T>>,
 ) -> Result<T> {
     let failures = Failures::process();
-    match tokio::time::timeout(within, request).await {
+    let answered = tokio::time::timeout(within, request).await;
+    // An answer, whatever it says, is an open getting on (DW-1052).
+    if answered.is_ok() {
+        crate::account::stepped();
+    }
+    match answered {
         Ok(answered) => answered.map_err(|error| {
             failures.store_failed(op, store_fault(&error));
             blob_error(key, error)

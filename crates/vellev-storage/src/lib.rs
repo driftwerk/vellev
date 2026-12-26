@@ -58,6 +58,7 @@ pub use merge_builds::{
 pub use mutation::{
     Batch, Condition, Mutation, Outcome, Receipt, Unembedded, Vectorize, Weight, DELETED_AT_MOST,
 };
+pub use partition::{backlog, Backlog};
 pub use partition::{
     BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergeOutcome, MergesEnded, Observer,
     Partition, RestoreFrom, StoppedPlanned, Writer, GATHERED_AT_ONCE,
