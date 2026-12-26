@@ -4883,7 +4883,7 @@ impl Inner {
         };
         let begun = Instant::now();
         let mut load = self.loads.of(|| Box::pin(opening));
-        let account = load.account();
+        let account = None;
         let opened = (&mut load).await;
         drop(load);
         let opened_in = begun.elapsed();
