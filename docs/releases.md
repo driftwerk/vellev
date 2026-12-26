@@ -24,6 +24,10 @@ from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+`vellev_tenants_unsettled` now counts every tenant with a merge due, so it
+can stay above 0 for an hour or more after a node restarts, and for as long
+as there is no room for a merge.
+
 A node notices that the coordinator's database was restored to an earlier
 time, or lost commits, and serves nothing from it until `vellev coordinator
 renew-era` is run (DW-997). A restore to about the last 10 seconds before it
@@ -846,8 +850,15 @@ whole (write beside it and rename), so that none is read half-written.
   besides, what a node commits together with other writers' requests.
 - Two runs with the same state file: the second is refused. Two with
   different ones are not kept apart, but the ledger is written only over
-  what was read, at the version it was read at: a run that finds it
-  written under it stops.
+  what was read, at the version it was read at. A run that finds it
+  written under it by another import stops; one that meets a late write
+  of its own import carries on where it is copying or removing that
+  object, and otherwise stops saying to run it again. Carrying on, it
+  asks Weaviate again for an object whose entry is of a later change than
+  it read, and stops where it was removing an object Weaviate holds
+  again. A run also stops at
+  its end if the note of a collection is gone, or names no run or one
+  other than itself, unless the import of it was ended.
 - A node of 0.1 among those asked refuses a write conditional on a
   version; the run stops at it, saying so, with or without
   `--skip-refused`.
