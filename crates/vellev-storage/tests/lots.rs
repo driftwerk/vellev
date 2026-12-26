@@ -1318,46 +1318,81 @@ async fn an_open_with_lots_off_leaves_nothing_that_counts() {
     assert!(cluster.committed().await.log_position.0 > before.0);
 }
 
-/// An open that keeps its lots for a commit not seen to be made keeps its
-/// note with them: were it forgotten, each try would add files without end.
+/// Opens `cluster` in lots of `lot_bytes`, counting in `off` a replay with
+/// none.
+async fn open_counting(
+    cluster: &Cluster,
+    coordinator: Arc<dyn Coordinator>,
+    blobs: Arc<dyn Blobs>,
+    lot_bytes: usize,
+    off: &Arc<AtomicU64>,
+) -> Result<Writer, StorageError> {
+    let (lease, committed) = cluster.lease().await;
+    Writer::open_in_lots(blobs, coordinator, lease, &committed, lot_bytes, |w| {
+        w.counting_lots_off(off.clone())
+    })
+    .await
+}
+
+/// After failed opens, the next one still builds lots and commits them.
+async fn builds_lots_still(cluster: &Cluster, lot_bytes: usize, expected: &[(ObjectId, i64)]) {
+    let before = cluster.committed().await.log_position;
+    let off = Arc::new(AtomicU64::new(0));
+    let (coordinator, blobs) = (cluster.coordinator.clone(), cluster.blobs.clone());
+
+    let writer = open_counting(cluster, coordinator, blobs, lot_bytes, &off)
+        .await
+        .unwrap();
+
+    assert_eq!(off.load(Ordering::SeqCst), 0);
+    assert!(cluster.committed().await.log_position.0 > before.0);
+    assert_eq!(writer.partition().read(seen), expected);
+}
+
+/// Only an open whose node died counts toward switching lots off. One that
+/// fails at its manifest is handled: it leaves no note, though it leaves the
+/// files it uploaded. Lots off would have the next open replay with no bound
+/// on its memory, for a fault of the store that has passed.
 #[tokio::test]
-async fn an_open_that_keeps_its_lots_uncommitted_keeps_its_note() {
+async fn opens_that_fail_at_the_manifest_upload_do_not_switch_lots_off() {
     let cluster = Cluster::new().await;
     write(&cluster.writer().await).await;
     let (held, expected) = whole(&cluster).await;
-    for tries in 1..=3 {
+    for _ in 0..3 {
         let store = refusing(&cluster, "/manifest/");
         assert!(open_on(&cluster, store, held / 6).await.is_err());
-        assert_eq!(files_of(&cluster, "replay").await, tries);
+        assert_eq!(files_of(&cluster, "replay").await, 0);
     }
-    let stored = files_of(&cluster, "segment").await;
-    assert!(stored > 0, "no lot was kept");
-    let before = cluster.committed().await.log_position;
-    let off = Arc::new(AtomicU64::new(0));
-    let (lease, committed) = cluster.lease().await;
-    let coordinator = cluster.coordinator.clone();
+    assert!(files_of(&cluster, "segment").await > 0, "no lot was kept");
 
-    let writer = Writer::open_in_lots(
-        cluster.blobs.clone(),
-        coordinator,
-        lease,
-        &committed,
-        held / 6,
-        |w| w.counting_lots_off(off.clone()),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(off.load(Ordering::SeqCst), 1);
-    assert_eq!(writer.partition().read(seen), expected);
-    assert_eq!(cluster.committed().await.log_position, before);
-    assert_eq!(files_of(&cluster, "segment").await, stored);
+    builds_lots_still(&cluster, held / 6, &expected).await;
 }
 
-/// A commit that landed, its answer lost, moves the head: whatever note it
-/// leaves counts for no later backlog, and a clean deletes it.
+/// Nor does one whose commit fails.
 #[tokio::test]
-async fn a_note_left_by_a_commit_whose_answer_was_lost_counts_for_nothing() {
+async fn opens_whose_commit_fails_do_not_switch_lots_off() {
+    let cluster = Cluster::new().await;
+    write(&cluster.writer().await).await;
+    let (held, expected) = whole(&cluster).await;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    for _ in 0..3 {
+        unreliable.refuse_commits.store(100, Ordering::SeqCst);
+        let (coordinator, blobs) = (unreliable.clone(), cluster.blobs.clone());
+        let off = Arc::default();
+        let failed = open_counting(&cluster, coordinator, blobs, held / 6, &off).await;
+        assert!(failed.is_err());
+        assert_eq!(files_of(&cluster, "replay").await, 0);
+    }
+    assert!(files_of(&cluster, "segment").await > 0, "no lot was kept");
+
+    builds_lots_still(&cluster, held / 6, &expected).await;
+}
+
+/// A commit that landed, its answer lost, is handled as any other failure:
+/// it leaves no note of its own. It has moved the head, so the notes of
+/// opens killed before it count for nothing, and a clean deletes them.
+#[tokio::test]
+async fn a_commit_whose_answer_was_lost_leaves_no_note_of_its_own() {
     let cluster = Cluster::new().await;
     write(&cluster.writer().await).await;
     let (held, _) = whole(&cluster).await;
@@ -1367,14 +1402,14 @@ async fn a_note_left_by_a_commit_whose_answer_was_lost_counts_for_nothing() {
     let before = cluster.committed().await.log_position;
     let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
     unreliable.lose_responses.store(100, Ordering::SeqCst);
-    let (lease, committed) = cluster.lease().await;
     let blobs = cluster.blobs.clone();
-    let lost = Writer::open_in_lots(blobs, unreliable, lease, &committed, held / 6, |w| w).await;
+    let off = Arc::default();
+    let lost = open_counting(&cluster, unreliable, blobs, held / 6, &off).await;
     assert!(
         cluster.committed().await.log_position.0 > before.0,
         "it did not land"
     );
-    assert_eq!(files_of(&cluster, "replay").await, 3, "{:?}", lost.err());
+    assert_eq!(files_of(&cluster, "replay").await, 2, "{:?}", lost.err());
 
     let writer = cluster.writer().await;
     writer
