@@ -2825,11 +2825,13 @@ impl State {
     }
 
     /// What `mutations`, written now in `format`, will want: the vectors
-    /// to be made, and about the most bytes they will add to what is held
-    /// until the next flush (DW-1052). Counted from the rows the commit
-    /// would hold, so a row changed in part is counted whole, once for each
-    /// change of it, one written again as it is not at all, and one with no
-    /// vector yet as if it had one.
+    /// to be made, and about the bytes they will add to what is held until
+    /// the next flush (DW-1052). Counted from the rows the commit would
+    /// hold, so a row changed in part is counted whole, once for each change
+    /// of it, one written again as it is not at all, and one with no vector
+    /// yet as if it had one. About, and not a ceiling: the codes its vectors
+    /// are searched by are taken as a quarter of a byte a dimension, and can
+    /// come to a few bytes a row more, as can room kept spare.
     pub fn foreseen(
         &self,
         mutations: &[Mutation],

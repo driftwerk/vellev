@@ -557,7 +557,20 @@ One tenant's data is held to a share of the node besides:
 live rows together. A write that would take it past is refused with 507
 `over_capacity`, which sending again does not change: delete rows first, or
 give the node more memory. Deletes are always taken, and a write that only
-replaces rows there are, with none larger, is taken a twelfth past the share.
+changes rows there are, taking no more between them than those rows did, is
+taken a twelfth past the share: it is the write's total that is judged, not
+each row. Where it is too much only with other writes still being made, it is
+429 and worth sending again. 0 for the percentage turns this off, and there is
+no such line where the cgroup has no `memory.max`
+(`vellev_writes_over_capacity_total`).
+
+Rows deleted or replaced stay in memory until a merge leaves them out. While
+they take a tenant more than a sixth past its share, its writes are 429 and
+they are merged away sooner (`vellev_writes_held_for_dead_rows_total`). Where
+they are in segments and no merge this node may build could ever leave them
+out, the write is 507 for good, though deleting more does not help: give the
+node more memory (`vellev_writes_never_fitting_total`, with a warning naming
+the tenant).
 This is judged by what the node reckons rows take, not by the process's
 measured memory, and 0 turns it off. Rows deleted or replaced stay in memory
 until merged away: while they take a tenant a sixth past the share, its

@@ -80,6 +80,15 @@ would take a tenant's data past its share of the node with 507
 `over_capacity`, a new code that a client of 0.1 reads as unknown. Send large
 loads in smaller batches.
 
+A tenant's share is `VELLEV_TENANT_MEMORY_PERCENT` of the cgroup's
+`memory.max`, 60 unless set; 0 turns it off. **A tenant already over its share
+when the node is upgraded is refused writes that add to it from then on**:
+delete rows, raise the share, or give the node more memory. A write that only
+changes rows there are, taking no more between them than they did, is taken a
+twelfth past it. New counters: `vellev_writes_over_capacity_total`,
+`vellev_writes_held_for_dead_rows_total` and
+`vellev_writes_never_fitting_total`.
+
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
 to replay then opens as before, waiting for no other tenant's open. It can
