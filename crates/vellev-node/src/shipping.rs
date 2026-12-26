@@ -148,6 +148,13 @@ impl Node {
         self.0.shipping_status(&crate::key(tenant)).await
     }
 
+    /// Start `tenant`'s run of shipping again after a restore of the
+    /// coordinator's database left it stalled (DW-1139). **Not built yet:**
+    /// it does nothing and says so, for the test of it to fail on.
+    pub async fn restart_shipping(&self, _tenant: &TenantId) -> Result<bool> {
+        Ok(false)
+    }
+
     /// One sweep of the runs with commits to ship. Does nothing unless
     /// shipping is on and may be.
     pub async fn ship_due(&self) -> Result<()> {

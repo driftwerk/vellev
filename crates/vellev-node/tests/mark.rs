@@ -14,15 +14,17 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::sync::Semaphore;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
-    ObjectId, Partition, Property, TenantId,
+    ObjectId, Partition, Property, RequestId, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{End, Freshness, Marked, Node, NodeError, Settings, Tenant, LOOKED_OVER_EVERY};
+use vellev_node::{
+    End, Freshness, Marked, Node, NodeError, Settings, ShippedPoint, Tenant, LOOKED_OVER_EVERY,
+};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{
-    Coordinator, ManualClock, MemoryCoordinator, PartitionKey, PostgresCoordinator,
+    Coordinator, LogPosition, ManualClock, MemoryCoordinator, PartitionKey, PostgresCoordinator,
 };
-use vellev_storage::{Mutation, State};
+use vellev_storage::{Mutation, State, StorageError};
 
 /// What a store is to do at its next request of a kind.
 #[derive(Debug, Default)]
@@ -551,7 +553,7 @@ impl Database {
     }
 
     async fn run(&self, statement: &str) {
-        run(self.admin.clone(), statement.to_string()).await;
+        run_on(self.admin.clone(), statement.to_string()).await;
     }
 
     /// A coordinator on it, and its pool, to be closed before the database
@@ -587,7 +589,7 @@ impl Database {
     }
 }
 
-async fn run(admin: PgConnectOptions, statement: String) {
+async fn run_on(admin: PgConnectOptions, statement: String) {
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(admin)
@@ -612,7 +614,7 @@ impl Drop for Database {
                 .unwrap();
             for name in names {
                 let statement = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
-                runtime.block_on(run(admin.clone(), statement));
+                runtime.block_on(run_on(admin.clone(), statement));
             }
         });
         let _ = dropped.join();
@@ -725,7 +727,7 @@ async fn a_running_node_finds_its_database_restored_before_it_acts() {
             "round" => assert_eq!(node.mark_round().await, Marked::Behind),
             _ => {
                 let drop = "ALTER TABLE vellev.cluster DROP COLUMN mark".to_string();
-                run(database.admin.clone().database(&database.name), drop).await;
+                run_on(database.admin.clone().database(&database.name), drop).await;
                 assert_eq!(node.mark_round().await, Marked::Behind);
             }
         }
@@ -804,4 +806,240 @@ async fn a_database_restored_to_after_the_last_round_passes() {
     let (coordinator, _pool) = database.coordinator().await;
     let node = node_over(coordinator, store, |_| {});
     sound(&[&node]).await;
+}
+
+async fn committed(coordinator: &dyn Coordinator) -> LogPosition {
+    let committed = coordinator.committed(&key("acme")).await.unwrap();
+    committed.unwrap().log_position
+}
+
+/// Every object of the backup store, with its bytes.
+async fn held(backups: &Arc<dyn Blobs>) -> Vec<(String, Bytes)> {
+    let mut held = Vec::new();
+    for file in backups.list("").await.unwrap() {
+        let bytes = backups.get(&file.key).await.unwrap();
+        held.push((file.key, bytes));
+    }
+    held
+}
+
+fn not_covered<T: std::fmt::Debug>(refused: Result<T, NodeError>, what: &str) {
+    assert!(
+        matches!(
+            &refused,
+            Err(NodeError::Storage(StorageError::NotShipped { reason }))
+                if reason.contains("not covered")
+        ),
+        "{what}: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn shipping_is_started_again_after_a_restored_database_leaves_the_store_ahead() {
+    restored_then_started_again(false, false).await;
+}
+
+#[tokio::test]
+async fn shipping_is_started_again_after_writes_to_a_restored_database_fork_the_run() {
+    restored_then_started_again(true, false).await;
+}
+
+/// The step stopped after its record is put and before the run is based
+/// again, here by a database that refuses the new base, and asked again.
+#[tokio::test]
+async fn shipping_is_started_again_after_a_step_cut_between_the_record_and_the_re_base() {
+    restored_then_started_again(false, true).await;
+}
+
+/// DW-1139: a database restored under a tenant whose links reach past the
+/// restored position, its files intact. Shipping stalls, as the store being
+/// ahead or, where writes passed the links before it looked (`forked`), as a
+/// fork. The operator's step starts it again: nothing shipped is deleted or
+/// changed, and no restore answers for the positions between the histories.
+/// Then the database is restored a second time, to before both.
+async fn restored_then_started_again(forked: bool, cut: bool) {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let store = Store::new();
+    let backups: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let shipping = |settings: &mut Settings| {
+        settings.backups = Some(backups.clone());
+        settings.backups_scheduled = false;
+        settings.shipping = true;
+    };
+
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator, store.clone(), shipping);
+    sound(&[&node]).await;
+    made(&node, "acme").await;
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    node.shutdown().await;
+    pool.close().await;
+    database.back_up().await;
+
+    // Written and shipped after the copy, and then lost to the database.
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator.clone(), store.clone(), shipping);
+    sound(&[&node]).await;
+    let tenant = node.tenant(&id("acme")).await.unwrap();
+    for n in 2..=4 {
+        tenant.write(vec![note(n)]).await.unwrap();
+    }
+    node.ship_due().await.unwrap();
+    let run = coordinator.shipping(&key("acme")).await.unwrap();
+    assert_eq!(run.stalled, None);
+    let newest = run.shipped.unwrap();
+    assert_eq!(newest, committed(coordinator.as_ref()).await);
+    // A run that is not stalled is left as it is.
+    let before = held(&backups).await;
+    let refused = node.restart_shipping(&id("acme")).await;
+    assert!(!matches!(refused, Ok(true)), "{refused:?}");
+    assert_eq!(coordinator.shipping(&key("acme")).await.unwrap(), run);
+    assert_eq!(held(&backups).await, before);
+    sound(&[&node]).await;
+    drop(tenant);
+    node.shutdown().await;
+    pool.close().await;
+    database.restore().await;
+
+    let (coordinator, pool) = database.coordinator().await;
+    coordinator.renew_era().await.unwrap();
+    let node = node_over(coordinator.clone(), store.clone(), shipping);
+    sound(&[&node]).await;
+    let restored_to = committed(coordinator.as_ref()).await;
+    assert!(restored_to < newest, "{restored_to:?} {newest:?}");
+    let tenant = node.tenant(&id("acme")).await.unwrap();
+    assert_eq!(tenant.read(count), 1, "the files are intact");
+    tenant.write(vec![note(10)]).await.unwrap();
+    let mut written = 2;
+    while forked && committed(coordinator.as_ref()).await <= newest {
+        tenant.write(vec![note(9 + written)]).await.unwrap();
+        written += 1;
+    }
+    assert_eq!(forked, committed(coordinator.as_ref()).await > newest);
+    node.ship_due().await.unwrap();
+    let why = coordinator.shipping(&key("acme")).await.unwrap().stalled;
+    let why = why.expect("stalled");
+    let starts = if forked { "fork:" } else { "T8:" };
+    assert!(why.starts_with(starts), "{why}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let between = chrono::Utc::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let current = tenant.read(count);
+    let before = held(&backups).await;
+    if cut {
+        let refuse = [
+            "CREATE FUNCTION vellev.no_rebase() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'cut here'; END $$",
+            "CREATE TRIGGER no_rebase BEFORE UPDATE OF ship_base ON vellev.partitions \
+             FOR EACH ROW EXECUTE FUNCTION vellev.no_rebase()",
+        ];
+        for statement in refuse {
+            let at = database.admin.clone().database(&database.name);
+            run_on(at, statement.to_string()).await;
+        }
+        let failed = node.restart_shipping(&id("acme")).await;
+        assert!(
+            failed.is_err(),
+            "the step is cut at the re-base: {failed:?}"
+        );
+        let objects = held(&backups).await;
+        assert!(objects.iter().any(|(key, _)| key.contains("/breaks/")));
+        let stalled = coordinator.shipping(&key("acme")).await.unwrap().stalled;
+        assert!(stalled.is_some());
+        let at = database.admin.clone().database(&database.name);
+        let allow = "DROP TRIGGER no_rebase ON vellev.partitions".to_string();
+        run_on(at, allow).await;
+    }
+    assert!(
+        node.restart_shipping(&id("acme")).await.unwrap(),
+        "the run is started again (forked: {forked})"
+    );
+    // Before the new base's link ships, the latest is not quietly the last
+    // position both histories share: it is refused, and names it.
+    let acme = id("acme");
+    let asked = ShippedPoint::Latest;
+    let refused = node.restore_shipped(&acme, asked, RequestId::generate());
+    let refused = refused.await;
+    let named = format!("position {}", restored_to.0);
+    assert!(
+        matches!(
+            &refused,
+            Err(NodeError::Storage(StorageError::NotShipped { reason }))
+                if reason.contains(&named)
+        ),
+        "{refused:?}"
+    );
+    tenant.write(vec![note(20)]).await.unwrap();
+    node.ship_due().await.unwrap();
+    let run = coordinator.shipping(&key("acme")).await.unwrap();
+    assert_eq!(run.stalled, None);
+    let base = run.base.unwrap().position;
+    assert!(base > newest, "{base:?} {newest:?}");
+    assert_eq!(run.shipped, Some(committed(coordinator.as_ref()).await));
+    let after = held(&backups).await;
+    assert!(before.iter().all(|object| after.contains(object)));
+
+    // A position of the history the database lost, and a moment in it.
+    let lost = LogPosition(restored_to.0 + 1);
+    let asked = ShippedPoint::Position(lost);
+    let refused = node.restore_shipped(&acme, asked, RequestId::generate());
+    not_covered(refused.await, "a position");
+    let asked = ShippedPoint::At(between);
+    let refused = node.restore_shipped(&acme, asked, RequestId::generate());
+    not_covered(refused.await, "a moment");
+
+    let latest = node
+        .restore_shipped(&id("acme"), ShippedPoint::Latest, RequestId::generate())
+        .await
+        .unwrap();
+    assert!(latest.restored.restore.from >= base);
+    let tenant = node.tenant(&id("acme")).await.unwrap();
+    assert_eq!(tenant.read(count), current + 1);
+
+    // From before the histories split: restored as before.
+    let asked = ShippedPoint::Position(restored_to);
+    node.restore_shipped(&acme, asked, RequestId::generate())
+        .await
+        .unwrap();
+    assert_eq!(node.tenant(&acme).await.unwrap().read(count), 1);
+
+    // Restored again, to the same copy: the history the first step
+    // started is now lost to the database too.
+    drop(tenant);
+    node.shutdown().await;
+    pool.close().await;
+    database.restore().await;
+    let (coordinator, _pool) = database.coordinator().await;
+    coordinator.renew_era().await.unwrap();
+    let node = node_over(coordinator.clone(), store.clone(), shipping);
+    sound(&[&node]).await;
+    assert_eq!(committed(coordinator.as_ref()).await, restored_to);
+    let tenant = node.tenant(&acme).await.unwrap();
+    tenant.write(vec![note(30)]).await.unwrap();
+    node.ship_due().await.unwrap();
+    let why = coordinator.shipping(&key("acme")).await.unwrap().stalled;
+    assert!(why.expect("stalled").starts_with("T8:"));
+    let before = held(&backups).await;
+    assert!(node.restart_shipping(&acme).await.unwrap());
+    tenant.write(vec![note(31)]).await.unwrap();
+    node.ship_due().await.unwrap();
+    let run = coordinator.shipping(&key("acme")).await.unwrap();
+    assert_eq!(run.stalled, None);
+    assert!(run.base.unwrap().position > base);
+    let after = held(&backups).await;
+    assert!(before.iter().all(|object| after.contains(object)));
+    for lost in [LogPosition(restored_to.0 + 1), base] {
+        let asked = ShippedPoint::Position(lost);
+        let refused = node.restore_shipped(&acme, asked, RequestId::generate());
+        not_covered(refused.await, "after the second restore");
+    }
+    let asked = ShippedPoint::Position(restored_to);
+    node.restore_shipped(&acme, asked, RequestId::generate())
+        .await
+        .unwrap();
+    assert_eq!(node.tenant(&acme).await.unwrap().read(count), 1);
 }
