@@ -1475,14 +1475,18 @@ impl Reading {
     }
 
     /// Whether what was received reaches exactly `upto` or the file's end.
+    /// An answer that stopped short of it is the store failing, not the
+    /// file damaged: what reads it may pass over a damaged file.
     fn reached(&self, key: &str, upto: u64) -> Result<()> {
         let wanted = self.size().map_or(upto, |size| size.min(upto));
-        match self.at() == wanted {
-            true => Ok(()),
-            false => Err(StorageError::corrupt(
-                key,
-                format!("{} bytes came where {wanted} were asked for", self.at()),
-            )),
+        let came = || format!("{} bytes came where {wanted} were asked for", self.at());
+        match self.at().cmp(&wanted) {
+            std::cmp::Ordering::Equal => Ok(()),
+            std::cmp::Ordering::Less => Err(StorageError::Blob {
+                key: key.to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::UnexpectedEof, came()).into(),
+            }),
+            std::cmp::Ordering::Greater => Err(StorageError::corrupt(key, came())),
         }
     }
 }

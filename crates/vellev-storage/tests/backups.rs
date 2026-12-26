@@ -3135,19 +3135,25 @@ async fn a_file_the_backup_store_answers_not_found_for_is_not_taken_as_gone() {
 
 #[tokio::test]
 async fn a_damaged_index_file_does_not_stop_a_backup() {
-    index_damaged_by(|frame| *frame.last_mut().unwrap() ^= 1).await;
+    index_damaged_by(|frame| *frame.last_mut().unwrap() ^= 1, true).await;
 }
 
 /// The two bytes after the kind say the format (see `format`): damaged so,
 /// the file reads as one a newer release wrote.
 #[tokio::test]
 async fn an_index_file_whose_version_byte_is_damaged_does_not_stop_a_restore() {
-    index_damaged_by(|frame| frame[5] = 0xff).await;
+    index_damaged_by(|frame| frame[5] = 0xff, true).await;
+}
+
+/// A backup whose record leaves an index file out gives it as damaged.
+#[tokio::test]
+async fn an_index_file_the_backup_does_not_list_does_not_stop_a_restore() {
+    index_damaged_by(|_| {}, false).await;
 }
 
 /// Back up and restore a partition one of whose index files `damage` has
-/// been done to.
-async fn index_damaged_by(damage: fn(&mut [u8])) {
+/// been done to, and from a backup that lists it only if `listed`.
+async fn index_damaged_by(damage: fn(&mut [u8]), listed: bool) {
     let cluster = Cluster::new().await;
     let writer = cluster.writer().await.merging_with(Merging {
         clustered_above: 4_000,
@@ -3160,7 +3166,9 @@ async fn index_damaged_by(damage: fn(&mut [u8])) {
             collection: name("notes"),
             id: ObjectId(uuid::Uuid::from_u128(u128::from(*n) + 1)),
             properties: json!({ "n": n }).as_object().unwrap().clone(),
-            vector: Some(vec![(*n as f32).cos(), (*n as f32).sin()]),
+            // Short of a whole turn, so that no two rows are as near as
+            // each other.
+            vector: Some(vec![(*n as f32 * 1.5e-3).cos(), (*n as f32 * 1.5e-3).sin()]),
             only_if_version: None,
         };
         writer
@@ -3181,7 +3189,7 @@ async fn index_damaged_by(damage: fn(&mut [u8])) {
     cluster.blobs.put(index, damaged.clone()).await.unwrap();
 
     let store = memory();
-    let backup = take(&Backups::new(store.clone()), &cluster).await;
+    let mut backup = take(&Backups::new(store.clone()), &cluster).await;
     let kept = format!("{}{index}", files(&owner(&cluster).await));
     assert_eq!(
         backup.partitions[0].files.len(),
@@ -3192,8 +3200,12 @@ async fn index_damaged_by(damage: fn(&mut [u8])) {
         damaged,
         "as the store has it"
     );
+    if !listed {
+        backup.partitions[0].files.retain(|file| file != index);
+    }
 
-    // Restored, every row is there and a search by vector answers.
+    // Restored, every row is there and a search by vector finds the
+    // nearest.
     let lost = Cluster {
         blobs: memory(),
         ..Cluster::new().await
@@ -3211,7 +3223,11 @@ async fn index_damaged_by(damage: fn(&mut [u8])) {
         }
         let query = Query::nearest(&[1.0, 0.0], 5);
         let hits = state.search(&name("notes"), &query).unwrap();
-        assert_eq!(hits.len(), 5);
+        let found: Vec<ObjectId> = hits.iter().map(|hit| hit.object.id).collect();
+        let nearest: Vec<ObjectId> = (1..=5)
+            .map(|n| ObjectId(uuid::Uuid::from_u128(n)))
+            .collect();
+        assert_eq!(found, nearest);
     });
 }
 

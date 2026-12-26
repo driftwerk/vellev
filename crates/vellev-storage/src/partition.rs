@@ -3324,10 +3324,10 @@ impl Writer {
     /// as every load of the source passed it over; one the source cannot
     /// give fails the copy, as any file it cannot give does. A whole one
     /// stamped newer than this release reads, or the index of this segment
-    /// stamped newer than this writer writes, fails it too. A backup or a
-    /// shipped history gives an index it does not list as damaged, so that
-    /// one is passed over. A segment whose index is passed over has none in
-    /// the copy.
+    /// stamped newer than this writer writes, fails it too. A backup gives
+    /// an index it does not list as damaged, so that one is passed over (a
+    /// shipped history that does not list it is refused before any file is
+    /// copied). A segment whose index is passed over has none in the copy.
     ///
     /// The segment the live state holds under the key the source's had,
     /// `donor`, is taken for the copy if the copy is proved to be that
@@ -3429,10 +3429,15 @@ impl Writer {
                  that wrote it"
             ),
         };
+        // An index is here only once its checksum has held.
+        let damaged = match key.ends_with(".index") {
+            true => "",
+            false => ". If none did, the file is damaged",
+        };
         Err(StorageError::InvalidMutation(format!(
             "{key} is stamped as file format {version}, and this cluster writes format \
              {writes}: a restore from it would leave files the release before cannot read. \
-             {remedy}. If none did, the file is damaged"
+             {remedy}{damaged}"
         )))
     }
 
