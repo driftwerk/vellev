@@ -2459,13 +2459,12 @@ async fn a_hold_lost_between_a_compact_s_merges_refuses_the_next() {
     );
 }
 
-/// Review of 93df871, L1: a compact's clean looks at the hold before each
-/// `Writer::clean` call, not only before it cleans. With more files to
-/// delete than one call does, the hold lost during the first call, the
-/// clean deletes no more once that call is done, and the compact is
-/// refused.
+/// Review of 93df871, L1, and DW-1083: a compact's clean looks at the hold
+/// before each lot it deletes, not only before it cleans. With more files to
+/// delete than one call does, the hold lost during the first lot, the clean
+/// deletes no more once that lot is done, and the compact is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_call() {
+async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_lot() {
     let LostTenant {
         cluster,
         coordinator,
@@ -2505,8 +2504,8 @@ async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_call() {
         .unwrap();
     assert_eq!(
         cluster.store.deletes.load(Ordering::SeqCst) - deleted,
-        at_once,
-        "the clean went on past its call"
+        Writer::CLEANED_IN_A_LOT,
+        "the clean went on past its lot"
     );
     assert!(
         matches!(compacted, Err(NodeError::Storage(StorageError::Closed))),

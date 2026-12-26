@@ -2063,6 +2063,12 @@ impl Writer {
     /// deleted as many may have left some, which another finds.
     pub const CLEANED_AT_ONCE: usize = 1_000;
 
+    /// How many of those files a call deletes in one lot, all at once: once a
+    /// lot is asked for, [`Self::clean_giving_way`] does not stop it. For
+    /// tests.
+    #[doc(hidden)]
+    pub const CLEANED_IN_A_LOT: usize = CLEANING_AT_ONCE;
+
     /// Start writing from the state the lease was taken at: `committed` must
     /// be what the coordinator returned together with `lease`.
     pub async fn open(
