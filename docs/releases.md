@@ -148,11 +148,9 @@ be saved, on 6 of 6 first starts. No rows were lost, and a node of 8 GiB
 opened a tenant of 1,094 MiB.
 Earlier releases have no limit on how much one tenant holds in total.
 
-**Nor is the share restart protection yet.** A tenant can be loaded twice: a
-read, or the warm-up, opens a copy of it, a write then opens it for writing
-beside that copy, and the copy is dropped only once that open is done. Until
-the change that lets the copy go first (#366, DW-1214), do not count on the
-share to keep a node up.
+**Nor does the share count a read copy of the tenant.** A node opening a tenant
+to write to it lets go of that copy first, so that the two are not in memory
+together, unless the copy is small and up to date, as described above.
 
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
