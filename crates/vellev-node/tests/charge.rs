@@ -81,6 +81,7 @@ static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// off what the next one measures.
 fn alone(rule: impl std::future::Future<Output = ()>) {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    eprintln!("HELD locked {:?} {}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -256,10 +257,12 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
         written(&first, TENANTS[0], 20_000).await;
         first.shutdown().await;
         drop(first);
+        eprintln!("HELD first dropped {:?} {}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
 
         let opening = node(&coordinator, &blobs, None);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let before = HELD.load(Ordering::Relaxed);
+        eprintln!("HELD before {:?} {}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
         let tenant = opening
             .tenant(&TenantId::new(TENANTS[0]).unwrap())
             .await
@@ -269,6 +272,8 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
         let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
         opening.sweep_now().await;
         let counted = opening.census().holding.resident;
+        eprintln!("HELD end {:?} {}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
+        eprintln!("COUNTED {counted} TOOK {took}");
         assert!(
             counted.abs_diff(took) < 500_000,
             "the sweep counts {counted} bytes of a tenant whose open took {took}"
