@@ -29,7 +29,7 @@ use vellev_storage::{Disk, Transfers};
 /// tenant of one layout of segments, opened alone on a 2 GiB node (DW-1052).
 /// Two large tenants opening together are not measured, a tenant already over
 /// its share is not helped, and that it holds on larger nodes is assumed.
-pub const DEFAULT_TENANT_MEMORY_PERCENT: u8 = 29;
+pub const DEFAULT_TENANT_MEMORY_PERCENT: u8 = 28;
 
 #[derive(Clone, clap::Args)]
 pub struct Config {

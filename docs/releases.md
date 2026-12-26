@@ -81,7 +81,7 @@ would take a tenant's data past its share of the node with 507
 loads in smaller batches.
 
 A tenant's share is `VELLEV_TENANT_MEMORY_PERCENT` of the cgroup's
-`memory.max`, 29 unless set; 0 turns it off. **A tenant already over its share
+`memory.max`, 28 unless set; 0 turns it off. **A tenant already over its share
 when the node is upgraded is refused writes that add to it from then on**:
 delete rows, raise the share, or give the node more memory. A write that only
 changes rows there are, taking no more between them than they did, is taken a
