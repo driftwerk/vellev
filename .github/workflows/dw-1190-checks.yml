@@ -48,19 +48,27 @@ jobs:
           set -o pipefail
           cargo test --locked --no-fail-fast -p vellev-storage --test coordinator --test held_reads \
             -- --nocapture | tee storage.log
-          ! grep -q 'is not set; skipping' storage.log
+          if grep -q 'is not set; skipping' storage.log; then echo '::error::a test skipped'; exit 1; fi
           grep -q '^test postgres::the_committed_state_and_its_holder_are_read_in_one_call ... ok' storage.log
           grep -q '^test memory::the_committed_state_and_its_holder_are_read_in_one_call ... ok' storage.log
           grep -q '^test a_bounded_coordinator_passes_committed_held_on_as_one_call ... ok' storage.log
-      - name: Node
+      # Each of these runs whatever the steps before it did.
+      - name: Node, strong_read
+        if: ${{ !cancelled() }}
         run: |
           set -o pipefail
-          cargo test --locked --no-fail-fast -p vellev-node --test strong_read --test mark \
-            -- --nocapture | tee node.log
-          ! grep -q 'is not set; skipping' node.log
-          grep -q '^test a_strong_read_on_the_writer_asks_the_coordinator_once ... ok' node.log
-          grep -q '^test a_strong_read_past_the_committed_position_asks_the_coordinator_once ... ok' node.log
+          cargo test --locked --no-fail-fast -p vellev-node --test strong_read -- --nocapture | tee strong_read.log
+          if grep -q 'is not set; skipping' strong_read.log; then echo '::error::a test skipped'; exit 1; fi
+          grep -q '^test a_strong_read_on_the_writer_asks_the_coordinator_once ... ok' strong_read.log
+      - name: Node, mark
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast -p vellev-node --test mark -- --nocapture | tee mark.log
+          if grep -q 'is not set; skipping' mark.log; then echo '::error::a test skipped'; exit 1; fi
+          grep -q '^test a_strong_read_past_the_committed_position_asks_the_coordinator_once ... ok' mark.log
       - name: Clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --locked -p vellev-storage -p vellev-node --all-targets -- -D warnings
 
   # Each undo is made alone on this commit, and the test that matches it must
@@ -85,7 +93,9 @@ jobs:
             -- a_bounded_coordinator_passes_committed_held_on_as_one_call --exact
 
   # The strong read takes the holder from the one read: with the separate
-  # reads back, a read makes (1, 0, 0) or (1, 1, 0) calls, not (0, 0, 1).
+  # reads back, the read of the writer makes (1, 0, 0) calls where
+  # (0, 0, 1) is promised, and on the database test no committed_held call:
+  # (3, 1, 0), where (2, 0, 1) is expected.
   undo-reading:
     name: Undo, one read in the strong read
     runs-on: ubuntu-latest
@@ -111,17 +121,21 @@ jobs:
           python3 .github/scripts/dw-1190-undo.py reading
           git diff --stat
       - name: The node test, no database, must fail on its call count
+        if: ${{ !cancelled() }}
         run: |
           .github/scripts/expect-failure.sh \
             '(committed, holder, committed_held) calls made by the read' \
             cargo test --locked -p vellev-node --test strong_read \
             -- a_strong_read_on_the_writer_asks_the_coordinator_once --exact
-      - name: The test on a database must fail on its call count
+      - name: The test on a database must fail on its count of committed_held
+        if: ${{ !cancelled() }}
         run: |
           .github/scripts/expect-failure.sh \
-            '(committed, holder, committed_held) calls made by the read' \
+            'committed_held calls made by the read' \
             cargo test --locked -p vellev-node --test mark \
             -- a_strong_read_past_the_committed_position_asks_the_coordinator_once --exact --nocapture
+          grep -qF 'left: 0' expect-failure.log
+          grep -qF 'right: 1' expect-failure.log
 
   # A lease that has run out by the database's clock is held by nobody: with
   # the holder returned as the row has it, the scenario fails at "run out".
