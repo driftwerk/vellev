@@ -12,6 +12,18 @@ use crate::merge_builds::MergeBuild;
 /// lets it go may have given up waiting for that very turn, may hold a
 /// lock that other work waits for, or may be past waiting for anything.
 pub(crate) fn off_the_async_threads(free: impl FnOnce() + Send + 'static) {
+    let free = move || {
+        use crate::scratch::{freed_here, now};
+        let (from, before) = (now(), freed_here());
+        free();
+        let freed = freed_here() - before;
+        if freed > 1_000_000 {
+            crate::scratch::record(format_args!(
+                "OFFTHREAD freed={freed} from={from} to={}",
+                now()
+            ));
+        }
+    };
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => drop(runtime.spawn_blocking(crate::account::carried(free))),
         Err(_) => free(),

@@ -33,6 +33,7 @@ pub mod prefix;
 mod published;
 pub mod restore_shipped;
 pub mod retention;
+pub mod scratch;
 mod search;
 pub mod shipper;
 mod spill;

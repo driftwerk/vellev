@@ -28,6 +28,19 @@ struct Noting;
 
 static HELD: AtomicIsize = AtomicIsize::new(0);
 
+thread_local! {
+    static MINE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    static ARM_B: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TAG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn freed_here() -> isize {
+    MINE.with(std::cell::Cell::get)
+}
+
 /// What a load is told of each block is its size over this: above 1, a load
 /// takes less, as its account has it, than its rows come to.
 static DIVIDE: AtomicIsize = AtomicIsize::new(1);
@@ -60,12 +73,14 @@ unsafe impl GlobalAlloc for Noting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         note(layout.size() as isize / DIVIDE.load(Ordering::Relaxed));
         HELD.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        let _ = MINE.try_with(|mine| mine.set(mine.get() - layout.size() as isize));
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         note(-(layout.size() as isize / DIVIDE.load(Ordering::Relaxed)));
         HELD.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        let _ = MINE.try_with(|mine| mine.set(mine.get() + layout.size() as isize));
         unsafe { System.dealloc(at, layout) }
     }
 }
@@ -82,11 +97,25 @@ static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn alone(rule: impl std::future::Future<Output = ()>) {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     BEGAN.store(HELD.load(Ordering::Relaxed), Ordering::Relaxed);
+    let _ = vellev_storage::scratch::FREED.set(freed_here);
+    let name = std::thread::current().name().unwrap_or("?").to_string();
+    let tag = TAG.with(|tag| tag.borrow().clone());
+    vellev_storage::scratch::label(if tag.is_empty() { name.clone() } else { tag });
+    if std::env::var_os("SCRATCH_FAIL").is_some() {
+        eprintln!("BEGIN {name} held={}", HELD.load(Ordering::Relaxed));
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(rule);
+        .block_on(async {
+            rule.await;
+            if std::env::var_os("SCRATCH_FAIL").is_some()
+                && name == "a_restore_keeps_the_share_of_what_it_reuses"
+            {
+                panic!("planted failure");
+            }
+        });
 }
 
 /// What the process held as the rule under way began.
@@ -133,6 +162,18 @@ async fn settled_after_an_open() -> isize {
 async fn settling(over_at_most: Option<isize>) -> (isize, isize, Duration) {
     const STILL: isize = 100_000;
     const QUIET: Duration = Duration::from_secs(2);
+    use vellev_storage::scratch::{now, record, STOPPING};
+    if ARM_B.with(std::cell::Cell::get) {
+        let asked = Instant::now();
+        while STOPPING.load(Ordering::SeqCst) > 0 && asked.elapsed() < Duration::from_secs(60) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let left = STOPPING.load(Ordering::SeqCst);
+        if left > 0 {
+            record(format_args!("WAITED a minute, committers left={left}"));
+        }
+    }
+    let (start, stopping) = (now(), STOPPING.load(Ordering::SeqCst));
     let began = Instant::now();
     let first = HELD.load(Ordering::Relaxed);
     let (mut level, mut since) = (first, began);
@@ -149,6 +190,12 @@ async fn settling(over_at_most: Option<isize>) -> (isize, isize, Duration) {
                 "settled after {:?}: {held} bytes held, {fell} fell while waited for",
                 began.elapsed()
             );
+            if fell > 1_000_000 {
+                record(format_args!(
+                    "LATE fell={fell} from={start} to={} committers_stopping_at_start={stopping}",
+                    now()
+                ));
+            }
             return (held, fell, began.elapsed());
         }
         assert!(
@@ -1300,4 +1347,134 @@ async fn indexed_again(dropped: &str, shared: bool) {
              {counted} by {who} after the restore"
         );
     }
+}
+
+/// Scratch, DO NOT MERGE. Every rule, eight times in each of two arms in
+/// turn: A as committed, B waiting for stopped committers before each reading.
+/// Then a run with a failing rule, with and without backtraces. Fails on
+/// purpose, to show its figures.
+#[test]
+fn zz_scratch_experiment() {
+    let rules: [(&str, fn()); 19] = [
+        (
+            "what_an_open_took_is_still_counted_once_it_has_ended",
+            what_an_open_took_is_still_counted_once_it_has_ended,
+        ),
+        (
+            "an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used",
+            an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used,
+        ),
+        (
+            "what_a_replay_took_is_counted",
+            what_a_replay_took_is_counted,
+        ),
+        (
+            "an_open_under_way_never_lets_go_the_tenant_used_last",
+            an_open_under_way_never_lets_go_the_tenant_used_last,
+        ),
+        (
+            "an_open_under_way_keeps_a_tenant_used_within_the_window",
+            an_open_under_way_keeps_a_tenant_used_within_the_window,
+        ),
+        (
+            "a_tenant_slow_to_open_is_kept_past_the_window",
+            a_tenant_slow_to_open_is_kept_past_the_window,
+        ),
+        (
+            "the_node_is_over_by_its_rows_where_its_loads_took_less",
+            the_node_is_over_by_its_rows_where_its_loads_took_less,
+        ),
+        (
+            "warming_stops_by_the_rows_where_its_loads_took_less",
+            warming_stops_by_the_rows_where_its_loads_took_less,
+        ),
+        (
+            "a_warmed_copy_nobody_read_is_not_kept_as_used_of_late",
+            a_warmed_copy_nobody_read_is_not_kept_as_used_of_late,
+        ),
+        (
+            "warming_counts_the_loads_under_way",
+            warming_counts_the_loads_under_way,
+        ),
+        (
+            "what_a_replay_took_goes_at_the_first_flush",
+            what_a_replay_took_goes_at_the_first_flush,
+        ),
+        (
+            "what_the_segments_took_stays_past_a_flush",
+            what_the_segments_took_stays_past_a_flush,
+        ),
+        (
+            "what_an_open_took_past_a_checkpoint_is_counted",
+            what_an_open_took_past_a_checkpoint_is_counted,
+        ),
+        (
+            "a_load_not_yet_published_is_still_counted",
+            a_load_not_yet_published_is_still_counted,
+        ),
+        (
+            "what_is_published_of_a_charge_follows_deletes",
+            what_is_published_of_a_charge_follows_deletes,
+        ),
+        (
+            "a_merge_gives_back_the_share_of_the_segments_it_replaces",
+            a_merge_gives_back_the_share_of_the_segments_it_replaces,
+        ),
+        (
+            "a_copy_catching_up_keeps_the_share_of_what_it_holds",
+            a_copy_catching_up_keeps_the_share_of_what_it_holds,
+        ),
+        (
+            "a_restore_keeps_the_share_of_what_it_reuses",
+            a_restore_keeps_the_share_of_what_it_reuses,
+        ),
+        (
+            "what_a_restore_indexes_again_is_counted",
+            what_a_restore_indexes_again_is_counted,
+        ),
+    ];
+    let mut report = Vec::new();
+    for round in 1..=8 {
+        for arm in ["A", "B"] {
+            ARM_B.with(|b| b.set(arm == "B"));
+            let before = vellev_storage::scratch::records().len();
+            let mut failed = Vec::new();
+            for (name, rule) in rules {
+                TAG.with(|tag| *tag.borrow_mut() = format!("{arm} r{round} {name}"));
+                if std::panic::catch_unwind(rule).is_err() {
+                    failed.push(name);
+                }
+            }
+            let tag = format!("[{arm} r{round} ");
+            let late = vellev_storage::scratch::records()[before..]
+                .iter()
+                .filter(|line| line.starts_with(&tag) && line.contains("] LATE "))
+                .count();
+            report.push(format!(
+                "ARM {arm} ROUND {round}: LATE FALLS {late}, FAILED {failed:?}"
+            ));
+        }
+    }
+    report.extend(vellev_storage::scratch::records());
+    for backtrace in ["1", "0"] {
+        report.push(format!("=== FAILING RUN, RUST_BACKTRACE={backtrace}"));
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--test-threads=1", "--nocapture", "--skip", "zz_"])
+            .env("SCRATCH_FAIL", "1")
+            .env("RUST_BACKTRACE", backtrace)
+            .output()
+            .unwrap();
+        let said = [run.stdout, run.stderr].concat();
+        report.extend(
+            String::from_utf8_lossy(&said)
+                .lines()
+                .filter(|line| {
+                    ["BEGIN", "planted failure", "test result", "not settled"]
+                        .iter()
+                        .any(|wanted| line.contains(wanted))
+                })
+                .map(str::to_string),
+        );
+    }
+    panic!("PLANNED FAILURE, the figures:\n{}", report.join("\n"));
 }

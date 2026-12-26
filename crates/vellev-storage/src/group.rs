@@ -43,6 +43,45 @@ pub const GROUP_MOST: Weight = Weight {
 pub struct GroupCommitter {
     queue: mpsc::Sender<Request>,
     stop: Arc<Notify>,
+    state: Ending,
+}
+
+/// Whether the task was told to stop, and whether it has ended.
+type Ending = Arc<std::sync::Mutex<(bool, bool)>>;
+
+/// The task's writer, to see what letting it go frees.
+struct Watched {
+    writer: Option<Arc<Writer>>,
+    state: Ending,
+}
+
+impl std::ops::Deref for Watched {
+    type Target = Arc<Writer>;
+    fn deref(&self) -> &Arc<Writer> {
+        self.writer.as_ref().expect("held until dropped")
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        use crate::scratch::{freed_here, now, STOPPING};
+        let others = self.writer.as_ref().map_or(0, |w| Arc::strong_count(w) - 1);
+        let (from, before) = (now(), freed_here());
+        drop(self.writer.take());
+        let freed = freed_here() - before;
+        let mut state = self.state.lock().expect("ending lock");
+        state.1 = true;
+        if state.0 {
+            STOPPING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if freed > 1_000_000 {
+            crate::scratch::record(format_args!(
+                "COMMITTER freed={freed} from={from} to={} other_holders={others} stopped={}",
+                now(),
+                state.0
+            ));
+        }
+    }
 }
 
 impl GroupCommitter {
@@ -59,6 +98,11 @@ impl GroupCommitter {
         let (sender, mut waiting) = mpsc::channel::<Request>(queue.max(1));
         let stop = Arc::new(Notify::new());
         let stopped = stop.clone();
+        let state = Ending::default();
+        let writer = Watched {
+            writer: Some(writer),
+            state: state.clone(),
+        };
         tokio::spawn(async move {
             // The batch taken from the queue that the group before had no
             // room for, which the next begins with.
@@ -137,6 +181,7 @@ impl GroupCommitter {
         Self {
             queue: sender,
             stop,
+            state,
         }
     }
 
@@ -146,6 +191,12 @@ impl GroupCommitter {
     /// unknown; whoever waits behind it, or comes later, is told the writer
     /// is closed, nothing of theirs having been made.
     pub fn stop(&self) {
+        let mut state = self.state.lock().expect("ending lock");
+        if !state.0 && !state.1 {
+            crate::scratch::STOPPING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        state.0 = true;
+        drop(state);
         self.stop.notify_one();
     }
 
