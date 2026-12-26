@@ -1590,23 +1590,35 @@ async fn dead_rows_refuse_for_good_only_a_write_too_much_by_itself() {
         settings.merge_build_bytes = Some(1);
     });
     let acme = tenant(&node, "acme").await;
-    for from in (0..120).step_by(10) {
-        written(&acme, from..from + 10).await;
+    // Fill to three quarters of the share and delete all but ten of those rows,
+    // so that the dead take most of what the tenant holds.
+    let mut rows = 0;
+    while acme.read(State::resident) < capacity * 3 / 4 {
+        written(&acme, rows..rows + 10).await;
+        rows += 10;
     }
     acme.flush().await.unwrap();
-    acme.write((0..110).map(gone).collect::<Vec<_>>())
+    acme.write((0..rows - 10).map(gone).collect::<Vec<_>>())
         .await
         .unwrap();
     acme.flush().await.unwrap();
 
-    // Two writes of three quarters of the room the dead leave: each fits the
-    // sixth over by itself, and the two together do not.
-    let room = capacity + capacity / 6 - acme.read(State::resident);
-    let one = reckoned(&acme, &[note(1000)]);
+    // Two writes of three quarters of what is left of the sixth over: each
+    // fits it by itself, the two together do not, and their live rows fit the
+    // share, which is judged first.
+    let held = acme.read(State::resident);
+    let room = capacity + capacity / 6 - held;
+    let one = reckoned(&acme, &[note(10_000)]);
     let rows = (room * 3 / 4 / one) as u128;
     assert!(rows >= 10, "{room} bytes of room, {one} a row");
-    let first: Vec<Mutation> = (1000..1000 + rows).map(note).collect();
-    let second: Vec<Mutation> = (2000..2000 + rows).map(note).collect();
+    let both = 2 * rows as usize * one;
+    assert!(
+        held + both > capacity + capacity / 6,
+        "{held} held, {both} more"
+    );
+    assert!(both < capacity * 3 / 4, "{both} bytes of live rows");
+    let first: Vec<Mutation> = (10_000..10_000 + rows).map(note).collect();
+    let second: Vec<Mutation> = (20_000..20_000 + rows).map(note).collect();
 
     store.holding_log.store(true, Ordering::SeqCst);
     let held = tokio::spawn({
