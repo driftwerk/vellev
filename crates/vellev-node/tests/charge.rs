@@ -3,7 +3,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -20,7 +20,7 @@ use vellev_storage::account::{note, FLOOR};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::Point;
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, SystemClock};
-use vellev_storage::Mutation;
+use vellev_storage::{Mutation, Partition};
 
 /// Books to the loads' accounts, as the node's allocator does, and counts what
 /// the process holds.
@@ -186,8 +186,44 @@ async fn measured_open(node: &Node, tenant: &TenantId) -> (Arc<Tenant>, usize, u
 }
 
 /// A tenant of `rows` rows, each with words no other row has, flushed.
-async fn written(node: &Node, tenant: &str, rows: u128) {
-    logged(node, tenant, rows).await.flush().await.unwrap();
+async fn written(node: &Node, tenant: &str, rows: u128) -> Left {
+    let writer = logged(node, tenant, rows).await;
+    writer.flush().await.unwrap();
+    left(&writer)
+}
+
+/// What a node holds of a tenant it wrote for, weakly, to be told when it
+/// is gone.
+struct Left {
+    tenant: Weak<Tenant>,
+    rows: Weak<Partition>,
+}
+
+fn left(writer: &Arc<Tenant>) -> Left {
+    Left {
+        tenant: Arc::downgrade(writer),
+        rows: Arc::downgrade(writer.writer().partition()),
+    }
+}
+
+/// Wait until nothing holds what `left` names, and no node the store
+/// `blobs`. A node shut down and dropped may have tasks of its own still to
+/// end, and what they free while an open is measured comes off what it took.
+async fn gone(left: Left, blobs: &Arc<Watched>) {
+    let by = Instant::now() + Duration::from_secs(60);
+    loop {
+        let tenant = left.tenant.strong_count();
+        let rows = left.rows.strong_count();
+        let nodes = Arc::strong_count(blobs) - 1;
+        if (tenant, rows, nodes) == (0, 0, 0) {
+            return;
+        }
+        assert!(
+            Instant::now() < by,
+            "still held after a minute: the tenant by {tenant}, its rows by {rows}, the store by {nodes}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// As [`written`], the rows left in the logs, and the writer given back.
@@ -253,9 +289,10 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
             Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
         let blobs = Watched::new();
         let first = node(&coordinator, &blobs, None);
-        written(&first, TENANTS[0], 20_000).await;
+        let left = written(&first, TENANTS[0], 20_000).await;
         first.shutdown().await;
         drop(first);
+        gone(left, &blobs).await;
 
         let opening = node(&coordinator, &blobs, None);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -370,11 +407,13 @@ fn what_a_replay_took_is_counted() {
             counted.abs_diff(took) < 500_000,
             "the node counts {counted} bytes of a copy whose replay took {took}"
         );
+        let left = left(&writer);
         drop(writer);
         first.shutdown().await;
         drop(first);
         reading.shutdown().await;
         drop(reading);
+        gone(left, &blobs).await;
 
         let writing = node(&coordinator, &blobs, None);
         let (writer, counted, took) = measured_open(&writing, &tenant).await;
@@ -894,9 +933,10 @@ fn what_the_segments_took_stays_past_a_flush() {
             Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
         let blobs = Watched::new();
         let first = node(&coordinator, &blobs, None);
-        written(&first, TENANTS[0], 20_000).await;
+        let left = written(&first, TENANTS[0], 20_000).await;
         first.shutdown().await;
         drop(first);
+        gone(left, &blobs).await;
 
         let writing = node(&coordinator, &blobs, None);
         let tenant = TenantId::new(TENANTS[0]).unwrap();
@@ -931,9 +971,11 @@ fn what_an_open_took_past_a_checkpoint_is_counted() {
         for from in (2_000..7_000).step_by(500) {
             writer.write(rows(from, 500)).await.unwrap();
         }
+        let left = left(&writer);
         drop(writer);
         first.shutdown().await;
         drop(first);
+        gone(left, &blobs).await;
 
         let writing = node(&coordinator, &blobs, None);
         let (writer, counted, took) = measured_open(&writing, &tenant).await;
@@ -955,9 +997,10 @@ fn a_load_not_yet_published_is_still_counted() {
             Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
         let blobs = Watched::new();
         let first = node(&coordinator, &blobs, None);
-        written(&first, TENANTS[0], 5_000).await;
+        let left = written(&first, TENANTS[0], 5_000).await;
         first.shutdown().await;
         drop(first);
+        gone(left, &blobs).await;
         let tenant = TenantId::new(TENANTS[0]).unwrap();
 
         let node = node(&coordinator, &blobs, Some(1));
@@ -1126,9 +1169,10 @@ fn a_restore_keeps_the_share_of_what_it_reuses() {
             Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
         let blobs = Watched::new();
         let first = node(&coordinator, &blobs, None);
-        written(&first, TENANTS[0], 20_000).await;
+        let left = written(&first, TENANTS[0], 20_000).await;
         first.shutdown().await;
         drop(first);
+        gone(left, &blobs).await;
 
         let restoring = node(&coordinator, &blobs, None);
         let tenant = TenantId::new(TENANTS[0]).unwrap();
