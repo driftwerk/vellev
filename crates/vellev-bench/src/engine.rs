@@ -173,6 +173,8 @@ pub struct Vellev {
     key: String,
     tenant: String,
     http: reqwest::Client,
+    /// Only for the tests to compile against the old loop, which ignores it.
+    stalled_after: Duration,
 }
 
 impl Vellev {
@@ -183,6 +185,7 @@ impl Vellev {
             key: key.into(),
             tenant: tenant.into(),
             http: client()?,
+            stalled_after: Duration::from_secs(60),
         })
     }
 
@@ -885,6 +888,7 @@ impl Engine for Weaviate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn weaviate_ef_is_raised_to_the_limit_and_each_point_measured_once() {
@@ -1023,5 +1027,80 @@ mod tests {
             Vellev::sample(text, "vellev_threads{pool=\"rayon\"}"),
             Some(3.0)
         );
+    }
+
+    /// A node that answers each row write as `refuses` says of its body: a
+    /// 503 to be tried again in a second, or all applied.
+    async fn node(refuses: impl Fn(&str) -> bool + Clone + Send + Sync + 'static) -> Vellev {
+        let app = axum::Router::new().fallback(move |body: String| async move {
+            if refuses(&body) {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "1")],
+                    r#"{"detail":"short of memory"}"#,
+                )
+            } else {
+                (
+                    axum::http::StatusCode::OK,
+                    [("retry-after", "0")],
+                    r#"{"outcomes":[{"outcome":"applied"}]}"#,
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut vellev = Vellev::new(&url, &url, "key", "tenant").unwrap();
+        vellev.stalled_after = Duration::from_secs(2);
+        vellev
+    }
+
+    fn row(text: &str) -> Row {
+        Row {
+            id: 1,
+            text: text.into(),
+            bucket: 0,
+            owner: 0,
+            deleted: false,
+            vector: vec![0.0],
+        }
+    }
+
+    /// Refuses the first `times` writes of the row "waits".
+    fn refuses_first(times: u64) -> impl Fn(&str) -> bool + Clone + Send + Sync + 'static {
+        let asked = std::sync::Arc::new(AtomicU64::new(0));
+        move |body: &str| body.contains("waits") && asked.fetch_add(1, Ordering::SeqCst) < times
+    }
+
+    #[tokio::test]
+    async fn a_load_the_node_always_refuses_ends_naming_the_cause() {
+        let vellev = node(|_| true).await;
+        let rows = [row("waits")];
+        let load = tokio::time::timeout(Duration::from_secs(20), vellev.load(&rows));
+        let error = load.await.expect("the load did not end").unwrap_err();
+        let said = error.to_string();
+        assert!(said.contains("503"), "{said}");
+        assert!(said.contains("short of memory"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_load_refused_for_a_while_and_then_accepted_finishes() {
+        let vellev = node(refuses_first(2)).await;
+        vellev.load(&[row("waits")]).await.unwrap();
+    }
+
+    /// One batch is refused for twice the limit while others go in.
+    #[tokio::test]
+    async fn a_load_that_still_moves_is_not_given_up() {
+        let vellev = node(refuses_first(4)).await;
+        let (waits, goes) = ([row("waits")], [row("goes")]);
+        let others = async {
+            for _ in 0..10 {
+                vellev.load(&goes).await?;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            eyre::Ok(())
+        };
+        tokio::try_join!(vellev.load(&waits), others).unwrap();
     }
 }
