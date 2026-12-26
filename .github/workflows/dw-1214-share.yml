@@ -54,5 +54,11 @@ jobs:
           set -o pipefail
           status=0
           python3 -u "$RUNNER_TEMP/measure/share.py" ${{ matrix.case }} ${{ matrix.job }} | tee share.out || status=$?
+          # No job is green without a state made, however it ended.
+          if ! grep -q '^STATE OK' share.out; then
+            echo "::error title=NOT MADE, NO RESULT::${{ matrix.case }}, job ${{ matrix.job }}: no state was made, so this job says nothing"
+            echo "**NOT MADE, NO RESULT: ${{ matrix.case }}, job ${{ matrix.job }}**" >> "$GITHUB_STEP_SUMMARY"
+            status=1
+          fi
           { echo '```'; grep -E '^(FILL|STATE|RESULT|PASS|FAIL)' share.out | awk '!seen[$0]++'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status

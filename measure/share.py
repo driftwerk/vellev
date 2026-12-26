@@ -12,7 +12,7 @@ starts it makes of it. Only starts of vellev:merge can fail the job on what they
 do; those of vellev:base are information. A state that is not made is no result,
 and fails the job.
 """
-import concurrent.futures, http.client, json, random, re, subprocess, sys, threading, time, urllib.error
+import concurrent.futures, http.client, json, os, random, re, subprocess, sys, threading, time, urllib.error
 import urllib.request, uuid
 
 BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
@@ -224,6 +224,8 @@ def held_now():
 
 def not_made(why):
     print(f"STATE NOT MADE (case {CASE}, job {JOB}), NO RESULT: {why} [{held_now()}]", flush=True)
+    said = " ".join(why.split())
+    print(f"::error title=STATE NOT MADE, NO RESULT ({CASE}, job {JOB})::{said}", flush=True)
     print(sh("docker", "logs", "--tail", "60", "node", check=False), flush=True)
     sys.exit(1)
 
@@ -281,6 +283,18 @@ def change_tail():
         step = seen or step
         print(f"FILL change {n} taken: {rows} rows, {mib:.1f} MiB waiting", flush=True)
     return changed
+
+
+def checkpoint_now(data):
+    """What a finished flush changes: the manifest the database names for the
+    tenant, committed only once its file is in the store (partition.rs:6442),
+    and the manifest files there."""
+    named = sh("docker", "exec", "pg", "psql", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "base",
+               "-c", "select tenant, partition, manifest from vellev.partitions where tenant = 't0' order by 2").strip()
+    if not named:
+        not_made("the database has no partition of the tenant to read its manifest from")
+    files = sorted(sh("sudo", "find", f"{data}/store/t0/0", "-path", "*/manifest/*", "-type", "f").split())
+    return named, files
 
 
 def volumes():
@@ -378,6 +392,7 @@ def fill_backlog():
     sh("sudo", "rmdir", f"{segments}/lost+found")  # mkfs's: the node lists this folder
     sh("sudo", "chown", "-R", "10001:10001", f"{data}/store")
     sampler = begin()
+    before = checkpoint_now(data)
     sh("sudo", "fsfreeze", "-f", segments)
     frozen = True
     try:
@@ -412,15 +427,29 @@ def fill_backlog():
         rows, mib = waiting_now()
         if not running() or killed_for_memory():
             not_made("the filling node was killed")
-        print(f"FILL before the kill: {held_now()}", flush=True)
-        # A thread hung on the frozen filesystem ends only once it is thawed, with
-        # the kill already sent: what it was writing is never committed.
-        kill = subprocess.Popen(["docker", "kill", "node"])
-        time.sleep(3)
+        # 1: what waits, read while still frozen.
+        print(f"FILL still frozen, before the kill: {rows} rows, {mib:.1f} MiB waiting; {held_now()}", flush=True)
+        # 2: SIGKILL, and only then thaw. `kill` returns once the signal is pending,
+        # so a thread hung on the frozen filesystem ends as it leaves the kernel
+        # and runs nothing more. `docker kill` would not say when it was sent.
+        pid = inspect("{{.State.Pid}}")
+        sh("sudo", "kill", "-KILL", pid)
         sh("sudo", "fsfreeze", "-u", segments)
         frozen = False
-        kill.wait(120)
+        # 3: the old process gone, within a limit.
+        until = time.time() + 120
+        while running() or os.path.exists(f"/proc/{pid}"):
+            if time.time() > until:
+                not_made(f"the killed node, process {pid}, had not gone 120 s after the thaw")
+            time.sleep(0.2)
+        print(f"FILL thawed, and process {pid} has gone", flush=True)
         peak = sampler.stop()
+        # 4: no flush finished at the thaw. A file being uploaded has '#' in its name.
+        segment_files = [f for f in sh("sudo", "find", segments, "-type", "f").split() if "#" not in f]
+        after = checkpoint_now(data)
+        print(f"FILL after the kill: segment files {segment_files}; manifest before {before}, after {after}", flush=True)
+        if segment_files or after != before:
+            not_made("a flush finished: the backlog is not all unflushed on disk")
     finally:
         if frozen:
             sh("sudo", "fsfreeze", "-u", segments, check=False)
