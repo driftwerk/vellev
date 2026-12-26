@@ -1,5 +1,5 @@
 # DW-1052 scratch. DO NOT MERGE. NOT TO BE PUSHED UNTIL DESK SAYS.
-# 693 MiB on 2 GiB with indexing held until every segment is decoded; three layouts.
+# 687 MiB on 2 GiB with indexing held until every segment is decoded; three layouts.
 name: DW-1052 worst layout
 on:
   push:
@@ -15,7 +15,7 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - {name: product, ref: f7590b78cb8b76ff6bf161e38d5692a404931cf2}
+          - {name: product, ref: f526a35cd85214d9cee6d9d3077e071b8dd32ceb}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -40,11 +40,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 200
-    name: 693 MiB, the ladder's layout, indexing held
+    name: 687 MiB, the ladder's layout, indexing held
     steps:
       - name: This job's size
         run: |
-          printf 'MIB=693\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
+          printf 'MIB=687\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
       - name: Room for the node and its neighbours
         run: |
           free -g; nproc
@@ -79,7 +79,7 @@ jobs:
           TAIL_BODY_MIB: ""
           PUBLISH_FLUSH_ROWS: "100"
           UNSTICK_GB: "4"
-          PUBLISHED_MIB: "693"
+          PUBLISHED_MIB: "0"
           THREE_STATES: "1"
           TAIL_ROWS: "15390"
           TAIL_WRITES: "1"
@@ -106,11 +106,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 200
-    name: 693 MiB, many small segments, indexing held
+    name: 687 MiB, many small segments, indexing held
     steps:
       - name: This job's size
         run: |
-          printf 'MIB=693\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
+          printf 'MIB=687\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
       - name: Room for the node and its neighbours
         run: |
           free -g; nproc
@@ -145,7 +145,7 @@ jobs:
           TAIL_BODY_MIB: ""
           PUBLISH_FLUSH_ROWS: "100"
           UNSTICK_GB: "4"
-          PUBLISHED_MIB: "693"
+          PUBLISHED_MIB: "0"
           THREE_STATES: "1"
           TAIL_ROWS: "15390"
           TAIL_WRITES: "1"
@@ -173,11 +173,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 200
-    name: 693 MiB, one segment, indexing held
+    name: 687 MiB, one segment, indexing held
     steps:
       - name: This job's size
         run: |
-          printf 'MIB=693\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
+          printf 'MIB=687\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
       - name: Room for the node and its neighbours
         run: |
           free -g; nproc
@@ -212,7 +212,7 @@ jobs:
           TAIL_BODY_MIB: ""
           PUBLISH_FLUSH_ROWS: "300000"
           UNSTICK_GB: "4"
-          PUBLISHED_MIB: "693"
+          PUBLISHED_MIB: "0"
           THREE_STATES: "1"
           TAIL_ROWS: "15390"
           TAIL_WRITES: "1"
