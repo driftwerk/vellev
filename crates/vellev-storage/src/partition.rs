@@ -1151,7 +1151,7 @@ impl Partition {
                         self.replayed_together(together);
                         let mut state = state;
                         if let Some(holds) = account::net() {
-                            state.charge_memtable(holds);
+                            let _ = holds;
                         }
                         let replaced = self.changing(|now| std::mem::replace(now, state));
                         // What is replaced was not this load's to hold, and its
