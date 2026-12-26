@@ -1,0 +1,26 @@
+# Temporary, on a scratch branch only: never to be merged (DW-1052).
+name: DW-1052 scratch, L1 tests before the change
+
+on:
+  push:
+    branches: [dw1052-scratch-l1-before]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  lots:
+    name: L1 tests before the change
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - run: cargo test -p vellev-storage --test lots --locked --no-fail-fast
