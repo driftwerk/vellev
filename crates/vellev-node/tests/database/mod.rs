@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+use std::io::Write;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -125,11 +126,24 @@ async fn run(options: PgConnectOptions, statement: String) {
         .connect_with(options)
         .await
         .unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(statement))
-        .execute(&pool)
+    timed(&pool, &statement).await;
+    pool.close().await;
+}
+
+/// Run `statement`, and say when it ended and how long it took. Past the
+/// harness's capture, so that it is in the log of a run that passes.
+pub async fn timed(pool: &sqlx::PgPool, statement: &str) {
+    let began = std::time::Instant::now();
+    sqlx::query(sqlx::AssertSqlSafe(statement.to_string()))
+        .execute(pool)
         .await
         .unwrap();
-    pool.close().await;
+    let ended = chrono::Utc::now().format("%H:%M:%S%.3f");
+    let _ = writeln!(
+        std::io::stderr(),
+        "{ended} took {:?}: {statement}",
+        began.elapsed()
+    );
 }
 
 impl Drop for Database {

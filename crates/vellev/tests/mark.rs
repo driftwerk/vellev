@@ -483,10 +483,7 @@ async fn the_process_exits_non_zero_once_its_database_is_behind() {
         .connect_with(admin.clone())
         .await
         .unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&making)
-        .await
-        .unwrap();
+    database::timed(&making, &format!("CREATE DATABASE {name}")).await;
     let store = tempfile::tempdir().unwrap();
     let (head, _) = url.rsplit_once('/').unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_vellev"))
@@ -528,10 +525,6 @@ async fn the_process_exits_non_zero_once_its_database_is_behind() {
     })
     .await;
     assert!(!exited.unwrap().success());
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
-    )))
-    .execute(&making)
-    .await
-    .unwrap();
+    let dropping = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
+    database::timed(&making, &dropping).await;
 }
