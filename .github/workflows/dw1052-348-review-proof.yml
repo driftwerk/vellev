@@ -15,7 +15,7 @@ env:
 
 jobs:
   after:
-    name: the dead rows test without its fix, then everything with it
+    name: the tiny rows test without its fix, then everything with it
     runs-on: ubuntu-latest
     timeout-minutes: 100
     services:
@@ -43,8 +43,8 @@ jobs:
           save-if: false
       - name: The new test without its fix, expected to fail
         run: |
-          git show 5ac2c508 -- crates | git apply -R
-          cargo test --locked -p vellev-node --test unflushed dead_rows_refuse_for_good_only 2>&1 | tee before.log
+          git show ab64ed48 -- crates | git apply -R
+          cargo test --locked -p vellev-storage --lib many_tiny_rows_dead_beside 2>&1 | tee before.log
           git checkout -q -- crates
           grep -q "1 failed" before.log
       - name: Format
