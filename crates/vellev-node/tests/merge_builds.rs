@@ -1028,6 +1028,87 @@ async fn a_merge_is_not_made_on_a_hold_lost_as_it_is_asked_for() {
     assert!(answered.unwrap().is_err(), "a lost hold was not told");
 }
 
+/// Where a requested flush is when its tenant's hold is lost.
+#[derive(Clone, Copy)]
+enum LostAt {
+    /// Asked for, and waiting for the building lock.
+    Waiting,
+    /// Building what it took.
+    Building,
+}
+
+/// A hold lost under a request's flush, the lease still this node's: nothing
+/// is committed, the request is told, and every row written is there when the
+/// tenant is opened again.
+async fn lost_under_a_requested_flush(at: LostAt) {
+    let node = node(|settings| {
+        // Flushed only as the test asks.
+        settings.flush_rows = 1_000;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    node.create_tenant(&tenant("lost")).await.unwrap();
+    let held = node.tenant(&tenant("lost")).await.unwrap();
+    held.write(vec![notes()]).await.unwrap();
+    let batch: Vec<Mutation> = (0..NOTES).map(note).collect();
+    held.write(batch).await.unwrap();
+    let writer = held.writer().clone();
+    let position = writer.partition().read(State::position);
+    let building = match at {
+        LostAt::Waiting => Some(writer.building_when_free().await),
+        LostAt::Building => {
+            builds.hold(Some(Holding::FlushUntilStopped));
+            None
+        }
+    };
+    let asked = writer.flushes_asked_for_building();
+    let request = tokio::spawn({
+        let held = held.clone();
+        async move { held.flush().await }
+    });
+    until(
+        30,
+        "the flush never came to where it is held",
+        || match at {
+            LostAt::Waiting => writer.flushes_asked_for_building() > asked,
+            LostAt::Building => builds.held() == 1,
+        },
+    )
+    .await;
+    held.lose_hold();
+    match at {
+        // A flush that builds all the same is held there, and never ends.
+        LostAt::Waiting => builds.hold(Some(Holding::FlushUntilStopped)),
+        LostAt::Building => builds.hold(None),
+    }
+    drop(building);
+    let answered = within(30, "the request never ended", request)
+        .await
+        .unwrap();
+    builds.hold(None);
+    assert!(answered.is_err(), "a lost hold was not told: {answered:?}");
+    assert_eq!(node.flushing().failed, 0, "counted as a flush that failed");
+    let now = writer.partition().read(State::position);
+    assert_eq!(now, position, "committed on a lost hold");
+    assert_eq!(held.read(|state| state.segments().count()), 0);
+    assert!(!writer.is_closed(), "giving way closed the writer");
+    let opened = node.tenant(&tenant("lost")).await.unwrap();
+    assert!(!Arc::ptr_eq(&opened, &held), "not opened again");
+    assert_eq!(opened.read(State::rows), NOTES as usize, "a row was lost");
+    opened.flush().await.unwrap();
+    assert_eq!(opened.read(State::rows), NOTES as usize, "a row was lost");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requested_flush_waiting_to_build_gives_way_to_a_hold_lost() {
+    lost_under_a_requested_flush(LostAt::Waiting).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requested_flush_that_has_built_is_not_committed_on_a_hold_lost() {
+    lost_under_a_requested_flush(LostAt::Building).await;
+}
+
 /// Tenant `name`, its maintenance merging it, that merge held past loading
 /// back what it built, where a stop no longer ends it. The tenant is not
 /// held after.
