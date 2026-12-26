@@ -94,6 +94,12 @@ giving up can hold reads off for another 60 s. A read that waits twice, as
 a text search can, may be counted twice in
 `vellev_reads_waited_for_writer_total`.
 
+Reads of a tenant that are waiting on the load of its read copy, when that
+load fails, now all get its error, where before the next in line loaded
+again. So one brief fault of the object store answers every one of them
+`503 unavailable`, with no `Retry-After`; the Rust client retries it. A
+read asking afterwards loads afresh.
+
 A node that is killed while it builds those lots leaves what it stored, which
 is deleted only after a later commit. So that a node killed again and again
 does not go on adding to it, lots are switched off for a tenant once three
