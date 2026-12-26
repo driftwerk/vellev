@@ -4,8 +4,10 @@ waiting to be saved, start it again, and send a read and then a write.
 share.py JOB    (images tagged vellev:merge, #348 with #366, and vellev:base, #348)
 
 The state is made once per job by vellev:base and every start is from a copy of
-it, so both images start from the same kill. Only starts of vellev:merge can
-fail the job; those of vellev:base are information.
+it, so both images start from the same kill: a job is one kill, however many
+starts it makes of it. Only starts of vellev:merge can fail the job on what they
+do; those of vellev:base are information. A state that is not made is no result,
+and fails the job.
 """
 import json, random, re, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
 
@@ -13,8 +15,15 @@ BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
 PAIRS = 3
 # New rows, to the share: large writes, then small ones for what is left.
 FILL_ROWS = (5000, 1000)
-# Rows changed and left waiting: as many writes as these are taken.
-TAIL_WRITES, TAIL_ROWS = 4, 1500
+# Rows changed and left waiting, a write at a time. A node flushes early past
+# half its bound on unflushed rows, 128 MiB on 2 GiB, so no write is sent that
+# would take what waits past CEILING_MIB. A tenant is refused once its live and
+# dead rows pass seven sixths of its share, 85 MiB over a share of 512, so the
+# changes, each leaving about as much dead as it adds, stop at DEAD_ROOM_MIB.
+# Less waiting than LEAST_WAITING_MIB at the kill is no state.
+TAIL_WRITES, TAIL_ROWS = 12, 1500
+DEAD_ROOM_MIB = 80
+STEP_MIB, CEILING_MIB, EARLY_FLUSH_MIB, LEAST_WAITING_MIB = 13, 115, 128, 40
 ASKED_ROWS = 10
 ANSWERED_WITHIN = 240
 
@@ -159,7 +168,7 @@ def sql(said):
 
 
 def not_made(why):
-    print(f"STATE NOT MADE (job {JOB}): {why}", flush=True)
+    print(f"STATE NOT MADE (job {JOB}), NO RESULT: {why}", flush=True)
     print(sh("docker", "logs", "--tail", "60", "node", check=False), flush=True)
     sys.exit(1)
 
@@ -175,6 +184,37 @@ def taken(body):
             not_made(f"a write was answered {status} {said[:300]}")
         time.sleep(3)
     not_made(f"a write was still refused after 100 tries: {status} {said[:300]}")
+
+
+def waiting_now():
+    """The rows and MiB waiting to be saved, as the node says."""
+    rows, held = gauge("vellev_unflushed_rows"), gauge("vellev_unflushed_bytes")
+    if rows is None or held is None:
+        not_made("the node does not say what is waiting to be saved")
+    return rows, held / (1 << 20)
+
+
+def change_tail():
+    """Change rows until as much waits as may, stopping at the first refusal:
+    how many rows were changed."""
+    # STEP_MIB until a write has shown what one adds.
+    changed, step, seen = 0, STEP_MIB, 0
+    rows, mib = waiting_now()
+    print(f"FILL before the changes: {rows} rows, {mib:.1f} MiB waiting", flush=True)
+    for n in range(TAIL_WRITES):
+        if mib + step > CEILING_MIB or (n + 1) * step > DEAD_ROOM_MIB:
+            break
+        status, said = post(changes(n * TAIL_ROWS, TAIL_ROWS, version=1))
+        if status != 200:
+            print(f"FILL change {n} refused, no more are sent: {status} {said[:200]}", flush=True)
+            break
+        changed += TAIL_ROWS
+        before = mib
+        rows, mib = waiting_now()
+        seen = max(seen, mib - before)  # less than nothing after a flush
+        step = seen or step
+        print(f"FILL change {n} taken: {rows} rows, {mib:.1f} MiB waiting", flush=True)
+    return changed
 
 
 def fill():
@@ -215,23 +255,17 @@ def fill():
     while time.time() < until and gauge("vellev_tenants_unsettled") != 0:
         time.sleep(2)
     time.sleep(10)
-    changed = 0
-    for n in range(TAIL_WRITES):
-        status, said = taken(changes(n * TAIL_ROWS, TAIL_ROWS, version=1))
-        if status == 507:
-            print(f"FILL change {n} refused: {said[:200]}", flush=True)
-            break
-        changed += TAIL_ROWS
-    if not changed:
-        not_made("no change was taken, so nothing of the tail is known to wait")
-    waiting = gauge("vellev_unflushed_rows"), gauge("vellev_unflushed_bytes")
+    changed = change_tail()
+    time.sleep(5)
+    rows, mib = waiting_now()
     if not running() or killed_for_memory():
         not_made("the filling node was killed")
     sh("docker", "kill", "node")
     peak = sampler.stop()
-    if not waiting[0] or not waiting[1]:
-        not_made(f"nothing was waiting to be saved at the kill ({waiting}): such a start does not count")
-    waiting = waiting[0], waiting[1] >> 20
+    if not rows or not LEAST_WAITING_MIB <= mib < EARLY_FLUSH_MIB:
+        not_made(f"{rows} rows, {mib:.1f} MiB waiting at the kill, where {LEAST_WAITING_MIB} to "
+                 f"{EARLY_FLUSH_MIB} MiB were to wait")
+    waiting = rows, round(mib, 1)
     print(f"STATE OK (job {JOB}): {acknowledged} rows acknowledged, {changed} of them changed last, "
           f"waiting at the kill {waiting[0]} rows, {waiting[1]} MiB; filling peak anon {peak} MiB", flush=True)
     inside("cp -a /data/. /snap/")
@@ -251,17 +285,19 @@ def restore():
 
 
 def until_answered(ask, began):
-    """Ask until a 200: each try's answer, when it was sent and how long it took."""
+    """Ask until a 200 or the limit: whether a 200 came at all, whether it came
+    by the limit, and each try's answer, when it was sent and how long it took."""
     tries = []
     while running() and time.time() - began < ANSWERED_WITHIN:
         sent = time.time()
         status, said = ask()
-        tries.append(f"{status}@{sent - began:.1f}s+{time.time() - sent:.1f}s")
+        ended = time.time()
+        tries.append(f"{status}@{sent - began:.1f}s+{ended - sent:.1f}s")
         if status == 200:
-            return True, tries
+            return True, ended - began <= ANSWERED_WITHIN, tries
         print(f"  {status} {said[:200]}", flush=True)
         time.sleep(3)
-    return False, tries
+    return False, False, tries
 
 
 def read():
@@ -269,25 +305,26 @@ def read():
 
 
 def rows_present(acknowledged, changed, written):
-    """How many rows there are, and how many changed rows do not hold what was
-    last acknowledged for them."""
+    """How many rows there are, and how many of those changed, before the kill or
+    at the restart, do not hold what was last acknowledged for them."""
     status, said = call("POST", "/v1/tenants/t0/collections/docs/count", b"{}", 300)
     if status != 200:
         print(f"  count: {status} {said[:200]}", flush=True)
         return None, None
     count, wrong = json.loads(said)["count"], 0
-    for n in range(changed):
+    for n in range(max(changed, ASKED_ROWS)):
         status, said = call("GET", f"/v1/tenants/t0/collections/docs/objects/{row_id(n)}", timeout=60)
         if status not in (200, 404):
             print(f"  get: {status} {said[:200]}", flush=True)
             return count, None
         held = json.loads(said)["properties"]["body"] if status == 200 else None
+        before = body_of(n, 1 if n < changed else 0)
         if n >= ASKED_ROWS or written is False:
-            right = (body_of(n, 1),)
+            right = (before,)
         elif written:
             right = (body_of(n, 2),)
         else:  # sent and not acknowledged: either may be there
-            right = (body_of(n, 1), body_of(n, 2))
+            right = (before, body_of(n, 2))
         wrong += held not in right
     return count, wrong
 
@@ -300,13 +337,19 @@ def one_start(image, acknowledged, changed):
     came = ready()
     ready_at = round(time.time() - began, 1)
     reads, writes, read_after = [], [], []
-    written = False
+    written, unanswered = False, [] if came else ["ready"]
     if came:
-        _, reads = until_answered(read, began)
-        ok, writes = until_answered(lambda: post(changes(0, ASKED_ROWS, version=2)), time.time())
+        _, in_time, reads = until_answered(read, began)
+        if not in_time:
+            unanswered.append("read")
+        acked, in_time, writes = until_answered(lambda: post(changes(0, ASKED_ROWS, version=2)), time.time())
+        if not in_time:
+            unanswered.append("write")
         if writes:
-            written = True if ok else None
-        _, read_after = until_answered(read, time.time())
+            written = True if acked else None
+        _, in_time, read_after = until_answered(read, time.time())
+        if not in_time:
+            unanswered.append("read_after")
     until = time.time() + 15
     while time.time() < until and running():
         time.sleep(1)
@@ -320,10 +363,10 @@ def one_start(image, acknowledged, changed):
         time.sleep(35)
         if not ready():
             return dict(died=died, oom=oom, peak=peak, ready=came, ready_at=ready_at, reads=reads,
-                        writes=writes, read_after=read_after, count=None, wrong=None, written=written)
+                        writes=writes, read_after=read_after, count=None, wrong=None, unanswered=unanswered)
     count, wrong = rows_present(acknowledged, changed, written)
     return dict(died=died, oom=oom, peak=peak, ready=came, ready_at=ready_at, reads=reads, writes=writes,
-                read_after=read_after, count=count, wrong=wrong, written=written)
+                read_after=read_after, count=count, wrong=wrong, unanswered=unanswered)
 
 
 def main():
@@ -336,29 +379,30 @@ def main():
             present = got["count"] == acknowledged and got["wrong"] == 0
             line = (f"RESULT job={JOB} start={pair + 1} image={image} {'KILLED' if got['died'] else 'survived'} "
                     f"oom_killed={got['oom']} peak_anon={got['peak']}MiB "
-                    f"waiting_at_kill={waiting[0]}rows/{waiting[1]}MiB ready={got['ready']}@{got['ready_at']}s "
+                    f"kill={JOB} waiting_at_kill={waiting[0]}rows/{waiting[1]}MiB ready={got['ready']}@{got['ready_at']}s "
                     f"read={','.join(got['reads']) or '-'} write={','.join(got['writes']) or '-'} "
                     f"read_after={','.join(got['read_after']) or '-'} rows_acknowledged={acknowledged} "
-                    f"rows_present={got['count']} changed_rows_checked={changed} changed_rows_wrong={got['wrong']}")
+                    f"rows_present={got['count']} changed_rows_checked={max(changed, ASKED_ROWS)} "
+                    f"changed_rows_wrong={got['wrong']} unanswered={','.join(got['unanswered']) or '-'}")
             print(line, flush=True)
             results.append(line)
-            if image == "merge" and (got["died"] or not present):
+            if image == "merge" and (got["died"] or not present or got["unanswered"]):
                 failed.append(line)
-            # The check of the rows has to be able to fail: asked to find the
-            # first row as it was before the change, it must say it is wrong.
+            # The check of the rows has to be able to fail: told that nothing
+            # was changed, it must find the changed rows wrong.
             if not proven and not got["died"] and got["wrong"] == 0:
-                status, said = call("GET", f"/v1/tenants/t0/collections/docs/objects/{row_id(0)}", timeout=60)
-                assert status == 200 and json.loads(said)["properties"]["body"] != body_of(0, 0), \
-                    "the row check could not tell a lost change"
-                proven = True
+                wrong = rows_present(acknowledged, 0, False)[1]
+                print(f"  the row check, told that nothing was changed, finds {wrong} rows wrong", flush=True)
+                proven = bool(wrong)
     print("\n".join(results), flush=True)
     if failed:
-        print(f"FAIL job {JOB}: {len(failed)} starts with #366 were killed or lack acknowledged rows", flush=True)
+        print(f"FAIL job {JOB}: {len(failed)} starts with #366 were killed, were not answered or lack acknowledged rows", flush=True)
         sys.exit(1)
     if not proven:
         print(f"FAIL job {JOB}: the row check was never shown able to fail", flush=True)
         sys.exit(1)
-    print(f"PASS job {JOB}: {PAIRS} starts with #366, none killed, every acknowledged row present", flush=True)
+    print(f"PASS job {JOB}: 1 kill, {PAIRS} starts with #366, none killed, all answered, every acknowledged row "
+          "present", flush=True)
 
 
 main()
