@@ -2142,3 +2142,182 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
         assert_eq!(held(&parted.backups).await, before, "{by}");
     }
 }
+
+/// A copy from before any run of shipping, put back after a step: the run
+/// `begin` starts there is based past every link and below the break's end.
+/// It stalls before shipping anything, and the step starts it past the break.
+#[tokio::test]
+async fn a_run_begun_inside_a_break_stalls_and_the_step_starts_it_past() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let store = Store::new();
+    let backups: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let acme = key("acme");
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator, store.clone(), shipping_to(&backups));
+    sound(&[&node]).await;
+    made(&node, "acme").await;
+    node.shutdown().await;
+    pool.close().await;
+    database.back_up().await;
+
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator.clone(), store.clone(), shipping_to(&backups));
+    sound(&[&node]).await;
+    let tenant = node.tenant(&id("acme")).await.unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    drop(tenant);
+    node.shutdown().await;
+    pool.close().await;
+    database.back_up_later().await;
+
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator.clone(), store.clone(), shipping_to(&backups));
+    sound(&[&node]).await;
+    let tenant = node.tenant(&id("acme")).await.unwrap();
+    for n in 2..=4 {
+        tenant.write(vec![note(n)]).await.unwrap();
+    }
+    node.ship_due().await.unwrap();
+    let run = coordinator.shipping(&acme).await.unwrap();
+    let newest = run.shipped.unwrap();
+    drop(tenant);
+    node.shutdown().await;
+    pool.close().await;
+    database.restore_later().await;
+
+    // Writes pass the links before shipping looks, and the step ends a break
+    // well past them. Its link is never shipped.
+    let (coordinator, pool) = database.coordinator().await;
+    coordinator.renew_era().await.unwrap();
+    let node = node_over(coordinator.clone(), store.clone(), shipping_to(&backups));
+    sound(&[&node]).await;
+    let tenant = node.tenant(&id("acme")).await.unwrap();
+    let mut n = 10;
+    while committed(coordinator.as_ref()).await.0 < newest.0 + 6 {
+        tenant.write(vec![note(n)]).await.unwrap();
+        n += 1;
+    }
+    node.ship_due().await.unwrap();
+    let step = node
+        .restart_shipping(&id("acme"), RequestId::generate())
+        .await
+        .unwrap();
+    drop(tenant);
+    node.shutdown().await;
+    pool.close().await;
+    database.restore().await;
+
+    let (coordinator, _pool) = database.coordinator().await;
+    coordinator.renew_era().await.unwrap();
+    let node = node_over(coordinator.clone(), store.clone(), shipping_to(&backups));
+    sound(&[&node]).await;
+    let tenant = node.tenant(&id("acme")).await.unwrap();
+    assert_eq!(coordinator.shipping(&acme).await.unwrap().base, None);
+    let mut n = 100;
+    while committed(coordinator.as_ref()).await <= newest {
+        tenant.write(vec![note(n)]).await.unwrap();
+        n += 1;
+    }
+    let flushed = tenant.flush().await.unwrap();
+    assert!(
+        newest < flushed && flushed < step.base,
+        "{newest:?} {flushed:?} {step:?}"
+    );
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+
+    let run = coordinator.shipping(&acme).await.unwrap();
+    let why = run.stalled.expect("stalled");
+    assert!(why.starts_with("break: "), "{why}");
+    assert_eq!(run.shipped, None);
+    let inside = run.base.unwrap().position;
+    assert!(inside < step.base, "{inside:?} {step:?}");
+
+    let made = node
+        .restart_shipping(&id("acme"), RequestId::generate())
+        .await
+        .unwrap();
+    assert!(made.base >= step.base, "{made:?} {step:?}");
+    tenant.write(vec![note(200)]).await.unwrap();
+    node.ship_due().await.unwrap();
+    let run = coordinator.shipping(&acme).await.unwrap();
+    assert_eq!(run.stalled, None);
+    assert_eq!(run.base.unwrap().position, made.base);
+    assert_eq!(run.shipped, Some(committed(coordinator.as_ref()).await));
+    let asked = ShippedPoint::Position(inside);
+    let refused = node
+        .restore_shipped(&id("acme"), asked, RequestId::generate())
+        .await;
+    not_covered(refused, "where the run was first based");
+    let asked = ShippedPoint::Position(made.base);
+    node.restore_shipped(&id("acme"), asked, RequestId::generate())
+        .await
+        .unwrap();
+}
+
+/// The primary files lost and put back from the shipped log after a step,
+/// on a database restored to before it: the run is based again at the
+/// restore's checkpoint, past every link and below the break's end. It stalls
+/// before shipping anything, and the step starts it past the break.
+#[tokio::test]
+async fn a_run_based_again_inside_a_break_stalls_and_the_step_starts_it_past() {
+    let Some(parted) = parted(true).await else {
+        return;
+    };
+    let acme = key("acme");
+    let mut parted = parted.copied_here().await;
+    let copied = committed(parted.coordinator.as_ref()).await;
+    assert!(copied > parted.newest);
+    for n in 200..204 {
+        parted.tenant.write(vec![note(n)]).await.unwrap();
+    }
+    let step = parted.step(RequestId::generate()).await.unwrap();
+
+    parted.stop().await;
+    parted.database.restore_later().await;
+    for file in parted.store.inner.list("acme/").await.unwrap() {
+        parted.store.inner.delete(&file.key).await.unwrap();
+    }
+    let (coordinator, pool) = parted.database.coordinator().await;
+    coordinator.renew_era().await.unwrap();
+    let node = node_over(
+        coordinator.clone(),
+        parted.store.clone(),
+        shipping_to(&parted.backups),
+    );
+    sound(&[&node]).await;
+    (parted.coordinator, parted.pool, parted.node) = (coordinator, pool, node);
+    let made = parted
+        .restored(ShippedPoint::Position(parted.restored_to))
+        .await
+        .unwrap();
+    let at = made.restored.position;
+    assert!(
+        parted.newest < at && at < step.base,
+        "{:?} {at:?} {step:?}",
+        parted.newest
+    );
+    parted.node.ship_due().await.unwrap();
+
+    let run = parted.coordinator.shipping(&acme).await.unwrap();
+    let why = run.stalled.expect("stalled");
+    assert!(why.starts_with("break: "), "{why}");
+    assert_eq!(run.shipped, None);
+    assert_eq!(run.base.unwrap().position, at);
+
+    let again = parted.step(RequestId::generate()).await.unwrap();
+    assert_eq!(again.shared, parted.restored_to);
+    assert!(again.base >= step.base, "{again:?} {step:?}");
+    parted.tenant = parted.node.tenant(&id("acme")).await.unwrap();
+    parted.tenant.write(vec![note(210)]).await.unwrap();
+    parted.ships_from(again.base).await;
+    let refused = parted.restored(ShippedPoint::Position(at)).await;
+    not_covered(refused, "where the run was first based again");
+    parted
+        .restored(ShippedPoint::Position(again.base))
+        .await
+        .unwrap();
+}

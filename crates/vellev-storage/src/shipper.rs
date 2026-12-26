@@ -64,6 +64,7 @@ use futures::StreamExt;
 use sha2::{Digest, Sha256};
 
 use crate::blobs::{Blobs, Created, Layout};
+use crate::breaks;
 use crate::coordinator::{
     ClusterId, Coordinator, CoordinatorError, Incarnation, Lineage, LogPosition, PartitionKey,
     RestorePoint, ShipBase,
@@ -134,10 +135,20 @@ pub enum Stall {
     /// is past the position committed: a verdict of the node's own
     /// ([`Self::is_local`]).
     NotListed { why: String },
+    /// The run's base, at `position`, is inside a break: a position the
+    /// database's history and what was shipped are not one at (DW-1139),
+    /// so no restore answers for what would be shipped from there. A run
+    /// begun, or based again at a restore's checkpoint, after the database
+    /// was restored once more. Starting shipping again bases it past.
+    BaseInBreak {
+        position: LogPosition,
+        after: LogPosition,
+        before: LogPosition,
+    },
 }
 
 /// Every [`Stall::reason`], in the order [`stalls_taken`] counts them.
-pub const STALL_REASONS: [&str; 11] = [
+pub const STALL_REASONS: [&str; 12] = [
     "fork",
     "base_row_missing",
     "not_created",
@@ -149,6 +160,7 @@ pub const STALL_REASONS: [&str; 11] = [
     "newer_version",
     "store_ahead",
     "not_listed",
+    "base_in_break",
 ];
 
 static STALLS: [std::sync::atomic::AtomicU64; STALL_REASONS.len()] =
@@ -175,6 +187,7 @@ impl Stall {
             Stall::NewerVersion { .. } => 8,
             Stall::StoreAhead { .. } => 9,
             Stall::NotListed { .. } => 10,
+            Stall::BaseInBreak { .. } => 11,
         }]
     }
 
@@ -215,6 +228,9 @@ enum Checked {
 const FORK: &str = "fork: the link at position ";
 const STORE_AHEAD: &str = "T8: ";
 
+/// How [`Stall::BaseInBreak`] begins, as the coordinator holds it.
+const IN_BREAK: &str = "break: the run's base at position ";
+
 /// Where a run's history parted from the database's: see
 /// [`Shipper::parting`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +264,16 @@ impl fmt::Display for Stall {
                 position.0
             ),
             Stall::PrimaryMissing { key } => write!(f, "{key}{PRIMARY_MISSING}"),
+            Stall::BaseInBreak {
+                position,
+                after,
+                before,
+            } => write!(
+                f,
+                "{IN_BREAK}{} is between positions {} and {}, where the database's history \
+                 and what was shipped are not one: start shipping again",
+                position.0, after.0, before.0
+            ),
             Stall::Corrupt { key, why } => write!(f, "{key} is corrupt: {why}"),
             Stall::NotTheRowsHead { position } => write!(
                 f,
@@ -656,7 +682,7 @@ impl Shipper {
                     position.0, shipped.0
                 )));
             }
-        } else if !why.starts_with(STORE_AHEAD) {
+        } else if !why.starts_with(STORE_AHEAD) && !why.starts_with(IN_BREAK) {
             return Ok(Err(format!(
                 "the run stalled for another reason than a database restored: {why}"
             )));
@@ -811,6 +837,36 @@ impl Shipper {
             true => Ok(Ok(())),
             false => other(),
         }
+    }
+
+    /// Stall the run of `incarnation`, if it has shipped nothing and is
+    /// based inside a break: it would read as sound, every restore of what
+    /// it shipped below the break's end refused. Asked before a run's first
+    /// batch, however it came to be based there, a node stopped since
+    /// among the ways. Returns the stall, if the run was stalled so.
+    pub async fn stall_in_break(&self, incarnation: Incarnation) -> Result<Option<Stall>> {
+        let shipping = self.coordinator.shipping(&self.key).await?;
+        if shipping.incarnation != incarnation
+            || shipping.stalled.is_some()
+            || shipping.shipped.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(base) = shipping.base else {
+            return Ok(None);
+        };
+        let breaks = breaks::read(&self.backup, &self.timeline(incarnation)).await?;
+        let Some(found) = breaks.iter().find(|found| found.has(base.position)) else {
+            return Ok(None);
+        };
+        let stall = Stall::BaseInBreak {
+            position: base.position,
+            after: found.after,
+            before: found.before,
+        };
+        self.stall(incarnation, &base, None, None, stall.clone())
+            .await?;
+        Ok(Some(stall))
     }
 
     /// The newest position a link of `incarnation`'s timeline is of.

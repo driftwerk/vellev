@@ -653,6 +653,11 @@ keep node clocks on NTP, and watch for clock steps on database failover.
 The run shows `stalled` with a reason that begins `T8:` (the backup store is
 ahead) or `fork:` (writes passed the old links before a shipper looked).
 
+It begins `break:` where an earlier step's break is past where a run was
+begun, or begun again after a restore of lost primary files: the database was
+restored once more. Nothing is shipped from there. **Skip step 1** and go to
+step 2, which starts shipping past the break.
+
 It can also read `the commit at position N names no head of it made on the
 commit before`: a shipper caught by the database restore noted as shipped a
 position of the lost history, and new writes then passed it. The step
@@ -723,7 +728,7 @@ link, break or log is answered so.
 
 **These are permanent:** asking again is answered the same.
 
-- the run is stalled for another reason than `T8:` or `fork:`, the
+- the run is stalled for another reason than `T8:`, `fork:` or `break:`, the
   `names no head of it` one among them;
 - the link and the commit at a fork name one head (damage), or the run
   stalled at or below a position it says is shipped;
