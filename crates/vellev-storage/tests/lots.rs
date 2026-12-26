@@ -376,6 +376,86 @@ async fn an_open_reads_no_further_ahead_than_it_may_hold() {
     );
 }
 
+/// How many logs had been read as each segment was stored.
+#[derive(Debug)]
+struct Traced {
+    inner: Arc<dyn Blobs>,
+    logs: AtomicUsize,
+    at_segments: std::sync::Mutex<Vec<usize>>,
+}
+
+#[async_trait]
+impl Blobs for Traced {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.contains("/segment/") {
+            let logs = self.logs.load(Ordering::SeqCst);
+            self.at_segments.lock().unwrap().push(logs);
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if key.contains("/log/") {
+            self.logs.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// DW-1214. What a replay in lots comes to on a checkpoint and the logs
+/// after it, held exactly, for a move of its loop to leave unchanged. With a
+/// lot of one byte and one row a log: a segment for each log, each log read
+/// by the walk back and again as it is applied, and none read ahead of the
+/// one applied.
+#[tokio::test]
+async fn a_replay_in_lots_builds_reads_and_commits_exactly_as_before() {
+    const LOGS: usize = 12;
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    writer.commit(vec![upsert("notes", 60, 1)]).await.unwrap();
+    writer.flush().await.unwrap();
+    for n in 1..=LOGS {
+        let n = n as u8;
+        writer
+            .commit(vec![upsert("notes", n.into(), i64::from(n))])
+            .await
+            .unwrap();
+    }
+    let (_, expected) = whole(&cluster).await;
+    let before = cluster.committed().await.log_position;
+    let traced = Arc::new(Traced {
+        inner: cluster.blobs.clone(),
+        logs: AtomicUsize::new(0),
+        at_segments: Default::default(),
+    });
+
+    let (lease, committed) = cluster.lease().await;
+    let coordinator = cluster.coordinator.clone();
+    let writer = Writer::open_in_lots(traced.clone(), coordinator, lease, &committed, 1, |w| w)
+        .await
+        .unwrap();
+
+    let at_segments = traced.at_segments.lock().unwrap().clone();
+    assert_eq!(at_segments.len(), LOGS, "{at_segments:?}");
+    for (lot, logs) in at_segments.iter().enumerate() {
+        // The walk back read them all; then one for each applied.
+        assert!(*logs <= LOGS + lot + 1, "{at_segments:?}");
+    }
+    assert_eq!(traced.logs.load(Ordering::SeqCst), 2 * LOGS);
+    assert_eq!(writer.partition().read(seen), expected);
+    assert_eq!(writer.partition().read(State::unflushed), 0);
+    let manifest = manifest(&cluster).await;
+    assert_eq!(manifest.segments.len(), LOGS + 1);
+    assert_eq!(manifest.replay, Vec::<String>::new());
+    assert_eq!(manifest.position.0, before.0 + 1, "one commit");
+}
+
 /// The most log reads under way at once, each taking a while.
 #[derive(Debug)]
 struct Together {
