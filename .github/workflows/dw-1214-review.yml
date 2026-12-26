@@ -1,0 +1,51 @@
+# DW-1214 scratch. DO NOT MERGE.
+# `without` puts reading.rs back to the head before the fix: the one new test
+# of node.rs must fail there, and nothing else. `all` must pass.
+name: DW-1214 review tests
+on:
+  push:
+    branches: ['dw-1214-check-14']
+permissions:
+  contents: read
+jobs:
+  without:
+    name: Tests without the fixes
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      - run: git checkout 76c72da111847f4a8d45399d25c2460534c38c70 -- crates/vellev-node/src/reading.rs
+      - run: cargo test --locked -p vellev-node --test node --no-fail-fast
+  all:
+    name: All fixes
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: vellev-node
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-node --no-fail-fast
