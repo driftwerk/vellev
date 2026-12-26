@@ -293,9 +293,13 @@ async fn an_open_under_way_lets_an_idle_tenant_go_and_not_one_just_used() {
     drop(probe);
 
     let node = node(&coordinator, &blobs, Some(two + MARGIN));
+    let began = Instant::now();
     drop(node.tenant(&idle).await.unwrap());
     drop(node.tenant(&used).await.unwrap());
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    // Past the idle one's window, the longer of the node's and ten times its
+    // open, which took no longer than the two together.
+    let window = Duration::from_secs(5).max(began.elapsed() * 10);
+    tokio::time::sleep(window + Duration::from_secs(1)).await;
     drop(node.tenant(&used).await.unwrap());
     // Past the second any tenant is kept: kept as used of late, not for that.
     tokio::time::sleep(Duration::from_millis(1_200)).await;
@@ -799,12 +803,10 @@ fn warming_node(
     )
 }
 
-/// Wait until `node`, told to warm, has read its list and ended.
+/// Wait until `node`, told to warm, has opened a copy and ended.
 async fn warming_ended(node: &Node) {
     let ended = async {
-        // Warming may end having opened nothing: given time to begin first.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        while node.warming_now() {
+        while node.opens().copies == 0 || node.warming_now() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
@@ -877,6 +879,76 @@ async fn what_the_segments_took_stays_past_a_flush() {
         opened.abs_diff(flushed) < 100_000,
         "{opened} bytes counted as opened, {flushed} after a flush of one row"
     );
+}
+
+/// What an open took is counted where what it reads is a checkpoint and the
+/// rows written past it, which it replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_open_took_past_a_checkpoint_is_counted() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 2_000).await;
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = first.tenant(&tenant).await.unwrap();
+    for from in (2_000..7_000).step_by(500) {
+        writer.write(rows(from, 500)).await.unwrap();
+    }
+    drop(writer);
+    first.shutdown().await;
+    drop(first);
+
+    let writing = node(&coordinator, &blobs, None);
+    let (writer, counted, took) = measured_open(&writing, &tenant).await;
+    let unflushed = writer.writer().partition().read(|s| s.unflushed());
+    assert_eq!(unflushed, 5_000, "the rows were replayed");
+    assert!(
+        counted.abs_diff(took) < 500_000,
+        "the node counts {counted} bytes of a tenant whose open took {took}"
+    );
+}
+
+/// M6-R7: a load that has ended, its tenant not yet published, is still
+/// counted by a sweep that runs then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_not_yet_published_is_still_counted() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 5_000).await;
+    first.shutdown().await;
+    drop(first);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+
+    let node = node(&coordinator, &blobs, Some(1));
+    let hold = node.holding_publishing();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = HELD.load(Ordering::Relaxed);
+    let opening = tokio::spawn({
+        let node = node.clone();
+        async move { drop(node.tenant(&tenant).await.unwrap()) }
+    });
+    let reached = async {
+        while hold.reached() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), reached)
+        .await
+        .expect("the load never ended");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let took = u64::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+    node.sweep_now().await;
+    assert_eq!(node.resident(), 0, "not yet published");
+    let over = node.over_budget();
+    assert!(
+        over.abs_diff(took) < 500_000,
+        "the sweep counts {over} bytes of a load that took {took}"
+    );
+    hold.release();
+    opening.await.unwrap();
 }
 
 /// `count` rows from `from` on, each with words no other has.

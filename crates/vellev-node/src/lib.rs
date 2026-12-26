@@ -2805,6 +2805,8 @@ struct Inner {
     sweep_on_time: AtomicBool,
     /// Where a test holds each sweep as it is about to take tenants out.
     sweep_hold: Mutex<Option<Arc<SweepHold>>>,
+    /// Where a test holds each opening once its load has ended.
+    publish_hold: Mutex<Option<Arc<SweepHold>>>,
     /// Set as the node shuts down: from then on it renews no hold.
     renewals_stopped: Arc<AtomicBool>,
     /// The task that backs tenants up of the node's own accord, while there
@@ -3057,7 +3059,8 @@ pub struct Holding {
 }
 
 /// Where a test holds each sweep as it is about to take tenants out (see
-/// [`Node::holding_sweeps`]).
+/// [`Node::holding_sweeps`]), or each opening as its load has ended (see
+/// [`Node::holding_publishing`]).
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct SweepHold {
@@ -3090,8 +3093,8 @@ impl SweepHold {
     }
 }
 
-/// What a sweep found the node holding as it began, which is what it
-/// held to the memory budget: published by every sweep, so that reading
+/// What a sweep found the node holding as it began, each tenant as it was
+/// counted against the memory budget: published by every sweep, so that reading
 /// it holds no tenant. A sweep lets a tenant go only if nothing else holds
 /// it, so whatever held the tenants to read them would keep them. What is
 /// not the sweep's own decision (what waits for a flush, the segments) is
@@ -3235,6 +3238,7 @@ impl Node {
             sweep_queued: AtomicBool::new(false),
             sweep_on_time: AtomicBool::new(false),
             sweep_hold: Mutex::default(),
+            publish_hold: Mutex::default(),
             renewals_stopped: Arc::default(),
             backing: Mutex::default(),
             backing_stopped: Arc::default(),
@@ -3409,6 +3413,16 @@ impl Node {
         hold
     }
 
+    /// Hold each writer's opening from now on, its load ended and its tenant
+    /// not yet published, until what is given back is released: for tests
+    /// that the load is counted meanwhile.
+    #[doc(hidden)]
+    pub fn holding_publishing(&self) -> Arc<SweepHold> {
+        let hold = Arc::new(SweepHold::default());
+        *self.0.publish_hold.lock().expect("publish hold lock") = Some(hold.clone());
+        hold
+    }
+
     /// How many tenants were given up as their maintenance panicked.
     pub fn tenants_given_up(&self) -> u64 {
         self.0.given_up.load(Ordering::Relaxed)
@@ -3445,10 +3459,12 @@ impl Node {
         *self.0.kept_by_sweeps.lock().expect("kept by sweeps lock")
     }
 
-    /// What the last sweep found this node holding, as it began: what it
-    /// held to the memory budget. Read without holding any tenant, so that
-    /// reading it, as /metrics does, never keeps a tenant from being let
-    /// go. All zero until the first sweep.
+    /// What the last sweep found this node holding, as it began: each tenant
+    /// as the memory budget counts it, from its rows' sizes, put right by
+    /// what its load took. The loads under way and abandoned merges, which
+    /// the budget is also held to, are not in it. Read without holding any
+    /// tenant, so that reading it, as /metrics does, never keeps a tenant
+    /// from being let go. All zero until the first sweep.
     pub fn census(&self) -> Census {
         *self.0.census.lock().expect("census lock")
     }
@@ -4813,6 +4829,10 @@ impl Inner {
         let opened = (&mut load).await;
         drop(load);
         let opened_in = begun.elapsed();
+        let hold_publishing = self.publish_hold.lock().expect("publish hold lock").clone();
+        if let Some(hold) = hold_publishing {
+            hold.reached_here().await;
+        }
         let still_held =
             !hold.is_lost() && Instant::now() < *deadline.lock().expect("deadline lock");
         let writer = match opened {

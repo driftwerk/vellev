@@ -1050,12 +1050,12 @@ impl Collector for Counted {
         for (name, help, value) in [
             (
                 "tenants_resident_bytes",
-                "About how many bytes the tenants this node holds take in memory together, as the last sweep counted them: each from its rows' sizes, put right by what opening it took. Tenants being opened and abandoned merges are not in it. The memory budget is held to this with those added, and to what the rows alone come to",
+                "About how many bytes the tenants this node holds take in memory together, as the last sweep counted them: each from its rows' sizes, put right by what opening it took. Tenants being opened and abandoned merges are not in it. The memory budget is held to this with those added, and to what the rows alone come to. Its label by=\"rows\" says what it starts from: it is not the rows alone",
                 holding.resident,
             ),
             (
                 "tenant_resident_largest_bytes",
-                "About how many bytes the one tenant this node holds that takes the most takes, reckoned as for the memory budget, as the last sweep found it",
+                "About how many bytes the one tenant this node holds that takes the most takes, counted as in tenants_resident_bytes, from its rows' sizes put right by what opening it took, as the last sweep found it",
                 holding.largest,
             ),
         ] {
