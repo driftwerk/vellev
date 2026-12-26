@@ -294,6 +294,8 @@ impl From<NodeError> for ApiError {
             | NodeError::DatabaseUnchecked(_)
             | NodeError::Busy
             | NodeError::Lost(_)
+            | NodeError::OpenStalled(_)
+            | NodeError::OpenRefused(_)
             | NodeError::MergeStopped(_)
             | NodeError::ClaimLost(_)
             | NodeError::Behind(_) => Self::unavailable(error.to_string()),
@@ -304,10 +306,13 @@ impl From<NodeError> for ApiError {
             }
             NodeError::Limited { wait, .. }
             | NodeError::Backlogged { wait, .. }
-            | NodeError::Full { wait, .. } => Self {
+            | NodeError::Full { wait, .. }
+            | NodeError::OwnWrites { wait, .. } => Self {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },
+            NodeError::OverCapacity { .. } => Self::new(Code::OverCapacity, error.to_string()),
+            NodeError::Opening { wait, .. } => Self::unavailable(error.to_string()).after(wait),
             NodeError::TooLarge { limit, .. } => {
                 let message = error.to_string();
                 let mut error = Self::new(Code::TooLarge, message);
@@ -371,6 +376,7 @@ mod tests {
         let refused = NodeError::Full {
             tenant: TenantId::new("code").unwrap(),
             wait: std::time::Duration::from_secs(1),
+            why: "the node has no memory for more writes now",
         };
         let ApiError {
             status,

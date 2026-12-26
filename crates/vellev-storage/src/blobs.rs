@@ -91,6 +91,11 @@ pub trait Blobs: fmt::Debug + Send + Sync {
         None
     }
     async fn get(&self, key: &str) -> Result<Bytes>;
+    /// How many bytes the file under `key` holds, where the store says so
+    /// without sending it: `None` from one that cannot.
+    async fn size(&self, _key: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// Every file whose key starts with `prefix`.
     async fn list(&self, prefix: &str) -> Result<Vec<Listed>>;
     /// As [`Self::list`], given up as failed once the store has taken
@@ -140,6 +145,12 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     /// store over another forwards this.
     fn lands_within(&self) -> Duration {
         Duration::ZERO
+    }
+    /// Whether what is put here has a copy on local disk, so that a flushed
+    /// segment's vectors are read in place there and no longer held in
+    /// memory. By default not. A store over another forwards this.
+    fn keeps_local(&self) -> bool {
+        false
     }
     /// The copy of the file on local disk, if the store has one there now.
     /// Nothing is fetched for it: a store that keeps copies makes one of
@@ -771,6 +782,7 @@ impl Progress {
         }
         self.0.fetch_add(bytes as u64, Ordering::Relaxed);
         self.1.fetch_add(1, Ordering::Relaxed);
+        crate::account::stepped();
     }
 
     fn so_far(&self) -> u64 {
@@ -1015,7 +1027,10 @@ impl Disk {
                         ),
                     ))
                 }
-                Err(_) => seen = self.moved.load(Ordering::Relaxed),
+                Err(_) => {
+                    seen = self.moved.load(Ordering::Relaxed);
+                    crate::account::stepped();
+                }
             }
         }
     }
@@ -1646,7 +1661,12 @@ async fn bounded<T>(
     request: impl std::future::Future<Output = object_store::Result<T>>,
 ) -> Result<T> {
     let failures = Failures::process();
-    match tokio::time::timeout(within, request).await {
+    let answered = tokio::time::timeout(within, request).await;
+    // An answer, whatever it says, is an open getting on (DW-1052).
+    if answered.is_ok() {
+        crate::account::stepped();
+    }
+    match answered {
         Ok(answered) => answered.map_err(|error| {
             failures.store_failed(op, store_fault(&error));
             blob_error(key, error)
@@ -1836,6 +1856,16 @@ impl Blobs for ObjectBlobs {
         }
     }
 
+    async fn size(&self, key: &str) -> Result<Option<u64>> {
+        let path = ObjectPath::from(key);
+        let within = self.transfers.request_within;
+        let head = crate::account::unaccounted(|| {
+            bounded(StoreOp::Head, key, within, self.store.head(&path))
+        })
+        .await?;
+        Ok(Some(head.size))
+    }
+
     /// A file comes down a range of [`Transfers::part_bytes`] at a time,
     /// each its own request, every range after the first pinned to the
     /// version and size the first was of.
@@ -1927,6 +1957,10 @@ impl Blobs for ObjectBlobs {
             Ok(()) | Err(StorageError::Missing { .. }) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    fn keeps_local(&self) -> bool {
+        cfg!(unix) && self.root.is_some()
     }
 
     async fn local(&self, key: &str) -> Result<Option<Local>> {
@@ -2847,6 +2881,17 @@ impl Blobs for CachedBlobs {
         put.and(forgot)
     }
 
+    /// A file with a copy on local disk is the copy's size, asked of the
+    /// disk rather than the store.
+    async fn size(&self, key: &str) -> Result<Option<u64>> {
+        if let Some(path) = self.path(key) {
+            if let Ok(size) = self.disk.sized(&path).await {
+                return Ok(Some(size as u64));
+            }
+        }
+        self.inner.size(key).await
+    }
+
     async fn get(&self, key: &str) -> Result<Bytes> {
         if let Some(path) = self.path(key) {
             if let Some(cached) = self.cached(key, &path).await {
@@ -2894,6 +2939,10 @@ impl Blobs for CachedBlobs {
 
     fn lands_within(&self) -> Duration {
         self.inner.lands_within()
+    }
+
+    fn keeps_local(&self) -> bool {
+        cfg!(unix)
     }
 
     async fn local(&self, key: &str) -> Result<Option<Local>> {
@@ -4023,6 +4072,23 @@ mod tests {
         async fn delete(&self, key: &str) -> Result<()> {
             self.0.delete(key).await
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_with_a_copy_on_local_disk_is_sized_without_the_store() {
+        let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let dir = tempfile::tempdir().unwrap();
+        let cached = CachedBlobs::new(store.clone(), dir.path());
+        store.put("a/log", Bytes::from(vec![7; 100])).await.unwrap();
+        assert_eq!(cached.size("a/log").await.unwrap(), Some(100));
+
+        cached
+            .put("a/kept", Bytes::from(vec![7; 100]))
+            .await
+            .unwrap();
+        cached.get("a/kept").await.unwrap();
+        store.delete("a/kept").await.unwrap();
+        assert_eq!(cached.size("a/kept").await.unwrap(), Some(100));
     }
 
     #[tokio::test]

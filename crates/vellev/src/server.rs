@@ -977,6 +977,8 @@ async fn forwarded(
     } else {
         match node.tenant(&tenant).await {
             Err(NodeError::Elsewhere { holder, .. }) => holder,
+            // Waited for long enough: not waited for again by the handler.
+            Err(error @ NodeError::Opening { .. }) => return Err(error.into()),
             _ => return Ok(next.run(request).await),
         }
     };

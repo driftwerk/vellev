@@ -523,8 +523,10 @@ when the same tenant's keeps being.
 
 The rows not yet flushed are bounded in bytes too, and writes are refused
 with 429 and a `retry-after` past that bound or near the memory limit
-(`vellev_writes_held_for_memory_total`). Deletes and changes to collections,
-which add no rows, are always taken. **This does not bound the node's
+(`vellev_writes_held_for_memory_total`; those refused as the whole node's
+memory was at its line are counted in
+`vellev_writes_held_at_memory_line_total` too). Deletes and changes to collections,
+which add no rows, are not refused for memory. **This does not bound the node's
 memory: large writes can still get it killed, even one sender at a time.**
 In tests on 2 GiB, 20
 requests of about 30 MiB at once killed the node, and so did one sender of
@@ -545,7 +547,12 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   any of its vectors are made, with 413 `too_large`, however empty the node:
   nothing of it is stored, and sending it again changes nothing. Send it in
   smaller batches; the refusal's `limit` is the bound, in `held_bytes`, which
-  is what the node reckons the rows will take, not the request's length. A
+  is what the node reckons the rows will take, not the request's length.
+  One write holds a sixteenth of `memory.max` at the most (128 MiB of 2 GiB),
+  however high the bound is set, and is refused the same way past it, with
+  that as its `limit`: it is kept in one log, which a restart holds whole. A
+  write taken by a node with more memory may not open on a smaller one. This
+  refuses writes that earlier releases took. A
   retry of a write already taken gets its first answer. The importer makes a
   refused page an object at a time, which is slow if every page is over the
   bound: lower `--page` or `--batch-bytes` then. The client's `store_all` does not split
@@ -567,6 +574,53 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   for only some thousands of rows (worked out, not measured). A tenant's rows
   are let go after 15 minutes with no read or write. Alert on
   `vellev_writes_held_for_memory_total` rising.
+
+One tenant's data is held to a share of the node besides:
+`VELLEV_TENANT_MEMORY_PERCENT` (25) of `memory.max`, its loaded and unflushed
+live rows together. This is judged by what the node reckons rows take, not by
+the process's measured memory. A write that would take it past is refused with
+507 `over_capacity` (`vellev_writes_over_capacity_total`), which sending again
+does not change: delete rows first, or give the node more memory. Neither
+this limit nor the one on one write refuses a delete (a tenant's backlog and
+rate limits still can), and a write that only
+changes rows there are, taking no more between them than those rows did, is
+taken a twelfth past the share: it is the write's total that is judged, not
+each row. Where it is too much only with writes of the tenant's still being made,
+it is 429 and worth sending again (`vellev_writes_held_for_own_writes_total`).
+So it is where only the vectors of rows not yet flushed keep it out and flushed
+vectors are read from local disk (the file store, or `VELLEV_CACHE_DIR`), as a
+flush then frees them: while flushes are failing it stays 429 until one goes
+through. A flush may free less than reckoned, so a 429 can be followed by a 507.
+With no local copy such a write is 507. 0 for the percentage turns this off, and there is
+no such line where the cgroup has no `memory.max`. A node serving tenants with large
+writes needs at least 4 GiB; one with less starts as ever and says so in its
+log.
+
+The share limits one tenant's size. It is no promise that a node can always be
+restarted. It was measured with one tenant, of one layout of segments, on a
+2 GiB node: two large tenants opening together are not measured, and that the
+same percentage holds on a larger node is assumed. A tenant already over its
+share is not helped by it: its node may need more memory to open it.
+
+Nor is it restart protection yet. A tenant can be loaded twice: a read, or the
+warm-up, opens a copy of it, a write then opens it for writing beside that copy,
+and the copy is dropped only once that open is done. Until the change that lets
+the copy go first (#366, DW-1214), do not count on the share to keep a node up.
+
+A tenant more than a twelfth past its share, as one can be on upgrade, is
+refused every write that adds anything, one that makes a row smaller among
+them, as the old row stays until a merge leaves it out: delete rows first.
+Deletes, and writes that change nothing, are not refused for the share.
+
+Rows deleted or replaced stay in memory until a merge leaves them out. While
+they take a tenant more than a sixth past its share, its writes are 429 and
+they are merged away sooner (`vellev_writes_held_for_dead_rows_total`). A
+merge needs room for its build; where there is none the refusals go on, and
+deletes are still taken. A write is 507 for good here only where it is past
+that sixth by itself, none of the tenant's rows is still unflushed, and no
+merge this node may build could ever leave the dead out: give the node more
+memory (`vellev_writes_never_fitting_total`, with a warning naming the
+tenant).
 
 The client crate asks again after a 429, up to its `attempts` (4); a bulk
 load is to keep waiting and asking past that, which it does with

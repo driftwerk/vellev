@@ -326,6 +326,21 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
     };
     assert_eq!(value("vellev_flush_failures_total"), Some(0.0), "{text}");
     assert_eq!(value("vellev_writes_backlogged_total"), Some(0.0), "{text}");
+    assert_eq!(
+        value("vellev_writes_over_capacity_total"),
+        Some(0.0),
+        "{text}"
+    );
+    assert_eq!(
+        value("vellev_writes_held_for_own_writes_total"),
+        Some(0.0),
+        "{text}"
+    );
+    assert_eq!(
+        value("vellev_writes_held_for_dead_rows_total"),
+        Some(0.0),
+        "{text}"
+    );
     // What shows a node refusing at capacity (DW-1052): there before the
     // first refusal, so that an alert on its rise has where to rise from.
     assert_eq!(
@@ -335,6 +350,16 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
     );
     assert!(
         text.contains("Writes refused as the node had no memory for them"),
+        "{text}"
+    );
+    assert_eq!(
+        value("vellev_writes_held_at_memory_line_total"),
+        Some(0.0),
+        "{text}"
+    );
+    assert_eq!(
+        value("vellev_writes_never_fitting_total"),
+        Some(0.0),
         "{text}"
     );
     assert_eq!(
@@ -1913,5 +1938,92 @@ async fn a_node_that_ships_says_how_far_behind_it_is() {
     ] {
         assert!(sample(&text, name, &[]).is_some(), "{name}: {text}");
     }
+    served.stop().await;
+}
+
+/// What the memory is said to be.
+#[derive(Debug, Default)]
+struct Measure(std::sync::atomic::AtomicU64);
+
+impl vellev_node::AnonBytes for Measure {
+    fn anon(&self) -> Option<u64> {
+        Some(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// The value of the metric `name` as `served` tells it now.
+fn told(served: &Served, name: &str) -> Option<f64> {
+    let text = served.app.metrics().encoded();
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} ")))
+        .and_then(|value| value.parse().ok())
+}
+
+/// DW-1052: a write refused at the node's memory line, and one refused for
+/// good for dead rows, are each counted on /metrics.
+#[tokio::test]
+async fn writes_refused_at_the_line_and_for_good_are_counted() {
+    let measure = Arc::new(Measure::default());
+    let anon = measure.clone();
+    let served = Cluster::new()
+        .serve_unstarted_with(move |settings| Settings {
+            hard_line: Some(vellev_node::HardLine {
+                at: 2_000_000,
+                writes_at: 1_000_000,
+                merges_under: u64::MAX,
+                rise: 500,
+                every: Duration::from_secs(1),
+                settle: Duration::from_secs(1),
+                anon,
+            }),
+            ..settings
+        })
+        .await;
+    served.with_notes(supplied()).await;
+    measure
+        .0
+        .store(3_000_000, std::sync::atomic::Ordering::SeqCst);
+    // The memory is looked at so often, not at every write.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let note = json!({ "properties": { "title": "a fox" }, "vector": [1.0, 0.0] });
+    let (status, body) = served.put(&object(1), note.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let at_line = told(&served, "vellev_writes_held_at_memory_line_total");
+    assert_eq!(at_line, Some(1.0));
+    served.stop().await;
+
+    // No merge of this node's can build anything, so dead rows stay.
+    let served = Cluster::new()
+        .serve_unstarted_with(|settings| Settings {
+            tenant_capacity: Some(100 * 1024),
+            merge_build_bytes: Some(1),
+            ..settings
+        })
+        .await;
+    served.with_notes(supplied()).await;
+    let long = json!({ "properties": { "title": "x".repeat(2000) }, "vector": [1.0, 0.0] });
+    let mut rows = 0;
+    while served.put(&object(rows), long.clone()).await.0.is_success() {
+        rows += 1;
+        assert!(rows < 1000, "never full");
+    }
+    let acme = vellev_core::TenantId::new("acme").unwrap();
+    let acme = served.node.tenant(&acme).await.unwrap();
+    acme.flush().await.unwrap();
+    for n in 0..rows - 1 {
+        served.ok(Method::DELETE, &object(n), None).await;
+    }
+    acme.flush().await.unwrap();
+    for n in rows..rows + 1000 {
+        match served.put(&object(n), long.clone()).await.0 {
+            StatusCode::INSUFFICIENT_STORAGE => break,
+            StatusCode::TOO_MANY_REQUESTS => tokio::time::sleep(Duration::from_millis(10)).await,
+            status => assert!(status.is_success(), "{status}"),
+        }
+    }
+    assert_eq!(
+        told(&served, "vellev_writes_never_fitting_total"),
+        Some(1.0)
+    );
     served.stop().await;
 }

@@ -1379,6 +1379,12 @@ impl Drop for Awaited<'_> {
 
 #[async_trait::async_trait]
 impl Blobs for Within {
+    fn keeps_local(&self) -> bool {
+        self.inner.keeps_local()
+    }
+    async fn local(&self, key: &str) -> vellev_storage::Result<Option<vellev_storage::Local>> {
+        self.inner.local(key).await
+    }
     fn spilled_up_in_parts_of(&self) -> Option<usize> {
         self.inner.spilled_up_in_parts_of()
     }
@@ -1443,6 +1449,9 @@ impl Blobs for Within {
             }
         }
     }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.bounded(key, self.inner.size(key)).await
+    }
     /// The file's parts, each within its bound, put together: see above.
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         use futures::TryStreamExt;
@@ -1500,6 +1509,12 @@ struct Deleting {
 
 #[async_trait::async_trait]
 impl Blobs for Deleting {
+    fn keeps_local(&self) -> bool {
+        self.inner.keeps_local()
+    }
+    async fn local(&self, key: &str) -> vellev_storage::Result<Option<vellev_storage::Local>> {
+        self.inner.local(key).await
+    }
     fn spilled_up_in_parts_of(&self) -> Option<usize> {
         self.inner.spilled_up_in_parts_of()
     }
@@ -1524,6 +1539,9 @@ impl Blobs for Deleting {
         parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
     ) -> vellev_storage::Result<()> {
         self.inner.put_parts(key, parts).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await
@@ -1611,6 +1629,9 @@ impl Blobs for Pruning {
         parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
     ) -> vellev_storage::Result<()> {
         self.inner.put_parts(key, parts).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await
