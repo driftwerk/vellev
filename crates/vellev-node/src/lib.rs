@@ -4730,11 +4730,7 @@ impl Inner {
                         theirs.work.hold.lose(Lost::Lease);
                     }
                     opening.unlisted.store(false, Ordering::Relaxed);
-                    let replaced = open.tenants.insert(tenant.clone(), opening.clone());
-                    // Still trying, it may yet open a writer of its own.
-                    if let Some(replaced) = replaced {
-                        replaced.unlisted.store(true, Ordering::Relaxed);
-                    }
+                    open.tenants.insert(tenant.clone(), opening.clone());
                     return Ok(writer);
                 }
             }
