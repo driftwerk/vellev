@@ -1260,12 +1260,15 @@ async fn a_step_cut_before_the_re_base_is_finished_when_asked_again() {
             parted.backups.delete(&record[0]).await.unwrap();
         }
         if lose == "the checkpoint" {
-            let named = format!("{:020}", cut_at.0);
+            let named = format!("/manifest/{:020}", cut_at.0);
+            let mut deleted = 0;
             for file in parted.store.inner.list("acme/").await.unwrap() {
-                if file.key.contains("/manifest/") && file.key.contains(&named) {
+                if file.key.contains(&named) {
                     parted.store.inner.delete(&file.key).await.unwrap();
+                    deleted += 1;
                 }
             }
+            assert!(deleted > 0, "no checkpoint at {cut_at:?}");
         }
 
         let made = parted.step(request).await.unwrap();
