@@ -1632,6 +1632,9 @@ pub struct Writer {
     /// How many flushes have asked for the building lock: see
     /// [`Self::flushes_asked_for_building`].
     flushes_asked: AtomicUsize,
+    /// How many cleans have asked for the building lock: see
+    /// [`Self::cleans_asked_for_building`].
+    cleans_asked: AtomicUsize,
     /// A gate a checkpoint waits at once adopted, with what it took out of
     /// memory, if a test has set one: where one may be dropped. See
     /// [`Self::hold_checkpoints_once_adopted`].
@@ -1874,7 +1877,7 @@ impl BuildingHeld {
             ended: false,
         };
         let flushed = writer
-            .flushing_held(&mut flushing.building, &stopping, Some(adopted))
+            .flushing_held(&mut flushing.building, &|| false, &stopping, Some(adopted))
             .await;
         flushing.ended = true;
         flushed?;
@@ -2060,6 +2063,12 @@ impl Writer {
     /// deleted as many may have left some, which another finds.
     pub const CLEANED_AT_ONCE: usize = 1_000;
 
+    /// How many of those files a call deletes in one lot, all at once: once a
+    /// lot is asked for, [`Self::clean_giving_way`] does not stop it. For
+    /// tests.
+    #[doc(hidden)]
+    pub const CLEANED_IN_A_LOT: usize = CLEANING_AT_ONCE;
+
     /// Start writing from the state the lease was taken at: `committed` must
     /// be what the coordinator returned together with `lease`.
     pub async fn open(
@@ -2136,6 +2145,7 @@ impl Writer {
             asked_gate: std::sync::Mutex::new(None),
             rows_pass_gate: std::sync::Mutex::new(None),
             flushes_asked: AtomicUsize::new(0),
+            cleans_asked: AtomicUsize::new(0),
             adopted_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             discarded_probe: std::sync::Mutex::new(None),
@@ -2262,6 +2272,9 @@ impl Writer {
     /// The building lock, for `holder`, its wait and then its hold timed.
     async fn building(&self, holder: Holder) -> Building<'_> {
         let asked = Instant::now();
+        if holder == Holder::Clean {
+            self.cleans_asked.fetch_add(1, Ordering::SeqCst);
+        }
         if holder == Holder::Flush {
             self.flushes_asked.fetch_add(1, Ordering::SeqCst);
         }
@@ -2776,8 +2789,22 @@ impl Writer {
     /// checkpoint was committed at, or the current one when nothing needed
     /// flushing or a checkpoint made meanwhile left nothing to do.
     pub async fn flush(&self) -> Result<LogPosition> {
+        self.flush_giving_way(&|| false).await
+    }
+
+    /// As [`Self::flush`], giving way to a caller that wants no flush made
+    /// any more, as once its hold on the tenant is lost: refused with
+    /// [`StorageError::Closed`], with nothing committed and its rows left in
+    /// memory and in the log. `given_up` is asked once this flush holds the
+    /// building lock, before it builds, and again once nothing else can
+    /// commit, before its own commit. Nothing stops a build under way, which
+    /// runs to its end and is then thrown away.
+    pub async fn flush_giving_way(
+        &self,
+        given_up: &(dyn Fn() -> bool + Sync),
+    ) -> Result<LogPosition> {
         let mut building = self.building(Holder::Flush).await;
-        self.flushing_held(&mut building, &Stopping::never(), None)
+        self.flushing_held(&mut building, given_up, &Stopping::never(), None)
             .await
     }
 
@@ -2792,7 +2819,7 @@ impl Writer {
             building.built_nothing();
             return Ok(None);
         }
-        self.flushing_held(&mut building, &Stopping::never(), None)
+        self.flushing_held(&mut building, &|| false, &Stopping::never(), None)
             .await
             .map(Some)
     }
@@ -2817,14 +2844,20 @@ impl Writer {
     /// What [`Self::flush`] does once it holds the building lock, as
     /// `building`: which, if there is nothing to flush, built nothing. It
     /// gives up before its commit once `stopping` is stopped, and sets
-    /// `adopted`, if given, as its checkpoint is adopted.
+    /// `adopted`, if given, as its checkpoint is adopted. It gives way to
+    /// `given_up` as [`Self::flush_giving_way`] says.
     async fn flushing_held(
         &self,
         building: &mut Building<'_>,
+        given_up: &(dyn Fn() -> bool + Sync),
         stopping: &Stopping,
         adopted: Option<&AtomicBool>,
     ) -> Result<LogPosition> {
         self.not_lost()?;
+        if given_up() {
+            building.built_nothing();
+            return Err(StorageError::Closed);
+        }
         // Noted under the lock it is taken under, so that no rows are
         // applied between: the rows it takes are exactly those it notes.
         let taken = self.partition.read(|state| {
@@ -2840,6 +2873,9 @@ impl Writer {
         let at = Some(HeldAt::Flush);
         let (snapshot, segment) = self.flushing(snapshot, &mut staged, stopping, at).await?;
         let turn = self.turn().await?;
+        if given_up() {
+            return Err(StorageError::Closed);
+        }
         let position = following(self.partition.read(State::position))?;
         let key = Layout(&self.lease.key).manifest(position, &self.author);
         let manifest = self
@@ -4617,9 +4653,12 @@ impl Writer {
     /// the rows go with the commit, as they always did, and nothing is
     /// lost. If it closed the writer the merge ends here, as a commit
     /// would be refused once it had built the rows again. A stop can't end
-    /// it, being past where a stop ends a merge. Losing the hold aborts it
-    /// with the merge, by the same fence as any flush, and the rows are in
-    /// the log.
+    /// it, being past where a stop ends a merge, nor is it asked whether the
+    /// hold is lost, as the merge it goes before commits all the same. Losing
+    /// the hold aborts it only where it aborts the task that runs the merge,
+    /// one of the tenant's own: a request's merge goes on, this flush with
+    /// it, and commits if the lease is still this writer's. Either way the
+    /// rows are in the log.
     async fn flushed_first(
         &self,
         guard: MutexGuard<'_, ()>,
@@ -4633,7 +4672,7 @@ impl Writer {
             timed: true,
         };
         let flushed = self
-            .flushing_held(&mut building, &Stopping::never(), None)
+            .flushing_held(&mut building, &|| false, &Stopping::never(), None)
             .await;
         (flush_first.tried)(flushed.is_ok());
         match flushed {
@@ -5140,6 +5179,13 @@ impl Writer {
         self.flushes_asked.load(Ordering::SeqCst)
     }
 
+    /// How many cleans have asked for the building lock since the writer
+    /// opened, as [`Self::flushes_asked_for_building`] counts flushes.
+    #[doc(hidden)]
+    pub fn cleans_asked_for_building(&self) -> usize {
+        self.cleans_asked.load(Ordering::SeqCst)
+    }
+
     /// Hold every checkpoint from now on once it is committed and adopted,
     /// before it frees what it took out of memory, at the gate given back,
     /// until it is released. For tests that cut a flush there.
@@ -5326,13 +5372,32 @@ impl Writer {
     /// the next call, which finds it again. Finding what to delete is
     /// given a minute too, and a call that takes longer fails.
     pub async fn clean(&self, grace: Duration) -> Result<usize> {
+        self.clean_giving_way(grace, &|| false).await
+    }
+
+    /// As [`Self::clean`], giving way to a caller that wants nothing more
+    /// deleted, as once its hold on the tenant is lost: refused with
+    /// [`StorageError::Closed`]. `given_up` is asked once this holds the
+    /// building lock, again once what to delete is found, and before each
+    /// lot it deletes.
+    pub async fn clean_giving_way(
+        &self,
+        grace: Duration,
+        given_up: &(dyn Fn() -> bool + Sync),
+    ) -> Result<usize> {
+        let wanted = || match given_up() {
+            true => Err(StorageError::Closed),
+            false => Ok(()),
+        };
         self.not_lost()?;
         let _building = self.building(Holder::Clean).await;
+        wanted()?;
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
         let Unneeded { orphans, below } = unneeded.await.map_err(|_| StorageError::Blob {
             key: Layout(&self.lease.key).prefix(),
             source: format!("what to clean up was not found within {CLEANING_WITHIN:?}").into(),
         })??;
+        wanted()?;
         if let (Some(below), false) = (below, orphans.is_empty()) {
             self.recorded(below).await?;
         }
@@ -5340,15 +5405,16 @@ impl Writer {
         // again that the partition is this writer's still and where it has
         // it: see `current`.
         let blobs = &self.partition.blobs;
-        let given_up = tokio::time::sleep(CLEANING_WITHIN);
-        tokio::pin!(given_up);
+        let out_of_time = tokio::time::sleep(CLEANING_WITHIN);
+        tokio::pin!(out_of_time);
         let mut deleted = 0;
         for lot in orphans.chunks(CLEANING_AT_ONCE) {
             self.current().await?;
+            wanted()?;
             let deleting = try_join_all(lot.iter().map(|key| blobs.delete(key)));
             tokio::select! {
                 biased;
-                () = &mut given_up => break,
+                () = &mut out_of_time => break,
                 done = deleting => done.map(|_| deleted += lot.len())?,
             }
         }
