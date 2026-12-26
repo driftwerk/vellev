@@ -1926,7 +1926,11 @@ impl TenantWork {
         self.not_lost()?;
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let flushed = self.writer.flush_giving_way(&|| self.hold.is_lost()).await;
-        self.flush_tried(flushed.is_ok());
+        // One that gave way to the hold lost is no flush that failed.
+        let gave_way = matches!(flushed, Err(StorageError::Closed)) && self.hold.is_lost();
+        if !gave_way {
+            self.flush_tried(flushed.is_ok());
+        }
         under_way.ended(flushed.is_ok());
         flushed.map_err(|error| self.failed(error))
     }
@@ -2090,7 +2094,10 @@ impl TenantWork {
         let mut deleted = 0;
         loop {
             self.not_lost()?;
-            let cleaned = self.writer.clean(grace).await;
+            let cleaned = self
+                .writer
+                .clean_giving_way(grace, &|| self.hold.is_lost())
+                .await;
             let more = cleaned.map_err(|error| self.failed(error))?;
             deleted += more;
             if more < Writer::CLEANED_AT_ONCE {

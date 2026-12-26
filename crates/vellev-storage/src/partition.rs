@@ -5352,13 +5352,32 @@ impl Writer {
     /// the next call, which finds it again. Finding what to delete is
     /// given a minute too, and a call that takes longer fails.
     pub async fn clean(&self, grace: Duration) -> Result<usize> {
+        self.clean_giving_way(grace, &|| false).await
+    }
+
+    /// As [`Self::clean`], giving way to a caller that wants nothing more
+    /// deleted, as once its hold on the tenant is lost: refused with
+    /// [`StorageError::Closed`]. `given_up` is asked once this holds the
+    /// building lock, again once what to delete is found, and before each
+    /// lot it deletes.
+    pub async fn clean_giving_way(
+        &self,
+        grace: Duration,
+        given_up: &(dyn Fn() -> bool + Sync),
+    ) -> Result<usize> {
+        let wanted = || match given_up() {
+            true => Err(StorageError::Closed),
+            false => Ok(()),
+        };
         self.not_lost()?;
         let _building = self.building(Holder::Clean).await;
+        wanted()?;
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
         let Unneeded { orphans, below } = unneeded.await.map_err(|_| StorageError::Blob {
             key: Layout(&self.lease.key).prefix(),
             source: format!("what to clean up was not found within {CLEANING_WITHIN:?}").into(),
         })??;
+        wanted()?;
         if let (Some(below), false) = (below, orphans.is_empty()) {
             self.recorded(below).await?;
         }
@@ -5371,6 +5390,7 @@ impl Writer {
         let mut deleted = 0;
         for lot in orphans.chunks(CLEANING_AT_ONCE) {
             self.current().await?;
+            wanted()?;
             let deleting = try_join_all(lot.iter().map(|key| blobs.delete(key)));
             tokio::select! {
                 biased;

@@ -5,6 +5,7 @@
 //! among them until it ends, and what that one was reckoned to hold counts
 //! as draining until then.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1076,12 +1077,18 @@ async fn lost_under_a_requested_flush(at: LostAt) {
     )
     .await;
     held.lose_hold();
+    match at {
+        // A flush that builds all the same is held there, and never ends.
+        LostAt::Waiting => builds.hold(Some(Holding::FlushUntilStopped)),
+        LostAt::Building => builds.hold(None),
+    }
     drop(building);
-    builds.hold(None);
     let answered = within(30, "the request never ended", request)
         .await
         .unwrap();
+    builds.hold(None);
     assert!(answered.is_err(), "a lost hold was not told: {answered:?}");
+    assert_eq!(node.flushing().failed, 0, "counted as a flush that failed");
     let now = writer.partition().read(State::position);
     assert_eq!(now, position, "committed on a lost hold");
     assert_eq!(held.read(|state| state.segments().count()), 0);
@@ -1101,6 +1108,59 @@ async fn a_requested_flush_waiting_to_build_gives_way_to_a_hold_lost() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_requested_flush_that_has_built_is_not_committed_on_a_hold_lost() {
     lost_under_a_requested_flush(LostAt::Building).await;
+}
+
+/// A hold lost while a request's cleaning waits for the building lock, the
+/// lease still this node's: nothing is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requested_clean_gives_way_to_a_hold_lost() {
+    let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let node = node_on(blobs.clone(), |settings| {
+        // Flushed only as the test asks.
+        settings.flush_rows = 1_000;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    node.create_tenant(&tenant("lost")).await.unwrap();
+    let held = node.tenant(&tenant("lost")).await.unwrap();
+    held.write(vec![notes()]).await.unwrap();
+    for flush in 0..4 {
+        let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+        held.write(batch).await.unwrap();
+        held.flush().await.unwrap();
+    }
+    // Merged, and what the merge replaced kept for its grace.
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    let files = || async {
+        let listed = blobs.list("").await.unwrap();
+        listed
+            .into_iter()
+            .map(|file| file.key)
+            .collect::<BTreeSet<_>>()
+    };
+    let before = files().await;
+    let writer = held.writer().clone();
+    let building = writer.building_when_free().await;
+    let request = tokio::spawn({
+        let held = held.clone();
+        async move { held.compact(Duration::ZERO).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !request.is_finished(),
+        "a clean waits for the building lock"
+    );
+    held.lose_hold();
+    drop(building);
+    let answered = within(30, "the request never ended", request)
+        .await
+        .unwrap();
+    assert!(answered.is_err(), "a lost hold was not told: {answered:?}");
+    assert!(before.is_subset(&files().await), "deleted on a lost hold");
+    let opened = node.tenant(&tenant("lost")).await.unwrap();
+    let deleted = opened.compact(Duration::ZERO).await.unwrap();
+    assert!(deleted > 0, "there was nothing to delete");
 }
 
 /// Tenant `name`, its maintenance merging it, that merge held past loading

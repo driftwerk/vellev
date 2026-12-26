@@ -179,6 +179,32 @@ async fn cleaning_up_keeps_what_a_restore_needs_however_old() {
     );
 }
 
+/// Cleaning up deletes nothing once its caller wants no more of it, at each
+/// of the three places it asks before a first lot.
+#[tokio::test]
+async fn cleaning_up_gives_way_before_it_deletes_anything() {
+    let cluster = Cluster::new().await;
+    let writer = writer(&cluster).await;
+    let (head, position) = history(&cluster, &writer).await;
+    writer.restore(Some(&head), position).await.unwrap();
+    let files = cluster.blobs.list("").await.unwrap().len();
+
+    for gives_up_at in 1..=3 {
+        let asked = AtomicUsize::new(0);
+        let given_up = || asked.fetch_add(1, Ordering::SeqCst) + 1 >= gives_up_at;
+        let cleaned = writer.clean_giving_way(Duration::ZERO, &given_up).await;
+        assert!(
+            matches!(cleaned, Err(StorageError::Closed)),
+            "asked {gives_up_at}: {cleaned:?}"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), gives_up_at);
+        assert_eq!(cluster.blobs.list("").await.unwrap().len(), files);
+    }
+    assert!(!writer.is_closed(), "giving way closed the writer");
+    let deleted = writer.clean(Duration::ZERO).await.unwrap();
+    assert!(deleted > 0, "there was nothing to delete");
+}
+
 /// A store whose files are all old except those written at or after a
 /// position, as if that much time had gone by since the rest were.
 #[derive(Debug)]
