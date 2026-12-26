@@ -664,6 +664,12 @@ impl Unflushed {
             return;
         }
         let mut held = self.held.lock().expect("unflushed lock");
+        // Looked at again: another write of the tenant's may have had it
+        // asked for while this one waited for the lock, and a tenant takes
+        // one place at most.
+        if work.pressed.load(Ordering::SeqCst) {
+            return;
+        }
         if !work.failing() {
             held.asked.retain(|asked| {
                 asked.upgrade().is_some_and(|tenant| {
@@ -968,7 +974,84 @@ fn adds_no_rows(mutation: &Mutation) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use vellev_core::{
+        Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
+        ObjectId, Property, TenantId,
+    };
+    use vellev_embed::{Embedders, Settings as EmbedSettings};
+    use vellev_storage::blobs::ObjectBlobs;
+    use vellev_storage::coordinator::MemoryCoordinator;
+    use vellev_storage::Mutation;
+
     use super::{FOR_CORRECTIONS, FOR_THE_DEAD};
+    use crate::{Node, Settings};
+
+    /// Two writes of one tenant refused at once, each having seen no flush
+    /// asked for before either has the lock, take one place between them.
+    /// The runtime has one thread, which the test keeps, so the flush asked
+    /// for cannot run in between.
+    #[tokio::test]
+    async fn two_refusals_of_one_tenant_at_once_take_one_place() {
+        let store = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
+        let settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let node = Node::new(
+            Arc::new(MemoryCoordinator::default()),
+            Arc::new(store),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        );
+        let id = TenantId::new("acme").unwrap();
+        node.create_tenant(&id).await.unwrap();
+        let tenant = node.tenant(&id).await.unwrap();
+        let notes = CollectionName::new("notes").unwrap();
+        let collection = Mutation::CreateCollection(Box::new(Collection {
+            name: notes.clone(),
+            properties: vec![Property::new("title", DataType::Text).searchable()],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "stand-in".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: Distance::Cosine,
+            bm25: Bm25::default(),
+            access_rule: None,
+            backup: true,
+        }));
+        let row = Mutation::Upsert {
+            collection: notes,
+            id: ObjectId(uuid::Uuid::from_u128(1)),
+            properties: serde_json::Map::new(),
+            vector: Some(vec![1.0, 0.0]),
+            only_if_version: None,
+        };
+        tenant.write(vec![collection, row]).await.unwrap();
+
+        let unflushed = node.0.unflushed.clone();
+        let held = unflushed.held.lock().unwrap();
+        let asking: Vec<_> = (0..2)
+            .map(|_| {
+                let (unflushed, work) = (unflushed.clone(), tenant.work.clone());
+                std::thread::spawn(move || unflushed.ask_flush(&work))
+            })
+            .collect();
+        // Long enough for both to have come to the lock.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+        for thread in asking {
+            thread.join().unwrap();
+        }
+
+        assert_eq!(unflushed.held.lock().unwrap().asked.len(), 1);
+    }
 
     /// A tenant as far past its share as corrections are let, with as much of
     /// every segment dead as reclaiming leaves, is within what it may hold with

@@ -5292,8 +5292,6 @@ impl Inner {
                             }
                             if went.is_some() {
                                 flushed.notify_one();
-                            }
-                            if went.is_some() {
                                 // The next tenant due an early flush.
                                 unflushed.relieve();
                             } else if early {
