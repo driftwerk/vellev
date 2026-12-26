@@ -278,9 +278,40 @@ pub(crate) struct Opening {
     /// The copy opened here, kept by nothing: so that a writer which gives
     /// up waiting can put it back.
     made: Arc<OnceLock<Weak<Followed>>>,
+    /// How many loads here have failed with others waiting, and the last
+    /// one's error: see [`Self::fails`].
+    failed: Mutex<(u64, Option<Arc<StorageError>>)>,
 }
 
 impl Opening {
+    fn failures(&self) -> u64 {
+        self.failed.lock().expect("failed lock").0
+    }
+
+    /// The error of a load that failed since there had been `joined`
+    /// failures: what a read that was waiting by then is answered, rather
+    /// than loading again in its turn (DW-1214).
+    fn failed_since(&self, joined: u64) -> Option<NodeError> {
+        let failed = self.failed.lock().expect("failed lock");
+        let error = failed.1.clone().filter(|_| failed.0 > joined)?;
+        Some(NodeError::LoadFailed(error))
+    }
+
+    /// Keep the error of a load for those waiting, and give the loader's.
+    /// With none waiting it is left as it is.
+    fn fails(&self, error: NodeError) -> NodeError {
+        let NodeError::Storage(error) = error else {
+            return error;
+        };
+        if self.asking.load(Ordering::Relaxed) <= 1 {
+            return NodeError::Storage(error);
+        }
+        let error = Arc::new(error);
+        let mut failed = self.failed.lock().expect("failed lock");
+        *failed = (failed.0 + 1, Some(error.clone()));
+        NodeError::LoadFailed(error)
+    }
+
     /// The copy, once it is open.
     pub(crate) fn get(&self) -> Option<&Arc<Followed>> {
         self.copy.get()
@@ -293,6 +324,7 @@ impl Opening {
             made: Arc::new(OnceLock::from(Arc::downgrade(&followed))),
             copy: OnceCell::new_with(Some(followed)),
             asking: Default::default(),
+            failed: Default::default(),
         }
     }
 }
@@ -777,7 +809,7 @@ impl Node {
         tenant: &TenantId,
         warmed: Option<usize>,
     ) -> Result<(Arc<Followed>, bool)> {
-        let following = {
+        let (following, joined, asking) = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -788,18 +820,26 @@ impl Node {
             }
             let following = open.followers.entry(tenant.clone()).or_default().clone();
             following.asking.fetch_add(1, Ordering::Relaxed);
-            following
+            // Beside the count, so that the read is counted as gone however
+            // it ends, a panic included.
+            let asking = Asking(self.0.clone(), tenant.clone(), following.clone());
+            // What had failed before this read asked, and nothing after.
+            let joined = following.failures();
+            (following, joined, asking)
         };
         let opened = Arc::new(AtomicBool::new(false));
         let (inner, id, opening) = (self.0.clone(), tenant.clone(), opened.clone());
         let followed = tokio::spawn(async move {
-            let open = || {
+            let _asking = asking;
+            let open = || async {
+                if let Some(error) = following.failed_since(joined) {
+                    return Err(error);
+                }
                 opening.store(true, Ordering::Relaxed);
-                inner.following(&id, warmed, &following)
+                let opened = inner.following(&id, warmed, &following).await;
+                opened.map_err(|error| following.fails(error))
             };
-            let opened = following.copy.get_or_try_init(open).await.cloned();
-            inner.asked(&id, &following);
-            opened
+            following.copy.get_or_try_init(open).await.cloned()
         })
         .await
         .unwrap_or_else(|stopped| match stopped.try_into_panic() {
@@ -1035,22 +1075,22 @@ impl Inner {
             .committed(&key(tenant))
             .await?
             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
+        // In parts of what a writer's replay holds, where the node has a
+        // bound, so that the logs are not in memory beside the rows (DW-1214).
+        let (of, part) = (key(tenant), self.lot_bytes());
+        let (blobs, commits) = (self.blobs.clone(), self.coordinator.clone());
+        // A writer that waits for this copy to go waits for it to be freed,
+        // one whose load fails among them.
+        let gone = &opening.kept;
         let follower = self
             .loads
             .of(|| {
-                Box::pin(Follower::open_through(
-                    key(tenant),
-                    self.blobs.clone(),
-                    self.coordinator.clone(),
-                    &committed,
+                Box::pin(Follower::open_closing(
+                    of, blobs, commits, &committed, part, gone,
                 ))
             })
             .await?;
         follower.loading_into(self.loads.clone());
-        // A writer that waits for this copy to go waits for it to be freed.
-        follower
-            .partition()
-            .closing_once_freed(opening.kept.clone());
         self.copies_opened.fetch_add(1, Ordering::Relaxed);
         let followed = Arc::new(Followed {
             follower,
@@ -1135,9 +1175,11 @@ impl Inner {
 
     /// Count one read as no longer asking for the copy of `tenant` that
     /// `following` is or was to be, and let go of an opening that failed
-    /// if it is still the one kept and no other read is asking for it:
-    /// one that is, opens the copy in its turn, and its copy must be the
-    /// one kept.
+    /// if it is still the one kept and no other read is asking for it.
+    /// One still asking is told the failure it waited on, or, having asked
+    /// after it, opens the copy in its turn, and that copy must be the one
+    /// kept. What is let go is remembered as a copy is: what a failed load
+    /// built may still be held, and a writer waits for that (DW-1214).
     fn asked(&self, tenant: &TenantId, following: &Following) {
         let mut open = self.opened();
         let still_asked = following.asking.fetch_sub(1, Ordering::Relaxed) > 1;
@@ -1146,7 +1188,7 @@ impl Inner {
             .get(tenant)
             .is_some_and(|held| Arc::ptr_eq(held, following) && held.get().is_none());
         if unopened && !still_asked {
-            open.followers.remove(tenant);
+            open.drop_copy(tenant);
         }
     }
 
@@ -1170,15 +1212,32 @@ impl Inner {
 
 pub(crate) type Followers = HashMap<TenantId, Following>;
 
+/// One read asking for a copy, no longer counted once this is dropped: see
+/// [`Inner::asked`].
+struct Asking(Arc<Inner>, TenantId, Following);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.0.asked(&self.1, &self.2);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
-    use vellev_core::{NodeId, TenantId};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use vellev_core::{
+        Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
+        Property, TenantId,
+    };
     use vellev_embed::{Embedders, Settings as EmbedSettings};
-    use vellev_storage::blobs::ObjectBlobs;
+    use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
     use vellev_storage::coordinator::MemoryCoordinator;
+    use vellev_storage::{Mutation, StorageError};
 
     use crate::{Node, NodeError, OpeningHeld, Settings};
 
@@ -1254,5 +1313,156 @@ mod tests {
             }
         });
         assert!(left.await.is_ok(), "an empty entry was left");
+    }
+
+    fn notes() -> Collection {
+        Collection {
+            name: CollectionName::new("notes").unwrap(),
+            properties: vec![Property::new("title", DataType::Text).searchable()],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "stand-in".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: Distance::Cosine,
+            bm25: Bm25::default(),
+            access_rule: None,
+            backup: true,
+        }
+    }
+
+    /// A store whose next get fails once told to.
+    #[derive(Debug)]
+    struct FailsOnce {
+        inner: ObjectBlobs,
+        fails: AtomicBool,
+        panics: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Blobs for FailsOnce {
+        async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+            assert!(!self.panics.swap(false, Ordering::SeqCst), "told to panic");
+            if self.fails.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::Blob {
+                    key: key.into(),
+                    source: "connection reset".into(),
+                });
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// DW-1214. A read that asks after a load has failed, while one that
+    /// waited on it has yet to leave, takes over the opening: it loads in its
+    /// turn, and the copy the node keeps is the one it loaded.
+    #[tokio::test]
+    async fn a_read_asking_while_a_waiter_leaves_a_failed_load_opens_the_copy_kept() {
+        let store = Arc::new(FailsOnce {
+            inner: ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+            fails: AtomicBool::new(false),
+            panics: AtomicBool::new(false),
+        });
+        let coordinator = Arc::new(MemoryCoordinator::default());
+        let node = || {
+            let settings = Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            };
+            Node::new(
+                coordinator.clone(),
+                store.clone(),
+                Arc::new(Embedders::new(EmbedSettings::default())),
+                settings,
+            )
+        };
+        let tenant = TenantId::new("acme").unwrap();
+        let writing = node();
+        writing.create_tenant(&tenant).await.unwrap();
+        let held = writing.tenant(&tenant).await.unwrap();
+        held.write(vec![Mutation::CreateCollection(Box::new(notes()))])
+            .await
+            .unwrap();
+        writing.shutdown().await;
+
+        let reading = node();
+        // A read counted as asking, which leaves only when told to below.
+        let waiter = {
+            let mut open = reading.0.opened();
+            open.followers.entry(tenant.clone()).or_default().clone()
+        };
+        waiter.asking.fetch_add(1, Ordering::Relaxed);
+        store.fails.store(true, Ordering::SeqCst);
+        let first = reading.copy_of(&tenant).await;
+        assert!(matches!(first, Err(NodeError::LoadFailed(_))), "{first:?}");
+        let again = reading.copy_of(&tenant).await;
+        assert!(again.is_ok(), "the second read did not load: {again:?}");
+        let kept = reading.0.opened().followers.get(&tenant).cloned();
+        assert!(
+            kept.is_some_and(|kept| Arc::ptr_eq(&kept, &waiter)),
+            "the second read did not take over the failed opening"
+        );
+        reading.0.asked(&tenant, &waiter);
+        assert_eq!(reading.copies(), 1);
+        let (_, opened) = reading.copy_of(&tenant).await.unwrap();
+        assert!(!opened, "loaded again");
+    }
+
+    /// DW-1214. A load that panics leaves no read counted as asking, and so
+    /// no opening behind.
+    #[tokio::test]
+    async fn a_load_that_panics_leaves_no_read_counted_as_asking() {
+        let store = Arc::new(FailsOnce {
+            inner: ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+            fails: AtomicBool::new(false),
+            panics: AtomicBool::new(false),
+        });
+        let coordinator = Arc::new(MemoryCoordinator::default());
+        let node = || {
+            let settings = Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            };
+            Node::new(
+                coordinator.clone(),
+                store.clone(),
+                Arc::new(Embedders::new(EmbedSettings::default())),
+                settings,
+            )
+        };
+        let tenant = TenantId::new("acme").unwrap();
+        let writing = node();
+        writing.create_tenant(&tenant).await.unwrap();
+        let held = writing.tenant(&tenant).await.unwrap();
+        held.write(vec![Mutation::CreateCollection(Box::new(notes()))])
+            .await
+            .unwrap();
+        writing.shutdown().await;
+
+        let reading = node();
+        store.panics.store(true, Ordering::SeqCst);
+        let read = tokio::spawn({
+            let (reading, tenant) = (reading.clone(), tenant.clone());
+            async move { reading.copy_of(&tenant).await.map(|_| ()) }
+        });
+        let read = read.await;
+        assert!(read.is_err_and(|read| read.is_panic()), "did not panic");
+        assert!(
+            !reading.0.opened().followers.contains_key(&tenant),
+            "an opening no read asks for was left"
+        );
+        reading.copy_of(&tenant).await.unwrap();
     }
 }

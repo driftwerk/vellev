@@ -281,6 +281,41 @@ async fn no_copy_is_held_while_a_writer_replays() {
     assert!(within("the open", writer).await.unwrap());
 }
 
+/// DW-1214. Reads waiting together on a copy's load that fails all get its
+/// error after that one load, rather than each load in turn; one asking
+/// afterwards loads again.
+#[tokio::test]
+async fn reads_waiting_on_a_copy_load_that_fails_all_get_its_error() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    shared.store.held.send_replace(Some("acme"));
+    let asked = || {
+        let node = node.clone();
+        tokio::spawn(async move {
+            let read = node.reader(&tenant("acme"), Freshness::Eventual).await;
+            read.map(|_| ()).map_err(|error| error.to_string())
+        })
+    };
+    let reads = [asked(), asked(), asked()];
+    held_at(&shared, 1).await;
+    a_while().await;
+    // Fail that get, and hold what a second load would read.
+    *shared.store.fails.lock().unwrap() = Some(Some("acme"));
+    shared.store.held.send_replace(None);
+    for read in reads {
+        let error = within("a waiting read", read).await.unwrap().unwrap_err();
+        assert!(error.contains("connection reset"), "{error}");
+    }
+    assert_eq!(
+        shared.store.waiting.load(Ordering::SeqCst),
+        1,
+        "loaded again"
+    );
+    shared.store.held.send_replace(None);
+    within("a later read", asked()).await.unwrap().unwrap();
+}
+
 /// Until the store has `gets` of them waiting.
 async fn held_at(shared: &Shared, gets: usize) {
     within("the store was never read", async {
@@ -1168,4 +1203,29 @@ async fn a_read_taking_its_reader_again_waits_no_second_time() {
     );
     shared.store.held.send_replace(None);
     assert!(within("the open", writer).await.unwrap());
+}
+
+/// DW-1214. A copy's load that failed before it loaded anything holds nothing,
+/// and a writer that comes after it does not wait.
+#[tokio::test]
+async fn a_writer_does_not_wait_for_a_load_that_failed_before_loading() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    // Short, so that a writer that did wait would give up, and not get in.
+    let node = shared.node_with(|told| told.copy_let_go_within = Duration::from_secs(1));
+    shared.store.held.send_replace(Some("acme"));
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move {
+            node.reader(&tenant("acme"), Freshness::Eventual)
+                .await
+                .is_ok()
+        }
+    });
+    held_at(&shared, 1).await;
+    *shared.store.fails.lock().unwrap() = Some(None);
+    shared.store.held.send_replace(None);
+    assert!(!within("the read", read).await.unwrap(), "it loaded");
+    assert!(within("the open", opening(&node, "acme")).await.unwrap());
+    assert_eq!(node.opens_given_up_for_a_copy(), 0);
 }

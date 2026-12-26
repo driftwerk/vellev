@@ -4228,7 +4228,7 @@ async fn a_reader_says_whether_anything_costly_was_done_to_give_it() {
 }
 
 #[tokio::test]
-async fn a_copy_one_read_failed_to_open_is_opened_and_kept_by_the_read_waiting_on_it() {
+async fn a_copy_load_that_fails_fails_the_read_waiting_on_it_and_the_next_opens() {
     let cluster = Cluster::new();
     let (writing, reading) = (cluster.node(), cluster.reading_node());
     writing.create_tenant(&tenant("acme")).await.unwrap();
@@ -4242,22 +4242,23 @@ async fn a_copy_one_read_failed_to_open_is_opened_and_kept_by_the_read_waiting_o
     };
 
     // Two reads come for a tenant not yet open, and the store fails the
-    // first thing it is asked for: one read's opening fails, and the
-    // other, which waited on it, opens the copy itself.
+    // first thing it is asked for: the load fails, and the read that
+    // waited on it is told the same, rather than loading in its turn
+    // (DW-1214).
     *cluster.store.slow.lock().unwrap() = Some(Duration::from_millis(50));
     cluster.store.failing_once.store(true, Ordering::SeqCst);
     let (one, other) = tokio::join!(read(&reading), read(&reading));
     *cluster.store.slow.lock().unwrap() = None;
-    let (failed, opened) = match (one, other) {
-        (Err(failed), Ok(opened)) | (Ok(opened), Err(failed)) => (failed, opened),
-        (one, other) => panic!("one of the two fails: {one:?}, {other:?}"),
-    };
-    assert!(matches!(failed, NodeError::Storage(_)), "{failed}");
-    assert!(opened.worked(), "the opening is its own, taken over or not");
-    assert_eq!(counted(&opened), 1);
+    for told in [one, other] {
+        assert!(matches!(told, Err(NodeError::LoadFailed(_))), "{told:?}");
+    }
+    assert_eq!(reading.copies(), 0);
 
-    // The copy it opened is the one the node keeps: the next read finds
-    // it there, and opens nothing.
+    // The next opens the copy, and it is the one the node keeps: the read
+    // after finds it there, and opens nothing.
+    let opened = read(&reading).await.unwrap();
+    assert!(opened.worked());
+    assert_eq!(counted(&opened), 1);
     assert_eq!(reading.copies(), 1);
     let next = read(&reading).await.unwrap();
     assert!(!next.worked());

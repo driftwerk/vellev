@@ -240,6 +240,9 @@ pub struct Partition {
     /// What a test has run as logs are replayed into this copy.
     #[cfg(test)]
     replaying: std::sync::Mutex<Option<Hook>>,
+    /// Run by each decode of a walk back, as a test asks.
+    #[cfg(test)]
+    decoding: std::sync::Mutex<Option<Hook>>,
     /// Where the partition's commits are recorded, if known: so that the
     /// logs a load replays can be fetched together, named by the commits'
     /// rows, rather than one after another, each named by the next.
@@ -324,6 +327,148 @@ async fn hear(
 ) {
     if let Some((key, Some(size))) = answers.recv().await {
         sizes.insert(key, usize::try_from(size).unwrap_or(usize::MAX));
+    }
+}
+
+/// A log fetched ahead: its key, what the walk back kept of it, and if that
+/// is nothing what it is stored as.
+type Fetched = Result<(String, Option<LogSegment>, Option<Bytes>)>;
+
+/// What a walk back from the head left to apply to an empty partition, a run
+/// of logs at a time (DW-1052, DW-1214): see [`Partition::parts`].
+struct InParts {
+    partition: Arc<Partition>,
+    threads: Arc<account::Threads>,
+    rest: std::iter::Peekable<std::vec::IntoIter<(String, Option<LogSegment>)>>,
+    fetching: futures::stream::FuturesOrdered<Spawned<Fetched>>,
+    sizes: HashMap<String, usize>,
+    answers: tokio::sync::mpsc::UnboundedReceiver<(String, Option<u64>)>,
+    _asking: Spawned<()>,
+    costs: VecDeque<usize>,
+    queued: usize,
+    heard: usize,
+    taken: usize,
+    run: Vec<(String, LogSegment)>,
+    bytes: usize,
+    applied: usize,
+    checkpointed: usize,
+    total: usize,
+    ahead: usize,
+    rewind: Option<LogPosition>,
+    reached: Option<(String, LogPosition)>,
+    together: state::Together,
+}
+
+impl InParts {
+    /// Whether any log is left to apply.
+    fn more(&self) -> bool {
+        self.applied < self.total
+    }
+
+    /// Fetch and apply the next run of logs; `false` when none is left.
+    async fn apply_next(&mut self) -> Result<bool> {
+        let ahead = self.ahead;
+        loop {
+            while let Some((key, held)) = self.rest.peek() {
+                if self.taken < self.checkpointed && self.heard == self.taken {
+                    hear(&mut self.answers, &mut self.sizes).await;
+                    self.heard += 1;
+                }
+                let cost = match held {
+                    Some(_) => 0,
+                    None => self.sizes.get(key).copied().unwrap_or(ahead + 1),
+                };
+                let full = self.queued.saturating_add(cost) > ahead
+                    || self.fetching.len() == REPLAY_FETCHED_AHEAD;
+                if full && !self.fetching.is_empty() {
+                    break;
+                }
+                let Some((key, held)) = self.rest.next() else {
+                    break;
+                };
+                self.taken += 1;
+                self.queued += cost;
+                self.costs.push_back(cost);
+                // On a task of its own, so that it goes on while what the
+                // caller does between runs goes on.
+                let from = self.partition.clone();
+                self.fetching.push_back(Spawned::new(async move {
+                    let bytes = match held {
+                        Some(_) => None,
+                        None => Some(from.fetch(&key).await?),
+                    };
+                    Ok::<_, StorageError>((key, held, bytes))
+                }));
+            }
+            let Some(next) = self.fetching.next().await else {
+                return Ok(false);
+            };
+            self.queued -= self.costs.pop_front().unwrap_or(0);
+            let (key, held, stored) = next??;
+            // One the walk kept counts what it is stored as too.
+            let length = match &stored {
+                Some(bytes) => bytes.len(),
+                None => self.sizes.get(&key).copied().unwrap_or(0),
+            };
+            let (key, log) = match (held, stored) {
+                (Some(log), _) => (key, log),
+                (None, Some(stored)) => {
+                    let whole = self.partition.state.whole();
+                    let (decoded, _whole) = blocking_held(whole, move || {
+                        let log: Result<LogSegment> = decode(&key, Kind::Log, &stored);
+                        log.map(|log| (key, log))
+                    })
+                    .await?;
+                    decoded?
+                }
+                (None, None) => {
+                    return Err(StorageError::corrupt(&key, "a log to replay was not read"));
+                }
+            };
+            if let Some(after) = self.rewind.take() {
+                let head = log.prev.clone();
+                self.partition.changing(|now| now.rewound(after, head));
+            }
+            self.run.push((key, log));
+            self.bytes += length;
+            self.applied += 1;
+            let ends_checkpoint = self.applied == self.checkpointed;
+            if !(ends_checkpoint
+                || self.applied == self.total
+                || self.run.len() == REPLAYED_TOGETHER
+                || self.bytes >= ahead)
+            {
+                continue;
+            }
+            let published = self.partition.state.clone();
+            let logs = std::mem::take(&mut self.run);
+            let threads = self.threads.clone();
+            #[cfg(test)]
+            let replaying = self.partition.replaying.lock().expect("hook lock").clone();
+            let whole = published.whole();
+            let (most, _whole) = blocking_held(whole, move || {
+                let most = replay_runs(&published, &logs, &threads, || {
+                    #[cfg(test)]
+                    if let Some(Hook(then)) = &replaying {
+                        then();
+                    }
+                });
+                drop(logs);
+                most
+            })
+            .await?;
+            let most = most?;
+            account::holding(self.partition.read(State::unflushed_bytes));
+            self.together.tokenized_on = self.together.tokenized_on.max(most.tokenized_on);
+            self.together.coded_on = self.together.coded_on.max(most.coded_on);
+            self.bytes = 0;
+            if ends_checkpoint {
+                if let Some((key, position)) = self.reached.take() {
+                    self.partition.changing(|now| now.reached(&key, position))?;
+                }
+            }
+            return Ok(true);
+        }
     }
 }
 
@@ -538,6 +683,9 @@ struct Ahead {
     floor: Option<u64>,
     /// What may be held of the logs, if the walk is bounded.
     lean: Option<Arc<Lean>>,
+    /// Held by each of the walk's decodes under way, and let go after what
+    /// it made: see [`blocking_held`].
+    whole: Option<crate::freed::Whole>,
 }
 
 impl Ahead {
@@ -549,6 +697,7 @@ impl Ahead {
             incarnation: committed.incarnation,
             floor: None,
             lean: None,
+            whole: None,
         }
     }
 
@@ -617,6 +766,7 @@ impl Ahead {
             .filter(|key| !self.fetched.contains_key(key))
             .collect();
         let (lean, one) = (&self.lean, &tokio::sync::Mutex::new(()));
+        let whole = &self.whole;
         let budget = lean.as_ref().map(|lean| lean.budget());
         let budget = &budget;
         // One file by itself is fetched beside nothing, whatever its size.
@@ -660,15 +810,24 @@ impl Ahead {
                         };
                         let decoding = key.clone();
                         let lean = lean.clone();
-                        tokio::task::spawn_blocking(account::carried(move || {
+                        let whole = whole.clone();
+                        #[cfg(test)]
+                        let held = partition.decoding.lock().expect("hook lock").clone();
+                        let (head, _whole) = tokio::task::spawn_blocking(account::carried(move || {
+                            #[cfg(test)]
+                            if let Some(Hook(then)) = held {
+                                then();
+                            }
                             let mut head = decode_head(&decoding, &bytes);
                             if let (Some(lean), Ok(head)) = (&lean, &mut head) {
                                 lean.trim(&decoding, head);
                             }
-                            head
+                            // In this order: what was decoded goes first.
+                            (head, whole)
                         }))
                         .await
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()));
+                        head
                     }
                     Err(error) => Err(error),
                 };
@@ -918,6 +1077,130 @@ impl Partition {
         Ok(partition)
     }
 
+    /// As [`Self::advance_reusing`] for the first load of an empty
+    /// partition: the walk back keeps about `part_bytes` of the newest logs,
+    /// decoded; past that, about a quarter of `part_bytes` of stored logs is
+    /// held ahead of the one applied. No log is kept once applied
+    /// (DW-1214).
+    async fn load_in_parts(
+        self: &Arc<Self>,
+        committed: &Committed,
+        part_bytes: usize,
+    ) -> Result<()> {
+        // Nothing committed, so nothing to hold in parts.
+        if committed.manifest.is_none() {
+            self.advance_reusing(committed, Loading::default()).await?;
+            return Ok(());
+        }
+        let lean = Arc::new(Lean::new(part_bytes));
+        let start = LogPosition::default();
+        let tail = self
+            .tail(committed, start, None, |_| {}, Some(lean.clone()))
+            .await?
+            .ok_or_else(|| {
+                StorageError::corrupt(
+                    &Layout(&self.key).prefix(),
+                    "its history does not reach the start of the log",
+                )
+            })?;
+        *self.seen.lock().await = committed.generation;
+        let mut parts = self.parts(tail, &lean, part_bytes).await?;
+        while parts.apply_next().await? {}
+        self.with_epoch(committed.epoch);
+        self.replayed_together(parts.together);
+        Ok(())
+    }
+
+    /// What applies `tail`, walked back under `lean`, to this empty
+    /// partition a run of logs at a time. The checkpoint, if the walk
+    /// reached one, is loaded here.
+    async fn parts(
+        self: &Arc<Self>,
+        tail: Tail,
+        lean: &Lean,
+        part_bytes: usize,
+    ) -> Result<InParts> {
+        let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
+        let threads = Arc::new(threads.map_err(StorageError::Background)?);
+        let stripped = std::mem::take(&mut *lean.stripped.lock().expect("stripped lock"));
+        let newer = tail.logs.into_iter().map(|(key, log)| {
+            let log = (!stripped.contains(&key)).then_some(log);
+            (key, log)
+        });
+        // The checkpoint's own logs to replay come first, applied to the
+        // state its segments hold, which then stands at the checkpoint.
+        let mut replay = Vec::new();
+        let mut reached = None;
+        let mut rewind = None;
+        if let Some((key, mut manifest)) = tail.checkpoint {
+            replay = std::mem::take(&mut manifest.replay);
+            let (position, after) = (manifest.position, manifest.replay_after);
+            let state = self.restore(&key, manifest, HashMap::new(), None).await?;
+            self.changing(|now| *now = state);
+            if !replay.is_empty() {
+                (rewind, reached) = (Some(after), Some((key, position)));
+            }
+        }
+        let checkpointed = replay.len();
+        let logs: Vec<(String, Option<LogSegment>)> = replay
+            .into_iter()
+            .map(|key| (key, None))
+            .chain(newer)
+            .collect();
+        let total = logs.len();
+        // Fetched ahead of the one applied only as far as their stored
+        // bytes keep within a part of a lot, and only decoded as each is
+        // applied. The next is always fetched, however large. The walk back
+        // read the sizes of the logs it passed; the store is asked for those
+        // of the logs a checkpoint replays, and one it cannot say is taken
+        // to fill the part alone.
+        let ahead = part_bytes / 4;
+        let sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
+        // The sizes of those a checkpoint replays are asked on a task of
+        // their own, in the order they are read, while the reads go on.
+        let listed: Vec<String> = logs[..checkpointed]
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
+        let (answer, answers) = tokio::sync::mpsc::unbounded_channel();
+        let asked = self.clone();
+        let asking = Spawned::new(async move {
+            let mut sizes = futures::stream::iter(listed)
+                .map(|key| {
+                    let asked = asked.clone();
+                    async move { (asked.size_of(&key).await, key) }
+                })
+                .buffered(SIZES_ASKED_AT_ONCE);
+            while let Some((size, key)) = sizes.next().await {
+                if answer.send((key, size)).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(InParts {
+            partition: self.clone(),
+            threads,
+            rest: logs.into_iter().peekable(),
+            fetching: Default::default(),
+            sizes,
+            answers,
+            _asking: asking,
+            costs: VecDeque::new(),
+            queued: 0,
+            heard: 0,
+            taken: 0,
+            run: Vec::new(),
+            bytes: 0,
+            applied: 0,
+            checkpointed,
+            total,
+            ahead,
+            rewind,
+            reached,
+            together: state::Together::default(),
+        })
+    }
+
     /// Load the partition as committed, taking the segments `loading`
     /// holds as loaded already rather than reading them again.
     async fn load_reusing(
@@ -941,6 +1224,8 @@ impl Partition {
             seen: Arc::new(Mutex::new(Generation(0))),
             #[cfg(test)]
             replaying: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            decoding: std::sync::Mutex::new(None),
             commits: None,
             replayed: std::sync::Mutex::default(),
         }
@@ -1179,7 +1464,10 @@ impl Partition {
             // and not failed as a damaged file.
             None | Some(Mapped::Gone) => {
                 let (name, bytes) = (key.to_string(), self.blobs.get(key).await?);
-                blocking(move || Column::decode(&name, &bytes)).await?
+                let whole = self.state.whole();
+                let (column, _whole) =
+                    blocking_held(whole, move || Column::decode(&name, &bytes)).await?;
+                column
             }
         }
     }
@@ -1464,15 +1752,18 @@ impl Partition {
                         let replaying = self.replaying.lock().expect("hook lock").clone();
                         // The turn to catch up is held until what is replayed is
                         // published, or this is given up and the replay ends.
-                        let (state, together, _seen) = blocking(move || {
+                        let whole = self.state.whole();
+                        let (replayed, _whole) = blocking_held(whole, move || {
                             #[cfg(test)]
                             if let Some(Hook(then)) = replaying {
                                 then();
                             }
-                            let together = threads.replay(|| state.apply_together(&logs))?;
-                            Ok::<_, StorageError>((state, together, seen))
+                            let together = threads.replay(|| state.apply_together(&logs));
+                            drop(logs);
+                            Ok::<_, StorageError>((state, together?, seen))
                         })
-                        .await??;
+                        .await?;
+                        let (state, together, _seen) = replayed?;
                         self.replayed_together(together);
                         let replaced = self.changing(|now| std::mem::replace(now, state));
                         // What is replaced was not this load's to hold, and its
@@ -1501,21 +1792,24 @@ impl Partition {
                 let epoch = committed.epoch;
                 #[cfg(test)]
                 let replaying = self.replaying.lock().expect("hook lock").clone();
-                let together = blocking(move || {
+                let whole = published.whole();
+                let (together, _whole) = blocking_held(whole, move || {
                     let _seen = seen;
                     let most = replay_runs(&published, &logs, &threads, || {
                         #[cfg(test)]
                         if let Some(Hook(then)) = &replaying {
                             then();
                         }
-                    })?;
+                    });
+                    drop(logs);
+                    let most = most?;
                     if published.read(State::epoch) != epoch {
                         published.applying(|state| state.set_epoch(epoch));
                     }
                     Ok::<_, StorageError>(most)
                 })
-                .await??;
-                self.replayed_together(together);
+                .await?;
+                self.replayed_together(together?);
             }
         }
         Ok(committed.log_position)
@@ -1538,6 +1832,7 @@ impl Partition {
         let mut expected = committed.log_position;
         let mut ahead = Ahead::new(committed);
         ahead.lean = lean.clone();
+        ahead.whole = self.state.whole();
         let checkpoint = loop {
             let key = match cursor {
                 reached if reached.as_deref() == known && expected == position => break None,
@@ -1659,7 +1954,10 @@ impl Partition {
                     .await
                     .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
                 let working = decodes.clone();
-                let loaded = blocking(move || {
+                // What is decoded is part of what the state is freed with,
+                // also where the load ends first (DW-1214).
+                let whole = self.state.whole();
+                let (loaded, _whole) = blocking_held(whole, move || {
                     // Held until the work ends, whoever stops waiting for it.
                     let _slot = slot;
                     working.held_here();
@@ -1705,14 +2003,16 @@ impl Partition {
         }))
         .await?;
         let key = key.to_string();
-        let (state, together) = blocking(move || {
+        let whole = self.state.whole();
+        let (built, _whole) = blocking_held(whole, move || {
             let (position, after) = (manifest.position, manifest.replay_after);
             threads.replay(move || {
                 State::from_manifest(&key, manifest, segments)?
                     .replayed(&key, position, after, &replay)
             })
         })
-        .await??;
+        .await?;
+        let (state, together) = built?;
         self.replayed_together(together);
         Ok(state)
     }
@@ -1798,6 +2098,16 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     .await
 }
 
+/// As [`blocking`], for work that makes part of what a state is freed with:
+/// `whole` is let go after what `work` made is, also where nobody waits for
+/// it any more (DW-1214). A tuple drops in order.
+async fn blocking_held<T: Send + 'static>(
+    whole: Option<crate::freed::Whole>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(T, Option<crate::freed::Whole>)> {
+    blocking(move || (work(), whole)).await
+}
+
 /// Run `work` off the async threads without waiting for a turn: for what
 /// a commit does with its writer held, which must not wait behind
 /// whatever else is being loaded or built.
@@ -1866,6 +2176,36 @@ impl Follower {
             .await
             .map(Arc::new)
             .map(Self)
+    }
+
+    /// A copy's first load (DW-1214). With `part_bytes`, the walk back keeps
+    /// about that of the newest logs, decoded, those past it are read no
+    /// further ahead than a quarter of it, and no log is kept once applied,
+    /// so that a long backlog is not in memory twice over; with none, as
+    /// [`Self::open_through`]. `gone` is kept from before anything is read
+    /// (see [`Partition::closing_once_freed`]), so that what a load that
+    /// fails part way holds is waited for too.
+    pub async fn open_closing(
+        key: PartitionKey,
+        blobs: Arc<dyn Blobs>,
+        commits: Arc<dyn Coordinator>,
+        committed: &Committed,
+        part_bytes: Option<usize>,
+        gone: &Arc<tokio::sync::watch::Sender<()>>,
+    ) -> Result<Self> {
+        let mut partition = Partition::empty(key, blobs, committed.incarnation);
+        partition.commits = Some(commits);
+        partition.closing_once_freed(gone.clone());
+        let partition = Arc::new(partition);
+        match part_bytes {
+            Some(part) => partition.load_in_parts(committed, part.max(1)).await?,
+            None => {
+                partition
+                    .advance_reusing(committed, Loading::default())
+                    .await?;
+            }
+        }
+        Ok(Self(partition))
     }
 
     pub fn partition(&self) -> &Arc<Partition> {
@@ -2471,7 +2811,6 @@ impl Writer {
         lot_bytes: usize,
         attempts: &mut Attempts,
     ) -> Result<bool> {
-        use futures::stream::{FuturesOrdered, StreamExt};
         let partition = &self.partition;
         let lean = Arc::new(Lean::new(lot_bytes));
         let start = LogPosition::default();
@@ -2489,167 +2828,22 @@ impl Writer {
         let has_logs = !tail.logs.is_empty()
             || checkpoint.is_some_and(|(_, manifest)| !manifest.replay.is_empty());
         let lots_off = has_logs && attempts.off().await;
-        let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
-        let threads = Arc::new(threads.map_err(StorageError::Background)?);
-        let stripped = std::mem::take(&mut *lean.stripped.lock().expect("stripped lock"));
-        let newer = tail.logs.into_iter().map(|(key, log)| {
-            let log = (!stripped.contains(&key)).then_some(log);
-            (key, log)
-        });
-        // The checkpoint's own logs to replay come first, applied to the
-        // state its segments hold, which then stands at the checkpoint.
-        let mut replay = Vec::new();
-        let mut reached = None;
-        let mut rewind = None;
-        if let Some((key, mut manifest)) = tail.checkpoint {
-            replay = std::mem::take(&mut manifest.replay);
-            let (position, after) = (manifest.position, manifest.replay_after);
-            let state = partition
-                .restore(&key, manifest, HashMap::new(), None)
-                .await?;
-            partition.changing(|now| *now = state);
-            if !replay.is_empty() {
-                (rewind, reached) = (Some(after), Some((key, position)));
-            }
-        }
-        let checkpointed = replay.len();
-        let logs: Vec<(String, Option<LogSegment>)> = replay
-            .into_iter()
-            .map(|key| (key, None))
-            .chain(newer)
-            .collect();
-        let total = logs.len();
-        // Fetched ahead of the one applied only as far as their stored
-        // bytes keep within a part of a lot, and only decoded as each is
-        // applied. The next is always fetched, however large. The walk back
-        // read the sizes of the logs it passed; the store is asked for those
-        // of the logs a checkpoint replays, and one it cannot say is taken
-        // to fill the part alone.
-        let ahead = lot_bytes / 4;
-        let mut sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
-        // The sizes of those a checkpoint replays are asked on a task of
-        // their own, in the order they are read, while the reads go on.
-        let listed: Vec<String> = logs[..checkpointed]
-            .iter()
-            .map(|(key, _)| key.clone())
-            .collect();
-        let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
-        let asked = self.partition.clone();
-        let _asking = Spawned::new(async move {
-            let mut sizes = futures::stream::iter(listed)
-                .map(|key| {
-                    let asked = asked.clone();
-                    async move { (asked.size_of(&key).await, key) }
-                })
-                .buffered(SIZES_ASKED_AT_ONCE);
-            while let Some((size, key)) = sizes.next().await {
-                if answer.send((key, size)).is_err() {
-                    break;
-                }
-            }
-        });
-        let (mut heard, mut taken) = (0, 0);
-        let mut rest = logs.into_iter().peekable();
-        let mut fetching = FuturesOrdered::new();
-        let (mut costs, mut queued) = (VecDeque::new(), 0usize);
-        let (mut run, mut bytes, mut applied) = (Vec::new(), 0, 0);
-        let mut together = state::Together::default();
+        let mut parts = partition.parts(tail, &lean, lot_bytes).await?;
         // The files of the segments built so far, which go again if this
         // ends before they are committed.
         let (mut lots, mut built) = (self.staging(), false);
-        loop {
-            while let Some((key, held)) = rest.peek() {
-                if taken < checkpointed && heard == taken {
-                    hear(&mut answers, &mut sizes).await;
-                    heard += 1;
-                }
-                let cost = match held {
-                    Some(_) => 0,
-                    None => sizes.get(key).copied().unwrap_or(ahead + 1),
-                };
-                let full =
-                    queued.saturating_add(cost) > ahead || fetching.len() == REPLAY_FETCHED_AHEAD;
-                if full && !fetching.is_empty() {
-                    break;
-                }
-                let Some((key, held)) = rest.next() else {
-                    break;
-                };
-                taken += 1;
-                queued += cost;
-                costs.push_back(cost);
-                // On a task of its own, so that it goes on while a lot is
-                // built and stored.
-                let from = partition.clone();
-                fetching.push_back(Spawned::new(async move {
-                    let bytes = match held {
-                        Some(_) => None,
-                        None => Some(from.fetch(&key).await?),
-                    };
-                    Ok::<_, StorageError>((key, held, bytes))
-                }));
-            }
-            let Some(next) = fetching.next().await else {
-                break;
-            };
-            queued -= costs.pop_front().unwrap_or(0);
-            let (key, held, stored) = next??;
-            // One the walk kept counts what it is stored as too.
-            let length = match &stored {
-                Some(bytes) => bytes.len(),
-                None => sizes.get(&key).copied().unwrap_or(0),
-            };
-            let (key, log) = match (held, stored) {
-                (Some(log), _) => (key, log),
-                (None, Some(stored)) => {
-                    blocking(move || {
-                        let log: Result<LogSegment> = decode(&key, Kind::Log, &stored);
-                        log.map(|log| (key, log))
-                    })
-                    .await??
-                }
-                (None, None) => {
-                    return Err(StorageError::corrupt(&key, "a log to replay was not read"));
-                }
-            };
-            if let Some(after) = rewind.take() {
-                let head = log.prev.clone();
-                partition.changing(|now| now.rewound(after, head));
-            }
-            run.push((key, log));
-            bytes += length;
-            applied += 1;
-            let ends_checkpoint = applied == checkpointed;
-            if !(ends_checkpoint
-                || applied == total
-                || run.len() == REPLAYED_TOGETHER
-                || bytes >= ahead)
-            {
-                continue;
-            }
-            let (published, logs) = (partition.state.clone(), std::mem::take(&mut run));
-            let threads = threads.clone();
-            let most = blocking(move || replay_runs(&published, &logs, &threads, || {})).await??;
-            account::holding(partition.read(State::unflushed_bytes));
-            together.tokenized_on = together.tokenized_on.max(most.tokenized_on);
-            together.coded_on = together.coded_on.max(most.coded_on);
-            bytes = 0;
-            if ends_checkpoint {
-                if let Some((key, position)) = reached.take() {
-                    partition.changing(|now| now.reached(&key, position))?;
-                }
-            }
+        while parts.apply_next().await? {
             // The last of the logs are left for the flush that commits.
-            if !lots_off && applied < total && partition.read(State::unflushed_bytes) >= lot_bytes {
+            if !lots_off && parts.more() && partition.read(State::unflushed_bytes) >= lot_bytes {
                 self.open_wanted()?;
                 attempts.note().await;
                 built |= self.lot(committed.log_position, &mut lots).await?;
                 account::holding(partition.read(State::unflushed_bytes));
             }
         }
-        drop(fetching);
         partition.with_epoch(committed.epoch);
-        partition.replayed_together(together);
+        partition.replayed_together(parts.together);
+        drop(parts);
         if !built {
             // What is replayed counts toward when a flush is due, as `set`
             // saw the partition while it was empty.
@@ -7734,6 +7928,190 @@ mod tests {
         at_encoding(&writer, move || seen.store(true, Ordering::SeqCst));
         assert_eq!(writer.merge().await.unwrap(), None);
         assert!(!encoded.load(Ordering::SeqCst), "encoded though stopped");
+    }
+
+    /// How many logs have been read through it.
+    #[derive(Debug)]
+    struct LogsRead {
+        inner: Arc<dyn Blobs>,
+        logs: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for LogsRead {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            if key.contains("/log/") {
+                self.logs.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// DW-1214. A first load in parts keeps no log it has applied: each is
+    /// read by the walk back, dropped, and read again as it is applied, one
+    /// ahead at a time when a part is this small. It holds what a load made
+    /// whole holds.
+    #[tokio::test]
+    async fn a_load_in_parts_reads_each_log_again_as_it_applies_it() {
+        const LOGS: usize = 12;
+        let blobs = Arc::new(LogsRead {
+            inner: Arc::new(ObjectBlobs::new(Arc::new(InMemory::new()))),
+            logs: Default::default(),
+        });
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        for n in 1..LOGS {
+            writer.commit(vec![upsert(n as u8)]).await.unwrap();
+        }
+        let key = writer.lease.key.clone();
+        let committed = coordinator.committed(&key).await.unwrap().unwrap();
+        blobs.logs.store(0, Ordering::SeqCst);
+
+        let mut partition = Partition::empty(key, blobs.clone(), committed.incarnation);
+        partition.commits = Some(coordinator);
+        let at_apply: Arc<std::sync::Mutex<Vec<usize>>> = Arc::default();
+        let (seen, read) = (at_apply.clone(), blobs.clone());
+        *partition.replaying.lock().unwrap() = Some(Hook(Arc::new(move || {
+            seen.lock().unwrap().push(read.logs.load(Ordering::SeqCst));
+        })));
+        let partition = Arc::new(partition);
+        partition.load_in_parts(&committed, 1).await.unwrap();
+
+        assert_eq!(blobs.logs.load(Ordering::SeqCst), 2 * LOGS);
+        let at_apply = at_apply.lock().unwrap().clone();
+        assert_eq!(at_apply.len(), LOGS, "{at_apply:?}");
+        for (run, logs) in at_apply.iter().enumerate() {
+            assert!(*logs <= LOGS + run + 1, "{at_apply:?}");
+        }
+        let whole = writer.partition();
+        for figure in [State::unflushed, State::unflushed_bytes] {
+            assert_eq!(partition.read(figure), whole.read(figure));
+        }
+        assert_eq!(partition.read(State::position), committed.log_position);
+    }
+
+    /// DW-1214. What a copy's load holds is tracked from before it reads a
+    /// log, so that one that fails part way is waited for as a copy is.
+    #[tokio::test]
+    async fn a_copy_is_tracked_as_freed_from_before_its_load_reads_anything() {
+        let gone = Arc::new(tokio::sync::watch::Sender::new(()));
+        let blobs = Arc::new(HeldAtALog {
+            inner: Arc::new(ObjectBlobs::new(Arc::new(InMemory::new()))),
+            gone: std::sync::Mutex::new(None),
+            holders: Default::default(),
+        });
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        let key = writer.lease.key.clone();
+        let committed = coordinator.committed(&key).await.unwrap().unwrap();
+        *blobs.gone.lock().unwrap() = Some(Arc::downgrade(&gone));
+
+        for part in [Some(1), None] {
+            let (key, blobs_) = (key.clone(), blobs.clone());
+            let coordinator = coordinator.clone();
+            Follower::open_closing(key, blobs_, coordinator, &committed, part, &gone)
+                .await
+                .unwrap();
+            // The test's own, and the loading copy's.
+            assert!(blobs.holders.swap(0, Ordering::SeqCst) > 1, "{part:?}");
+        }
+    }
+
+    /// Lets the held decodes go, also where the test fails.
+    struct LetGo(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// DW-1214. A load given up while the walk back decodes a log has not let
+    /// go of what it is to be freed with until that decode ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_load_given_up_is_not_freed_while_its_walk_decodes() {
+        let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        let key = writer.lease.key.clone();
+        let committed = coordinator.committed(&key).await.unwrap().unwrap();
+
+        let gone = Arc::new(tokio::sync::watch::Sender::new(()));
+        let freed = gone.subscribe();
+        let mut partition = Partition::empty(key, blobs, committed.incarnation);
+        partition.commits = Some(coordinator);
+        partition.closing_once_freed(gone);
+        let begun = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let let_go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = LetGo(let_go.clone());
+        let (begins, goes) = (begun.clone(), let_go);
+        *partition.decoding.lock().unwrap() = Some(Hook(Arc::new(move || {
+            begins.store(true, Ordering::SeqCst);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !goes.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })));
+        let partition = Arc::new(partition);
+        let load = tokio::spawn(async move { partition.load_in_parts(&committed, 1).await });
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(10));
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !begun.load(Ordering::SeqCst) {
+                pause().await;
+            }
+        })
+        .await
+        .expect("the walk decoded nothing");
+        load.abort();
+        assert!(load.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(freed.has_changed().is_ok(), "freed while the walk decoded");
+        drop(release);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while freed.has_changed().is_ok() {
+                pause().await;
+            }
+        })
+        .await
+        .expect("never freed");
+    }
+
+    /// Notes who holds `gone` as a log is read.
+    #[derive(Debug)]
+    struct HeldAtALog {
+        inner: Arc<dyn Blobs>,
+        gone: std::sync::Mutex<Option<std::sync::Weak<tokio::sync::watch::Sender<()>>>>,
+        holders: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for HeldAtALog {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            let gone = self.gone.lock().unwrap().clone();
+            if let Some(gone) = gone.filter(|_| key.contains("/log/")) {
+                self.holders
+                    .fetch_max(gone.strong_count(), Ordering::SeqCst);
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
     }
 
     async fn writer() -> Writer {
