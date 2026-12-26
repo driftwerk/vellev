@@ -240,6 +240,9 @@ pub struct Partition {
     /// What a test has run as logs are replayed into this copy.
     #[cfg(test)]
     replaying: std::sync::Mutex<Option<Hook>>,
+    /// Run by each decode of a walk back, as a test asks.
+    #[cfg(test)]
+    decoding: std::sync::Mutex<Option<Hook>>,
     /// Where the partition's commits are recorded, if known: so that the
     /// logs a load replays can be fetched together, named by the commits'
     /// rows, rather than one after another, each named by the next.
@@ -411,9 +414,9 @@ impl InParts {
                 (Some(log), _) => (key, log),
                 (None, Some(stored)) => {
                     let whole = self.partition.state.whole();
-                    let (decoded, _whole) = blocking(move || {
+                    let (decoded, _whole) = blocking_held(whole, move || {
                         let log: Result<LogSegment> = decode(&key, Kind::Log, &stored);
-                        (log.map(|log| (key, log)), whole)
+                        log.map(|log| (key, log))
                     })
                     .await?;
                     decoded?
@@ -442,15 +445,19 @@ impl InParts {
             let threads = self.threads.clone();
             #[cfg(test)]
             let replaying = self.partition.replaying.lock().expect("hook lock").clone();
-            let most = blocking(move || {
-                replay_runs(&published, &logs, &threads, || {
+            let whole = published.whole();
+            let (most, _whole) = blocking_held(whole, move || {
+                let most = replay_runs(&published, &logs, &threads, || {
                     #[cfg(test)]
                     if let Some(Hook(then)) = &replaying {
                         then();
                     }
-                })
+                });
+                drop(logs);
+                most
             })
-            .await??;
+            .await?;
+            let most = most?;
             account::holding(self.partition.read(State::unflushed_bytes));
             self.together.tokenized_on = self.together.tokenized_on.max(most.tokenized_on);
             self.together.coded_on = self.together.coded_on.max(most.coded_on);
@@ -676,7 +683,8 @@ struct Ahead {
     floor: Option<u64>,
     /// What may be held of the logs, if the walk is bounded.
     lean: Option<Arc<Lean>>,
-    /// Held by each decode under way, as what the state is freed with.
+    /// Held by each of the walk's decodes under way, and let go after what
+    /// it made: see [`blocking_held`].
     whole: Option<crate::freed::Whole>,
 }
 
@@ -758,6 +766,7 @@ impl Ahead {
             .filter(|key| !self.fetched.contains_key(key))
             .collect();
         let (lean, one) = (&self.lean, &tokio::sync::Mutex::new(()));
+        let whole = &self.whole;
         let budget = lean.as_ref().map(|lean| lean.budget());
         let budget = &budget;
         // One file by itself is fetched beside nothing, whatever its size.
@@ -801,15 +810,24 @@ impl Ahead {
                         };
                         let decoding = key.clone();
                         let lean = lean.clone();
-                        tokio::task::spawn_blocking(account::carried(move || {
+                        let whole = whole.clone();
+                        #[cfg(test)]
+                        let held = partition.decoding.lock().expect("hook lock").clone();
+                        let (head, _whole) = tokio::task::spawn_blocking(account::carried(move || {
+                            #[cfg(test)]
+                            if let Some(Hook(then)) = held {
+                                then();
+                            }
                             let mut head = decode_head(&decoding, &bytes);
                             if let (Some(lean), Ok(head)) = (&lean, &mut head) {
                                 lean.trim(&decoding, head);
                             }
-                            head
+                            // In this order: what was decoded goes first.
+                            (head, whole)
                         }))
                         .await
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()));
+                        head
                     }
                     Err(error) => Err(error),
                 };
@@ -1206,6 +1224,8 @@ impl Partition {
             seen: Arc::new(Mutex::new(Generation(0))),
             #[cfg(test)]
             replaying: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            decoding: std::sync::Mutex::new(None),
             commits: None,
             replayed: std::sync::Mutex::default(),
         }
@@ -1444,7 +1464,10 @@ impl Partition {
             // and not failed as a damaged file.
             None | Some(Mapped::Gone) => {
                 let (name, bytes) = (key.to_string(), self.blobs.get(key).await?);
-                blocking(move || Column::decode(&name, &bytes)).await?
+                let whole = self.state.whole();
+                let (column, _whole) =
+                    blocking_held(whole, move || Column::decode(&name, &bytes)).await?;
+                column
             }
         }
     }
@@ -1729,15 +1752,18 @@ impl Partition {
                         let replaying = self.replaying.lock().expect("hook lock").clone();
                         // The turn to catch up is held until what is replayed is
                         // published, or this is given up and the replay ends.
-                        let (state, together, _seen) = blocking(move || {
+                        let whole = self.state.whole();
+                        let (replayed, _whole) = blocking_held(whole, move || {
                             #[cfg(test)]
                             if let Some(Hook(then)) = replaying {
                                 then();
                             }
-                            let together = threads.replay(|| state.apply_together(&logs))?;
-                            Ok::<_, StorageError>((state, together, seen))
+                            let together = threads.replay(|| state.apply_together(&logs));
+                            drop(logs);
+                            Ok::<_, StorageError>((state, together?, seen))
                         })
-                        .await??;
+                        .await?;
+                        let (state, together, _seen) = replayed?;
                         self.replayed_together(together);
                         let replaced = self.changing(|now| std::mem::replace(now, state));
                         // What is replaced was not this load's to hold, and its
@@ -1766,21 +1792,24 @@ impl Partition {
                 let epoch = committed.epoch;
                 #[cfg(test)]
                 let replaying = self.replaying.lock().expect("hook lock").clone();
-                let together = blocking(move || {
+                let whole = published.whole();
+                let (together, _whole) = blocking_held(whole, move || {
                     let _seen = seen;
                     let most = replay_runs(&published, &logs, &threads, || {
                         #[cfg(test)]
                         if let Some(Hook(then)) = &replaying {
                             then();
                         }
-                    })?;
+                    });
+                    drop(logs);
+                    let most = most?;
                     if published.read(State::epoch) != epoch {
                         published.applying(|state| state.set_epoch(epoch));
                     }
                     Ok::<_, StorageError>(most)
                 })
-                .await??;
-                self.replayed_together(together);
+                .await?;
+                self.replayed_together(together?);
             }
         }
         Ok(committed.log_position)
@@ -1928,17 +1957,15 @@ impl Partition {
                 // What is decoded is part of what the state is freed with,
                 // also where the load ends first (DW-1214).
                 let whole = self.state.whole();
-                let (loaded, _whole) = blocking(move || {
+                let (loaded, _whole) = blocking_held(whole, move || {
                     // Held until the work ends, whoever stops waiting for it.
                     let _slot = slot;
                     working.held_here();
-                    let loaded = threads.run(move || {
+                    threads.run(move || {
                         let mut file: SegmentFile = decode(&key, Kind::Segment, &bytes)?;
                         let vectors = vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
                         Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
-                    });
-                    // In this order: what was decoded goes first.
-                    (loaded, whole)
+                    })
                 })
                 .await?;
                 // Held until it is decoded, unless the open ends first.
@@ -1976,14 +2003,16 @@ impl Partition {
         }))
         .await?;
         let key = key.to_string();
-        let (state, together) = blocking(move || {
+        let whole = self.state.whole();
+        let (built, _whole) = blocking_held(whole, move || {
             let (position, after) = (manifest.position, manifest.replay_after);
             threads.replay(move || {
                 State::from_manifest(&key, manifest, segments)?
                     .replayed(&key, position, after, &replay)
             })
         })
-        .await??;
+        .await?;
+        let (state, together) = built?;
         self.replayed_together(together);
         Ok(state)
     }
@@ -2067,6 +2096,16 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
         done
     })
     .await
+}
+
+/// As [`blocking`], for work that makes part of what a state is freed with:
+/// `whole` is let go after what `work` made is, also where nobody waits for
+/// it any more (DW-1214). A tuple drops in order.
+async fn blocking_held<T: Send + 'static>(
+    whole: Option<crate::freed::Whole>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(T, Option<crate::freed::Whole>)> {
+    blocking(move || (work(), whole)).await
 }
 
 /// Run `work` off the async threads without waiting for a turn: for what
@@ -7985,6 +8024,65 @@ mod tests {
             // The test's own, and the loading copy's.
             assert!(blobs.holders.swap(0, Ordering::SeqCst) > 1, "{part:?}");
         }
+    }
+
+    /// Lets the held decodes go, also where the test fails.
+    struct LetGo(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// DW-1214. A load given up while the walk back decodes a log has not let
+    /// go of what it is to be freed with until that decode ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_load_given_up_is_not_freed_while_its_walk_decodes() {
+        let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        let key = writer.lease.key.clone();
+        let committed = coordinator.committed(&key).await.unwrap().unwrap();
+
+        let gone = Arc::new(tokio::sync::watch::Sender::new(()));
+        let freed = gone.subscribe();
+        let mut partition = Partition::empty(key, blobs, committed.incarnation);
+        partition.commits = Some(coordinator);
+        partition.closing_once_freed(gone);
+        let begun = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let let_go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = LetGo(let_go.clone());
+        let (begins, goes) = (begun.clone(), let_go);
+        *partition.decoding.lock().unwrap() = Some(Hook(Arc::new(move || {
+            begins.store(true, Ordering::SeqCst);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !goes.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })));
+        let partition = Arc::new(partition);
+        let load = tokio::spawn(async move { partition.load_in_parts(&committed, 1).await });
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(10));
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !begun.load(Ordering::SeqCst) {
+                pause().await;
+            }
+        })
+        .await
+        .expect("the walk decoded nothing");
+        load.abort();
+        assert!(load.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(freed.has_changed().is_ok(), "freed while the walk decoded");
+        drop(release);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while freed.has_changed().is_ok() {
+                pause().await;
+            }
+        })
+        .await
+        .expect("never freed");
     }
 
     /// Notes who holds `gone` as a log is read.

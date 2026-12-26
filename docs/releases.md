@@ -104,11 +104,12 @@ small: the exemption for a small copy does not apply to it.
 Reads of a tenant that are waiting on the load of its read copy, when that
 load fails in storage, now all get its error, where before the next in line
 loaded again. A fault of the object store, or of the coordinator as the load
-asks it, answers every one of them `503 unavailable` with no `Retry-After`,
+asks it, or a local disk that does not answer, answers every one of them
+`503 unavailable` with no `Retry-After`,
 which the Rust client retries. Other faults, such as a file that is missing
 or corrupt, answer every one of them `500`, which it does not retry. A read
 asking afterwards loads afresh. A write can get such an error too, from a
-load another request began: on a node that has met a model it cannot run, a
+load already under way: on a node that has met a model it cannot run, a
 write that may need a vector made, to a tenant no node holds, reads the
 tenant first.
 
