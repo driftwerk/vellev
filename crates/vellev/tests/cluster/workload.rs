@@ -77,6 +77,12 @@ pub struct Workload {
     writers: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// The time now, written as a node's log writes it, so that a failure can
+/// be placed among what the nodes logged.
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
 fn collection() -> CollectionName {
     CollectionName::new(COLLECTION).unwrap()
 }
@@ -375,14 +381,14 @@ impl Writer {
 
     /// A request that failed, which a rolling upgrade is to have none of.
     fn failed(&self, what: &str, error: &Error) {
-        let failure = format!("{} {what}: {error:?}", self.tenant);
+        let failure = format!("{} {} {what}: {error:?}", now(), self.tenant);
         self.ledger.lock().unwrap().failures.push(failure);
     }
 
     fn record(&self, ids: &[ObjectId], wrote: Held, outcome: Result<(), &Error>) {
         let mut ledger = self.ledger.lock().unwrap();
         if let Err(error) = outcome {
-            let failure = format!("{} write: {error:?}", self.tenant);
+            let failure = format!("{} {} write: {error:?}", now(), self.tenant);
             ledger.failures.push(failure);
         }
         let entries = ledger.entries.entry(self.tenant.clone()).or_default();
