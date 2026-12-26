@@ -1,10 +1,10 @@
 # DW-1052 scratch. DO NOT MERGE.
-# The restart ladder on 2 GiB, VELLEV_MEMORY_MB 512, nothing waiting. #348 is be9ddd5205a47a109b387d3a002982b3046cb1b6,
-# main is 34b2d945fafe238b2aa820ecdf1c0b0c73eedb0f. A job is red if its node was killed or a figure is missing.
-name: DW-1052 reopening ladder
+# The ladder's lower steps on 2 GiB, VELLEV_MEMORY_MB 512, nothing waiting: #348 at
+# be9ddd5205a47a109b387d3a002982b3046cb1b6, 600 and 500 MiB, the same test as dw1052-ladder.
+name: DW-1052 reopening ladder, lower steps
 on:
   push:
-    branches: [dw1052-ladder]
+    branches: [dw1052-ladder-low]
 permissions:
   contents: read
   actions: read
@@ -17,7 +17,6 @@ jobs:
       matrix:
         include:
           - {name: product, ref: be9ddd5205a47a109b387d3a002982b3046cb1b6}
-          - {name: main, ref: 34b2d945fafe238b2aa820ecdf1c0b0c73eedb0f}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -36,277 +35,12 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
           retention-days: 2
 
-  s700:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 200
-    name: 348 at 700 MiB, 6 starts
-    steps:
-      - name: This job's size
-        run: |
-          printf 'MIB=700\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
-      - name: Room for the node and its neighbours
-        run: |
-          free -g; nproc
-          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( 2 + 4 ))
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: image-*
-          merge-multiple: true
-          path: images
-      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
-      - name: Node's neighbours
-        run: |
-          set -euo pipefail
-          docker network create prove
-          docker volume create models
-          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
-          sleep 10
-          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: One sender
-        timeout-minutes: 170
-        run: |
-          BODY_MIB=16 measure/one.sh vellev:product
-        env:
-          OUTAGE: "300"
-          KIND: made
-          NODE_GB: "2"
-          PRODUCT: vellev:product
-          FILL: ${{ env.FILL_WRITES }}
-          LADDER_MIB: ${{ env.MIB }}
-          TAIL_BODY_MIB: ""
-          PUBLISH_FLUSH_ROWS: "100"
-          UNSTICK_GB: "4"
-          PUBLISHED_MIB: "0"
-          THREE_STATES: "1"
-          TAIL_ROWS: "15390"
-          TAIL_WRITES: "1"
-          EXPECT_MIB: "126"
-          BACKLOG_GB: "8"
-          FIRST_STARTS: ${{ env.STARTS }}
-          SEED: "1"
-          QUEUED: ""
-          CASE: ladder ${{ env.MIB }}
-          SENDERS: "1"
-          LIMIT: "9600"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-s700
-          path: measure/*.out*
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-log-s700
-          path: measure/*.node.log
-
-  s800:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 200
-    name: 348 at 800 MiB, 6 starts
-    steps:
-      - name: This job's size
-        run: |
-          printf 'MIB=800\nFILL_WRITES=22\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
-      - name: Room for the node and its neighbours
-        run: |
-          free -g; nproc
-          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( 2 + 4 ))
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: image-*
-          merge-multiple: true
-          path: images
-      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
-      - name: Node's neighbours
-        run: |
-          set -euo pipefail
-          docker network create prove
-          docker volume create models
-          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
-          sleep 10
-          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: One sender
-        timeout-minutes: 170
-        run: |
-          BODY_MIB=16 measure/one.sh vellev:product
-        env:
-          OUTAGE: "300"
-          KIND: made
-          NODE_GB: "2"
-          PRODUCT: vellev:product
-          FILL: ${{ env.FILL_WRITES }}
-          LADDER_MIB: ${{ env.MIB }}
-          TAIL_BODY_MIB: ""
-          PUBLISH_FLUSH_ROWS: "100"
-          UNSTICK_GB: "4"
-          PUBLISHED_MIB: "0"
-          THREE_STATES: "1"
-          TAIL_ROWS: "15390"
-          TAIL_WRITES: "1"
-          EXPECT_MIB: "126"
-          BACKLOG_GB: "8"
-          FIRST_STARTS: ${{ env.STARTS }}
-          SEED: "1"
-          QUEUED: ""
-          CASE: ladder ${{ env.MIB }}
-          SENDERS: "1"
-          LIMIT: "9600"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-s800
-          path: measure/*.out*
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-log-s800
-          path: measure/*.node.log
-
-  s900:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 200
-    name: 348 at 900 MiB, 6 starts
-    steps:
-      - name: This job's size
-        run: |
-          printf 'MIB=900\nFILL_WRITES=25\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
-      - name: Room for the node and its neighbours
-        run: |
-          free -g; nproc
-          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( 2 + 4 ))
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: image-*
-          merge-multiple: true
-          path: images
-      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
-      - name: Node's neighbours
-        run: |
-          set -euo pipefail
-          docker network create prove
-          docker volume create models
-          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
-          sleep 10
-          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: One sender
-        timeout-minutes: 170
-        run: |
-          BODY_MIB=16 measure/one.sh vellev:product
-        env:
-          OUTAGE: "300"
-          KIND: made
-          NODE_GB: "2"
-          PRODUCT: vellev:product
-          FILL: ${{ env.FILL_WRITES }}
-          LADDER_MIB: ${{ env.MIB }}
-          TAIL_BODY_MIB: ""
-          PUBLISH_FLUSH_ROWS: "100"
-          UNSTICK_GB: "4"
-          PUBLISHED_MIB: "0"
-          THREE_STATES: "1"
-          TAIL_ROWS: "15390"
-          TAIL_WRITES: "1"
-          EXPECT_MIB: "126"
-          BACKLOG_GB: "8"
-          FIRST_STARTS: ${{ env.STARTS }}
-          SEED: "1"
-          QUEUED: ""
-          CASE: ladder ${{ env.MIB }}
-          SENDERS: "1"
-          LIMIT: "9600"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-s900
-          path: measure/*.out*
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-log-s900
-          path: measure/*.node.log
-
-  m900:
-    needs: [build, s800]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 200
-    name: main at 900 MiB, 6 starts
-    steps:
-      - name: This job's size
-        run: |
-          printf 'MIB=900\nFILL_WRITES=25\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
-      - name: Room for the node and its neighbours
-        run: |
-          free -g; nproc
-          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( 2 + 4 ))
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: image-*
-          merge-multiple: true
-          path: images
-      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
-      - name: Node's neighbours
-        run: |
-          set -euo pipefail
-          docker network create prove
-          docker volume create models
-          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
-          sleep 10
-          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: One sender
-        timeout-minutes: 170
-        run: |
-          BODY_MIB=16 measure/one.sh vellev:main
-        env:
-          OUTAGE: "300"
-          KIND: made
-          NODE_GB: "2"
-          PRODUCT: vellev:main
-          FILL: ${{ env.FILL_WRITES }}
-          LADDER_MIB: ${{ env.MIB }}
-          TAIL_BODY_MIB: ""
-          PUBLISH_FLUSH_ROWS: "100"
-          UNSTICK_GB: "4"
-          PUBLISHED_MIB: "0"
-          THREE_STATES: "1"
-          TAIL_ROWS: "15390"
-          TAIL_WRITES: "1"
-          EXPECT_MIB: "126"
-          BACKLOG_GB: "8"
-          FIRST_STARTS: ${{ env.STARTS }}
-          SEED: "1"
-          QUEUED: ""
-          CASE: ladder ${{ env.MIB }}
-          SENDERS: "1"
-          LIMIT: "9600"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-m900
-          path: measure/*.out*
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-log-m900
-          path: measure/*.node.log
 
   s600:
-    needs: [build, s700]
-    if: ${{ !cancelled() && needs.s700.result == 'failure' }}
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 200
-    name: 348 at 600 MiB, only if 700 failed
+    name: 348 at 600 MiB, 6 starts
     steps:
       - name: This job's size
         run: |
@@ -368,24 +102,16 @@ jobs:
           name: stage1-log-s600
           path: measure/*.node.log
 
-  twenty:
-    needs: [build, s700, s800, s900, s600]
+  s500:
+    needs: [build, s600]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 200
-    name: 348, 20 starts at the highest clean size
+    name: 348 at 500 MiB, 6 starts
     steps:
-      - name: The highest size with no kill
+      - name: This job's size
         run: |
-          for size in "900 25 ${{ needs.s900.result }}" "800 22 ${{ needs.s800.result }}" \
-                      "700 19 ${{ needs.s700.result }}" "600 17 ${{ needs.s600.result }}"; do
-            set -- $size
-            if [ "$3" = success ]; then
-              printf 'MIB=%s\nFILL_WRITES=%s\nSTARTS=BBBBBBBBBBBBBBBBBBBB\n' "$1" "$2" >> "$GITHUB_ENV"
-              exit 0
-            fi
-          done
-          echo 'no size reopened every time: nothing to run 20 starts of'; exit 1
+          printf 'MIB=500\nFILL_WRITES=14\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
       - name: Room for the node and its neighbours
         run: |
           free -g; nproc
@@ -435,10 +161,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-twenty
+          name: stage1-s500
           path: measure/*.out*
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-log-twenty
+          name: stage1-log-s500
           path: measure/*.node.log
+
