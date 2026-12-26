@@ -1485,6 +1485,10 @@ impl Reading {
             std::cmp::Ordering::Greater => std::io::ErrorKind::InvalidData,
         };
         let came = format!("{} bytes came where {wanted} were asked for", self.at());
+        // A restore's reload asks again only after a store error marked
+        // `TimedOut` (`disk_timed_out` in `partition.rs`). This one is
+        // `UnexpectedEof` on purpose (`InvalidData` for too many bytes), so
+        // it is not retried there.
         Err(StorageError::Blob {
             key: key.to_string(),
             source: std::io::Error::new(kind, came).into(),
