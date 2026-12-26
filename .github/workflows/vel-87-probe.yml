@@ -1,0 +1,62 @@
+name: VEL-87 probe (DO NOT MERGE)
+
+on:
+  push:
+    branches: [vel-87-probe]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  lock:
+    name: The lock on its own
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          rustc -V
+          rustc --edition 2021 -O probes/vel87_lock.rs -o "$RUNNER_TEMP/lock"
+          "$RUNNER_TEMP/lock"
+
+  gather:
+    name: The gather tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p vellev-node --test gather --no-run
+      # A test that fails is counted, not run again in its place: each run
+      # is a sample.
+      - name: The commit held back, so it is not waiting at 200 ms
+        run: |
+          for i in 1 2 3 4 5; do
+            VEL87_DELAY_MS=600 cargo test -q --locked -p vellev-node --test gather -- \
+              a_commit_waiting --nocapture 2>&1 | grep -E "VEL87|panicked|assertion|test result" || true
+          done
+      - name: As it is, 100 times
+        run: |
+          failed=0
+          for i in $(seq 100); do
+            if ! cargo test -q --locked -p vellev-node --test gather -- \
+              a_commit_waiting --nocapture > run.log 2>&1; then failed=$((failed + 1)); fi
+            grep -E "VEL87|panicked|assertion" run.log | sed "s/^/run $i: /" || true
+          done
+          echo "VEL87 SUMMARY as-is: $failed of 100 runs failed"
+      - name: As it is, 100 times, beside busy processes
+        run: |
+          for n in $(seq "$(( $(nproc) * 2 ))"); do timeout 30m sh -c 'while :; do :; done' & done
+          failed=0
+          for i in $(seq 100); do
+            if ! timeout 120 cargo test -q --locked -p vellev-node --test gather -- \
+              a_commit_waiting --nocapture > run.log 2>&1; then failed=$((failed + 1)); fi
+            grep -E "VEL87|panicked|assertion" run.log | sed "s/^/run $i: /" || true
+          done
+          echo "VEL87 SUMMARY busy: $failed of 100 runs failed"
+          kill $(jobs -p) || true

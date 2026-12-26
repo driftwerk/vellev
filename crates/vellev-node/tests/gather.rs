@@ -396,7 +396,34 @@ fn nothing_waits_on_a_search_on(workers: usize) {
         }
     });
     begin.recv().unwrap();
-    builds.hold(None);
+    let delay: u64 = std::env::var("VEL87_DELAY_MS").map_or(0, |v| v.parse().unwrap());
+    let released = Instant::now();
+    let queued = Arc::new(std::sync::OnceLock::<Instant>::new());
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watcher = std::thread::spawn({
+        let (searched, queued, watching) = (searched.clone(), queued.clone(), watching.clone());
+        let handle = runtime.handle().clone();
+        move || {
+            use futures::FutureExt as _;
+            let _in = handle.enter();
+            while watching.load(std::sync::atomic::Ordering::SeqCst) {
+                if searched.partition().readable().now_or_never().is_none() {
+                    let _ = queued.set(Instant::now());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+    if delay == 0 {
+        builds.hold(None);
+    } else {
+        let builds = builds.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay));
+            builds.hold(None);
+        });
+    }
     // Requests of the tenant that come once the commit waits: reads, as a
     // fetch of one object is, and writes. More of them than the runtime has
     // threads to hand its work to, were each to wait on a thread.
@@ -407,7 +434,8 @@ fn nothing_waits_on_a_search_on(workers: usize) {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let searched = tenant("searched");
                 let reader = node.reader(&searched, Freshness::Eventual);
-                reader.await.unwrap().read(State::unflushed)
+                let value = reader.await.unwrap().read(State::unflushed);
+                (value, Instant::now())
             })
         })
         .collect();
@@ -423,6 +451,7 @@ fn nothing_waits_on_a_search_on(workers: usize) {
 
     let watch = watched(&other, &fired);
     let unflushed_as_searched = search.join().unwrap();
+    let search_ended = Instant::now();
     firing.abort();
     assert!(
         watch.timer <= FIRES_WITHIN && watch.renewal <= RENEWED_EVERY + FIRES_WITHIN,
@@ -435,10 +464,40 @@ fn nothing_waits_on_a_search_on(workers: usize) {
     );
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(30), async {
+            let mut seen = Vec::new();
             for read in reading {
+                seen.push(read.await.unwrap());
+            }
+            watching.store(false, std::sync::atomic::Ordering::SeqCst);
+            watcher.join().unwrap();
+            let ms = |at: Instant| at.duration_since(released).as_secs_f64() * 1e3;
+            let queued = queued.get().copied();
+            let over: Vec<_> = seen.iter().filter(|(v, _)| *v > WRITES as usize).collect();
+            let after = over
+                .iter()
+                .filter(|(_, at)| queued.is_some_and(|q| q <= *at))
+                .count();
+            eprintln!(
+                "VEL87 workers={workers} delay={delay} commit_seen_waiting_ms={:?} \
+                 search_ended_ms={:.1} reads={} over={} over_after_seen_waiting={after} \
+                 over_before_seen_waiting={}",
+                queued.map(ms),
+                ms(search_ended),
+                seen.len(),
+                over.len(),
+                over.len() - after
+            );
+            for (value, at) in &over {
+                eprintln!(
+                    "VEL87   read value={value} at_ms={:.1} commit_seen_waiting_by_then={}",
+                    ms(*at),
+                    queued.is_some_and(|q| q <= *at)
+                );
+            }
+            for (value, _) in seen {
                 // Behind the commit: the rows it took are out of memory,
                 // and no more are there than were written since.
-                assert!(read.await.unwrap() <= WRITES as usize);
+                assert!(value <= WRITES as usize);
             }
             for write in writing {
                 write.await.unwrap();
