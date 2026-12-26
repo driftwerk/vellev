@@ -2441,7 +2441,9 @@ async fn a_flush_first_that_fails_wakes_the_flush_task_and_loses_nothing() {
     store.failing.store(2, Ordering::SeqCst);
     let opened = next.tenant(&tenant("merging")).await.unwrap();
     until(30, "the merge never ended", || {
-        store.failing.load(Ordering::SeqCst) == 0 && next.flushing().failed == 1
+        store.failing.load(Ordering::SeqCst) == 0
+            && next.flushing().failed == 1
+            && next.merge_builds().under_way() == 0
     })
     .await;
     assert_eq!(opened.read(State::rows), rows, "rows lost");

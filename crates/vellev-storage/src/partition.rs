@@ -1679,6 +1679,9 @@ pub struct Writer {
     /// Whether the merge under way has planned, holding its turn: read only
     /// under `merge_stop`'s lock, and meaning nothing unless it holds a stop.
     merge_planned_mark: AtomicBool,
+    /// Set while the merge under way has found work: see
+    /// [`Self::merge_found`].
+    merge_found: Arc<AtomicBool>,
     /// Its place among all the node's plans, the later the greater: set with
     /// the planned mark, and meaning nothing without it.
     merge_planned_order: AtomicU64,
@@ -1721,6 +1724,7 @@ pub struct Writer {
 /// ends.
 struct MergeStopped {
     under_way: Arc<std::sync::Mutex<Option<Stop>>>,
+    found: Arc<AtomicBool>,
 }
 
 /// What a sweep finds as it takes the merges of a tenant it means to let go.
@@ -1775,6 +1779,8 @@ impl Drop for MergeStopped {
     /// leaves running, as a build whose merge was dropped unstopped, gives
     /// up rather than running on, holding its turn, for nobody.
     fn drop(&mut self) {
+        // After any commit of the merge's published what it left due.
+        self.found.store(false, Ordering::SeqCst);
         if let Some(stop) = lock(&self.under_way).take() {
             stop.stop();
         }
@@ -2157,6 +2163,7 @@ impl Writer {
             stops_past_loading: AtomicU64::new(0),
             merge_past_loading: AtomicBool::new(false),
             merge_planned_mark: AtomicBool::new(false),
+            merge_found: Arc::default(),
             merge_planned_order: AtomicU64::new(0),
             over_cap: std::sync::Mutex::default(),
             passed_over: AtomicU64::new(0),
@@ -4037,6 +4044,13 @@ impl Writer {
         Ok(Some(position))
     }
 
+    /// Whether a merge has found work and not yet ended. It is planned in the
+    /// room there is, and so may be one [`Figures::merge_due`], which takes no
+    /// account of room, does not say.
+    pub fn merge_found(&self) -> bool {
+        self.merge_found.load(Ordering::SeqCst)
+    }
+
     /// Look again at whether a merge is due, for [`Partition::figures`] to
     /// say: deaths since the last change of segments are not told there.
     pub fn look_for_merge(&self) {
@@ -4172,6 +4186,7 @@ impl Writer {
         }
         let _stopped = MergeStopped {
             under_way: self.merge_stop.clone(),
+            found: self.merge_found.clone(),
         };
         let may_merge = async {
             // Stopped while it waited its turn: the stop is looked for once
@@ -4230,6 +4245,7 @@ impl Writer {
                 return unmade.map(|unmade| unmade.err().unwrap_or(MergeOutcome::Nothing));
             }
         };
+        self.merge_found.store(true, Ordering::SeqCst);
         // Its turn among the node's merge builds, with which it plans, with
         // no lock, in one read; gathered, built, uploaded and loaded
         // without the lock, so that flushes go on meanwhile;

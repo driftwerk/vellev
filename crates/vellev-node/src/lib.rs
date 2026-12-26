@@ -1616,12 +1616,15 @@ impl Tenant {
     /// memory, searched exactly, and leave the tenant settled.
     fn settled(&self) -> bool {
         let settling = &self.work.settling;
-        // In this order: rows a flush has taken are gone from the figures
-        // while it is still under way, and it is counted before it is not.
+        // In this order: what a flush or a merge leaves is published, and a
+        // flush counted, before it is no longer under way, so the figures
+        // read after one is seen to have ended are not from before it.
+        if settling.flushing.load(Ordering::SeqCst) != 0 || self.work.writer.merge_found() {
+            return false;
+        }
         let figures = self.figures();
         figures.unflushed < self.work.flush_rows
             && !figures.merge_due
-            && settling.flushing.load(Ordering::SeqCst) == 0
             && settling.maintained.load(Ordering::SeqCst) >= settling.flushed.load(Ordering::SeqCst)
     }
 
@@ -2874,6 +2877,10 @@ struct FlushCounts {
 /// each is a pass over a segment's vectors, and after an upgrade every
 /// clustered segment of every tenant needs one.
 static ROWS_PASSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// How soon a tenant is looked at again after a round that went through and
+/// left a merge due.
+const MERGE_LEFT_DUE_LOOKED: Duration = Duration::from_secs(60);
 
 /// The node's one rows pass at a time, held: no tenant of this process
 /// makes a rows pass, nor counts one, until it is dropped. Waits for a pass
@@ -4959,10 +4966,14 @@ impl Inner {
             // A flush told of in a lapse, its round yet to run. A hold back
             // by the next look would otherwise wait for `every`.
             let mut told = false;
+            // The last round went through and left a merge due, as one with
+            // no room for it does: room may free with nothing to tell of it.
+            let mut left_due = false;
             loop {
                 let wait = match work.upgrade() {
                     Some(work) if !work.held() => lapsed_every,
                     _ if told => Duration::ZERO,
+                    _ if left_due => every.min(MERGE_LEFT_DUE_LOOKED),
                     _ => every,
                 };
                 // Told, or only time to look: either way a round is run.
@@ -4979,7 +4990,10 @@ impl Inner {
                 told = false;
                 let through = work.settling.flushed.load(Ordering::SeqCst);
                 let maintained = work.maintained(coordinator.as_ref(), restore_window, grace);
-                match maintained.await {
+                let maintained = maintained.await;
+                left_due = matches!(maintained, Ok(Some(_)))
+                    && work.writer.partition().figures().merge_due;
+                match maintained {
                     Ok(None) => {}
                     Ok(Some(deleted)) => {
                         work.settling

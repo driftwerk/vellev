@@ -166,13 +166,17 @@ impl Published {
     }
 
     /// Change the state as `f` does, under its lock, and publish all it
-    /// then comes to, under the same lock, so that what is published
+    /// then comes to before any other change, so that what is published
     /// follows the changes in their order: for any change of its segments
     /// (a flush, a merge, curves, a restore, a state loaded in its place).
+    /// Published with the lock held only for reading, as looking for a merge
+    /// due walks the segments and is not to hold up searches.
     pub(crate) fn changing<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.locked_to_change();
         let changed = f(&mut state);
         self.layers.fetch_add(1, Ordering::Relaxed);
+        // No change comes between: the lock is never let go.
+        let state = RwLockWriteGuard::downgrade(state);
         self.publish(&state);
         changed
     }
