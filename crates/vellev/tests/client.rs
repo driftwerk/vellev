@@ -1517,11 +1517,28 @@ async fn a_refusal_of_a_holder_that_is_not_stopping_is_passed_back_at_once() {
 }
 
 #[tokio::test]
+async fn a_restore_does_not_wait_for_a_stopping_holder() {
+    let refusing = Refusing::with("unavailable", IS_STOPPING, NEVER, WAITING_ROOM).await;
+    let (http, url) = (&refusing.peer.http, &refusing.peer.url);
+    let path = "/v1/tenants/acme/restore";
+    let to = json!({ "position": 1 });
+    let answer = answered(http, Method::POST, url, path, Some(to)).await;
+    refusing.passed_back(&answer, "unavailable");
+    assert_eq!(refusing.asked(), 1);
+}
+
+#[tokio::test]
 async fn a_write_that_may_have_been_done_is_not_sent_again() {
     // All but the code is as a node that stops refuses.
     let refusing = Refusing::with("uncertain", IS_STOPPING, NEVER, WAITING_ROOM).await;
     refusing.passed_back(&refusing.write().await, "uncertain");
     assert_eq!(refusing.asked(), 1);
+}
+
+/// A caller that waits for longer than a node does for another.
+fn patient() -> reqwest::Client {
+    let within = Duration::from_secs(60);
+    reqwest::Client::builder().timeout(within).build().unwrap()
 }
 
 /// What a holder does with a write it has taken, in place of answering it.
@@ -1576,8 +1593,9 @@ async fn is_sent_once(fails: Fails) {
     holder.with_notes(supplied()).await;
     let peer = waiting_out(&cluster, NEVER, WAITING_ROOM).await;
 
+    let http = patient();
     let path = object(1);
-    let write = answered(&peer.http, Method::PUT, &peer.url, &path, Some(stored()));
+    let write = answered(&http, Method::PUT, &peer.url, &path, Some(stored()));
     let (status, _, body) = tokio::time::timeout(Duration::from_secs(60), write)
         .await
         .expect("the write is answered");
@@ -1644,7 +1662,8 @@ async fn a_write_a_stopping_holder_refused_is_sent_to_the_next_and_applied_once(
 
     const CHANGES: &str = "/v1/tenants/acme/changes";
     let add_one = json!({ "changes": increment() });
-    let write = answered(&peer.http, Method::POST, &peer.url, CHANGES, Some(add_one));
+    let http = patient();
+    let write = answered(&http, Method::POST, &peer.url, CHANGES, Some(add_one));
     let hand_over = async {
         while asked.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;

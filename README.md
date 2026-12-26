@@ -637,11 +637,12 @@ and skips every other wait; the node still lets go of its tenants. A node
 answers `/health/live` as soon as it is up and `/health/ready` once it has reached Postgres; until then
 the API answers 503.
 
-A write another node sent on to the stopping one, for a tenant it still
-holds, is not refused at once: the node that sent it on waits up to 10
-seconds for the tenant to be let go, then sends the write to whoever holds it
-or takes the tenant up itself. `vellev_hand_over_waits_total` counts these
-waits by how they ended.
+When the stopping node refuses a write another node sent on to it, for a
+tenant it still holds, the node that sent it on waits up to 10 seconds for
+the tenant to be let go, then sends the write to whoever holds it or takes
+the tenant up itself. The refusal is passed back at once if that node is
+stopping too, if 1,024 writes or 64 MiB of them wait there already, or if it
+is a restore.
 
 ```sh
 call() { curl -sS -H 'authorization: Bearer dev-key' -H 'content-type: application/json' "$@"; }
@@ -1703,6 +1704,10 @@ port never serves metrics. Unset, no metrics are served.
   again two seconds before it is due, answered from what is remembered
   meanwhile; nothing is answered from memory longer than ten seconds
   after the lookup that gave it.
+- `vellev_hand_over_waits_total{outcome}`: waits of a write for a node that
+  was stopping to let its tenant go: `let_go`, or given up as the time was
+  up (`timed_out`), too much waited already (`no_room`) or this node was
+  stopping too (`stopping`).
 - `vellev_tenant_opens_total{kind}`: tenants opened as their `writer` or as
   a `copy` to read from.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a

@@ -11,9 +11,10 @@
 //! Only a holder that says it is stopping is waited for. How long a wait
 //! may be leaves time for what follows it: a client gives a try 30 seconds
 //! by default. A wait ends within [`WITHIN`], 10, of the request's coming.
-//! Finding who has the tenant then, or taking it up, ends by 15, and what
+//! Finding who has the tenant then, or opening it here, ends by 15, and what
 //! is sent on is given up at 25, as any write sent on is: so it has
-//! [`SENT_ON_WITH`], 10, at the least. A client's four tries, a second
+//! [`SENT_ON_WITH`], 10, at the least. A write made here after a wait is
+//! bounded no more than one that did not wait. A client's four tries, a second
 //! apart, so last about 43 seconds.
 
 use std::collections::HashMap;
@@ -41,6 +42,9 @@ const WITHIN: Duration = Duration::from_secs(10);
 pub(crate) const SENT_ON_WITH: Duration = Duration::from_secs(10);
 /// How often the holder of a tenant is looked up, however many wait for it.
 const LOOKED_UP_EVERY: Duration = Duration::from_millis(250);
+/// How many look-ups are made at once, whatever the tenants: so that they
+/// leave the database's connections to the leases and commits.
+const LOOKED_UP_AT_ONCE: usize = 2;
 /// The most bytes of requests' bodies that wait at once.
 const ROOM: usize = 64 * 1024 * 1024;
 /// The least a request that waits is counted as, whatever its body: so that
@@ -69,6 +73,7 @@ const OUTCOMES: [&str; 4] = ["let_go", "timed_out", "no_room", "stopping"];
 pub(crate) struct HandOvers {
     within: Duration,
     room: Semaphore,
+    looking: Semaphore,
     looks: Mutex<HashMap<TenantId, Weak<Look>>>,
     stopping: watch::Sender<bool>,
     ended: [AtomicU64; OUTCOMES.len()],
@@ -87,6 +92,7 @@ impl HandOvers {
         Self {
             within,
             room: Semaphore::new(room / UNIT),
+            looking: Semaphore::new(LOOKED_UP_AT_ONCE),
             looks: Mutex::default(),
             stopping: watch::Sender::new(false),
             ended: Default::default(),
@@ -140,7 +146,7 @@ impl HandOvers {
         let let_go = async {
             loop {
                 tokio::time::sleep(LOOKED_UP_EVERY).await;
-                if look.let_go(node, tenant, holder).await {
+                if look.let_go(node, tenant, holder, &self.looking).await {
                     return;
                 }
             }
@@ -175,11 +181,18 @@ struct Look {
 impl Look {
     /// Whether `holder` holds `tenant` no longer, looked up unless it was
     /// just now. One that cannot be looked up is taken to hold it still.
-    async fn let_go(&self, node: &Node, tenant: &TenantId, holder: &NodeId) -> bool {
+    async fn let_go(
+        &self,
+        node: &Node,
+        tenant: &TenantId,
+        holder: &NodeId,
+        looking: &Semaphore,
+    ) -> bool {
         let mut last = self.last.lock().await;
         let found = match last.as_ref() {
             Some((at, found)) if at.elapsed() < LOOKED_UP_EVERY => found.clone(),
             _ => {
+                let _turn = looking.acquire().await;
                 let found = node.holder(tenant).await.unwrap_or_else(|error| {
                     tracing::debug!(%tenant, %error, "the holder of a tenant was not looked up");
                     Some(holder.clone())

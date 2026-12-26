@@ -1042,7 +1042,7 @@ async fn forwarded(
                 let request = Request::from_parts(parts, Body::from(body));
                 return Ok(next.run(request).await);
             }
-            Ok(Err(error)) => return Err(error),
+            Ok(Err(error)) => return Err(error.after(HANDING_OVER_RETRY)),
             // Too late to be sent on with time to be done.
             Err(_) => return Ok(answer.into_response()),
         };
