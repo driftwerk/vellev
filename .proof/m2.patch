@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-node/src/lib.rs b/crates/vellev-node/src/lib.rs
+index 389ccc33..25a6ea97 100644
+--- a/crates/vellev-node/src/lib.rs
++++ b/crates/vellev-node/src/lib.rs
+@@ -1635,7 +1635,7 @@ impl Tenant {
+         // this very write.
+         if alone && self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
+             // What the tenant holds, this write and those under way left out.
+-            let held = self.work.writer.partition().figures().resident;
++            let held = self.work.writer.partition().figures().resident + 4096;
+             if !answered() {
+                 self.unflushed.never_fits(&self.work, held, capacity);
+             }
