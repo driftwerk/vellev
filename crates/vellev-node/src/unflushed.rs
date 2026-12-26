@@ -18,8 +18,9 @@
 //! under a [`SHARE`] of the bound and the stuck hold under half of it
 //! between them. A tenant that is not stuck is refused only while something
 //! can be freed: at the line for writes, while what can be freed is worth a
-//! flush (see [`WORTH`]), and at the bound while there is any. At the hard line every write that adds rows is refused. All that is held is
-//! counted, stuck or not.
+//! flush (see [`WORTH`]), and at the bound while there is any. At the hard
+//! line every write that adds rows is refused. All that is held is counted,
+//! stuck or not.
 //!
 //! One write that would by itself hold more than the bound is refused for
 //! good, [`NodeError::TooLarge`], before it is weighed against what others

@@ -5275,8 +5275,11 @@ impl Inner {
                     }
                     continue;
                 }
-                // Asked for before this flush, which therefore answers it:
-                // one asked for while it is under way stays asked for.
+                // Asked for before this flush, which therefore answers it.
+                // One asked for while it is under way stays asked for only if
+                // this flush was not itself asked for: if it was, the mark
+                // goes as it ends, and the write refused meanwhile asks again
+                // as it is retried.
                 let early = work.pressed.load(Ordering::SeqCst);
                 // One that failed is tried again on its own, if no write
                 // asks, but never sooner than its backoff lets it. One still
