@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-storage/src/state.rs b/crates/vellev-storage/src/state.rs
+index 368e73fa..3afebd83 100644
+--- a/crates/vellev-storage/src/state.rs
++++ b/crates/vellev-storage/src/state.rs
+@@ -2726,7 +2726,7 @@ impl State {
+                 Op::Delete { collection, id } => (*collection, *id, None),
+                 _ => continue,
+             };
+-            if !seen.insert((collection, id)) || object.is_none() {
++            if { seen.insert((collection, id)); object.is_none() } {
+                 continue;
+             }
+             let live = self.row(collection, id)?;

@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-node/src/lib.rs b/crates/vellev-node/src/lib.rs
+index 389ccc33..ca497d8a 100644
+--- a/crates/vellev-node/src/lib.rs
++++ b/crates/vellev-node/src/lib.rs
+@@ -1653,7 +1653,7 @@ impl Tenant {
+         // refused are not to run rounds back to back.
+         {
+             let mut woken = self.work.woken.lock().expect("woken lock");
+-            if woken.is_none_or(|at| at.elapsed() >= WOKEN_EVERY) {
++            if true {
+                 *woken = Some(Instant::now());
+                 self.work.wakes.fetch_add(1, Ordering::Relaxed);
+                 self.work.round_due.notify_one();

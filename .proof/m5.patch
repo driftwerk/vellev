@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-node/src/unflushed.rs b/crates/vellev-node/src/unflushed.rs
+index 773c5809..f8b217b1 100644
+--- a/crates/vellev-node/src/unflushed.rs
++++ b/crates/vellev-node/src/unflushed.rs
+@@ -447,7 +447,7 @@ impl Unflushed {
+     pub(crate) fn relieve(&self) {
+         let mut held = self.held.lock().expect("unflushed lock");
+         // Before any pressed for to make room: a write waits on each.
+-        self.ask_waiting(&mut held);
++        
+         if self.limit.is_none() && self.line.is_none() {
+             return;
+         }

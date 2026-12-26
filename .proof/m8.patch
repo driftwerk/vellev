@@ -1,0 +1,22 @@
+diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
+index ea464cda..aedb861a 100644
+--- a/crates/vellev-storage/src/partition.rs
++++ b/crates/vellev-storage/src/partition.rs
+@@ -480,7 +480,7 @@ impl Lean {
+     /// where the replay begins and is no part of it, however large.
+     fn passes_over(&self, key: &str, size: Option<u64>) -> bool {
+         let over = self.stops
+-            && !crate::blobs::named_as_checkpoint(key)
++            && true
+             && size.is_some_and(|size| size > self.limit as u64);
+         if over {
+             self.passed_over.store(true, Ordering::Relaxed);
+@@ -489,7 +489,7 @@ impl Lean {
+     }
+ 
+     fn read(&self, key: &str, bytes: usize) {
+-        if !crate::blobs::named_as_checkpoint(key) {
++        if true {
+             self.spent.fetch_add(bytes, Ordering::Relaxed);
+         }
+         let mut sizes = self.sizes.lock().expect("sizes lock");
