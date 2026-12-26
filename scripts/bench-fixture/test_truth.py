@@ -172,6 +172,31 @@ class Files(unittest.TestCase):
                 self.assertEqual(json.load(f)["owner_case"], "query_article_owner")
 
 
+class Dimensions(unittest.TestCase):
+    def test_a_fixture_with_no_manifest_has_the_published_dimensions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(truth.dimensions_of(tmp), 768)
+
+    def test_a_manifest_says_them_and_one_that_does_not_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            manifest.write_text('{"dimensions": 1024, "model": "m"}')
+            self.assertEqual(truth.dimensions_of(tmp), 1024)
+            for wrong in ('{"dimensions": 0}', '{"dimensions": "1024"}', "{}", "not json"):
+                manifest.write_text(wrong)
+                with self.assertRaises((ValueError, KeyError), msg=wrong):
+                    truth.dimensions_of(tmp)
+
+    def test_the_truth_is_computed_at_the_dimensions_the_manifest_says(self):
+        import synthetic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            synthetic.main(tmp, rows=40, queries=3, dimensions=1024)
+            self.assertEqual((tmp / "vectors" / "passages" / "00000.f32").stat().st_size, 40 * 4096)
+            self.assertEqual(len(read(tmp / "truth" / "truth.jsonl")), 3 * len(truth.CASES))
+
+
 class ReadRowsTest(unittest.TestCase):
     def shards(self, tmp, sizes, seed=1):
         rng = np.random.default_rng(seed)

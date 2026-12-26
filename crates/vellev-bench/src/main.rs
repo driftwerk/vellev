@@ -221,7 +221,7 @@ async fn measured(
     warmup: &[Query],
 ) -> Result<(Phases, Vec<Measured>, run::Floor, Value)> {
     let dirs = sampler.dirs.as_slice();
-    engine.create().await?;
+    engine.create(fixture.dimensions()).await?;
     sampler.phase("load");
     // A run that cannot report its disk fails at once, not after hours: the
     // directories must be there and measurable within 45 s of the load
@@ -980,7 +980,7 @@ async fn gate_only(
 async fn main() -> Result<()> {
     let args = Args::parse();
     std::fs::create_dir_all(&args.out)?;
-    let fixture = Fixture::at(&args.fixture);
+    let fixture = Fixture::at(&args.fixture)?;
     let truth = Truth::read(&args.truth).wrap_err("the truth")?;
     let cases = args
         .cases
@@ -1014,7 +1014,8 @@ async fn main() -> Result<()> {
         cpus: args.cpus,
         memory_mb: args.memory_mb,
     };
-    let environment = environment();
+    let mut environment = environment();
+    environment["dimensions"] = json!(fixture.dimensions());
     ensure!(
         !args.f5 || (!args.gate_only && args.only.as_deref().is_none_or(|only| only == "vellev")),
         "--f5 is a recheck of vellev's, in an ordinary run: not with --gate-only, and not with --only weaviate"

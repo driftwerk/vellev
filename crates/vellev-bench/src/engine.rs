@@ -54,8 +54,8 @@ pub const EFS: [u32; 9] = [16, 32, 48, 64, 96, 128, 192, 256, 512];
 pub trait Engine: Send + Sync {
     fn name(&self) -> &'static str;
     /// Make the collection the passages go into, and the empty one the
-    /// fixed cost of a query is measured on.
-    async fn create(&self) -> Result<()>;
+    /// fixed cost of a query is measured on, for vectors of `dimensions`.
+    async fn create(&self, dimensions: usize) -> Result<()>;
     async fn load(&self, rows: &[Row]) -> Result<()>;
     /// Whether the engine says the writes are all in place: nothing queued
     /// to index, flush or merge.
@@ -275,7 +275,7 @@ impl Vellev {
         json!({ "and": all })
     }
 
-    async fn create_named(&self, name: &str) -> Result<()> {
+    async fn create_named(&self, name: &str, dimensions: usize) -> Result<()> {
         let schema = json!({
             "name": name,
             "properties": [
@@ -284,7 +284,7 @@ impl Vellev {
                 {"name": "owner", "data_type": "int"},
                 {"name": "deleted", "data_type": "bool"},
             ],
-            "embedding": {"provider": "none", "model": "client", "dimensions": DIMENSIONS},
+            "embedding": {"provider": "none", "model": "client", "dimensions": dimensions},
             "distance": "cosine",
         });
         let path = format!("/v1/tenants/{}/collections/{name}", self.tenant);
@@ -501,11 +501,11 @@ impl Engine for Vellev {
         "vellev"
     }
 
-    async fn create(&self) -> Result<()> {
+    async fn create(&self, dimensions: usize) -> Result<()> {
         let tenant = format!("/v1/tenants/{}", self.tenant);
         self.call(reqwest::Method::PUT, &tenant, None).await?;
         for name in [COLLECTION, FLOOR] {
-            self.create_named(name).await?;
+            self.create_named(name, dimensions).await?;
         }
         Ok(())
     }
@@ -797,7 +797,8 @@ impl Engine for Weaviate {
         "weaviate"
     }
 
-    async fn create(&self) -> Result<()> {
+    /// Weaviate takes a class's dimensions from its first vector.
+    async fn create(&self, _dimensions: usize) -> Result<()> {
         for name in [COLLECTION, FLOOR] {
             self.create_named(name).await?;
         }

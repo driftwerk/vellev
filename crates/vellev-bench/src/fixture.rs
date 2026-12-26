@@ -4,7 +4,8 @@
 //! DIR/text/passages.jsonl      {id, text, title, url, bucket, owner, deleted}
 //! DIR/text/queries.jsonl       {id, text, source, title}, measured
 //! DIR/text/warmup.jsonl        the same, never measured
-//! DIR/vectors/passages/NNNNN.f32   768 little-endian f32s a row, rows in id order
+//! DIR/vectors/manifest.json    {dimensions}; none: 768, the published fixture's
+//! DIR/vectors/passages/NNNNN.f32   little-endian f32s, rows in id order
 //! DIR/vectors/queries/00000.f32
 //! DIR/vectors/warmup/00000.f32
 //! DIR/truth/truth.jsonl        {query, case, ids, scores}, the whole corpus
@@ -21,7 +22,25 @@ use std::path::{Path, PathBuf};
 use eyre::{bail, ensure, eyre, Result, WrapErr};
 use serde::Deserialize;
 
+/// The dimensions of bge-base: those of the published fixtures' vectors, and
+/// of what the node embeds itself.
 pub const DIMENSIONS: usize = 768;
+
+/// The f32s a row of `dir`'s vectors has, as its manifest says.
+fn dimensions_of(dir: &Path) -> Result<usize> {
+    #[derive(Deserialize)]
+    struct Manifest {
+        dimensions: std::num::NonZeroUsize,
+    }
+    let path = dir.join("vectors/manifest.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Manifest>(&bytes)
+            .map(|manifest| manifest.dimensions.get())
+            .wrap_err_with(|| path.display().to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DIMENSIONS),
+        Err(error) => Err(error).wrap_err_with(|| path.display().to_string()),
+    }
+}
 
 /// The filter cases (§3c), each with `deleted = false` as well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
@@ -171,6 +190,7 @@ impl Truth {
 
 pub struct Fixture {
     dir: PathBuf,
+    dimensions: usize,
 }
 
 fn lines(path: &Path) -> Result<impl Iterator<Item = std::io::Result<String>>> {
@@ -189,16 +209,14 @@ fn shards(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(shards)
 }
 
-fn vectors_of(bytes: &[u8]) -> Result<Vec<Vec<f32>>> {
+fn vectors_of(bytes: &[u8], dimensions: usize) -> Result<Vec<Vec<f32>>> {
     ensure!(
-        bytes.len().is_multiple_of(DIMENSIONS * 4),
-        "{} bytes is no whole number of rows",
+        bytes.len().is_multiple_of(dimensions * 4),
+        "{} bytes is no whole number of rows of {dimensions} dimensions",
         bytes.len()
     );
     Ok(bytes
-        .as_chunks::<{ DIMENSIONS * 4 }>()
-        .0
-        .iter()
+        .chunks_exact(dimensions * 4)
         .map(|row| {
             row.as_chunks::<4>()
                 .0
@@ -210,10 +228,15 @@ fn vectors_of(bytes: &[u8]) -> Result<Vec<Vec<f32>>> {
 }
 
 impl Fixture {
-    pub fn at(dir: &Path) -> Fixture {
-        Fixture {
+    pub fn at(dir: &Path) -> Result<Fixture> {
+        Ok(Fixture {
             dir: dir.to_path_buf(),
-        }
+            dimensions: dimensions_of(dir)?,
+        })
+    }
+
+    pub fn dimensions(&self) -> usize {
+        self.dimensions
     }
 
     /// The owner of each article, by title, as its passages give it.
@@ -231,7 +254,7 @@ impl Fixture {
         let owners = self.owners()?;
         let vectors: Vec<Vec<f32>> = shards(&self.dir.join("vectors").join(set))?
             .iter()
-            .map(|shard| vectors_of(&std::fs::read(shard)?))
+            .map(|shard| vectors_of(&std::fs::read(shard)?, self.dimensions))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .flatten()
@@ -261,6 +284,7 @@ impl Fixture {
             text: Box::new(lines(&self.dir.join("text/passages.jsonl"))?),
             shards: shards(&self.dir.join("vectors/passages"))?.into_iter(),
             vectors: Vec::new().into_iter(),
+            dimensions: self.dimensions,
             left: rows,
             batch,
             next: 0,
@@ -273,6 +297,7 @@ pub struct Passages {
     text: Box<dyn Iterator<Item = std::io::Result<String>> + Send>,
     shards: std::vec::IntoIter<PathBuf>,
     vectors: std::vec::IntoIter<Vec<f32>>,
+    dimensions: usize,
     left: u64,
     batch: usize,
     next: u64,
@@ -288,7 +313,7 @@ impl Passages {
                 bail!("the vectors end before passage {}", self.next);
             };
             let bytes = std::fs::read(&shard).wrap_err_with(|| shard.display().to_string())?;
-            self.vectors = vectors_of(&bytes)?.into_iter();
+            self.vectors = vectors_of(&bytes, self.dimensions)?.into_iter();
         }
     }
 
@@ -348,6 +373,56 @@ mod tests {
         assert_eq!(uuids, sorted);
         for id in ids {
             assert_eq!(id_of(&uuid_of(id).to_string()).unwrap(), id);
+        }
+    }
+
+    /// A fixture's directory holding `manifest`, if any, and one query of
+    /// `dimensions` f32s.
+    fn written(manifest: Option<&str>, dimensions: usize) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fixture-{}", uuid::Uuid::new_v4()));
+        for part in ["text", "vectors/queries"] {
+            std::fs::create_dir_all(dir.join(part)).unwrap();
+        }
+        if let Some(manifest) = manifest {
+            std::fs::write(dir.join("vectors/manifest.json"), manifest).unwrap();
+        }
+        std::fs::write(
+            dir.join("text/passages.jsonl"),
+            r#"{"id":0,"text":"t","title":"a","bucket":0,"owner":3,"deleted":false}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("text/queries.jsonl"),
+            r#"{"id":0,"text":"q","title":"a"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("vectors/queries/00000.f32"),
+            1.0f32.to_le_bytes().repeat(dimensions),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn vectors_are_read_at_the_dimensions_the_manifest_says_or_the_published_ones() {
+        for (manifest, dimensions) in [(Some(r#"{"dimensions":1024}"#), 1024), (None, DIMENSIONS)] {
+            let dir = written(manifest, dimensions);
+            let fixture = Fixture::at(&dir).unwrap();
+            assert_eq!(fixture.dimensions(), dimensions);
+            let queries = fixture.queries("queries").unwrap();
+            assert_eq!(queries.len(), 1);
+            assert_eq!(queries[0].vector, vec![1.0; dimensions]);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_manifest_that_says_no_dimensions_is_an_error() {
+        for wrong in [r#"{"dimensions":0}"#, "{}", "not json"] {
+            let dir = written(Some(wrong), 1);
+            assert!(Fixture::at(&dir).is_err(), "{wrong}");
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 

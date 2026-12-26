@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
-DIMENSIONS = 768
+import truth
 
 
 def sha256(path):
@@ -53,8 +53,9 @@ def main(src, dst, copies, noise, seed, rows=None):
     if not noise > 0:
         raise ValueError("noise must be above 0")
     src, dst = Path(src), Path(dst)
+    dimensions = truth.dimensions_of(src / "vectors")
     shards = sorted((src / "vectors" / "passages").glob("*.f32"))
-    have = sum(os.path.getsize(s) // (4 * DIMENSIONS) for s in shards)
+    have = sum(os.path.getsize(s) // (4 * dimensions) for s in shards)
     if rows is None:
         rows = have
     if not 1 <= rows <= have:
@@ -90,17 +91,21 @@ def main(src, dst, copies, noise, seed, rows=None):
     for shard in shards:
         if left <= 0:
             break
-        take = min(left, os.path.getsize(shard) // (4 * DIMENSIONS))
+        take = min(left, os.path.getsize(shard) // (4 * dimensions))
         used.append((shard, take))
         left -= take
     for k in range(copies):
         for s, (shard, take) in enumerate(used):
-            v = np.fromfile(shard, dtype="<f4", count=take * DIMENSIONS).reshape(-1, DIMENSIONS)
+            v = np.fromfile(shard, dtype="<f4", count=take * dimensions).reshape(-1, dimensions)
             if k:
                 v = noised(v, noise, np.random.default_rng([seed, k, s]))
             path = dst / "vectors" / "passages" / f"{k * len(used) + s:05}.f32"
             v.tofile(path)
             written.append(path)
+
+    manifest = dst / "vectors" / "manifest.json"
+    manifest.write_text(json.dumps({"dimensions": dimensions}) + "\n")
+    written.append(manifest)
 
     for name in ("queries", "warmup"):
         link = dst / "text" / f"{name}.jsonl"

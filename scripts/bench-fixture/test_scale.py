@@ -15,8 +15,9 @@ from pathlib import Path
 import numpy as np
 
 import scale
+import truth
 
-D = scale.DIMENSIONS
+D = truth.DIMENSIONS
 ROWS = 30
 
 
