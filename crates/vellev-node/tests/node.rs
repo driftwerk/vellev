@@ -3077,6 +3077,12 @@ struct Unrenewing {
     most_lease_releases_in_flight: AtomicUsize,
     /// Whether commits fail as a backend would, none of them landing.
     commits_failing: AtomicBool,
+    /// Whether the next look at what is committed waits for a permit from
+    /// [`Self::committed_gate`], and then finds nothing.
+    committed_vanishes: AtomicBool,
+    /// How many looks have come to wait so.
+    committed_waiting: AtomicUsize,
+    committed_gate: tokio::sync::Semaphore,
     /// What happens once, just after a claim on a backup is next taken.
     backup_claimed: Hook,
     /// How many claims on backups were asked for.
@@ -3163,6 +3169,9 @@ impl Unrenewing {
             lease_releases_in_flight: AtomicUsize::new(0),
             most_lease_releases_in_flight: AtomicUsize::new(0),
             commits_failing: AtomicBool::new(false),
+            committed_vanishes: AtomicBool::new(false),
+            committed_waiting: AtomicUsize::new(0),
+            committed_gate: tokio::sync::Semaphore::new(0),
             backup_claimed: Hook::default(),
             claims: AtomicUsize::new(0),
             acquires_wait: AtomicBool::new(false),
@@ -3321,6 +3330,12 @@ impl Coordinator for Unrenewing {
         self.inner.holder(key).await
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
+        if self.committed_vanishes.swap(false, Ordering::SeqCst) {
+            self.committed_waiting.fetch_add(1, Ordering::SeqCst);
+            let permit = self.committed_gate.acquire().await;
+            permit.expect("committed gate").forget();
+            return Ok(None);
+        }
         self.inner.committed(key).await
     }
     async fn cleaned(
@@ -13667,4 +13682,59 @@ async fn a_real_backup_taken_while_the_head_is_a_log_does_not_stop_the_plan() {
     assert_eq!(report.stopped["backup_needs"], 0, "{report:?}");
     assert_eq!(report.stopped.values().sum::<u64>(), 0, "{report:?}");
     assert!(report.candidate_links >= 2, "{report:?}");
+}
+
+/// DW-1214. A copy's poller whose look finds it should let the copy go, after
+/// a writer has taken the copy out, goes on: the writer may give up and put
+/// it back, and it must then still be followed.
+#[tokio::test]
+async fn a_copy_put_back_is_followed_though_its_poller_meant_to_let_it_go() {
+    let cluster = Cluster::new();
+    let acme = tenant("acme");
+    let first = cluster.node();
+    first.create_tenant(&acme).await.unwrap();
+    let written = first.tenant(&acme).await.unwrap();
+    written
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    drop(written);
+    first.shutdown().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let settings = Settings {
+        warm: None,
+        copy_waited_for_from: Some(0),
+        copy_let_go_within: Duration::from_secs(1),
+        reads_held_off_for: Duration::from_millis(100),
+        follow_every: Duration::from_millis(20),
+        follow_idle: Duration::from_secs(2),
+        ..cluster.settings()
+    };
+    let node = Node::new(
+        coordinator.clone(),
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        settings,
+    );
+    let held = node.reader(&acme, Freshness::Eventual).await.unwrap();
+    coordinator.committed_vanishes.store(true, Ordering::SeqCst);
+    until("the poller's look", || {
+        coordinator.committed_waiting.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let opening = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.map(|_| ()) }
+    });
+    until("the copy taken out", || node.copies() == 0).await;
+    coordinator.committed_gate.add_permits(1);
+    let refused = opening.await.unwrap();
+    assert!(
+        matches!(refused, Err(NodeError::CopyHeld { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.copies(), 1, "the copy was not put back");
+    drop(held);
+    // Only its poller lets an idle copy go.
+    until("the idle copy let go", || node.copies() == 0).await;
 }

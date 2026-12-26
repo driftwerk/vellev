@@ -1127,15 +1127,18 @@ impl Inner {
                     }
                     return;
                 }
+                // Each way of letting the copy go leaves the next look to
+                // end this: a writer may have taken the copy out meanwhile,
+                // so that nothing was let go, and put it back.
                 if copy.idle() > idle {
                     inner.forget_follower(&tenant, &copy);
-                    return;
+                    continue;
                 }
                 let committed = match inner.coordinator.committed(&key(&tenant)).await {
                     Ok(Some(committed)) => committed,
                     Ok(None) | Err(CoordinatorError::UnknownPartition(_)) => {
                         inner.forget_follower(&tenant, &copy);
-                        return;
+                        continue;
                     }
                     Err(error) => {
                         tracing::warn!(%tenant, %error, "reading the committed state failed");
@@ -1144,10 +1147,8 @@ impl Inner {
                 };
                 match copy.follower.catch_up(&committed).await {
                     Ok(_) => {}
-                    Err(error) if outgrown(&error) => {
-                        inner.forget_follower(&tenant, &copy);
-                        return;
-                    }
+                    // The last thing this turn does, so the next look follows.
+                    Err(error) if outgrown(&error) => inner.forget_follower(&tenant, &copy),
                     Err(error) => {
                         tracing::warn!(%tenant, %error, "following the tenant failed")
                     }
