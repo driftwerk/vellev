@@ -830,7 +830,10 @@ async fn a_strong_read_past_the_committed_position_asks_the_coordinator_once() {
 
     let (coordinator, _pool) = database.coordinator().await;
     let counting = Arc::new(Counting::over(coordinator));
-    let a = node_over(counting.clone(), store.clone(), |_| {});
+    // No copy's poller reads the committed state while the read is counted.
+    let a = node_over(counting.clone(), store.clone(), |settings| {
+        settings.follow_every = Duration::from_secs(60 * 60);
+    });
     let open = a.tenant(&id("acme")).await.unwrap();
     open.write(vec![note(2)]).await.unwrap();
     open.write(vec![note(5)]).await.unwrap();
@@ -855,9 +858,13 @@ async fn a_strong_read_past_the_committed_position_asks_the_coordinator_once() {
         counting.holder_calls(),
         counting.held_calls(),
     );
+    // The writer is refused, and the read goes on to a copy: that path makes
+    // two reads of its own, of the committed state, one to open the copy
+    // (`Inner::following`) and one to catch it up (`Inner::caught_up`).
+    // The writer's own read is the one committed_held, and no holder call.
     assert_eq!(
         (after.0 - before.0, after.1 - before.1, after.2 - before.2),
-        (0, 0, 1),
+        (2, 0, 1),
         "(committed, holder, committed_held) calls made by the read"
     );
 }
