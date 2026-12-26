@@ -4735,8 +4735,9 @@ impl Inner {
     /// lists, after an earlier try failed, it takes a writer the node has
     /// opened meanwhile rather than take the lease from it. It waits on no
     /// other opening, and lists nothing until it has succeeded, so that a
-    /// caller arriving after a failed open never waits behind an earlier
-    /// try. Callers already sharing one entry take turns.
+    /// caller arriving once a failed entry is removed never waits behind a
+    /// try on it. Callers sharing one entry take turns, and one may still
+    /// join them until a caller that saw a try fail has removed it.
     async fn trying(&self, tenant: &TenantId, opening: &Opening) -> Result<Arc<Tenant>> {
         {
             let open = self.opened();
@@ -4852,7 +4853,7 @@ impl Inner {
             let ours = !opening.given_up.swap(true, Ordering::Relaxed);
             (refused, ours && !writer.work.hold.lease_was_lost())
         };
-        // Nothing else knows of this writer, so its lease is given up here.
+        // The node does not list this writer, so its lease is given up here.
         if give_up {
             self.release(&lease, true).await;
         }
