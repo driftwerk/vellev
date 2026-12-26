@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       documents:
-        description: Documents to embed with each (every 100th of the fixture's 118,609)
+        description: Documents to embed with each (every 100th of the fixture's 118,609; at least 1036, which the long texts are made of)
         type: number
         default: 1186
       queries:
@@ -37,7 +37,7 @@ env:
   CARGO_INCREMENTAL: 0
   FIXTURE: fixture-recall-squad2-bge-base-v1
   # The server the benchmark's models are served by, pinned.
-  TEI_IMAGE: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+  TEI_IMAGE: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8@sha256:8de25e75ce39617f17f2f6c77d60a4f75b65e779ed5005420eb1400072a15c1c
 
 jobs:
   compare:
@@ -82,5 +82,7 @@ jobs:
             "$RUNNER_TEMP/models"
       - if: always()
         run: cat "$RUNNER_TEMP/embedders.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - if: failure()
+        run: docker logs tei || true
       - if: always()
         run: docker rm -f tei || true

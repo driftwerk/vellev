@@ -396,7 +396,9 @@ whole (write beside it and rename), so that none is read half-written.
   vectors are unchanged. One can differ where much of the text before
   the cut is what a tokenizer makes one token of or none: words longer
   than a hundred characters (long hex, base64, URLs without a break),
-  white space, control characters and characters of no width.
+  white space, control characters and characters of no width. A
+  text-embeddings-inference server is given the whole text, so of such a
+  text it reads further than a local model does.
 - **Bedrock calls are the node's**, ten in all, shared among the regions
   it calls and every size of Titan in a region, each region with a call
   kept for searches: writes have 8, 4, 2, 1 or 1 calls at once in each

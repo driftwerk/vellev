@@ -18,7 +18,7 @@ use crate::{Activity, EmbedError, Provider, Purpose, Result};
 /// also how long a query can be kept waiting by documents, and it bounds
 /// the memory a run takes.
 const RUN: usize = 32;
-/// The most characters of a text a model is given. No model here reads
+/// The most characters of a text a local model is given. No model here reads
 /// more than 512 tokens of a text, and a word of text is seldom less
 /// than a token: so for most texts what comes after these is read by
 /// none. Not for all. What a tokenizer makes one token of, or none,
