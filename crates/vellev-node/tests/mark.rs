@@ -563,7 +563,7 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
     let under = format!("_database-mark/{cluster}/");
     let marked_to = || async { coordinator.mark().await.unwrap().unwrap().0 };
     // Not before marks are being pruned, and well past what is allowed for
-    // below, so that no listing passes by naming nothing.
+    // below, so that the floor under each listing's greatest means something.
     while marked_to().await < 20 && !first.is_finished() {
         tokio::task::yield_now().await;
     }
