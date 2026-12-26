@@ -550,11 +550,11 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
     let node = || Arc::new(node_over(coordinator.clone(), store.clone(), |_| {}));
     let rounds = |node: Arc<Node>| {
         tokio::spawn(async move {
-            for round in 0..200 {
+            for round in 0..100 {
                 assert_eq!(node.mark_round().await, Marked::Sound, "{round}");
-                // Paced, so that the marks allowed for below take far
-                // longer to make than one walk of the directory.
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                // Paced, so that the marks allowed for below take some
+                // 200 ms to make, far longer than one walk of the directory.
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
     };
@@ -599,7 +599,7 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
     first.await.unwrap();
     second.await.unwrap();
     let (mark, _) = coordinator.mark().await.unwrap().unwrap();
-    assert_eq!(mark, 400);
+    assert_eq!(mark, 200);
     assert_eq!(store.greatest_named().await, mark);
     assert_eq!(c.ending(), None);
 }
@@ -1086,7 +1086,15 @@ async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     sound(&[&node]).await;
     database.restore().await;
 
-    assert!(again.write(vec![note(4)]).await.is_err());
+    // The row is the old one's, of a generation before this writer's lease.
+    let refused = again.write(vec![note(4)]).await.unwrap_err();
+    assert!(
+        matches!(&refused, NodeError::Storage(error) if matches!(
+            error.root(),
+            StorageError::Coordinator(CoordinatorError::Fenced { .. })
+        )),
+        "{refused:?}"
+    );
     assert_eq!(node.mark_round().await, Marked::Behind);
     assert_eq!(node.ending(), Some(End::Behind));
 

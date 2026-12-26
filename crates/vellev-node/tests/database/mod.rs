@@ -162,7 +162,12 @@ impl Drop for Database {
                 .unwrap();
             for name in names {
                 let statement = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
-                runtime.block_on(run(admin.clone(), statement));
+                // As a task, so that one failing is said and the rest are
+                // still dropped.
+                let dropping = runtime.spawn(run(admin.clone(), statement));
+                if let Err(error) = runtime.block_on(dropping) {
+                    let _ = writeln!(std::io::stderr(), "{name} not dropped: {error}");
+                }
             }
         });
         let _ = dropped.join();

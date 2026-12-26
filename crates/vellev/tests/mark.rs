@@ -235,7 +235,7 @@ async fn a_round_on_stop_ends_the_node_releasing_only_if_renewed() {
     }
 }
 
-/// `coordinator renew-era` says the era it made, and nothing else.
+/// `coordinator renew-era` says the era it made, and nothing else on stdout.
 #[tokio::test]
 async fn renew_era_says_the_era_it_made_and_nothing_else() {
     let Some(database) = Database::new().await else {
@@ -281,6 +281,8 @@ async fn a_restore_to_any_point_before_a_stop_is_noticed() {
     served.stop().await;
     pool.close().await;
 
+    // Only the second copy is found behind by the stop alone: for the first,
+    // the round run above is enough.
     for slot in [Slot::First, Slot::Second] {
         database.restore_to(slot).await;
         let (coordinator, pool) = database.coordinator().await;
@@ -369,6 +371,8 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
         made(&served, tenant).await;
     }
     let tenant = |name: &str| TenantId::new(name).unwrap();
+    // So that there are backup files to be left alone too.
+    served.node.back_up(&tenant("acme")).await.unwrap();
     // Removed, its purge not yet run.
     served.node.drop_tenant(&tenant("gone")).await.unwrap();
     served.stop().await;
@@ -418,12 +422,15 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
         files.into_iter().filter(of_it).collect()
     };
     assert!(!of_gone(files.0.clone()).is_empty(), "{files:?}");
+    assert!(!files.1.is_empty(), "there is a backup");
     tokio::time::sleep(CLAIM + Duration::from_secs(1)).await;
     // Asked of another node, never started: one found behind by a purge
-    // must end, and `served` is to go on. Whether it refuses or passes over
-    // it, the files say it did no harm.
+    // must end, and `served` is to go on. It has run no round, so that its
+    // ending says the purge came as far as the check of the database.
     let asked = backing_up(&cluster, &backups, long).await;
-    let _ = asked.node.purge_due().await;
+    assert_eq!(asked.node.ending(), None);
+    asked.node.purge_due().await.unwrap();
+    assert_eq!(asked.node.ending(), Some(vellev_node::End::Behind));
     assert_eq!((kept(&cluster.blobs()).await, kept(&backups).await), files);
     asked.stop().await;
 
