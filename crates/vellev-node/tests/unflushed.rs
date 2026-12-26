@@ -1213,7 +1213,7 @@ async fn a_tenant_with_nothing_to_flush_does_not_hold_up_one_waiting_behind_it()
         id: ObjectId(uuid::Uuid::from_u128(n)),
         only_if_version: None,
     });
-    empty.write(gone.collect()).await.unwrap();
+    empty.write(gone.collect::<Vec<_>>()).await.unwrap();
     assert_eq!(empty.partition().figures().unflushed, 0);
     store.holding.store(true, Ordering::SeqCst);
     let mut refused = Vec::new();
