@@ -4998,7 +4998,7 @@ impl Writer {
         self.merges_refused.load(Ordering::SeqCst)
     }
 
-    /// Have merges rewrite a segment with even a small share of its rows
+    /// Have merges rewrite a segment with even a small share of its bytes
     /// dead, until none is left to merge: for a tenant whose dead rows take
     /// memory it is short of. Each rewrite needs room for its build, as any
     /// merge does.
