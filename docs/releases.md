@@ -61,11 +61,12 @@ kill the node on every restart.
 A node that is killed while it builds those lots leaves what it stored, which
 is deleted only after a later commit. So that a node killed again and again
 does not go on adding to it, lots are switched off for a tenant once three
-starts within a day, on nodes with at least as much memory, have ended early:
-killed while building them, or with the lots stored and the final commit not
-seen to be made, as when the store or the coordinator fails then. The next
-starts replay the whole backlog into memory, as before this change, and so
-hold as much memory as the backlog takes, with no bound. That is logged as a
+starts within a day, on nodes with at least as much memory, have had their
+node killed, or stopped, while building them or committing what they built. A
+start that fails with its node still running does not count, unless the store
+also refuses to delete its note; if it fails at or after the final upload its
+files stay until a later commit. The next starts replay the whole backlog
+into memory, as before this change, and so hold as much memory as the backlog takes, with no bound. That is logged as a
 warning naming the tenant, and counted in
 `vellev_replays_without_lots_total`; a node killed soon after may not have
 been scraped, so the warning is the reliable sign. If such a node opens the

@@ -2535,7 +2535,6 @@ impl Writer {
         // The files of the segments built so far, which go again if this
         // ends before they are committed.
         let (mut lots, mut built) = (self.staging(), false);
-        lots.kept = Some(attempts.lots_kept.clone());
         loop {
             while let Some((key, held)) = rest.peek() {
                 if taken < checkpointed && heard == taken {
@@ -4250,7 +4249,6 @@ impl Writer {
             putting: Vec::new(),
             carrying: None,
             flushing: None,
-            kept: None,
         }
     }
 
@@ -6443,16 +6441,23 @@ fn notes_under(partition: &PartitionKey, head: Option<&str>) -> String {
 /// The notes, in the store, of the opens that began to build lots of the
 /// backlog at one committed head and have not committed it (DW-1052). A node
 /// killed part way leaves its note, and the lots it stored, which nothing
-/// deletes until a commit follows them, and so does an open whose commit is
-/// not seen to be made: so that a node killed again and
+/// deletes until a commit follows them: so that a node killed again and
 /// again does not go on adding them, a backlog noted
 /// [`ATTEMPTS_WITH_LOTS`] times within [`NOTE_COUNTS_FOR`] is replayed with
 /// no lots. A note says how large its lots were, which grows with the node's
 /// memory: one with more memory counts no smaller node's death, and builds
 /// lots again.
 ///
-/// A note says only that an open ended early, not why, and so counts for a
-/// time: deploys, or crashes of some other cause, switch lots off no longer.
+/// Only an open whose node died is meant to count; one whose delete of its
+/// note fails, or whose process exits before it, counts too. One whose failure
+/// is handled deletes its note, though a failure at or after the upload of the
+/// manifest may leave the files uploaded, which go only after a later commit:
+/// that is less harm than replaying with no bound on memory for a fault of
+/// the store or the coordinator that has passed.
+///
+/// A note says only that its node did not delete it, not why, and so counts
+/// for a time: deploys, or crashes of some other cause, switch lots off no
+/// longer.
 /// A note's age is what lies between the times the store gives it and the
 /// note this open writes: both are the store's, and no node's clock is read.
 ///
@@ -6466,9 +6471,6 @@ struct Attempts {
     lot_bytes: usize,
     /// The note this open left.
     noted: Option<String>,
-    /// Set once this open's lots are kept for a commit: from then its note
-    /// stays unless the commit is seen to be made, as its files do.
-    lots_kept: Arc<AtomicBool>,
     /// Counts the replays that build no lots.
     lots_off: Arc<AtomicU64>,
 }
@@ -6491,7 +6493,6 @@ impl Attempts {
             prefix,
             lot_bytes,
             noted: None,
-            lots_kept: Default::default(),
             lots_off,
         }
     }
@@ -6572,12 +6573,11 @@ impl Attempts {
         listed.unwrap_or_default()
     }
 
-    /// Delete the note this open left, unless it left lots behind: it
-    /// ended, and they went with it.
+    /// Delete the note this open left: its failure, or its end with nothing
+    /// built, is handled, and does not count. A failure at or after the
+    /// upload of the manifest may leave files, which go only after a later
+    /// commit.
     async fn forget_own(&mut self) {
-        if self.lots_kept.load(Ordering::SeqCst) {
-            return;
-        }
         if let Some(key) = &self.noted {
             within_a_note("delete a note", self.blobs.delete(key)).await;
             self.noted = None;
@@ -6599,14 +6599,12 @@ impl Attempts {
     }
 }
 
-/// An open dropped before its commit deletes its lots, and so its note with
-/// them. One whose node dies does neither, and one dropped as it commits
-/// keeps both.
+/// An open dropped part way is handled too, and deletes its note: one dropped
+/// before the upload of its manifest deletes its lots with it, and one
+/// dropped from then on may leave them until a later commit. One whose node
+/// dies does neither.
 impl Drop for Attempts {
     fn drop(&mut self) {
-        if self.lots_kept.load(Ordering::SeqCst) {
-            return;
-        }
         let (Some(key), Ok(runtime)) = (self.noted.take(), Handle::try_current()) else {
             return;
         };
@@ -6648,8 +6646,6 @@ struct Staged {
     /// A flush's, which each of its uploads keeps until it ends, awaited or
     /// not.
     flushing: Option<Arc<FlushShare>>,
-    /// Set once the files are kept.
-    kept: Option<Arc<AtomicBool>>,
 }
 
 impl Staged {
@@ -6659,9 +6655,6 @@ impl Staged {
     /// share in them is let go.
     fn keep(&mut self) {
         self.keys.clear();
-        if let Some(kept) = &self.kept {
-            kept.store(true, Ordering::SeqCst);
-        }
         if let Some(carrying) = self.carrying.take() {
             carrying.let_go();
         }
