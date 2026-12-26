@@ -15,8 +15,9 @@ use vellev_api::{
 };
 use vellev_client::api::After;
 use vellev_client::{Client, Error, Options};
-use vellev_core::{Collection, CollectionName, ObjectId, Property, TenantId};
+use vellev_core::{Collection, CollectionName, NodeId, ObjectId, Partition, Property, TenantId};
 use vellev_index::filter::Filter;
+use vellev_storage::coordinator::{Acquired, PartitionKey};
 
 /// A wait so long that a test which waits it has failed.
 const NEVER: Duration = Duration::from_secs(600);
@@ -870,6 +871,8 @@ mod releasing {
         /// Whether each is to fail.
         pub(super) fail: AtomicBool,
         pub(super) failed: AtomicUsize,
+        /// How many were ever begun.
+        pub(super) all: AtomicUsize,
         /// How many are unanswered now, by tenant.
         now: Mutex<HashMap<TenantId, usize>>,
         /// The most there were at once, of all tenants and of any one.
@@ -879,6 +882,7 @@ mod releasing {
 
     impl Looks {
         fn begun(&self, tenant: &TenantId) {
+            self.all.fetch_add(1, Ordering::SeqCst);
             let mut now = self.now.lock().unwrap();
             *now.entry(tenant.clone()).or_default() += 1;
             let (all, one) = (now.values().sum(), now[tenant]);
@@ -1867,21 +1871,96 @@ async fn a_large_write_waits_at_its_size_and_is_sent_whole() {
 }
 
 /// Takes the 15 seconds a node gives a write to wait and its tenant to open.
+/// The lease is held and let go by itself, with no node to stop.
 #[tokio::test]
 async fn a_write_whose_tenant_does_not_open_after_the_wait_is_refused_as_it_was() {
-    let handing = Handing::over(Cluster::new(), |app| app).await;
-    let (asked, peer) = (handing.asked, handing.peer);
+    let cluster = Cluster::new();
+    let first = cluster.serve().await;
+    first.with_notes(supplied()).await;
+    first.stop().await;
+    let (url, asked) = refuser("unavailable", IS_STOPPING).await;
+    let coordinator = cluster.coordinator();
+    let key = PartitionKey {
+        tenant: tenant("acme"),
+        partition: Partition::DEFAULT,
+    };
+    let holder = NodeId::reachable_at(&url, "node");
+    let held = coordinator.acquire(&key, &holder, Duration::from_secs(60));
+    let Acquired::Lease { lease, .. } = held.await.unwrap() else {
+        panic!("the node that stopped let the tenant go");
+    };
+    let peer = cluster.serve().await;
+
     let sent = Instant::now();
     let write = asking(&peer, Method::PUT, &object(2), stored());
-    until("the first is asked", || asked.load(Ordering::SeqCst) == 1).await;
+    until("the holder is asked", || asked.load(Ordering::SeqCst) == 1).await;
     peer.node.hold_openings(vellev_node::OpeningHeld::Waiting);
-    handing.first.stop().await;
+    coordinator.release(&lease).await.unwrap();
 
     is_refusal(&write.await.unwrap());
     assert!(sent.elapsed() >= Duration::from_secs(15), "it had the time");
     assert_eq!(waits(&peer, "let_go"), Some(1.0));
     assert_eq!(waiting(&peer), Some(0.0));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// A node with a model it cannot run takes no tenant up to learn who holds
+/// it: the look-up that ended the waits says so to every write.
+#[tokio::test]
+async fn writes_that_wait_at_a_node_lacking_a_model_do_not_each_look_the_holder_up_after() {
+    const WRITES: usize = 8;
+    let handing = Handing::over(Cluster::new(), |app| app).await;
+    let (cluster, asked) = (handing.cluster, handing.asked);
+    let next = cluster.serve().await;
+    let url = keyed_embedding_server("sk-right-0123456789abcdef").await;
+    let wrong_key = vellev_embed::Settings {
+        keys: [(url.clone(), "sk-wrong-0123456789abcdef".to_string())].into(),
+        fault_stands: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let peer = cluster
+        .coordinated_through(handing.looking.clone())
+        .serve_embedding_made(&url, wrong_key, |app| {
+            app.waiting_out_stops(NEVER, WAITING_ROOM)
+        })
+        .await;
+    let embedding = json!({
+        "provider": "http", "api": "openai", "url": url, "model": "stand-in",
+        "dimensions": 2, "properties": ["title"],
+    });
+    let beta = "/v1/tenants/beta";
+    let beta_notes = format!("{beta}/collections/notes");
+    peer.ok(Method::PUT, beta, None).await;
+    peer.ok(Method::PUT, &beta_notes, Some(notes(embedding)))
+        .await;
+    let fox = json!({ "properties": { "title": "a red fox" } });
+    peer.put(&format!("{beta_notes}/objects/{}", id(1)), fox)
+        .await;
+    assert_eq!(peer.node.unusable_models(), 1);
+
+    let writes: Vec<_> = (0..WRITES as u64)
+        .map(|n| asking(&peer, Method::PUT, &object(10 + n), stored()))
+        .collect();
+    until("all wait", || {
+        waiting(&peer) == Some(WRITES as f64 * 65_536.0)
+    })
+    .await;
+    handing.looking.looks_held.send_replace(true);
+    let looks = handing.looking.looks.clone();
+    let before = looks.all.load(Ordering::SeqCst);
+    handing.first.stop().await;
+    next.ok(Method::PUT, &object(2), Some(stored())).await;
+    handing.looking.looks_held.send_replace(false);
+    for write in writes {
+        let (status, _, body) = write.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // One or two are due. A machine that stalls may have it make another,
+    // but not one for each write.
+    let made = looks.all.load(Ordering::SeqCst) - before;
+    assert!(made < WRITES, "{made} look-ups");
+    assert_eq!(asked.load(Ordering::SeqCst), WRITES, "each was sent once");
+    assert_eq!(waits(&peer, "let_go"), Some(WRITES as f64));
 }
 
 #[tokio::test]

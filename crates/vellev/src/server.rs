@@ -1034,12 +1034,13 @@ async fn forwarded(
             return Ok(answer.into_response());
         }
         let (stops, bytes) = (&app.memory.handovers, body.len());
-        let Some(room) = stops.let_go(node, &tenant, &holder, bytes, came).await else {
+        let Some(let_go) = stops.let_go(node, &tenant, &holder, bytes, came).await else {
             return Ok(answer.into_response());
         };
         let by = stops.found_by(came);
-        let found = tokio::time::timeout_at(by, handovers::holder_now(node, &tenant)).await;
-        drop(room);
+        let found =
+            tokio::time::timeout_at(by, handovers::holder_now(node, &tenant, let_go.next)).await;
+        drop(let_go.room);
         holder = match found {
             Ok(Ok(Some(holder))) => holder,
             Ok(Ok(None)) => {

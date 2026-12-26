@@ -52,7 +52,7 @@ const LOOKED_UP_EVERY: Duration = Duration::from_millis(250);
 /// commits. Each keeps its turn until the coordinator has answered or has
 /// given it up (`VELLEV_DATABASE_TIMEOUT_SECS`), whoever still waits for it;
 /// one given up may keep its connection until the database answers.
-/// What [`holder_now`] asks after a wait is not counted.
+/// A tenant opened after a wait asks what any opening does, past this.
 const LOOKED_UP_AT_ONCE: usize = 2;
 /// The most bytes of requests' bodies that wait at once.
 const ROOM: usize = 64 * 1024 * 1024;
@@ -73,6 +73,15 @@ enum Ended {
     NoRoom,
     /// This node was told to stop itself.
     Stopping,
+}
+
+/// That a tenant was let go, to a write that waited for it.
+#[derive(Debug)]
+pub(crate) struct LetGo<'a> {
+    /// The room the write has, to be kept until it is sent on.
+    pub(crate) room: SemaphorePermit<'a>,
+    /// Who was found to hold the tenant instead, if another node did.
+    pub(crate) next: Option<NodeId>,
 }
 
 const OUTCOMES: [&str; 4] = ["let_go", "timed_out", "no_room", "stopping"];
@@ -137,9 +146,8 @@ impl HandOvers {
     }
 
     /// Wait until `holder` no longer holds `tenant`, for a request of
-    /// `bytes` that came at `came` and that `holder` has refused. Returns
-    /// the room it has, to be kept while the request is, if the tenant was
-    /// let go: if not, the refusal is the answer.
+    /// `bytes` that came at `came` and that `holder` has refused. If it was
+    /// not let go, the refusal is the answer.
     pub(crate) async fn let_go(
         &self,
         node: &Node,
@@ -147,32 +155,43 @@ impl HandOvers {
         holder: &NodeId,
         bytes: usize,
         came: Instant,
-    ) -> Option<SemaphorePermit<'_>> {
+    ) -> Option<LetGo<'_>> {
         let units = u32::try_from(bytes.max(COUNTED_AT_LEAST).div_ceil(UNIT)).ok();
         let room = units.and_then(|units| self.room.try_acquire_many(units).ok());
-        let ended = match room {
+        let (ended, next) = match room {
             Some(_) => self.wait(node, tenant, holder, came).await,
-            None => Ended::NoRoom,
+            None => (Ended::NoRoom, None),
         };
         self.ended[ended as usize].fetch_add(1, Ordering::Relaxed);
-        room.filter(|_| ended == Ended::LetGo)
+        let room = room.filter(|_| ended == Ended::LetGo)?;
+        Some(LetGo { room, next })
     }
 
-    async fn wait(&self, node: &Node, tenant: &TenantId, holder: &NodeId, came: Instant) -> Ended {
+    /// How a wait ended, and who was found to hold the tenant instead.
+    async fn wait(
+        &self,
+        node: &Node,
+        tenant: &TenantId,
+        holder: &NodeId,
+        came: Instant,
+    ) -> (Ended, Option<NodeId>) {
+        let since = Instant::now();
         let look = self.look(tenant);
         let let_go = async {
             loop {
                 tokio::time::sleep(LOOKED_UP_EVERY).await;
-                if look.let_go(node, tenant, holder, &self.looking).await {
-                    return;
+                let found = look.found(node, tenant, since, &self.looking).await;
+                match found {
+                    Found::Holder(found) if found.as_ref() != Some(holder) => return found,
+                    _ => {}
                 }
             }
         };
         tokio::select! {
             biased;
-            () = self.stopped() => Ended::Stopping,
-            () = let_go => Ended::LetGo,
-            () = tokio::time::sleep_until(came + self.within) => Ended::TimedOut,
+            () = self.stopped() => (Ended::Stopping, None),
+            next = let_go => (Ended::LetGo, next),
+            () = tokio::time::sleep_until(came + self.within) => (Ended::TimedOut, None),
         }
     }
 
@@ -190,7 +209,7 @@ impl HandOvers {
 }
 
 /// What a look-up of a tenant's holder found.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Found {
     Holder(Option<NodeId>),
     /// Nothing, as it failed: whoever held the tenant is taken to hold it
@@ -206,41 +225,57 @@ struct Look {
 
 #[derive(Debug, Default)]
 struct Looked {
-    last: Option<(Instant, Found)>,
-    /// The one being made. It goes on though all that wait for it leave, and
-    /// those that come next wait for it in place of making another.
-    running: Option<JoinHandle<Found>>,
+    last: Option<Answer>,
+    /// The one being made, and when it was begun. It goes on though all that
+    /// wait for it leave, and those that come next wait for it in place of
+    /// making another beside it.
+    running: Option<(Instant, JoinHandle<Found>)>,
+}
+
+#[derive(Debug)]
+struct Answer {
+    begun: Instant,
+    ended: Instant,
+    found: Found,
 }
 
 impl Look {
-    /// Whether `holder` holds `tenant` no longer, looked up unless it was
-    /// just now.
-    async fn let_go(
+    /// Who holds `tenant`, looked up unless it was just now. No answer of a
+    /// look-up begun before `since` is given: it may be of a holder before
+    /// the one that is waited for, or of none.
+    async fn found(
         self: &Arc<Self>,
         node: &Node,
         tenant: &TenantId,
-        holder: &NodeId,
+        since: Instant,
         looking: &Arc<Semaphore>,
-    ) -> bool {
+    ) -> Found {
         let mut looked = self.looked.lock().await;
         let looked = &mut *looked;
-        let last = looked.last.as_ref();
-        let just_now = last.is_some_and(|(at, _)| at.elapsed() < LOOKED_UP_EVERY);
-        if !just_now {
+        loop {
+            if let Some(last) = &looked.last {
+                if last.begun >= since && last.ended.elapsed() < LOOKED_UP_EVERY {
+                    return last.found.clone();
+                }
+            }
             if looked.running.is_none() {
                 let Ok(turn) = looking.clone().acquire_owned().await else {
-                    return false;
+                    return Found::Unknown;
                 };
+                let begun = Instant::now();
                 let look_up = look_up(node.clone(), tenant.clone(), self.clone(), turn);
-                looked.running = Some(tokio::spawn(look_up));
+                looked.running = Some((begun, tokio::spawn(look_up)));
             }
-            if let Some(running) = &mut looked.running {
-                let found = running.await.unwrap_or(Found::Unknown);
+            if let Some((begun, running)) = &mut looked.running {
+                let (begun, found) = (*begun, running.await.unwrap_or(Found::Unknown));
                 looked.running = None;
-                looked.last = Some((Instant::now(), found));
+                looked.last = Some(Answer {
+                    begun,
+                    ended: Instant::now(),
+                    found,
+                });
             }
         }
-        matches!(&looked.last, Some((_, Found::Holder(found))) if found.as_ref() != Some(holder))
     }
 }
 
@@ -263,9 +298,14 @@ async fn look_up(
 
 /// Who a write for `tenant` is to be sent on to, now that a holder has let
 /// it go; none if it is for this node, which takes the tenant up unless it
-/// may be unable to serve it. A tenant that cannot be had just now is not
-/// tried again by the handler: the write has waited already.
-pub(crate) async fn holder_now(node: &Node, tenant: &TenantId) -> Result<Option<NodeId>, ApiError> {
+/// may be unable to serve it, and then goes by who was found, `next`: one
+/// look-up does for all that waited. A tenant that cannot be had just now is
+/// not tried again by the handler: the write has waited already.
+pub(crate) async fn holder_now(
+    node: &Node,
+    tenant: &TenantId,
+    next: Option<NodeId>,
+) -> Result<Option<NodeId>, ApiError> {
     let holder = match node.unusable_models() {
         0 => match node.tenant(tenant).await {
             Ok(_) => None,
@@ -278,7 +318,7 @@ pub(crate) async fn holder_now(node: &Node, tenant: &TenantId) -> Result<Option<
                 None
             }
         },
-        _ => node.holder(tenant).await.ok().flatten(),
+        _ => next,
     };
     Ok(holder.filter(|holder| holder.address().is_some()))
 }
