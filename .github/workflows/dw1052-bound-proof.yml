@@ -1,0 +1,40 @@
+# Temporary, on a scratch branch only: never to be merged (DW-1052).
+name: DW-1052 scratch, what rests on the overall bound
+
+on:
+  push:
+    branches: [dw1052-bound-proof]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  as-is:
+    name: a, code as at 8547a5f9
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - run: cargo test -p vellev-node --test unflushed --locked one_tenant_with_failing_uploads_reopened_never_passes_the_bound_by_more_than_one_write -- --exact
+  no-bound:
+    name: b, overall bound removed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - run: python3 -I .github/dw1052-bound-proof.py && git diff
+      - name: A backlog being sized is counted against the bound
+        run: cargo test -p vellev-node --test opens --locked backlogs_being_sized_are_counted_against_the_bound -- --exact
+      - name: The reopened tenant
+        if: always()
+        run: cargo test -p vellev-node --test unflushed --locked one_tenant_with_failing_uploads_reopened_never_passes_the_bound_by_more_than_one_write -- --exact
