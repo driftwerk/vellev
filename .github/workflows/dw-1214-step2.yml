@@ -3,12 +3,12 @@
 # is the expected result.
 #   not-remembered  copy_load: a_writer_that_comes_after_a_failed_load_waits_for_what_it_held
 #                   and a_writer_gives_up_on_what_a_failed_load_holds_past_its_bound, by assertion
-#   late-told       node: a_read_asking_as_waiters_leave_a_failed_load_opens_the_copy_kept, which
+#   late-told       node unit: a_read_asking_while_a_waiter_leaves_a_failed_load_opens_the_copy_kept, which
 #                   shows its second read takes over the failed entry
 name: DW-1214 step 2
 on:
   push:
-    branches: ['dw-1214-check-17']
+    branches: ['dw-1214-check-18']
 permissions:
   contents: read
 jobs:
@@ -59,7 +59,7 @@ jobs:
           - name: not-remembered
             run: -p vellev-node --test copy_load --test open_wait
           - name: late-told
-            run: -p vellev-node --test node -- a_read_asking_as_waiters
+            run: -p vellev-node --lib a_read_asking_while_a_waiter
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
