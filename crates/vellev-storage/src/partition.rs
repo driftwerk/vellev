@@ -8731,13 +8731,17 @@ mod tests {
         ready.commit().await
     }
 
-    /// The segments the partition holds, each file by where it lies in
-    /// memory.
-    fn segment_files(partition: &Partition) -> Vec<*const SegmentFile> {
+    /// The files of the segments the partition holds.
+    fn segment_files(partition: &Partition) -> Vec<Arc<SegmentFile>> {
         partition.read(|state| {
             let held = state.loaded_segments();
-            held.map(|(_, loaded)| Arc::as_ptr(&loaded.file)).collect()
+            held.map(|(_, loaded)| loaded.file).collect()
         })
+    }
+
+    /// Whether `file` itself, not one equal to it, is among `files`.
+    fn among(files: &[Arc<SegmentFile>], file: &Arc<SegmentFile>) -> bool {
+        files.iter().any(|other| Arc::ptr_eq(other, file))
     }
 
     /// A writer with two segments flushed, each with its vectors, and a
@@ -8776,7 +8780,7 @@ mod tests {
 
         let after = segment_files(&writer.partition);
         for held in &before {
-            assert!(after.contains(held), "a segment was decoded again");
+            assert!(among(&after, held), "a segment was decoded again");
         }
         assert_eq!(ns(&writer.partition), [true, true, true]);
     }
@@ -8836,7 +8840,6 @@ mod tests {
         let inner = memory();
         let (writer, coordinator) = flushed_twice(inner.clone()).await;
         let (source, committed) = own_backup(&writer, &coordinator).await;
-        let before = segment_files(&writer.partition);
         // The writer's store, its restores' copies of segments failing to
         // stream the first time each is asked for.
         let unstreamed = Arc::new(Unstreamed {
@@ -8850,14 +8853,13 @@ mod tests {
         let writer = Writer::open(unstreamed, coordinator.clone(), lease, &at)
             .await
             .unwrap();
-        let before_reopened = segment_files(&writer.partition);
-        assert_ne!(before, before_reopened);
+        let before = segment_files(&writer.partition);
 
         restored_from(&writer, source, &committed).await.unwrap();
 
         let after = segment_files(&writer.partition);
-        for held in &before_reopened {
-            assert!(!after.contains(held), "a segment was taken unproved");
+        for held in &before {
+            assert!(!among(&after, held), "a segment was taken unproved");
         }
         assert_eq!(ns(&writer.partition), [true, true, true]);
     }
@@ -9172,7 +9174,7 @@ mod tests {
         let after = segment_files(&writer.partition);
         for held in &before {
             assert!(
-                !after.contains(held),
+                !among(&after, held),
                 "a segment was taken though its vectors were not linked"
             );
         }
@@ -9210,7 +9212,7 @@ mod tests {
 
         let after = segment_files(&writer.partition);
         for held in &before {
-            assert!(after.contains(held), "a segment was decoded again");
+            assert!(among(&after, held), "a segment was decoded again");
         }
         assert_eq!(ns(&writer.partition), [true, true, true]);
     }
@@ -9242,14 +9244,14 @@ mod tests {
         let before = writer.partition.read(|state| {
             let held_now = state.loaded_segments();
             let mut held_now = held_now.filter(|(key, _)| *key == held);
-            Arc::as_ptr(&held_now.next().unwrap().1.file)
+            held_now.next().unwrap().1.file
         });
 
         restored_from(&writer, source, &committed).await.unwrap();
 
         let after = segment_files(&writer.partition);
         assert!(
-            !after.contains(&before),
+            !among(&after, &before),
             "a segment was taken though its vectors' key is not the live state's"
         );
         assert_eq!(ns(&writer.partition), [true, true, true]);
