@@ -924,7 +924,7 @@ impl Engine for Weaviate {
             .map(|result| {
                 let score = result["_additional"]["score"]
                     .as_str()
-                    .and_then(|score| score.parse().ok())
+                    .and_then(|score| score.parse::<f32>().ok())
                     .ok_or_else(|| eyre!("a keyword result with no score: {result}"))?;
                 Ok((
                     id_of(result["_additional"]["id"].as_str().unwrap_or_default())?,
@@ -1138,10 +1138,13 @@ mod tests {
     /// A server that answers `answer` to a request whose body holds `asked`,
     /// and fails any other.
     async fn answering(asked: &'static str, answer: String) -> String {
-        let app = axum::Router::new().fallback(move |body: String| async move {
-            match body.contains(asked) {
-                true => (axum::http::StatusCode::OK, answer),
-                false => (axum::http::StatusCode::BAD_REQUEST, body),
+        let app = axum::Router::new().fallback(move |body: String| {
+            let answer = answer.clone();
+            async move {
+                match body.contains(asked) {
+                    true => (axum::http::StatusCode::OK, answer),
+                    false => (axum::http::StatusCode::BAD_REQUEST, body),
+                }
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

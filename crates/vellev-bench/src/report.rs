@@ -366,7 +366,7 @@ mod tests {
         let out = summary(
             &[],
             &[],
-            &[("vellev", &points), ("weaviate", &points)],
+            &[("vellev", &points[..]), ("weaviate", &points[..])],
             &[],
             &gate,
             10,
