@@ -300,8 +300,14 @@ def fill():
     sampler.join()
     # PUBLISH_FLUSH_ROWS: every published write is flushed, and waited for: one still
     # unflushed as uploads are refused is replayed beside the write this case is about.
-    remake(4, os.environ.get("PUBLISH_FLUSH_ROWS", ""))
+    # ONE_FLUSH: no write is waited for, so that FLUSH_ROWS, the rows of them all,
+    # flushes them as one segment.
+    one_flush = os.environ.get("ONE_FLUSH")
+    if one_flush:
+        os.environ["UNFLUSHED_MB"] = "0"
+    remake(int(os.environ.get("PUBLISH_GB") or 4), os.environ.get("PUBLISH_FLUSH_ROWS", ""))
     up()
+    os.environ["UNFLUSHED_MB"] = ""
     tries = 0
     while taken < FILL - 1 and tries < 200:
         tries += 1
@@ -309,7 +315,8 @@ def fill():
         if status != 200:
             print(f"FILL publishing: {status} {said[:200]}", flush=True)
             time.sleep(2)
-        flushed()
+        if not one_flush:
+            flushed()
     assert taken == FILL - 1, f"only {taken} writes published"
     # PUBLISHED_MIB: publish on until the tenant holds this much, the last writes smaller.
     target = int(os.environ.get("PUBLISHED_MIB") or "0")
@@ -895,7 +902,7 @@ def way_out(label):
 # 15,390-row write is reckoned at, as be9ddd52 says in refusing 20 rows more.
 SHARE_BYTES = NODE_MEMORY * (1 << 30) * 60 // 100
 CAP_WRITE = 134_309_052 * 15390 // 15410
-WAITING = {"A": 15390, "B": 0, "C": 1925}
+WAITING = {"A": 15390, "B": 0, "C": 1925, "W": 30500}
 
 def three_states(order):
     """One published tenant, three states of it: A with the write at the cap
@@ -924,6 +931,34 @@ def three_states(order):
     kept = {"B": ({name: list(acked[name]) for name in names}, next_first)}
     # LADDER_MIB: one size with nothing waiting, so only state B.
     ladder = int(os.environ.get("LADDER_MIB") or "0")
+    # LADDER_WAITING: state W is B with that many writes taken and none flushed.
+    waiting = int(os.environ.get("LADDER_WAITING") or "0")
+    if waiting:
+        put_back("B")
+        for name in names:
+            acked[name][:] = kept["B"][0][name]
+        inside("; ".join(f"chmod 555 {b}" for b in blocks))
+        remake(int(os.environ.get("BACKLOG_GB") or NODE_MEMORY))
+        up()
+        for i in range(waiting):
+            start = 1_000_000 + i * 15250
+            for _ in range(20):
+                status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(start, 15250, pool), 300)
+                if status == 200:
+                    break
+                print(f"STATE W: write {i + 1} answered {status} {said[:300]!r}", flush=True)
+                time.sleep(3)
+            if status != 200:
+                sys.exit("STOPPED: a write to be left waiting was not taken")
+            acked[names[0]].append((start, 15250))
+        now = gauges()
+        print(f"STATE W: {waiting} writes left waiting; unflushed {now.get('vellev_unflushed_bytes', 0) >> 20} MiB; "
+              f"held {now.get('vellev_tenants_resident_bytes', 0) >> 20} MiB", flush=True)
+        subprocess.run(["docker", "kill", CONTAINER], capture_output=True)
+        inside("; ".join(f"chmod 755 {b}" for b in blocks))
+        time.sleep(35)
+        take("W")
+        kept["W"] = ({name: list(acked[name]) for name in names}, next_first)
     for state_ in () if ladder else ("A", "C"):
         rows = WAITING[state_]
         put_back("B")
@@ -1027,9 +1062,12 @@ def three_states(order):
                 missing_figures.append(f"{label}: size or time to open")
             if not marks:
                 missing_figures.append(f"{label}: log marks")
+            logs_waiting = sorted({m.split("waiting: ")[1].split()[0] for m in marks if "waiting: " in m})
+            if arm == "W" and str(waiting) not in logs_waiting:
+                missing_figures.append(f"{label}: VOID, not {waiting} logs to replay")
             print(f"LADDERSTART {ladder} {n}: published {PUBLISHED['bytes'] >> 20} MiB, server said {said_held or 'nothing'} MiB; "
-                  f"{'KILLED' if first['died'] else 'up'}; peak anon {first['peak']} MiB; opened {took}; rows missing {lost}", flush=True)
-    for arm in "ABC":
+                  f"{'KILLED' if first['died'] else 'up'}; peak anon {first['peak']} MiB; opened {took}; logs replayed {logs_waiting or 'none'}; rows missing {lost}", flush=True)
+    for arm in "ABCW":
         mine = [r for r in results if r[0] == arm]
         if ladder and not mine:
             continue

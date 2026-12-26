@@ -15,7 +15,9 @@ def rw(old, new):
 
 rw(r"let own = tokio::sync::Semaphore::new\(FETCHED_AHEAD\);\n",
    "let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);\n"
-   "        let all_decoded = Arc::new(tokio::sync::Barrier::new(manifest.segments.len()));\n")
+   "        // A reload takes its segments a few at a time: it is not held.\n"
+   "        let together = if reloading.is_some() { 1 } else { manifest.segments.len() };\n"
+   "        let all_decoded = Arc::new(tokio::sync::Barrier::new(together));\n")
 rw(r"let threads = threads\.clone\(\);\n            async move \{",
    "let threads = threads.clone();\n            let all_decoded = all_decoded.clone();\n            async move {")
 rw(r"let loaded = blocking\(move \|\| \{\n                    // Held until the work ends",
@@ -42,4 +44,6 @@ rw(r"// Held until it is decoded, unless the open ends first\.\n\s*drop\(fetchin
    "                    })\n"
    "                })\n"
    "                .await?\n")
+rw(r"if let Some\(loaded\) = held \{\n",
+   "if let Some(loaded) = held {\n                    all_decoded.wait().await;\n")
 P.write_text(s)

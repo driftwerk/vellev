@@ -41,6 +41,9 @@ rw(P, "Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)\n",
    "let loaded = Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog);\n"
    '                        crate::mark(format_args!("indexed {key}"));\n'
    "                        loaded\n")
+rw(P, "let total = logs.len();\n",
+   "let total = logs.len();\n"
+   '        crate::mark(format_args!("waiting: {total} logs to replay in lots"));\n')
 rw(P, "let replay = try_join_all(manifest.replay.iter()",
    'crate::mark(format_args!("all segments loaded"));\n'
    "        let replay = try_join_all(manifest.replay.iter()")
