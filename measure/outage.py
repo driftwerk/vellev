@@ -179,6 +179,21 @@ blocks = [d.rsplit("/", 1)[0] + "/segment" for d in dirs]
 if STORE == "refusing":
     inside("; ".join(f"test ! -e {b} && touch {b}" for b in blocks))
 
+# PRECHECK: before anything long, the write this case leaves waiting is one the image takes,
+# 20 rows more is one it refuses for good, and the gauge reads what the case expects.
+if os.environ.get("PRECHECK"):
+    inside("; ".join(f"test ! -e {b} && touch {b}" for b in blocks))
+    rows, expect = int(os.environ["TAIL_ROWS"]), int(os.environ["EXPECT_MIB"])
+    over, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(1000, rows + 20, pool))
+    print(f"PRECHECK {rows + 20} rows: {over} {said[:200]!r}", flush=True)
+    status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(1000, rows, pool))
+    time.sleep(0.5)
+    got = int(gauges().get("vellev_unflushed_bytes", 0)) >> 20
+    print(f"PRECHECK {rows} rows: {status} {said[:200] if status != 200 else b''!r}; unflushed {got}MiB, expected {expect}", flush=True)
+    good = over == 413 and status == 200 and abs(got - expect) <= max(4, expect // 25)
+    print(f"PRECHECK {'PASS' if good else 'FAIL'}", flush=True)
+    sys.exit(0 if good else 2)
+
 crashed = []
 first_stop = threading.Event()
 def sampled():
@@ -226,6 +241,22 @@ def said_backlog():
     return (f"{b.get('rows')} rows waiting in all tenants, {b.get('mib')} MiB (measured bytes a row times rows; "
             f"the gauge said {b.get('gauge')} MiB), built on {b.get('built')} GiB")
 
+def flushed():
+    """Wait until the tenant answers with nothing unflushed, and say what it holds, in MiB.
+    Asked while it is read: over the memory budget, one unused for a second may be let go,
+    and the gauges then read 0."""
+    began, seen = time.time(), {}
+    while time.time() - began < 600:
+        status, _said = call("POST", f"/v1/tenants/{names[0]}/collections/docs/list", json.dumps({"limit": 1}).encode())
+        time.sleep(0.3)
+        seen = gauges()
+        held = int(seen.get("vellev_tenants_resident_bytes", 0)) >> 20
+        if status == 200 and held and seen.get("vellev_unflushed_bytes") == 0:
+            return held
+        time.sleep(2)
+    print(f"OUTAGE VOID: still {int(seen.get('vellev_unflushed_bytes', 0)) >> 20} MiB unflushed after publishing", flush=True)
+    sys.exit(2)
+
 def fill():
     """FILL writes published on 4 GiB, where the node cannot be killed for them;
     then, at its own memory and with no segment able to be stored, writes until
@@ -242,7 +273,8 @@ def fill():
         return status, said
     first_stop.set()
     sampler.join()
-    # PUBLISH_FLUSH_ROWS: each published write is flushed, so none is left waiting.
+    # PUBLISH_FLUSH_ROWS: every published write is flushed, and waited for: one still
+    # unflushed as uploads are refused is replayed beside the write this case is about.
     remake(4, os.environ.get("PUBLISH_FLUSH_ROWS", ""))
     up()
     tries = 0
@@ -252,33 +284,20 @@ def fill():
         if status != 200:
             print(f"FILL publishing: {status} {said[:200]}", flush=True)
             time.sleep(2)
-        time.sleep(8)
+        flushed()
     assert taken == FILL - 1, f"only {taken} writes published"
     # PUBLISHED_MIB: publish on until the tenant holds this much, the last writes smaller.
     target = int(os.environ.get("PUBLISHED_MIB") or "0")
-    held_mib = lambda: int(gauges().get("vellev_tenants_resident_bytes", 0)) >> 20
-    while target and held_mib() < target and tries < 400:
+    held = flushed()
+    while target and held < target and tries < 400:
         tries += 1
-        gap = target - held_mib()
+        gap = target - held
         status, said = write(count if gap > 50 else max(100, count * gap // 50))
         if status != 200:
             print(f"FILL publishing: {status} {said[:200]}", flush=True)
-        time.sleep(8)
-    # Measured once the tenant answers, and asked while it is: over the memory
-    # budget, one unused for a second may be let go, and the gauge then reads 0.
-    held, answered = 0, False
-    for _ in range(200):
-        status, _said = call("POST", f"/v1/tenants/{names[0]}/collections/docs/list", json.dumps({"limit": 1}).encode())
-        answered = answered or status == 200
-        # Well inside that second. The gauge is as of the node's last sweep.
-        time.sleep(0.3)
-        if status == 200:
-            held = max(held, held_mib())
-            if target and held >= target:
-                break
-    assert answered, "the tenant never answered"
+        held = flushed()
     assert not target or held >= target, f"holds {held} MiB, not {target}"
-    print(f"FILL held after publishing: {held} MiB", flush=True)
+    print(f"FILL held after publishing: {held} MiB, none of it unflushed", flush=True)
     print(f"FILL published on 4 GiB: {taken + 1} writes of {count} rows; {state()}", flush=True)
     inside("; ".join(f"chmod 555 {b}" for b in blocks))
     remake(int(os.environ.get("BACKLOG_GB") or NODE_MEMORY))

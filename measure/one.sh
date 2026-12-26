@@ -8,7 +8,7 @@ docker run -d --name embed --network prove -p 127.0.0.1:58154:8000 -v "$here:/m:
 sleep 5
 void=0
 for kind in ${KIND:-made}; do
-  db="one_${kind}_${BODY_MIB:-32}" out="$here/one-$kind-${BODY_MIB:-32}"
+  db="one_${kind}_${BODY_MIB:-32}${PRECHECK:+_pre}" out="$here/one-$kind-${BODY_MIB:-32}${PRECHECK:+-pre}"
   docker exec pg psql -q -U vellev -c "create database $db" >/dev/null
   docker rm -f node >/dev/null 2>&1; docker volume rm data >/dev/null 2>&1; docker volume create data >/dev/null
   docker run --rm -u 0 -v data:/data -v models:/models --entrypoint chown "$image" 10001:10001 /data /models
@@ -26,6 +26,6 @@ for kind in ${KIND:-made}; do
   grep -v "^ROW" "$out.out"
   docker logs node > "$out.node.log" 2>&1
 done
-summary=$(grep -h "^DATA \|^WRITE \|^PUBLISH \|^FILL backlog\|^FILL held\|^SET \|^COPY \|^FIRST \|^FILL label\|^WAYOUT \|^TOOK \|^LOOPING\|^ARM \|^SWEEP\|^OUTAGE\|^NODE\|^ROWS\|^after counting" "$here"/one-*.out)
+summary=$(grep -h "^PRECHECK\|^DATA \|^WRITE \|^PUBLISH \|^FILL backlog\|^FILL held\|^SET \|^COPY \|^FIRST \|^FILL label\|^WAYOUT \|^TOOK \|^LOOPING\|^ARM \|^SWEEP\|^OUTAGE\|^NODE\|^ROWS\|^after counting" "$here"/one-*.out)
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '```\n%s\n```\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
 exit $void
