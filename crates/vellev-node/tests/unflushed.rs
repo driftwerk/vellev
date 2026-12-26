@@ -1359,7 +1359,8 @@ async fn deletes_alone_are_taken_however_far_past_the_share() {
         Node::new(coordinator.clone(), store.clone(), embedders, settings)
     };
     let first = node(None);
-    written(&tenant(&first, "acme").await, 0..200).await;
+    let acme = tenant(&first, "acme").await;
+    written(&acme, 0..200).await;
     first.shutdown().await;
     let second = node(Some(100 * 1024));
     let id = TenantId::new("acme").unwrap();
