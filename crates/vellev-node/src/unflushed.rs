@@ -695,14 +695,11 @@ impl Unflushed {
                 // A flush frees their vectors only where they are then read
                 // from local disk. What it adds is not counted here: the
                 // write may still be refused for good after it.
-                let frees = match work.writer.partition().keeps_local() {
-                    true => figures.unflushed_vectors,
-                    false => 0,
-                };
+                let frees = figures.unflushed_vectors;
                 // So too while flushes fail: a passing error of the store's is
                 // not for good, and they are tried on their backoff, however
                 // many writes ask.
-                if alone - frees <= allowed {
+                if alone - frees <= allowed && !work.failing() {
                     return Err(Refusal::Unflushed);
                 }
                 return Err(Refusal::Refused(NodeError::OverCapacity {

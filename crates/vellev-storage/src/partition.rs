@@ -4935,7 +4935,7 @@ impl Writer {
                 // And only where none is left with all the room there could
                 // be: one passed over is still to be made. Under this read,
                 // so that no delete comes between.
-                if reclaiming && merge.is_none() && !passed_over {
+                if reclaiming && merge.is_none() {
                     self.partition.state.stop_reclaiming(state);
                 }
                 let reckoned = merge.map(|merge| match limited {
