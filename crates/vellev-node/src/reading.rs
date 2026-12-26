@@ -809,7 +809,7 @@ impl Node {
         tenant: &TenantId,
         warmed: Option<usize>,
     ) -> Result<(Arc<Followed>, bool)> {
-        let following = {
+        let (following, joined) = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -820,12 +820,15 @@ impl Node {
             }
             let following = open.followers.entry(tenant.clone()).or_default().clone();
             following.asking.fetch_add(1, Ordering::Relaxed);
-            following
+            // What had failed before this read asked, and nothing after.
+            let joined = following.failures();
+            (following, joined)
         };
         let opened = Arc::new(AtomicBool::new(false));
         let (inner, id, opening) = (self.0.clone(), tenant.clone(), opened.clone());
-        let joined = following.failures();
         let followed = tokio::spawn(async move {
+            // Counted as gone however the load ends, a panic included.
+            let _asked = Asking(&inner, &id, &following);
             let open = || async {
                 if let Some(error) = following.failed_since(joined) {
                     return Err(error);
@@ -834,9 +837,7 @@ impl Node {
                 let opened = inner.following(&id, warmed, &following).await;
                 opened.map_err(|error| following.fails(error))
             };
-            let opened = following.copy.get_or_try_init(open).await.cloned();
-            inner.asked(&id, &following);
-            opened
+            following.copy.get_or_try_init(open).await.cloned()
         })
         .await
         .unwrap_or_else(|stopped| match stopped.try_into_panic() {
@@ -1209,6 +1210,16 @@ impl Inner {
 
 pub(crate) type Followers = HashMap<TenantId, Following>;
 
+/// One read asking for a copy, no longer counted once this is dropped: see
+/// [`Inner::asked`].
+struct Asking<'a>(&'a Inner, &'a TenantId, &'a Following);
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.0.asked(self.1, self.2);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1302,11 +1313,31 @@ mod tests {
         assert!(left.await.is_ok(), "an empty entry was left");
     }
 
+    fn notes() -> Collection {
+        Collection {
+            name: CollectionName::new("notes").unwrap(),
+            properties: vec![Property::new("title", DataType::Text).searchable()],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "stand-in".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: Distance::Cosine,
+            bm25: Bm25::default(),
+            access_rule: None,
+            backup: true,
+        }
+    }
+
     /// A store whose next get fails once told to.
     #[derive(Debug)]
     struct FailsOnce {
         inner: ObjectBlobs,
         fails: AtomicBool,
+        panics: AtomicBool,
     }
 
     #[async_trait]
@@ -1315,6 +1346,7 @@ mod tests {
             self.inner.put(key, bytes).await
         }
         async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+            assert!(!self.panics.swap(false, Ordering::SeqCst), "told to panic");
             if self.fails.swap(false, Ordering::SeqCst) {
                 return Err(StorageError::Blob {
                     key: key.into(),
@@ -1339,6 +1371,7 @@ mod tests {
         let store = Arc::new(FailsOnce {
             inner: ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
             fails: AtomicBool::new(false),
+            panics: AtomicBool::new(false),
         });
         let coordinator = Arc::new(MemoryCoordinator::default());
         let node = || {
@@ -1356,24 +1389,10 @@ mod tests {
         let tenant = TenantId::new("acme").unwrap();
         let writing = node();
         writing.create_tenant(&tenant).await.unwrap();
-        let notes = Mutation::CreateCollection(Box::new(Collection {
-            name: CollectionName::new("notes").unwrap(),
-            properties: vec![Property::new("title", DataType::Text).searchable()],
-            embedding: Embedding {
-                provider: EmbeddingProvider::None,
-                model: "stand-in".into(),
-                dimensions: 2,
-                query_prefix: None,
-                document_prefix: None,
-                properties: vec![],
-            },
-            distance: Distance::Cosine,
-            bm25: Bm25::default(),
-            access_rule: None,
-            backup: true,
-        }));
         let held = writing.tenant(&tenant).await.unwrap();
-        held.write(vec![notes]).await.unwrap();
+        held.write(vec![Mutation::CreateCollection(Box::new(notes()))])
+            .await
+            .unwrap();
         writing.shutdown().await;
 
         let reading = node();
@@ -1388,9 +1407,60 @@ mod tests {
         assert!(matches!(first, Err(NodeError::LoadFailed(_))), "{first:?}");
         let again = reading.copy_of(&tenant).await;
         assert!(again.is_ok(), "the second read did not load: {again:?}");
+        let kept = reading.0.opened().followers.get(&tenant).cloned();
+        assert!(
+            kept.is_some_and(|kept| Arc::ptr_eq(&kept, &waiter)),
+            "the second read did not take over the failed opening"
+        );
         reading.0.asked(&tenant, &waiter);
         assert_eq!(reading.copies(), 1);
         let (_, opened) = reading.copy_of(&tenant).await.unwrap();
         assert!(!opened, "loaded again");
+    }
+
+    /// DW-1214. A load that panics leaves no read counted as asking, and so
+    /// no opening behind.
+    #[tokio::test]
+    async fn a_load_that_panics_leaves_no_read_counted_as_asking() {
+        let store = Arc::new(FailsOnce {
+            inner: ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+            fails: AtomicBool::new(false),
+            panics: AtomicBool::new(false),
+        });
+        let coordinator = Arc::new(MemoryCoordinator::default());
+        let node = || {
+            let settings = Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            };
+            Node::new(
+                coordinator.clone(),
+                store.clone(),
+                Arc::new(Embedders::new(EmbedSettings::default())),
+                settings,
+            )
+        };
+        let tenant = TenantId::new("acme").unwrap();
+        let writing = node();
+        writing.create_tenant(&tenant).await.unwrap();
+        let held = writing.tenant(&tenant).await.unwrap();
+        held.write(vec![Mutation::CreateCollection(Box::new(notes()))])
+            .await
+            .unwrap();
+        writing.shutdown().await;
+
+        let reading = node();
+        store.panics.store(true, Ordering::SeqCst);
+        let read = tokio::spawn({
+            let (reading, tenant) = (reading.clone(), tenant.clone());
+            async move { reading.copy_of(&tenant).await.map(|_| ()) }
+        });
+        let read = read.await;
+        assert!(read.is_err_and(|read| read.is_panic()), "did not panic");
+        assert!(
+            !reading.0.opened().followers.contains_key(&tenant),
+            "an opening no read asks for was left"
+        );
+        reading.copy_of(&tenant).await.unwrap();
     }
 }

@@ -1211,7 +1211,8 @@ async fn a_read_taking_its_reader_again_waits_no_second_time() {
 async fn a_writer_does_not_wait_for_a_load_that_failed_before_loading() {
     let shared = Shared::new();
     shared.written(&["acme"]).await;
-    let node = shared.node();
+    // Short, so that a writer that did wait would give up, and not get in.
+    let node = shared.node_with(|told| told.copy_let_go_within = Duration::from_secs(1));
     shared.store.held.send_replace(Some("acme"));
     let read = tokio::spawn({
         let node = node.clone();
