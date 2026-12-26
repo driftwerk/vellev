@@ -36,6 +36,7 @@ use object_store::{
 };
 
 use crate::budget::{Budget, CacheMax, CacheStats, EVICTING_MARK, EVICT_LOCK};
+use crate::cache_counts::CacheCounts;
 use crate::coordinator::{Generation, LogPosition, PartitionKey};
 use crate::failures::{store_fault, Failures, StoreFault, StoreOp};
 use crate::format::verify;
@@ -989,6 +990,7 @@ impl Disk {
     /// waiting, and kept by whoever has it until the thread it works on
     /// is done, not only until it stops waiting for that.
     pub(crate) async fn loading(&self) -> std::io::Result<Loading> {
+        let _waiting = CacheCounts::process().loading_wait();
         let loading = self.loading.clone().acquire_owned();
         tokio::pin!(loading);
         let still_for = self.still_for;
@@ -2387,8 +2389,12 @@ impl CachedBlobs {
             },
             None => None,
         };
+        // Set where all that was left to do was to take away the copy of a
+        // file another write overtook, which is no copy failed.
+        let overtaken = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let written = self.disk.run(bytes.len(), {
             let bytes = bytes.clone();
+            let overtaken = overtaken.clone();
             move || {
                 let partial = partial(&path);
                 // Written whole before the key is locked, which is for the
@@ -2402,6 +2408,7 @@ impl CachedBlobs {
                 })();
                 let installing = tracked.install();
                 let moved = installing.moved(u64::from(wrote));
+                overtaken.store(moved && staged.is_ok(), Ordering::SeqCst);
                 let placed = match (&staged, moved) {
                     (Ok(()), false) => {
                         // Whatever copy there was is replaced, and with it
@@ -2435,6 +2442,11 @@ impl CachedBlobs {
                 true
             }
             Err(error) => {
+                // What is not found was taken away meanwhile.
+                if !overtaken.load(Ordering::SeqCst) && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    CacheCounts::process().copy_failed();
+                }
                 tracing::warn!(key, %error, "could not cache a file on local disk");
                 false
             }
@@ -2482,6 +2494,9 @@ impl CachedBlobs {
             begun: begun.clone(),
         };
         let (given_up, told) = (taking.given_up.clone(), self.disk.spills_are_told());
+        // As in `remember`.
+        let overtaken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let overtaken_in_step = overtaken.clone();
         let taken = self.disk.run(0, move || {
             begun.store(true, Ordering::SeqCst);
             let told = told.as_deref();
@@ -2503,6 +2518,7 @@ impl CachedBlobs {
             }
             if moved {
                 // Left to go with the spill.
+                overtaken_in_step.store(true, Ordering::SeqCst);
                 return away();
             }
             if given_up() {
@@ -2546,6 +2562,11 @@ impl CachedBlobs {
                 true
             }
             Err(error) => {
+                // What is not found was taken away meanwhile.
+                if !overtaken.load(Ordering::SeqCst) && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    CacheCounts::process().copy_failed();
+                }
                 tracing::warn!(key, %error, "could not keep a spill as a file's copy");
                 false
             }
@@ -2914,6 +2935,15 @@ impl Blobs for CachedBlobs {
             source: error.into(),
         };
         let _loading = self.disk.loading().await.map_err(unwritten)?;
+        // A step of the copy the disk did not do: not a turn not had, nor
+        // the store's failure to give the file. What is not found was taken
+        // away meanwhile, as a tenant's copies are forgotten, not refused.
+        let uncopied = |error: std::io::Error| {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                CacheCounts::process().copy_failed();
+            }
+            unwritten(error)
+        };
         let tracked = self.marks.track(key);
         let partial = partial(&path);
         let mut unfinished = Partial {
@@ -2929,7 +2959,7 @@ impl Blobs for CachedBlobs {
         });
         let begun = self.disk.run(0, begun);
         let fetched = async {
-            begun.await.map_err(unwritten)?;
+            begun.await.map_err(uncopied)?;
             let mut parts = self.inner.parts(key);
             while let Some(part) = parts.try_next().await? {
                 let bytes = part.len();
@@ -2938,7 +2968,7 @@ impl Blobs for CachedBlobs {
                     let mut copy = std::fs::File::options().append(true).open(partial)?;
                     copy.write_all(&part)
                 });
-                self.disk.run(bytes, written).await.map_err(unwritten)?;
+                self.disk.run(bytes, written).await.map_err(uncopied)?;
                 self.disk.progress().made(0);
             }
             // Room for what was fetched, made before it is put in place: if
@@ -2960,7 +2990,7 @@ impl Blobs for CachedBlobs {
                 crate::column::forget_summed(&to);
                 std::fs::rename(from, to).map(|()| true)
             });
-            let kept = renamed.await.map_err(unwritten)?;
+            let kept = renamed.await.map_err(uncopied)?;
             Ok((kept, reserved.filter(|_| kept)))
         };
         // A failure, like a caller that stops waiting, leaves the guard to
@@ -3081,6 +3111,12 @@ impl Blobs for CachedBlobs {
                 Ok(Linked::Linked(new))
             }
             Err(error) => {
+                // A copy that is not there, or lies on another disk, is no
+                // failure to make one.
+                use std::io::ErrorKind::{CrossesDevices, NotFound};
+                if !matches!(error.kind(), NotFound | CrossesDevices) {
+                    CacheCounts::process().copy_failed();
+                }
                 tracing::warn!(from, to, %error, "a copy on local disk is not linked to a new key");
                 Ok(Linked::Unlinked)
             }
@@ -3111,7 +3147,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::cache_counts::CacheCounts;
 
     use object_store::memory::InMemory;
 
@@ -4233,6 +4268,26 @@ mod tests {
         assert_eq!(CacheCounts::process().copies_failed(), 1);
     }
 
+    /// DW-1174: taking away the copy of a file another write overtook, and
+    /// failing to, is no copy failed. A directory stands where the copy
+    /// would be, so that it cannot be taken away.
+    #[tokio::test]
+    async fn a_copy_of_an_overtaken_file_not_taken_away_is_not_counted() {
+        let (dir, cached) = cache();
+        let key = vectors(1);
+        std::fs::create_dir_all(dir.path().join(&key).join("in-the-way")).unwrap();
+        let tracked = cached.marks.track(&key);
+        cached.marks.track(&key).count_a_write();
+        assert!(!cached.remember(&key, &frame(1), tracked, true).await);
+
+        let spills = tempfile::tempdir().unwrap();
+        let spill = crate::spill::tests::spill_in(spills.path()).await;
+        let tracked = cached.marks.track(&key);
+        cached.marks.track(&key).count_a_write();
+        assert!(!cached.take_up(&key, spill, tracked).await);
+        assert_eq!(CacheCounts::process().copies_failed(), 0);
+    }
+
     /// DW-1174: a file the store does not give is no failed copy.
     #[tokio::test]
     async fn a_file_the_store_does_not_give_is_no_failed_copy() {
@@ -4257,7 +4312,8 @@ mod tests {
         let given_up = tokio::time::timeout(Duration::from_millis(100), disk.loading());
         assert!(given_up.await.is_err(), "the turn is held");
         assert_eq!(waits().count, 2);
-        assert!(waits().sum >= 0.1, "{:?}", waits());
+        // A little under: the timeout's clock starts before the wait's.
+        assert!(waits().sum >= 0.09, "{:?}", waits());
 
         let (had, ()) = tokio::join!(disk.loading(), async {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4265,7 +4321,7 @@ mod tests {
         });
         had.unwrap();
         assert_eq!(waits().count, 3);
-        assert!(waits().sum >= 0.2, "{:?}", waits());
+        assert!(waits().sum >= 0.18, "{:?}", waits());
         assert!(waits().sum <= began.elapsed().as_secs_f64() + 0.1);
     }
 

@@ -9,10 +9,12 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use common::*;
+use object_store::memory::InMemory;
 use serde_json::{json, Value};
 use vellev::metrics::{self, Stage};
 use vellev_core::TenantId;
 use vellev_node::{Settings, LET_GO_FLUSH_WITHIN};
+use vellev_storage::blobs::{Blobs, CachedBlobs, ObjectBlobs};
 
 const HYBRID: &str = "/v1/tenants/{tenant}/collections/{collection}/hybrid";
 const LIST: &str = "/v1/tenants/{tenant}/collections/{collection}/list";
@@ -1701,6 +1703,19 @@ async fn what_the_disk_cache_hides_has_a_series_from_the_start() {
         reads_wait: Duration::from_millis(50),
     };
     let app = vellev::server::App::new([KEY.to_string()].into(), limits).watching_cache(dir.path());
+    // A file fetched, which waits for a turn; and two copies a cache does
+    // not take, a file standing where its directory would be.
+    let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let key = "t/0/vectors/a.vectors";
+    let file = bytes::Bytes::from_static(b"a file");
+    store.put(key, file.clone()).await.unwrap();
+    let cached = CachedBlobs::new(store.clone(), dir.path().join("cache"));
+    assert!(cached.fetch_local(key).await.unwrap().is_some());
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, b"in the way").unwrap();
+    let cached = CachedBlobs::new(store, blocked);
+    cached.put(key, file.clone()).await.unwrap();
+    cached.put(key, file).await.unwrap();
     let text = app.metrics().encoded();
     for name in [
         "vellev_cache_copy_failures_total",
@@ -1710,6 +1725,12 @@ async fn what_the_disk_cache_hides_has_a_series_from_the_start() {
     ] {
         assert!(sample(&text, name, &[]).is_some(), "{name}: {text}");
     }
+    // Each series its own count: no other test here fails a copy or has
+    // one taken away.
+    let value = |name: &str| sample(&text, name, &[]).unwrap();
+    assert!(value("vellev_cache_copy_failures_total") >= 2.0, "{text}");
+    assert_eq!(value("vellev_cache_vectors_held_total"), 0.0, "{text}");
+    assert!(value("vellev_cache_loading_wait_seconds_count") >= 1.0);
 }
 
 /// DW-692: a run of continuous backup that stalls is counted, by why, so

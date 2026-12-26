@@ -23,6 +23,7 @@ use crate::backups::{Choices, Held};
 use crate::blobs::{
     is_plain, Author, Blobs, Disk, Layout, Linked, Listed, Local, Spills, Transfers,
 };
+use crate::cache_counts::CacheCounts;
 use crate::catalog::Catalog;
 use crate::column::{self, Column, Gathering};
 use crate::coordinator::{
@@ -820,8 +821,9 @@ impl Partition {
     /// take the file, fails the load, to be tried again, and one that
     /// answers slowly is waited for as long as it gets on. Only from a
     /// store that keeps no copies at all, which a node is not run on, are
-    /// they fetched and held in memory; and anywhere but on Unix, where no
-    /// file is read in place.
+    /// they fetched and held in memory; anywhere but on Unix, where no file
+    /// is read in place; and where each copy fetched is taken away before it
+    /// is read, which is counted ([`CacheCounts::vectors_held`]).
     async fn column(&self, key: &str, held: Option<Column>) -> Result<Column> {
         self.own(key)?;
         let in_place = cfg!(unix);
@@ -852,9 +854,14 @@ impl Partition {
             // Taken away each time it was fetched, as a cache with too
             // little room may: read from the store into memory, slowly,
             // and not failed as a damaged file.
-            None | Some(Mapped::Gone) => {
+            kept @ (None | Some(Mapped::Gone)) => {
                 let (name, bytes) = (key.to_string(), self.blobs.get(key).await?);
-                blocking(move || Column::decode(&name, &bytes)).await?
+                let column = blocking(move || Column::decode(&name, &bytes)).await??;
+                // None is a store that keeps no copy to vanish.
+                if kept.is_some() {
+                    CacheCounts::process().vector_held();
+                }
+                Ok(column)
             }
         }
     }
@@ -889,7 +896,8 @@ impl Partition {
     /// `key`, read in place from the store's copy on local disk: the copy
     /// the put made, or, if that is not there or not whole, one fetched
     /// afresh, as a load would. `held`, the column as built, is kept only
-    /// where the store keeps no copies at all, or anywhere but on Unix.
+    /// where the store keeps no copies at all, anywhere but on Unix, or
+    /// where each copy fetched is taken away before it is read.
     ///
     /// A store meant to keep copies whose disk does not take one, or does
     /// not answer in time, fails the build at once: nothing is committed,
@@ -930,7 +938,10 @@ impl Partition {
                 )),
                 // Taken away each time it was fetched: the caller reads the
                 // file as it reads one with no copy on local disk.
-                Some(Mapped::Gone) => Ok(None),
+                Some(Mapped::Gone) => {
+                    CacheCounts::process().vector_held();
+                    Ok(None)
+                }
             }
         };
         match read.await {
@@ -6310,7 +6321,6 @@ mod tests {
     }
     use super::*;
     use crate::blobs::ObjectBlobs;
-    use crate::cache_counts::CacheCounts;
     use crate::coordinator::{Acquired, MemoryCoordinator};
     use object_store::memory::InMemory;
     use vellev_core::{

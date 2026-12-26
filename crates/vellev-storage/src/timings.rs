@@ -351,7 +351,7 @@ pub(crate) struct Histogram {
 }
 
 impl Histogram {
-    fn observe(&self, took: Duration) {
+    pub(crate) fn observe(&self, took: Duration) {
         let seconds = took.as_secs_f64();
         let bucket = BOUNDS
             .iter()

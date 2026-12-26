@@ -1030,12 +1030,12 @@ impl Collector for Counted {
             for (name, help, count) in [
                 (
                     "cache_copy_failures",
-                    "Copies of files the cache failed to make on local disk, as the disk refused (full, or a directory it may not write) or did not answer in time; merges' vectors as they are gathered are counted apart, in merge_spill_failures",
+                    "Copies of files (links of one to a new name among them) the cache failed to make on local disk, as the disk refused (full, or a directory it may not write) or did not answer in time; merges' vectors as they are gathered or read back to go up are counted apart, in merge_spill_failures",
                     cache.copies_failed(),
                 ),
                 (
                     "cache_vectors_held",
-                    "Times vectors were kept in memory because their copy on local disk was taken away each time it was fetched, as a cache with too little room may do",
+                    "Times a segment's vectors were not read from the cache's copy, taken away each time it was fetched, as a cache with too little room may do, and were held instead: read whole into memory on a load, or as built (a merge's in the mapping of the file it was gathered in)",
                     cache.vectors_held(),
                 ),
             ] {

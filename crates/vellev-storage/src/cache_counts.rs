@@ -1,6 +1,6 @@
 //! What a process's cache on local disk has had go wrong or kept it
-//! waiting (DW-1174): copies of files it failed to make, vectors held in
-//! memory as their copy kept vanishing, and the waits for a turn at a large
+//! waiting (DW-1174): copies of files it failed to make, vectors not read
+//! from their copy as it kept vanishing, and the waits for a turn at a large
 //! file. A node reads them for its metrics, so that one that is slow or
 //! filling up shows why.
 //!
@@ -9,6 +9,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(test))]
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use crate::timings::{Histogram, Seconds};
 
@@ -42,8 +43,10 @@ impl CacheCounts {
         self.copies_failed.load(Ordering::Relaxed)
     }
 
-    /// Times vectors were held in memory as their copy on local disk was
-    /// taken away each time it was fetched.
+    /// Times vectors were held otherwise than in their copy on local disk,
+    /// which was taken away each time it was fetched: read whole into
+    /// memory on a load, or kept as built (a merge's in the mapping of the
+    /// file it was gathered in).
     pub fn vectors_held(&self) -> u64 {
         self.vectors_held.load(Ordering::Relaxed)
     }
@@ -51,5 +54,34 @@ impl CacheCounts {
     /// How long each wait for a turn at a large file took.
     pub fn loading_waits(&self) -> Seconds {
         self.loading_waits.read()
+    }
+
+    pub(crate) fn copy_failed(&self) {
+        self.copies_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn vector_held(&self) {
+        self.vectors_held.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A wait for a turn that begins now, counted when what is returned
+    /// goes: with a turn, without one, or given up by whoever waited.
+    pub(crate) fn loading_wait(&'static self) -> LoadingWait {
+        LoadingWait {
+            counts: self,
+            began: Instant::now(),
+        }
+    }
+}
+
+/// See [`CacheCounts::loading_wait`].
+pub(crate) struct LoadingWait {
+    counts: &'static CacheCounts,
+    began: Instant,
+}
+
+impl Drop for LoadingWait {
+    fn drop(&mut self) {
+        self.counts.loading_waits.observe(self.began.elapsed());
     }
 }
