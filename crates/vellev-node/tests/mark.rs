@@ -1290,13 +1290,57 @@ async fn a_step_cut_before_the_re_base_is_finished_when_asked_again() {
     }
 }
 
+/// The commit rows of what was shipped are forgotten, as a restore window
+/// passed forgets them: what was shipped still says where the histories
+/// parted.
+#[tokio::test]
+async fn the_step_finds_the_parting_once_history_is_forgotten_up_to_what_was_shipped() {
+    let Some(parted) = parted(false).await else {
+        return;
+    };
+    let restored_to = parted.restored_to;
+    let acme = key("acme");
+    let run = parted.coordinator.shipping(&acme).await.unwrap();
+    assert_eq!(run.shipped, Some(restored_to));
+    parted
+        .coordinator
+        .forget_history(&acme, Duration::ZERO)
+        .await
+        .unwrap();
+    let rows = parted
+        .coordinator
+        .commits_after(&acme, run.incarnation, LogPosition(0), 1)
+        .await
+        .unwrap();
+    assert!(rows[0].position > restored_to, "{rows:?}");
+
+    let made = parted.step(RequestId::generate()).await.unwrap();
+    assert_eq!(made.shared, restored_to);
+    let record = records(&parted.backups).await;
+    assert_eq!(record.len(), 1);
+    let written = parted.backups.get(&record[0]).await.unwrap();
+    let said = format!("{{\"after\":{},\"before\":{}}}", restored_to.0, made.base.0);
+    assert_eq!(written, Bytes::from(said));
+    parted.tenant.write(vec![note(50)]).await.unwrap();
+    parted.ships_from(made.base).await;
+}
+
 /// Refused, with nothing committed or put: a fork over one head, which is
-/// damage; another reason; rows trimmed; and a record that cannot be read,
-/// which a restore does not take for no break either.
+/// damage; a fork at or below what is said to be shipped; another reason;
+/// rows trimmed with nothing said to be shipped, or with the link of what
+/// was shipped gone; and a record that cannot be read, which a restore does
+/// not take for no break either.
 #[tokio::test]
 async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
-    for by in ["damage", "another reason", "trimmed", "unreadable"] {
-        let Some(parted) = parted(false).await else {
+    for by in [
+        "damage",
+        "shipped past the fork",
+        "another reason",
+        "trimmed",
+        "link missing",
+        "unreadable",
+    ] {
+        let Some(parted) = parted(by == "shipped past the fork").await else {
             return;
         };
         let why = match by {
@@ -1316,7 +1360,16 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
             let set = format!("UPDATE vellev.shipping SET stalled = '{why}'");
             run_on(at, set).await;
         }
-        if by == "trimmed" {
+        if by == "shipped past the fork" {
+            let at = parted
+                .database
+                .admin
+                .clone()
+                .database(&parted.database.name);
+            let set = format!("UPDATE vellev.shipping SET shipped = {}", parted.newest.0);
+            run_on(at, set).await;
+        }
+        if by == "trimmed" || by == "link missing" {
             let at = parted
                 .database
                 .admin
@@ -1327,6 +1380,21 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
                 parted.restored_to.0
             );
             run_on(at, trim).await;
+        }
+        if by == "trimmed" {
+            let at = parted
+                .database
+                .admin
+                .clone()
+                .database(&parted.database.name);
+            let unsay = "UPDATE vellev.shipping SET shipped = NULL".to_string();
+            run_on(at, unsay).await;
+        }
+        if by == "link missing" {
+            let named = format!("/links/{:020}.link", parted.restored_to.0);
+            let shipped = held(&parted.backups).await;
+            let link = shipped.iter().find(|(key, _)| key.ends_with(&named));
+            parted.backups.delete(&link.unwrap().0).await.unwrap();
         }
         if by == "unreadable" {
             let shipped = held(&parted.backups).await;
@@ -1345,7 +1413,8 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
         match by {
             "damage" => not_restartable(refused, "damage"),
             "another reason" => not_restartable(refused, "another reason"),
-            "trimmed" => not_restartable(refused, "trimmed"),
+            "shipped past the fork" => not_restartable(refused, "is shipped"),
+            "trimmed" | "link missing" => not_restartable(refused, "trimmed"),
             _ => {
                 assert!(
                     matches!(

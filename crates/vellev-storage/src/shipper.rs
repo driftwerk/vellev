@@ -609,10 +609,17 @@ impl Shipper {
     /// `committed`, parted from the database's history (DW-1139): none, and
     /// why, where the stall is not of a database restored, or it cannot be
     /// told where the two parted.
+    ///
+    /// `shipped` is what the run has shipped, as the database has it. Its
+    /// links up to there are of the database's own history, and
+    /// `forget_history` keeps rows only from the one after: where the walk
+    /// down finds the rows trimmed, `shipped` is shared, if a link is there
+    /// and no row is kept at or below it.
     pub async fn parting(
         &self,
         incarnation: Incarnation,
         committed: LogPosition,
+        shipped: Option<LogPosition>,
         why: &str,
     ) -> Result<std::result::Result<Parting, String>> {
         let timeline = self.timeline(incarnation);
@@ -641,6 +648,13 @@ impl Shipper {
                     position.0
                 )));
             }
+            if let Some(shipped) = shipped.filter(|shipped| position <= *shipped) {
+                return Ok(Err(format!(
+                    "the run stalled at position {} though it says position {} is shipped: \
+                     it cannot be told where the histories parted",
+                    position.0, shipped.0
+                )));
+            }
         } else if !why.starts_with(STORE_AHEAD) {
             return Ok(Err(format!(
                 "the run stalled for another reason than a database restored: {why}"
@@ -650,16 +664,24 @@ impl Shipper {
         let (Some(lowest), Some(newest)) = (links.first().copied(), links.last().copied()) else {
             return Ok(Err("no link is shipped".into()));
         };
-        let Some(oldest_row) = row_at(LogPosition(1)).await? else {
-            return Ok(Err("no commit row is kept".into()));
+        let oldest = row_at(LogPosition(1)).await?.map(|row| row.position);
+        // What was shipped, where its row is no longer kept.
+        let unrowed = shipped.filter(|at| oldest.is_none_or(|oldest| *at < oldest));
+        let by_shipped = unrowed.filter(|at| *at <= committed && links.binary_search(at).is_ok());
+        let trimmed = || match oldest {
+            Some(oldest) => format!(
+                "the commit rows needed to tell where the histories parted are trimmed: \
+                 the oldest kept is at position {}",
+                oldest.0
+            ),
+            None => "no commit row is kept".into(),
         };
-        for position in links.into_iter().rev().filter(|at| *at <= committed) {
-            if position < oldest_row.position {
-                return Ok(Err(format!(
-                    "the commit rows needed to tell where the histories parted are trimmed: \
-                     the oldest kept is at position {}",
-                    oldest_row.position.0
-                )));
+        for position in links.iter().copied().rev().filter(|at| *at <= committed) {
+            if oldest.is_none_or(|oldest| position < oldest) {
+                return Ok(match by_shipped {
+                    Some(shared) => Ok(Parting { shared, newest }),
+                    None => Err(trimmed()),
+                });
             }
             let Some(row) = row_at(position).await? else {
                 continue;
@@ -672,6 +694,11 @@ impl Shipper {
                     newest,
                 }));
             }
+        }
+        // No row at all, or shipped, its row not kept, and no link of it:
+        // nothing below is guessed.
+        if oldest.is_none() || (unrowed.is_some() && by_shipped.is_none()) {
+            return Ok(Err(trimmed()));
         }
         Ok(Ok(Parting {
             shared: LogPosition(lowest.0.saturating_sub(1)),

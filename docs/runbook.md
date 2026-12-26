@@ -676,8 +676,9 @@ covered, as is a moment between the two commits. `shared` and earlier, and
 A step that failed part way is finished by running it again (over the API,
 with the same `x-vellev-request`). It is refused unless the run is stalled
 for one of the two reasons above, where the link and the commit at a fork
-name one head (damage), and where the commit rows needed to tell where the
-histories parted are trimmed.
+name one head (damage), at a fork at or below what is shipped, and where
+the commit rows needed to tell where the histories parted are trimmed and
+what was shipped does not settle it.
 
 **Before shipped history is ever cleared by retention, retention must be
 checked against breaks:** nothing is to switch it on until then.

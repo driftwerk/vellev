@@ -363,7 +363,7 @@ impl Inner {
             return Err(NodeError::UnknownTenant(tenant.clone()));
         };
         let parting = shipper
-            .parting(incarnation, committed.log_position, &why)
+            .parting(incarnation, committed.log_position, shipping.shipped, &why)
             .await?
             .map_err(refused)?;
         // A commit this request made before, and no run based at it yet.
