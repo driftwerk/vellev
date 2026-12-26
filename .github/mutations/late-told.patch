@@ -1,5 +1,5 @@
 diff --git a/crates/vellev-node/src/reading.rs b/crates/vellev-node/src/reading.rs
-index 7ef84a13..a8078058 100644
+index 0bf60de2..a1888278 100644
 --- a/crates/vellev-node/src/reading.rs
 +++ b/crates/vellev-node/src/reading.rs
 @@ -293,7 +293,7 @@ impl Opening {

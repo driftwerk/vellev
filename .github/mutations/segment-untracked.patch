@@ -1,0 +1,14 @@
+diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
+index 7cc3f83e..0e72ceac 100644
+--- a/crates/vellev-storage/src/partition.rs
++++ b/crates/vellev-storage/src/partition.rs
+@@ -1938,7 +1938,8 @@ impl Partition {
+                         Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
+                     });
+                     // In this order: what was decoded goes first.
+-                    (loaded, whole)
++                    drop(whole);
++                    (loaded, ())
+                 })
+                 .await?;
+                 // Held until it is decoded, unless the open ends first.
