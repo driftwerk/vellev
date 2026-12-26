@@ -1009,7 +1009,8 @@ struct Settling {
     /// Flushes under way: see [`FlushUnderWay`]. A flush takes its rows out of
     /// memory before it is counted in [`Self::flushed`].
     flushing: AtomicUsize,
-    /// Flushes that went through, or were given up on before they said.
+    /// Flushes a round is to follow: those of the node's own that went
+    /// through, and any given up on before they said.
     flushed: AtomicU64,
     /// [`Self::flushed`] as it stood at the start of the last round that
     /// went through. A round merges until a merge finds nothing to do, so
@@ -1040,10 +1041,10 @@ impl<'a> FlushUnderWay<'a> {
         }
     }
 
-    /// The flush ended, having gone through or not.
-    fn ended(mut self, went_through: bool) {
+    /// The flush ended, to be counted for a round to follow or not.
+    fn ended(mut self, counted: bool) {
         self.said = true;
-        if went_through {
+        if counted {
             self.settling.flushed.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -1609,14 +1610,17 @@ impl Tenant {
     }
 
     /// Whether no flush or merge is due or under way: fewer rows unflushed
-    /// than a flush, no flush under way, and every flush followed by a maintenance round that went through. Rows
-    /// fewer than a flush stay in memory, searched exactly, and leave the
-    /// tenant settled.
+    /// than a flush, no flush under way, no merge due of the segments held,
+    /// whatever wrote them, and every flush the node counts followed by a
+    /// maintenance round that went through. Rows fewer than a flush stay in
+    /// memory, searched exactly, and leave the tenant settled.
     fn settled(&self) -> bool {
         let settling = &self.work.settling;
         // In this order: rows a flush has taken are gone from the figures
         // while it is still under way, and it is counted before it is not.
-        self.figures().unflushed < self.work.flush_rows
+        let figures = self.figures();
+        figures.unflushed < self.work.flush_rows
+            && !figures.merge_due
             && settling.flushing.load(Ordering::SeqCst) == 0
             && settling.maintained.load(Ordering::SeqCst) >= settling.flushed.load(Ordering::SeqCst)
     }
@@ -1700,6 +1704,7 @@ impl Tenant {
             .restore_recorded(head.as_ref(), restore.clone(), adopting)
             .await
             .map_err(|error| self.work.told(error))?;
+        self.work.round_for_merge_due();
         Ok(Restored {
             restore,
             incarnation: self.work.writer.partition().incarnation(),
@@ -1926,7 +1931,9 @@ impl TenantWork {
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let flushed = self.writer.flush().await;
         self.flush_tried(flushed.is_ok());
-        under_way.ended(flushed.is_ok());
+        // Not counted for a round to follow: none is asked for, and whether
+        // it left a merge due is read from the segments.
+        under_way.ended(false);
         flushed.map_err(|error| self.failed(error))
     }
 
@@ -2041,6 +2048,9 @@ impl TenantWork {
         };
         loop {
             self.not_lost()?;
+            // So that one made due by deaths since reads as due while it is
+            // made.
+            self.writer.look_for_merge();
             let merged = self
                 .writer
                 .merge_giving_way(&|| self.hold.is_lost(), &|| false, flush_first)
@@ -2099,6 +2109,14 @@ impl TenantWork {
         }
     }
 
+    /// Have the maintenance task run a round now, if a merge is due: for
+    /// segments no flush of the node's told it of, as those found at an open.
+    fn round_for_merge_due(&self) {
+        if self.writer.partition().figures().merge_due {
+            self.round_due.notify_one();
+        }
+    }
+
     /// Make the curves of its segments' rows, if no other tenant is: one
     /// pass at a time on the node, another tenant's next round taking its
     /// turn. What is missing is worked out afresh each time, so a pass
@@ -2106,8 +2124,13 @@ impl TenantWork {
     async fn rows_passed(&self) {
         if let Ok(_one) = ROWS_PASSES.try_acquire() {
             self.settling.rows_passes.fetch_add(1, Ordering::SeqCst);
-            if let Err(error) = self.writer.rows_pass().await {
-                tracing::warn!(tenant = %self.id, %error, "the curves of segments' rows were not made");
+            match self.writer.rows_pass().await {
+                // Its commit flushes what is unflushed along.
+                Ok(Some(_)) => self.round_for_merge_due(),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(tenant = %self.id, %error, "the curves of segments' rows were not made");
+                }
             }
         }
     }
@@ -4786,6 +4809,7 @@ impl Inner {
         if !lost {
             self.flushing(&work, wanted, flushed.clone());
             self.maintaining(&work, flushed);
+            work.round_for_merge_due();
             self.unflushed.opened(&work);
             // Rows replayed by the open ask for no flush of their own.
             self.unflushed.relieve();

@@ -552,9 +552,12 @@ impl Partition {
         self.state.freeing()
     }
 
-    /// Count full segments in [`Self::figures`] as `merging` has them.
+    /// Count full segments, and tell a merge due, in [`Self::figures`] as
+    /// `merging` has them.
     fn merging_as(&self, merging: Merging) {
-        self.state.merging_as(merging);
+        let spills = self.blobs.spills();
+        let spilled = spills.as_ref().map(Spills::held_going_up);
+        self.state.merging_as(merging, spilled);
     }
 
     /// Hold the free of what a merge's commit takes out from now on, at the
@@ -4032,6 +4035,12 @@ impl Writer {
         })
         .await?;
         Ok(Some(position))
+    }
+
+    /// Look again at whether a merge is due, for [`Partition::figures`] to
+    /// say: deaths since the last change of segments are not told there.
+    pub fn look_for_merge(&self) {
+        self.partition.state.republish();
     }
 
     /// Carry out the merge the partition most needs, if any: replace a run

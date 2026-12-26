@@ -2438,6 +2438,10 @@ pub struct Figures {
     pub probes: Probes,
     /// As [`State::full_unclustered`], under the writer's [`Merging`].
     pub full_unclustered: usize,
+    /// Whether the segments have a merge due under the writer's [`Merging`],
+    /// one waiting for room included: as of the last change of segments, or
+    /// the last [`crate::Writer::look_for_merge`].
+    pub merge_due: bool,
 }
 
 impl State {
