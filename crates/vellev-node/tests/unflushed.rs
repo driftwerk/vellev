@@ -1208,6 +1208,8 @@ async fn a_tenant_with_nothing_to_flush_does_not_hold_up_one_waiting_behind_it()
     };
     let rows = brimmed(&empty, 0, long).await;
     empty.flush().await.unwrap();
+    // The round that follows, before the rows die.
+    until("never settled", || node.unsettled() == 0).await;
     let gone = (0..rows / 2).map(|n| Mutation::Delete {
         collection: CollectionName::new("notes").unwrap(),
         id: ObjectId(uuid::Uuid::from_u128(n)),
@@ -1227,7 +1229,7 @@ async fn a_tenant_with_nothing_to_flush_does_not_hold_up_one_waiting_behind_it()
     })
     .await;
     let dead = empty
-        .write((9000..9030).map(long).collect::<Vec<_>>())
+        .write((9000..9015).map(long).collect::<Vec<_>>())
         .await;
     assert!(matches!(dead, Err(NodeError::Full { .. })), "{dead:?}");
     let third = tenant(&node, "third").await;
