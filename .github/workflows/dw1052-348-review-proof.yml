@@ -1,0 +1,55 @@
+# Temporary, on a scratch branch only: never to be merged (DW-1052).
+name: DW-1052 scratch, the review of 348
+
+on:
+  push:
+    branches: [dw1052-348-review-proof2]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  after:
+    name: the dead rows test without its fix, then everything with it
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: The new test without its fix, expected to fail
+        run: |
+          git show 5ac2c508 -- crates | git apply -R
+          cargo test --locked -p vellev-node --test unflushed dead_rows_refuse_for_good_only 2>&1 | tee before.log
+          git checkout -q -- crates
+          grep -q "1 failed" before.log
+      - name: Tests
+        if: always()
+        run: cargo test --locked -p vellev-storage -p vellev-node -p vellev --no-fail-fast
+      - name: Clippy
+        if: always()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
