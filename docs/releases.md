@@ -525,8 +525,9 @@ whole (write beside it and rename), so that none is read half-written.
   `keyword_counted` and `hybrid_counted`, which add what a search did to a
   `Work`; the uncounted forms are unchanged.
 - **Vectors are never held in memory by a node with a cache directory**,
-  unless each copy fetched is taken away again before it is read. A tenant whose vectors the cache cannot take, or whose disk does not
-  answer, does not open, and is `unavailable` until it does.
+  unless each copy fetched is taken away again before it is read. A tenant
+  whose vectors the cache cannot take, or whose disk does not answer, does
+  not open, and is `unavailable` until it does.
 - **A merge gathers its vectors in the cache directory**, in a file of its
   own that becomes the merged segment's copy: what it holds in memory falls
   by its vectors' bytes at every stage but their upload, where it holds a

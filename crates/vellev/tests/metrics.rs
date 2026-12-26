@@ -1691,7 +1691,7 @@ async fn every_way_the_store_and_the_coordinator_can_fail_has_a_series_from_the_
 }
 
 /// DW-1174: what the disk cache has had go wrong or kept it waiting is
-/// there to alert on before any of it has happened.
+/// there to alert on before any of it has happened, and counts it.
 #[tokio::test]
 async fn what_the_disk_cache_hides_has_a_series_from_the_start() {
     let dir = tempfile::tempdir().unwrap();
@@ -1703,6 +1703,16 @@ async fn what_the_disk_cache_hides_has_a_series_from_the_start() {
         reads_wait: Duration::from_millis(50),
     };
     let app = vellev::server::App::new([KEY.to_string()].into(), limits).watching_cache(dir.path());
+    // There before anything of this test's has happened.
+    let before = app.metrics().encoded();
+    for name in [
+        "vellev_cache_copy_failures_total",
+        "vellev_cache_vectors_held_total",
+        "vellev_cache_loading_wait_seconds_count",
+        "vellev_cache_loading_wait_seconds_sum",
+    ] {
+        assert!(sample(&before, name, &[]).is_some(), "{name}: {before}");
+    }
     // A file fetched, which waits for a turn; and two copies a cache does
     // not take, a file standing where its directory would be.
     let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
@@ -1717,14 +1727,6 @@ async fn what_the_disk_cache_hides_has_a_series_from_the_start() {
     cached.put(key, file.clone()).await.unwrap();
     cached.put(key, file).await.unwrap();
     let text = app.metrics().encoded();
-    for name in [
-        "vellev_cache_copy_failures_total",
-        "vellev_cache_vectors_held_total",
-        "vellev_cache_loading_wait_seconds_count",
-        "vellev_cache_loading_wait_seconds_sum",
-    ] {
-        assert!(sample(&text, name, &[]).is_some(), "{name}: {text}");
-    }
     // Each series its own count: no other test here fails a copy or has
     // one taken away.
     let value = |name: &str| sample(&text, name, &[]).unwrap();

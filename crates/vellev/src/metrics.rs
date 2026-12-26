@@ -1030,7 +1030,7 @@ impl Collector for Counted {
             for (name, help, count) in [
                 (
                     "cache_copy_failures",
-                    "Copies of files (links of one to a new name among them) the cache failed to make on local disk, as the disk refused (full, or a directory it may not write) or did not answer in time; merges' vectors as they are gathered or read back to go up are counted apart, in merge_spill_failures",
+                    "Copies of files (links of one to a new name among them) the cache failed to make on local disk, as the disk refused (full, or a directory it may not write) or did not answer in time; merges' vectors as they are gathered or read back to go up are counted apart, in merge_spill_failures. A turn to write a copy that is not had is left out, and files not copied for want of room are in cache_writes_skipped",
                     cache.copies_failed(),
                 ),
                 (

@@ -816,8 +816,8 @@ impl Partition {
     ///
     /// With neither, a store that keeps copies fetches the file into its
     /// copy, a part at a time, and the copy is read in place. Vectors a
-    /// store keeps copies of are never read whole into memory: they may be
-    /// more than it holds. A copy whose disk does not answer, or does not
+    /// store keeps copies of are not read whole into memory, but for the
+    /// last case below: they may be more than it holds. A copy whose disk does not answer, or does not
     /// take the file, fails the load, to be tried again, and one that
     /// answers slowly is waited for as long as it gets on. Only from a
     /// store that keeps no copies at all, which a node is not run on, are

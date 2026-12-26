@@ -4301,28 +4301,81 @@ mod tests {
     /// whether it was had or whoever waited gave up.
     #[tokio::test]
     async fn a_wait_for_a_turn_at_a_large_file_is_timed() {
+        use futures::FutureExt;
         let disk = Disk::new(Duration::from_secs(10), 20 * 1024 * 1024, 4)
             .loading_at_once(1)
             .unwrap();
         let waits = || CacheCounts::process().loading_waits();
+        let began = std::time::Instant::now();
         let held = disk.loading().await.unwrap();
         assert_eq!(waits().count, 1);
 
-        let began = std::time::Instant::now();
-        let given_up = tokio::time::timeout(Duration::from_millis(100), disk.loading());
-        assert!(given_up.await.is_err(), "the turn is held");
+        // Each wait is polled once before the sleep, so that its own clock
+        // has started before the sleep's.
+        let mut given_up = Box::pin(disk.loading());
+        assert!((&mut given_up).now_or_never().is_none(), "the turn is held");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(given_up);
         assert_eq!(waits().count, 2);
-        // A little under: the timeout's clock starts before the wait's.
-        assert!(waits().sum >= 0.09, "{:?}", waits());
+        assert!(waits().sum >= 0.1, "{:?}", waits());
 
-        let (had, ()) = tokio::join!(disk.loading(), async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            drop(held);
-        });
-        had.unwrap();
+        let mut had = Box::pin(disk.loading());
+        assert!((&mut had).now_or_never().is_none(), "the turn is held");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+        had.await.unwrap();
         assert_eq!(waits().count, 3);
-        assert!(waits().sum >= 0.18, "{:?}", waits());
-        assert!(waits().sum <= began.elapsed().as_secs_f64() + 0.1);
+        assert!(waits().sum >= 0.2, "{:?}", waits());
+        assert!(waits().sum <= began.elapsed().as_secs_f64());
+    }
+
+    /// DW-1174: a copy the disk has no thread for is one it failed to make.
+    #[tokio::test]
+    async fn a_copy_no_thread_comes_free_for_is_counted() {
+        let (_dir, cached) = cache();
+        let disk = Disk::new(Duration::from_millis(100), 20 * 1024 * 1024, 1);
+        // The only thread is kept by a step that does not end.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let stuck = disk.run(0, move || {
+            let _ = held.recv();
+            Ok(())
+        });
+        assert!(stuck.await.is_err());
+        let cached = cached.on(disk);
+        cached.put(&vectors(1), frame(1)).await.unwrap();
+        assert_eq!(CacheCounts::process().copies_failed(), 1);
+        drop(release);
+    }
+
+    /// DW-1174: so is one whose step the disk does not answer in time.
+    #[tokio::test]
+    async fn a_copy_the_disk_does_not_answer_for_in_time_is_counted() {
+        let told = Arc::new(crate::spill::SpillsTold::default());
+        told.taken_up_in.store(1_000, Ordering::SeqCst);
+        let disk =
+            Disk::new(Duration::from_millis(100), 20 * 1024 * 1024, 4).spills_told(told.clone());
+        let (_dir, cached) = cache();
+        let cached = cached.on(disk);
+        let spills = tempfile::tempdir().unwrap();
+        let spill = crate::spill::tests::spill_in(spills.path()).await;
+        let bytes = Bytes::copy_from_slice(spill.bytes());
+        cached.put_spilled(&vectors(1), bytes, spill).await.unwrap();
+        assert_eq!(CacheCounts::process().copies_failed(), 1);
+    }
+
+    /// DW-1174: a turn to write a copy that is not had is no copy the disk
+    /// failed to make.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_not_had_to_fetch_a_copy_is_not_counted_as_a_failed_copy() {
+        let disk = Disk::new(Duration::from_secs(10), 20 * 1024 * 1024, 4)
+            .loading_at_once(1)
+            .unwrap();
+        let (_dir, cached) = cache();
+        let cached = cached.on(disk.clone());
+        cached.inner.put(&vectors(1), frame(1)).await.unwrap();
+        let _stuck = disk.loading().await.unwrap();
+        assert!(cached.fetch_local(&vectors(1)).await.is_err());
+        assert_eq!(CacheCounts::process().copies_failed(), 0);
     }
 
     /// A file's copy on local disk is given to another key that holds the
