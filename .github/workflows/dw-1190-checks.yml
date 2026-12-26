@@ -1,0 +1,157 @@
+name: DW-1190 checks
+
+on:
+  push:
+    branches: [dw-1190-check]
+
+# Each push has a group of its own: no other run is cancelled by this one, and
+# this one is cancelled by none.
+concurrency:
+  group: dw-1190-checks-${{ github.sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+  VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+
+jobs:
+  # The tests as they stand, all passing, on a database that is there: a test
+  # that skipped for want of one fails the job.
+  tests:
+    name: Tests and clippy
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Storage
+        run: |
+          set -o pipefail
+          cargo test --locked -p vellev-storage --test coordinator --test held_reads \
+            -- --nocapture | tee storage.log
+          ! grep -q 'is not set; skipping' storage.log
+          grep -q '^test postgres::the_committed_state_and_its_holder_are_read_in_one_call ... ok' storage.log
+          grep -q '^test memory::the_committed_state_and_its_holder_are_read_in_one_call ... ok' storage.log
+          grep -q '^test a_bounded_coordinator_passes_committed_held_on_as_one_call ... ok' storage.log
+      - name: Node
+        run: |
+          set -o pipefail
+          cargo test --locked -p vellev-node --test strong_read --test mark \
+            -- --nocapture | tee node.log
+          ! grep -q 'is not set; skipping' node.log
+          grep -q '^test a_strong_read_on_the_writer_asks_the_coordinator_once ... ok' node.log
+          grep -q '^test a_strong_read_past_the_committed_position_asks_the_coordinator_once ... ok' node.log
+      - name: Clippy
+        run: cargo clippy --locked -p vellev-storage -p vellev-node --all-targets -- -D warnings
+
+  # Each undo is made alone on this commit, and the test that matches it must
+  # fail on its assertion: not pass, not fail to compile, not fail on another.
+  # Bounded passes the one call on: without its override, the default makes two
+  # calls of the inner coordinator.
+  undo-bounded:
+    name: Undo, Bounded's override
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Undo
+        run: |
+          python3 .github/scripts/dw-1190-undo.py bounded
+          git diff --stat
+      - name: Must fail on its call count
+        run: |
+          .github/scripts/expect-failure.sh \
+            'one call of the inner coordinator, and not the two the default makes' \
+            cargo test --locked -p vellev-storage --test held_reads \
+            -- a_bounded_coordinator_passes_committed_held_on_as_one_call --exact
+
+  # The strong read takes the holder from the one read: with the separate
+  # reads back, a read makes (1, 0, 0) or (1, 1, 0) calls, not (0, 0, 1).
+  undo-reading:
+    name: Undo, one read in the strong read
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Undo
+        run: |
+          python3 .github/scripts/dw-1190-undo.py reading
+          git diff --stat
+      - name: The node test, no database, must fail on its call count
+        run: |
+          .github/scripts/expect-failure.sh \
+            '(committed, holder, committed_held) calls made by the read' \
+            cargo test --locked -p vellev-node --test strong_read \
+            -- a_strong_read_on_the_writer_asks_the_coordinator_once --exact
+      - name: The test on a database must fail on its call count
+        run: |
+          .github/scripts/expect-failure.sh \
+            '(committed, holder, committed_held) calls made by the read' \
+            cargo test --locked -p vellev-node --test mark \
+            -- a_strong_read_past_the_committed_position_asks_the_coordinator_once --exact --nocapture
+
+  # A lease that has run out by the database's clock is held by nobody: with
+  # the holder returned as the row has it, the scenario fails at "run out".
+  undo-case:
+    name: Undo, the lease's expiry in the SELECT
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Undo
+        run: |
+          python3 .github/scripts/dw-1190-undo.py case
+          git diff --stat
+      - name: Must fail on the Postgres scenario
+        run: |
+          .github/scripts/expect-failure.sh \
+            "run out, by the coordinator's clock" \
+            cargo test --locked -p vellev-storage --test coordinator \
+            -- postgres::the_committed_state_and_its_holder_are_read_in_one_call --exact --nocapture
