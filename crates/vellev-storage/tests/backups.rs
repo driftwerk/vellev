@@ -3135,6 +3135,19 @@ async fn a_file_the_backup_store_answers_not_found_for_is_not_taken_as_gone() {
 
 #[tokio::test]
 async fn a_damaged_index_file_does_not_stop_a_backup() {
+    index_damaged_by(|frame| *frame.last_mut().unwrap() ^= 1).await;
+}
+
+/// The two bytes after the kind say the format (see `format`): damaged so,
+/// the file reads as one a newer release wrote.
+#[tokio::test]
+async fn an_index_file_whose_version_byte_is_damaged_does_not_stop_a_restore() {
+    index_damaged_by(|frame| frame[5] = 0xff).await;
+}
+
+/// Back up and restore a partition one of whose index files `damage` has
+/// been done to.
+async fn index_damaged_by(damage: fn(&mut [u8])) {
     let cluster = Cluster::new().await;
     let writer = cluster.writer().await.merging_with(Merging {
         clustered_above: 4_000,
@@ -3163,7 +3176,7 @@ async fn a_damaged_index_file_does_not_stop_a_backup() {
         .find(|file| file.ends_with(".index"))
         .expect("an index file");
     let mut damaged = cluster.blobs.get(index).await.unwrap().to_vec();
-    *damaged.last_mut().unwrap() ^= 1;
+    damage(&mut damaged);
     let damaged = Bytes::from(damaged);
     cluster.blobs.put(index, damaged.clone()).await.unwrap();
 

@@ -3351,14 +3351,22 @@ impl Writer {
             self.still(held)?;
             let _one = indexing.lock().await;
             let frame = source.get(&index).await?;
-            self.copy_stamped(&index, crate::format::stamp(&frame))?;
+            // Its stamp is believed only once the file is seen to be whole,
+            // as decoding it sees first: a damaged one that reads as newer
+            // is as unreadable as any other. A segment or its vectors
+            // damaged so fail the restore whatever their stamp says.
             match rekeyed_index(&index, &frame, &meta.key, &names.segment) {
                 Ok(rekeyed) => {
+                    self.copy_stamped(&index, crate::format::stamp(&frame))?;
                     drop(frame);
                     blobs.put(&names.index, rekeyed).await?;
                     files.push((index, names.index));
                 }
                 Err(error) => {
+                    // Whole, and written by a release newer than this one.
+                    if matches!(error, StorageError::UnsupportedVersion { .. }) {
+                        self.copy_stamped(&index, crate::format::stamp(&frame))?;
+                    }
                     tracing::warn!(key = index, %error, "a segment's index file is not copied");
                     unused = Some(index);
                 }
