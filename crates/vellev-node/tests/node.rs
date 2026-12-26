@@ -5085,10 +5085,10 @@ async fn a_restore_from_a_backup_pruned_since_is_answered_as_it_was() {
     ));
 }
 
-/// DW-1042: a restore from a backup that leaves a merge due is followed by a
-/// round at once, not at the next look.
+/// DW-1042: a restore from a backup that leaves a merge due reads as
+/// unsettled.
 #[tokio::test]
-async fn a_restore_from_a_backup_with_a_merge_due_is_merged_at_once() {
+async fn a_restore_from_a_backup_with_a_merge_due_is_unsettled() {
     let cluster = Cluster::new();
     let store: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
     let node = cluster.node_from(Settings {
@@ -5114,12 +5114,9 @@ async fn a_restore_from_a_backup_with_a_merge_due_is_merged_at_once() {
     node.restore_backup(&acme, backup.id, RequestId::generate())
         .await
         .unwrap();
-    assert!(
-        settled_within(&node, Duration::from_secs(10)).await,
-        "no round was asked for"
-    );
     let restored = node.tenant(&acme).await.unwrap();
-    assert_eq!(restored.read(|state| state.segments().count()), 1);
+    assert_eq!(restored.read(|state| state.segments().count()), 4);
+    assert_eq!(node.unsettled(), 1, "read as settled with its merge due");
     node.shutdown().await;
 }
 

@@ -2434,23 +2434,15 @@ async fn a_flush_first_that_fails_wakes_the_flush_task_and_loses_nothing() {
 
     let next = node_on_shared(&coordinator, &store, |settings| {
         settings.flush_rows = NOTES as usize;
-        // Long enough to look at what the failed merge left.
-        settings.flush_backoff = Duration::from_secs(2);
+        settings.flush_backoff = Duration::from_millis(100);
     });
-    // Set before the open, whose round makes the merge due.
-    store.failing.store(2, Ordering::SeqCst);
     let opened = next.tenant(&tenant("merging")).await.unwrap();
-    until(30, "the merge never ended", || {
-        store.failing.load(Ordering::SeqCst) == 0
-            && next.flushing().failed == 1
-            && next.merge_builds().under_way() == 0
-    })
-    .await;
     assert_eq!(opened.read(State::rows), rows, "rows lost");
     assert_eq!(opened.read(State::unflushed), NOTES as usize);
-    assert_eq!(
-        opened.read(|state| state.segments().count()),
-        4,
+    store.failing.store(2, Ordering::SeqCst);
+    let compacted = within(60, "the merge never ended", opened.compact(Duration::ZERO));
+    assert!(
+        compacted.await.is_err(),
         "the rule is of a merge that failed"
     );
     assert_eq!(next.flushing().failed, 1, "its flush first was not made");
@@ -3072,10 +3064,10 @@ async fn a_merge_due_from_checkpoints_the_node_did_not_count_is_unsettled() {
     node.shutdown().await;
 }
 
-/// DW-1042: a tenant opened with a merge due is unsettled from the open, and
-/// a round is run for it then, not at the first look an hour later.
+/// DW-1042: a tenant opened with a merge due is unsettled from the open,
+/// before any round, and settled once the merge is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_tenant_opened_with_a_merge_due_is_unsettled_and_merged_at_once() {
+async fn a_tenant_opened_with_a_merge_due_is_unsettled_until_it_is_made() {
     let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::default());
     let store = failing_flushes();
     let set = |settings: &mut Settings| settings.tenant_idle = Duration::from_secs(60 * 60);
@@ -3084,17 +3076,11 @@ async fn a_tenant_opened_with_a_merge_due_is_unsettled_and_merged_at_once() {
     first.shutdown().await;
 
     let second = node_on_shared(&coordinator, &store, set);
-    let builds = second.merge_builds().clone();
-    builds.hold(Some(Holding::UntilLetGo));
     let held = second.tenant(&tenant("acme")).await.unwrap();
     assert_eq!(second.unsettled(), 1, "read as settled with its merge due");
-    until(10, "no round was run for the merge due", || {
-        builds.held() == 1
-    })
-    .await;
-    builds.hold(None);
-    until(30, "the node never settled", || second.unsettled() == 0).await;
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
     assert_eq!(held.read(|state| state.segments().count()), 1);
+    assert_eq!(second.unsettled(), 0);
     second.shutdown().await;
 }
 
