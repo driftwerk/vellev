@@ -754,8 +754,7 @@ shipped, and is then started again only if what it shipped settles it (see
    - a refusal that passes: ask again. A `503` usually passes by itself. If it
      says to stop or upgrade a node, or to run `renew-era`, do that first, then
      ask again. For `renew-era`, follow "What to do" under "A database restored
-     to an earlier time (DW-997)". If it says `no room on local disk for`, tell
-     the maintainers at once. Two `409`s pass too, `is being backed up or
+     to an earlier time (DW-997)". Two `409`s pass too, `is being backed up or
      restored from a backup already` and `is being restored already, as another
      request asked`. If the same refusal keeps coming for an hour, tell the
      maintainers, with the refusal;
@@ -1073,11 +1072,14 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
 4. With continuous backup on, take an ordinary backup of every tenant now,
    whatever its status says. A tenant whose shipped links reach past its
    restored position will stall, but it may show `ok` until its first new
-   write. Look at its status again after that write, and watch
-   `vellev_shipping_partitions_stalled`. `renew-era` does not change a stall:
-   see "Starting shipping again after the database was restored", and keep
-   taking ordinary backups until shipping has been started again and the
-   status still shows `ok` after a new write. Do not edit the shipping rows by
+   write, and for a while after it: the stall is noticed at a later sweep.
+   Read its status just after that write, note `committed`, and look a minute
+   after the write: backup is sound only if the status is `ok` and `shipped`
+   has reached that `committed`. Watch `vellev_shipping_partitions_stalled`
+   too. `renew-era` does not change a stall: see "Starting shipping again
+   after the database was restored". For a tenant that stalls, keep taking
+   ordinary backups until shipping has been started again and, after a new
+   write, its status passes the same check. Do not edit the shipping rows by
    hand.
 
 **Do not roll back to get rid of the alarm.** The release before serves a
