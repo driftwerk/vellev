@@ -8,6 +8,12 @@
 //! memory twice. Warming keeps to a share of the memory budget, and a copy
 //! it opens counts as not used, the coldest the node holds, until someone
 //! reads it.
+//!
+//! Warming does not wait for room: once its share is filled, by the tenants
+//! being opened at that moment too, it stops. One large open while the node
+//! starts can so end it early. What it had not come to drops off the list at
+//! its next write, so a later start does not warm it either, unless it was
+//! used since.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -88,7 +94,9 @@ impl Node {
     /// so a node warms tenants another node writes for as safely as any.
     /// Passed over: a tenant this node does not serve, one it wrote for,
     /// one gone since, and, once warming has filled its share of the
-    /// memory budget, the rest.
+    /// memory budget, the rest. Tenants being opened count in that share, and
+    /// warming does not look again once they are done: what it stopped short
+    /// of stays unwarmed, and drops off the list at its next write.
     pub fn warming(&self) {
         let Some(path) = self.0.settings.warm.clone() else {
             return;
@@ -147,7 +155,7 @@ impl Node {
                 return;
             }
             if let Some(budget) = budget {
-                if self.resident().saturating_add(largest) > budget {
+                if self.0.held_by_either().saturating_add(largest) > budget {
                     tracing::info!(budget, "warming stopped at its share of the memory budget");
                     return;
                 }
@@ -166,13 +174,14 @@ impl Node {
             tried();
             match copied {
                 Ok((copy, opened)) => {
-                    let size = copy.resident();
+                    let figures = copy.figures();
+                    let size = figures.counted().max(figures.resident);
                     largest = largest.max(size);
                     let over = self
                         .0
                         .settings
                         .memory
-                        .is_some_and(|memory| self.resident() > memory);
+                        .is_some_and(|memory| self.0.held_by_either() > memory);
                     if over {
                         if opened {
                             self.0.forget_follower(tenant, &copy);

@@ -489,6 +489,9 @@ pub(crate) struct Loaded {
     pub tokenized_at_once: usize,
     /// What its rows and indexes come to, if worked out as they were built.
     pub parts: Option<Parts>,
+    /// What a segment already in a state was charged; none for one this
+    /// load reads.
+    pub charged: Option<isize>,
 }
 
 impl Loaded {
@@ -501,7 +504,36 @@ impl Loaded {
             tokenized_on: 0,
             tokenized_at_once: 0,
             parts: None,
+            charged: None,
         }
+    }
+
+    /// Whether this is a segment held already whose indexes `catalog` has
+    /// back a collection they have nothing of.
+    pub(crate) fn to_index_again(&self, catalog: &Catalog) -> bool {
+        (self.indexes.as_ref()).is_some_and(|held| self.lacking(held, catalog))
+    }
+
+    /// A segment held already, its indexes built again under `catalog`, and
+    /// what that took. Where it had none of any collection, what they come
+    /// to beyond their reckoning is added to its charge. Where it had some,
+    /// those are made again too, and its charge was for them: it is charged
+    /// afresh for the indexes alone, what its file takes beyond its
+    /// reckoning left out. Only with nothing else being booked to the
+    /// account meanwhile.
+    pub(crate) fn indexed_again(self, key: &str, catalog: &Catalog) -> Result<(Self, isize)> {
+        let had = (self.indexes.as_ref()).is_some_and(|held| !held.is_empty());
+        let before = crate::account::net();
+        let mut again = self.indexed_now(key, catalog)?;
+        let took = before.zip(crate::account::net());
+        let took = took.map(|(before, now)| now - before);
+        let reckoned = again.indexes.as_deref().map_or(0, indexes_bytes)
+            + again.parts.as_ref().map_or(0, Parts::resident);
+        if let (Some(charged), Some(took)) = (again.charged, took) {
+            let kept = if had { 0 } else { charged };
+            again.charged = Some(kept + took - reckoned as isize);
+        }
+        Ok((again, took.unwrap_or(0)))
     }
 
     /// The segment with its indexes built, under the collections of
@@ -662,6 +694,10 @@ struct Segment {
     gone: Gone,
     /// About how many bytes the segment takes in memory.
     resident: usize,
+    /// What the load that read it took for it beyond [`Self::resident`], or
+    /// less than it: its share of the load's charge (node memory note,
+    /// M6b). None until that load charges it.
+    charged: Option<isize>,
     /// What its rows and indexes come to, for a merge's reckoning.
     parts: Parts,
 }
@@ -1657,6 +1693,9 @@ struct Memtable {
     indexes: Indexes,
     /// About how many bytes `rows` take, with what indexes them.
     bytes: usize,
+    /// What replaying logs into these rows took beyond what they are
+    /// reckoned at, or less than it, until the first flush.
+    charged: isize,
     /// What `rows` come to for a flush's reckoning.
     sizes: Sizes,
     /// For each collection, how many versions of its rows with a vector
@@ -1798,6 +1837,17 @@ impl LiveRows for HashMap<RowKey, Location> {
 /// committed files.
 #[derive(Debug, Clone, Default)]
 pub struct State {
+    /// What the load that last charged the segments took for those it read.
+    segments_took: isize,
+    /// What the load that made this state took to build what it holds over
+    /// every row, its row map among it: no one segment's, and made afresh by
+    /// each load, so never carried to the next.
+    built_took: isize,
+    /// How many rows were live as the load charged [`Self::built_took`],
+    /// which is charged in the share of them that still are. Counted after the
+    /// manifest's own logs are replayed, `built_took` measured before: not
+    /// the same moment.
+    built_over: usize,
     position: LogPosition,
     head: Option<String>,
     /// The latest checkpoint's key.
@@ -2424,6 +2474,8 @@ pub(crate) fn curves(indexes: &Indexes) -> Vec<SegmentCurve> {
 pub struct Figures {
     /// As [`State::resident`].
     pub resident: usize,
+    /// As [`State::charge`].
+    pub charge: isize,
     /// As [`State::unflushed`].
     pub unflushed: usize,
     /// As [`State::unflushed_bytes`].
@@ -2452,7 +2504,73 @@ pub struct Figures {
     pub merge_due: bool,
 }
 
+impl Figures {
+    /// What the partition is held to the memory budget at: what it is
+    /// reckoned to take, put right by what its loads took.
+    pub fn counted(&self) -> usize {
+        self.resident.saturating_add_signed(self.charge)
+    }
+}
+
 impl State {
+    /// What the loads of what is held took beyond [`Self::resident`], or
+    /// less than it where negative (node memory note, M6b).
+    pub fn charge(&self) -> isize {
+        let segments = self.segments.iter();
+        let segments: isize = segments.filter_map(|segment| segment.charged).sum();
+        segments + self.built_charge() + self.memtable.charged
+    }
+
+    /// What building the state over its rows took, scaled by the rows live
+    /// now against those live when it was measured, so that deletes and
+    /// dropped collections take their part of it with them; and never more
+    /// than was measured, however many rows are written since. The state's
+    /// whole charge can still rise above what the load took: where rows the
+    /// load's replay deleted are written again, this share comes back, and the
+    /// memtable's, worked out without it, stays until a flush.
+    fn built_charge(&self) -> isize {
+        if self.built_over == 0 {
+            return self.built_took;
+        }
+        let left = self.live.len().min(self.built_over);
+        (self.built_took as i128 * left as i128 / self.built_over as i128) as isize
+    }
+
+    /// Charge the segments a load has just read with what it took for them,
+    /// `took`, beyond what they are reckoned at, each by its size.
+    /// What building the state over them all took is `built`.
+    /// What segments held already took to be indexed again is `again`,
+    /// charged to them already.
+    pub(crate) fn charge_segments(&mut self, took: isize, built: isize, again: isize) {
+        self.segments_took = took + again;
+        self.built_took = built;
+        self.built_over = self.live.len();
+        let unread = |segment: &&mut Segment| segment.charged.is_none();
+        let read: usize = (self.segments.iter_mut().filter(unread))
+            .map(|segment| segment.resident)
+            .sum();
+        let excess = took as i128 - read as i128;
+        for segment in self.segments.iter_mut().filter(unread) {
+            let share = excess * segment.resident as i128 / read.max(1) as i128;
+            segment.charged = Some(share as isize);
+        }
+        // With none read, it is no segment's. One read is reckoned at some
+        // bytes even with no rows, so it has a size to take its share by.
+        // Moved, not copied: the memtable's share is what is left of the
+        // load after both.
+        if read == 0 {
+            self.built_took += excess as isize;
+            self.segments_took -= excess as isize;
+        }
+    }
+
+    /// Charge the memtable with what a load that has ended, temporaries and
+    /// all, holds beyond its segments and what the rows are reckoned at.
+    pub(crate) fn charge_memtable(&mut self, holds: isize) {
+        let reckoned = self.unflushed_bytes() as isize;
+        self.memtable.charged = holds - self.segments_took - self.built_charge() - reckoned;
+    }
+
     /// The epoch of the content this state holds.
     pub fn epoch(&self) -> Epoch {
         self.epoch
@@ -2493,6 +2611,7 @@ impl State {
     pub fn figures(&self) -> Figures {
         let mut figures = Figures {
             resident: self.resident(),
+            charge: self.charge(),
             unflushed: self.unflushed(),
             unflushed_bytes: self.unflushed_bytes(),
             probes: self.probes(),
@@ -2953,6 +3072,7 @@ impl State {
                 tokenized_on: 0,
                 tokenized_at_once: 0,
                 parts: Some(segment.parts.clone()),
+                charged: Some(segment.charged.unwrap_or(0)),
             };
             (segment.meta.key.as_str(), loaded)
         })
@@ -3083,7 +3203,12 @@ impl State {
     ) -> Result<()> {
         let indexes = loaded.indexed(&meta.key, &self.catalog)?;
         let parts = loaded.parts_of(&indexes);
-        let Loaded { file, vectors, .. } = loaded;
+        let Loaded {
+            file,
+            vectors,
+            charged,
+            ..
+        } = loaded;
         let corrupt = |reason: &str| StorageError::corrupt(&meta.key, reason);
         if u32::try_from(file.rows.len()).is_err() {
             return Err(corrupt("more rows than a segment can number"));
@@ -3137,6 +3262,7 @@ impl State {
             indexes,
             dead,
             parts,
+            charged,
         });
         Ok(())
     }
@@ -3886,6 +4012,7 @@ impl State {
             indexes,
             dead,
             parts,
+            charged: Some(0),
         };
         let segments: Vec<Segment> = self.segments.splice(run, [merged]).collect();
         Discarded {
@@ -4124,8 +4251,11 @@ impl State {
                 indexes,
                 dead,
                 parts,
+                charged: Some(0),
             });
         }
+        // The rows replayed leave with the flush, or are indexed afresh.
+        self.memtable.charged = 0;
         let flushed: HashSet<RowKey> = snapshot.tombstones.into_iter().collect();
         self.memtable
             .tombstones
@@ -4819,6 +4949,56 @@ mod tests {
         };
         let reckoning = built.state.merge_reckoning(&plan, CLUSTERED_ABOVE, None);
         assert_eq!(reckoning.peak(), 0, "{reckoning:?}");
+    }
+
+    /// M6-R2b: what building the state took goes with the rows it was built
+    /// over, as deletes and dropped collections take them, and rows written
+    /// since never raise it past what was measured.
+    #[test]
+    fn what_building_took_goes_with_the_rows() {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..1_000).map(|n| titled(0, n, 2)).collect());
+        built.flush();
+        built.state.charge_segments(0, 1_000_000, 0);
+        assert_eq!(built.state.charge(), 1_000_000);
+        built.commit((0..750).map(|n| delete(0, n)).collect());
+        assert_eq!(built.state.charge(), 250_000);
+        built.commit((2_000..4_000).map(|n| titled(0, n, 2)).collect());
+        assert_eq!(built.state.charge(), 1_000_000);
+        built.commit(vec![Op::DropCollection {
+            collection: CollectionId(0),
+        }]);
+        assert_eq!(built.state.charge(), 0);
+    }
+
+    /// M6-R2b: what a load took is charged whether it read no segment, so
+    /// that none has a share of it, or only segments of tombstones.
+    #[test]
+    fn what_a_load_took_is_charged_where_it_read_no_rows() {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..100).map(|n| titled(0, n, 2)).collect());
+        built.flush();
+        for deleted in [0..10, 10..20] {
+            built.commit(deleted.map(|n| delete(0, n)).collect());
+            built.flush();
+        }
+        // Every segment held already, and charged.
+        built.state.charge_segments(10_000, 0, 0);
+        assert_eq!(built.state.charge(), 10_000);
+        // And once: the memtable's share is what the load holds beyond it.
+        built.state.charge_memtable(50_000);
+        assert_eq!(built.state.charge(), 50_000);
+        built.state.memtable.charged = 0;
+        // Those of tombstones alone read, the one of rows held.
+        let mut read = 0;
+        for segment in &mut built.state.segments[1..] {
+            segment.charged = None;
+            read += segment.resident as isize;
+        }
+        built.state.charge_segments(10_000, 0, 0);
+        assert_eq!(built.state.charge(), 10_000 - read);
     }
 
     /// A collection dropped beside a live one in a segment counts for
