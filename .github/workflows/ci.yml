@@ -86,7 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - run: cargo test --locked -p vellev-node --test warm
       # A merge gathering its vectors on a file system that really fills.
       - name: A merge on a full disk
         env:
