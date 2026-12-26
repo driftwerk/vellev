@@ -38,6 +38,7 @@ pub mod shipper;
 mod spill;
 mod state;
 mod stopping;
+pub mod summaries;
 pub mod timings;
 mod work;
 

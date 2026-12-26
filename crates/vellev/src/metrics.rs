@@ -710,6 +710,45 @@ fn backups(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt:
         ConstCounter::new(report.failures(stage))
             .encode(family.encode_family(&[("stage", stage.name())])?)?;
     }
+    summaries(encoder, node)
+}
+
+/// What the node remembers of backup records so as not to read them every
+/// pass (DW-1005), and where that did not help.
+fn summaries(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt::Error> {
+    let counts = node.backup_summaries();
+    let counter = ConstCounter::new(0u64);
+    let mut family = encoder.encode_descriptor(
+        "backup_prune_held_back",
+        "Passes that had something to prune and deleted nothing, by why: a record was gone when read (gone), a record always kept read otherwise than before (differed), or the records changed while the pass ran (listing)",
+        None,
+        counter.metric_type(),
+    )?;
+    for (why, count) in [
+        ("gone", counts.held_back_gone),
+        ("differed", counts.held_back_differed),
+        ("listing", counts.held_back_listing),
+    ] {
+        ConstCounter::new(count).encode(family.encode_family(&[("why", why)])?)?;
+    }
+    ConstCounter::new(counts.unfit).encode(encoder.encode_descriptor(
+        "backup_summaries_unfit",
+        "Times what was remembered of a tenant's backup records was not kept, or was dropped, for want of memory: its records are all read on its next pass",
+        None,
+        counter.metric_type(),
+    )?)?;
+    ConstCounter::new(counts.unproven).encode(encoder.encode_descriptor(
+        "backup_records_unproven",
+        "Backup records read and not remembered because the store's ETag was not their MD5: where this grows with every pass, passes read every record",
+        None,
+        counter.metric_type(),
+    )?)?;
+    gauge_of(counts.bytes).encode(encoder.encode_descriptor(
+        "backup_summary_bytes",
+        "About how many bytes the node remembers of backup records, counted in its memory budget",
+        None,
+        MetricType::Gauge,
+    )?)?;
     Ok(())
 }
 
