@@ -1649,6 +1649,10 @@ pub struct Writer {
     /// What a test has run before an encode waits for its turn.
     #[cfg(test)]
     before_encoding: std::sync::Mutex<Option<Hook>>,
+    /// Run under the state's lock as a commit is applied, if a test has set
+    /// one.
+    #[cfg(test)]
+    applying_hook: std::sync::Mutex<Option<Hook>>,
     /// The stop of the merge under way, if one is: see
     /// [`Self::stop_merges`].
     merge_stop: Arc<std::sync::Mutex<Option<Stop>>>,
@@ -2002,23 +2006,59 @@ impl Drop for Keeping {
 /// that is for what it does in memory, since when it has been waiting for a
 /// thread to work on, if it is, and how long such a wait may be before it
 /// counts against the turn like any other.
+///
+/// Once its commit is made `allowed` is cut to what is left to do in memory
+/// ([`Turn::published`]), and `before_cut` keeps what it was allowed until
+/// then, which is what a wait, for a thread or for the state's lock
+/// (`locking`), is still judged against: a healthy writer may be kept
+/// waiting by others for long, and only its own work has the short bound.
 #[derive(Debug, Clone, Copy)]
 struct Holding {
     since: Instant,
     allowed: Duration,
     in_memory: Duration,
+    before_cut: Option<Duration>,
+    locking: bool,
     queued: Option<Instant>,
     unheld: Duration,
 }
 
 impl Holding {
-    /// How long the turn may be held by now: what it was allowed, and the
-    /// wait it is in for a thread, as far as that is not held against it.
+    /// How long the turn may be held by now: what it was allowed, or what it
+    /// was allowed before the cut if it is waiting, and the wait it is in for
+    /// a thread, as far as that is not held against it.
     fn allowed_now(&self) -> Duration {
+        let allowed = match self.before_cut {
+            Some(before) if self.locking || self.queued.is_some() => before,
+            _ => self.allowed,
+        };
+        allowed.saturating_add(self.waited())
+    }
+
+    /// How much of the wait it is in for a thread is not held against it.
+    fn waited(&self) -> Duration {
         let waiting = self
             .queued
             .map_or(Duration::ZERO, |queued| queued.elapsed());
-        self.allowed.saturating_add(waiting.min(self.unheld))
+        waiting.min(self.unheld)
+    }
+
+    /// A wait is over and the turn's work runs: what was not held against it
+    /// of a wait for a thread is its own for good. After the cut the work is
+    /// allowed what it may take in memory from here, however long it waited,
+    /// and never more than it was allowed before the cut.
+    fn running(&mut self) {
+        let waited = self.waited();
+        self.queued = None;
+        self.locking = false;
+        match &mut self.before_cut {
+            None => self.allowed = self.allowed.saturating_add(waited),
+            Some(before) => {
+                *before = before.saturating_add(waited);
+                let again = self.since.elapsed().saturating_add(self.in_memory);
+                self.allowed = self.allowed.max(again.min(*before));
+            }
+        }
     }
 }
 
@@ -2147,6 +2187,8 @@ impl Writer {
             encoding: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_encoding: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            applying_hook: std::sync::Mutex::new(None),
             merge_stop: Arc::default(),
             merge_stop_at: std::sync::Mutex::new(None),
             merges_stopped: AtomicU64::new(0),
@@ -2338,6 +2380,8 @@ impl Writer {
             since: taken,
             allowed: in_memory,
             in_memory,
+            before_cut: None,
+            locking: false,
             queued: None,
             unheld: self.commit_within(),
         });
@@ -2632,6 +2676,9 @@ impl Writer {
                 // waiting, which closes the writer: the commit is made.
                 let (partition, applied) = (self.partition.clone(), key.clone());
                 let lag = self.lag.clone();
+                let wait = turn.lock_wait();
+                #[cfg(test)]
+                let hook = self.applying_hook.lock().expect("hook lock").clone();
                 turn.at_once(move || {
                     // Coded first, while readers may still read; the apply
                     // under the lock then only stores the codes.
@@ -2640,7 +2687,13 @@ impl Writer {
                     // what it takes under it: so that no checkpoint comes
                     // between the rows applied and their note (review of
                     // #169). The partition's lock, then the lag's, always.
+                    wait.begins();
                     partition.applying(|state| {
+                        wait.over();
+                        #[cfg(test)]
+                        if let Some(Hook(hung)) = hook {
+                            hung();
+                        }
                         let made = state.apply_prepared(&applied, &log, prepared);
                         if made.is_ok() {
                             lag.applied(state.unflushed());
@@ -2894,7 +2947,12 @@ impl Writer {
             .attempt(async {
                 self.publish(&turn, filed, None, None).await?;
                 let adopting = Instant::now();
-                let mut adopted = self.partition.adopting(adopt);
+                let wait = turn.lock_wait();
+                wait.begins();
+                let mut adopted = self.partition.adopting(|state| {
+                    wait.over();
+                    adopt(state)
+                });
                 adopted.count_in(self.timings.freeing_counted());
                 adopted.charge_to(&self.merge_builds);
                 if let Some(taking) = taking {
@@ -3126,7 +3184,12 @@ impl Writer {
                 let committed = self.publish(&turn, filed, restore, adopting).await?;
                 // What the coordinator counted with this very commit.
                 let state = state.with_epoch(committed.epoch);
-                let replaced = self.partition.changing(|now| std::mem::replace(now, state));
+                let wait = turn.lock_wait();
+                wait.begins();
+                let replaced = self.partition.changing(|now| {
+                    wait.over();
+                    std::mem::replace(now, state)
+                });
                 self.epoch.fetch_add(1, Ordering::SeqCst);
                 self.lag.put_back(self.partition.read(State::unflushed));
                 Ok(replaced)
@@ -5739,11 +5802,23 @@ impl Turn<'_> {
     /// The turn's commit has been uploaded and made, and all it has left
     /// is in memory: allow it from now what that may take, and no more of
     /// what the steps behind it were allowed and did not use. A hang from
-    /// here on is then noticed that soon. It never allows the turn more.
+    /// here on is then noticed that soon. It never allows the turn more,
+    /// and a wait from here on is still judged against what it was allowed
+    /// until now.
     fn published(&self) {
         if let Some(held) = self.held.lock().expect("held lock").as_mut() {
             let left = held.since.elapsed().saturating_add(held.in_memory);
+            held.before_cut = Some(held.allowed);
             held.allowed = held.allowed.min(left);
+        }
+    }
+
+    /// A handle by which the turn says it waits for the state's lock to
+    /// change it, and that it has it, from whichever thread does.
+    fn lock_wait(&self) -> LockWait {
+        LockWait {
+            held: self.held.clone(),
+            taken: self.taken,
         }
     }
 
@@ -5759,7 +5834,9 @@ impl Turn<'_> {
     /// reads stuck on a disk that stopped answering would, keeps this
     /// writer from writing, and the rest of the wait is held against it
     /// like anything else it waits on, so that the lease is given up and
-    /// another node takes the tenant.
+    /// another node takes the tenant. Once the commit is made the wait is
+    /// judged against what the turn was allowed before the cut
+    /// ([`Self::published`]).
     async fn at_once<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
@@ -5771,13 +5848,36 @@ impl Turn<'_> {
         at_once(move || {
             let mut holding = held.lock().expect("held lock");
             if let Some(held) = holding.as_mut().filter(|held| held.since == taken) {
-                held.allowed = held.allowed_now();
-                held.queued = None;
+                held.running();
             }
             drop(holding);
             work()
         })
         .await
+    }
+}
+
+/// The wait of a turn for the state's lock, to change it: see
+/// [`Turn::lock_wait`]. Said over as the change begins, under that lock,
+/// so that a hang within the change is not taken for a wait.
+struct LockWait {
+    held: Arc<std::sync::Mutex<Option<Holding>>>,
+    taken: Instant,
+}
+
+impl LockWait {
+    fn begins(&self) {
+        let mut holding = self.held.lock().expect("held lock");
+        if let Some(held) = holding.as_mut().filter(|held| held.since == self.taken) {
+            held.locking = true;
+        }
+    }
+
+    fn over(&self) {
+        let mut holding = self.held.lock().expect("held lock");
+        if let Some(held) = holding.as_mut().filter(|held| held.since == self.taken) {
+            held.running();
+        }
     }
 }
 
@@ -6962,75 +7062,182 @@ mod tests {
         });
     }
 
-    /// DW-1173: once a commit is uploaded and made, a turn that hangs in
-    /// memory is stuck when what it does there may take is up, not when
-    /// the upload and every try to commit might have been.
-    #[test]
-    fn a_commit_hung_in_memory_once_made_is_stuck_after_its_bound_in_memory() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+    /// Wait until `holds` of the turn `writer` has held, failing after
+    /// 30 s of the machine's time: a paused clock does not count them.
+    async fn until_held(writer: &Writer, what: &str, holds: impl Fn(&Holding) -> bool) {
+        let by = std::time::Instant::now() + Duration::from_secs(30);
+        while !writer.held.lock().unwrap().as_ref().is_some_and(&holds) {
+            assert!(std::time::Instant::now() < by, "{what}");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A reader that keeps `writer`'s state until what is given back is
+    /// sent to or dropped.
+    fn reading(writer: &Writer) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (let_go, kept) = std::sync::mpsc::channel::<()>();
+        let (begun, has_begun) = std::sync::mpsc::channel::<()>();
+        let partition = writer.partition.clone();
+        let reader = std::thread::spawn(move || {
+            partition.read(|_| {
+                begun.send(()).unwrap();
+                let _ = kept.recv();
+            })
+        });
+        has_begun.recv().unwrap();
+        (let_go, reader)
+    }
+
+    /// What a commit of [`create`] on a partition with no rows is allowed in
+    /// memory, and what it is allowed in all, its upload of one request and
+    /// every try to commit among it.
+    fn short_and_whole(writer: &Writer) -> (Duration, Duration) {
+        let weight = Batch::from(vec![create()]).weight();
+        let short = in_memory_within(0) + group_within(weight);
+        (short, short + writer.publish_within(1))
+    }
+
+    fn paused() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
+            .max_blocking_threads(1)
             .build()
-            .unwrap();
-        runtime.block_on(async {
+            .unwrap()
+    }
+
+    /// DW-1173: once a commit is uploaded and made, a hang within its apply
+    /// is stuck when what that may take in memory is up, not when the upload
+    /// and every try to commit might have been.
+    #[test]
+    fn a_commit_hung_in_its_apply_is_stuck_after_its_bound_in_memory() {
+        paused().block_on(async {
+            let (writer, _) = writer_on(Gated::keeping("/none/")).await;
+            let writer = Arc::new(writer);
+            let (let_go, kept) = std::sync::mpsc::channel::<()>();
+            let kept = std::sync::Mutex::new(kept);
+            let (hung, has_hung) = std::sync::mpsc::channel::<()>();
+            *writer.applying_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
+                hung.send(()).unwrap();
+                let _ = kept.lock().unwrap().recv();
+            })));
+            let committing = tokio::spawn({
+                let writer = writer.clone();
+                async move { writer.commit(vec![create()]).await }
+            });
+            let by = std::time::Instant::now() + Duration::from_secs(30);
+            while has_hung.try_recv().is_err() {
+                assert!(std::time::Instant::now() < by, "never applied");
+                tokio::task::yield_now().await;
+            }
+
+            let (short, _) = short_and_whole(&writer);
+            tokio::time::advance(short).await;
+            assert!(!writer.stalled(), "not past its bound yet");
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(writer.stalled(), "allowed for its upload still");
+
+            let_go.send(()).unwrap();
+            committing.await.unwrap().unwrap();
+            assert!(!writer.stalled());
+        });
+    }
+
+    /// DW-1173: a commit that waits behind a reader to be applied is not
+    /// stuck until all it was allowed is up, as before the cut: reads have
+    /// no time limit, and a healthy writer waits them out.
+    #[test]
+    fn a_commit_waiting_behind_a_reader_is_stuck_only_past_all_it_was_allowed() {
+        paused().block_on(async {
             let gated = Gated::keeping("/log/");
-            let (writer, coordinator) = writer_on(gated.clone()).await;
+            let (writer, _) = writer_on(gated.clone()).await;
             let writer = Arc::new(writer);
             let committing = tokio::spawn({
                 let writer = writer.clone();
                 async move { writer.commit(vec![create()]).await }
             });
             gated.waiting.notified().await;
-
-            // A reader that keeps the state: the commit is made, and
-            // applying it waits for as long as the reader is there.
-            let (let_go, kept) = std::sync::mpsc::channel::<()>();
-            let (reading, read) = std::sync::mpsc::channel::<()>();
-            let reader = std::thread::spawn({
-                let partition = writer.partition.clone();
-                move || {
-                    partition.read(|_| {
-                        reading.send(()).unwrap();
-                        let _ = kept.recv();
-                    })
-                }
-            });
-            read.recv().unwrap();
+            let (let_go, reader) = reading(&writer);
             gated.go_on.notify_one();
-            let key = writer.lease.key.clone();
-            while coordinator
-                .committed(&key)
-                .await
-                .unwrap()
-                .is_none_or(|made| made.log_position == LogPosition::default())
-            {
-                tokio::task::yield_now().await;
-            }
-            // Until the apply has its thread: a wait for one is not yet
-            // held against the turn.
-            let queued = || {
-                writer
-                    .held
-                    .lock()
-                    .unwrap()
-                    .is_some_and(|held| held.queued.is_some())
-            };
-            while queued() {
-                tokio::task::yield_now().await;
-            }
+            until_held(&writer, "never waited for the state", |held| held.locking).await;
 
-            let weight = Batch::from(vec![create()]).weight();
-            let in_memory = in_memory_within(0) + group_within(weight);
-            tokio::time::advance(in_memory).await;
-            assert!(!writer.stalled(), "not past its bound yet");
+            let (short, whole) = short_and_whole(&writer);
+            let past_short = short + Duration::from_millis(1);
+            tokio::time::advance(past_short).await;
+            assert!(!writer.stalled(), "it waits for a reader, and is not stuck");
+            tokio::time::advance(whole - past_short).await;
+            assert!(!writer.stalled(), "not past what it was allowed yet");
             tokio::time::advance(Duration::from_millis(1)).await;
-            assert!(writer.stalled(), "allowed for its upload still");
+            assert!(writer.stalled(), "no lock in all that time");
 
             let_go.send(()).unwrap();
             reader.join().unwrap();
             committing.await.unwrap().unwrap();
             assert!(!writer.stalled());
         });
+    }
+
+    /// DW-1173: nor is one that waits for a thread to be applied on: as
+    /// before the cut, all it was allowed and the wait not held against it.
+    #[test]
+    fn a_commit_waiting_for_a_thread_once_made_is_stuck_only_past_all_it_was_allowed() {
+        paused().block_on(async {
+            let gated = Gated::keeping("/log/");
+            let (writer, _) = writer_on(gated.clone()).await;
+            let writer = Arc::new(writer);
+            let committing = tokio::spawn({
+                let writer = writer.clone();
+                async move { writer.commit(vec![create()]).await }
+            });
+            gated.waiting.notified().await;
+            // The one thread, taken before the apply asks for it.
+            let (let_go, kept) = std::sync::mpsc::channel::<()>();
+            let kept = tokio::task::spawn_blocking(move || {
+                let _ = kept.recv();
+            });
+            gated.go_on.notify_one();
+            until_held(&writer, "never queued once made", |held| {
+                held.before_cut.is_some() && held.queued.is_some()
+            })
+            .await;
+
+            let (short, whole) = short_and_whole(&writer);
+            let whole = whole + writer.commit_within();
+            let past_short = short + writer.commit_within() + Duration::from_millis(1);
+            tokio::time::advance(past_short).await;
+            assert!(!writer.stalled(), "it waits for a thread, and is not stuck");
+            tokio::time::advance(whole - past_short).await;
+            assert!(!writer.stalled(), "not past what it was allowed yet");
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(writer.stalled(), "no thread in all that time");
+
+            let_go.send(()).unwrap();
+            kept.await.unwrap();
+            committing.await.unwrap().unwrap();
+            assert!(!writer.stalled());
+        });
+    }
+
+    /// DW-1173: a checkpoint waiting behind a reader to be adopted is judged
+    /// against all it was allowed, as a commit waiting to be applied is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_waiting_behind_a_reader_keeps_all_it_was_allowed() {
+        let writer = Arc::new(writer().await);
+        writer.commit(vec![create(), upsert(1)]).await.unwrap();
+        let (let_go, reader) = reading(&writer);
+        let flushing = tokio::spawn({
+            let writer = writer.clone();
+            async move { writer.flush().await }
+        });
+        until_held(&writer, "never waited for the state", |held| held.locking).await;
+        let held = writer.held.lock().unwrap().expect("held");
+        let before = held.before_cut.expect("made");
+        assert!(held.allowed < before, "{held:?}");
+        assert_eq!(held.allowed_now(), before, "{held:?}");
+
+        let_go.send(()).unwrap();
+        reader.join().unwrap();
+        flushing.await.unwrap().unwrap();
     }
 
     /// A merge reads its vectors from a mapped spill as one reads them from

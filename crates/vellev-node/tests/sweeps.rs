@@ -943,7 +943,15 @@ async fn a_sweep_dropped_mid_flush_gives_its_flush_s_build_up() {
 /// opener replays nothing: the head holds the rows.
 #[tokio::test(start_paused = true)]
 async fn a_let_go_s_flush_cut_once_adopted_is_no_flush_skipped() {
-    let node = over_budget(memory());
+    // As `over_budget`, with no renewal while the flush is held: one would
+    // find the writer stuck, five seconds past its commit, and give the
+    // hold up before the sweep's deadline cut the flush.
+    let node = node_on(memory(), |settings| {
+        settings.memory = Some(1);
+        settings.flush_rows = 1_000_000;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+        settings.lease = Duration::from_secs(10 * 60);
+    });
     let writer = written(&node, "adopted", 2).await;
     unused_long_enough().await;
     // Never released: the checkpoint waits there until the deadline cuts it.
@@ -957,6 +965,7 @@ async fn a_let_go_s_flush_cut_once_adopted_is_no_flush_skipped() {
         .expect("the flush was cut before its checkpoint was adopted");
     drop(gate);
     writer.stop_holding_checkpoints();
+    assert_eq!(node.leases().lost, 0, "the hold was given up first");
     assert_eq!(node.let_go().flushes_skipped, 0, "{:?}", node.let_go());
     assert_eq!(node.let_go().for_budget, 1, "{:?}", node.let_go());
     assert_eq!(
