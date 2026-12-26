@@ -1,0 +1,46 @@
+name: Scratch rules
+on:
+  push:
+    branches: [scratch-vel12-q-alone]
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Full debug info for every test binary and example fills the runner's
+  # disk; line tables are enough for a backtrace.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: charge.rs, eight rounds, unoptimised
+        run: |
+          failed=0
+          for round in 1 2 3 4 5 6 7 8; do
+            echo "ROUND $round"
+            cargo test --locked -p vellev-node --test charge -- --nocapture || failed=$((failed+1))
+          done
+          echo "ROUNDS FAILED: $failed"
+          [ "$failed" = 0 ]
+      # A merge gathering its vectors on a file system that really fills.
+      - name: A merge on a full disk
+        env:
+          VELLEV_SMALL_DISK: /mnt/small
+        run: |
+          sudo mkdir -p "$VELLEV_SMALL_DISK"
+          sudo mount -t tmpfs -o size=64m tmpfs "$VELLEV_SMALL_DISK"
+          sudo chmod 777 "$VELLEV_SMALL_DISK"
+          cargo test --locked -p vellev-storage --test merge_spill -- \
+            --ignored --exact a_disk_that_really_fills_fails_the_merge_and_leaves_nothing \
+            | tee full-disk.log
+          grep -q "test result: ok. 1 passed" full-disk.log
+
+        if: always()
+      - if: always()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
