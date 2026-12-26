@@ -1,0 +1,61 @@
+name: Scratch rules
+on:
+  push:
+    branches: [scratch-vel12-t-settled]
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Full debug info for every test binary and example fills the runner's
+  # disk; line tables are enough for a backtrace.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: A late free, without the wait, must fail
+        run: |
+          set -o pipefail
+          rule=what_an_open_took_is_still_counted_once_it_has_ended
+          cargo test --locked -p vellev-node --test scratch_nowait --no-run
+          SCRATCH_LATE=1 cargo test --locked -p vellev-node --test scratch_nowait -- \
+            --nocapture --exact "$rule" 2>&1 | tee nowait.log && exit 1
+          grep -q "the sweep counts" nowait.log
+          echo "WITHOUT THE WAIT: FAILED AS IT SHOULD"
+      - name: A late free, with the wait, must pass and be caught
+        if: always()
+        run: |
+          set -o pipefail
+          rule=what_an_open_took_is_still_counted_once_it_has_ended
+          SCRATCH_LATE=1 cargo test --locked -p vellev-node --test charge -- \
+            --nocapture --exact "$rule" 2>&1 | tee wait.log
+          grep -q "test result: ok. 1 passed" wait.log
+          caught=$(grep -o '[0-9-]* fell while waited for' wait.log | awk '$1 > 90000000' | wc -l)
+          echo "WAITS THAT SAW THE PLANTED BLOCK GO: $caught"
+          [ "$caught" -ge 1 ]
+      - name: charge.rs, thirty rounds, to the first failure
+        if: always()
+        run: |
+          set -o pipefail
+          for round in $(seq 1 30); do
+            echo "ROUND $round"
+            cargo test --locked -p vellev-node --test charge -- --nocapture 2>&1 | tee round.log || true
+            ran=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' round.log)
+            echo "ROUND $round TESTS PASSED: ${ran:-none}"
+            grep -o '[0-9-]* fell while waited for' round.log | awk -v r="$round" \
+              '{ n++; if ($1 > m) m = $1; if ($1 > 1000000) late++ }
+               END { print "ROUND " r " WAITS: " n " LARGEST FALL: " m+0 " OVER 1 MB: " late+0 }'
+            if [ "$ran" != 19 ]; then
+              echo "FIRST FAILURE IN ROUND $round"
+              exit 1
+            fi
+          done
+          echo "NO FAILURE IN 30 ROUNDS"
+      - if: always()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

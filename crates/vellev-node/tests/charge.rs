@@ -303,6 +303,13 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
         written(&first, TENANTS[0], 20_000).await;
         first.shutdown().await;
         drop(first);
+        if std::env::var_os("SCRATCH_LATE").is_some() {
+            let block = vec![1u8; 100_000_000];
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(900));
+                drop(std::hint::black_box(block));
+            });
+        }
 
         let opening = node(&coordinator, &blobs, None);
         let before = settled(Some(LEFT_OF_20_000_ROWS)).await;
