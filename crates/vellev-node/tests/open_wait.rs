@@ -382,6 +382,34 @@ async fn a_read_waits_for_a_second_caller_s_replay_and_opens_no_copy() {
     assert_eq!(node.opens().copies, 0);
 }
 
+/// DW-1214. So long and no longer also for a second caller's open that is
+/// still sizing the backlog, which nothing announces.
+#[tokio::test]
+async fn a_read_held_off_a_second_caller_s_sizing_is_told_to_ask_again() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| told.open_answer_within = Duration::from_millis(500));
+    shared.store.held.send_replace(Some("acme"));
+    let first = opening(&node, "acme");
+    held_at(&shared, 1).await;
+    let _second = opening(&node, "acme");
+    a_while().await;
+    let gets = shared.store.waiting.load(Ordering::SeqCst);
+    *shared.store.fails.lock().unwrap() = Some(Some("acme"));
+    shared.store.held.send_replace(None);
+    assert!(!within("the first open", first).await.unwrap(), "it opened");
+    held_at(&shared, gets + 1).await;
+    let acme = tenant("acme");
+    let read = node.reader(&acme, Freshness::Eventual);
+    let refused = within("the read", read).await.err();
+    assert!(
+        matches!(refused, Some(NodeError::Opening { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.copies(), 0);
+    shared.store.held.send_replace(None);
+}
+
 /// DW-1214. A read waits for a writer's opening so long and no longer, and
 /// opens no copy as it gives up.
 #[tokio::test]
