@@ -13,6 +13,7 @@ use object_store::memory::InMemory;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Semaphore;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
@@ -532,6 +533,11 @@ struct Database {
 
 impl Database {
     async fn new() -> Option<Self> {
+        assert_eq!(
+            Handle::current().runtime_flavor(),
+            RuntimeFlavor::MultiThread,
+            "dropping a database blocks the test's thread, so its tasks need another"
+        );
         let Ok(url) = std::env::var("VELLEV_TEST_DATABASE_URL") else {
             eprintln!("VELLEV_TEST_DATABASE_URL is not set; skipping a Postgres node test");
             return None;
@@ -606,7 +612,9 @@ impl Drop for Database {
     fn drop(&mut self) {
         let admin = self.admin.clone();
         let names = [self.name.clone(), self.copy.clone()];
-        // From a runtime of its own: the test's cannot be blocked on.
+        // From a runtime of its own: the test's cannot be blocked on. Its
+        // tasks go on meanwhile (see `new`): one of them part way through
+        // logging in would hold this up until Postgres gave up on it.
         let dropped = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -624,7 +632,7 @@ impl Drop for Database {
 /// A login under way when a test's database is dropped, as a task its node
 /// left behind can have: Postgres drops no database until every login under
 /// way is over, and gives one that has gone quiet a minute.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
     let Some(database) = Database::new().await else {
         return;
@@ -654,7 +662,7 @@ async fn a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
 
 /// The one that matters: a database copied, written past, and put back
 /// without a renewal.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_node_started_on_a_restored_database_serves_nothing_until_it_is_renewed() {
     let Some(database) = Database::new().await else {
         return;
@@ -701,7 +709,7 @@ async fn a_node_started_on_a_restored_database_serves_nothing_until_it_is_renewe
 /// Restored under a running node: each thing it would take up or delete
 /// raises the signal by itself. The node's pool connects anew to the
 /// database put back under the same name.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_running_node_finds_its_database_restored_before_it_acts() {
     for by in ["acquire", "purge", "prune", "round", "dropped column"] {
         let Some(database) = Database::new().await else {
@@ -776,7 +784,7 @@ async fn a_running_node_finds_its_database_restored_before_it_acts() {
 /// A database restored under an open writer, and another node's writes then
 /// brought to the writer's generation, at its position or short of it: a
 /// strong read does not answer from the writer.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
     for ahead in [false, true] {
         let Some(database) = Database::new().await else {
@@ -818,7 +826,7 @@ async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
 }
 
 /// A restore to a point after the last round is not noticed: the limit.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_database_restored_to_after_the_last_round_passes() {
     let Some(database) = Database::new().await else {
         return;
