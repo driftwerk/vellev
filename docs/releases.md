@@ -628,9 +628,10 @@ whole (write beside it and rename), so that none is read half-written.
   see the README. `vellev-storage`'s `State` gains `search_counted`,
   `keyword_counted` and `hybrid_counted`, which add what a search did to a
   `Work`; the uncounted forms are unchanged.
-- **Vectors are never held in memory by a node with a cache directory.**
-  A tenant whose vectors the cache cannot take, or whose disk does not
-  answer, does not open, and is `unavailable` until it does.
+- **Vectors are never held in memory by a node with a cache directory**,
+  unless each copy fetched is taken away again before it is read. A tenant
+  whose vectors the cache cannot take, or whose disk does not answer, does
+  not open, and is `unavailable` until it does.
 - **A merge gathers its vectors in the cache directory**, in a file of its
   own that becomes the merged segment's copy: what it holds in memory falls
   by its vectors' bytes at every stage but their upload, where it holds a
@@ -648,6 +649,12 @@ whole (write beside it and rename), so that none is read half-written.
   in memory; one that forwards `put_spilled` forwards
   `spilled_up_in_parts_of` too, or its merges are reckoned to hold whole
   frames as they go up.
+- **Three things about the disk cache show in the metrics** (DW-1174):
+  `vellev_cache_copy_failures_total`, copies the cache failed to make;
+  `vellev_cache_vectors_held_total`, segments' vectors held as built or in
+  memory as their copy was taken away each time it was fetched; and
+  `vellev_cache_loading_wait_seconds`, how long each wait for a turn at a
+  large file took.
 - **Every object read carries `version`**: 32 hexadecimal characters, a
   hash of its properties and vector (docs/compatibility.md says exactly
   how), from `GET …/objects/{id}`, `/list`, `/nearest`, `/keyword` and
