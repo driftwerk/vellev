@@ -8,8 +8,12 @@ cannot see.
 
 ## What stops a release
 
-A release is checked by every gate a commit to main is, and by one more:
-no dependency may have an advisory in the RustSec database that
+A release is checked by every gate a commit to main is, and by two more.
+
+The benchmark's hard gate is run on the tagged commit, on 100,000 rows and
+on 1,000,000, and nothing is published if it fails.
+
+No dependency may have an advisory in the RustSec database that
 `deny.toml` does not ignore. No per-commit gate is held to that, so that
 an advisory reported overnight does not turn unrelated work red; the
 nightly checks it instead, and opens an issue while it fails. An

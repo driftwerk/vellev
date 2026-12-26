@@ -12,10 +12,14 @@ name: Benchmark gate
 on:
   pull_request:
   workflow_dispatch:
+  # A release is held to it (publish.yml).
+  workflow_call:
 
+# Only a pull request's older runs are cancelled: any other run has a group of
+# its own, so that nothing cancels a release's gate.
 concurrency:
-  group: bench-gate-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: bench-gate-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
