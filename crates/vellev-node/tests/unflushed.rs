@@ -1228,9 +1228,13 @@ async fn a_backlog_under_one_lot_opens_while_uploads_fail() {
 }
 
 /// A tenant opened again has forgotten that its flushes were failing, and
-/// is let write what it holds back over. However often that is done it holds
-/// no more than the bound and one write: an open with more than a lot to
-/// replay needs uploads, and takes nothing while they fail.
+/// is let write again. It is then stopped by one of two rules, the node's
+/// bound or a failing tenant's quarter share, before it holds more than the
+/// bound and one write: this does not test the bound alone.
+///
+/// One reopen is covered, not repeated ones. Once refused, the tenant holds
+/// more than a lot, in logs enough for a later open to build one, which
+/// needs uploads: the later tries to open it fail.
 #[tokio::test]
 async fn one_tenant_with_failing_uploads_reopened_never_passes_the_bound_by_more_than_one_write() {
     const BOUND: usize = 200 * 1024;
@@ -1279,7 +1283,7 @@ async fn one_tenant_with_failing_uploads_reopened_never_passes_the_bound_by_more
         }
         node.shutdown().await;
     }
-    assert!(opened > 0, "it was never opened again");
+    assert_eq!(opened, 1, "how many of the four tries opened it");
 
     // With uploads working, every row taken is there.
     store.fail(&[]);
