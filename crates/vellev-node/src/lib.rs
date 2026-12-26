@@ -5044,9 +5044,23 @@ impl Inner {
                     .writer
                     .get()
                     .and_then(Weak::upgrade)
-                    .is_some_and(|writer| writer.is_closed() || writer.stalled());
-                if unusable {
-                    tracing::warn!(partition = %lease.key, "the writer is closed or stuck; the hold on the tenant is given up");
+                    .map(|writer| (writer.stuck(), writer.is_closed()))
+                    .filter(|(stuck, closed)| stuck.is_some() || *closed);
+                if let Some((stuck, closed)) = unusable {
+                    match stuck {
+                        Some(stuck) => tracing::warn!(
+                            partition = %lease.key,
+                            held = ?stuck.held,
+                            allowed = ?stuck.allowed,
+                            commit_made = stuck.commit_made,
+                            closed,
+                            "the writer is stuck; the hold on the tenant is given up"
+                        ),
+                        None => tracing::warn!(
+                            partition = %lease.key,
+                            "the writer is closed; the hold on the tenant is given up"
+                        ),
+                    }
                     hold.lose(Lost::Lease);
                     return;
                 }

@@ -2011,6 +2011,17 @@ impl Drop for Keeping {
     }
 }
 
+/// A writer held for longer than it was allowed: see [`Writer::stuck`].
+#[derive(Debug, Clone, Copy)]
+pub struct Stuck {
+    /// How long it has been held.
+    pub held: Duration,
+    /// How long it was allowed to be, as it is judged now.
+    pub allowed: Duration,
+    /// Whether a commit had been made in the turn that holds it.
+    pub commit_made: bool,
+}
+
 /// A turn being held: since when, how long it may be in all, how much of
 /// that is for what it does in memory, since when it has been waiting for a
 /// thread to work on, if it is, and how long such a wait may be before it
@@ -5690,12 +5701,26 @@ impl Writer {
 
     /// Whether the writer has been held for longer than everything done
     /// while it was may take, which only something that ignores its bound,
-    /// such as a store that never gives a request up, could make it be.
-    /// A commit waiting a while for a thread to work on is not that: see
-    /// [`Turn::at_once`].
+    /// such as a store that never gives a request up, or a step in memory
+    /// that hangs, could make it be. Once a commit is made, what it does in
+    /// memory has only the time that may take, not what was left of the
+    /// time for its upload and its tries to commit, though a wait for the
+    /// state's lock or for a thread is still judged against all it was
+    /// allowed. A commit waiting a while for a thread to work on is not
+    /// stuck: see [`Turn::at_once`].
     pub fn stalled(&self) -> bool {
-        let held = *self.held.lock().expect("held lock");
-        held.is_some_and(|held| held.since.elapsed() > held.allowed_now())
+        self.stuck().is_some()
+    }
+
+    /// How the writer is stuck, if it is [`Self::stalled`].
+    pub fn stuck(&self) -> Option<Stuck> {
+        let held = (*self.held.lock().expect("held lock"))?;
+        let stuck = Stuck {
+            held: held.since.elapsed(),
+            allowed: held.allowed_now(),
+            commit_made: held.before_cut.is_some(),
+        };
+        (stuck.held > stuck.allowed).then_some(stuck)
     }
 
     /// How long one try to commit may take: a share of the lease, so that
@@ -7285,6 +7310,8 @@ mod tests {
             assert!(!writer.stalled(), "not past its bound yet");
             tokio::time::advance(Duration::from_millis(1)).await;
             assert!(writer.stalled(), "allowed for its upload still");
+            let stuck = writer.stuck().expect("stalled");
+            assert!(stuck.commit_made && stuck.held > stuck.allowed, "{stuck:?}");
 
             let_go.send(()).unwrap();
             committing.await.unwrap().unwrap();
@@ -7323,6 +7350,39 @@ mod tests {
             reader.join().unwrap();
             committing.await.unwrap().unwrap();
             assert!(!writer.stalled());
+        });
+    }
+
+    /// DW-1173: a commit kept behind a reader for longer than its bound in
+    /// memory has that bound afresh as it is let in, and is not taken for
+    /// stuck the moment its own work begins.
+    #[test]
+    fn a_commit_let_in_after_a_long_wait_has_its_bound_in_memory_from_there() {
+        paused().block_on(async {
+            let gated = Gated::keeping("/log/");
+            let (writer, _) = writer_on(gated.clone()).await;
+            let writer = Arc::new(writer);
+            let stalled = Arc::new(std::sync::Mutex::new(None));
+            let (weak, kept) = (Arc::downgrade(&writer), stalled.clone());
+            *writer.changing_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
+                let writer = weak.upgrade().expect("writer");
+                *kept.lock().unwrap() = Some(writer.stalled());
+            })));
+            let mut committing = tokio::spawn({
+                let writer = writer.clone();
+                async move { writer.commit(vec![create()]).await }
+            });
+            uploading(&gated, &mut committing).await;
+            let (let_go, reader) = reading(&writer);
+            gated.go_on.notify_one();
+            until_held(&writer, "never waited for the state", |held| held.locking).await;
+
+            let (short, _) = short_and_whole(&writer);
+            tokio::time::advance(short + Duration::from_millis(1)).await;
+            let_go.send(()).unwrap();
+            reader.join().unwrap();
+            committing.await.unwrap().unwrap();
+            assert_eq!(*stalled.lock().unwrap(), Some(false), "as it was let in");
         });
     }
 
