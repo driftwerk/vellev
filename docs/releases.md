@@ -31,8 +31,12 @@ as there is no room for a merge.
 When a node that is stopping refuses a write sent on to it, the node that
 sent it on waits up to 10 seconds for the tenant to be let go, then sends
 the write to whoever holds the tenant or takes the tenant up (DW-1267). A
-restore is refused as before.
-`vellev_hand_over_waits_total` counts these waits.
+restore is refused as before. A client that gives a request less than about
+10 seconds can now time out where it was told to try again: give it more than
+10 to have the refusal, and 30, the default of vellev's own client, to have
+the write made after a wait.
+`vellev_hand_over_waits_total` counts these waits, and
+`vellev_hand_over_waiting_bytes` is what waits now.
 
 A node notices that the coordinator's database was restored to an earlier
 time, or lost commits, and serves nothing from it until `vellev coordinator

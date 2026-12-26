@@ -279,7 +279,8 @@ impl App {
 
     /// Wait for a node that stops to let a tenant go until `within` a
     /// request's coming, and with no more than `room` bytes of requests
-    /// at once, in place of as long and as many as a node does.
+    /// at once, in place of as long and as many as a node does. Finding who
+    /// has the tenant then may take as long after that as it always may.
     #[doc(hidden)]
     pub fn waiting_out_stops(self, within: Duration, room: usize) -> Self {
         let memory = Sources {
@@ -1029,13 +1030,16 @@ async fn forwarded(
         // is an error here.
         let (asked, sent) = (parts.clone(), body.clone());
         let answer = send_on(&app, &tenant, &holder, asked, sent, within).await?;
-        let waits = timeout == FORWARD_TIMEOUT && answer.refused_by_stopping();
-        let stops = &app.memory.handovers;
-        if !waits || !(stops.let_go(node, &tenant, &holder, body.len(), came)).await {
+        if timeout != FORWARD_TIMEOUT || !answer.refused_by_stopping() {
             return Ok(answer.into_response());
         }
-        let by = came + FORWARD_TIMEOUT - handovers::SENT_ON_WITH;
+        let (stops, bytes) = (&app.memory.handovers, body.len());
+        let Some(room) = stops.let_go(node, &tenant, &holder, bytes, came).await else {
+            return Ok(answer.into_response());
+        };
+        let by = stops.found_by(came);
         let found = tokio::time::timeout_at(by, handovers::holder_now(node, &tenant)).await;
+        drop(room);
         holder = match found {
             Ok(Ok(Some(holder))) => holder,
             Ok(Ok(None)) => {
@@ -1046,7 +1050,8 @@ async fn forwarded(
             // Too late to be sent on with time to be done.
             Err(_) => return Ok(answer.into_response()),
         };
-        within = FORWARD_TIMEOUT.saturating_sub(came.elapsed());
+        let left = FORWARD_TIMEOUT.saturating_sub(came.elapsed());
+        within = left.max(handovers::SENT_ON_WITH);
     }
 }
 

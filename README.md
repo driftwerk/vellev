@@ -640,9 +640,12 @@ the API answers 503.
 When the stopping node refuses a write another node sent on to it, for a
 tenant it still holds, the node that sent it on waits up to 10 seconds for
 the tenant to be let go, then sends the write to whoever holds it or takes
-the tenant up itself. The refusal is passed back at once if that node is
-stopping too, if it has no room for the write to wait (64 MiB in all, each
-write counted as at least 64 KiB), or if it is a restore.
+the tenant up itself. The refusal is passed back once the time is up; or at
+once if the node that waits is stopping too, if it has no room for the write to
+wait (64 MiB in all, each write counted as at least 64 KiB), or if it is a
+restore. A large write may be answered `uncertain` in place of waiting: a
+stopping node refuses it without reading all of it, and may close the
+connection before its refusal is read.
 
 ```sh
 call() { curl -sS -H 'authorization: Bearer dev-key' -H 'content-type: application/json' "$@"; }
@@ -1707,7 +1710,10 @@ port never serves metrics. Unset, no metrics are served.
 - `vellev_hand_over_waits_total{outcome}`: waits of a write for a node that
   was stopping to let its tenant go: `let_go`, or given up as the time was
   up (`timed_out`), too much waited already (`no_room`) or this node was
-  stopping too (`stopping`).
+  stopping too (`stopping`). A write whose caller leaves is not counted, and
+  one that waits for one node after another is counted for each.
+- `vellev_hand_over_waiting_bytes`: the bytes of the writes that wait so now,
+  each counted as at least 64 KiB.
 - `vellev_tenant_opens_total{kind}`: tenants opened as their `writer` or as
   a `copy` to read from.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a

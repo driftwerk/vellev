@@ -914,13 +914,19 @@ impl Collector for Counted {
         }
         let mut family = encoder.encode_descriptor(
             "hand_over_waits",
-            "Waits of a write for a node that was stopping to let its tenant go, by how each ended: let_go, or given up as the time was up (timed_out), too much waited already (no_room) or this node was stopping too (stopping); a caller that stopped waiting is not counted",
+            "Waits of a write for a node that was stopping to let its tenant go, by how each ended: let_go, or given up as the time was up (timed_out), too much waited already (no_room) or this node was stopping too (stopping); a caller that stopped waiting is not counted, and a write that waits for one node after another is counted for each",
             None,
             MetricType::Counter,
         )?;
         for (outcome, count) in self.sources.handovers.ended() {
             ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
         }
+        gauge_of(self.sources.handovers.waiting_bytes()).encode(encoder.encode_descriptor(
+            "hand_over_waiting_bytes",
+            "Bytes of the bodies of writes that wait now for a node that is stopping to let their tenant go, each counted as at least 64 KiB",
+            None,
+            MetricType::Gauge,
+        )?)?;
         if let Some(stats) = self
             .sources
             .cache_stats
