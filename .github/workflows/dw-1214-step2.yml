@@ -1,19 +1,49 @@
 # DW-1214 scratch. DO NOT MERGE.
-# `all` must pass. The other jobs each undo one part, and there the named test
-# must fail by its own assertion.
-#   not-remembered     copy_load: the two a_writer_..._failed_load tests
-#   late-told          node unit a_read_asking_while_a_waiter: "the second read did not load"
-#   taken-out          the same test: "did not take over the failed opening"
-#   no-guard           node unit a_load_that_panics: "an opening no read asks for was left"
-#   segment-untracked  open_decodes a_copy_load_given_up: "freed while its decodes ran"
-#   never-freed        open_wait a_writer_does_not_wait: the open does not get in
+# `all` must pass. The other job takes the tracker from the segment decode, and
+# copy_decodes must then fail: "the writer decoded beside the copy's".
 name: DW-1214 step 2
 on:
   push:
-    branches: ['dw-1214-check-20']
+    branches: ['dw-1214-check-21']
 permissions:
   contents: read
 jobs:
+  all:
+    name: All in place
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: vellev-node
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-node --no-fail-fast
+      - name: vellev-storage
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-storage --no-fail-fast
+      - name: vellev
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev --no-fail-fast
   without:
     name: Without ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -23,7 +53,7 @@ jobs:
       matrix:
         include:
           - name: segment-untracked
-            run: -p vellev-storage --test open_decodes a_copy_load_given_up
+            run: -p vellev-node --test copy_decodes
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
