@@ -2440,8 +2440,8 @@ pub(crate) struct WriterOpening {
     /// node's lock.
     given_up: AtomicBool,
     /// What the renewal made before an unlisted writer is listed answered:
-    /// the deadline it gave, whether it was refused, and how often the node
-    /// had dropped the tenant when it was asked for.
+    /// the deadline it gave, whether it was refused, and how many tenants
+    /// the node had dropped when it was asked for.
     renewal: OnceCell<(Option<Instant>, bool, u64)>,
 }
 
@@ -2778,15 +2778,13 @@ struct Open {
     /// is never among `tenants`, and a read or write of it is told a
     /// restore is running (`Node::tenant`) until the restore lets go.
     lost: HashSet<TenantId>,
-    /// How many times this node has dropped each tenant it dropped.
-    drops: HashMap<TenantId, u64>,
+    /// How many tenants this node has dropped. One count for the node, so
+    /// that nothing is kept for each tenant: a drop of any tenant while a
+    /// retry renews has that retry refused with `Lost`, to be made again.
+    drops: u64,
 }
 
 impl Open {
-    fn drops_of(&self, tenant: &TenantId) -> u64 {
-        self.drops.get(tenant).copied().unwrap_or(0)
-    }
-
     /// Refuse to open or list a writer of `tenant` now.
     fn may_write(&self, tenant: &TenantId) -> Result<()> {
         if self.stopped {
@@ -3794,7 +3792,7 @@ impl Node {
         let _removed = {
             let mut open = self.0.opened();
             // So that a retry renewed before now does not list its writer.
-            *open.drops.entry(tenant.clone()).or_default() += 1;
+            open.drops += 1;
             let removed = open.tenants.remove(tenant);
             // A retry on it that opens later is not left unlisted, should
             // the tenant be made again meanwhile.
@@ -4755,11 +4753,11 @@ impl Inner {
 
     /// A try at the writer of `opening`. Made on an entry the node no longer
     /// lists, it takes a writer the node has opened meanwhile rather than
-    /// take the lease from it. It waits on no
-    /// other opening, and lists nothing until it has succeeded, so that a
-    /// caller arriving once a failed entry is removed never waits behind a
-    /// try on it. Callers sharing one entry take turns, and one may still
-    /// join them until a caller that saw a try fail has removed it.
+    /// take the lease from it. It waits on no other opening, and lists
+    /// nothing until it has succeeded, so that a caller arriving once a
+    /// failed entry is removed never waits behind a try on it. Callers
+    /// sharing one entry take turns, and one may still join them until a
+    /// caller that saw a try fail has removed it.
     async fn trying(&self, tenant: &TenantId, opening: &Opening) -> Result<Arc<Tenant>> {
         {
             let open = self.opened();
@@ -4807,7 +4805,7 @@ impl Inner {
         // Asked once for all the callers of this entry, which wait for the
         // one answer rather than each renew the same lease.
         let renewal = opening.renewal.get_or_init(|| async {
-            let drops = self.opened().drops_of(tenant);
+            let drops = self.opened().drops;
             if writer.work.hold.is_lost() {
                 return (None, false, drops);
             }
@@ -4863,7 +4861,7 @@ impl Inner {
                     writer.work.hold.lose(Lost::Lease);
                     return Ok(theirs);
                 }
-                (Ok(()), _) if open.drops_of(tenant) != drops => {
+                (Ok(()), _) if open.drops != drops => {
                     dropped = true;
                     NodeError::Lost(tenant.clone())
                 }

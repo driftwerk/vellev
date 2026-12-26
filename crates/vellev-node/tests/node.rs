@@ -13650,18 +13650,24 @@ async fn a_retry_under_way(cluster: &Cluster, node: &Node) -> [Asking; 2] {
 
 /// Callers of one opening on `node`, whose first try fails and whose second
 /// is held at its first read until `read_let_go` is told: all of them, the
-/// one that failed having given the entry up.
+/// one that failed having given the entry up. Fails rather than hangs if
+/// they do not come to that.
 async fn a_retry_held<const N: usize>(cluster: &Cluster, node: &Node) -> [Asking; N] {
     node.hold_openings(OpeningHeld::Waiting);
-    let callers = std::array::from_fn(|_| asking(node));
+    let callers: [Asking; N] = std::array::from_fn(|_| asking(node));
     tokio::time::sleep(Duration::from_millis(10)).await;
     cluster.store.failing_once.store(true, Ordering::SeqCst);
     cluster.store.holding_a_read.store(true, Ordering::SeqCst);
     node.hold_openings(OpeningHeld::Not);
-    cluster.store.read_reached.notified().await;
-    while !callers.iter().any(Asking::is_finished) {
-        tokio::task::yield_now().await;
-    }
+    let held = async {
+        cluster.store.read_reached.notified().await;
+        while !callers.iter().any(Asking::is_finished) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), held)
+        .await
+        .expect("no retry held with a caller finished");
     callers
 }
 
