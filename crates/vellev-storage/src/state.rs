@@ -1839,8 +1839,10 @@ pub struct State {
     /// every row, its row map among it: no one segment's, and made afresh by
     /// each load, so never carried to the next.
     built_took: isize,
-    /// How many rows were live when [`Self::built_took`] was measured: it is
-    /// charged in the share of them that still are.
+    /// How many rows were live as the load charged [`Self::built_took`],
+    /// which is charged in the share of them that still are. Counted after the
+    /// manifest's own logs are replayed, `built_took` measured before: not
+    /// the same moment.
     built_over: usize,
     position: LogPosition,
     head: Option<String>,
@@ -2518,7 +2520,10 @@ impl State {
     /// What building the state over its rows took, scaled by the rows live
     /// now against those live when it was measured, so that deletes and
     /// dropped collections take their part of it with them; and never more
-    /// than was measured, however many rows are written since.
+    /// than was measured, however many rows are written since. The state's
+    /// whole charge can still rise above what the load took: where rows the
+    /// load's replay deleted are written again, this share comes back, and the
+    /// memtable's, worked out without it, stays until a flush.
     fn built_charge(&self) -> isize {
         if self.built_over == 0 {
             return self.built_took;
@@ -2547,8 +2552,11 @@ impl State {
         }
         // With none read, it is no segment's. One read is reckoned at some
         // bytes even with no rows, so it has a size to take its share by.
+        // Moved, not copied: the memtable's share is what is left of the
+        // load after both.
         if read == 0 {
             self.built_took += excess as isize;
+            self.segments_took -= excess as isize;
         }
     }
 
@@ -4940,6 +4948,10 @@ mod tests {
         // Every segment held already, and charged.
         built.state.charge_segments(10_000, 0, 0);
         assert_eq!(built.state.charge(), 10_000);
+        // And once: the memtable's share is what the load holds beyond it.
+        built.state.charge_memtable(50_000);
+        assert_eq!(built.state.charge(), 50_000);
+        built.state.memtable.charged = 0;
         // Those of tombstones alone read, the one of rows held.
         let mut read = 0;
         for segment in &mut built.state.segments[1..] {

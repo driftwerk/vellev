@@ -951,6 +951,37 @@ async fn a_load_not_yet_published_is_still_counted() {
     opening.await.unwrap();
 }
 
+/// M6-R2b: what is published of a tenant's charge follows its deletes, which
+/// change no segment.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_published_of_a_charge_follows_deletes() {
+    let _alone = ALONE.lock().await;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    written(&first, TENANTS[0], 2_000).await;
+    first.shutdown().await;
+    drop(first);
+
+    let writing = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = writing.tenant(&tenant).await.unwrap();
+    let partition = writer.writer().partition();
+    let before = partition.figures().charge;
+    let deletes = (0..1_500u128).map(|n| Mutation::Delete {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(n + 1)),
+        only_if_version: None,
+    });
+    writer.write(deletes.collect::<Vec<_>>()).await.unwrap();
+    let after = partition.figures().charge;
+    assert!(
+        after < before,
+        "{before} bytes published as charged, {after} once deleted from"
+    );
+    assert_eq!(after, partition.read(|state| state.charge()));
+}
+
 /// `count` rows from `from` on, each with words no other has.
 fn rows(from: u128, count: u128) -> Vec<Mutation> {
     (from..from + count)

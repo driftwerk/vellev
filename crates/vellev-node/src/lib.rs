@@ -3113,12 +3113,12 @@ pub struct SweepHold {
 }
 
 impl SweepHold {
-    /// How many sweeps have reached the hold.
+    /// How many sweeps, or openings, have reached the hold.
     pub fn reached(&self) -> u64 {
         self.reached.load(Ordering::SeqCst)
     }
 
-    /// Let every sweep held, and every one to come, go on.
+    /// Let every sweep or opening held, and every one to come, go on.
     pub fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
         self.release.notify_waiters();

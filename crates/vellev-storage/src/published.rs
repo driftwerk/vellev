@@ -224,9 +224,10 @@ impl Published {
     }
 
     /// As [`Self::changing`], for applying a commit, which changes the
-    /// memtable and which rows are live, never the segments: what it holds
-    /// and what waits for a flush are worked out afresh, and the segments'
-    /// counts and probes kept as they were. So is the count of full
+    /// memtable and which rows are live, never the segments: what it holds,
+    /// its charge, which goes with the live rows, and what waits for a flush
+    /// are worked out afresh, and the segments' counts and probes kept as
+    /// they were. So is the count of full
     /// segments, which deaths can lower, and whether a merge is due, which
     /// they can change: both are as of the last change of segments or
     /// [`Self::republish`], as working them out at every commit would be too
@@ -237,6 +238,7 @@ impl Published {
         let mut figures = self.figures.lock().expect("figures lock");
         *figures = Figures {
             resident: state.resident(),
+            charge: state.charge(),
             unflushed: state.unflushed(),
             unflushed_bytes: state.unflushed_bytes(),
             ..*figures
