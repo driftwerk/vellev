@@ -252,7 +252,12 @@ impl Node {
     pub fn tail(&self) -> String {
         let logged = std::fs::read_to_string(&self.log).unwrap_or_default();
         let lines: Vec<&str> = logged.lines().collect();
-        lines[lines.len().saturating_sub(40)..].join("\n")
+        let first = lines.iter().position(|line| line.contains("panicked at"));
+        let first = first.map_or_else(String::new, |at| {
+            let to = lines.len().min(at + 8);
+            format!("FIRST PANIC, line {at}:\n{}\nEND FIRST PANIC\n", lines[at..to].join("\n"))
+        });
+        first + &lines[lines.len().saturating_sub(40)..].join("\n")
     }
 }
 
