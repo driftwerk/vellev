@@ -1445,3 +1445,121 @@ async fn a_clean_deletes_the_notes_of_older_heads_alone() {
 
     assert_eq!(files_of(&cluster, "replay").await, 0);
 }
+
+/// A store that notes each log read from it.
+#[derive(Debug)]
+struct LogReads {
+    inner: Arc<dyn Blobs>,
+    read: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Blobs for LogReads {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        if key.contains("/log/") {
+            self.read.lock().unwrap().push(key.to_string());
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// Rows `from..to`, more than the lots of [`SMALL_LOT`] bytes these tests
+/// open with.
+fn many(from: u8, to: u8) -> Vec<Mutation> {
+    (from..to)
+        .map(|n| upsert("notes", n, i64::from(n)))
+        .collect()
+}
+
+const SMALL_LOT: usize = 1024;
+
+/// How many times an open in lots of [`SMALL_LOT`] reads the log at the head,
+/// having seen that it reads every row.
+async fn head_log_reads(cluster: &Cluster) -> usize {
+    let (_, expected) = whole(cluster).await;
+    let head = cluster.committed().await.manifest.unwrap().0;
+    let store = Arc::new(LogReads {
+        inner: cluster.blobs.clone(),
+        read: Default::default(),
+    });
+
+    let writer = open_on(cluster, store.clone(), SMALL_LOT).await.unwrap();
+
+    assert_eq!(writer.partition().read(seen), expected);
+    let read = store.read.lock().unwrap();
+    read.iter().filter(|key| **key == head).count()
+}
+
+#[tokio::test]
+async fn one_large_log_with_nothing_before_it_is_read_once() {
+    let cluster = Cluster::new().await;
+    let mut all = vec![create("notes")];
+    all.extend(many(1, 100));
+    cluster.writer().await.commit(all).await.unwrap();
+
+    assert_eq!(head_log_reads(&cluster).await, 1);
+}
+
+#[tokio::test]
+async fn one_large_log_after_a_checkpoint_is_read_once() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    writer.commit(many(200, 201)).await.unwrap();
+    writer.flush().await.unwrap();
+    writer.commit(many(1, 100)).await.unwrap();
+
+    assert_eq!(head_log_reads(&cluster).await, 1);
+}
+
+/// Two logs over the limit are not held while the walk goes on: each is let
+/// go there and read again to be applied.
+#[tokio::test]
+async fn two_logs_over_the_limit_are_still_read_again() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    writer.commit(many(200, 201)).await.unwrap();
+    writer.flush().await.unwrap();
+    writer.commit(many(1, 100)).await.unwrap();
+    writer.commit(many(100, 199)).await.unwrap();
+
+    assert_eq!(head_log_reads(&cluster).await, 2);
+}
+
+/// One large log after a checkpoint that lists logs of its own to replay is
+/// not the only one, and is let go as before.
+#[tokio::test]
+async fn a_large_log_behind_logs_a_checkpoint_replays_is_still_read_again() {
+    let mut cluster = Cluster::new().await;
+    let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
+    let writer = Arc::new(cluster.writer().await);
+    writer.commit(vec![create("notes")]).await.unwrap();
+    writer.commit(many(200, 201)).await.unwrap();
+    paused.armed.store(true, Ordering::SeqCst);
+    let flushing = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.flush().await }
+    });
+    while stored.recv().await.expect("the flush stored nothing") != "stored" {}
+    paused.armed.store(false, Ordering::SeqCst);
+    writer.commit(many(201, 202)).await.unwrap();
+    paused.release.notify_one();
+    flushing.await.unwrap().unwrap();
+    assert_eq!(manifest(&cluster).await.replay.len(), 1);
+    writer.commit(many(1, 100)).await.unwrap();
+
+    assert_eq!(head_log_reads(&cluster).await, 2);
+}
