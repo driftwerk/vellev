@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
     ObjectId, Property, TenantId,
@@ -312,10 +313,10 @@ const WRITES: u128 = 4;
 const BLOCKING: usize = 8;
 
 /// With a search of a tenant under way over vectors in a mapped file, a
-/// flush of that tenant come to adopt its checkpoint, and a read of it on an
-/// async thread queued behind that, a timer on another task and another
-/// tenant's renewals go on: on a runtime of `workers` threads, which the
-/// commit and the read, were they to wait where they are, would take.
+/// flush of that tenant come to adopt its checkpoint, and reads of it on
+/// async threads that come while that waits, a timer on another task and
+/// another tenant's renewals go on: on a runtime of `workers` threads, which
+/// the commit and the reads, were they to wait where they are, would take.
 fn nothing_waits_on_a_search_on(workers: usize) {
     let _alone = ONE_AT_A_TIME
         .lock()
@@ -391,12 +392,21 @@ fn nothing_waits_on_a_search_on(workers: usize) {
                     let query = Query::nearest(&[1.0, 0.0], 5);
                     assert_eq!(state.search(&collection, &query).unwrap().len(), 5);
                 }
-                state.unflushed()
+                // The time is taken before the search lets go of the lock.
+                (state.unflushed(), Instant::now())
             })
         }
     });
     begin.recv().unwrap();
     builds.hold(None);
+    // The commit comes to the state's lock, which the search holds, and waits
+    // for it there: from then on a read is not let in.
+    {
+        let _runtime = runtime.enter();
+        until(Duration::from_secs(30), "the commit came to wait", || {
+            searched.partition().readable().now_or_never().is_none()
+        });
+    }
     // Requests of the tenant that come once the commit waits: reads, as a
     // fetch of one object is, and writes. More of them than the runtime has
     // threads to hand its work to, were each to wait on a thread.
@@ -404,10 +414,10 @@ fn nothing_waits_on_a_search_on(workers: usize) {
         .map(|_| {
             let node = node.clone();
             runtime.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
                 let searched = tenant("searched");
                 let reader = node.reader(&searched, Freshness::Eventual);
-                reader.await.unwrap().read(State::unflushed)
+                let unflushed = reader.await.unwrap().read(State::unflushed);
+                (unflushed, Instant::now())
             })
         })
         .collect();
@@ -415,14 +425,13 @@ fn nothing_waits_on_a_search_on(workers: usize) {
         .map(|n| {
             let searched = searched.clone();
             runtime.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
                 searched.write(vec![note(1_000 + n)]).await.unwrap();
             })
         })
         .collect();
 
     let watch = watched(&other, &fired);
-    let unflushed_as_searched = search.join().unwrap();
+    let (unflushed_as_searched, searched_until) = search.join().unwrap();
     firing.abort();
     assert!(
         watch.timer <= FIRES_WITHIN && watch.renewal <= RENEWED_EVERY + FIRES_WITHIN,
@@ -436,9 +445,21 @@ fn nothing_waits_on_a_search_on(workers: usize) {
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(30), async {
             for read in reading {
-                // Behind the commit: the rows it took are out of memory,
-                // and no more are there than were written since.
-                assert!(read.await.unwrap() <= WRITES as usize);
+                let (unflushed, at) = read.await.unwrap();
+                assert!(
+                    at >= searched_until,
+                    "a read that came while the commit waited finished before the search"
+                );
+                // NOTES: a read that got past the waiting commit, as the
+                // lock allows once the search lets go, for it clears the
+                // mark that a writer waits before that writer has it. Up to
+                // WRITES: a read after the commit, which finds what was
+                // written since. Nothing between: no write is applied while
+                // the commit holds the writer's turn.
+                assert!(
+                    unflushed == NOTES as usize || unflushed <= WRITES as usize,
+                    "a read saw {unflushed} unflushed rows"
+                );
             }
             for write in writing {
                 write.await.unwrap();
