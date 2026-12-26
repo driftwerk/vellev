@@ -1572,9 +1572,21 @@ impl Tenant {
     /// What `refusal` of room for `batch` comes to. Dead rows that take the
     /// tenant past its share are what the live rows alone do not show: they
     /// are had merged away sooner, and the write is to be tried again.
-    fn refused(&self, refusal: Refusal) -> NodeError {
+    fn refused(&self, batch: &Batch, refusal: Refusal) -> NodeError {
+        // One refused for good may turn out to have been answered: it is
+        // then answered as it was, and is not to be counted.
+        let answered = || {
+            batch
+                .request
+                .is_some_and(|request| self.read(|state| state.answered(request)))
+        };
         let (held, alone) = match refusal {
-            Refusal::Refused(refused) => return refused,
+            Refusal::Refused(refused) => {
+                if matches!(refused, NodeError::OverCapacity { .. }) && !answered() {
+                    self.unflushed.over_capacity.fetch_add(1, Ordering::Relaxed);
+                }
+                return refused;
+            }
             Refusal::Dead { held, alone } => (held, alone),
             Refusal::LookUp => unreachable!("asked again with what was looked up"),
         };
@@ -1585,7 +1597,9 @@ impl Tenant {
         // only beside others under way, which may yet come to nothing, or be
         // this very write.
         if alone && self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
-            self.unflushed.never_fits(&self.work, held, capacity);
+            if !answered() {
+                self.unflushed.never_fits(&self.work, held, capacity);
+            }
             return NodeError::OverCapacity {
                 tenant: self.work.id.clone(),
                 held,
@@ -1617,7 +1631,7 @@ impl Tenant {
             share.corrects = Some(replaced.is_some_and(|old| reckoned <= old));
             asked = ask(Some(*share));
         }
-        asked.map_err(|refusal| self.refused(refusal))
+        asked.map_err(|refusal| self.refused(batch, refusal))
     }
 
     /// Commit a batch as one atomic step, sharing the commit with whoever

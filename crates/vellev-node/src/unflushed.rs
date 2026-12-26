@@ -689,7 +689,6 @@ impl Unflushed {
             // For good only where it is too much with nothing else under
             // way: that may yet come to nothing, or be this very write.
             if alone > allowed {
-                self.over_capacity.fetch_add(1, Ordering::Relaxed);
                 return Err(Refusal::Refused(NodeError::OverCapacity {
                     tenant: work.id.clone(),
                     held: figures.resident_live,
