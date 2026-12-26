@@ -1728,6 +1728,11 @@ impl Tenant {
         }
         let made = self.embedded(wanted).await;
         if waiting.is_some() {
+            // Looked up again: the rows it corrected may have gone while its
+            // vectors were made.
+            if let Some(share) = share.as_mut() {
+                share.corrects = None;
+            }
             let admitted = self.asked(&batch, reckoned, &mut share, |share| {
                 self.unflushed
                     .admit_within(&self.work, reckoned, share, &mut waiting)
