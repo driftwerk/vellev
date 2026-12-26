@@ -664,7 +664,7 @@ impl Unflushed {
         bytes: usize,
         share: Option<Share>,
         own: usize,
-    ) -> Result<(), Refusal> {
+    ) -> std::result::Result<(), Refusal> {
         let Some(Share { capacity, corrects }) = share else {
             return Ok(());
         };
@@ -735,7 +735,7 @@ impl Unflushed {
         bytes: usize,
         on: Vec<Embedding>,
         share: Option<Share>,
-    ) -> Result<Waiting, Refusal> {
+    ) -> std::result::Result<Waiting, Refusal> {
         let mut held = self.held.lock().expect("unflushed lock");
         self.fits(work, bytes, share, 0)?;
         if let Err(refused) = self.room_for(work, &mut held) {
@@ -781,7 +781,7 @@ impl Unflushed {
         bytes: usize,
         share: Option<Share>,
         waiting: &mut Option<Waiting>,
-    ) -> Result<Coming, Refusal> {
+    ) -> std::result::Result<Coming, Refusal> {
         let mut held = self.held.lock().expect("unflushed lock");
         let own = waiting.as_ref().map_or(0, |waiting| waiting.bytes);
         self.fits(work, bytes, share, own)?;

@@ -118,10 +118,8 @@ struct Planned {
     over_cap: Vec<usize>,
 }
 
-/// The run of segments to merge next, of segments oldest first as
-/// `(rows, live rows)`, `reckoned` saying what a merge of a run of them is
-/// reckoned to hold, which no run planned takes past
-/// [`Merging::build_at_most`].
+/// [`planned_run_of`], a segment stale by the share of its rows that are dead.
+#[cfg(test)]
 fn planned_run(
     segments: &[(usize, usize)],
     merging: &Merging,
@@ -134,8 +132,11 @@ fn planned_run(
     planned_run_of(segments, merging, reckoned, &stale)
 }
 
-/// [`planned_run`], `stale` saying which segment is to be rewritten for what
-/// has died in it.
+/// The run of segments to merge next, of segments oldest first as
+/// `(rows, live rows)`, `reckoned` saying what a merge of a run of them is
+/// reckoned to hold, which no run planned takes past
+/// [`Merging::build_at_most`], and `stale` which segment is to be rewritten
+/// for what has died in it.
 fn planned_run_of(
     segments: &[(usize, usize)],
     merging: &Merging,
@@ -3448,7 +3449,7 @@ impl State {
         self.answers.stamp(now)
     }
 
-    /// The merge most worth doing, if any: see [`planned_run`]; and the
+    /// The merge most worth doing, if any: see [`planned_run_of`]; and the
     /// keys of the segments whose stale rewrite it leaves as over the cap.
     /// `spilled` as [`Self::merge_reckoning`] takes it.
     pub(crate) fn merge_within(
