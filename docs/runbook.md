@@ -694,8 +694,9 @@ collection's id, which a restore keeps.
      where they lie, and is never changed);
   4. start the nodes. A node that was running through the restore keeps
      the era it had until its next round finds the new one and it exits.
-     Its 10-second round ends it, within about 10 seconds, only if it can
-     list the mark store and write to the database (a round raises the mark
+     In a release that has the marks (see below), its 10-second round ends
+     it, within about 10 seconds, only if it can list the mark store and
+     write to the database (a round raises the mark
      with an update, so a database that answers reads and refuses writes
      leaves the node serving): if it cannot, it logs a warning ("could not
      mark the coordinator's database") and keeps serving, with the old era.
@@ -707,9 +708,32 @@ collection's id, which a restore keeps.
   After a failover, or if the database is already restored, do not restore
   it again: stop every node, skip step 2, then do steps 3 and 4.
 
-  A node notices most restores that skip step 3: see below.
+  A node notices most restores that skip step 3 only from the release that
+  has the marks: see below. Before it, `renew-era` is the only protection.
+
+  **The store is ahead of a restored database.** The tenants' files are in
+  the store, which the restore of the database does not touch. A tenant
+  comes back as the database says it was at the dump: what was written
+  after it is lost, an update after it is reverted, a delete after it is
+  undone, and the files those writes made stay in the store. Whether and
+  when such files are cleaned is not known: nothing in the clean-up was
+  checked to name them. Write down what the database was at the dump, and
+  tell the tenants what was lost.
 
 ## A database restored to an earlier time (DW-997)
+
+**Which release.** Noticing a restore by the mark came with DW-997 (pull
+requests #329 and #339). A release built from before #329 was merged does
+not have it: its `vellev.cluster` table has no `mark` column, it raises and
+checks no mark, and it serves a restored database without a word. The image
+tagged `sha-3fdd13b630d49091b7ad1e4bc0e8bc38c9ac0eca` is of that kind: #329
+and #339 are not in it (checked with `git merge-base --is-ancestor`), and a
+drill on it noticed nothing. The version number does not tell the two
+apart (both are 0.2.0), so look for the column `mark` in `vellev.cluster`.
+Before the release that has it, everything below about the mark does not
+happen, and **`renew-era` after every restore is the only protection**:
+nothing detects a skipped one, and a node left running keeps its old era
+until it is restarted.
 
 The coordinator keeps a counter, the mark. Every node raises it every 10
 seconds and then puts an empty object named for the value in the primary
@@ -800,6 +824,38 @@ refused.
 **A restore drill** whose store is a copy of the live one may find the
 copy's marks past the dump's: it is behind until the `renew-era` the drill
 runs anyway. Two databases cloned from one must not share a store.
+
+## A drill for the coordinator's database
+
+The restore drill above brings a tenant back from a backup. This one tries
+the restore of the coordinator's own database, on a copy of the cluster
+with a database and a store of its own, never the live ones.
+
+1. Write down, for each tenant, its count of objects, a few ids and titles,
+   and a search with its answers, and the database's rows of
+   `vellev.partitions` (generation, log position) and `vellev.cluster`
+   (its era).
+2. Dump the database as the nightly backup does:
+   `pg_dump -h <host> -U vellev -d vellev -Fc -f vellev.dump`, then
+   `pg_restore --list vellev.dump`. Then write more, in every tenant: new
+   objects, an update, a delete.
+3. Stop every node. Copy the store whole, after those writes: the copy is
+   ahead of the dump, as in a real restore.
+4. In a fresh, empty database restore the dump:
+   `pg_restore -h <host> -U vellev -d vellev --clean --if-exists
+   --no-owner vellev.dump`.
+5. Run `vellev coordinator renew-era --database-url ...`: it prints
+   `the coordinator's era is now <era>`. Write that down.
+6. Start a node on the copy of the store and the restored database.
+7. Check: `/health/ready` is 200 and every tenant opens; each count, the
+   ids and titles and the searches are those of step 1 (the dump's
+   moment); exactly the later writes are lost, the update is reverted and
+   the delete is undone; the collections' identity starts with the new
+   era; a write to each tenant lands and is counted.
+8. Throw the drill's containers and copies away.
+
+A drill on made-up data (two tenants, a few dozen objects) found only
+what is written above; with real sizes, time it from step 3 to step 7.
 
 ## A tenant already broken by a late delete
 
