@@ -376,6 +376,7 @@ mod tests {
         let refused = NodeError::Full {
             tenant: TenantId::new("code").unwrap(),
             wait: std::time::Duration::from_secs(1),
+            why: "the node has no memory for more writes now",
         };
         let ApiError {
             status,

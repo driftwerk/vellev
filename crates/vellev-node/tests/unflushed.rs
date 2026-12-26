@@ -1089,6 +1089,87 @@ async fn a_full_tenant_may_delete_and_correct_its_rows() {
     written(&full, rows..rows + 10).await;
 }
 
+/// What rows there are may be corrected a twelfth past the capacity, and no
+/// further, though no row of the correction is larger than it was.
+#[tokio::test]
+async fn a_correction_past_the_extra_twelfth_is_refused() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    let rows = filled(&full).await;
+    let rows = brimmed(&full, rows, note).await;
+    full.flush().await.unwrap();
+    let corrected = |n: u128| {
+        let mut row = note(n);
+        if let Mutation::Upsert { properties, .. } = &mut row {
+            properties.insert("title".into(), "b note".into());
+        }
+        row
+    };
+
+    // A quarter of them at once, three times the twelfth.
+    let refused = full
+        .write((0..rows / 4).map(corrected).collect::<Vec<_>>())
+        .await;
+
+    assert!(
+        matches!(refused, Err(NodeError::OverCapacity { .. })),
+        "{refused:?}"
+    );
+    assert!(in_the_end(&full, vec![corrected(0)]).await);
+}
+
+/// A row sent again as it is is not written, and makes no room: a page of
+/// them with one much larger row beside them is no correction.
+#[tokio::test]
+async fn rows_sent_again_unchanged_make_no_room_for_a_larger_one() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    let rows = filled(&full).await;
+    brimmed(&full, rows, note).await;
+    let mut page: Vec<Mutation> = (1..30).map(note).collect();
+    let mut larger = note(0);
+    if let Mutation::Upsert { properties, .. } = &mut larger {
+        properties.insert("title".into(), "x".repeat(4 * 1024).into());
+    }
+    page.push(larger);
+
+    let refused = full.write(page).await;
+
+    assert!(
+        matches!(refused, Err(NodeError::OverCapacity { .. })),
+        "{refused:?}"
+    );
+}
+
+/// The flushes asked for writes refused until they have had one are no more
+/// at once than those asked for to make room, however many tenants wait.
+#[tokio::test]
+async fn flushes_asked_for_refused_writes_are_no_more_than_two_at_once() {
+    let store = Store::on_disk();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+    });
+    store.holding.store(true, Ordering::SeqCst);
+    let mut refused = Vec::new();
+    for name in ["first", "second", "third"] {
+        let tenant = tenant(&node, name).await;
+        let (batch, _) = until_refused(&tenant).await;
+        refused.push((tenant, batch));
+    }
+    until("two flushes never began", || {
+        store.held.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(store.held.load(Ordering::SeqCst), 2);
+
+    store.holding.store(false, Ordering::SeqCst);
+    for (tenant, batch) in refused {
+        assert!(in_the_end(&tenant, batch).await, "not taken once flushed");
+    }
+}
+
 /// Writing and deleting over and over leaves the live rows few and the dead
 /// many: writes are then refused for now, never for good, the dead are
 /// merged away and writing goes on, and the memory stays by its capacity.
@@ -1123,8 +1204,9 @@ async fn a_tenant_that_writes_and_deletes_is_held_to_its_memory_and_goes_on() {
             })
             .collect();
         churned.write(deletes).await.unwrap();
+        // A sixth past its capacity, as far as dead rows are let take it.
         let resident = churned.read(State::resident);
-        assert!(resident <= capacity * 3 / 2, "{resident} at {n}");
+        assert!(resident <= capacity + capacity / 6, "{resident} at {n}");
     }
     assert!(waited > 0, "the dead were never waited for");
     assert_eq!(node.flushing().full_of_dead, waited);
@@ -1925,12 +2007,13 @@ async fn a_write_waiting_on_a_flush_that_fails_is_told_to_try_again_and_taken_la
 
     let tried = store.vectors_put.load(Ordering::SeqCst);
     for _ in 0..50 {
-        let again = acme.write(batch.clone()).await;
-        assert!(
-            matches!(again, Err(NodeError::OwnWrites { .. })),
-            "{again:?}"
-        );
+        // Told to wait as long as a failed flush is first put off.
+        match acme.write(batch.clone()).await {
+            Err(NodeError::OwnWrites { wait, .. }) => assert_eq!(wait, Duration::from_secs(5)),
+            other => panic!("{other:?}"),
+        }
     }
+    assert_eq!(node.flushing().over_capacity, 0);
     assert_eq!(
         store.vectors_put.load(Ordering::SeqCst),
         tried,

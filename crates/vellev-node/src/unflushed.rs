@@ -646,7 +646,29 @@ impl Unflushed {
         NodeError::Full {
             tenant: work.id.clone(),
             wait: work.flush_backoff.max(Duration::from_secs(1)),
+            why: "the node has no memory for more writes now",
         }
+    }
+
+    /// Ask for a flush of `work` for a write refused until it has had one,
+    /// with no more than [`AT_ONCE`] under way, as [`press`] asks. One not
+    /// asked for now is asked for as the write is tried again. One whose
+    /// flushes are failing takes no other's place, and is tried again as its
+    /// backoff allows.
+    pub(crate) fn ask_flush(&self, work: &Arc<TenantWork>) {
+        let mut held = self.held.lock().expect("unflushed lock");
+        if !work.failing() && !work.pressed.load(Ordering::SeqCst) {
+            held.asked.retain(|asked| {
+                asked.upgrade().is_some_and(|tenant| {
+                    tenant.pressed.load(Ordering::SeqCst) && !tenant.failing() && tenant.held()
+                })
+            });
+            if held.asked.len() >= AT_ONCE {
+                return;
+            }
+            held.asked.push(Arc::downgrade(work));
+        }
+        work.press();
     }
 
     /// The most bytes of unflushed rows held, and so the most of one write.
@@ -709,6 +731,7 @@ impl Unflushed {
                     tenant: work.id.clone(),
                     held: figures.resident_live,
                     capacity,
+                    advice: "delete rows first, or give the node more memory",
                 }));
             }
             if after > allowed {

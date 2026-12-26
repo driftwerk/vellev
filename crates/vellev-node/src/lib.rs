@@ -88,6 +88,10 @@ pub const PROTOCOL: u16 = 3;
 /// answers: that it is missing is the answer.
 const READINESS: &str = "vellev-readiness";
 
+/// How often at the most writes refused for dead rows wake the round that
+/// merges them away, once one has been woken.
+const WOKEN_EVERY: Duration = Duration::from_secs(5);
+
 /// How many commits and restores of a removed tenant are forgotten at once.
 const FORGOTTEN_AT_ONCE: usize = 10_000;
 
@@ -755,11 +759,13 @@ pub enum NodeError {
          until a flush goes through; try again in {wait:?}"
     )]
     Backlogged { tenant: TenantId, wait: Duration },
-    #[error(
-        "tenant {tenant}: the node has no memory for more writes now; \
-         try again in {wait:?}"
-    )]
-    Full { tenant: TenantId, wait: Duration },
+    #[error("tenant {tenant}: {why}; try again in {wait:?}")]
+    Full {
+        tenant: TenantId,
+        wait: Duration,
+        /// What there is no room for.
+        why: &'static str,
+    },
     /// There is no room for this write in the tenant's share beside its
     /// writes not yet flushed or still being made: the node itself is not
     /// short.
@@ -772,13 +778,14 @@ pub enum NodeError {
     /// nothing until rows are deleted or the node has more memory.
     #[error(
         "tenant {tenant}: its data takes about {held} bytes of the {capacity} \
-         a tenant may on this node, and this write would not fit; delete rows \
-         first, or give the node more memory"
+         a tenant may on this node, and this write would not fit; {advice}"
     )]
     OverCapacity {
         tenant: TenantId,
         held: usize,
         capacity: usize,
+        /// What would make room.
+        advice: &'static str,
     },
     #[error("tenant {tenant}: it is still being opened; try again in {wait:?}")]
     Opening { tenant: TenantId, wait: Duration },
@@ -1000,6 +1007,8 @@ struct TenantWork {
     cleaned_at: Mutex<Instant>,
     /// Failed flushes in a row, and when the next may be tried.
     backoff: Mutex<(u32, Option<Instant>)>,
+    /// When a write refused for dead rows last woke the maintenance round.
+    woken: Mutex<Option<Instant>>,
     /// The node's counts of flushes failed and writes refused for them.
     flushing: Arc<FlushCounts>,
     /// Whether a flush or merge is due or under way: see [`Node::unsettled`].
@@ -1585,11 +1594,12 @@ impl Tenant {
         };
         let (held, alone) = match refusal {
             Refusal::Unflushed => {
-                self.work.press();
+                self.unflushed.ask_flush(&self.work);
                 self.unflushed.own_writes.fetch_add(1, Ordering::Relaxed);
                 return NodeError::OwnWrites {
                     tenant: self.work.id.clone(),
-                    wait: Duration::from_secs(1),
+                    // As long as a flush that failed is first put off.
+                    wait: self.work.flush_backoff.max(Duration::from_secs(1)),
                 };
             }
             Refusal::Refused(refused) => {
@@ -1615,15 +1625,27 @@ impl Tenant {
                 tenant: self.work.id.clone(),
                 held,
                 capacity,
+                advice: "give the node more memory: rows already deleted or replaced take \
+                         the room, and no merge it may build can give them back",
             };
         }
-        self.work.writer.reclaim_dead();
-        self.work.press();
-        self.work.round_due.notify_one();
+        let started = self.work.writer.reclaim_dead();
+        self.unflushed.ask_flush(&self.work);
+        // A round for the first refusal, and then only so often: many writes
+        // refused are not to run rounds back to back.
+        {
+            let mut woken = self.work.woken.lock().expect("woken lock");
+            if started || woken.is_none_or(|at| at.elapsed() >= WOKEN_EVERY) {
+                *woken = Some(Instant::now());
+                self.work.round_due.notify_one();
+            }
+        }
         self.unflushed.full_of_dead.fetch_add(1, Ordering::Relaxed);
         NodeError::Full {
             tenant: self.work.id.clone(),
             wait: Duration::from_secs(1),
+            why: "rows deleted or replaced still take its share of the node until they \
+                  are merged away",
         }
     }
 
@@ -1654,7 +1676,7 @@ impl Tenant {
     ) -> Result<T> {
         let mut asked = ask(*share);
         if let (Err(Refusal::LookUp), Some(share)) = (&asked, share.as_mut()) {
-            let replaced = self.read(|state| state.replaced(&batch.mutations));
+            let replaced = self.work.writer.replaced(&batch.mutations);
             share.corrects = Some(replaced.is_some_and(|old| reckoned <= old));
             asked = ask(Some(*share));
         }
@@ -5106,6 +5128,7 @@ impl Inner {
             clean_at_least_every: self.settings.clean_at_least_every,
             cleaned_at: Mutex::new(Instant::now()),
             backoff: Mutex::new((0, None)),
+            woken: Mutex::default(),
             said_unclustered: AtomicBool::new(false),
             spared: Mutex::new(None),
             round_due: flushed.clone(),
