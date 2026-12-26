@@ -2504,7 +2504,7 @@ impl State {
     pub fn charge(&self) -> isize {
         let segments = self.segments.iter();
         let segments: isize = segments.filter_map(|segment| segment.charged).sum();
-        segments + self.built_charge() + self.memtable.charged
+        segments + self.built_took + self.memtable.charged
     }
 
     /// What building the state over its rows took, scaled by the rows live
