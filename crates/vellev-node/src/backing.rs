@@ -1443,6 +1443,9 @@ impl Blobs for Within {
             }
         }
     }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.bounded(key, self.inner.size(key)).await
+    }
     /// The file's parts, each within its bound, put together: see above.
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         use futures::TryStreamExt;
@@ -1524,6 +1527,9 @@ impl Blobs for Deleting {
         parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
     ) -> vellev_storage::Result<()> {
         self.inner.put_parts(key, parts).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await
@@ -1611,6 +1617,9 @@ impl Blobs for Pruning {
         parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
     ) -> vellev_storage::Result<()> {
         self.inner.put_parts(key, parts).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await

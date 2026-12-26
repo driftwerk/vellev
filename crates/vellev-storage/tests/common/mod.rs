@@ -121,6 +121,9 @@ impl Blobs for Observed {
         }
         self.inner.put(key, bytes).await
     }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
+    }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.gets.lock().unwrap().push(key.to_string());
         self.inner.get(key).await
@@ -278,6 +281,9 @@ impl Blobs for Paused {
         }
         Ok(())
     }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
+    }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await
     }
@@ -315,6 +321,8 @@ pub struct Unreliable {
     pub hang_after_commit: AtomicBool,
     /// Commits are never answered, and never land.
     pub unanswered: AtomicBool,
+    /// How many commits have been asked for and left unanswered.
+    pub asked_unanswered: AtomicUsize,
     /// How long each commit takes to be answered.
     pub slowly: Mutex<Duration>,
     /// Commit rows as `commits_after` gives them, by position: one not
@@ -358,6 +366,7 @@ impl Unreliable {
             refuse_commits: AtomicUsize::new(0),
             hang_after_commit: AtomicBool::new(false),
             unanswered: AtomicBool::new(false),
+            asked_unanswered: AtomicUsize::new(0),
             slowly: Mutex::new(Duration::ZERO),
             rows: Mutex::new(BTreeMap::new()),
             unnoted: AtomicBool::new(false),
@@ -417,6 +426,7 @@ impl Coordinator for Unreliable {
                 .is_ok()
         };
         if self.unanswered.load(Ordering::SeqCst) {
+            self.asked_unanswered.fetch_add(1, Ordering::SeqCst);
             std::future::pending::<()>().await;
         }
         let slowly = *self.slowly.lock().unwrap();

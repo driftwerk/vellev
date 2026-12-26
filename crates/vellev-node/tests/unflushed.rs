@@ -12,7 +12,7 @@ use vellev_core::{
     NodeId, ObjectId, Property, RequestId, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{AnonBytes, HardLine, Node, NodeError, Settings, Tenant};
+use vellev_node::{AnonBytes, Freshness, HardLine, Node, NodeError, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::MemoryCoordinator;
 use vellev_storage::{Batch, Mutation, State};
@@ -886,12 +886,19 @@ async fn a_write_already_taken_is_loaded_and_answered_under_a_smaller_bound() {
         .unwrap();
     first.shutdown().await;
 
+    // The 100 rows are far past half of the second node's bound, so a flush
+    // is asked for as the tenant opens: held off while the rows are looked at
+    // in memory.
+    store.holding.store(true, Ordering::SeqCst);
     let second = on(1024);
     let id = TenantId::new("acme").unwrap();
     let acme = second.tenant(&id).await.unwrap();
     let again = acme.write(batch.clone()).await.unwrap();
     assert_eq!(again.outcomes, taken.outcomes);
     assert_eq!(acme.read(State::unflushed), 100);
+    let notes = CollectionName::new("notes").unwrap();
+    let live = || acme.read(|state| state.scan(&notes).count());
+    assert_eq!(live(), 100);
     // Other rows: the same ones written again change nothing and hold nothing.
     let afresh = Batch {
         request: Some(RequestId::generate()),
@@ -902,6 +909,13 @@ async fn a_write_already_taken_is_loaded_and_answered_under_a_smaller_bound() {
         matches!(refused, Err(NodeError::TooLarge { .. })),
         "{refused:?}"
     );
+    // And there once the flush has taken them out of memory.
+    store.holding.store(false, Ordering::SeqCst);
+    until("the rows were never flushed", || {
+        acme.read(State::unflushed) == 0
+    })
+    .await;
+    assert_eq!(live(), 100);
 }
 
 /// A row changed many times in one write is held once a change, at what it
@@ -949,4 +963,89 @@ async fn rows_of_a_collection_dropped_in_the_same_write_are_reckoned() {
         CollectionName::new("notes").unwrap(),
     ));
     assert_eq!(reckoned(&acme, &batch), rows);
+}
+
+/// A node opening a tenant with more unflushed than it may hold builds
+/// segments as it replays, and ends with little of it unflushed.
+#[tokio::test]
+async fn a_node_opens_a_long_replay_in_lots() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |bound: Option<usize>| {
+        let mut settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        settings.unflushed_bytes = bound;
+        Node::new(
+            coordinator.clone(),
+            store.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        )
+    };
+    let first = node(None);
+    let acme = tenant(&first, "acme").await;
+    for from in (0..200).step_by(10) {
+        written(&acme, from..from + 10).await;
+    }
+    let held = acme.partition().read(|state| state.unflushed_bytes());
+    let id = acme.id().clone();
+    drop(acme);
+    first.shutdown().await;
+
+    let second = node(Some(held / 2));
+    let opened = second.tenant(&id).await.unwrap();
+
+    let left = opened.partition().read(|state| state.unflushed_bytes());
+    assert!(left < held / 2, "{left} of {held} bytes left unflushed");
+}
+
+/// While uploads fail, a tenant with less than a lot to replay, a quarter of
+/// the node's bound, still opens: it uploads nothing as it does. One with
+/// more does not.
+#[tokio::test]
+async fn a_backlog_under_one_lot_opens_while_uploads_fail() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |bound: Option<usize>| {
+        let mut settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        settings.unflushed_bytes = bound;
+        Node::new(
+            coordinator.clone(),
+            store.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        )
+    };
+    let first = node(None);
+    let acme = tenant(&first, "acme").await;
+    for from in (0..200).step_by(10) {
+        written(&acme, from..from + 10).await;
+    }
+    let held = acme.partition().read(|state| state.unflushed_bytes());
+    let id = acme.id().clone();
+    drop(acme);
+    first.shutdown().await;
+    store.fail(&["acme"]);
+
+    // A lot of twice what is held.
+    let second = node(Some(held * 8));
+    let opened = second.tenant(&id).await.unwrap();
+    assert_eq!(opened.partition().read(State::rows), 200);
+    drop(opened);
+    second.shutdown().await;
+
+    // A lot of an eighth of it.
+    let third = node(Some(held / 2));
+    // For the upload, not for a lease another node still holds.
+    let refused = format!("{:?}", third.tenant(&id).await.err());
+    assert!(refused.contains("connection reset"), "{refused}");
+
+    // Reads are answered all the same, from a copy that holds what is logged.
+    let reader = third.reader(&id, Freshness::Eventual).await.unwrap();
+    assert_eq!(reader.read(State::rows), 200);
 }
