@@ -383,6 +383,13 @@ def fill():
             sys.exit(2)
         os.environ["TENANT_PCT"] = ""
         os.environ["MERGE_BYTES"] = merge_bytes
+        # LAST_READS: one more server, which only reads the tenant, so that it lists it as a copy.
+        if os.environ.get("LAST_READS"):
+            time.sleep(35)
+            remake(4, os.environ.get("PUBLISH_FLUSH_ROWS", ""))
+            up()
+            flushed()
+            print(f"LAST SERVER only read: held {steady('last server, read only')} bytes", flush=True)
     held = PUBLISHED["bytes"] >> 20
     print(f"FILL held after publishing: {held} MiB ({PUBLISHED['bytes']} bytes), none of it unflushed", flush=True)
     print(f"FILL published on 4 GiB: {taken + 1} writes of {count} rows; {state()}", flush=True)
@@ -1114,8 +1121,24 @@ def three_states(order):
             if not first["died"] and (not said_held or first["opened"] is None):
                 missing_figures.append(f"{label}: size or time to open")
             opens = sum(" open: " in m for m in marks)
-            if os.environ.get("DEAD_TARGET") and opens != 1:
-                missing_figures.append(f"{label}: VOID, {opens} opens, not one")
+            def at(text):
+                return [int(m.split()[0]) for m in marks if text in m]
+            want = 2 if os.environ.get("LAST_READS") else 1
+            why = []
+            if opens != want:
+                why.append(f"{opens} opens, not {want}")
+            if os.environ.get("LAST_READS"):
+                begins, ends, asked, gone, writes = (at("copy: load begins"), at("copy: load ends"),
+                                                     at("writer: asked for"), at("writer: copy gone"), at("writer: load begins"))
+                if not (begins and asked and ends and begins[0] <= min(asked) < ends[0]):
+                    why.append("the write did not arrive during the preload")
+                if not (gone and writes and ends and ends[0] <= gone[0] <= writes[0]):
+                    why.append("the copy was not seen let go before the writer loaded")
+            elif at("copy: load begins") or len(at("writer: load begins")) < 1:
+                why.append("not one writer load alone")
+            if why and not first["died"]:
+                missing_figures.append(f"{label}: VOID, {'; '.join(why)}")
+            print(f"LOADS {label}: {opens} opens; copy {len(at('copy: load begins'))}, writer {len(at('writer: load begins'))}; {'; '.join(why) or 'as predicted'}", flush=True)
             if not marks:
                 missing_figures.append(f"{label}: log marks")
             logs_waiting = sorted({m.split("waiting: ")[1].split()[0] for m in marks if "waiting: " in m})
