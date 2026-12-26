@@ -21,17 +21,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: What a backtrace keeps, with and without
         run: |
+          set -o pipefail
           for backtrace in 1 0; do
-            RUST_BACKTRACE=$backtrace cargo test --locked -p vellev-node --test charge -- \\
-              --nocapture --exact scratch_what_a_backtrace_keeps
+            RUST_BACKTRACE=$backtrace cargo test --locked -p vellev-node --test charge -- \
+              --nocapture --exact scratch_what_a_backtrace_keeps 2>&1 | tee backtrace.log
+            ran=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' backtrace.log)
+            echo "BACKTRACE TESTS RUN: ${ran:-none}"
+            [ "$ran" = 1 ]
           done
       - name: charge.rs, thirty rounds, unoptimised
+        if: always()
         run: |
+          set -o pipefail
           failed=0
           for round in $(seq 1 30); do
             echo "ROUND $round"
-            cargo test --locked -p vellev-node --test charge -- --nocapture \\
-              --skip scratch_ || failed=$((failed+1))
+            cargo test --locked -p vellev-node --test charge -- --nocapture \
+              --skip scratch_ 2>&1 | tee round.log || true
+            ran=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' round.log)
+            echo "ROUND $round TESTS PASSED: ${ran:-none}"
+            [ "$ran" = 19 ] || failed=$((failed+1))
           done
           echo "ROUNDS FAILED: $failed"
           [ "$failed" = 0 ]
