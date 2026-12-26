@@ -4611,6 +4611,22 @@ mod tests {
         assert!(dropped < 4096, "{dropped}");
     }
 
+    /// A write that cannot be made as it is weighed, its collection not there
+    /// yet, is reckoned from what it carries: another may make it possible
+    /// before it is committed (DW-1052).
+    #[test]
+    fn a_write_that_cannot_be_made_yet_is_reckoned_from_what_it_carries() {
+        let row = Mutation::Upsert {
+            collection: schema("later").name,
+            id: oid(1),
+            properties: Default::default(),
+            vector: Some(vec![0.0; 1024]),
+            only_if_version: None,
+        };
+        let reckoned = State::default().bytes_to_be_held(&[row]);
+        assert!(reckoned >= 4096, "{reckoned}");
+    }
+
     fn without_vector(collection: u64, id: u128) -> Op {
         match upsert(collection, id, id as i64) {
             Op::Upsert {

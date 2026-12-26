@@ -1022,8 +1022,18 @@ async fn a_full_tenant_may_delete_and_correct_its_rows() {
     let node = node_of_capacity(200 * 1024);
     let full = tenant(&node, "full").await;
     let rows = filled(&full).await;
+    // To the brim, so that no row fits beside those there.
+    let rows = brimmed(&full, rows, note).await;
 
-    written(&full, 0..5).await;
+    // Another title of the same size: more than nothing is written.
+    for n in 0..5 {
+        let mut corrected = note(n);
+        if let Mutation::Upsert { properties, .. } = &mut corrected {
+            properties.insert("title".into(), "b note".into());
+        }
+        assert!(reckoned(&full, std::slice::from_ref(&corrected)) > 0);
+        assert!(in_the_end(&full, vec![corrected]).await, "row {n}");
+    }
     let mut larger = note(0);
     if let Mutation::Upsert { properties, .. } = &mut larger {
         properties.insert("title".into(), "x".repeat(64 * 1024).into());
@@ -1033,6 +1043,7 @@ async fn a_full_tenant_may_delete_and_correct_its_rows() {
         matches!(refused, Err(NodeError::OverCapacity { .. })),
         "{refused:?}"
     );
+    assert!(node.flushing().over_capacity >= 2, "not counted");
 
     let deletes: Vec<Mutation> = (0..rows / 2)
         .map(|n| Mutation::Delete {
@@ -1083,6 +1094,7 @@ async fn a_tenant_that_writes_and_deletes_is_held_to_its_memory_and_goes_on() {
         assert!(resident <= capacity * 3 / 2, "{resident} at {n}");
     }
     assert!(waited > 0, "the dead were never waited for");
+    assert_eq!(node.flushing().full_of_dead, waited);
 }
 
 /// One write past what a node takes in one is refused for good, though the
@@ -1255,6 +1267,9 @@ async fn one_tenant_with_failing_uploads_reopened_never_passes_the_bound_by_more
         let settings = Settings {
             warm: None,
             unflushed_bytes: Some(BOUND),
+            // Both new limits too, wide enough to leave the bound to act.
+            write_bytes: Some(BOUND),
+            tenant_capacity: Some(10 << 20),
             flush_backoff: Duration::from_millis(50),
             ..Settings::new(NodeId::generate("node"))
         };
@@ -1541,4 +1556,23 @@ async fn a_full_tenant_may_append_where_it_takes_as_much_out() {
     }
 
     full.write(vec![appended, shorter]).await.unwrap();
+}
+
+/// A full tenant goes on correcting its rows: the dead it leaves are merged
+/// away before they keep it out for good.
+#[tokio::test]
+async fn a_full_tenant_may_go_on_correcting_its_rows() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    let rows = brimmed(&full, 0, note).await;
+
+    for title in ["b note", "c note", "d note"] {
+        for n in 0..rows {
+            let mut corrected = note(n);
+            if let Mutation::Upsert { properties, .. } = &mut corrected {
+                properties.insert("title".into(), title.into());
+            }
+            assert!(in_the_end(&full, vec![corrected]).await, "{title} {n}");
+        }
+    }
 }

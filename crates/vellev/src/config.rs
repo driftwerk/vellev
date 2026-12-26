@@ -1729,6 +1729,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_node_is_set_up_with_its_tenants_share_and_its_most_one_write() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.max"), "2147483648\n").unwrap();
+        let files = MemoryFiles::at(dir.path().join("status"), Some(dir.path().into()));
+        let limits = |args: &[&str]| {
+            let node = NodeId::generate("node");
+            let settings = config(args).settings_reading(node, None, files.clone());
+            let settings = settings.unwrap();
+            (settings.tenant_capacity, settings.write_bytes)
+        };
+        assert_eq!(limits(&[]), (Some(1_288_490_188), Some(128 << 20)));
+        assert_eq!(
+            limits(&["--tenant-memory-percent", "0"]),
+            (None, Some(128 << 20))
+        );
+    }
+
+    #[test]
     fn shipping_is_off_unless_set() {
         let shipping = |args: &[&str]| {
             let config = config(args);
