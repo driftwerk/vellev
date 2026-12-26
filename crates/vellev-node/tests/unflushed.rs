@@ -2277,3 +2277,72 @@ async fn a_rewrite_due_once_a_write_is_refused_for_dead_rows_reads_as_unsettled(
     );
     assert_eq!(unsettled, 1, "read as settled with its rewrite due");
 }
+
+/// DW-1214. While uploads fail, each try to open for writing lets the read
+/// copy go. With writes tried one after another, reads are answered all the
+/// same. The counts and times are printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_are_answered_while_writes_keep_trying_and_uploads_fail() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |bound: Option<usize>| {
+        let mut settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        settings.unflushed_bytes = bound;
+        Node::new(
+            coordinator.clone(),
+            store.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        )
+    };
+    let first = node(None);
+    let acme = tenant(&first, "acme").await;
+    for from in (0..200).step_by(10) {
+        written(&acme, from..from + 10).await;
+    }
+    let held = acme.partition().read(|state| state.unflushed_bytes());
+    let id = acme.id().clone();
+    drop(acme);
+    first.shutdown().await;
+    store.fail(&["acme"]);
+
+    let third = node(Some(held / 2));
+    let done = Arc::new(AtomicBool::new(false));
+    let writes = tokio::spawn({
+        let (third, id, done) = (third.clone(), id.clone(), done.clone());
+        async move {
+            let mut tried = 0;
+            while !done.load(Ordering::SeqCst) {
+                assert!(third.tenant(&id).await.is_err(), "it opened");
+                tried += 1;
+            }
+            tried
+        }
+    });
+    let (mut answered, mut refused) = (0, 0);
+    let mut longest = Duration::ZERO;
+    for _ in 0..200 {
+        let began = std::time::Instant::now();
+        match third.reader(&id, Freshness::Eventual).await {
+            Ok(reader) => {
+                assert_eq!(reader.read(State::rows), 200);
+                answered += 1;
+            }
+            Err(_) => refused += 1,
+        }
+        longest = longest.max(began.elapsed());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    done.store(true, Ordering::SeqCst);
+    let tried = writes.await.unwrap();
+    println!(
+        "opens tried {tried}, copies opened {}, opens given up {}: reads answered {answered}, \
+         refused {refused}, longest {longest:?}",
+        third.opens().copies,
+        third.opens_given_up_for_a_copy(),
+    );
+    assert_eq!(refused, 0);
+}

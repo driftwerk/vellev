@@ -1221,6 +1221,13 @@ impl Collector for Counted {
         for (outcome, count) in [("opened", opened), ("failed", failed)] {
             ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
         }
+        let counter = ConstCounter::new(node.opens_given_up_for_a_copy());
+        counter.encode(encoder.encode_descriptor(
+            "opens_given_up_for_a_copy",
+            "Writers not opened as the node's copy of the tenant was still in use",
+            None,
+            counter.metric_type(),
+        )?)?;
         let merges = node.merges();
         let counter = ConstCounter::new(node.sweeps());
         counter.encode(encoder.encode_descriptor(
@@ -1541,6 +1548,36 @@ pub(crate) async fn timed<F: Future>(stage: Stage, future: F) -> F::Output {
     let output = future.await;
     record(stage, began.elapsed());
     output
+}
+
+/// A stage a request goes through in more than one part, as one that takes
+/// its reader again once its text is embedded: recorded once, the parts
+/// added up, when this is dropped.
+pub(crate) struct InParts {
+    stage: Stage,
+    took: Option<Duration>,
+}
+
+impl InParts {
+    pub(crate) fn of(stage: Stage) -> Self {
+        Self { stage, took: None }
+    }
+
+    /// `future`, as one part of the stage; not if it is dropped unfinished.
+    pub(crate) async fn timed<F: Future>(&mut self, future: F) -> F::Output {
+        let began = Instant::now();
+        let output = future.await;
+        *self.took.get_or_insert(Duration::ZERO) += began.elapsed();
+        output
+    }
+}
+
+impl Drop for InParts {
+    fn drop(&mut self) {
+        if let Some(took) = self.took {
+            record(self.stage, took);
+        }
+    }
 }
 
 /// Record what a read of the request on this task did, and that the read

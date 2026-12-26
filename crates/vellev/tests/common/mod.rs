@@ -348,6 +348,17 @@ impl Cluster {
         served
     }
 
+    /// As [`Self::serve_embedding_through`], with settings `adjusted`.
+    pub async fn serve_embedding_adjusted(
+        &self,
+        urls: &[String],
+        adjusted: impl FnOnce(Settings) -> Settings,
+    ) -> Served {
+        let served = self.unstarted_with(urls, None, &[], adjusted).await;
+        served.app.start(served.node.clone());
+        served
+    }
+
     /// A node of settings `adjusted` that does nothing of its own accord:
     /// no sweeping, no warming, no backups. A test sweeps it when it will.
     pub async fn serve_unstarted_with(

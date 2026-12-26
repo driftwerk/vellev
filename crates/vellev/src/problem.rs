@@ -282,6 +282,9 @@ impl From<NodeError> for ApiError {
             NodeError::Purging { wait, .. } => {
                 Self::new(Code::Purging, error.to_string()).after(wait)
             }
+            NodeError::Opening { wait, .. } | NodeError::CopyHeld { wait, .. } => {
+                Self::unavailable(error.to_string()).after(wait)
+            }
             NodeError::Reused { .. } => {
                 Self::refused(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
             }
@@ -312,7 +315,6 @@ impl From<NodeError> for ApiError {
                 ..Self::new(Code::Limited, error.to_string())
             },
             NodeError::OverCapacity { .. } => Self::new(Code::OverCapacity, error.to_string()),
-            NodeError::Opening { wait, .. } => Self::unavailable(error.to_string()).after(wait),
             NodeError::TooLarge { limit, .. } => {
                 let message = error.to_string();
                 let mut error = Self::new(Code::TooLarge, message);
