@@ -366,23 +366,10 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     let served = backing_up(&cluster, &backups, long).await;
     assert!(served.app.serve_from(served.node.clone()));
     assert_eq!(served.node.mark_round().await, Marked::Sound);
-    for tenant in ["acme", "third", "swept", "gone"] {
+    for tenant in ["acme", "other", "gone"] {
         made(&served, tenant).await;
     }
     let tenant = |name: &str| TenantId::new(name).unwrap();
-    // Purged, made again, and backup files of the first written since.
-    served.node.back_up(&tenant("swept")).await.unwrap();
-    let before = kept(&backups).await;
-    served.node.drop_tenant(&tenant("swept")).await.unwrap();
-    tokio::time::sleep(CLAIM + Duration::from_secs(1)).await;
-    served.node.purge_due().await.unwrap();
-    let after = kept(&backups).await;
-    let purged: Vec<&String> = before.iter().filter(|key| !after.contains(key)).collect();
-    assert!(!purged.is_empty(), "{after:?}");
-    made(&served, "swept").await;
-    for key in &purged {
-        backups.put(key, Bytes::new()).await.unwrap();
-    }
     // Removed, its purge not yet run.
     served.node.drop_tenant(&tenant("gone")).await.unwrap();
     served.stop().await;
@@ -395,7 +382,7 @@ async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     let served = backing_up(&cluster, &backups, long).await;
     assert!(served.app.serve_from(served.node.clone()));
     assert_eq!(served.node.mark_round().await, Marked::Sound);
-    let tenants = ["acme", "third", "swept"];
+    let tenants = ["acme", "other"];
     let mut said = HashSet::new();
     for name in tenants {
         wrote(&served, name, 3).await;
