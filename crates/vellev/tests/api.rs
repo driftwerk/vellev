@@ -890,6 +890,39 @@ async fn a_text_search_being_embedded_holds_no_copy_against_a_write() {
     assert_eq!(ids(&found), [id(1)]);
 }
 
+/// DW-1214. A write whose open is given up for a copy still held is answered
+/// at once, not opened for a second time by its handler: two such waits are
+/// longer than a client gives a try.
+#[tokio::test]
+async fn a_write_given_up_for_a_held_copy_is_not_opened_for_twice() {
+    let cluster = Cluster::new();
+    let first = cluster.serve().await;
+    first.with_notes(supplied()).await;
+    let fox = json!({ "properties": { "title": "fox", "n": 1 }, "vector": [1.0, 0.0] });
+    first.ok(Method::PUT, &object(1), Some(fox)).await;
+    first.node.shutdown().await;
+
+    let second = cluster
+        .serve_embedding_adjusted(&[], |told| vellev_node::Settings {
+            warm: None,
+            copy_let_go_within: Duration::from_millis(500),
+            copy_waited_for_from: Some(0),
+            ..told
+        })
+        .await;
+    let acme = TenantId::new("acme").unwrap();
+    let held = second
+        .node
+        .reader(&acme, vellev_node::Freshness::Eventual)
+        .await
+        .unwrap();
+    let hen = json!({ "properties": { "title": "hen", "n": 2 }, "vector": [1.0, 1.0] });
+    let (status, body) = second.put(&object(2), hen).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(second.node.opens_given_up_for_a_copy(), 1);
+    drop(held);
+}
+
 #[tokio::test]
 async fn a_collection_that_embeds_takes_text_and_falls_back_to_words_when_it_cannot() {
     let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
