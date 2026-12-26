@@ -552,9 +552,12 @@ impl Partition {
         self.state.freeing()
     }
 
-    /// Count full segments in [`Self::figures`] as `merging` has them.
+    /// Count full segments, and tell a merge due, in [`Self::figures`] as
+    /// `merging` has them.
     fn merging_as(&self, merging: Merging) {
-        self.state.merging_as(merging);
+        let spills = self.blobs.spills();
+        let spilled = spills.as_ref().map(Spills::held_going_up);
+        self.state.merging_as(merging, spilled);
     }
 
     /// Hold the free of what a merge's commit takes out from now on, at the
@@ -1676,6 +1679,9 @@ pub struct Writer {
     /// Whether the merge under way has planned, holding its turn: read only
     /// under `merge_stop`'s lock, and meaning nothing unless it holds a stop.
     merge_planned_mark: AtomicBool,
+    /// Set while the merge under way has found work: see
+    /// [`Self::merge_found`].
+    merge_found: Arc<AtomicBool>,
     /// Its place among all the node's plans, the later the greater: set with
     /// the planned mark, and meaning nothing without it.
     merge_planned_order: AtomicU64,
@@ -1718,6 +1724,7 @@ pub struct Writer {
 /// ends.
 struct MergeStopped {
     under_way: Arc<std::sync::Mutex<Option<Stop>>>,
+    found: Arc<AtomicBool>,
 }
 
 /// What a sweep finds as it takes the merges of a tenant it means to let go.
@@ -1772,6 +1779,8 @@ impl Drop for MergeStopped {
     /// leaves running, as a build whose merge was dropped unstopped, gives
     /// up rather than running on, holding its turn, for nobody.
     fn drop(&mut self) {
+        // After any commit of the merge's published what it left due.
+        self.found.store(false, Ordering::SeqCst);
         if let Some(stop) = lock(&self.under_way).take() {
             stop.stop();
         }
@@ -2154,6 +2163,7 @@ impl Writer {
             stops_past_loading: AtomicU64::new(0),
             merge_past_loading: AtomicBool::new(false),
             merge_planned_mark: AtomicBool::new(false),
+            merge_found: Arc::default(),
             merge_planned_order: AtomicU64::new(0),
             over_cap: std::sync::Mutex::default(),
             passed_over: AtomicU64::new(0),
@@ -3341,10 +3351,14 @@ impl Writer {
     /// index, under `names`: the vectors and the segment a part at a time,
     /// the segment last, as an upload puts it, and the index, read whole
     /// and given the copy's key, one at a time of all a restore copies, by
-    /// `indexing`. An index that cannot be read as one, or that indexes
-    /// another segment, is passed over, as every load of the source passed
-    /// it over; one the source cannot give fails the copy, as any file it
-    /// cannot give does.
+    /// `indexing`. An index that cannot be read as one, that the source
+    /// gives as damaged, or that indexes another segment, is passed over,
+    /// as every load of the source passed it over; one the source cannot
+    /// give fails the copy, as any file it cannot give does. A whole one
+    /// stamped newer than this release reads, or the index of this segment
+    /// stamped newer than this writer writes, fails it too. A backup gives
+    /// an index it does not list as damaged, so that one is passed over. A
+    /// segment whose index is passed over has none in the copy.
     ///
     /// The segment the live state holds under the key the source's had,
     /// `donor`, is taken for the copy if the copy is proved to be that
@@ -3372,15 +3386,28 @@ impl Writer {
         if let Some(index) = meta.index {
             self.still(held)?;
             let _one = indexing.lock().await;
-            let frame = source.get(&index).await?;
-            self.copy_stamped(&index, crate::format::stamp(&frame))?;
-            match rekeyed_index(&index, &frame, &meta.key, &names.segment) {
+            let read = match source.get(&index).await {
+                // What was shipped is summed as it is read, so that a
+                // damaged file is said here.
+                Err(error) if !matches!(error, StorageError::Corrupt { .. }) => return Err(error),
+                read => read,
+            };
+            // The stamp is acted on only once decoding has seen the file
+            // to be whole: a damaged one that reads as newer is as
+            // unreadable as any other. A segment or its vectors damaged so
+            // fail the restore whatever their stamp says.
+            let stamp = read.as_deref().ok().and_then(crate::format::stamp);
+            match read.and_then(|frame| rekeyed_index(&index, &frame, &meta.key, &names.segment)) {
                 Ok(rekeyed) => {
-                    drop(frame);
+                    self.copy_stamped(&index, stamp)?;
                     blobs.put(&names.index, rekeyed).await?;
                     files.push((index, names.index));
                 }
                 Err(error) => {
+                    // Whole, and written by a release newer than this one.
+                    if matches!(error, StorageError::UnsupportedVersion { .. }) {
+                        self.copy_stamped(&index, stamp)?;
+                    }
                     tracing::warn!(key = index, %error, "a segment's index file is not copied");
                     unused = Some(index);
                 }
@@ -3420,15 +3447,29 @@ impl Writer {
     /// copy and fails the restore on one that is not whole.
     fn copy_stamped(&self, key: &str, version: Option<u16>) -> Result<()> {
         let writes = self.writes();
-        match version {
-            Some(version) if version > writes => Err(StorageError::InvalidMutation(format!(
-                "{key} is stamped as file format {version}, and this cluster writes format \
-                 {writes}: a restore from it would leave files the release before cannot \
-                 read. Let every node write format {version} (VELLEV_MAX_FORMAT={version}) \
-                 first"
-            ))),
-            _ => Ok(()),
-        }
+        let Some(version) = version.filter(|version| *version > writes) else {
+            return Ok(());
+        };
+        let remedy = match version <= FORMAT_VERSION {
+            true => format!(
+                "If a newer node wrote it, let every node write format {version} \
+                 (VELLEV_MAX_FORMAT={version}) first"
+            ),
+            false => format!(
+                "This release reads formats up to {FORMAT_VERSION}: restore with the release \
+                 that wrote it"
+            ),
+        };
+        // An index is here only once its checksum has held.
+        let damaged = match key.ends_with(".index") {
+            true => "",
+            false => ". If none did, the file is damaged",
+        };
+        Err(StorageError::InvalidMutation(format!(
+            "{key} is stamped as file format {version}, and this cluster writes format \
+             {writes}: a restore from it would leave files the release before cannot read. \
+             {remedy}{damaged}"
+        )))
     }
 
     /// Put the file under `from` in `source` into the partition's store
@@ -4056,6 +4097,19 @@ impl Writer {
         Ok(Some(position))
     }
 
+    /// Whether a merge has found work and not yet ended. It is planned in the
+    /// room there is, and so may be one [`Figures::merge_due`], which takes no
+    /// account of room, does not say.
+    pub fn merge_found(&self) -> bool {
+        self.merge_found.load(Ordering::SeqCst)
+    }
+
+    /// Look again at whether a merge is due, for [`Partition::figures`] to
+    /// say: deaths since the last change of segments are not told there.
+    pub fn look_for_merge(&self) {
+        self.partition.state.republish();
+    }
+
     /// Carry out the merge the partition most needs, if any: replace a run
     /// of segments with one holding their live rows, in a checkpoint that
     /// also flushes what is unflushed, as [`Self::flush`] does. Both
@@ -4185,6 +4239,7 @@ impl Writer {
         }
         let _stopped = MergeStopped {
             under_way: self.merge_stop.clone(),
+            found: self.merge_found.clone(),
         };
         let may_merge = async {
             // Stopped while it waited its turn: the stop is looked for once
@@ -4243,6 +4298,7 @@ impl Writer {
                 return unmade.map(|unmade| unmade.err().unwrap_or(MergeOutcome::Nothing));
             }
         };
+        self.merge_found.store(true, Ordering::SeqCst);
         // Its turn among the node's merge builds, with which it plans, with
         // no lock, in one read; gathered, built, uploaded and loaded
         // without the lock, so that flushes go on meanwhile;
