@@ -556,15 +556,14 @@ One tenant's data is held to a share of the node besides:
 `VELLEV_TENANT_MEMORY_PERCENT` (60) of `memory.max`, its loaded and unflushed
 live rows together. This is judged by what the node reckons rows take, not by
 the process's measured memory. A write that would take it past is refused with
-507 `over_capacity`, which sending again does not change: delete rows first, or
-give the node more memory. Deletes are always taken, and a write that only
+507 `over_capacity` (`vellev_writes_over_capacity_total`), which sending again
+does not change: delete rows first, or give the node more memory. Deletes are always taken, and a write that only
 changes rows there are, taking no more between them than those rows did, is
 taken a twelfth past the share: it is the write's total that is judged, not
 each row. Where it is too much only with the tenant's writes still being made,
 it is 429 and worth sending again
 (`vellev_writes_held_for_own_writes_total`). 0 for the percentage turns this off, and there is
-no such line where the cgroup has no `memory.max`
-(`vellev_writes_over_capacity_total`). A node serving tenants with large
+no such line where the cgroup has no `memory.max`. A node serving tenants with large
 writes needs at least 4 GiB; one with less starts as ever and says so in its
 log.
 

@@ -118,6 +118,12 @@ struct Planned {
     over_cap: Vec<usize>,
 }
 
+/// Whether a segment of `all`, `dead` of it dead, in rows or in bytes, is to
+/// be rewritten for what has died in it.
+fn is_stale(all: usize, dead: usize, merging: &Merging) -> bool {
+    dead > 0 && dead as f64 >= all as f64 * merging.stale
+}
+
 /// [`planned_run_of`], a segment stale by the share of its rows that are dead.
 #[cfg(test)]
 fn planned_run(
@@ -127,7 +133,7 @@ fn planned_run(
 ) -> Planned {
     let stale = |at: usize| {
         let (rows, live) = segments[at];
-        rows > live && (rows - live) as f64 >= rows as f64 * merging.stale
+        is_stale(rows, rows - live, merging)
     };
     planned_run_of(segments, merging, reckoned, &stale)
 }
@@ -3498,7 +3504,7 @@ impl State {
                 true => segment.weights(),
                 false => (segment.dead.rows(), segment.dead.count()),
             };
-            dead > 0 && dead as f64 >= all as f64 * merging.stale
+            is_stale(all, dead, merging)
         };
         let sizes = self.segments.iter();
         let sizes: Vec<(usize, usize)> = sizes
