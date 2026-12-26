@@ -351,6 +351,16 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
         "{text}"
     );
     assert_eq!(
+        value("vellev_writes_held_at_memory_line_total"),
+        Some(0.0),
+        "{text}"
+    );
+    assert_eq!(
+        value("vellev_writes_never_fitting_total"),
+        Some(0.0),
+        "{text}"
+    );
+    assert_eq!(
         value("vellev_merge_turns_let_go_total"),
         Some(0.0),
         "{text}"
