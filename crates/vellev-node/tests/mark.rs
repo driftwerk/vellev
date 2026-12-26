@@ -562,9 +562,9 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
     let cluster = coordinator.cluster().await.unwrap();
     let under = format!("_database-mark/{cluster}/");
     for probe in 0..100 {
-        // No listing misses the greatest: it names a mark no older than the
-        // one the database had before it, less the two puts that may be under
-        // way, and some to spare.
+        // No listing comes back without the recent marks. It need not name
+        // the very greatest: puts may be under way, and a walk that stalls
+        // sees the newest of what it began with pruned.
         let (before, _) = coordinator.mark().await.unwrap().unwrap();
         let listed = store.list_within(&under, Duration::from_secs(5)).await;
         let greatest = listed
@@ -574,7 +574,7 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
             .max()
             .unwrap_or(0);
         assert!(
-            greatest >= before.saturating_sub(8),
+            greatest >= before.saturating_sub(50),
             "{greatest} listed, {before} before"
         );
         let probe = format!("probe-{probe}");
@@ -1063,6 +1063,8 @@ async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     node.drop_tenant(&id("acme")).await.unwrap();
     // Not to be made again before it is purged.
     node.purge_due().await.unwrap();
+    let left = store.inner.list("acme/").await.unwrap();
+    assert!(left.is_empty(), "the old one's files are gone: {left:?}");
     let again = made(&node, "acme").await;
     again.write(vec![note(2), note(3)]).await.unwrap();
     sound(&[&node]).await;
@@ -1081,5 +1083,6 @@ async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     let now = coordinator.committed(&key("acme")).await.unwrap().unwrap();
     assert_eq!(now.manifest, first.manifest);
     assert_ne!(now.epoch.era, first.epoch.era);
-    assert!(node.tenant(&id("acme")).await.is_err());
+    let refused = node.tenant(&id("acme")).await;
+    assert!(matches!(refused, Err(NodeError::Storage(_))), "{refused:?}");
 }

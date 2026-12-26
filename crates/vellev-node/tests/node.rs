@@ -13702,7 +13702,14 @@ async fn the_marking_nodes_do_notice_a_database_behind() {
         .put(&name, Bytes::new())
         .await
         .unwrap();
-    for node in [&marking.a, &marking.b] {
+    for (node, probe) in [(&marking.a, "behind-a"), (&marking.b, "behind-b")] {
+        // By the check an acquire makes, and then by a round.
+        node.create_tenant(&tenant(probe)).await.unwrap();
+        let refused = node.tenant(&tenant(probe)).await;
+        assert!(
+            matches!(refused, Err(NodeError::DatabaseBehind)),
+            "{refused:?}"
+        );
         assert_eq!(node.mark_round().await, Marked::Behind);
     }
 }
