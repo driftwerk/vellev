@@ -2556,7 +2556,6 @@ impl State {
         // load after both.
         if read == 0 {
             self.built_took += excess as isize;
-            self.segments_took -= excess as isize;
         }
     }
 
