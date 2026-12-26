@@ -1,0 +1,20 @@
+name: Scratch rules
+on:
+  push:
+    branches: [scratch-vel12-l-ok]
+permissions:
+  contents: read
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - if: always()
+        run: cargo test --release -p vellev-node --test charge
+      - if: always()
+        run: cargo test --release -p vellev-storage --lib what_building_took
+      - if: always()
+        run: cargo test --release -p vellev-storage --lib what_tombstones_alone
+      - if: always()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
