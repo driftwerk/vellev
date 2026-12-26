@@ -1,0 +1,129 @@
+name: Scratch rules
+on:
+  push:
+    branches: [scratch-vel12-p-full]
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Full debug info for every test binary and example fills the runner's
+  # disk; line tables are enough for a backtrace.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  test-debug:
+    name: Tests, unoptimised
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked --no-fail-fast
+      # A merge gathering its vectors on a file system that really fills.
+      - name: A merge on a full disk
+        env:
+          VELLEV_SMALL_DISK: /mnt/small
+        run: |
+          sudo mkdir -p "$VELLEV_SMALL_DISK"
+          sudo mount -t tmpfs -o size=64m tmpfs "$VELLEV_SMALL_DISK"
+          sudo chmod 777 "$VELLEV_SMALL_DISK"
+          cargo test --locked -p vellev-storage --test merge_spill -- \
+            --ignored --exact a_disk_that_really_fills_fails_the_merge_and_leaves_nothing \
+            | tee full-disk.log
+          grep -q "test result: ok. 1 passed" full-disk.log
+
+  cluster:
+    name: Cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+      s3:
+        image: adobe/s3mock@sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92
+        env:
+          COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: vellev-cluster
+        ports:
+          - 9090:9090
+        options: >-
+          --health-cmd "wget -q -O /dev/null http://127.0.0.1:9090/vellev-cluster"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+      VELLEV_TEST_S3_ENDPOINT: http://127.0.0.1:9090
+      VELLEV_TEST_S3_BUCKET: vellev-cluster
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      # The build before is what this change is made on: a pull request's
+      # base, or what main was before a push. Every commit of main is an
+      # image that may be running. A tag or a run by hand says neither, so
+      # the commit's first parent stands for it.
+      - name: Build the build before
+        env:
+          BASE: e8f2e844bb77bee1852070116240e209f7feac0b
+        run: |
+          set -euo pipefail
+          # A release is held to the release before it, once that is one
+          # that hands its tenants over as it stops (DW-682, 6a4db19).
+          if [[ "$GITHUB_REF" == refs/tags/v* ]] &&
+             tag=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null) &&
+             git merge-base --is-ancestor 6a4db19 "$tag"; then
+            BASE=$tag
+          fi
+          if ! git cat-file -e "${BASE:-none}^{commit}" 2>/dev/null; then
+            BASE=$(git rev-parse HEAD^)
+          fi
+          echo "The build before: $BASE"
+          git worktree add --detach "$RUNNER_TEMP/before" "$BASE"
+          # Built apart from this one's: in one target directory cargo takes
+          # the older sources of this checkout for already built.
+          CARGO_TARGET_DIR="$RUNNER_TEMP/before-target" cargo build --locked -p vellev \
+            --manifest-path "$RUNNER_TEMP/before/Cargo.toml"
+          cp "$RUNNER_TEMP/before-target/debug/vellev" "$RUNNER_TEMP/vellev-before"
+      - name: Faults and a rolling upgrade
+        env:
+          VELLEV_BASELINE_BIN: ${{ runner.temp }}/vellev-before
+        run: |
+          set -o pipefail
+          cargo test --locked -p vellev --test faults --test rolling -- \
+            --ignored --nocapture | tee cluster.log
+          # Both ran: neither left out by its ignore.
+          [ "$(grep -c 'test result: ok. 1 passed' cluster.log)" = 2 ]
+      - name: A backup killed part way, on S3
+        run: |
+          cargo test --locked -p vellev-storage --test backups on_s3 -- --ignored
+          cargo test --locked -p vellev-storage --test backups a_backup_holds -- --nocapture
