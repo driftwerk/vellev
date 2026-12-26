@@ -28,6 +28,14 @@ struct Noting;
 
 static HELD: AtomicIsize = AtomicIsize::new(0);
 
+thread_local! {
+    static MINE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+fn freed_here() -> isize {
+    MINE.with(std::cell::Cell::get)
+}
+
 /// What a load is told of each block is its size over this: above 1, a load
 /// takes less, as its account has it, than its rows come to.
 static DIVIDE: AtomicIsize = AtomicIsize::new(1);
@@ -60,12 +68,14 @@ unsafe impl GlobalAlloc for Noting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         note(layout.size() as isize / DIVIDE.load(Ordering::Relaxed));
         HELD.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        let _ = MINE.try_with(|mine| mine.set(mine.get() - layout.size() as isize));
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         note(-(layout.size() as isize / DIVIDE.load(Ordering::Relaxed)));
         HELD.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        let _ = MINE.try_with(|mine| mine.set(mine.get() + layout.size() as isize));
         unsafe { System.dealloc(at, layout) }
     }
 }
@@ -82,11 +92,21 @@ static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn alone(rule: impl std::future::Future<Output = ()>) {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     BEGAN.store(HELD.load(Ordering::Relaxed), Ordering::Relaxed);
+    let _ = vellev_storage::scratch::FREED.set(freed_here);
+    let name = std::thread::current().name().unwrap_or("?").to_string();
+    eprintln!("BEGIN {name} held={}", HELD.load(Ordering::Relaxed));
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(rule);
+        .block_on(async {
+            rule.await;
+            if std::env::var_os("SCRATCH_FAIL").is_some()
+                && name == "a_restore_keeps_the_share_of_what_it_reuses"
+            {
+                panic!("planted failure");
+            }
+        });
 }
 
 /// What the process held as the rule under way began.
@@ -133,6 +153,19 @@ async fn settled_after_an_open() -> isize {
 async fn settling(over_at_most: Option<isize>) -> (isize, isize, Duration) {
     const STILL: isize = 100_000;
     const QUIET: Duration = Duration::from_secs(2);
+    use vellev_storage::scratch::{now, STOPPING};
+    if std::env::var_os("SCRATCH_WAIT_COMMITTERS").is_some() {
+        let (from, asked) = (now(), Instant::now());
+        while STOPPING.load(Ordering::SeqCst) > 0 && asked.elapsed() < Duration::from_secs(60) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        eprintln!(
+            "WAITED for committers from={from} to={} left={}",
+            now(),
+            STOPPING.load(Ordering::SeqCst)
+        );
+    }
+    let (start, stopping) = (now(), STOPPING.load(Ordering::SeqCst));
     let began = Instant::now();
     let first = HELD.load(Ordering::Relaxed);
     let (mut level, mut since) = (first, began);
@@ -149,6 +182,12 @@ async fn settling(over_at_most: Option<isize>) -> (isize, isize, Duration) {
                 "settled after {:?}: {held} bytes held, {fell} fell while waited for",
                 began.elapsed()
             );
+            if fell > 1_000_000 {
+                eprintln!(
+                    "LATE fell={fell} from={start} to={} committers_stopping_at_start={stopping}",
+                    now()
+                );
+            }
             return (held, fell, began.elapsed());
         }
         assert!(

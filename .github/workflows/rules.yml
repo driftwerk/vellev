@@ -1,0 +1,42 @@
+name: Scratch rules
+on:
+  push:
+    branches: [scratch-vel12-v-committer]
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p vellev-node --test charge --no-run
+      - name: A as committed, B waiting for stopped committers, in turn
+        run: |
+          for round in $(seq 1 8); do
+            for arm in A B; do
+              wait=()
+              [ "$arm" = B ] && wait=(SCRATCH_WAIT_COMMITTERS=1)
+              echo "=== ARM $arm ROUND $round"
+              env "${wait[@]}" cargo test --locked -p vellev-node --test charge -- --nocapture 2>&1 \
+                | grep -E "^(BEGIN|COMMITTER|OFFTHREAD|LATE|WAITED)|panicked at|test result|^settled|bytes went|settling after" \
+                | tee round.log
+              echo "ARM $arm ROUND $round LATE FALLS: $(grep -c '^LATE' round.log) $(grep -o 'test result:.*passed; [0-9]* failed' round.log)"
+            done
+          done
+      - name: A failing round, with and without backtraces
+        if: always()
+        run: |
+          for backtrace in 1 0; do
+            echo "=== FAILING ROUND, RUST_BACKTRACE=$backtrace"
+            SCRATCH_FAIL=1 RUST_BACKTRACE=$backtrace cargo test --locked -p vellev-node --test charge -- \
+              --nocapture --test-threads=1 2>&1 | grep -E "BEGIN|planted failure|panicked at|test result|not settled"
+          done
