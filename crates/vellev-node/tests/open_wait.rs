@@ -281,6 +281,41 @@ async fn no_copy_is_held_while_a_writer_replays() {
     assert!(within("the open", writer).await.unwrap());
 }
 
+/// DW-1214. Reads waiting together on a copy's load that fails all get its
+/// error after that one load, rather than each load in turn; one asking
+/// afterwards loads again.
+#[tokio::test]
+async fn reads_waiting_on_a_copy_load_that_fails_all_get_its_error() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    shared.store.held.send_replace(Some("acme"));
+    let asked = || {
+        let node = node.clone();
+        tokio::spawn(async move {
+            let read = node.reader(&tenant("acme"), Freshness::Eventual).await;
+            read.map(|_| ()).map_err(|error| error.to_string())
+        })
+    };
+    let reads = [asked(), asked(), asked()];
+    held_at(&shared, 1).await;
+    a_while().await;
+    // Fail that get, and hold what a second load would read.
+    *shared.store.fails.lock().unwrap() = Some(Some("acme"));
+    shared.store.held.send_replace(None);
+    for read in reads {
+        let error = within("a waiting read", read).await.unwrap().unwrap_err();
+        assert!(error.contains("connection reset"), "{error}");
+    }
+    assert_eq!(
+        shared.store.waiting.load(Ordering::SeqCst),
+        1,
+        "loaded again"
+    );
+    shared.store.held.send_replace(None);
+    within("a later read", asked()).await.unwrap().unwrap();
+}
+
 /// Until the store has `gets` of them waiting.
 async fn held_at(shared: &Shared, gets: usize) {
     within("the store was never read", async {
