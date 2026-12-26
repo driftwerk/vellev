@@ -707,10 +707,16 @@ collection's id, which a restore keeps.
      not mean it restarted. Check that the process started after
      `renew-era` ran (its start time, or a later "vellev listening" in its
      log), and restart it by hand if not;
-  5. open every tenant, revoke again the keys revoked since the dump, remove
-     again the tenants removed since, and do step 4 of "What to do" below.
-     Removing a tenant deletes its data: confirm for each one that it was
-     really removed after the dump, and by whom, before you remove it again.
+  5. revoke again the keys revoked since the dump, first, as they work until
+     you do. Then open every tenant: one removed since the dump may not open
+     (see below). Do step 4 of "What to do" below. Last, remove again the
+     tenants removed since the dump. **Removing a tenant deletes every file in
+     the store under its name**, so for each one find in the nodes' audit log
+     (the README's "Audit log") that it was removed after the dump, when and
+     by whom, and that no tenant of that name was made after that. If one was,
+     do not remove it: the newer tenant's files are under the same name, and
+     would go too. If you cannot confirm both, leave the tenant and ask its
+     owner.
 
   After a failover, or if the database is already restored, do not restore
   it again: stop every node, skip step 2, then do steps 3 to 5.
@@ -776,8 +782,9 @@ only where `VELLEV_METRICS_LISTEN` is set, and not this one until the node
 has connected to its database. Without it, take the commit from
 `vellev commit`, or from `commit` in the "vellev listening" log line, and
 check that #339's merge is in it: `git merge-base --is-ancestor a50118af
-<commit>`. If the commit is `unknown` or not given, take the node as not
-protected. The version number does not tell builds
+<commit> && echo protected`. Take the node as protected only if that prints
+`protected`; if it prints nothing or an error, or the commit is `unknown` or
+not given, take it as not protected. The version number does not tell builds
 apart (both are 0.2.0). The image tagged
 `sha-3fdd13b630d49091b7ad1e4bc0e8bc38c9ac0eca` has neither pull request
 (checked with `git merge-base --is-ancestor`), and a drill on it noticed
