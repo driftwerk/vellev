@@ -2880,8 +2880,8 @@ struct FlushCounts {
 /// clustered segment of every tenant needs one.
 static ROWS_PASSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-/// How soon a tenant is looked at again after a round that went through and
-/// left a merge due.
+/// How soon a tenant is first looked at again after a round that went through
+/// and left a merge due.
 const MERGE_LEFT_DUE_LOOKED: Duration = Duration::from_secs(60);
 
 /// The node's one rows pass at a time, held: no tenant of this process
@@ -4968,15 +4968,16 @@ impl Inner {
             // A flush told of in a lapse, its round yet to run. A hold back
             // by the next look would otherwise wait for `every`.
             let mut told = false;
-            // The last round went through and left a merge due, as one with
-            // no room for it does: room may free with nothing to tell of it.
-            let mut left_due = false;
+            // How soon to look again after a round that went through and left
+            // a merge due, as one with no room for it does: room may free with
+            // nothing to tell of it. Twice as long each time it still is, up
+            // to `every`, as each round lists the store.
+            let mut left_due: Option<Duration> = None;
             loop {
                 let wait = match work.upgrade() {
                     Some(work) if !work.held() => lapsed_every,
                     _ if told => Duration::ZERO,
-                    _ if left_due => every.min(MERGE_LEFT_DUE_LOOKED),
-                    _ => every,
+                    _ => left_due.unwrap_or(every),
                 };
                 // Told, or only time to look: either way a round is run.
                 told |= tokio::time::timeout(wait, flushed.notified()).await.is_ok();
@@ -4993,8 +4994,10 @@ impl Inner {
                 let through = work.settling.flushed.load(Ordering::SeqCst);
                 let maintained = work.maintained(coordinator.as_ref(), restore_window, grace);
                 let maintained = maintained.await;
-                left_due = matches!(maintained, Ok(Some(_)))
+                let still_due = matches!(maintained, Ok(Some(_)))
                     && work.writer.partition().figures().merge_due;
+                let next = left_due.map_or(MERGE_LEFT_DUE_LOOKED, |last| last * 2);
+                left_due = still_due.then(|| next.min(every));
                 match maintained {
                     Ok(None) => {}
                     Ok(Some(deleted)) => {
