@@ -12,7 +12,7 @@ use vellev_core::{
     NodeId, ObjectId, Property, RequestId, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{AnonBytes, HardLine, Node, NodeError, Settings, Tenant};
+use vellev_node::{AnonBytes, Freshness, HardLine, Node, NodeError, Settings, Tenant};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::MemoryCoordinator;
 use vellev_storage::{Batch, Mutation, State};
@@ -35,15 +35,40 @@ struct Store {
     failing: Mutex<Vec<&'static str>>,
     holding: AtomicBool,
     held: AtomicUsize,
+    /// Writes of flushed vectors, begun.
+    vectors_put: AtomicUsize,
+    /// Writes of the log wait while this is set, and are counted.
+    holding_log: AtomicBool,
+    held_log: AtomicUsize,
+    /// Where its files are, for a store that keeps them on local disk.
+    _directory: Option<tempfile::TempDir>,
 }
 
 impl Store {
     fn new() -> Arc<Self> {
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        Self::over(ObjectBlobs::new(memory), None)
+    }
+
+    /// One whose flushed vectors are read from local disk, so that a flush
+    /// frees them.
+    fn on_disk() -> Arc<Self> {
+        let directory = tempfile::tempdir().unwrap();
+        let local = object_store::local::LocalFileSystem::new_with_prefix(directory.path());
+        let inner = ObjectBlobs::on_disk(Arc::new(local.unwrap()), directory.path());
+        Self::over(inner, Some(directory))
+    }
+
+    fn over(inner: ObjectBlobs, directory: Option<tempfile::TempDir>) -> Arc<Self> {
         Arc::new(Self {
-            inner: ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+            inner,
+            _directory: directory,
             failing: Mutex::default(),
             holding: AtomicBool::new(false),
             held: AtomicUsize::new(0),
+            vectors_put: AtomicUsize::new(0),
+            holding_log: AtomicBool::new(false),
+            held_log: AtomicUsize::new(0),
         })
     }
 
@@ -56,6 +81,7 @@ impl Store {
 impl Blobs for Store {
     async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
         if key.ends_with(".vectors") {
+            self.vectors_put.fetch_add(1, Ordering::SeqCst);
             let fails = self.failing.lock().unwrap().iter().any(|t| key.contains(t));
             if fails {
                 return Err(vellev_storage::StorageError::Blob {
@@ -70,6 +96,12 @@ impl Blobs for Store {
                 }
             }
         }
+        if key.contains("/log/") && self.holding_log.load(Ordering::SeqCst) {
+            self.held_log.fetch_add(1, Ordering::SeqCst);
+            while self.holding_log.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         self.inner.put(key, bytes).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<bytes::Bytes> {
@@ -80,6 +112,12 @@ impl Blobs for Store {
     }
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         self.inner.delete(key).await
+    }
+    fn keeps_local(&self) -> bool {
+        self.inner.keeps_local()
+    }
+    async fn local(&self, key: &str) -> vellev_storage::Result<Option<vellev_storage::Local>> {
+        self.inner.local(key).await
     }
 }
 
@@ -886,12 +924,19 @@ async fn a_write_already_taken_is_loaded_and_answered_under_a_smaller_bound() {
         .unwrap();
     first.shutdown().await;
 
+    // The 100 rows are far past half of the second node's bound, so a flush
+    // is asked for as the tenant opens: held off while the rows are looked at
+    // in memory.
+    store.holding.store(true, Ordering::SeqCst);
     let second = on(1024);
     let id = TenantId::new("acme").unwrap();
     let acme = second.tenant(&id).await.unwrap();
     let again = acme.write(batch.clone()).await.unwrap();
     assert_eq!(again.outcomes, taken.outcomes);
     assert_eq!(acme.read(State::unflushed), 100);
+    let notes = CollectionName::new("notes").unwrap();
+    let live = || acme.read(|state| state.scan(&notes).count());
+    assert_eq!(live(), 100);
     // Other rows: the same ones written again change nothing and hold nothing.
     let afresh = Batch {
         request: Some(RequestId::generate()),
@@ -902,6 +947,13 @@ async fn a_write_already_taken_is_loaded_and_answered_under_a_smaller_bound() {
         matches!(refused, Err(NodeError::TooLarge { .. })),
         "{refused:?}"
     );
+    // And there once the flush has taken them out of memory.
+    store.holding.store(false, Ordering::SeqCst);
+    until("the rows were never flushed", || {
+        acme.read(State::unflushed) == 0
+    })
+    .await;
+    assert_eq!(live(), 100);
 }
 
 /// A row changed many times in one write is held once a change, at what it
@@ -949,4 +1001,1034 @@ async fn rows_of_a_collection_dropped_in_the_same_write_are_reckoned() {
         CollectionName::new("notes").unwrap(),
     ));
     assert_eq!(reckoned(&acme, &batch), rows);
+}
+
+/// A node where one tenant may take `capacity` bytes.
+fn node_of_capacity(capacity: usize) -> Node {
+    node_with(|settings| settings.tenant_capacity = Some(capacity))
+}
+
+/// Write rows ten at a time until refused for the tenant's capacity, giving
+/// back how many were taken.
+async fn filled(tenant: &Tenant) -> u128 {
+    for n in 0..1000u128 {
+        let batch: Vec<Mutation> = (n * 10..n * 10 + 10).map(note).collect();
+        let mut tries = 0;
+        loop {
+            match tenant.write(batch.clone()).await {
+                Ok(_) => break,
+                Err(NodeError::OwnWrites { .. }) => {
+                    tries += 1;
+                    assert!(tries < 2000, "told to try again for ever");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(NodeError::OverCapacity { capacity, held, .. }) => {
+                    assert!(held <= capacity, "{held} of {capacity}");
+                    return n * 10;
+                }
+                Err(other) => panic!("{other}"),
+            }
+        }
+    }
+    panic!("never refused");
+}
+
+/// A tenant that alone would not fit is refused for good; another is not.
+#[tokio::test]
+async fn a_tenant_past_its_capacity_is_refused_and_another_is_not() {
+    let node = node_of_capacity(200 * 1024);
+    let (full, other) = (tenant(&node, "full").await, tenant(&node, "other").await);
+    let rows = filled(&full).await;
+    assert!(rows > 0);
+    assert_eq!(
+        full.read(State::rows) as u128,
+        rows,
+        "nothing of it was stored"
+    );
+    written(&other, 0..10).await;
+}
+
+/// On a full tenant deletes go through and make room, and rows there may be
+/// replaced by ones no larger, but not by larger ones.
+#[tokio::test]
+async fn a_full_tenant_may_delete_and_correct_its_rows() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    let rows = filled(&full).await;
+    // To the brim, so that no row fits beside those there.
+    let rows = brimmed(&full, rows, note).await;
+
+    // Another title of the same size: more than nothing is written.
+    for n in 0..5 {
+        let mut corrected = note(n);
+        if let Mutation::Upsert { properties, .. } = &mut corrected {
+            properties.insert("title".into(), "b note".into());
+        }
+        assert!(reckoned(&full, std::slice::from_ref(&corrected)) > 0);
+        assert!(in_the_end(&full, vec![corrected]).await, "row {n}");
+    }
+    let mut larger = note(0);
+    if let Mutation::Upsert { properties, .. } = &mut larger {
+        properties.insert("title".into(), "x".repeat(64 * 1024).into());
+    }
+    let refused = full.write(vec![larger]).await;
+    assert!(
+        matches!(refused, Err(NodeError::OverCapacity { .. })),
+        "{refused:?}"
+    );
+    assert!(node.flushing().over_capacity >= 2, "not counted");
+
+    let deletes: Vec<Mutation> = (0..rows / 2)
+        .map(|n| Mutation::Delete {
+            collection: CollectionName::new("notes").unwrap(),
+            id: ObjectId(uuid::Uuid::from_u128(n)),
+            only_if_version: None,
+        })
+        .collect();
+    full.write(deletes).await.unwrap();
+    written(&full, rows..rows + 10).await;
+}
+
+/// Writing and deleting over and over leaves the live rows few and the dead
+/// many: writes are then refused for now, never for good, the dead are
+/// merged away and writing goes on, and the memory stays by its capacity.
+#[tokio::test]
+async fn a_tenant_that_writes_and_deletes_is_held_to_its_memory_and_goes_on() {
+    let capacity = 200 * 1024;
+    let node = node_of_capacity(capacity);
+    let churned = tenant(&node, "churned").await;
+    let mut waited = 0;
+    for n in 0..200u128 {
+        let rows = n * 10..n * 10 + 10;
+        let written: Vec<Mutation> = rows.clone().map(note).collect();
+        let mut tries = 0;
+        loop {
+            match churned.write(written.clone()).await {
+                Ok(_) => break,
+                Err(NodeError::Full { .. }) => {
+                    waited += 1;
+                    tries += 1;
+                    assert!(tries < 2000, "never made room at {n}");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(other) => panic!("{other}"),
+            }
+        }
+        // Deletes always pass.
+        let deletes: Vec<Mutation> = rows
+            .map(|row| Mutation::Delete {
+                collection: CollectionName::new("notes").unwrap(),
+                id: ObjectId(uuid::Uuid::from_u128(row)),
+                only_if_version: None,
+            })
+            .collect();
+        churned.write(deletes).await.unwrap();
+        let resident = churned.read(State::resident);
+        assert!(resident <= capacity * 3 / 2, "{resident} at {n}");
+    }
+    assert!(waited > 0, "the dead were never waited for");
+    assert_eq!(node.flushing().full_of_dead, waited);
+}
+
+/// One write past what a node takes in one is refused for good, though the
+/// bound on unflushed rows has room for it: a restart would have to hold it
+/// whole. Nothing of it is stored, and a smaller one is taken.
+#[tokio::test]
+async fn one_write_too_large_to_replay_is_refused() {
+    let most = 50 * 1024;
+    let node = node_with(|settings| {
+        settings.unflushed_bytes = Some(10 << 20);
+        settings.write_bytes = Some(most);
+    });
+    let tenant = tenant(&node, "a").await;
+
+    let refused = tenant.write((0..100).map(note).collect::<Vec<_>>()).await;
+
+    match refused {
+        Err(NodeError::TooLarge { limit, .. }) => assert_eq!(limit, most),
+        other => panic!("not refused as too large: {other:?}"),
+    }
+    assert_eq!(tenant.read(State::unflushed), 0);
+    written(&tenant, 0..10).await;
+}
+
+/// Dead rows no merge can ever give back, as a rewrite of their segment is
+/// past what this node may build: the write they keep out is refused for
+/// good, not for a while that never ends.
+#[tokio::test]
+async fn dead_rows_that_can_never_be_merged_away_refuse_for_good() {
+    let capacity = 200 * 1024;
+    let node = node_with(|settings| {
+        settings.tenant_capacity = Some(capacity);
+        settings.merge_build_bytes = Some(1);
+    });
+    let tenant = tenant(&node, "stuck").await;
+    // Ten at a time: all of them in one write are over the capacity.
+    for from in (0..120).step_by(10) {
+        written(&tenant, from..from + 10).await;
+    }
+    tenant.flush().await.unwrap();
+    let deletes: Vec<Mutation> = (0..110)
+        .map(|row| Mutation::Delete {
+            collection: CollectionName::new("notes").unwrap(),
+            id: ObjectId(uuid::Uuid::from_u128(row)),
+            only_if_version: None,
+        })
+        .collect();
+    tenant.write(deletes).await.unwrap();
+    tenant.flush().await.unwrap();
+
+    let mut tries = 0;
+    let mut next = 1000;
+    let held = loop {
+        let batch: Vec<Mutation> = (next..next + 10).map(note).collect();
+        match tenant.write(batch).await {
+            Ok(_) => next += 10,
+            Err(NodeError::Full { .. }) => {
+                tries += 1;
+                assert!(tries < 300, "told to try again for ever");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(NodeError::OverCapacity { held, .. }) => break held,
+            Err(other) => panic!("{other}"),
+        }
+    };
+
+    assert!(held > capacity, "refused for the live rows alone: {held}");
+    assert_eq!(node.flushing().never_fit, 1);
+}
+
+/// A node opening a tenant with more unflushed than it may hold builds
+/// segments as it replays, and ends with little of it unflushed.
+#[tokio::test]
+async fn a_node_opens_a_long_replay_in_lots() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |bound: Option<usize>| {
+        let mut settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        settings.unflushed_bytes = bound;
+        Node::new(
+            coordinator.clone(),
+            store.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        )
+    };
+    let first = node(None);
+    let acme = tenant(&first, "acme").await;
+    for from in (0..200).step_by(10) {
+        written(&acme, from..from + 10).await;
+    }
+    let held = acme.partition().read(|state| state.unflushed_bytes());
+    let id = acme.id().clone();
+    drop(acme);
+    first.shutdown().await;
+
+    let second = node(Some(held / 2));
+    let opened = second.tenant(&id).await.unwrap();
+
+    let left = opened.partition().read(|state| state.unflushed_bytes());
+    assert!(left < held / 2, "{left} of {held} bytes left unflushed");
+}
+
+/// While uploads fail, a tenant with less than a lot to replay, a quarter of
+/// the node's bound, still opens: it uploads nothing as it does. One with
+/// more does not.
+#[tokio::test]
+async fn a_backlog_under_one_lot_opens_while_uploads_fail() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |bound: Option<usize>| {
+        let mut settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        settings.unflushed_bytes = bound;
+        Node::new(
+            coordinator.clone(),
+            store.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        )
+    };
+    let first = node(None);
+    let acme = tenant(&first, "acme").await;
+    for from in (0..200).step_by(10) {
+        written(&acme, from..from + 10).await;
+    }
+    let held = acme.partition().read(|state| state.unflushed_bytes());
+    let id = acme.id().clone();
+    drop(acme);
+    first.shutdown().await;
+    store.fail(&["acme"]);
+
+    // A lot of twice what is held.
+    let second = node(Some(held * 8));
+    let opened = second.tenant(&id).await.unwrap();
+    assert_eq!(opened.partition().read(State::rows), 200);
+    drop(opened);
+    second.shutdown().await;
+
+    // A lot of an eighth of it.
+    let third = node(Some(held / 2));
+    // For the upload, not for a lease another node still holds.
+    let refused = format!("{:?}", third.tenant(&id).await.err());
+    assert!(refused.contains("connection reset"), "{refused}");
+
+    // Reads are answered all the same, from a copy that holds what is logged.
+    let reader = third.reader(&id, Freshness::Eventual).await.unwrap();
+    assert_eq!(reader.read(State::rows), 200);
+}
+
+/// A tenant opened again has forgotten that its flushes were failing, and
+/// is let write again. It is then stopped by one of two rules, the node's
+/// bound or a failing tenant's quarter share, before it holds more than the
+/// bound and one write: this does not test the bound alone.
+///
+/// One reopen is covered, not repeated ones. Once refused, the tenant holds
+/// more than a lot, in logs enough for a later open to build one, which
+/// needs uploads: the later tries to open it fail.
+#[tokio::test]
+async fn one_tenant_with_failing_uploads_reopened_never_passes_the_bound_by_more_than_one_write() {
+    const BOUND: usize = 200 * 1024;
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let on = || {
+        let settings = Settings {
+            warm: None,
+            unflushed_bytes: Some(BOUND),
+            // Both new limits too, wide enough to leave the bound to act.
+            write_bytes: Some(BOUND),
+            tenant_capacity: Some(10 << 20),
+            flush_backoff: Duration::from_millis(50),
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let embedders = Arc::new(Embedders::new(EmbedSettings::default()));
+        Node::new(coordinator.clone(), store.clone(), embedders, settings)
+    };
+    let id = TenantId::new("acme").unwrap();
+    let notes = CollectionName::new("notes").unwrap();
+    store.fail(&["acme"]);
+
+    // The first writes little: under a lot, so that the next opens it.
+    let node = on();
+    let acme = tenant(&node, "acme").await;
+    written(&acme, 0..10).await;
+    let one = node.flushing().unflushed_bytes;
+    written(&acme, 10..20).await;
+    assert!(node.flushing().unflushed_bytes < BOUND / 4);
+    let mut rows = 20;
+    node.shutdown().await;
+
+    let mut opened = 0;
+    for _ in 0..4 {
+        let node = on();
+        // An open that needs uploads fails, and so nothing more is taken.
+        if let Ok(acme) = node.tenant(&id).await {
+            opened += 1;
+            let mut refused = false;
+            while !refused {
+                let held = acme.read(State::unflushed_bytes);
+                assert!(held <= BOUND + one, "{held} held, a write is {one}");
+                assert!(rows < 2_000, "never refused");
+                refused = !offered(&acme, rows..rows + 10).await;
+                if !refused {
+                    rows += 10;
+                }
+            }
+        }
+        node.shutdown().await;
+    }
+    assert_eq!(opened, 1, "how many of the four tries opened it");
+
+    // With uploads working, every row taken is there.
+    store.fail(&[]);
+    let node = on();
+    let acme = node.tenant(&id).await.unwrap();
+    let live = acme.read(|state| state.scan(&notes).count());
+    assert_eq!(live as u128, rows);
+}
+
+fn gone(n: u128) -> Mutation {
+    Mutation::Delete {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(n)),
+        only_if_version: None,
+    }
+}
+
+/// [`note`] with a title of `length` bytes.
+fn titled(n: u128, length: usize) -> Mutation {
+    let mut note = note(n);
+    if let Mutation::Upsert { properties, .. } = &mut note {
+        properties.insert("title".into(), "x".repeat(length).into());
+    }
+    note
+}
+
+/// Write `batch`, again for as long as it is refused for now: false once it is
+/// refused for the tenant's capacity.
+async fn in_the_end(tenant: &Tenant, batch: Vec<Mutation>) -> bool {
+    for _ in 0..2000 {
+        match tenant.write(batch.clone()).await {
+            Ok(_) => return true,
+            Err(NodeError::Full { .. } | NodeError::OwnWrites { .. }) => {
+                tokio::time::sleep(Duration::from_millis(10)).await
+            }
+            Err(NodeError::OverCapacity { .. }) => return false,
+            Err(other) => panic!("{other}"),
+        }
+    }
+    panic!("told to try again for ever");
+}
+
+/// Write the rows `row` makes one at a time from `from` until the tenant has
+/// room for no other, giving back the first not taken.
+async fn brimmed(tenant: &Tenant, from: u128, row: impl Fn(u128) -> Mutation) -> u128 {
+    for n in from..from + 2000 {
+        if !in_the_end(tenant, vec![row(n)]).await {
+            return n;
+        }
+    }
+    panic!("never full");
+}
+
+/// What is deleted comes off a tenant's charge by the bytes it took, not by the
+/// count of its rows: a few large rows among many small ones make room.
+#[tokio::test]
+async fn large_rows_deleted_among_small_ones_make_room_by_their_bytes() {
+    let node = node_of_capacity(600 * 1024);
+    let full = tenant(&node, "full").await;
+    for n in 0..8 {
+        assert!(in_the_end(&full, vec![titled(n, 16 * 1024)]).await);
+    }
+    let rows = brimmed(&full, 100, note).await;
+    full.flush().await.unwrap();
+    full.write((0..8).map(gone).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    full.flush().await.unwrap();
+
+    for n in 0..8u128 {
+        let ten = (rows + n * 10..rows + n * 10 + 10).map(note).collect();
+        assert!(in_the_end(&full, ten).await, "no room after {n} tens");
+    }
+}
+
+/// A write sent again while its first try is still committing is told to try
+/// again, not that nothing of it can ever be stored.
+#[tokio::test]
+async fn a_write_sent_again_while_it_commits_is_not_refused_for_good() {
+    let store = Store::new();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+        settings.unflushed_bytes = Some(64 << 20);
+    });
+    let acme = tenant(&node, "acme").await;
+    let batch = Batch {
+        request: Some(RequestId::generate()),
+        mutations: (0..100).map(note).collect(),
+    };
+    store.holding_log.store(true, Ordering::SeqCst);
+    let first = tokio::spawn({
+        let (acme, batch) = (acme.clone(), batch.clone());
+        async move { acme.write(batch).await }
+    });
+    until("the first never reached the log", || {
+        store.held_log.load(Ordering::SeqCst) > 0
+    })
+    .await;
+
+    let again = tokio::time::timeout(Duration::from_secs(5), acme.write(batch.clone())).await;
+
+    assert!(
+        matches!(again, Ok(Err(NodeError::OwnWrites { .. }))),
+        "{again:?}"
+    );
+    store.holding_log.store(false, Ordering::SeqCst);
+    first.await.unwrap().unwrap();
+    acme.write(batch).await.unwrap();
+    assert_eq!(acme.read(State::rows), 100);
+}
+
+/// A write still committing counts against its tenant's capacity on a node with
+/// no other bound.
+#[tokio::test]
+async fn a_write_still_committing_counts_against_the_capacity() {
+    let store = Store::new();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+    });
+    let acme = tenant(&node, "acme").await;
+    store.holding_log.store(true, Ordering::SeqCst);
+    let first = tokio::spawn({
+        let acme = acme.clone();
+        async move { written(&acme, 0..100).await }
+    });
+    until("the first never reached the log", || {
+        store.held_log.load(Ordering::SeqCst) > 0
+    })
+    .await;
+
+    let second: Vec<Mutation> = (100..200).map(note).collect();
+    let second = tokio::time::timeout(Duration::from_secs(5), acme.write(second)).await;
+
+    // Refused for now, and not said or counted as the node out of memory.
+    let Ok(Err(refused)) = second else {
+        panic!("taken while the first committed: {second:?}");
+    };
+    assert!(!refused.to_string().contains("no memory"), "{refused}");
+    assert_eq!(node.flushing().full, 0);
+    assert!(
+        matches!(refused, NodeError::OwnWrites { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(node.flushing().own_writes, 1);
+    store.holding_log.store(false, Ordering::SeqCst);
+    first.await.unwrap();
+}
+
+/// Writes made at once, each of which fits alone and no two together, do not
+/// all pass the check of the tenant's capacity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn writes_at_once_do_not_pass_a_tenants_capacity() {
+    let capacity = 200 * 1024;
+    let node = node_with(|settings| {
+        settings.tenant_capacity = Some(capacity);
+        settings.unflushed_bytes = Some(1 << 30);
+    });
+    for round in 0..100u32 {
+        let acme = tenant(&node, &format!("t{round}")).await;
+        let start = Arc::new(tokio::sync::Barrier::new(8));
+        let writes: Vec<_> = (0..8u128)
+            .map(|n| {
+                let (acme, start) = (acme.clone(), start.clone());
+                tokio::spawn(async move {
+                    let rows: Vec<Mutation> = (n * 100..n * 100 + 100).map(note).collect();
+                    start.wait().await;
+                    acme.write(rows).await.is_ok()
+                })
+            })
+            .collect();
+        let mut taken = 0;
+        for write in writes {
+            taken += usize::from(write.await.unwrap());
+        }
+        assert_eq!(taken, 1, "round {round}");
+    }
+}
+
+/// The most one write may hold is held to on a node with no other bound.
+#[tokio::test]
+async fn one_write_too_large_is_refused_with_no_other_bound() {
+    let most = 50 * 1024;
+    let node = node_with(|settings| settings.write_bytes = Some(most));
+    let acme = tenant(&node, "a").await;
+
+    let refused = acme.write((0..100).map(note).collect::<Vec<_>>()).await;
+
+    match refused {
+        Err(NodeError::TooLarge { limit, .. }) => assert_eq!(limit, most),
+        other => panic!("not refused as too large: {other:?}"),
+    }
+    written(&acme, 0..10).await;
+}
+
+/// [`note`] with a counter and tags, and a title of 200 bytes.
+fn counted(n: u128) -> Mutation {
+    let mut note = titled(n, 200);
+    if let Mutation::Upsert { properties, .. } = &mut note {
+        properties.insert("views".into(), 0.into());
+        properties.insert("tags".into(), vec!["a"].into());
+    }
+    note
+}
+
+async fn full_of_counted(node: &Node) -> Arc<Tenant> {
+    let full = tenant(node, "full").await;
+    let property = |name: &str, data_type| Mutation::AddProperty {
+        collection: CollectionName::new("notes").unwrap(),
+        property: Property::new(name, data_type),
+    };
+    full.write(vec![
+        property("views", DataType::Int),
+        property("tags", DataType::TextArray),
+    ])
+    .await
+    .unwrap();
+    assert!(brimmed(&full, 0, counted).await > 10);
+    full
+}
+
+/// Adding to a counter grows nothing: a full tenant may.
+#[tokio::test]
+async fn a_full_tenant_may_add_to_a_counter() {
+    let node = node_of_capacity(200 * 1024);
+    let full = full_of_counted(&node).await;
+
+    let added = Mutation::Increment {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(0)),
+        property: "views".into(),
+        by: 1.0,
+    };
+
+    full.write(vec![added]).await.unwrap();
+}
+
+/// What is appended to one row is weighed against what that row held, so that
+/// a batch that takes more out of another may.
+#[tokio::test]
+async fn a_full_tenant_may_append_where_it_takes_as_much_out() {
+    let node = node_of_capacity(200 * 1024);
+    let full = full_of_counted(&node).await;
+    let appended = Mutation::Append {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(0)),
+        property: "tags".into(),
+        values: vec!["b".into()],
+        unique: false,
+    };
+    let mut shorter = counted(1);
+    if let Mutation::Upsert { properties, .. } = &mut shorter {
+        properties.insert("title".into(), "x".into());
+    }
+
+    full.write(vec![appended, shorter]).await.unwrap();
+}
+
+/// A full tenant goes on correcting its rows: the dead it leaves are merged
+/// away before they keep it out for good.
+#[tokio::test]
+async fn a_full_tenant_may_go_on_correcting_its_rows() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    let rows = brimmed(&full, 0, note).await;
+
+    for title in ["b note", "c note", "d note"] {
+        for n in 0..rows {
+            let mut corrected = note(n);
+            if let Mutation::Upsert { properties, .. } = &mut corrected {
+                properties.insert("title".into(), title.into());
+            }
+            assert!(in_the_end(&full, vec![corrected]).await, "{title} {n}");
+        }
+    }
+}
+
+/// Dead rows no merge can give back keep a write out for good only where it is
+/// too much with nothing else under way: over only beside another that is still
+/// committing, it is told to try again.
+#[tokio::test]
+async fn dead_rows_refuse_for_good_only_a_write_too_much_by_itself() {
+    let capacity = 200 * 1024;
+    let store = Store::new();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(capacity);
+        settings.unflushed_bytes = Some(64 << 20);
+        settings.merge_build_bytes = Some(1);
+    });
+    let acme = tenant(&node, "acme").await;
+    // Fill to three quarters of the share and delete all but ten of those rows,
+    // so that the dead take most of what the tenant holds.
+    let mut rows = 0;
+    while acme.read(State::resident) < capacity * 3 / 4 {
+        written(&acme, rows..rows + 10).await;
+        rows += 10;
+    }
+    acme.flush().await.unwrap();
+    acme.write((0..rows - 10).map(gone).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    acme.flush().await.unwrap();
+
+    // Two writes of three quarters of what is left of the sixth over: each
+    // fits it by itself, the two together do not, and their live rows fit the
+    // share, which is judged first.
+    let held = acme.read(State::resident);
+    let room = capacity + capacity / 6 - held;
+    let one = reckoned(&acme, &[note(10_000)]);
+    let rows = (room * 3 / 4 / one) as u128;
+    assert!(rows >= 10, "{room} bytes of room, {one} a row");
+    let both = 2 * rows as usize * one;
+    assert!(
+        held + both > capacity + capacity / 6,
+        "{held} held, {both} more"
+    );
+    assert!(both < capacity * 3 / 4, "{both} bytes of live rows");
+    let first: Vec<Mutation> = (10_000..10_000 + rows).map(note).collect();
+    let second: Vec<Mutation> = (20_000..20_000 + rows).map(note).collect();
+
+    store.holding_log.store(true, Ordering::SeqCst);
+    let held = tokio::spawn({
+        let acme = acme.clone();
+        async move { acme.write(first).await }
+    });
+    until("the first never reached the log", || {
+        store.held_log.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let beside = tokio::time::timeout(Duration::from_secs(5), acme.write(second.clone())).await;
+    assert!(
+        matches!(beside, Ok(Err(NodeError::Full { .. }))),
+        "{beside:?}"
+    );
+    store.holding_log.store(false, Ordering::SeqCst);
+    held.await.unwrap().unwrap();
+    acme.flush().await.unwrap();
+
+    // Those rows are stored now: the second is too much by itself.
+    let alone = acme.write(second).await;
+    assert!(
+        matches!(alone, Err(NodeError::OverCapacity { .. })),
+        "{alone:?}"
+    );
+    assert_eq!(node.flushing().never_fit, 1);
+}
+
+/// An endpoint that makes a vector for each text asked of it, once `held` is
+/// let go, and how many requests it has had.
+async fn making_vectors(held: Arc<AtomicBool>) -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (held, counted) = (held.clone(), counted.clone());
+            tokio::spawn(async move {
+                let mut read = Vec::new();
+                let texts = loop {
+                    let mut part = [0; 65536];
+                    let n = socket.read(&mut part).await.unwrap();
+                    assert!(n > 0, "the request ended early");
+                    read.extend_from_slice(&part[..n]);
+                    let Some(at) = read.windows(4).position(|four| four == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let body = &read[at + 4..];
+                    if let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) {
+                        break body["inputs"].as_array().unwrap().len();
+                    }
+                };
+                counted.fetch_add(1, Ordering::SeqCst);
+                while held.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let made = serde_json::to_string(&vec![vec![1.0; 256]; texts]).unwrap();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{made}",
+                    made.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (url, asked)
+}
+
+/// A write waiting for its vectors is counted once when it comes to be
+/// committed, not as waiting and again as coming.
+#[tokio::test]
+async fn an_embedded_write_of_more_than_half_the_room_is_taken() {
+    let (url, _) = making_vectors(Arc::default()).await;
+    let capacity = 200 * 1024;
+    let node = node_of_capacity(capacity);
+    let acme = embedding_tenant(&node, "acme", &url).await;
+    let rows: Vec<Mutation> = unembedded(0..90);
+    assert!(reckoned(&acme, &rows) > capacity / 2);
+    assert!(reckoned(&acme, &rows) <= capacity);
+
+    acme.write(rows).await.unwrap();
+}
+
+/// A tenant of a hundred notes on a node whose share for it they are just past,
+/// as after an upgrade, so that it may only correct them.
+async fn past_its_share(url: &str) -> (Node, Arc<Tenant>) {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let on = |capacity| {
+        let settings = Settings {
+            warm: None,
+            tenant_capacity: capacity,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let embedders = Arc::new(Embedders::new(EmbedSettings::default()));
+        Node::new(coordinator.clone(), store.clone(), embedders, settings)
+    };
+    let first = on(None);
+    let acme = embedding_tenant(&first, "acme", url).await;
+    written(&acme, 0..100).await;
+    acme.flush().await.unwrap();
+    let held = acme.read(State::resident_live);
+    let id = acme.id().clone();
+    drop(acme);
+    first.shutdown().await;
+
+    let second = on(Some(held * 24 / 25));
+    let acme = second.tenant(&id).await.unwrap();
+    (second, acme)
+}
+
+/// The first note with its title changed for one as long, its vector to be
+/// made.
+fn corrected() -> Mutation {
+    let mut row = unembedded(0..1).remove(0);
+    if let Mutation::Upsert { properties, .. } = &mut row {
+        properties.insert("title".into(), "b note".into());
+    }
+    row
+}
+
+/// A write that corrected a row when it was asked and adds one by the time it
+/// has its vector is judged as adding one.
+#[tokio::test]
+async fn a_write_whose_row_was_deleted_as_it_was_embedded_is_judged_as_new() {
+    let held = Arc::new(AtomicBool::new(true));
+    let (url, asked) = making_vectors(held.clone()).await;
+    let (_node, acme) = past_its_share(&url).await;
+    let write = tokio::spawn({
+        let acme = acme.clone();
+        async move { acme.write(vec![corrected()]).await }
+    });
+    until("the embedder was never asked", || {
+        asked.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    acme.write(vec![gone(0)]).await.unwrap();
+    held.store(false, Ordering::SeqCst);
+
+    let written = write.await.unwrap();
+
+    assert!(
+        matches!(written, Err(NodeError::OverCapacity { .. })),
+        "{written:?}"
+    );
+    assert_eq!(acme.read(State::rows), 99);
+}
+
+/// A write refused for the capacity that turns out to have been answered is
+/// answered, and not counted as refused.
+#[tokio::test]
+async fn a_write_answered_after_all_is_not_counted_as_refused() {
+    let held = Arc::new(AtomicBool::new(true));
+    let (url, asked) = making_vectors(held.clone()).await;
+    let (node, acme) = past_its_share(&url).await;
+    let request = Some(RequestId::generate());
+    let write = tokio::spawn({
+        let acme = acme.clone();
+        let batch = Batch {
+            request,
+            mutations: vec![corrected()],
+        };
+        async move { acme.write(batch).await }
+    });
+    until("the embedder was never asked", || {
+        asked.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    // The request is answered meanwhile, and by what takes the row away.
+    let answered = Batch {
+        request,
+        mutations: vec![gone(0)],
+    };
+    let first = acme.write(answered).await.unwrap();
+    held.store(false, Ordering::SeqCst);
+
+    assert_eq!(write.await.unwrap().unwrap(), first);
+    assert_eq!(node.flushing().over_capacity, 0);
+}
+
+/// An insert of a row there is and a patch of one there is not say so, on a
+/// tenant with no room as on any other.
+#[tokio::test]
+async fn a_write_that_cannot_be_made_says_why_on_a_full_tenant() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    brimmed(&full, 0, note).await;
+    let long = serde_json::json!({ "title": "x".repeat(16 * 1024) });
+    let long = long.as_object().unwrap().clone();
+    let notes = || CollectionName::new("notes").unwrap();
+    let inserted = Mutation::Insert {
+        collection: notes(),
+        id: ObjectId(uuid::Uuid::from_u128(0)),
+        properties: long.clone(),
+        vector: Some(vec![1.0; 256]),
+    };
+    let patched = Mutation::Patch {
+        collection: notes(),
+        id: ObjectId(uuid::Uuid::from_u128(1 << 100)),
+        properties: long,
+        vector: Some(vec![1.0; 256]),
+        only_if: None,
+        only_if_version: None,
+    };
+
+    for wrong in [inserted, patched] {
+        let refused = full.write(vec![wrong]).await;
+        assert!(matches!(refused, Err(NodeError::Storage(_))), "{refused:?}");
+    }
+}
+
+/// Write rows ten at a time until a write is not taken, giving back that write
+/// and what was said of it.
+async fn until_refused(tenant: &Tenant) -> (Vec<Mutation>, NodeError) {
+    for n in 0..1000u128 {
+        let batch: Vec<Mutation> = (n * 10..n * 10 + 10).map(note).collect();
+        if let Err(refused) = tenant.write(batch.clone()).await {
+            return (batch, refused);
+        }
+    }
+    panic!("never refused");
+}
+
+/// Where flushed vectors are read from local disk, a write that only the
+/// unflushed ones keep out is told to try again, and is taken once they are
+/// flushed.
+#[tokio::test]
+async fn a_write_that_fits_once_the_unflushed_are_flushed_is_told_to_try_again() {
+    let node = node_on(Store::on_disk(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+    });
+    let acme = tenant(&node, "acme").await;
+
+    let (batch, refused) = until_refused(&acme).await;
+
+    assert!(
+        matches!(refused, NodeError::OwnWrites { .. }),
+        "{refused:?}"
+    );
+    assert!(in_the_end(&acme, batch).await, "not taken once flushed");
+    assert_eq!(node.flushing().over_capacity, 0);
+}
+
+/// Where the flush it is to wait for fails, it is refused for good instead.
+#[tokio::test]
+async fn a_write_waiting_on_a_flush_that_fails_is_refused_for_good() {
+    let store = Store::on_disk();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+        settings.flush_backoff = Duration::from_secs(60);
+    });
+    let acme = tenant(&node, "acme").await;
+    store.fail(&["acme"]);
+
+    let (batch, _) = until_refused(&acme).await;
+
+    assert!(!in_the_end(&acme, batch).await, "taken with no flush");
+    assert!(node.flushing().failed > 0, "no flush was tried");
+}
+
+/// Retries refused while the flush they wait for is under way join it: they
+/// cause no more than one further flush between them.
+#[tokio::test]
+async fn retries_refused_while_a_flush_is_under_way_cause_at_most_one_more() {
+    let store = Store::on_disk();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+    });
+    let acme = tenant(&node, "acme").await;
+    store.holding.store(true, Ordering::SeqCst);
+    let (batch, _) = until_refused(&acme).await;
+    until("no flush began", || store.held.load(Ordering::SeqCst) > 0).await;
+    // A row written beside it, which a further flush would have to take.
+    let mut corrected = note(0);
+    if let Mutation::Upsert { properties, .. } = &mut corrected {
+        properties.insert("title".into(), "b note".into());
+    }
+    acme.write(vec![corrected]).await.unwrap();
+
+    for _ in 0..50 {
+        let again = acme.write(batch.clone()).await;
+        assert!(
+            matches!(again, Err(NodeError::OwnWrites { .. })),
+            "{again:?}"
+        );
+    }
+    store.holding.store(false, Ordering::SeqCst);
+    until("the held flush never ended", || {
+        acme.read(State::unflushed) <= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let flushes = store.vectors_put.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&flushes), "{flushes} flushes");
+}
+
+/// Rows with no vector come to no less once flushed: a write that does not
+/// fit beside them is refused for good at once, wherever the store is.
+#[tokio::test]
+async fn rows_without_vectors_are_refused_for_good_at_once() {
+    let node = node_on(Store::on_disk(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+    });
+    let acme = tenant(&node, "acme").await;
+
+    let mut refused = None;
+    for n in 0..1000u128 {
+        let batch: Vec<Mutation> = (n * 10..n * 10 + 10)
+            .map(|n| {
+                let mut row = note(n);
+                if let Mutation::Upsert { vector, .. } = &mut row {
+                    *vector = None;
+                }
+                row
+            })
+            .collect();
+        if let Err(error) = acme.write(batch).await {
+            refused = Some(error);
+            break;
+        }
+    }
+
+    assert!(
+        matches!(refused, Some(NodeError::OverCapacity { .. })),
+        "{refused:?}"
+    );
+}
+
+/// A write refused for dead rows starts reclaiming them: the rewrite that
+/// makes due, which the ordinary rule does not, reads as unsettled at once,
+/// before anything has run for it.
+#[tokio::test]
+async fn a_rewrite_due_once_a_write_is_refused_for_dead_rows_reads_as_unsettled() {
+    let node = node_of_capacity(900 * 1024);
+    let acme = tenant(&node, "acme").await;
+    let titled = |n: u128, bytes: usize| {
+        let mut row = note(n);
+        if let Mutation::Upsert { properties, .. } = &mut row {
+            properties.insert("title".into(), "x".repeat(bytes).into());
+        }
+        row
+    };
+    let mut rows: Vec<Mutation> = (1..21).map(note).collect();
+    rows.push(titled(0, 400_000));
+    acme.write(rows).await.unwrap();
+    acme.flush().await.unwrap();
+    acme.write(vec![Mutation::Delete {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(0)),
+        only_if_version: None,
+    }])
+    .await
+    .unwrap();
+    acme.flush().await.unwrap();
+    until("never settled", || node.unsettled() == 0).await;
+
+    let refused = acme.write(vec![titled(30, 150_000)]).await;
+
+    // Nothing is awaited from the refusal to here, and the runtime has one
+    // thread: no flush and no merge round has run.
+    let unsettled = node.unsettled();
+    assert!(
+        matches!(refused, Err(NodeError::Full { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(unsettled, 1, "read as settled with its rewrite due");
 }

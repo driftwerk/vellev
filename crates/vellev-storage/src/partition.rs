@@ -3,7 +3,7 @@
 //! purpose: each costs an atomic or an uncontended lock, and the node's
 //! tests, in another crate, need them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -69,6 +69,17 @@ const RESTORED_DECODED_AT_ONCE: usize = 2;
 
 /// How many segments an open fetches besides what the node has spare.
 const FETCHED_AHEAD: usize = 2;
+
+/// The share of a segment's bytes dead at which it is rewritten while dead
+/// rows are being reclaimed. Small enough that a tenant let a twelfth past its
+/// capacity to correct rows, with this much of every segment dead, is still
+/// within the sixth over that it may hold with the dead: 13/12 / 0.95 is
+/// under 7/6. Larger, such a tenant would be told to wait for ever. A
+/// segment's indexes and what it keeps for merges do not change that: its
+/// live rows are charged the same share of all it holds as the rows' own
+/// bytes and vectors are live, so it holds under 1 / 0.95 of what is charged.
+#[doc(hidden)]
+pub const RECLAIMED_STALE: f64 = 0.05;
 /// How many times in all a restore from another store tries a step on
 /// local disk that did not answer in time, as it loads the state.
 const RELOAD_TRIES: usize = 3;
@@ -79,6 +90,17 @@ const CLEANING_AT_ONCE: usize = 16;
 /// from a store that answers as stores do, and no longer than anything
 /// that waits for it can well wait.
 const CLEANING_WITHIN: Duration = Duration::from_secs(60);
+
+/// How many times nodes with as much memory may die building lots of one
+/// backlog before it is replayed with none (DW-1052).
+const ATTEMPTS_WITH_LOTS: usize = 3;
+
+/// How long a note of an attempt counts, by the store's times.
+const NOTE_COUNTS_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long each request about a note of an attempt is waited for: no open
+/// waits longer for one.
+const NOTE_WITHIN: Duration = Duration::from_secs(5);
 
 /// How many of a segment's rows a merge gathers between one asking of its
 /// stop and the next: so that it gives up within this many rows, however
@@ -300,6 +322,216 @@ const FETCHED_AT_ONCE: usize = 16;
 /// How many commits back from the head a load first fetches together,
 /// doubled each time the walk back reaches past what it fetched.
 const FETCHED_FIRST: u64 = 64;
+/// How many logs' sizes are asked at once.
+const SIZES_ASKED_AT_ONCE: usize = 64;
+/// The most logs an open in lots fetches ahead of the one it applies, however
+/// few bytes they are.
+const REPLAY_FETCHED_AHEAD: usize = 64;
+
+/// The next size asked for, kept if the store could say it.
+async fn hear(
+    answers: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Option<u64>)>,
+    sizes: &mut HashMap<String, usize>,
+) {
+    if let Some((key, Some(size))) = answers.recv().await {
+        sizes.insert(key, usize::try_from(size).unwrap_or(usize::MAX));
+    }
+}
+
+/// Work on a task of its own, booked as its maker books, and given up if this
+/// is let go before it ends.
+struct Spawned<T>(tokio::task::JoinHandle<T>);
+
+impl<T: Send + 'static> Spawned<T> {
+    fn new(work: impl std::future::Future<Output = T> + Send + 'static) -> Self {
+        Self(match account::current() {
+            Some(account) => tokio::spawn(account.of(work)),
+            None => tokio::spawn(work),
+        })
+    }
+}
+
+impl<T> std::future::Future for Spawned<T> {
+    type Output = Result<T>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<T>> {
+        std::pin::Pin::new(&mut self.0)
+            .poll(context)
+            .map(|ended| match ended {
+                Ok(output) => {
+                    account::stepped();
+                    Ok(output)
+                }
+                Err(failed) => match failed.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    // Cancelled, as the runtime shuts down.
+                    Err(failed) => Err(StorageError::Background(failed.to_string())),
+                },
+            })
+    }
+}
+
+impl<T> Drop for Spawned<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How much there is to load of what is committed, as [`backlog`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backlog {
+    /// A checkpoint with no log after it, or none for it to replay.
+    None,
+    /// Logs within the size asked about.
+    Small,
+    /// More than that, or a history that could not be walked: the open says
+    /// what is wrong with it.
+    Large,
+}
+
+/// Walk back from `committed`'s head for as long as the logs passed take no
+/// more than `budget` bytes, decoded or as stored, whichever is more, and say
+/// how what an open would replay compares with that (DW-1052). What a
+/// checkpoint lists to replay counts as stored.
+pub async fn backlog(
+    blobs: Arc<dyn Blobs>,
+    coordinator: Arc<dyn Coordinator>,
+    key: &PartitionKey,
+    committed: &Committed,
+    budget: usize,
+) -> Result<Backlog> {
+    let mut partition = Partition::empty(key.clone(), blobs, committed.incarnation);
+    partition.commits = Some(coordinator);
+    let lean = Arc::new(Lean::stopping(budget));
+    let start = LogPosition::default();
+    let tail = partition
+        .tail(committed, start, None, |_| {}, Some(lean.clone()))
+        .await?;
+    let Some(tail) = tail.filter(|_| !lean.over()) else {
+        return Ok(Backlog::Large);
+    };
+    let listed = tail.checkpoint.map(|(_, manifest)| manifest.replay);
+    let listed = listed.unwrap_or_default();
+    if listed.is_empty() && tail.logs.is_empty() {
+        return Ok(Backlog::None);
+    }
+    let mut spent = lean.spent.load(Ordering::Relaxed);
+    for key in listed {
+        let Some(size) = partition.size_of(&key).await else {
+            return Ok(Backlog::Large);
+        };
+        spent = spent.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
+        if spent > budget {
+            return Ok(Backlog::Large);
+        }
+    }
+    Ok(Backlog::Small)
+}
+
+/// What a walk back from the head may hold of the logs it passes: past it,
+/// what a log changes is not kept, and the log is read again as it is applied.
+struct Lean {
+    limit: usize,
+    spent: AtomicUsize,
+    /// The logs kept without what they change.
+    stripped: std::sync::Mutex<HashSet<String>>,
+    /// How many bytes each log read is stored as.
+    sizes: std::sync::Mutex<HashMap<String, usize>>,
+    /// The logs whose decoded size is counted: a head is trimmed again as
+    /// the walk reaches it.
+    weighed: std::sync::Mutex<HashSet<String>>,
+    /// The walk only sizes what there is to load: it ends once past the
+    /// limit, and fetches no file stored larger than that.
+    stops: bool,
+    /// Set as such a file was passed over.
+    passed_over: AtomicBool,
+}
+
+impl Lean {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            spent: AtomicUsize::new(0),
+            stripped: Default::default(),
+            sizes: Default::default(),
+            weighed: Default::default(),
+            stops: false,
+            passed_over: AtomicBool::new(false),
+        }
+    }
+
+    fn stopping(limit: usize) -> Self {
+        Self {
+            stops: true,
+            ..Self::new(limit)
+        }
+    }
+
+    /// Whether more than may be held has been read, or was passed over.
+    fn over(&self) -> bool {
+        self.passed_over.load(Ordering::Relaxed) || self.spent.load(Ordering::Relaxed) > self.limit
+    }
+
+    /// Whether a walk that stops is not to fetch a file of `size` bytes.
+    fn passes_over(&self, size: Option<u64>) -> bool {
+        let over = self.stops && size.is_some_and(|size| size > self.limit as u64);
+        if over {
+            self.passed_over.store(true, Ordering::Relaxed);
+        }
+        over
+    }
+
+    fn read(&self, key: &str, bytes: usize) {
+        self.spent.fetch_add(bytes, Ordering::Relaxed);
+        let mut sizes = self.sizes.lock().expect("sizes lock");
+        sizes.insert(key.to_string(), bytes);
+    }
+
+    /// How much of the limit a fetch of a file of `size` bytes takes, in
+    /// KiB: all of it for one as large, or whose size is not known.
+    fn share(&self, size: Option<u64>) -> u32 {
+        let whole = u32::try_from(self.limit >> 10).unwrap_or(u32::MAX).max(1);
+        let size = size.map(|size| u32::try_from(size.div_ceil(1024)).unwrap_or(u32::MAX));
+        size.map_or(whole, |size| size.min(whole))
+    }
+
+    /// The fetches under way together: no more bytes of them than the limit,
+    /// or one file.
+    fn budget(&self) -> tokio::sync::Semaphore {
+        tokio::sync::Semaphore::new(self.share(None) as usize)
+    }
+
+    /// Take what `head` changes out of it, if past the limit. A log counts
+    /// for the more of what it is stored as and what its rows take decoded.
+    fn trim(&self, key: &str, head: &mut Head) {
+        let first = |key: &str| {
+            let mut weighed = self.weighed.lock().expect("weighed lock");
+            weighed.insert(key.to_string())
+        };
+        if let (Head::Log(log), true) = (&*head, first(key)) {
+            let decoded: usize = log
+                .ops
+                .iter()
+                .map(|op| match op {
+                    Op::Upsert { object, .. } => state::object_bytes(object),
+                    _ => 0,
+                })
+                .sum();
+            let stored = self.sizes.lock().expect("sizes lock").get(key).copied();
+            let past = decoded.saturating_sub(stored.unwrap_or(0));
+            self.spent.fetch_add(past, Ordering::Relaxed);
+        }
+        if let (true, Head::Log(log)) = (self.over(), head) {
+            log.ops = Vec::new();
+            log.answered = Vec::new();
+            let mut stripped = self.stripped.lock().expect("stripped lock");
+            stripped.insert(key.to_string());
+        }
+    }
+}
 
 /// The heads of commits a walk back from a head fetched before it reached
 /// them: the commits the coordinator records between a position and the
@@ -315,6 +547,8 @@ struct Ahead {
     /// The newest checkpoint listed, by its name: nothing below it is asked
     /// for or fetched.
     floor: Option<u64>,
+    /// What may be held of the logs, if the walk is bounded.
+    lean: Option<Arc<Lean>>,
 }
 
 impl Ahead {
@@ -325,6 +559,7 @@ impl Ahead {
             window: FETCHED_FIRST,
             incarnation: committed.incarnation,
             floor: None,
+            lean: None,
         }
     }
 
@@ -392,22 +627,66 @@ impl Ahead {
             .map(|point| point.head.0)
             .filter(|key| !self.fetched.contains_key(key))
             .collect();
+        let (lean, one) = (&self.lean, &tokio::sync::Mutex::new(()));
+        let budget = lean.as_ref().map(|lean| lean.budget());
+        let budget = &budget;
+        // One file by itself is fetched beside nothing, whatever its size.
+        let several = keys.len() > 1;
         let fetched = futures::stream::iter(keys)
             .map(|key| async move {
+                let size = match lean {
+                    Some(lean) if several || lean.stops => partition.size_of(&key).await,
+                    _ => None,
+                };
+                (key, size)
+            })
+            // Asked ahead of the reads, so that neither waits for the other.
+            .buffered(SIZES_ASKED_AT_ONCE)
+            .map(|(key, size)| async move {
+                // Not fetched by a walk that stops: that walk then asks for
+                // it alone, sees it is too large and ends.
+                if lean.as_ref().is_some_and(|lean| lean.passes_over(size)) {
+                    return None;
+                }
+                // Held until the bytes fetched are let go. One whose size
+                // cannot be asked is fetched alone.
+                let _room = match (lean, budget) {
+                    (Some(lean), Some(budget)) => {
+                        let taken = budget.acquire_many(lean.share(size)).await;
+                        Some(taken.expect("the budget is never closed"))
+                    }
+                    _ => None,
+                };
                 let head = match partition.fetch(&key).await {
                     Ok(bytes) => {
+                        if let Some(lean) = lean {
+                            lean.read(&key, bytes.len());
+                        }
+                        // With a bound on what is held, decoded one at a
+                        // time: each is counted, and stripped if past it,
+                        // before the next is decoded.
+                        let _one = match lean {
+                            Some(_) => Some(one.lock().await),
+                            None => None,
+                        };
                         let decoding = key.clone();
+                        let lean = lean.clone();
                         tokio::task::spawn_blocking(account::carried(move || {
-                            decode_head(&decoding, &bytes)
+                            let mut head = decode_head(&decoding, &bytes);
+                            if let (Some(lean), Ok(head)) = (&lean, &mut head) {
+                                lean.trim(&decoding, head);
+                            }
+                            head
                         }))
                         .await
                         .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
                     }
                     Err(error) => Err(error),
                 };
-                (key, head)
+                Some((key, head))
             })
             .buffer_unordered(FETCHED_AT_ONCE)
+            .filter_map(futures::future::ready)
             .collect::<Vec<_>>()
             .await;
         self.fetched.extend(fetched);
@@ -439,6 +718,35 @@ pub(crate) struct Contents {
     pub left_out: Vec<CollectionId>,
     /// The names of those of them the partition has.
     pub left_out_names: Vec<CollectionName>,
+}
+
+/// Applies `logs` to `published`, [`REPLAYED_TOGETHER`] at a time, the codes
+/// of each run made together on several threads while readers may still
+/// read, and only stored under the lock, a log at a time. A run is coded as
+/// the state is when it begins: a collection coded during it codes its rows
+/// as they are applied. `beginning` is told as each run begins.
+fn replay_runs(
+    published: &Published,
+    logs: &[(String, LogSegment)],
+    threads: &account::Threads,
+    beginning: impl Fn(),
+) -> Result<state::Together> {
+    let mut most = state::Together::default();
+    for run in logs.chunks(REPLAYED_TOGETHER) {
+        beginning();
+        let prepared: Vec<state::Prepared> = published.read(|state| {
+            let (prepared, tokenized) = threads.replay(|| state.prepared_together(run));
+            most.tokenized_on = most.tokenized_on.max(tokenized);
+            if state.coding_anything() {
+                most.coded_on = most.coded_on.max(tokenized);
+            }
+            prepared
+        });
+        for ((key, log), prepared) in run.iter().zip(prepared) {
+            published.applying(|state| state.apply_prepared(key, log, prepared))?;
+        }
+    }
+    Ok(most)
 }
 
 /// The committed commits between a state and a newer head, oldest first, and
@@ -542,6 +850,11 @@ impl Partition {
     /// of every tenant for its metrics and its memory budget.
     pub fn figures(&self) -> Figures {
         self.state.figures()
+    }
+
+    /// As [`Blobs::keeps_local`], of the store the partition's files are in.
+    pub fn keeps_local(&self) -> bool {
+        self.blobs.keeps_local()
     }
 
     /// About how many bytes a checkpoint took out of this partition's state
@@ -665,7 +978,7 @@ impl Partition {
             log.answered = Vec::new();
         };
         let Tail { checkpoint, logs } = partition
-            .tail(committed, LogPosition::default(), None, collections)
+            .tail(committed, LogPosition::default(), None, collections, None)
             .await?
             .ok_or_else(|| {
                 StorageError::corrupt(
@@ -768,7 +1081,7 @@ impl Partition {
     ) -> Result<Vec<String>> {
         let partition = Self::empty(key, blobs, committed.incarnation);
         let Tail { checkpoint, logs } = partition
-            .tail(committed, LogPosition::default(), None, |_| {})
+            .tail(committed, LogPosition::default(), None, |_| {}, None)
             .await?
             .ok_or_else(|| {
                 StorageError::corrupt(
@@ -792,6 +1105,16 @@ impl Partition {
                 .loaded_segments()
                 .map(|(key, loaded)| (key.to_string(), loaded))
                 .collect()
+        })
+    }
+
+    /// How many bytes the file under `key` holds, if the store says: one it
+    /// does not is read alone, and says there what is wrong with it.
+    async fn size_of(&self, key: &str) -> Option<u64> {
+        self.own(key).ok()?;
+        self.blobs.size(key).await.unwrap_or_else(|error| {
+            tracing::warn!(key, %error, "a log's size could not be asked; it is read alone");
+            None
         })
     }
 
@@ -1115,7 +1438,7 @@ impl Partition {
         // first load is: a copy following along is not yet known to load.
         let ours = account::booking();
         let tail = self
-            .tail(committed, position, head.as_deref(), |_| {})
+            .tail(committed, position, head.as_deref(), |_| {}, None)
             .await?
             .ok_or_else(lost)?;
         *seen = committed.generation;
@@ -1177,25 +1500,12 @@ impl Partition {
                 let replaying = self.replaying.lock().expect("hook lock").clone();
                 let together = blocking(move || {
                     let _seen = seen;
-                    let mut most = state::Together::default();
-                    for run in logs.chunks(REPLAYED_TOGETHER) {
+                    let most = replay_runs(&published, &logs, &threads, || {
                         #[cfg(test)]
                         if let Some(Hook(then)) = &replaying {
                             then();
                         }
-                        let prepared: Vec<state::Prepared> = published.read(|state| {
-                            let (prepared, tokenized) =
-                                threads.replay(|| state.prepared_together(run));
-                            most.tokenized_on = most.tokenized_on.max(tokenized);
-                            if state.coding_anything() {
-                                most.coded_on = most.coded_on.max(tokenized);
-                            }
-                            prepared
-                        });
-                        for ((key, log), prepared) in run.iter().zip(prepared) {
-                            published.applying(|state| state.apply_prepared(key, log, prepared))?;
-                        }
-                    }
+                    })?;
                     if published.read(State::epoch) != epoch {
                         published.applying(|state| state.set_epoch(epoch));
                     }
@@ -1218,11 +1528,13 @@ impl Partition {
         position: LogPosition,
         known: Option<&str>,
         kept: fn(&mut LogSegment),
+        lean: Option<Arc<Lean>>,
     ) -> Result<Option<Tail>> {
         let mut logs = Vec::new();
         let mut cursor = committed.manifest.as_ref().map(|head| head.0.clone());
         let mut expected = committed.log_position;
         let mut ahead = Ahead::new(committed);
+        ahead.lean = lean.clone();
         let checkpoint = loop {
             let key = match cursor {
                 reached if reached.as_deref() == known && expected == position => break None,
@@ -1232,10 +1544,27 @@ impl Partition {
             // Fetched together with the commits before it when the
             // coordinator names them; the walk back checks each as it
             // would one fetched alone.
-            let head = match ahead.take(self, &key, expected, position).await {
+            let mut head = match ahead.take(self, &key, expected, position).await {
                 Some(head) => head?,
-                None => decode_head(&key, &self.fetch(&key).await?)?,
+                None => {
+                    if let Some(lean) = lean.as_ref().filter(|lean| lean.stops) {
+                        if lean.over() || lean.passes_over(self.size_of(&key).await) {
+                            return Ok(None);
+                        }
+                    }
+                    let bytes = self.fetch(&key).await?;
+                    if let Some(lean) = &lean {
+                        lean.read(&key, bytes.len());
+                    }
+                    decode_head(&key, &bytes)?
+                }
             };
+            if let Some(lean) = &lean {
+                lean.trim(&key, &mut head);
+                if lean.stops && lean.over() {
+                    return Ok(None);
+                }
+            }
             let found = match &head {
                 Head::Log(log) => log.position,
                 Head::Manifest(manifest) => manifest.position,
@@ -1453,11 +1782,15 @@ fn working() -> Arc<tokio::sync::Semaphore> {
 /// one of its own, in its turn among at most [`WORKING_AT_ONCE`]: kept
 /// until the work ends, whoever stops waiting for it.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    let turn = working().acquire_owned().await;
+    /// Turns given back: what one waiting for a turn watches.
+    static WORKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let turn = account::while_others_get_on(&WORKED, working().acquire_owned()).await;
     let turn = turn.map_err(|error| StorageError::Background(error.to_string()))?;
     at_once(move || {
-        let _turn = turn;
-        work()
+        let done = work();
+        drop(turn);
+        WORKED.fetch_add(1, Ordering::Relaxed);
+        done
     })
     .await
 }
@@ -1466,9 +1799,11 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 /// a commit does with its writer held, which must not wait behind
 /// whatever else is being loaded or built.
 async fn at_once<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(account::carried(work))
+    let done = tokio::task::spawn_blocking(account::carried(work))
         .await
-        .map_err(|error| StorageError::Background(error.to_string()))
+        .map_err(|error| StorageError::Background(error.to_string()));
+    account::stepped();
+    done
 }
 
 /// How many times a copy fetched to local disk, and taken away before it
@@ -1591,6 +1926,10 @@ pub struct Writer {
     /// What tells the time of day when [`Self::clean`] asks how old a file
     /// is, which the store says the other half of: when it was written.
     clock: Arc<dyn Clock>,
+    /// See [`Self::counting_lots_off`].
+    lots_off: Arc<AtomicU64>,
+    /// See [`Self::opening_until`].
+    stopped: Arc<AtomicBool>,
     /// Held by whatever is deciding or making a commit, one at a time.
     writing: Mutex<()>,
     /// Set for good once an attempt fails or is given up part way.
@@ -2084,6 +2423,281 @@ impl Writer {
         Ok(Self::of(partition, coordinator, lease))
     }
 
+    /// As [`Self::open`], holding about `lot_bytes` at the most of the rows
+    /// replayed and not yet in a segment, however many logs are to be replayed
+    /// (not all the open holds): each time that many are unflushed, they are
+    /// built into a segment held by this writer alone, and once all are
+    /// applied one flush commits every segment with what is left. Nothing is
+    /// committed before that, so an open that ends part way leaves the
+    /// partition as it was, and the files are those any flush writes. With
+    /// less to replay, nothing is built or committed.
+    ///
+    /// `set` sets the writer up before anything is replayed, as what is
+    /// committed here is committed as it says.
+    pub async fn open_in_lots(
+        blobs: Arc<dyn Blobs>,
+        coordinator: Arc<dyn Coordinator>,
+        lease: Lease,
+        committed: &Committed,
+        lot_bytes: usize,
+        set: impl FnOnce(Self) -> Self,
+    ) -> Result<Self> {
+        let mut partition = Partition::empty(lease.key.clone(), blobs, committed.incarnation);
+        partition.commits = Some(coordinator.clone());
+        let writer = set(Self::of(Arc::new(partition), coordinator, lease));
+        writer
+            .partition
+            .counted(|| Box::pin(writer.replay_in_lots(committed, lot_bytes.max(1))))
+            .await?;
+        Ok(writer)
+    }
+
+    /// Load an empty partition as `committed`, as [`Self::open_in_lots`] says.
+    async fn replay_in_lots(&self, committed: &Committed, lot_bytes: usize) -> Result<()> {
+        let blobs = self.partition.blobs.clone();
+        let lots_off = self.lots_off.clone();
+        let mut attempts = Attempts::new(blobs, &self.lease.key, committed, lot_bytes, lots_off);
+        let ended = self
+            .replayed_in_lots(committed, lot_bytes, &mut attempts)
+            .await;
+        match ended {
+            Ok(true) => attempts.forget_all().await,
+            Ok(false) | Err(_) => attempts.forget_own().await,
+        }
+        ended.map(drop)
+    }
+
+    /// [`Self::replay_in_lots`], saying whether it committed.
+    async fn replayed_in_lots(
+        &self,
+        committed: &Committed,
+        lot_bytes: usize,
+        attempts: &mut Attempts,
+    ) -> Result<bool> {
+        use futures::stream::{FuturesOrdered, StreamExt};
+        let partition = &self.partition;
+        let lean = Arc::new(Lean::new(lot_bytes));
+        let start = LogPosition::default();
+        let tail = partition
+            .tail(committed, start, None, |_| {}, Some(lean.clone()))
+            .await?
+            .ok_or_else(|| {
+                StorageError::corrupt(
+                    &Layout(&partition.key).prefix(),
+                    "its history does not reach the start of the log",
+                )
+            })?;
+        *partition.seen.lock().await = committed.generation;
+        let checkpoint = tail.checkpoint.as_ref();
+        let has_logs = !tail.logs.is_empty()
+            || checkpoint.is_some_and(|(_, manifest)| !manifest.replay.is_empty());
+        let lots_off = has_logs && attempts.off().await;
+        let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
+        let threads = Arc::new(threads.map_err(StorageError::Background)?);
+        let stripped = std::mem::take(&mut *lean.stripped.lock().expect("stripped lock"));
+        let newer = tail.logs.into_iter().map(|(key, log)| {
+            let log = (!stripped.contains(&key)).then_some(log);
+            (key, log)
+        });
+        // The checkpoint's own logs to replay come first, applied to the
+        // state its segments hold, which then stands at the checkpoint.
+        let mut replay = Vec::new();
+        let mut reached = None;
+        let mut rewind = None;
+        if let Some((key, mut manifest)) = tail.checkpoint {
+            replay = std::mem::take(&mut manifest.replay);
+            let (position, after) = (manifest.position, manifest.replay_after);
+            let state = partition
+                .restore(&key, manifest, HashMap::new(), None)
+                .await?;
+            partition.changing(|now| *now = state);
+            if !replay.is_empty() {
+                (rewind, reached) = (Some(after), Some((key, position)));
+            }
+        }
+        let checkpointed = replay.len();
+        let logs: Vec<(String, Option<LogSegment>)> = replay
+            .into_iter()
+            .map(|key| (key, None))
+            .chain(newer)
+            .collect();
+        let total = logs.len();
+        // Fetched ahead of the one applied only as far as their stored
+        // bytes keep within a part of a lot, and only decoded as each is
+        // applied. The next is always fetched, however large. The walk back
+        // read the sizes of the logs it passed; the store is asked for those
+        // of the logs a checkpoint replays, and one it cannot say is taken
+        // to fill the part alone.
+        let ahead = lot_bytes / 4;
+        let mut sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
+        // The sizes of those a checkpoint replays are asked on a task of
+        // their own, in the order they are read, while the reads go on.
+        let listed: Vec<String> = logs[..checkpointed]
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
+        let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let asked = self.partition.clone();
+        let _asking = Spawned::new(async move {
+            let mut sizes = futures::stream::iter(listed)
+                .map(|key| {
+                    let asked = asked.clone();
+                    async move { (asked.size_of(&key).await, key) }
+                })
+                .buffered(SIZES_ASKED_AT_ONCE);
+            while let Some((size, key)) = sizes.next().await {
+                if answer.send((key, size)).is_err() {
+                    break;
+                }
+            }
+        });
+        let (mut heard, mut taken) = (0, 0);
+        let mut rest = logs.into_iter().peekable();
+        let mut fetching = FuturesOrdered::new();
+        let (mut costs, mut queued) = (VecDeque::new(), 0usize);
+        let (mut run, mut bytes, mut applied) = (Vec::new(), 0, 0);
+        let mut together = state::Together::default();
+        // The files of the segments built so far, which go again if this
+        // ends before they are committed.
+        let (mut lots, mut built) = (self.staging(), false);
+        loop {
+            while let Some((key, held)) = rest.peek() {
+                if taken < checkpointed && heard == taken {
+                    hear(&mut answers, &mut sizes).await;
+                    heard += 1;
+                }
+                let cost = match held {
+                    Some(_) => 0,
+                    None => sizes.get(key).copied().unwrap_or(ahead + 1),
+                };
+                let full =
+                    queued.saturating_add(cost) > ahead || fetching.len() == REPLAY_FETCHED_AHEAD;
+                if full && !fetching.is_empty() {
+                    break;
+                }
+                let Some((key, held)) = rest.next() else {
+                    break;
+                };
+                taken += 1;
+                queued += cost;
+                costs.push_back(cost);
+                // On a task of its own, so that it goes on while a lot is
+                // built and stored.
+                let from = partition.clone();
+                fetching.push_back(Spawned::new(async move {
+                    let bytes = match held {
+                        Some(_) => None,
+                        None => Some(from.fetch(&key).await?),
+                    };
+                    Ok::<_, StorageError>((key, held, bytes))
+                }));
+            }
+            let Some(next) = fetching.next().await else {
+                break;
+            };
+            queued -= costs.pop_front().unwrap_or(0);
+            let (key, held, stored) = next??;
+            // One the walk kept counts what it is stored as too.
+            let length = match &stored {
+                Some(bytes) => bytes.len(),
+                None => sizes.get(&key).copied().unwrap_or(0),
+            };
+            let (key, log) = match (held, stored) {
+                (Some(log), _) => (key, log),
+                (None, Some(stored)) => {
+                    blocking(move || {
+                        let log: Result<LogSegment> = decode(&key, Kind::Log, &stored);
+                        log.map(|log| (key, log))
+                    })
+                    .await??
+                }
+                (None, None) => {
+                    return Err(StorageError::corrupt(&key, "a log to replay was not read"));
+                }
+            };
+            if let Some(after) = rewind.take() {
+                let head = log.prev.clone();
+                partition.changing(|now| now.rewound(after, head));
+            }
+            run.push((key, log));
+            bytes += length;
+            applied += 1;
+            let ends_checkpoint = applied == checkpointed;
+            if !(ends_checkpoint
+                || applied == total
+                || run.len() == REPLAYED_TOGETHER
+                || bytes >= ahead)
+            {
+                continue;
+            }
+            let (published, logs) = (partition.state.clone(), std::mem::take(&mut run));
+            let threads = threads.clone();
+            let most = blocking(move || replay_runs(&published, &logs, &threads, || {})).await??;
+            account::holding(partition.read(State::unflushed_bytes));
+            together.tokenized_on = together.tokenized_on.max(most.tokenized_on);
+            together.coded_on = together.coded_on.max(most.coded_on);
+            bytes = 0;
+            if ends_checkpoint {
+                if let Some((key, position)) = reached.take() {
+                    partition.changing(|now| now.reached(&key, position))?;
+                }
+            }
+            // The last of the logs are left for the flush that commits.
+            if !lots_off && applied < total && partition.read(State::unflushed_bytes) >= lot_bytes {
+                self.open_wanted()?;
+                attempts.note().await;
+                built |= self.lot(committed.log_position, &mut lots).await?;
+                account::holding(partition.read(State::unflushed_bytes));
+            }
+        }
+        drop(fetching);
+        partition.with_epoch(committed.epoch);
+        partition.replayed_together(together);
+        if !built {
+            // What is replayed counts toward when a flush is due, as `set`
+            // saw the partition while it was empty.
+            self.lag.applied(partition.read(State::unflushed));
+            return Ok(false);
+        }
+        let mut building = self.building(Holder::Flush).await;
+        tracing::info!(partition = %self.lease.key, "replayed; committing what was built");
+        self.flushing_after(&mut building, &Stopping::never(), None, Some(&mut lots))
+            .await?;
+        tracing::info!(partition = %self.lease.key, "committed what was replayed");
+        Ok(true)
+    }
+
+    /// Build what is unflushed into a segment and adopt it in memory alone,
+    /// its files named at `at` and added to `lots` until they are committed.
+    /// Whether there was anything to build.
+    async fn lot(&self, at: LogPosition, lots: &mut Staged) -> Result<bool> {
+        let Some(mut snapshot) = self.partition.read(State::snapshot) else {
+            return Ok(false);
+        };
+        snapshot.position = at;
+        let mut staged = self.staging();
+        let (snapshot, segment) = self
+            .flushing(snapshot, &mut staged, &Stopping::never(), None)
+            .await?;
+        let kept = self.partition.read(|state| state.kept(&snapshot));
+        let mut adopted = self
+            .partition
+            .adopting(|state| state.adopted_uncommitted(snapshot, segment, kept));
+        adopted.count_in(self.timings.freeing_counted());
+        adopted.charge_to(&self.merge_builds);
+        #[cfg(test)]
+        {
+            let held = self.partition.state.lot_frees_held.lock();
+            adopted.held = held.expect("frees held lock").clone();
+        }
+        // Waited for, so that the next lot does not grow beside the rows of
+        // this one.
+        at_once(move || adopted.free()).await?;
+        tracing::info!(partition = %self.lease.key, "built a segment while replaying");
+        lots.keys.append(&mut staged.keys);
+        Ok(true)
+    }
+
     /// Start a writer at what is committed without loading it: for a
     /// partition whose files in the store are lost, to be put back from
     /// another store by [`Self::restore_from`] and nothing else. It knows
@@ -2131,6 +2745,8 @@ impl Writer {
             merging: Merging::default(),
             transfers: Transfers::default(),
             clock: Arc::new(SystemClock),
+            lots_off: Default::default(),
+            stopped: Default::default(),
             writing: Mutex::new(()),
             closed: AtomicBool::new(false),
             building: Arc::new(Mutex::new(())),
@@ -2233,6 +2849,30 @@ impl Writer {
     /// ([`Self::clean`]), instead of by the machine's.
     pub fn timed_by(self, clock: Arc<dyn Clock>) -> Self {
         Self { clock, ..self }
+    }
+
+    /// Count in `lots_off` each replay that builds no lots, as nodes died
+    /// building those of its backlog (DW-1052). The count goes with the
+    /// process: the line logged is the sure sign, as the node may be killed
+    /// before anything reads the count.
+    pub fn counting_lots_off(self, lots_off: Arc<AtomicU64>) -> Self {
+        Self { lots_off, ..self }
+    }
+
+    /// Once `stopped` is set, an open in lots builds no further lot and
+    /// commits none: its node has shut down, and writes no checkpoint. A
+    /// commit already on its way as it is set may still be made, as one of a
+    /// flush may (DW-1052).
+    pub fn opening_until(self, stopped: Arc<AtomicBool>) -> Self {
+        Self { stopped, ..self }
+    }
+
+    /// Whether an open in lots may go on to write.
+    fn open_wanted(&self) -> Result<()> {
+        match self.stopped.load(Ordering::SeqCst) {
+            true => Err(StorageError::Closed),
+            false => Ok(()),
+        }
     }
 
     /// Count in `loads` what this writer holds as it loads again, as it is
@@ -2413,6 +3053,13 @@ impl Writer {
     /// while every other write waits.
     pub fn wanted(&self, mutations: &[Mutation]) -> Vec<(Embedding, String)> {
         self.partition.wanted(mutations, self.writes())
+    }
+
+    /// [`State::cannot_be_made`] of a write made now.
+    pub fn cannot_be_made(&self, mutations: &[Mutation]) -> Option<StorageError> {
+        let format = self.writes();
+        self.partition
+            .read(|state| state.cannot_be_made(mutations, format))
     }
 
     /// [`State::foreseen`] of a write made now.
@@ -2834,6 +3481,18 @@ impl Writer {
         stopping: &Stopping,
         adopted: Option<&AtomicBool>,
     ) -> Result<LogPosition> {
+        self.flushing_after(building, stopping, adopted, None).await
+    }
+
+    /// As [`Self::flushing_held`], the commit naming too the files `earlier`
+    /// has, which are kept from where its own are.
+    async fn flushing_after(
+        &self,
+        building: &mut Building<'_>,
+        stopping: &Stopping,
+        adopted: Option<&AtomicBool>,
+        earlier: Option<&mut Staged>,
+    ) -> Result<LogPosition> {
         self.not_lost()?;
         // Noted under the lock it is taken under, so that no rows are
         // applied between: the rows it takes are exactly those it notes.
@@ -2856,7 +3515,15 @@ impl Writer {
             .partition
             .read(|state| state.flushed_manifest(position, &snapshot, segment.as_ref()))?;
         let frame = self.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
+        // Asked after the last upload, which may have taken long, and before
+        // the files are kept: refused, they go.
+        if earlier.is_some() {
+            self.open_wanted()?;
+        }
         staged.keep();
+        if let Some(earlier) = earlier {
+            earlier.keep();
+        }
         // The memtable it keeps, made while readers may still read: with
         // the turn held, nothing is committed before it is adopted.
         let kept = self.partition.read(|state| state.kept(&snapshot));
@@ -3203,7 +3870,7 @@ impl Writer {
         self.still(held)?;
         let chain = Partition::empty(key.clone(), source.clone(), self.partition.incarnation);
         let Tail { checkpoint, logs } = chain
-            .tail(&at, LogPosition::default(), None, |_| {})
+            .tail(&at, LogPosition::default(), None, |_| {}, None)
             .await?
             .ok_or_else(|| {
                 let reason = format!(
@@ -3874,13 +4541,19 @@ impl Writer {
             };
             let (blobs, owned) = (self.partition.blobs.clone(), key.to_string());
             let flushing = staged.flushing.clone();
-            staged.putting.push(tokio::spawn(async move {
+            let put = async move {
                 let _flushing = flushing;
                 match spill {
                     Some(spill) => blobs.put_spilled(&owned, bytes, spill).await,
                     None => blobs.put(&owned, bytes).await,
                 }
-            }));
+            };
+            // Booked as whoever builds is, where that is an open: each part
+            // that goes up is it getting on (DW-1052).
+            staged.putting.push(match account::current() {
+                Some(account) => tokio::spawn(account.of(put)),
+                None => tokio::spawn(put),
+            });
             let put = staged.putting.last_mut().expect("just pushed");
             match stopping.unless_stopped(MergeStage::Uploading, put).await {
                 Some(Ok(put)) => {
@@ -4241,13 +4914,28 @@ impl Writer {
             let spilled = spills.as_ref().map(Spills::held_going_up);
             // And what its turn takes of the allowance, if there is one.
             let limited = self.merge_builds.limited();
-            let merging = self.merging_in_room();
+            let (merging, reclaiming) = self.merging_in_room();
             let ((reckoned, over_cap), passed_over) = self.partition.read(|state| {
-                let (merge, over_cap) = state.merge_within(&merging, spilled);
+                let plan = |merging: &Merging| match reclaiming {
+                    true => state.merge_reclaiming(merging, spilled),
+                    false => state.merge_within(merging, spilled),
+                };
+                let (merge, over_cap) = plan(&merging);
+                // Only by a round that planned with it set: one planned
+                // before rows were to be reclaimed found nothing of theirs.
+                // Under this read, so that no delete comes between.
+                if reclaiming && merge.is_none() {
+                    self.partition.state.stop_reclaiming(state);
+                }
                 // Whether the merge due was passed over for want of room,
                 // for another or for none.
-                let passed_over = merging.room != usize::MAX
-                    && state.merge_within(&self.merging, spilled).0 != merge;
+                let passed_over = merging.room != usize::MAX && {
+                    let unbounded = Merging {
+                        room: usize::MAX,
+                        ..merging
+                    };
+                    plan(&unbounded).0 != merge
+                };
                 let reckoned = merge.map(|merge| match limited {
                     true => {
                         let above = merging.clustered_above;
@@ -4366,6 +5054,31 @@ impl Writer {
     #[doc(hidden)]
     pub fn merges_refused(&self) -> u64 {
         self.merges_refused.load(Ordering::SeqCst)
+    }
+
+    /// Have merges rewrite a segment with even a small share of its bytes
+    /// dead, until none is left to merge: for a tenant whose dead rows take
+    /// memory it is short of. Each rewrite needs room for its build, as any
+    /// merge does.
+    pub fn reclaim_dead(&self) {
+        self.partition.state.start_reclaiming();
+    }
+
+    /// Whether dead rows are held that no merge will give back: a rewrite of
+    /// their segment is reckoned past the most a merge may build, however
+    /// long it waits for room.
+    pub fn reclaim_never_fits(&self) -> bool {
+        let spills = self.partition.blobs.spills();
+        let spilled = spills.as_ref().map(Spills::held_going_up);
+        let merging = Merging {
+            stale: self.merging.stale.min(RECLAIMED_STALE),
+            room: usize::MAX,
+            ..self.merging
+        };
+        self.partition.read(|state| {
+            let (merge, over_cap) = state.merge_reclaiming(&merging, spilled);
+            merge.is_none() && !over_cap.is_empty()
+        })
     }
 
     /// Whether the tenant is spared: see [`Self::spare_merges`].
@@ -4777,12 +5490,20 @@ impl Writer {
         }
     }
 
-    /// [`Self::merging`], held to the room in memory there is now.
-    fn merging_in_room(&self) -> Merging {
-        Merging {
+    /// [`Self::merging`], held to the room in memory there is now, and
+    /// whether dead rows are being reclaimed: a merge is then planned by
+    /// [`State::merge_reclaiming`].
+    fn merging_in_room(&self) -> (Merging, bool) {
+        let reclaiming = self.partition.state.reclaiming();
+        let merging = match reclaiming {
+            true => self.merging.reclaiming(),
+            false => self.merging,
+        };
+        let merging = Merging {
             room: self.merge_builds.room(),
-            ..self.merging
-        }
+            ..merging
+        };
+        (merging, reclaiming)
     }
 
     /// Count a merge passed over for want of room, and say so once it has
@@ -4827,9 +5548,13 @@ impl Writer {
     fn merge_planned(&self) -> Option<MergePlanned> {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);
-        let merging = self.merging_in_room();
+        let (merging, reclaiming) = self.merging_in_room();
         self.partition.read(|state| {
-            let merge = state.merge_within(&merging, spilled).0?;
+            let merge = match reclaiming {
+                true => state.merge_reclaiming(&merging, spilled),
+                false => state.merge_within(&merging, spilled),
+            };
+            let merge = merge.0?;
             let above = self.merging.clustered_above;
             Some(MergePlanned {
                 run: state.merge_run(&merge),
@@ -5385,7 +6110,11 @@ impl Writer {
         self.not_lost()?;
         let _building = self.building(Holder::Clean).await;
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
-        let Unneeded { orphans, below } = unneeded.await.map_err(|_| StorageError::Blob {
+        let Unneeded {
+            orphans,
+            notes,
+            below,
+        } = unneeded.await.map_err(|_| StorageError::Blob {
             key: Layout(&self.lease.key).prefix(),
             source: format!("what to clean up was not found within {CLEANING_WITHIN:?}").into(),
         })??;
@@ -5399,7 +6128,10 @@ impl Writer {
         let given_up = tokio::time::sleep(CLEANING_WITHIN);
         tokio::pin!(given_up);
         let mut deleted = 0;
-        for lot in orphans.chunks(CLEANING_AT_ONCE) {
+        for lot in orphans
+            .chunks(CLEANING_AT_ONCE)
+            .chain(notes.chunks(CLEANING_AT_ONCE))
+        {
             self.current().await?;
             let deleting = try_join_all(lot.iter().map(|key| blobs.delete(key)));
             tokio::select! {
@@ -5515,6 +6247,17 @@ impl Writer {
         let layout = Layout(&self.lease.key);
         let listed = self.partition.blobs.list(&layout.prefix()).await?;
         let (position, head) = self.current().await?;
+        // A head passed is never returned to, so its notes are of no use.
+        // Listed before the head was read: none is of a later head.
+        let current = notes_under(&self.lease.key, head.as_deref());
+        let replays = format!("{}replay/", layout.prefix());
+        let notes: Vec<String> = listed
+            .iter()
+            .map(|file| &file.key)
+            .filter(|key| key.starts_with(&replays) && !key.starts_with(&current))
+            .take(Self::CLEANED_AT_ONCE)
+            .cloned()
+            .collect();
         let recorded = self.cleaned().await?;
         let cap = self.ship_cap().await?;
         let cutoff = chrono::Duration::from_std(grace)
@@ -5578,7 +6321,10 @@ impl Writer {
             };
         };
         let Some((base_key, base)) = base else {
-            return Ok(Unneeded::default());
+            return Ok(Unneeded {
+                notes,
+                ..Unneeded::default()
+            });
         };
         let merging = self.keeping.lock().expect("keeping lock").clone();
         let orphans = files
@@ -5594,6 +6340,7 @@ impl Writer {
             .collect();
         Ok(Unneeded {
             orphans,
+            notes,
             below: Some(Below {
                 base: ManifestRef(base_key),
                 position: base,
@@ -5708,6 +6455,8 @@ struct Filed<'a> {
 #[derive(Default)]
 struct Unneeded {
     orphans: Vec<String>,
+    /// Notes left under heads since passed ([`Attempts`]).
+    notes: Vec<String>,
     below: Option<Below>,
 }
 
@@ -5810,6 +6559,205 @@ impl Turn<'_> {
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         *self.held.lock().expect("held lock") = None;
+    }
+}
+
+/// Where the notes of the backlog at `head` lie: see [`Attempts`].
+fn notes_under(partition: &PartitionKey, head: Option<&str>) -> String {
+    let head = head.and_then(|head| head.rsplit('/').next());
+    let prefix = Layout(partition).prefix();
+    format!("{prefix}replay/{}/", head.unwrap_or("none"))
+}
+
+/// The notes, in the store, of the opens that began to build lots of the
+/// backlog at one committed head and have not committed it (DW-1052). A node
+/// killed part way leaves its note, and the lots it stored, which nothing
+/// deletes until a commit follows them: so that a node killed again and
+/// again does not go on adding them, a backlog noted
+/// [`ATTEMPTS_WITH_LOTS`] times within [`NOTE_COUNTS_FOR`] is replayed with
+/// no lots. A note says how large its lots were, which grows with the node's
+/// memory: one with more memory counts no smaller node's death, and builds
+/// lots again.
+///
+/// Only an open whose node died is meant to count; one whose delete of its
+/// note fails, or whose process exits before it, counts too. One whose failure
+/// is handled deletes its note, though a failure at or after the upload of the
+/// manifest may leave the files uploaded, which go only after a later commit:
+/// that is less harm than replaying with no bound on memory for a fault of
+/// the store or the coordinator that has passed.
+///
+/// A note says only that its node did not delete it, not why, and so counts
+/// for a time: deploys, or crashes of some other cause, switch lots off no
+/// longer.
+/// A note's age is what lies between the times the store gives it and the
+/// note this open writes: both are the store's, and no node's clock is read.
+///
+/// No request about a note fails an open, or holds one up for longer than
+/// [`NOTE_WITHIN`]. They lie under the partition's prefix, so that a purge
+/// deletes them; nothing else reads a key of their kind.
+struct Attempts {
+    blobs: Arc<dyn Blobs>,
+    tenant: String,
+    prefix: String,
+    lot_bytes: usize,
+    /// The note this open left.
+    noted: Option<String>,
+    /// Counts the replays that build no lots.
+    lots_off: Arc<AtomicU64>,
+}
+
+impl Attempts {
+    fn new(
+        blobs: Arc<dyn Blobs>,
+        partition: &PartitionKey,
+        committed: &Committed,
+        lot_bytes: usize,
+        lots_off: Arc<AtomicU64>,
+    ) -> Self {
+        // The head names the backlog: whatever commits, a write among them,
+        // moves it, and the notes left under it then count no more.
+        let head = committed.manifest.as_ref();
+        let prefix = notes_under(partition, head.map(|head| head.0.as_str()));
+        Self {
+            blobs,
+            tenant: partition.tenant.to_string(),
+            prefix,
+            lot_bytes,
+            noted: None,
+            lots_off,
+        }
+    }
+
+    /// Whether nodes with as much memory died building lots of this backlog
+    /// too often lately for this open to build any. Asked before anything is
+    /// replayed, so that it is logged before a node replaying with none can
+    /// be killed doing so.
+    ///
+    /// An open with lots off leaves no note of its own. Where there are
+    /// notes enough to ask their age, it writes an empty object to learn the
+    /// store's time and deletes it, under a name that is no note's: one left
+    /// by a node that died between the two counts for nothing, and renews no
+    /// note's day. Where that object cannot be written or found again there
+    /// is nothing to tell an age by, and lots are built.
+    async fn off(&mut self) -> bool {
+        let listed = self.listed().await;
+        if listed.iter().filter(|file| self.of_ours(&file.key)).count() < ATTEMPTS_WITH_LOTS {
+            return false;
+        }
+        let probe = format!("{}now-{}", self.prefix, uuid::Uuid::new_v4());
+        let put = self.blobs.put(&probe, Bytes::new());
+        let listed = match within_a_note("ask the store's time", put).await {
+            Some(()) => self.listed().await,
+            None => Vec::new(),
+        };
+        within_a_note("delete a note", self.blobs.delete(&probe)).await;
+        let Some(now) = listed.iter().find(|file| file.key == probe) else {
+            return false;
+        };
+        let now = now.modified;
+        let died = listed
+            .iter()
+            .filter(|file| self.of_ours(&file.key))
+            // One the store says is later than the probe is as young as any.
+            .filter(|file| {
+                let age = (now - file.modified).to_std().ok();
+                age.is_none_or(|age| age < NOTE_COUNTS_FOR)
+            })
+            .count();
+        if died < ATTEMPTS_WITH_LOTS {
+            return false;
+        }
+        tracing::warn!(
+            tenant = self.tenant,
+            died,
+            "lots are off for this tenant: starts that built them ended early, {died} within \
+             a day. Its backlog is replayed with none; if that kills the node, start it with \
+             more memory"
+        );
+        self.lots_off.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// Whether `key` is a note of lots as large as this open's, or larger.
+    fn of_ours(&self, key: &str) -> bool {
+        let name = key.strip_prefix(&self.prefix);
+        let lot = name.and_then(|name| name.split_once('-'));
+        lot.is_some_and(|(lot, _)| lot.parse().is_ok_and(|lot: usize| lot >= self.lot_bytes))
+    }
+
+    /// Note that this open begins to build lots, if it has not.
+    async fn note(&mut self) {
+        if self.noted.is_some() {
+            return;
+        }
+        let ours = self.lot_bytes;
+        let key = format!("{}{ours:020}-{}", self.prefix, uuid::Uuid::new_v4());
+        // Held before it is written: a write given up may land yet.
+        self.noted = Some(key.clone());
+        let put = self.blobs.put(&key, Bytes::new());
+        within_a_note("note an attempt", put).await;
+    }
+
+    async fn listed(&self) -> Vec<Listed> {
+        let listed = self.blobs.list(&self.prefix);
+        let listed = within_a_note("list attempts", listed).await;
+        listed.unwrap_or_default()
+    }
+
+    /// Delete the note this open left: its failure, or its end with nothing
+    /// built, is handled, and does not count. A failure at or after the
+    /// upload of the manifest may leave files, which go only after a later
+    /// commit.
+    async fn forget_own(&mut self) {
+        if let Some(key) = &self.noted {
+            within_a_note("delete a note", self.blobs.delete(key)).await;
+            self.noted = None;
+        }
+    }
+
+    /// Delete every note of this backlog: it is committed.
+    async fn forget_all(&mut self) {
+        if self.noted.is_none() {
+            return;
+        }
+        for file in self.listed().await {
+            let deleted = within_a_note("delete a note", self.blobs.delete(&file.key)).await;
+            if deleted.is_none() {
+                return;
+            }
+        }
+        self.noted = None;
+    }
+}
+
+/// An open dropped part way is handled too, and deletes its note: one dropped
+/// before the upload of its manifest deletes its lots with it, and one
+/// dropped from then on may leave them until a later commit. One whose node
+/// dies does neither.
+impl Drop for Attempts {
+    fn drop(&mut self) {
+        let (Some(key), Ok(runtime)) = (self.noted.take(), Handle::try_current()) else {
+            return;
+        };
+        let blobs = self.blobs.clone();
+        runtime.spawn(async move {
+            within_a_note("delete a note", blobs.delete(&key)).await;
+        });
+    }
+}
+
+/// What `asked` answered, if it did within [`NOTE_WITHIN`] and did not fail.
+async fn within_a_note<T>(what: &str, asked: impl Future<Output = Result<T>>) -> Option<T> {
+    match tokio::time::timeout(NOTE_WITHIN, asked).await {
+        Ok(Ok(answer)) => Some(answer),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not {what}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("could not {what} within {NOTE_WITHIN:?}");
+            None
+        }
     }
 }
 
@@ -6279,6 +7227,9 @@ impl Blobs for Overlay {
         }
         self.put_by_the_restore(key)?;
         self.primary.local(key).await
+    }
+    fn keeps_local(&self) -> bool {
+        self.primary.keeps_local()
     }
     fn parts<'a>(&'a self, key: &'a str) -> futures::stream::BoxStream<'a, Result<Bytes>> {
         use futures::StreamExt;
@@ -8685,5 +9636,55 @@ mod tests {
             "a segment was taken though its vectors' key is not the live state's"
         );
         assert_eq!(ns(&writer.partition), [true, true, true]);
+    }
+
+    /// A lot waits for the rows it built to be freed, so that the next does
+    /// not grow beside them: with the free held, the open goes no further.
+    #[tokio::test]
+    async fn the_next_lot_of_an_open_waits_for_the_last_ones_rows_to_be_freed() {
+        let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        for n in 0..100 {
+            writer.commit(vec![upsert(n)]).await.unwrap();
+        }
+        let rows = writer.partition().read(State::unflushed);
+        let bytes = writer.partition().read(State::unflushed_bytes);
+        // The same holder takes the lease again, which fences the first.
+        let (key, holder) = (&writer.lease.key, &writer.lease.holder);
+        let Acquired::Lease { lease, committed } = coordinator
+            .acquire(key, holder, writer.lease.ttl)
+            .await
+            .unwrap()
+        else {
+            panic!("its own holder may take it again");
+        };
+        let hold = Arc::new(FreesHeld::default());
+        let held = hold.clone();
+        let opening = tokio::spawn(async move {
+            Writer::open_in_lots(blobs, coordinator, lease, &committed, bytes / 6, |writer| {
+                let state = &writer.partition.state;
+                *state.lot_frees_held.lock().unwrap() = Some(held);
+                writer
+            })
+            .await
+        });
+        let first_free = async {
+            while hold.reached() == 0 && !opening.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(120), first_free)
+            .await
+            .expect("the open neither freed a lot nor ended in 120 s");
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(hold.reached(), 1, "another lot was built meanwhile");
+        assert!(!opening.is_finished(), "the open did not wait");
+        hold.let_go();
+        let opened = opening.await.unwrap().unwrap();
+        assert_eq!(opened.partition().read(State::rows), 100);
+        assert!(opened.partition().read(State::unflushed) < rows);
     }
 }

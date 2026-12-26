@@ -83,11 +83,18 @@ pub(crate) struct Published {
     /// How the partition's writer merges, once one has said, with what its
     /// vectors going up hold in memory if its store spills them.
     merging: Mutex<Option<(Merging, Option<usize>)>>,
+    /// Whether dead rows are being reclaimed (see
+    /// [`crate::Writer::reclaim_dead`]): a merge is then planned, and told
+    /// due, by [`State::merge_reclaiming`].
+    reclaiming: std::sync::atomic::AtomicBool,
     /// What a checkpoint took out of the state still holds, until it is
     /// freed: see [`Self::freeing`].
     freeing: Arc<AtomicUsize>,
     /// Where a test holds frees, if it does: see [`Self::hold_frees`].
     frees_held: Mutex<Option<Arc<FreesHeld>>>,
+    /// Where a test holds the free of what each lot of an open discards.
+    #[cfg(test)]
+    pub(crate) lot_frees_held: Mutex<Option<Arc<FreesHeld>>>,
 }
 
 impl Published {
@@ -189,9 +196,34 @@ impl Published {
         let mut figures = state.figures();
         if let Some((merging, spilled)) = &*self.merging.lock().expect("merging lock") {
             figures.full_unclustered = state.full_unclustered(merging);
-            figures.merge_due = state.merge_within(merging, *spilled).0.is_some();
+            let due = match self.reclaiming() {
+                true => state.merge_reclaiming(&merging.reclaiming(), *spilled),
+                false => state.merge_within(merging, *spilled),
+            };
+            figures.merge_due = due.0.is_some();
         }
         *self.figures.lock().expect("figures lock") = figures;
+    }
+
+    /// Whether dead rows are being reclaimed.
+    pub(crate) fn reclaiming(&self) -> bool {
+        self.reclaiming.load(Ordering::SeqCst)
+    }
+
+    /// Reclaim dead rows, and publish afresh where that changes which merges
+    /// are due.
+    pub(crate) fn start_reclaiming(&self) {
+        if !self.reclaiming.swap(true, Ordering::SeqCst) {
+            self.republish();
+        }
+    }
+
+    /// Stop reclaiming, and publish what `state`, whose lock the caller holds,
+    /// then comes to.
+    pub(crate) fn stop_reclaiming(&self, state: &State) {
+        if self.reclaiming.swap(false, Ordering::SeqCst) {
+            self.publish(state);
+        }
     }
 
     /// Count full segments, and tell a merge due, as `merging` and `spilled`
@@ -237,8 +269,11 @@ impl Published {
         let mut figures = self.figures.lock().expect("figures lock");
         *figures = Figures {
             resident: state.resident(),
+            resident_live: state.resident_live(),
             unflushed: state.unflushed(),
             unflushed_bytes: state.unflushed_bytes(),
+            unflushed_live: state.unflushed_live(),
+            unflushed_vectors: state.unflushed_vectors(),
             ..*figures
         };
         debug_assert_eq!(

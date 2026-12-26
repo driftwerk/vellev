@@ -1,5 +1,5 @@
 foreseen ([(Embedding { provider: Local, model: "lengths", dimensions: 2, query_prefix: None, document_prefix: None, properties: ["title", "tags"] }, "b\nc"), (Embedding { provider: Local, model: "lengths", dimensions: 2, query_prefix: None, document_prefix: None, properties: ["title", "tags"] }, "wolf\na\nd")], 4204)
-foreseen refused ([], 0)
+foreseen refused ([], 620)
 outcome Err(UnknownObject { collection: CollectionName("notes"), id: ObjectId(00000000-0000-0000-0000-000000000009) })
 outcome Ok([Applied, Applied, Applied, Applied, Applied, Value(Int(3)), Value(Int(4)), Value(Int(9)), Applied, Unchanged, Applied, Applied, Applied, Applied, Unchanged, Deleted(1), Unchanged])
 row 1 Some((Object { id: ObjectId(00000000-0000-0000-0000-000000000001), properties: {"tags": TextArray(["a", "d"]), "title": Text("wolf")}, vector: Some([8.0, 3.0]) }, Some([8.0, 3.0])))

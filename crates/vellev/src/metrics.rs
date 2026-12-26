@@ -1093,6 +1093,20 @@ impl Collector for Counted {
                 gauge.metric_type(),
             )?)?;
         }
+        let counter = ConstCounter::new(node.replays_without_lots());
+        counter.encode(encoder.encode_descriptor(
+            "replays_without_lots",
+            "Openings of a tenant that replayed its backlog without building lots, as starts that built them ended early three times within a day: if such an open kills the node, start it with more memory. A node killed soon after may not have been scraped: the warning in its log, which names the tenant, is the reliable sign",
+            None,
+            counter.metric_type(),
+        )?)?;
+        let gauge = gauge_of(node.opens_abandoned_bytes());
+        gauge.encode(encoder.encode_descriptor(
+            "opens_abandoned_bytes",
+            "About how many bytes are held by openings of tenants given up for getting no further, whose work has not ended: while they leave no room, tenants with a backlog are not opened",
+            None,
+            gauge.metric_type(),
+        )?)?;
         if let Some(budget) = node.memory_budget() {
             let gauge = gauge_of(budget);
             gauge.encode(encoder.encode_descriptor(
@@ -1444,6 +1458,31 @@ impl Collector for Counted {
                 "writes_held_for_memory",
                 "Writes refused as the node had no memory for them",
                 flushing.full,
+            ),
+            (
+                "writes_held_at_memory_line",
+                "Those of writes_held_for_memory refused as the whole node's memory was at its line, whatever their own tenant held",
+                flushing.full_at_line,
+            ),
+            (
+                "writes_over_capacity",
+                "Writes refused for good as their tenant's data would not fit its share of the node",
+                flushing.over_capacity,
+            ),
+            (
+                "writes_held_for_own_writes",
+                "Writes refused for now as they would fit their tenant's share of the node but for its writes not yet flushed or still being made",
+                flushing.own_writes,
+            ),
+            (
+                "writes_held_for_dead_rows",
+                "Writes refused for now while rows deleted or replaced take their tenant past its share of the node",
+                flushing.full_of_dead,
+            ),
+            (
+                "writes_never_fitting",
+                "Writes refused for good as their tenant holds dead rows that no merge on this node can give back",
+                flushing.never_fit,
             ),
         ] {
             let counter = ConstCounter::new(count);
