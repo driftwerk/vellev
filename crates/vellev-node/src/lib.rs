@@ -5250,6 +5250,8 @@ impl Inner {
             let _ends = ends;
             // A flush a write asked for, not yet looked at.
             let mut asked = false;
+            // An early flush put off as the hold ran out.
+            let mut put_off = false;
             loop {
                 // While flushes fail, the next is tried as soon as its
                 // backoff lets it, whether or not a write asks for it. Only
@@ -5272,10 +5274,18 @@ impl Inner {
                     return;
                 }
                 if !work.held() {
-                    if work.pressed.load(Ordering::SeqCst) {
+                    // Its place among the early flushes is another's while
+                    // the hold is out: left marked, it would flush beside
+                    // those given places meanwhile once the hold is back.
+                    if work.pressed.swap(false, Ordering::SeqCst) {
+                        put_off = true;
                         unflushed.place_freed();
                     }
                     continue;
+                }
+                // Asked for again, to take a place or wait for one.
+                if std::mem::take(&mut put_off) {
+                    unflushed.ask_flush(&work);
                 }
                 // Asked for before this flush, which therefore answers it.
                 // One asked for while it is under way stays asked for only if

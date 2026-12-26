@@ -987,6 +987,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use tokio::time::Instant;
     use vellev_core::{
         Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
         ObjectId, Property, TenantId,
@@ -1002,18 +1003,28 @@ mod tests {
     /// A node holding one tenant with one row not yet flushed, and no bound
     /// that would ask for its flush.
     async fn one_unflushed_row() -> (Node, Arc<Tenant>) {
+        let node = empty_node();
+        let tenant = unflushed_row(&node, "acme").await;
+        (node, tenant)
+    }
+
+    fn empty_node() -> Node {
         let store = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
         let settings = Settings {
             warm: None,
             ..Settings::new(NodeId::generate("node"))
         };
-        let node = Node::new(
+        Node::new(
             Arc::new(MemoryCoordinator::default()),
             Arc::new(store),
             Arc::new(Embedders::new(EmbedSettings::default())),
             settings,
-        );
-        let id = TenantId::new("acme").unwrap();
+        )
+    }
+
+    /// A tenant of `node`'s with one row not yet flushed.
+    async fn unflushed_row(node: &Node, name: &str) -> Arc<Tenant> {
+        let id = TenantId::new(name).unwrap();
         node.create_tenant(&id).await.unwrap();
         let tenant = node.tenant(&id).await.unwrap();
         let notes = CollectionName::new("notes").unwrap();
@@ -1041,7 +1052,66 @@ mod tests {
             only_if_version: None,
         };
         tenant.write(vec![collection, row]).await.unwrap();
-        (node, tenant)
+        tenant
+    }
+
+    /// Give `tenant` a place among the flushes asked for, its flush task not
+    /// woken: as one whose flush is under way holds it.
+    fn takes_a_place(node: &Node, tenant: &Tenant) {
+        tenant.work.pressed.store(true, Ordering::SeqCst);
+        let mut held = node.0.unflushed.held.lock().unwrap();
+        held.asked.push(Arc::downgrade(&tenant.work));
+    }
+
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !holds() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    fn flushed(tenant: &Tenant) -> bool {
+        tenant.partition().figures().unflushed == 0
+    }
+
+    /// A tenant whose hold runs out gives its place to one waiting, and is no
+    /// longer marked, so that back again it waits for a place like any other.
+    #[tokio::test]
+    async fn a_lapsed_tenant_gives_up_its_place_and_waits_for_another() {
+        let node = empty_node();
+        let lapsed = unflushed_row(&node, "lapsed").await;
+        let busy = unflushed_row(&node, "busy").await;
+        let waits = unflushed_row(&node, "waits").await;
+        let work = lapsed.work.clone();
+        // All of this before any flush task runs: the runtime has one thread.
+        node.0.unflushed.ask_flush(&work);
+        takes_a_place(&node, &busy);
+        node.0.unflushed.ask_flush(&waits.work);
+        // Run out, and not lost.
+        *work.deadline.lock().unwrap() = Instant::now();
+
+        until("its place went to no other", || flushed(&waits)).await;
+        assert!(!work.pressed.load(Ordering::SeqCst));
+        assert!(!flushed(&lapsed));
+
+        // Both places taken as the hold comes back.
+        let also = unflushed_row(&node, "also").await;
+        takes_a_place(&node, &also);
+        *work.deadline.lock().unwrap() = Instant::now() + Duration::from_secs(60);
+        let _ = work.flushes.try_send(());
+        until("it did not wait for a place", || {
+            !node.0.unflushed.held.lock().unwrap().wanting.is_empty()
+        })
+        .await;
+        assert!(!flushed(&lapsed));
+
+        busy.work.pressed.store(false, Ordering::SeqCst);
+        node.0.unflushed.place_freed();
+
+        until("it was never flushed", || flushed(&lapsed)).await;
     }
 
     /// Two writes of one tenant refused at once, each having seen no flush
