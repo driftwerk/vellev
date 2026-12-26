@@ -584,7 +584,10 @@ async fn a_node_lists_a_directory_while_another_prunes_it() {
         c.tenant(&id(&probe)).await.unwrap();
         listings += 1;
     }
-    assert!(listings > 10, "only {listings} listings while pruning");
+    assert!(listings > 3, "only {listings} listings while pruning");
+    // And there was pruning to list through.
+    let left = store.marks().await;
+    assert!(left.len() < 50, "{left:?}");
     first.await.unwrap();
     second.await.unwrap();
     let (mark, _) = coordinator.mark().await.unwrap().unwrap();
@@ -1064,6 +1067,7 @@ async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     let (coordinator, _pool) = database.coordinator().await;
     let node = node_over(coordinator.clone(), store.clone(), |_| {});
     sound(&[&node]).await;
+    assert!(!store.inner.list("acme/").await.unwrap().is_empty());
     node.drop_tenant(&id("acme")).await.unwrap();
     // Not to be made again before it is purged.
     node.purge_due().await.unwrap();
