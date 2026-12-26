@@ -1081,6 +1081,10 @@ struct Hold {
     /// The tenant's writer, once it is open.
     writer: OnceLock<Weak<Writer>>,
     tasks: Mutex<Vec<AbortHandle>>,
+    /// For a test: a node whose lock is looked at as the hold is lost, and
+    /// whether it was held then.
+    #[cfg(test)]
+    watched: OnceLock<(Weak<Inner>, Arc<AtomicBool>)>,
 }
 
 impl Hold {
@@ -1107,6 +1111,15 @@ impl Hold {
     /// as a request's, past where a stop ends it, goes on: nothing here
     /// stopped it. Only the first call does anything.
     fn lose(&self, why: Lost) {
+        #[cfg(test)]
+        if let Some((node, locked)) = self.watched.get() {
+            let node = node.upgrade();
+            let held = match &node {
+                Some(node) => node.open.try_lock().is_err(),
+                None => false,
+            };
+            locked.store(held, Ordering::SeqCst);
+        }
         let mut tasks = self.tasks.lock().expect("tasks lock");
         if self.lost.swap(true, Ordering::SeqCst) {
             return;
@@ -2427,8 +2440,9 @@ pub(crate) struct WriterOpening {
     /// node's lock.
     given_up: AtomicBool,
     /// What the renewal made before an unlisted writer is listed answered:
-    /// the deadline it gave, and whether it was refused.
-    renewal: OnceCell<(Option<Instant>, bool)>,
+    /// the deadline it gave, whether it was refused, and how often the node
+    /// had dropped the tenant when it was asked for.
+    renewal: OnceCell<(Option<Instant>, bool, u64)>,
 }
 
 impl std::ops::Deref for WriterOpening {
@@ -2764,9 +2778,15 @@ struct Open {
     /// is never among `tenants`, and a read or write of it is told a
     /// restore is running (`Node::tenant`) until the restore lets go.
     lost: HashSet<TenantId>,
+    /// How many times this node has dropped each tenant it dropped.
+    drops: HashMap<TenantId, u64>,
 }
 
 impl Open {
+    fn drops_of(&self, tenant: &TenantId) -> u64 {
+        self.drops.get(tenant).copied().unwrap_or(0)
+    }
+
     /// Refuse to open or list a writer of `tenant` now.
     fn may_write(&self, tenant: &TenantId) -> Result<()> {
         if self.stopped {
@@ -3773,6 +3793,8 @@ impl Node {
         // Held to the end, so that the entry is freed after the lock is.
         let _removed = {
             let mut open = self.0.opened();
+            // So that a retry renewed before now does not list its writer.
+            *open.drops.entry(tenant.clone()).or_default() += 1;
             let removed = open.tenants.remove(tenant);
             // A retry on it that opens later is not left unlisted, should
             // the tenant be made again meanwhile.
@@ -4785,25 +4807,29 @@ impl Inner {
         // Asked once for all the callers of this entry, which wait for the
         // one answer rather than each renew the same lease.
         let renewal = opening.renewal.get_or_init(|| async {
+            let drops = self.opened().drops_of(tenant);
             if writer.work.hold.is_lost() {
-                return (None, false);
+                return (None, false, drops);
             }
             let ttl = self.settings.lease;
-            match tokio::time::timeout(ttl / 3, self.coordinator.renew(&lease, ttl)).await {
-                Ok(Ok(renewed)) => (Some(renewed.deadline()), false),
-                // Refused, as the renewal of a listed writer's lease would be.
-                Ok(Err(error)) => (None, !error.is_retryable()),
-                Err(_) => (None, false),
-            }
+            let (renewed, fenced) =
+                match tokio::time::timeout(ttl / 3, self.coordinator.renew(&lease, ttl)).await {
+                    Ok(Ok(renewed)) => (Some(renewed.deadline()), false),
+                    // Refused, as the renewal of a listed writer's lease would be.
+                    Ok(Err(error)) => (None, !error.is_retryable()),
+                    Err(_) => (None, false),
+                };
+            (renewed, fenced, drops)
         });
-        let &(renewed, fenced) = renewal.await;
-        // A drop, or a newer lease taken and given up, between the renewal's
-        // answer and this lock is not seen: the writer is then listed though
-        // it can commit nothing, until its next renewal is refused, which
-        // ends it.
+        let &(renewed, fenced, drops) = renewal.await;
+        // A newer lease taken and given up, or a drop made through another
+        // node, between the renewal's answer and this lock is not seen: the
+        // writer is then listed though it can commit nothing, until its next
+        // renewal is refused, which ends it.
         // Outside the lock's block, so that an entry replaced is freed, if
         // this was the last of it, only once the node's lock is released.
         let replaced;
+        let mut dropped = false;
         let (refused, give_up) = {
             let mut open = self.opened();
             // Before it is listed or returned, so that it is held.
@@ -4820,6 +4846,13 @@ impl Inner {
                 };
             }
             let theirs = open.tenants.get(tenant).and_then(|other| other.get());
+            // One listed with an older lease can commit nothing more, whether
+            // or not this writer comes to be listed in its place.
+            if let Some(older) =
+                theirs.filter(|theirs| theirs.lease().generation < writer.lease().generation)
+            {
+                older.work.hold.lose(Lost::Lease);
+            }
             let theirs = theirs.filter(|theirs| theirs.held()).cloned();
             let refused = match (open.may_write(tenant), theirs) {
                 (Err(refused), _) => refused,
@@ -4829,6 +4862,10 @@ impl Inner {
                     // Superseded: its lease is lost, not given back.
                     writer.work.hold.lose(Lost::Lease);
                     return Ok(theirs);
+                }
+                (Ok(()), _) if open.drops_of(tenant) != drops => {
+                    dropped = true;
+                    NodeError::Lost(tenant.clone())
                 }
                 (Ok(()), _) if renewed.is_none() || writer.work.hold.is_lost() => {
                     NodeError::Lost(tenant.clone())
@@ -4846,9 +4883,10 @@ impl Inner {
                     return Ok(writer);
                 }
             };
-            writer.work.hold.lose(match fenced {
-                true => Lost::Lease,
-                false => Lost::LetGo,
+            writer.work.hold.lose(match (dropped, fenced) {
+                (true, _) => Lost::Dropped,
+                (false, true) => Lost::Lease,
+                (false, false) => Lost::LetGo,
             });
             let ours = !opening.given_up.swap(true, Ordering::Relaxed);
             (refused, ours && !writer.work.hold.lease_was_lost())
@@ -5704,6 +5742,59 @@ mod tests {
         let listed = node.0.opened().tenants.get(&id).cloned();
         let listed = listed.expect("the writer is not listed");
         assert!(Arc::ptr_eq(listed.get().unwrap(), &writer));
+    }
+
+    /// A tenant dropped once a retry's renewal was answered does not have
+    /// the retry's writer listed (DW-1058).
+    #[tokio::test]
+    async fn a_writer_renewed_before_its_tenant_was_dropped_is_not_listed() {
+        let (node, _, id) = a_node_with_acme().await;
+        let writer = node.0.opening(&id, false).await.unwrap();
+        let again = unlisted_with(&writer);
+        let until = Instant::now() + Duration::from_secs(60);
+        again.renewal.set((Some(until), false, 0)).unwrap();
+        assert!(node.drop_tenant(&id).await.unwrap());
+
+        let refused = node.0.list_writer(&id, &again, writer.clone()).await;
+
+        let refused = refused.expect_err("a dropped tenant's writer was listed");
+        assert!(matches!(refused, NodeError::Lost(_)), "{refused:?}");
+        assert!(!node.0.opened().tenants.contains_key(&id), "listed");
+        assert!(!writer.held(), "the hold was kept");
+    }
+
+    /// A retry that took a newer lease than the listed writer's ends that
+    /// writer's hold, though its own renewal fails (DW-1058).
+    #[tokio::test]
+    async fn an_older_listed_writer_is_lost_though_the_retry_is_not_listed() {
+        let (node, _, id) = a_node_with_acme().await;
+        let older = node.tenant(&id).await.unwrap();
+        let newer = node.0.opening(&id, false).await.unwrap();
+        let again = unlisted_with(&newer);
+        again.renewal.set((None, false, 0)).unwrap();
+
+        let refused = node.0.list_writer(&id, &again, newer.clone()).await;
+
+        let refused = refused.expect_err("a writer not renewed was listed");
+        assert!(matches!(refused, NodeError::Lost(_)), "{refused:?}");
+        assert!(!older.held(), "the older hold was kept");
+        assert_eq!(node.leases().lost, 1);
+    }
+
+    /// A drop ends the hold before it lets the node's lock go, so that no
+    /// caller finds the tenant unlisted and its writer still held (DW-1058).
+    #[tokio::test]
+    async fn a_drop_ends_the_hold_under_the_nodes_lock() {
+        let (node, _, id) = a_node_with_acme().await;
+        let writer = node.tenant(&id).await.unwrap();
+        let locked = Arc::new(AtomicBool::new(false));
+        let watched = (Arc::downgrade(&node.0), locked.clone());
+        writer.work.hold.watched.set(watched).unwrap();
+
+        assert!(node.drop_tenant(&id).await.unwrap());
+
+        assert!(!writer.held(), "the hold was kept");
+        assert!(locked.load(Ordering::SeqCst), "lost with the lock let go");
     }
 
     /// A retry that took a writer the node lists does not give its lease up

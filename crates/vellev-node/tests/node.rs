@@ -84,6 +84,11 @@ struct Store {
     holding_a_delete: AtomicBool,
     delete_reached: tokio::sync::Notify,
     deletes_let_go: tokio::sync::Notify,
+    /// Whether the next read that does not fail waits, once it has said so
+    /// in `read_reached`, until `read_let_go` lets it through.
+    holding_a_read: AtomicBool,
+    read_reached: tokio::sync::Notify,
+    read_let_go: tokio::sync::Notify,
 }
 
 impl Store {
@@ -166,6 +171,10 @@ impl Blobs for Store {
                 source: "connection reset".into(),
             });
         }
+        if self.holding_a_read.swap(false, Ordering::SeqCst) {
+            self.read_reached.notify_one();
+            self.read_let_go.notified().await;
+        }
         self.inner.get(key).await
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
@@ -222,6 +231,9 @@ impl Cluster {
                 listings: AtomicUsize::new(0),
                 deletes: AtomicUsize::new(0),
                 holding_a_delete: AtomicBool::new(false),
+                holding_a_read: AtomicBool::new(false),
+                read_reached: Default::default(),
+                read_let_go: Default::default(),
                 delete_reached: tokio::sync::Notify::new(),
                 deletes_let_go: tokio::sync::Notify::new(),
             }),
@@ -13636,6 +13648,23 @@ async fn a_retry_under_way(cluster: &Cluster, node: &Node) -> [Asking; 2] {
     callers
 }
 
+/// Callers of one opening on `node`, whose first try fails and whose second
+/// is held at its first read until `read_let_go` is told: all of them, the
+/// one that failed having given the entry up.
+async fn a_retry_held<const N: usize>(cluster: &Cluster, node: &Node) -> [Asking; N] {
+    node.hold_openings(OpeningHeld::Waiting);
+    let callers = std::array::from_fn(|_| asking(node));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cluster.store.failing_once.store(true, Ordering::SeqCst);
+    cluster.store.holding_a_read.store(true, Ordering::SeqCst);
+    node.hold_openings(OpeningHeld::Not);
+    cluster.store.read_reached.notified().await;
+    while !callers.iter().any(Asking::is_finished) {
+        tokio::task::yield_now().await;
+    }
+    callers
+}
+
 /// The writer the one of `callers` that succeeded was given; the other
 /// failed.
 async fn the_one_opened(callers: [Asking; 2]) -> Arc<Tenant> {
@@ -13686,14 +13715,14 @@ async fn an_open_that_fails_waits_behind_no_retry() {
 
 /// DW-1058. A retry that ends once a newer open has made a writer leaves the
 /// node with one writer, the newer of the two, listed.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_retry_ending_after_a_newer_open_leaves_the_newer_writer_listed() {
     let cluster = Cluster::new();
     written_and_given_up(&cluster).await;
     let node = cluster.node();
-    let callers = a_retry_under_way(&cluster, &node).await;
-    *cluster.store.slow.lock().unwrap() = None;
+    let callers = a_retry_held(&cluster, &node).await;
     let newer = node.tenant(&tenant("acme")).await.unwrap();
+    cluster.store.read_let_go.notify_one();
     let retried = the_one_opened(callers).await;
     assert!(Arc::ptr_eq(&newer, &retried), "the older writer was kept");
     newer.write(vec![note(2, "hare", None)]).await.unwrap();
@@ -13750,19 +13779,19 @@ async fn a_writer_is_refused_once_a_second_opens_on_its_node_and_loses_nothing_c
 
 /// DW-1058. A retry whose lease another has taken and given up meanwhile is
 /// not listed, though nothing else is.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_retry_fenced_while_it_opened_is_not_listed() {
     let cluster = Cluster::new();
     written_and_given_up(&cluster).await;
     let settings = cluster.settings();
     let node = cluster.node_from(settings.clone());
-    let callers = a_retry_under_way(&cluster, &node).await;
-    *cluster.store.slow.lock().unwrap() = None;
+    let callers: [Asking; 2] = a_retry_held(&cluster, &node).await;
     // Under the same node's name, so that it takes the lease over.
     let other = cluster.node_from(settings);
     let newer = other.tenant(&tenant("acme")).await.unwrap();
     newer.write(vec![note(2, "hare", None)]).await.unwrap();
     other.shutdown().await;
+    cluster.store.read_let_go.notify_one();
     for caller in callers {
         assert!(caller.await.unwrap().is_err());
     }
@@ -13776,20 +13805,14 @@ async fn a_retry_fenced_while_it_opened_is_not_listed() {
 
 /// DW-1058. Every caller of a retry that a newer open has overtaken is given
 /// the newer writer, however many shared the entry.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn every_caller_of_an_overtaken_retry_is_given_the_newer_writer() {
     let cluster = Cluster::new();
     written_and_given_up(&cluster).await;
     let node = cluster.node();
-    node.hold_openings(OpeningHeld::Waiting);
-    let callers = [asking(&node), asking(&node), asking(&node)];
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    cluster.store.failing_once.store(true, Ordering::SeqCst);
-    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
-    node.hold_openings(OpeningHeld::Not);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    *cluster.store.slow.lock().unwrap() = None;
+    let callers: [Asking; 3] = a_retry_held(&cluster, &node).await;
     let newer = node.tenant(&tenant("acme")).await.unwrap();
+    cluster.store.read_let_go.notify_one();
     let mut failed = 0;
     for caller in callers {
         match caller.await.unwrap() {
@@ -13801,8 +13824,9 @@ async fn every_caller_of_an_overtaken_retry_is_given_the_newer_writer() {
 }
 
 /// DW-1058. Callers sharing a retried open renew its writer's lease once
-/// between them.
-#[tokio::test(start_paused = true)]
+/// between them. On the real clock, with a lease too long for the renewals
+/// that keep a writer held to come due, so that none of them is counted.
+#[tokio::test]
 async fn callers_of_a_retried_open_renew_its_lease_once_between_them() {
     let cluster = Cluster::new();
     written_and_given_up(&cluster).await;
@@ -13810,15 +13834,9 @@ async fn callers_of_a_retried_open_renew_its_lease_once_between_them() {
         slowly: Duration::from_secs(1),
         ..Unrenewing::new(cluster.coordinator.clone())
     });
-    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
-    node.hold_openings(OpeningHeld::Waiting);
-    let callers = [asking(&node), asking(&node), asking(&node)];
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    cluster.store.failing_once.store(true, Ordering::SeqCst);
-    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
-    node.hold_openings(OpeningHeld::Not);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    *cluster.store.slow.lock().unwrap() = None;
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE * 120);
+    let callers: [Asking; 3] = a_retry_held(&cluster, &node).await;
+    cluster.store.read_let_go.notify_one();
     let mut opened = 0;
     for caller in callers {
         opened += usize::from(caller.await.unwrap().is_ok());
