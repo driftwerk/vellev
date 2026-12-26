@@ -1,10 +1,9 @@
-# DW-1052 scratch. DO NOT MERGE.
-# The restart ladder on 2 GiB, VELLEV_MEMORY_MB 512, nothing waiting. #348 is be9ddd5205a47a109b387d3a002982b3046cb1b6,
-# main is 34b2d945fafe238b2aa820ecdf1c0b0c73eedb0f. A job is red if its node was killed or a figure is missing.
-name: DW-1052 reopening ladder
+# DW-1052 scratch. DO NOT MERGE. NOT TO BE PUSHED UNTIL DESK SAYS.
+# 693 MiB on 2 GiB with indexing held until every segment is decoded; three layouts.
+name: DW-1052 worst layout
 on:
   push:
-    branches: [dw1052-ladder]
+    branches: [dw1052-worst-layout]
 permissions:
   contents: read
   actions: read
@@ -16,8 +15,7 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - {name: product, ref: be9ddd5205a47a109b387d3a002982b3046cb1b6}
-          - {name: main, ref: 34b2d945fafe238b2aa820ecdf1c0b0c73eedb0f}
+          - {name: product, ref: f7590b78cb8b76ff6bf161e38d5692a404931cf2}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -25,9 +23,10 @@ jobs:
       - name: Build
         run: |
           set -euo pipefail
-          cp measure/marks.py "$RUNNER_TEMP/marks.py"
+          cp measure/marks.py measure/hold.py "$RUNNER_TEMP/"
           git checkout -q ${{ matrix.ref }}
           python3 -I "$RUNNER_TEMP/marks.py"
+          python3 -I "$RUNNER_TEMP/hold.py"
           docker build -q -t vellev:${{ matrix.name }} .
           docker save vellev:${{ matrix.name }} | gzip -1 > "$RUNNER_TEMP/${{ matrix.name }}.tar.gz"
       - uses: actions/upload-artifact@v4
@@ -36,15 +35,16 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
           retention-days: 2
 
-  s700:
+
+  three:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 200
-    name: 348 at 700 MiB, 6 starts
+    name: 693 MiB, the ladder's layout, indexing held
     steps:
       - name: This job's size
         run: |
-          printf 'MIB=700\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
+          printf 'MIB=693\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
       - name: Room for the node and its neighbours
         run: |
           free -g; nproc
@@ -79,7 +79,7 @@ jobs:
           TAIL_BODY_MIB: ""
           PUBLISH_FLUSH_ROWS: "100"
           UNSTICK_GB: "4"
-          PUBLISHED_MIB: "0"
+          PUBLISHED_MIB: "693"
           THREE_STATES: "1"
           TAIL_ROWS: "15390"
           TAIL_WRITES: "1"
@@ -94,23 +94,23 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-s700
+          name: stage1-three
           path: measure/*.out*
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-log-s700
+          name: stage1-log-three
           path: measure/*.node.log
 
-  s800:
+  many:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 200
-    name: 348 at 800 MiB, 6 starts
+    name: 693 MiB, many small segments, indexing held
     steps:
       - name: This job's size
         run: |
-          printf 'MIB=800\nFILL_WRITES=22\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
+          printf 'MIB=693\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
       - name: Room for the node and its neighbours
         run: |
           free -g; nproc
@@ -145,7 +145,7 @@ jobs:
           TAIL_BODY_MIB: ""
           PUBLISH_FLUSH_ROWS: "100"
           UNSTICK_GB: "4"
-          PUBLISHED_MIB: "0"
+          PUBLISHED_MIB: "693"
           THREE_STATES: "1"
           TAIL_ROWS: "15390"
           TAIL_WRITES: "1"
@@ -153,6 +153,7 @@ jobs:
           BACKLOG_GB: "8"
           FIRST_STARTS: ${{ env.STARTS }}
           SEED: "1"
+          MERGE_BYTES: "1"
           QUEUED: ""
           CASE: ladder ${{ env.MIB }}
           SENDERS: "1"
@@ -160,23 +161,23 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-s800
+          name: stage1-many
           path: measure/*.out*
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-log-s800
+          name: stage1-log-many
           path: measure/*.node.log
 
-  s900:
+  one:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 200
-    name: 348 at 900 MiB, 6 starts
+    name: 693 MiB, one segment, indexing held
     steps:
       - name: This job's size
         run: |
-          printf 'MIB=900\nFILL_WRITES=25\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
+          printf 'MIB=693\nFILL_WRITES=19\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
       - name: Room for the node and its neighbours
         run: |
           free -g; nproc
@@ -209,9 +210,9 @@ jobs:
           FILL: ${{ env.FILL_WRITES }}
           LADDER_MIB: ${{ env.MIB }}
           TAIL_BODY_MIB: ""
-          PUBLISH_FLUSH_ROWS: "100"
+          PUBLISH_FLUSH_ROWS: "300000"
           UNSTICK_GB: "4"
-          PUBLISHED_MIB: "0"
+          PUBLISHED_MIB: "693"
           THREE_STATES: "1"
           TAIL_ROWS: "15390"
           TAIL_WRITES: "1"
@@ -226,219 +227,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-s900
+          name: stage1-one
           path: measure/*.out*
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stage1-log-s900
+          name: stage1-log-one
           path: measure/*.node.log
 
-  m900:
-    needs: [build, s800]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 200
-    name: main at 900 MiB, 6 starts
-    steps:
-      - name: This job's size
-        run: |
-          printf 'MIB=900\nFILL_WRITES=25\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
-      - name: Room for the node and its neighbours
-        run: |
-          free -g; nproc
-          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( 2 + 4 ))
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: image-*
-          merge-multiple: true
-          path: images
-      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
-      - name: Node's neighbours
-        run: |
-          set -euo pipefail
-          docker network create prove
-          docker volume create models
-          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
-          sleep 10
-          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: One sender
-        timeout-minutes: 170
-        run: |
-          BODY_MIB=16 measure/one.sh vellev:main
-        env:
-          OUTAGE: "300"
-          KIND: made
-          NODE_GB: "2"
-          PRODUCT: vellev:main
-          FILL: ${{ env.FILL_WRITES }}
-          LADDER_MIB: ${{ env.MIB }}
-          TAIL_BODY_MIB: ""
-          PUBLISH_FLUSH_ROWS: "100"
-          UNSTICK_GB: "4"
-          PUBLISHED_MIB: "0"
-          THREE_STATES: "1"
-          TAIL_ROWS: "15390"
-          TAIL_WRITES: "1"
-          EXPECT_MIB: "126"
-          BACKLOG_GB: "8"
-          FIRST_STARTS: ${{ env.STARTS }}
-          SEED: "1"
-          QUEUED: ""
-          CASE: ladder ${{ env.MIB }}
-          SENDERS: "1"
-          LIMIT: "9600"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-m900
-          path: measure/*.out*
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-log-m900
-          path: measure/*.node.log
-
-  s600:
-    needs: [build, s700]
-    if: ${{ !cancelled() && needs.s700.result == 'failure' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 200
-    name: 348 at 600 MiB, only if 700 failed
-    steps:
-      - name: This job's size
-        run: |
-          printf 'MIB=600\nFILL_WRITES=17\nSTARTS=BBBBBB\n' >> "$GITHUB_ENV"
-      - name: Room for the node and its neighbours
-        run: |
-          free -g; nproc
-          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( 2 + 4 ))
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: image-*
-          merge-multiple: true
-          path: images
-      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
-      - name: Node's neighbours
-        run: |
-          set -euo pipefail
-          docker network create prove
-          docker volume create models
-          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
-          sleep 10
-          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: One sender
-        timeout-minutes: 170
-        run: |
-          BODY_MIB=16 measure/one.sh vellev:product
-        env:
-          OUTAGE: "300"
-          KIND: made
-          NODE_GB: "2"
-          PRODUCT: vellev:product
-          FILL: ${{ env.FILL_WRITES }}
-          LADDER_MIB: ${{ env.MIB }}
-          TAIL_BODY_MIB: ""
-          PUBLISH_FLUSH_ROWS: "100"
-          UNSTICK_GB: "4"
-          PUBLISHED_MIB: "0"
-          THREE_STATES: "1"
-          TAIL_ROWS: "15390"
-          TAIL_WRITES: "1"
-          EXPECT_MIB: "126"
-          BACKLOG_GB: "8"
-          FIRST_STARTS: ${{ env.STARTS }}
-          SEED: "1"
-          QUEUED: ""
-          CASE: ladder ${{ env.MIB }}
-          SENDERS: "1"
-          LIMIT: "9600"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-s600
-          path: measure/*.out*
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-log-s600
-          path: measure/*.node.log
-
-  twenty:
-    needs: [build, s700, s800, s900, s600]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 200
-    name: 348, 20 starts at the highest clean size
-    steps:
-      - name: The highest size with no kill
-        run: |
-          for size in "900 25 ${{ needs.s900.result }}" "800 22 ${{ needs.s800.result }}" \
-                      "700 19 ${{ needs.s700.result }}" "600 17 ${{ needs.s600.result }}"; do
-            set -- $size
-            if [ "$3" = success ]; then
-              printf 'MIB=%s\nFILL_WRITES=%s\nSTARTS=BBBBBBBBBBBBBBBBBBBB\n' "$1" "$2" >> "$GITHUB_ENV"
-              exit 0
-            fi
-          done
-          echo 'no size reopened every time: nothing to run 20 starts of'; exit 1
-      - name: Room for the node and its neighbours
-        run: |
-          free -g; nproc
-          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge $(( 2 + 4 ))
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: image-*
-          merge-multiple: true
-          path: images
-      - run: for f in images/*.tar.gz; do docker load -q -i "$f"; done; rm -rf images
-      - name: Node's neighbours
-        run: |
-          set -euo pipefail
-          docker network create prove
-          docker volume create models
-          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
-          sleep 10
-          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
-      - name: One sender
-        timeout-minutes: 170
-        run: |
-          BODY_MIB=16 measure/one.sh vellev:product
-        env:
-          OUTAGE: "300"
-          KIND: made
-          NODE_GB: "2"
-          PRODUCT: vellev:product
-          FILL: ${{ env.FILL_WRITES }}
-          LADDER_MIB: ${{ env.MIB }}
-          TAIL_BODY_MIB: ""
-          PUBLISH_FLUSH_ROWS: "100"
-          UNSTICK_GB: "4"
-          PUBLISHED_MIB: "0"
-          THREE_STATES: "1"
-          TAIL_ROWS: "15390"
-          TAIL_WRITES: "1"
-          EXPECT_MIB: "126"
-          BACKLOG_GB: "8"
-          FIRST_STARTS: ${{ env.STARTS }}
-          SEED: "1"
-          QUEUED: ""
-          CASE: ladder ${{ env.MIB }}
-          SENDERS: "1"
-          LIMIT: "9600"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-twenty
-          path: measure/*.out*
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stage1-log-twenty
-          path: measure/*.node.log
