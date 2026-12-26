@@ -1907,21 +1907,58 @@ async fn a_write_that_fits_once_the_unflushed_are_flushed_is_told_to_try_again()
     assert_eq!(node.flushing().over_capacity, 0);
 }
 
-/// Where the flush it is to wait for fails, it is refused for good instead.
+/// A flush that fails is not for good: the write waiting on it is told to try
+/// again, its retries cause no flush ahead of the backoff, and it is taken
+/// once the store is back.
 #[tokio::test]
-async fn a_write_waiting_on_a_flush_that_fails_is_refused_for_good() {
+async fn a_write_waiting_on_a_flush_that_fails_is_told_to_try_again_and_taken_later() {
     let store = Store::on_disk();
     let node = node_on(store.clone(), |settings| {
         settings.tenant_capacity = Some(200 * 1024);
-        settings.flush_backoff = Duration::from_secs(60);
+        settings.flush_backoff = Duration::from_secs(5);
     });
     let acme = tenant(&node, "acme").await;
     store.fail(&["acme"]);
 
     let (batch, _) = until_refused(&acme).await;
+    until("no flush was tried", || node.flushing().failed > 0).await;
 
-    assert!(!in_the_end(&acme, batch).await, "taken with no flush");
-    assert!(node.flushing().failed > 0, "no flush was tried");
+    let tried = store.vectors_put.load(Ordering::SeqCst);
+    for _ in 0..50 {
+        let again = acme.write(batch.clone()).await;
+        assert!(
+            matches!(again, Err(NodeError::OwnWrites { .. })),
+            "{again:?}"
+        );
+    }
+    assert_eq!(
+        store.vectors_put.load(Ordering::SeqCst),
+        tried,
+        "a refused write flushed ahead of the backoff"
+    );
+
+    store.fail(&[]);
+    assert!(in_the_end(&acme, batch).await, "not taken once flushed");
+    assert_eq!(node.flushing().over_capacity, 0);
+}
+
+/// Where the store keeps no local copies a flush frees no vectors: the same
+/// write is refused for good at once, and none is tried for it.
+#[tokio::test]
+async fn a_write_is_refused_for_good_at_once_where_no_local_copy_is_kept() {
+    let store = Store::new();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+    });
+    let acme = tenant(&node, "acme").await;
+
+    let (_, refused) = until_refused(&acme).await;
+
+    assert!(
+        matches!(refused, NodeError::OverCapacity { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(store.vectors_put.load(Ordering::SeqCst), 0);
 }
 
 /// Retries refused while the flush they wait for is under way join it: they

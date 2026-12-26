@@ -81,8 +81,10 @@ tried again, and does not help a node too small to finish.
 A node now refuses writes it used to take. One write holding more than a
 sixteenth of the node's memory is refused with 413 `too_large`, and one that
 would take a tenant's data past its share of the node with 507
-`over_capacity`, a new code that a client of 0.1 reads as unknown. Send large
-loads in smaller batches.
+`over_capacity`, a new code that a client of 0.1 reads as unknown. A write
+refused with 413 can be sent as smaller batches. That does not help a tenant
+refused with 507, which is over its share: delete rows, or use a node with more
+memory.
 
 A tenant's share is `VELLEV_TENANT_MEMORY_PERCENT` of the cgroup's
 `memory.max`, 25 unless set; 0 turns it off. **A tenant already over its share

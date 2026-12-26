@@ -699,7 +699,10 @@ impl Unflushed {
                     true => figures.unflushed_vectors,
                     false => 0,
                 };
-                if alone - frees <= allowed && !work.failing() {
+                // So too while flushes fail: a passing error of the store's is
+                // not for good, and they are tried on their backoff, however
+                // many writes ask.
+                if alone - frees <= allowed {
                     return Err(Refusal::Unflushed);
                 }
                 return Err(Refusal::Refused(NodeError::OverCapacity {
