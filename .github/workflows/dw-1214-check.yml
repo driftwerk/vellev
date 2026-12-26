@@ -1,0 +1,24 @@
+# DW-1214 scratch. DO NOT MERGE.
+name: DW-1214 check
+on:
+  push:
+    branches: ['dw-1214-check-*']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: Node tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-node --no-fail-fast
+      - name: API and metrics tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev --test api --test metrics --no-fail-fast
