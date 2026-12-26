@@ -243,7 +243,7 @@ impl ObjectStore for Faulty {
         let ends_early = location.as_ref().ends_with(".index")
             && self
                 .indexes_end_early
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok();
