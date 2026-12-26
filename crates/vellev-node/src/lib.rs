@@ -2439,6 +2439,11 @@ pub(crate) struct WriterOpening {
     /// Told by the task that announced the opening as it ends, and closed
     /// should that task end with nothing said, which reads as failed.
     outcome: Mutex<Option<watch::Receiver<Outcome>>>,
+    /// Why the last opening that failed did, for those that waited for it.
+    failed: Mutex<Option<NodeError>>,
+    /// The requests that wait for an opening, and would be told why it
+    /// failed. Counted under the node's lock, while the entry is in its map.
+    followers: AtomicUsize,
 }
 
 impl std::ops::Deref for WriterOpening {
@@ -2471,6 +2476,52 @@ impl WriterOpening {
         let outcome = outcome.as_ref()?;
         let open_still = *outcome.borrow() == Outcome::Opening && outcome.has_changed().is_ok();
         open_still.then(|| outcome.clone())
+    }
+}
+
+impl NodeError {
+    /// What an opening failed with, told to its opener, and kept for those
+    /// that waited for it: a storage failure is shared between them.
+    fn told_twice(self) -> (Self, Self) {
+        let again = match &self {
+            Self::Storage(StorageError::Shared(shared)) => {
+                Self::Storage(StorageError::Shared(shared.clone()))
+            }
+            Self::Storage(_) => {
+                let Self::Storage(failure) = self else {
+                    unreachable!("matched as a storage failure");
+                };
+                let shared = Arc::new(failure);
+                let told = || Self::Storage(StorageError::Shared(shared.clone()));
+                return (told(), told());
+            }
+            other => other.again(),
+        };
+        (self, again)
+    }
+
+    /// The failure of an opening, again. A storage failure is one already
+    /// shared, by [`Self::told_twice`]; any other failure an opening does not
+    /// end with is told as a lost hold would be, to ask again.
+    fn again(&self) -> Self {
+        match self {
+            Self::Storage(StorageError::Shared(shared)) => {
+                Self::Storage(StorageError::Shared(shared.clone()))
+            }
+            Self::UnknownTenant(tenant) => Self::UnknownTenant(tenant.clone()),
+            Self::Elsewhere { tenant, holder } => Self::Elsewhere {
+                tenant: tenant.clone(),
+                holder: holder.clone(),
+            },
+            Self::Stopped => Self::Stopped,
+            Self::DatabaseBehind => Self::DatabaseBehind,
+            Self::DatabaseRenewed => Self::DatabaseRenewed,
+            Self::DatabaseUnchecked(why) => Self::DatabaseUnchecked(why.clone()),
+            Self::Lost(tenant) => Self::Lost(tenant.clone()),
+            Self::OpenStalled(tenant) => Self::OpenStalled(tenant.clone()),
+            Self::OpenRefused(tenant) => Self::OpenRefused(tenant.clone()),
+            other => Self::Storage(StorageError::Background(other.to_string())),
+        }
     }
 }
 
@@ -3997,12 +4048,13 @@ impl Node {
 
     /// The tenant, opened if this is the first call for it or its writer
     /// was lost. Callers arriving together share one opening, which runs
-    /// to its end even if they all stop waiting for it. A tenant the node
-    /// does not serve is refused before anything is kept for it or its
-    /// lease is asked for.
+    /// to its end even if they all stop waiting for it, and fails them all
+    /// if it fails: only a caller arriving after it ends starts another. A
+    /// tenant the node does not serve is refused before anything is kept for
+    /// it or its lease is asked for.
     pub async fn tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
         self.0.served(tenant)?;
-        let (opening, tell) = {
+        let (opening, tell, followed) = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -4024,7 +4076,27 @@ impl Node {
             }
             let opening = open.tenants.entry(tenant.clone()).or_default().clone();
             let tell = opening.announce();
-            (opening, tell)
+            let followed = match tell {
+                Some(_) => None,
+                None => opening.waiting(),
+            };
+            if followed.is_some() {
+                opening.followers.fetch_add(1, Ordering::SeqCst);
+            }
+            (opening, tell, followed)
+        };
+        if let Some(outcome) = followed {
+            return self.followed(tenant, &opening, outcome).await;
+        }
+        let Some(tell) = tell else {
+            // Open already. One that is not, with nothing to wait for, is
+            // one whose opener ended just now.
+            let held = opening.get().cloned();
+            let held = held.ok_or_else(|| NodeError::Lost(tenant.clone()))?;
+            held.touch();
+            self.0.opened().followers.remove(tenant);
+            self.bound();
+            return Ok(held);
         };
         let (node, id, shared) = (self.clone(), tenant.clone(), opening.clone());
         let mut held_by_test = self.0.openings_held.subscribe();
@@ -4035,30 +4107,40 @@ impl Node {
             let dies = held.await.is_ok_and(|held| *held == OpeningHeld::Dies);
             assert!(!dies, "an opening's task ends, as a test asks");
             let opened = shared.get_or_try_init(|| node.0.opening(&id, false)).await;
-            let opened = opened.cloned();
-            match &opened {
+            let opened = match opened.cloned() {
                 Ok(held) => {
                     node.0.opened().followers.remove(&id);
                     held.touch();
                     node.bound();
+                    Ok(held)
                 }
-                Err(_) => {
-                    let mut open = node.0.opened();
-                    let unopened = open
-                        .tenants
-                        .get(&id)
-                        .is_some_and(|held| Arc::ptr_eq(held, &shared) && held.get().is_none());
-                    if unopened {
-                        open.tenants.remove(&id);
-                    }
+                Err(error) => {
+                    let followed = {
+                        let mut open = node.0.opened();
+                        let unopened = open
+                            .tenants
+                            .get(&id)
+                            .is_some_and(|held| Arc::ptr_eq(held, &shared) && held.get().is_none());
+                        if unopened {
+                            open.tenants.remove(&id);
+                        }
+                        // No more can come to wait: the entry is out of the map.
+                        shared.followers.load(Ordering::SeqCst) > 0
+                    };
+                    Err(match followed {
+                        true => {
+                            let (error, kept) = error.told_twice();
+                            *shared.failed.lock().expect("failed lock") = Some(kept);
+                            error
+                        }
+                        false => error,
+                    })
                 }
-            }
-            if let Some(tell) = tell {
-                tell.send_replace(match opened {
-                    Ok(_) => Outcome::Opened,
-                    Err(_) => Outcome::Failed,
-                });
-            }
+            };
+            tell.send_replace(match opened {
+                Ok(_) => Outcome::Opened,
+                Err(_) => Outcome::Failed,
+            });
             opened
         });
         match tokio::time::timeout(self.0.settings.open_answer_within, opened).await {
@@ -4071,6 +4153,37 @@ impl Node {
                 wait: OPENING_ASKED_AGAIN,
             }),
         }
+    }
+
+    /// Wait, as long as an opener would, for the opening of `tenant` that
+    /// another request started, and be told what it came to.
+    async fn followed(
+        &self,
+        tenant: &TenantId,
+        opening: &WriterOpening,
+        mut outcome: watch::Receiver<Outcome>,
+    ) -> Result<Arc<Tenant>> {
+        let ended = outcome.wait_for(|outcome| *outcome != Outcome::Opening);
+        let ended = tokio::time::timeout(self.0.settings.open_answer_within, ended).await;
+        let Ok(ended) = ended else {
+            return Err(NodeError::Opening {
+                tenant: tenant.clone(),
+                wait: OPENING_ASKED_AGAIN,
+            });
+        };
+        // Closed with nothing said: the opener's task ended.
+        if ended.is_err() {
+            return Err(NodeError::Lost(tenant.clone()));
+        }
+        if let Some(held) = opening.get() {
+            held.touch();
+            return Ok(held.clone());
+        }
+        let failed = opening.failed.lock().expect("failed lock");
+        Err(match failed.as_ref() {
+            Some(error) => error.again(),
+            None => NodeError::Lost(tenant.clone()),
+        })
     }
 
     /// How many replays built no lots, as nodes died building those of the
@@ -4918,6 +5031,12 @@ impl Inner {
         });
         if !lost {
             self.flushing(&work, wanted, flushed.clone());
+            // An open that committed lots flushed as any flush does, and
+            // may leave a merge due: a round is to follow it.
+            if work.writer.committed_lots() {
+                work.settling.flushed.fetch_add(1, Ordering::SeqCst);
+                flushed.notify_one();
+            }
             self.maintaining(&work, flushed);
             self.unflushed.opened(&work);
             // Rows replayed by the open ask for no flush of their own.

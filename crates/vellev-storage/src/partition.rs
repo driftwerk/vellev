@@ -409,8 +409,12 @@ pub async fn backlog(
         return Ok(Backlog::None);
     }
     let mut spent = lean.spent.load(Ordering::Relaxed);
-    for key in listed {
-        let Some(size) = partition.size_of(&key).await else {
+    let asked = &partition;
+    let mut sizes = futures::stream::iter(listed)
+        .map(|key| async move { asked.size_of(&key).await })
+        .buffered(SIZES_ASKED_AT_ONCE);
+    while let Some(size) = sizes.next().await {
+        let Some(size) = size else {
             return Ok(Backlog::Large);
         };
         spent = spent.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
@@ -1926,6 +1930,8 @@ pub struct Writer {
     lots_off: Arc<AtomicU64>,
     /// See [`Self::opening_until`].
     stopped: Arc<AtomicBool>,
+    /// See [`Self::committed_lots`].
+    in_lots: AtomicBool,
     /// Held by whatever is deciding or making a commit, one at a time.
     writing: Mutex<()>,
     /// Set for good once an attempt fails or is given up part way.
@@ -2501,6 +2507,12 @@ impl Writer {
         Ok(writer)
     }
 
+    /// Whether this writer's open committed segments it built as it
+    /// replayed, which may leave a merge due.
+    pub fn committed_lots(&self) -> bool {
+        self.in_lots.load(Ordering::SeqCst)
+    }
+
     /// Load an empty partition as `committed`, as [`Self::open_in_lots`] says.
     async fn replay_in_lots(&self, committed: &Committed, lot_bytes: usize) -> Result<()> {
         let blobs = self.partition.blobs.clone();
@@ -2713,6 +2725,7 @@ impl Writer {
         self.flushing_after(&mut building, &Stopping::never(), None, Some(&mut lots))
             .await?;
         tracing::info!(partition = %self.lease.key, "committed what was replayed");
+        self.in_lots.store(true, Ordering::SeqCst);
         Ok(true)
     }
 
@@ -2796,6 +2809,7 @@ impl Writer {
             clock: Arc::new(SystemClock),
             lots_off: Default::default(),
             stopped: Default::default(),
+            in_lots: AtomicBool::new(false),
             writing: Mutex::new(()),
             closed: AtomicBool::new(false),
             building: Arc::new(Mutex::new(())),
