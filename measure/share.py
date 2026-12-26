@@ -375,6 +375,7 @@ def fill_backlog():
     sh("sudo", "truncate", "-s", "1G", FROZEN)
     sh("sudo", "mkfs.ext4", "-q", "-F", FROZEN)
     sh("sudo", "mount", "-o", "loop", FROZEN, segments)
+    sh("sudo", "rmdir", f"{segments}/lost+found")  # mkfs's: the node lists this folder
     sh("sudo", "chown", "-R", "10001:10001", f"{data}/store")
     sampler = begin()
     sh("sudo", "fsfreeze", "-f", segments)
