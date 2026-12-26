@@ -320,7 +320,7 @@ impl From<NodeError> for ApiError {
                 error
             }
             NodeError::Storage(error) => error.into(),
-            NodeError::KeyLookup(error) => error.as_ref().into(),
+            NodeError::KeyLookup(error) | NodeError::LoadFailed(error) => error.as_ref().into(),
             NodeError::KeyLookupPanicked => {
                 Self::new(Code::Internal, "the node failed to serve the request")
             }

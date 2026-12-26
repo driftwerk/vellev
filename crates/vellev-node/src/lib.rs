@@ -750,6 +750,10 @@ pub enum NodeError {
     /// Looking a key up failed; each ask waiting on the lookup is told.
     #[error("looking the key up failed: {0}")]
     KeyLookup(Arc<StorageError>),
+    /// A copy's load failed with these reads waiting on it: each is given
+    /// its error.
+    #[error(transparent)]
+    LoadFailed(Arc<StorageError>),
     /// Looking a key up panicked; each ask waiting on the lookup is told,
     /// and the key is looked up again on the next ask.
     #[error("looking the key up failed in the node")]
