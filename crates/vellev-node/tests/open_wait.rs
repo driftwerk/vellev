@@ -361,3 +361,37 @@ async fn callers_waiting_for_an_opening_are_told_how_it_failed() {
     }
     assert_eq!(node.leases().acquired, 1);
 }
+
+/// A caller waiting for an opening whose opener ended is told to ask again.
+#[tokio::test]
+async fn a_caller_waiting_for_an_opener_that_ended_is_told_to_ask_again() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    node.hold_openings(OpeningHeld::Waiting);
+    let opener = opening(&node, "acme");
+    a_while().await;
+    let waiter = failing(&node, "acme");
+    a_while().await;
+    node.hold_openings(OpeningHeld::Dies);
+    assert!(within("the opener", opener).await.unwrap_err().is_panic());
+    let told = within("the waiter", waiter).await.unwrap();
+    assert!(matches!(told, NodeError::Lost(_)), "{told:?}");
+}
+
+/// A caller waiting for an opening as its node shuts down is told so.
+#[tokio::test]
+async fn a_caller_waiting_for_an_opening_as_its_node_stops_is_told_so() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    node.hold_openings(OpeningHeld::Waiting);
+    let callers = [failing(&node, "acme"), failing(&node, "acme")];
+    a_while().await;
+    within("the shutdown", node.shutdown()).await;
+    node.hold_openings(OpeningHeld::Not);
+    for caller in callers {
+        let told = within("a caller", caller).await.unwrap();
+        assert!(matches!(told, NodeError::Stopped), "{told:?}");
+    }
+}

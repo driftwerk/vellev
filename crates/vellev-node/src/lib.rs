@@ -823,6 +823,12 @@ pub enum NodeError {
     Outdated { cluster: u16, reads: u16 },
     #[error(transparent)]
     Storage(#[from] StorageError),
+    /// An opening that others waited for failed to load, its storage failure
+    /// shared between them all. Not [`StorageError::Shared`], which says that
+    /// a commit failed as a whole: an opening begins no caller's write, so it
+    /// is answered as the failure itself is.
+    #[error("{0}")]
+    OpenFailed(Arc<StorageError>),
     #[error(transparent)]
     Embed(#[from] EmbedError),
     /// A collection was to be made with a model no build of this release
@@ -2480,34 +2486,38 @@ impl WriterOpening {
 }
 
 impl NodeError {
-    /// What an opening failed with, told to its opener, and kept for those
-    /// that waited for it: a storage failure is shared between them.
-    fn told_twice(self) -> (Self, Self) {
-        let again = match &self {
-            Self::Storage(StorageError::Shared(shared)) => {
-                Self::Storage(StorageError::Shared(shared.clone()))
-            }
-            Self::Storage(_) => {
-                let Self::Storage(failure) = self else {
-                    unreachable!("matched as a storage failure");
-                };
-                let shared = Arc::new(failure);
-                let told = || Self::Storage(StorageError::Shared(shared.clone()));
-                return (told(), told());
-            }
-            other => other.again(),
-        };
-        (self, again)
+    /// The storage failure this is, if it is one.
+    fn storage(&self) -> Option<&StorageError> {
+        match self {
+            Self::Storage(error) => Some(error),
+            Self::OpenFailed(error) => Some(error),
+            _ => None,
+        }
     }
 
-    /// The failure of an opening, again. A storage failure is one already
-    /// shared, by [`Self::told_twice`]; any other failure an opening does not
-    /// end with is told as a lost hold would be, to ask again.
-    fn again(&self) -> Self {
+    /// What an opening of `tenant` failed with, as told to its opener, and as
+    /// kept for those that waited for it: a storage failure is shared
+    /// between them.
+    fn told_twice(self, tenant: &TenantId) -> (Self, Self) {
         match self {
-            Self::Storage(StorageError::Shared(shared)) => {
-                Self::Storage(StorageError::Shared(shared.clone()))
+            Self::Storage(failure) => {
+                let shared = Arc::new(failure);
+                (Self::OpenFailed(shared.clone()), Self::OpenFailed(shared))
             }
+            other => {
+                let again = other.again(tenant);
+                (other, again)
+            }
+        }
+    }
+
+    /// The failure of an opening of `tenant`, again. One an opening is not
+    /// known to end with is told as a lost hold is, to ask again: whoever
+    /// waited has had no write begun, and the next to ask opens the tenant
+    /// itself and is told what is wrong.
+    fn again(&self, tenant: &TenantId) -> Self {
+        match self {
+            Self::OpenFailed(shared) => Self::OpenFailed(shared.clone()),
             Self::UnknownTenant(tenant) => Self::UnknownTenant(tenant.clone()),
             Self::Elsewhere { tenant, holder } => Self::Elsewhere {
                 tenant: tenant.clone(),
@@ -2517,10 +2527,9 @@ impl NodeError {
             Self::DatabaseBehind => Self::DatabaseBehind,
             Self::DatabaseRenewed => Self::DatabaseRenewed,
             Self::DatabaseUnchecked(why) => Self::DatabaseUnchecked(why.clone()),
-            Self::Lost(tenant) => Self::Lost(tenant.clone()),
             Self::OpenStalled(tenant) => Self::OpenStalled(tenant.clone()),
             Self::OpenRefused(tenant) => Self::OpenRefused(tenant.clone()),
-            other => Self::Storage(StorageError::Background(other.to_string())),
+            _ => Self::Lost(tenant.clone()),
         }
     }
 }
@@ -3930,12 +3939,14 @@ impl Node {
         for _ in 0..=RESTORE_WAITS {
             let (opened, lost) = match self.tenant(tenant).await {
                 Ok(opened) => (opened, false),
-                Err(NodeError::Storage(error))
+                Err(error)
                     if from_elsewhere
-                        && matches!(
-                            error.root(),
-                            StorageError::Missing { .. } | StorageError::Corrupt { .. }
-                        ) =>
+                        && error.storage().is_some_and(|error| {
+                            matches!(
+                                error.root(),
+                                StorageError::Missing { .. } | StorageError::Corrupt { .. }
+                            )
+                        }) =>
                 {
                     tracing::warn!(%tenant, %error, "the tenant's files are lost: opening it to be put back from another store");
                     (Box::pin(self.lost_tenant(tenant)).await?, true)
@@ -4129,7 +4140,7 @@ impl Node {
                     };
                     Err(match followed {
                         true => {
-                            let (error, kept) = error.told_twice();
+                            let (error, kept) = error.told_twice(&id);
                             *shared.failed.lock().expect("failed lock") = Some(kept);
                             error
                         }
@@ -4181,7 +4192,7 @@ impl Node {
         }
         let failed = opening.failed.lock().expect("failed lock");
         Err(match failed.as_ref() {
-            Some(error) => error.again(),
+            Some(error) => error.again(tenant),
             None => NodeError::Lost(tenant.clone()),
         })
     }

@@ -318,6 +318,7 @@ impl From<NodeError> for ApiError {
                 error
             }
             NodeError::Storage(error) => error.into(),
+            NodeError::OpenFailed(error) => error.as_ref().into(),
             NodeError::KeyLookup(error) => error.as_ref().into(),
             NodeError::KeyLookupPanicked => {
                 Self::new(Code::Internal, "the node failed to serve the request")
@@ -346,6 +347,13 @@ mod tests {
     use vellev_core::{CollectionName, ObjectId, TenantId};
     use vellev_embed::EmbedError;
     use vellev_storage::Refusal;
+
+    use vellev_core::NodeId;
+    use vellev_embed::Embedders;
+    use vellev_node::{Node, OpeningHeld};
+    use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
+    use vellev_storage::coordinator::MemoryCoordinator;
+    use vellev_storage::Mutation;
 
     use super::*;
 
@@ -733,5 +741,89 @@ mod tests {
             missing(StorageError::Closed.into()),
             (StatusCode::SERVICE_UNAVAILABLE, None)
         );
+    }
+
+    /// A store that fails its reads while told to, or says the files read
+    /// are not there.
+    #[derive(Debug)]
+    struct Failing {
+        inner: Arc<dyn Blobs>,
+        with: std::sync::Mutex<Option<fn(String) -> StorageError>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for Failing {
+        async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> vellev_storage::Result<bytes::Bytes> {
+            let with = *self.with.lock().unwrap();
+            match with {
+                Some(failure) => Err(failure(key.to_string())),
+                None => self.inner.get(key).await,
+            }
+        }
+        async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// Callers that share an opening that fails are answered as one that
+    /// opens alone is: no write of theirs was begun, so none is uncertain.
+    #[tokio::test]
+    async fn a_failed_opening_is_answered_the_same_shared_or_alone() {
+        let unreachable: fn(String) -> StorageError = |key| StorageError::Blob {
+            key,
+            source: "the store did not answer".into(),
+        };
+        let missing: fn(String) -> StorageError = |key| StorageError::Missing { key };
+        for (failure, expected) in [(unreachable, Code::Unavailable), (missing, Code::Internal)] {
+            let coordinator = Arc::new(MemoryCoordinator::default());
+            let memory = Arc::new(object_store::memory::InMemory::new());
+            let store = Arc::new(Failing {
+                inner: Arc::new(ObjectBlobs::new(memory)),
+                with: Default::default(),
+            });
+            let node = || {
+                let settings = vellev_node::Settings {
+                    warm: None,
+                    ..vellev_node::Settings::new(NodeId::generate("node"))
+                };
+                Node::new(
+                    coordinator.clone(),
+                    store.clone(),
+                    Arc::new(Embedders::new(Default::default())),
+                    settings,
+                )
+            };
+            let acme = TenantId::new("acme").unwrap();
+            let first = node();
+            first.create_tenant(&acme).await.unwrap();
+            let held = first.tenant(&acme).await.unwrap();
+            let drop = Mutation::DropCollection(CollectionName::new("none").unwrap());
+            let _ = held.write(vec![drop]).await;
+            first.shutdown().await;
+            *store.with.lock().unwrap() = Some(failure);
+
+            let alone = node().tenant(&acme).await.err().expect("it opened");
+            let alone = told(alone);
+            assert_eq!(alone.1, expected);
+
+            let shared = node();
+            shared.hold_openings(OpeningHeld::Waiting);
+            let caller = || {
+                let (node, acme) = (shared.clone(), acme.clone());
+                tokio::spawn(async move { node.tenant(&acme).await.err().expect("it opened") })
+            };
+            let callers = [caller(), caller()];
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            shared.hold_openings(OpeningHeld::Not);
+            for caller in callers {
+                assert_eq!(told(caller.await.unwrap()), alone);
+            }
+        }
     }
 }
