@@ -1992,13 +1992,15 @@ impl Drop for Keeping {
     }
 }
 
-/// A turn being held: since when, how long it may be in all, since when
-/// it has been waiting for a thread to work on, if it is, and how long
-/// such a wait may be before it counts against the turn like any other.
+/// A turn being held: since when, how long it may be in all, how much of
+/// that is for what it does in memory, since when it has been waiting for a
+/// thread to work on, if it is, and how long such a wait may be before it
+/// counts against the turn like any other.
 #[derive(Debug, Clone, Copy)]
 struct Holding {
     since: Instant,
     allowed: Duration,
+    in_memory: Duration,
     queued: Option<Instant>,
     unheld: Duration,
 }
@@ -2328,6 +2330,7 @@ impl Writer {
         *self.held.lock().expect("held lock") = Some(Holding {
             since: taken,
             allowed: in_memory,
+            in_memory,
             queued: None,
             unheld: self.commit_within(),
         });
@@ -2448,7 +2451,7 @@ impl Writer {
                 .collect());
         }
         let weight: Weight = batches.iter().map(Batch::weight).sum();
-        turn.allow(group_within(weight));
+        turn.allow_in_memory(group_within(weight));
         let batches = Arc::new(batches);
         let receipt = |position, outcomes| Receipt {
             incarnation: self.partition.incarnation,
@@ -5534,7 +5537,10 @@ impl Writer {
     /// the restore it makes if it makes one, and the lineage it is
     /// `adopting` if it takes a backup up. The upload is given up as the
     /// store says, and each try to commit after [`Self::commit_within`];
-    /// one given up is as unknown as one whose answer was lost.
+    /// one given up is as unknown as one whose answer was lost. Once the
+    /// commit is made the turn has only what it does in memory left to do,
+    /// and is allowed no longer for the upload and the tries to commit
+    /// ([`Turn::published`]).
     async fn publish(
         &self,
         turn: &Turn<'_>,
@@ -5582,7 +5588,11 @@ impl Writer {
                     tokio::time::sleep(COMMIT_RETRY_DELAY * tries).await;
                     tries += 1;
                 }
-                outcome => return outcome.map_err(Into::into),
+                outcome => {
+                    let committed = outcome?;
+                    turn.published();
+                    return Ok(committed);
+                }
             }
         }
     }
@@ -5663,6 +5673,26 @@ impl Turn<'_> {
     fn allow(&self, more: Duration) {
         if let Some(held) = self.held.lock().expect("held lock").as_mut() {
             held.allowed = held.allowed.saturating_add(more);
+        }
+    }
+
+    /// Allow the turn `more` for what it is to do in memory, which it has
+    /// left to do even once [`Self::published`].
+    fn allow_in_memory(&self, more: Duration) {
+        if let Some(held) = self.held.lock().expect("held lock").as_mut() {
+            held.allowed = held.allowed.saturating_add(more);
+            held.in_memory = held.in_memory.saturating_add(more);
+        }
+    }
+
+    /// The turn's commit has been uploaded and made, and all it has left
+    /// is in memory: allow it from now what that may take, and no more of
+    /// what the steps behind it were allowed and did not use. A hang from
+    /// here on is then noticed that soon. It never allows the turn more.
+    fn published(&self) {
+        if let Some(held) = self.held.lock().expect("held lock").as_mut() {
+            let left = held.since.elapsed().saturating_add(held.in_memory);
+            held.allowed = held.allowed.min(left);
         }
     }
 
@@ -6877,6 +6907,77 @@ mod tests {
             kept.await.unwrap();
             committing.await.unwrap().unwrap();
             assert!(!writer.is_closed() && !writer.stalled());
+        });
+    }
+
+    /// DW-1173: once a commit is uploaded and made, a turn that hangs in
+    /// memory is stuck when what it does there may take is up, not when
+    /// the upload and every try to commit might have been.
+    #[test]
+    fn a_commit_hung_in_memory_once_made_is_stuck_after_its_bound_in_memory() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let gated = Gated::keeping("/log/");
+            let (writer, coordinator) = writer_on(gated.clone()).await;
+            let writer = Arc::new(writer);
+            let committing = tokio::spawn({
+                let writer = writer.clone();
+                async move { writer.commit(vec![create()]).await }
+            });
+            gated.waiting.notified().await;
+
+            // A reader that keeps the state: the commit is made, and
+            // applying it waits for as long as the reader is there.
+            let (let_go, kept) = std::sync::mpsc::channel::<()>();
+            let (reading, read) = std::sync::mpsc::channel::<()>();
+            let reader = std::thread::spawn({
+                let partition = writer.partition.clone();
+                move || {
+                    partition.read(|_| {
+                        reading.send(()).unwrap();
+                        let _ = kept.recv();
+                    })
+                }
+            });
+            read.recv().unwrap();
+            gated.go_on.notify_one();
+            let key = writer.lease.key.clone();
+            while coordinator
+                .committed(&key)
+                .await
+                .unwrap()
+                .is_none_or(|made| made.log_position == LogPosition::default())
+            {
+                tokio::task::yield_now().await;
+            }
+            // Until the apply has its thread: a wait for one is not yet
+            // held against the turn.
+            let queued = || {
+                writer
+                    .held
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|held| held.queued.is_some())
+            };
+            while queued() {
+                tokio::task::yield_now().await;
+            }
+
+            let weight = Batch::from(vec![create()]).weight();
+            let in_memory = in_memory_within(0) + group_within(weight);
+            tokio::time::advance(in_memory).await;
+            assert!(!writer.stalled(), "not past its bound yet");
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(writer.stalled(), "allowed for its upload still");
+
+            let_go.send(()).unwrap();
+            reader.join().unwrap();
+            committing.await.unwrap().unwrap();
+            assert!(!writer.stalled());
         });
     }
 
