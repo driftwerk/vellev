@@ -259,6 +259,29 @@ def flushed():
 
 PUBLISHED = {}
 
+def steady(label, quiet=30, within=900):
+    """Wait until the tenant's held figure reads the same for `quiet` seconds, with no flush or
+    merge due or under way, and say it, in bytes. Read often: unused for a second, the tenant may
+    be let go. Every reading is printed."""
+    began, held, since = time.time(), None, None
+    while time.time() - began < within:
+        status = call("POST", f"/v1/tenants/{names[0]}/collections/docs/list", json.dumps({"limit": 1}).encode(), 60)[0]
+        time.sleep(0.5)
+        seen = gauges()
+        now = seen.get("vellev_tenants_resident_bytes", 0)
+        busy = seen.get("vellev_tenants_unsettled")
+        print(f"READING {label}: {time.time() - began:.1f}s list {status} held {now} unsettled {busy} "
+              f"unflushed {seen.get('vellev_unflushed_bytes')}", flush=True)
+        if status != 200 or not now or busy != 0:
+            held, since = None, None
+        elif now != held:
+            held, since = now, time.time()
+        elif time.time() - since >= quiet:
+            print(f"STEADY {label}: {held} bytes ({held >> 20} MiB)", flush=True)
+            return held
+    print(f"OUTAGE VOID: {label}: the held figure never settled", flush=True)
+    sys.exit(2)
+
 def fill():
     """FILL writes published on 4 GiB, where the node cannot be killed for them;
     then, at its own memory and with no segment able to be stored, writes until
@@ -299,7 +322,8 @@ def fill():
             print(f"FILL publishing: {status} {said[:200]}", flush=True)
         held = flushed()
     assert not target or held >= target - 3, f"holds {held} MiB, not {target}"
-    PUBLISHED["bytes"] = int(gauges().get("vellev_tenants_resident_bytes", 0))
+    PUBLISHED["bytes"] = steady("published")
+    held = PUBLISHED["bytes"] >> 20
     print(f"FILL held after publishing: {held} MiB ({PUBLISHED['bytes']} bytes), none of it unflushed", flush=True)
     print(f"FILL published on 4 GiB: {taken + 1} writes of {count} rows; {state()}", flush=True)
     if os.environ.get("THREE_STATES"):
@@ -932,8 +956,13 @@ def three_states(order):
                     print(f"STATE {state_}: one-row write refused {opened[0]} {opened[1][:300]!r}", flush=True)
                     time.sleep(3)
                     continue
+            before = steady(f"{state_} before its write")
             status, said = call("POST", f"/v1/tenants/{names[0]}/changes", changes(1_000_000, rows, pool), 300)
             now = gauges()
+            print(f"STATE {state_}: the write answered {status} {said[:400] if status != 200 else b''!r}; held just before {before} bytes, just after {now.get('vellev_tenants_resident_bytes', 0)}", flush=True)
+            if state_ == "A" and status != 200:
+                stop.set()
+                sys.exit("STOPPED: the write at the cap was refused; no first starts")
             print(f"STATE {state_}: {rows} rows: {status} {said[:400] if status != 200 else b''!r}; unflushed {now.get('vellev_unflushed_bytes', 0) >> 20}MiB; "
                   f"held {now.get('vellev_tenants_resident_bytes', 0) >> 20}MiB; "
                   f"refusal counters { {k: v for k, v in now.items() if k.startswith('vellev_writes_held')} }", flush=True)

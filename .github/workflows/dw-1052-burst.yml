@@ -44,7 +44,7 @@ jobs:
           # Each job builds its own data set from its seed. To confirm a size:
           # three jobs of one case, seeds 1, 2 and 3, first: "PPPPPPPPPP".
           # main's copies go first. What waits is measured and printed, not named here.
-          - {case: "one large write at the cap", seed: 1, published: "1080", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "ABCCBAABCBCACABBAC"}
+          - {case: "one large write at the cap", seed: 1, published: "0", rows: "15390", tail: "", writes: "1", expect: "126", senders: "1", first: "ABCCBAABCBCACABBAC"}
     steps:
       - name: Room for the node and its neighbours
         run: |
@@ -75,7 +75,7 @@ jobs:
           KIND: made
           NODE_GB: "2"
           PRODUCT: vellev:product
-          FILL: "16"
+          FILL: "30"
           TAIL_BODY_MIB: ${{ matrix.tail }}
           PUBLISH_FLUSH_ROWS: "100"
           UNSTICK_GB: "4"
