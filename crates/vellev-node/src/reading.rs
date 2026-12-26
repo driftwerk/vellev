@@ -1211,13 +1211,20 @@ pub(crate) type Followers = HashMap<TenantId, Following>;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
-    use vellev_core::{NodeId, TenantId};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use vellev_core::{
+        Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
+        Property, TenantId,
+    };
     use vellev_embed::{Embedders, Settings as EmbedSettings};
-    use vellev_storage::blobs::ObjectBlobs;
+    use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
     use vellev_storage::coordinator::MemoryCoordinator;
+    use vellev_storage::{Mutation, StorageError};
 
     use crate::{Node, NodeError, OpeningHeld, Settings};
 
@@ -1293,5 +1300,97 @@ mod tests {
             }
         });
         assert!(left.await.is_ok(), "an empty entry was left");
+    }
+
+    /// A store whose next get fails once told to.
+    #[derive(Debug)]
+    struct FailsOnce {
+        inner: ObjectBlobs,
+        fails: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Blobs for FailsOnce {
+        async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+            if self.fails.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::Blob {
+                    key: key.into(),
+                    source: "connection reset".into(),
+                });
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// DW-1214. A read that asks after a load has failed, while one that
+    /// waited on it has yet to leave, takes over the opening: it loads in its
+    /// turn, and the copy the node keeps is the one it loaded.
+    #[tokio::test]
+    async fn a_read_asking_while_a_waiter_leaves_a_failed_load_opens_the_copy_kept() {
+        let store = Arc::new(FailsOnce {
+            inner: ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+            fails: AtomicBool::new(false),
+        });
+        let coordinator = Arc::new(MemoryCoordinator::default());
+        let node = || {
+            let settings = Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            };
+            Node::new(
+                coordinator.clone(),
+                store.clone(),
+                Arc::new(Embedders::new(EmbedSettings::default())),
+                settings,
+            )
+        };
+        let tenant = TenantId::new("acme").unwrap();
+        let writing = node();
+        writing.create_tenant(&tenant).await.unwrap();
+        let notes = Mutation::CreateCollection(Box::new(Collection {
+            name: CollectionName::new("notes").unwrap(),
+            properties: vec![Property::new("title", DataType::Text).searchable()],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "stand-in".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: Distance::Cosine,
+            bm25: Bm25::default(),
+            access_rule: None,
+            backup: true,
+        }));
+        let held = writing.tenant(&tenant).await.unwrap();
+        held.write(vec![notes]).await.unwrap();
+        writing.shutdown().await;
+
+        let reading = node();
+        // A read counted as asking, which leaves only when told to below.
+        let waiter = {
+            let mut open = reading.0.opened();
+            open.followers.entry(tenant.clone()).or_default().clone()
+        };
+        waiter.asking.fetch_add(1, Ordering::Relaxed);
+        store.fails.store(true, Ordering::SeqCst);
+        let first = reading.copy_of(&tenant).await;
+        assert!(matches!(first, Err(NodeError::LoadFailed(_))), "{first:?}");
+        let again = reading.copy_of(&tenant).await;
+        assert!(again.is_ok(), "the second read did not load: {again:?}");
+        reading.0.asked(&tenant, &waiter);
+        assert_eq!(reading.copies(), 1);
+        let (_, opened) = reading.copy_of(&tenant).await.unwrap();
+        assert!(!opened, "loaded again");
     }
 }
