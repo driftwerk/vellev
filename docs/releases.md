@@ -95,6 +95,7 @@ can still stop a node of 2 GiB restarting. In our measurement one holding
 1,094 MiB, inside its share, with nothing waiting to be saved, had its node
 killed for memory while it was being opened, on 6 of 6 first starts. No rows
 were lost, and a node of 8 GiB opened it.
+Earlier releases have no limit on how much one tenant holds in total.
 
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
