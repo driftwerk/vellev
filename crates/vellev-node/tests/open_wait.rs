@@ -9,13 +9,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
-    ObjectId, Property, TenantId,
+    ObjectId, Partition, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{Freshness, Node, NodeError, OpeningHeld, Settings};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
-use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
-use vellev_storage::Mutation;
+use vellev_storage::coordinator::{Acquired, Coordinator, MemoryCoordinator, PartitionKey};
+use vellev_storage::{Batch, Mutation, StorageError, Writer};
 
 /// A store whose reads of one tenant's files, while held, wait.
 #[derive(Debug)]
@@ -1010,4 +1010,161 @@ async fn a_read_with_a_copy_already_open_does_not_wait() {
     node.hold_openings(OpeningHeld::Not);
     assert!(within("the open", writer).await.unwrap());
     assert_eq!(node.opens().copies, 1);
+}
+
+/// Tenants `names`, each with a collection this build cannot run the model
+/// of, as a node of another build would have made it.
+async fn written_for_another_build(shared: &Shared, names: &[&str]) {
+    let other = NodeId::generate("node");
+    for name in names {
+        shared.node().create_tenant(&tenant(name)).await.unwrap();
+        let key = PartitionKey {
+            tenant: tenant(name),
+            partition: Partition::DEFAULT,
+        };
+        let lease = Duration::from_secs(30);
+        let acquired = shared.coordinator.acquire(&key, &other, lease).await;
+        let Acquired::Lease { lease, committed } = acquired.unwrap() else {
+            panic!("nobody holds {name}");
+        };
+        let store: Arc<dyn Blobs> = shared.store.clone();
+        let writer = Writer::open(store, shared.coordinator.clone(), lease.clone(), &committed)
+            .await
+            .unwrap();
+        let Mutation::CreateCollection(mut unrunnable) = notes() else {
+            unreachable!("a schema makes a collection");
+        };
+        unrunnable.embedding.provider = EmbeddingProvider::Local;
+        unrunnable.embedding.properties = vec!["title".into()];
+        writer
+            .commit(vec![Mutation::CreateCollection(unrunnable)])
+            .await
+            .unwrap();
+        shared.coordinator.release(&lease).await.unwrap();
+    }
+}
+
+/// A write that needs the node to make its vector.
+fn a_note_to_embed() -> Batch {
+    let Mutation::Upsert {
+        collection,
+        id,
+        properties,
+        only_if_version,
+        ..
+    } = a_note()
+    else {
+        unreachable!("a note is an upsert");
+    };
+    Batch {
+        request: None,
+        mutations: vec![Mutation::Upsert {
+            collection,
+            id,
+            properties,
+            vector: None,
+            only_if_version,
+        }],
+    }
+}
+
+/// Have `node` meet a model it cannot run, in writing to `name`.
+async fn met_such_a_model(node: &Node, name: &str) {
+    let held = node.tenant(&tenant(name)).await.unwrap();
+    assert!(held.write(a_note_to_embed()).await.is_err());
+    assert!(node.unusable_models() > 0, "no model was met");
+}
+
+/// DW-1214. On a node that has met a model it cannot run, a write that needs
+/// a vector and comes while its tenant opens goes on to the open, and is not
+/// refused for the copy no one may begin then. The node gives the tenant up
+/// once the write finds it cannot embed.
+#[tokio::test]
+async fn a_second_write_during_an_open_goes_on_to_it_on_a_node_that_cannot_embed() {
+    let shared = Shared::new();
+    written_for_another_build(&shared, &["other", "acme"]).await;
+    let node = shared.node();
+    met_such_a_model(&node, "other").await;
+    shared.store.held.send_replace(Some("acme"));
+    let first = opening(&node, "acme");
+    held_at(&shared, 1).await;
+    let batch = a_note_to_embed();
+    let refused = within(
+        "the look",
+        node.refuse_unembeddable(&tenant("acme"), &batch),
+    )
+    .await;
+    assert!(refused.is_ok(), "{refused:?}");
+    shared.store.held.send_replace(None);
+    assert!(within("the open", first).await.unwrap());
+    let held = node.tenant(&tenant("acme")).await.unwrap();
+    let error = held.write(batch).await.err().expect("it embedded");
+    assert!(
+        matches!(&error, NodeError::Storage(error)
+            if matches!(error.root(), StorageError::Embedding { lasting: Some(_), .. })),
+        "{error:?}"
+    );
+    node.give_up_if_unable(&held, &error).await;
+    assert!(!node.writes_for(&tenant("acme")), "the tenant was kept");
+}
+
+/// DW-1214. Nor is such a write's retry shut out while reads are held off
+/// after a give-up: the hold is there to let it in.
+#[tokio::test]
+async fn a_retry_in_the_hold_off_is_let_in_on_a_node_that_cannot_embed() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    written_for_another_build(&shared, &["other"]).await;
+    let node = shared.node_with(|told| {
+        told.copy_waited_for_from = Some(0);
+        told.copy_let_go_within = Duration::from_millis(300);
+    });
+    met_such_a_model(&node, "other").await;
+    let held = node.reader(&tenant("acme"), Freshness::Eventual).await;
+    let held = held.unwrap();
+    let refused = within("the open", node.tenant(&tenant("acme"))).await.err();
+    assert!(
+        matches!(refused, Some(NodeError::CopyHeld { .. })),
+        "{refused:?}"
+    );
+    drop(held);
+    let batch = a_note_to_embed();
+    let looked = within(
+        "the look",
+        node.refuse_unembeddable(&tenant("acme"), &batch),
+    )
+    .await;
+    assert!(looked.is_ok(), "{looked:?}");
+    assert!(within("the retry", opening(&node, "acme")).await.unwrap());
+}
+
+/// DW-1214. A text search takes a reader, embeds, and takes another: the two
+/// waits for a writer's open together are no longer than one read's.
+#[tokio::test]
+async fn a_read_taking_its_reader_again_waits_no_second_time() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| told.open_answer_within = Duration::from_secs(2));
+    let notes = CollectionName::new("notes").unwrap();
+    let embedded = {
+        let reader = node.reader(&tenant("acme"), Freshness::Eventual).await;
+        reader.unwrap().query_embedding(&notes).unwrap()
+    };
+    // As long as embedding the text could have taken.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    shared.store.only_once_marked(&node);
+    shared.store.held.send_replace(Some("acme"));
+    let writer = opening(&node, "acme");
+    held_at(&shared, 1).await;
+    let began = std::time::Instant::now();
+    let again = node.reader_again(&tenant("acme"), Freshness::Eventual, &embedded);
+    let again = within("the second reader", again).await;
+    assert!(matches!(again, Err(NodeError::Opening { .. })), "{again:?}");
+    assert!(
+        began.elapsed() < Duration::from_secs(1),
+        "waited again: {:?}",
+        began.elapsed()
+    );
+    shared.store.held.send_replace(None);
+    assert!(within("the open", writer).await.unwrap());
 }
