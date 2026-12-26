@@ -3355,12 +3355,7 @@ impl Writer {
         if let Some(index) = meta.index {
             self.still(held)?;
             let _one = indexing.lock().await;
-            let read = match source.get(&index).await {
-                // What was shipped is summed as it is read, so that a
-                // damaged file is said here.
-                Err(error) if !matches!(error, StorageError::Corrupt { .. }) => return Err(error),
-                read => read,
-            };
+            let read = Ok::<_, StorageError>(source.get(&index).await?);
             // The stamp is acted on only once decoding has seen the file
             // to be whole: a damaged one that reads as newer is as
             // unreadable as any other. A segment or its vectors damaged so
