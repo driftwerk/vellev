@@ -1576,3 +1576,61 @@ async fn a_full_tenant_may_go_on_correcting_its_rows() {
         }
     }
 }
+
+/// Dead rows no merge can give back keep a write out for good only where it is
+/// too much with nothing else under way: over only beside another that is still
+/// committing, it is told to try again.
+#[tokio::test]
+async fn dead_rows_refuse_for_good_only_a_write_too_much_by_itself() {
+    let capacity = 200 * 1024;
+    let store = Store::new();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(capacity);
+        settings.unflushed_bytes = Some(64 << 20);
+        settings.merge_build_bytes = Some(1);
+    });
+    let acme = tenant(&node, "acme").await;
+    for from in (0..120).step_by(10) {
+        written(&acme, from..from + 10).await;
+    }
+    acme.flush().await.unwrap();
+    acme.write((0..110).map(gone).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    acme.flush().await.unwrap();
+
+    // Two writes of three quarters of the room the dead leave: each fits the
+    // sixth over by itself, and the two together do not.
+    let room = capacity + capacity / 6 - acme.read(State::resident);
+    let one = reckoned(&acme, &[note(1000)]);
+    let rows = (room * 3 / 4 / one) as u128;
+    assert!(rows >= 10, "{room} bytes of room, {one} a row");
+    let first: Vec<Mutation> = (1000..1000 + rows).map(note).collect();
+    let second: Vec<Mutation> = (2000..2000 + rows).map(note).collect();
+
+    store.holding_log.store(true, Ordering::SeqCst);
+    let held = tokio::spawn({
+        let acme = acme.clone();
+        async move { acme.write(first).await }
+    });
+    until("the first never reached the log", || {
+        store.held_log.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let beside = tokio::time::timeout(Duration::from_secs(5), acme.write(second.clone())).await;
+    assert!(
+        matches!(beside, Ok(Err(NodeError::Full { .. }))),
+        "{beside:?}"
+    );
+    store.holding_log.store(false, Ordering::SeqCst);
+    held.await.unwrap().unwrap();
+    acme.flush().await.unwrap();
+
+    // Those rows are stored now: the second is too much by itself.
+    let alone = acme.write(second).await;
+    assert!(
+        matches!(alone, Err(NodeError::OverCapacity { .. })),
+        "{alone:?}"
+    );
+    assert_eq!(node.flushing().never_fit, 1);
+}
