@@ -3,7 +3,9 @@
 //! thing and give back the same thing: every answer carries the object's
 //! properties, as vellev's always do.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use eyre::{bail, ensure, eyre, Result, WrapErr};
@@ -144,6 +146,29 @@ pub fn is_refused(error: &eyre::Report) -> bool {
     error.downcast_ref::<Refused>().is_some()
 }
 
+/// How long rows may go on being refused with none accepted before the load
+/// is given up. Longer than the minute `write_memories` allows on purpose: a
+/// node whose flushes keep failing waits up to 64 s (at its default backoff)
+/// before the next, and refuses writes meanwhile once its backlog is full.
+pub(crate) const STALLED_AFTER: Duration = Duration::from_secs(300);
+
+/// How long a write turned away as busy (429 or 503) asks to be waited
+/// before it is sent again; `None` if it was not turned away.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let status = response.status();
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        && status != reqwest::StatusCode::SERVICE_UNAVAILABLE
+    {
+        return None;
+    }
+    let seconds = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .unwrap_or(1);
+    Some(Duration::from_secs(seconds.clamp(1, 30)))
+}
+
 async fn answered(response: reqwest::Response, what: &str) -> Result<Value> {
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -173,6 +198,13 @@ pub struct Vellev {
     key: String,
     tenant: String,
     http: reqwest::Client,
+    /// Row batches the node has accepted: what says a load still moves.
+    accepted: AtomicU64,
+    stalled_after: Duration,
+    /// The node's last answer turning rows away and when it came, for an
+    /// error reported by something that gave up on a load before the load
+    /// did.
+    refusal: Mutex<Option<(Instant, String)>>,
 }
 
 impl Vellev {
@@ -183,6 +215,20 @@ impl Vellev {
             key: key.into(),
             tenant: tenant.into(),
             http: client()?,
+            accepted: AtomicU64::new(0),
+            stalled_after: STALLED_AFTER,
+            refusal: Mutex::new(None),
+        })
+    }
+
+    /// The node's last refusal of rows and how long ago it was, as the end
+    /// of an error's message; empty if it has refused none. It may be older
+    /// than what is wrong now, hence the age.
+    pub(crate) fn last_refusal(&self) -> String {
+        let refusal = self.refusal.lock().unwrap_or_else(PoisonError::into_inner);
+        refusal.as_ref().map_or_else(String::new, |(at, refusal)| {
+            let age = at.elapsed().as_secs();
+            format!("; the node's last refusal of rows ({age} s ago): {refusal}")
         })
     }
 
@@ -296,15 +342,7 @@ impl Vellev {
                 .json(&json!({ "changes": changes }))
                 .send()
                 .await?;
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            {
-                let wait = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                    .unwrap_or(1);
-                let wait = Duration::from_secs(wait.clamp(1, 30));
+            if let Some(wait) = retry_after(&response) {
                 waited += wait;
                 ensure!(
                     waited <= Duration::from_secs(60),
@@ -486,7 +524,12 @@ impl Engine for Vellev {
             })
             .collect();
         let path = format!("/v1/tenants/{}/changes", self.tenant);
-        // A write refused while flushes catch up says when to try again.
+        // A write refused while flushes catch up says when to try again. A
+        // slow load is waited out, but not one that has stopped: the time
+        // counted runs from this batch's first refusal since any batch was
+        // last accepted, itself or another in flight beside it.
+        let mut stalled_since = None;
+        let mut accepted = self.accepted.load(Ordering::Relaxed);
         loop {
             let response = self
                 .http
@@ -495,15 +538,24 @@ impl Engine for Vellev {
                 .json(&json!({ "changes": changes }))
                 .send()
                 .await?;
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            {
-                let wait = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                    .unwrap_or(1);
-                tokio::time::sleep(Duration::from_secs(wait.clamp(1, 30))).await;
+            if let Some(wait) = retry_after(&response) {
+                // The node's own words say why it refuses.
+                let status = response.status();
+                let why = response.text().await.unwrap_or_default();
+                let refusal = format!("{status}: {}", cut(&why, 2000));
+                *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((Instant::now(), refusal.clone()));
+                let now = self.accepted.load(Ordering::Relaxed);
+                if now != accepted {
+                    (accepted, stalled_since) = (now, None);
+                }
+                if stalled_since.get_or_insert_with(Instant::now).elapsed() > self.stalled_after {
+                    bail!(
+                        "the node accepted no rows while this batch was turned away for over {:?}; its last answer: {refusal}",
+                        self.stalled_after
+                    );
+                }
+                tokio::time::sleep(wait).await;
                 continue;
             }
             let written = answered(response, &path).await?;
@@ -514,6 +566,7 @@ impl Engine for Vellev {
                 .filter(|outcome| outcome["outcome"] != "applied")
                 .count();
             ensure!(refused == 0, "{refused} rows not applied: {written}");
+            self.accepted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
     }
@@ -1023,5 +1076,136 @@ mod tests {
             Vellev::sample(text, "vellev_threads{pool=\"rayon\"}"),
             Some(3.0)
         );
+    }
+
+    /// A node that answers each row write as `refuses` says of its body:
+    /// `busy`, to be tried again in a second, or all applied.
+    async fn node(
+        busy: axum::http::StatusCode,
+        refuses: impl Fn(&str) -> bool + Clone + Send + Sync + 'static,
+    ) -> Vellev {
+        node_asking(busy, "1", refuses).await
+    }
+
+    /// `node`, asking for `retry_after` seconds before the next try.
+    async fn node_asking(
+        busy: axum::http::StatusCode,
+        retry_after: &'static str,
+        refuses: impl Fn(&str) -> bool + Clone + Send + Sync + 'static,
+    ) -> Vellev {
+        let app = axum::Router::new().fallback(move |body: String| async move {
+            if refuses(&body) {
+                (
+                    busy,
+                    [("retry-after", retry_after)],
+                    r#"{"detail":"short of memory"}"#,
+                )
+            } else {
+                (
+                    axum::http::StatusCode::OK,
+                    [("retry-after", "0")],
+                    r#"{"outcomes":[{"outcome":"applied"}]}"#,
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut vellev = Vellev::new(&url, &url, "key", "tenant").unwrap();
+        vellev.stalled_after = Duration::from_secs(2);
+        vellev
+    }
+
+    fn row(text: &str) -> Row {
+        Row {
+            id: 1,
+            text: text.into(),
+            bucket: 0,
+            owner: 0,
+            deleted: false,
+            vector: vec![0.0],
+        }
+    }
+
+    /// Refuses the first `times` writes of the row "waits".
+    fn refuses_first(times: u64) -> impl Fn(&str) -> bool + Clone + Send + Sync + 'static {
+        let asked = std::sync::Arc::new(AtomicU64::new(0));
+        move |body: &str| body.contains("waits") && asked.fetch_add(1, Ordering::SeqCst) < times
+    }
+
+    #[tokio::test]
+    async fn a_load_the_node_always_refuses_ends_naming_the_cause() {
+        use axum::http::StatusCode;
+        for busy in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let vellev = node(busy, |_| true).await;
+            let rows = [row("waits")];
+            let load = tokio::time::timeout(Duration::from_secs(20), vellev.load(&rows));
+            let error = load.await.expect("the load did not end").unwrap_err();
+            let said = error.to_string();
+            assert!(said.contains(busy.as_str()), "{said}");
+            assert!(said.contains("short of memory"), "{said}");
+            let kept = vellev.last_refusal();
+            assert!(kept.contains("short of memory"), "{kept}");
+            assert!(kept.contains(" s ago)"), "{kept}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_load_refused_for_a_while_and_then_accepted_finishes() {
+        let mut vellev = node(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            refuses_first(2),
+        )
+        .await;
+        // Well past the two waits, so that a slow machine does not reach it.
+        vellev.stalled_after = Duration::from_secs(10);
+        vellev.load(&[row("waits")]).await.unwrap();
+    }
+
+    /// The limit is on the time refused, not on the waits asked for: one
+    /// wait longer than it is sat out, and the write then goes in.
+    #[tokio::test]
+    async fn a_load_asked_to_wait_longer_than_the_limit_is_not_given_up_at_once() {
+        let busy = axum::http::StatusCode::TOO_MANY_REQUESTS;
+        let vellev = node_asking(busy, "3", refuses_first(1)).await;
+        vellev.load(&[row("waits")]).await.unwrap();
+        // The refusal kept is as old as the wait that followed it, at least.
+        let kept = vellev.last_refusal();
+        let age = kept
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(" s ago)"))
+            .and_then(|(age, _)| age.parse::<u64>().ok());
+        assert!(age.is_some_and(|age| age >= 3), "{kept}");
+    }
+
+    /// One batch is refused for longer than the limit while others go in.
+    #[tokio::test]
+    async fn a_load_that_still_moves_is_not_given_up() {
+        let mut vellev = node(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            refuses_first(8),
+        )
+        .await;
+        // Eight waits of a second run past it; one gap between two batches
+        // accepted does not come near it.
+        vellev.stalled_after = Duration::from_secs(5);
+        let (waits, goes) = ([row("waits")], [row("goes")]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let waiting = async {
+            let loaded = vellev.load(&waits).await;
+            done.store(true, Ordering::SeqCst);
+            loaded
+        };
+        let others = async {
+            while !done.load(Ordering::SeqCst) {
+                vellev.load(&goes).await?;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            eyre::Ok(())
+        };
+        tokio::try_join!(waiting, others).unwrap();
     }
 }
