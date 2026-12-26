@@ -584,8 +584,15 @@ async fn a_tenant_kept_for_its_building_lock_is_timed_as_one_spell() {
 /// build and its commit, past where a stop ends it; and the tenant, still
 /// held by the caller.
 async fn merging_held_before_commit() -> (Node, Arc<Tenant>, Arc<MergeGate>) {
+    merging_held_before_commit_on(memory()).await
+}
+
+/// [`merging_held_before_commit`], with the node's files on `blobs`.
+async fn merging_held_before_commit_on(
+    blobs: Arc<dyn Blobs>,
+) -> (Node, Arc<Tenant>, Arc<MergeGate>) {
     const ROWS: u128 = 10;
-    let node = node_on(memory(), |settings| {
+    let node = node_on(blobs, |settings| {
         settings.memory = Some(1);
         settings.flush_rows = ROWS as usize;
         settings.tenant_idle = Duration::from_secs(60 * 60);
@@ -661,31 +668,57 @@ async fn a_tenant_its_merge_holds_is_timed_as_one_held_spell() {
     );
 }
 
-/// As above, with the merge held in its commit, under the building lock,
-/// for 150 s: kept for the lock, which a sweep asks before whether a merge
-/// has planned. That is under what the writer allows the commit's turn
-/// before the node gives the tenant up as stuck ([`Writer::stalled`]):
+/// DW-1173: a commit that hangs in memory once it is uploaded and made has
+/// its node give the tenant up as soon as what it does in memory may take
+/// is up, at the next renewal: not some four minutes on, when its upload
+/// and every try to commit would have been.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_hung_in_memory_once_its_commit_is_made_is_given_up_soon() {
+    let node = node_on(memory(), |settings| settings.flush_rows = 1_000_000);
+    let writer = written(&node, "hung", 2).await;
+    let committed = writer.hold_checkpoints_once_adopted();
+    let flushing = tokio::spawn(async move { writer.flush().await });
+    committed.reached.notified().await;
+    let hung = tokio::time::Instant::now();
+    assert_eq!(node.leases().lost, 0);
+    // Five seconds in memory, and a renewal every third of a lease of 30.
+    until(20, "the node never gave the tenant up", || {
+        node.leases().lost == 1
+    })
+    .await;
+    assert!(
+        hung.elapsed() > Duration::from_secs(5),
+        "{:?}",
+        hung.elapsed()
+    );
+    committed.release.notify_one();
+    flushing.await.unwrap().unwrap();
+}
+
+/// A keep for the building lock: the merge held in its commit's upload,
+/// under that lock, for 150 s, and kept for the lock, which a sweep asks
+/// before whether a merge has planned. That is under what the writer allows
+/// the commit's turn until it is made, before the node gives the tenant up
+/// as stuck ([`Writer::stalled`]):
 /// about 235 s on a 30 s lease, its 5 s in memory, one upload request's
 /// 187 s, 20 s on local disk and three tries to commit of 7.5 s.
 #[tokio::test(start_paused = true)]
 async fn a_tenant_its_merge_commit_holds_under_the_lock_is_timed_as_one_building_spell() {
-    let (node, held, gate) = merging_held_before_commit().await;
-    let writer = held.writer().clone();
-    let committing = writer.hold_checkpoints_once_adopted();
-    writer.stop_holding_merges();
+    let store = HeldPuts::new();
+    let (node, held, gate) = merging_held_before_commit_on(store.clone()).await;
+    held.writer().stop_holding_merges();
     node.timings().drain_events();
     let swept_from = tokio::time::Instant::now();
+    store.arm(true);
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(30), committing.reached.notified())
-        .await
-        .expect("the merge never came into its commit");
+    until(30, "the merge never came into its commit", || {
+        store.held_armed()
+    })
+    .await;
     drop(held);
     unused_long_enough().await;
     let held_for = Duration::from_secs(150);
-    let release = || {
-        writer.stop_holding_checkpoints();
-        committing.release.notify_one();
-    };
+    let release = || store.arm(false);
     let kept = swept_while_merging(&node, held_for, release).await;
     assert!(kept.building >= 5 && kept.held == 0, "{kept:?}");
     let spanned = swept_from.elapsed();
@@ -910,7 +943,15 @@ async fn a_sweep_dropped_mid_flush_gives_its_flush_s_build_up() {
 /// opener replays nothing: the head holds the rows.
 #[tokio::test(start_paused = true)]
 async fn a_let_go_s_flush_cut_once_adopted_is_no_flush_skipped() {
-    let node = over_budget(memory());
+    // As `over_budget`, with no renewal while the flush is held: one would
+    // find the writer stuck, five seconds past its commit, and give the
+    // hold up before the sweep's deadline cut the flush.
+    let node = node_on(memory(), |settings| {
+        settings.memory = Some(1);
+        settings.flush_rows = 1_000_000;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+        settings.lease = Duration::from_secs(10 * 60);
+    });
     let writer = written(&node, "adopted", 2).await;
     unused_long_enough().await;
     // Never released: the checkpoint waits there until the deadline cuts it.
@@ -924,6 +965,7 @@ async fn a_let_go_s_flush_cut_once_adopted_is_no_flush_skipped() {
         .expect("the flush was cut before its checkpoint was adopted");
     drop(gate);
     writer.stop_holding_checkpoints();
+    assert_eq!(node.leases().lost, 0, "the hold was given up first");
     assert_eq!(node.let_go().flushes_skipped, 0, "{:?}", node.let_go());
     assert_eq!(node.let_go().for_budget, 1, "{:?}", node.let_go());
     assert_eq!(

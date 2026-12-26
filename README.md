@@ -1058,7 +1058,11 @@ dead connection passes to another node rather than waiting with it:
   no thread free for a step is given a quarter of its lease to get one,
   each step, before the wait counts against its writer; a writer held for
   longer than everything it waits on may take counts as stuck, and gives
-  the tenant up.
+  the tenant up. Once its commit is recorded, the work left is in memory,
+  and it has only the time that may take: 5 seconds, and more the more
+  rows the tenant holds and the larger the group of writes. A wait for
+  searches or other reads to finish, or for a thread, is still allowed
+  what it was before the commit was recorded.
 - A commit names the position and head it follows, and Postgres records
   it only on those, so of two writers of one tenant only the one that has
   seen everything committed can commit, whatever their leases say.
