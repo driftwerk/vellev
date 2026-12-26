@@ -1235,7 +1235,9 @@ async fn a_tenant_with_nothing_to_flush_does_not_hold_up_one_waiting_behind_it()
     let third = tenant(&node, "third").await;
     until_refused(&third).await;
 
-    store.released.lock().unwrap().push("first");
+    // The third's flush may go through once it is asked for, and only the
+    // first's with it: the second goes on holding its place.
+    store.released.lock().unwrap().extend(["first", "third"]);
 
     until("the third was never flushed", || {
         third.read(State::unflushed) == 0

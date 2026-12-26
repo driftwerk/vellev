@@ -76,11 +76,17 @@ async fn whole(cluster: &Cluster) -> (usize, Vec<(ObjectId, i64)>) {
 /// every update and delete across the lots applied, and one checkpoint that
 /// a reader loads the same rows from.
 async fn opened_in_lots(cluster: &Cluster, rows: usize) {
+    let lot = whole(cluster).await.0 / 6;
+    opened_in_lots_of(cluster, rows, lot).await;
+}
+
+/// As [`opened_in_lots`], in lots of `lot` bytes.
+async fn opened_in_lots_of(cluster: &Cluster, rows: usize, lot: usize) {
     let (held, expected) = whole(cluster).await;
     assert_eq!(expected.len(), rows);
     let before = cluster.committed().await.log_position;
 
-    let writer = open_in_lots(cluster, held / 6).await.unwrap();
+    let writer = open_in_lots(cluster, lot).await.unwrap();
 
     let partition = writer.partition();
     assert!(
@@ -109,7 +115,9 @@ async fn an_open_with_much_to_replay_flushes_in_lots_and_commits_once() {
 }
 
 /// A backlog of 32 live rows behind a checkpoint that replays 40 logs.
-async fn checkpoint_replaying() -> Cluster {
+/// Keep what comes with the cluster for as long as it is used: its listings
+/// are reported there.
+async fn checkpoint_replaying() -> (Cluster, impl Sized) {
     let mut cluster = Cluster::new().await;
     let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
     let writer = Arc::new(cluster.writer().await);
@@ -140,29 +148,27 @@ async fn checkpoint_replaying() -> Cluster {
         writer.commit(vec![delete("notes", n + 10)]).await.unwrap();
     }
     writer.commit(vec![upsert("notes", 11, 211)]).await.unwrap();
-    cluster
+    (cluster, stored)
 }
 
 #[tokio::test]
 async fn the_logs_a_checkpoint_replays_are_flushed_in_lots_too() {
     // Those rows and the one the checkpoint's segment holds.
-    opened_in_lots(&checkpoint_replaying().await, 32).await;
+    let (cluster, _stored) = checkpoint_replaying().await;
+    opened_in_lots(&cluster, 32).await;
 }
 
 /// The checkpoint's manifest is not counted against a lot, so one larger than
 /// a whole lot changes nothing of how the logs it replays are applied.
 #[tokio::test]
 async fn a_replay_in_lots_goes_on_past_a_manifest_larger_than_a_lot() {
-    let cluster = checkpoint_replaying().await;
+    let (cluster, _stored) = checkpoint_replaying().await;
     let head = cluster.committed().await.manifest.unwrap().0;
     let manifest = cluster.blobs.get(&head).await.unwrap().len();
-    let lot = whole(&cluster).await.0 / 6;
-    assert!(
-        manifest > lot,
-        "a manifest of {manifest} against a lot of {lot}"
-    );
+    // Stored compressed, it is small: the lot is made smaller still.
+    let lot = manifest / 2;
 
-    opened_in_lots(&cluster, 32).await;
+    opened_in_lots_of(&cluster, 32, lot).await;
 }
 
 #[tokio::test]
