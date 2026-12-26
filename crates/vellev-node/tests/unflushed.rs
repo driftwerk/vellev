@@ -110,6 +110,7 @@ fn line(measure: &Arc<Measure>) -> HardLine {
         rise: 500,
         every: Duration::from_secs(1),
         settle: Duration::from_secs(1),
+        spares_used_within: Duration::ZERO,
         anon: measure.clone(),
     }
 }
@@ -248,6 +249,7 @@ async fn writes_are_refused_while_the_memory_is_at_their_line() {
             rise: 500,
             every: Duration::from_secs(1),
             settle: Duration::from_secs(1),
+            spares_used_within: Duration::ZERO,
             anon: measure.clone(),
         });
     });
@@ -294,6 +296,7 @@ async fn a_merge_with_no_room_under_the_line_is_not_begun() {
             rise: 500,
             every: Duration::from_secs(3600),
             settle: Duration::from_secs(1),
+            spares_used_within: Duration::ZERO,
             anon: measure.clone(),
         });
     });

@@ -55,7 +55,7 @@ use limits::Asked;
 use limits::Limits;
 
 pub use claim_clock::{BootClock, ClaimClock};
-pub use hard_line::{AnonBytes, HardLine};
+pub use hard_line::{AnonBytes, HardLine, SPARES_USED_WITHIN};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
 pub use mark::{End, Marked, MARKED_EVERY};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
@@ -4729,6 +4729,7 @@ impl Inner {
             }
             Err(error) => return Err(error.into()),
         };
+        self.opening_after_the_line(tenant);
         let hold = Arc::new(Hold {
             stops: self.merges_stopped.clone(),
             leases: self.leases.clone(),

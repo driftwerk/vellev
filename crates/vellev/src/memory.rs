@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use vellev_node::{AnonBytes, HardLine};
+use vellev_node::{AnonBytes, HardLine, SPARES_USED_WITHIN};
 
 /// Where the process's and its cgroup's memory are read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +86,7 @@ impl MemoryFiles {
             rise: share(HARD_LINE_RISE),
             every: HARD_LINE_LOOKS_EVERY,
             settle: HARD_LINE_SETTLES_FOR,
+            spares_used_within: SPARES_USED_WITHIN,
             anon: Arc::new(self),
         })
     }

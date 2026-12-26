@@ -4,15 +4,23 @@
 //! tenant let go if nothing else holds it. It reads what is measured, so it
 //! needs no reckoning of anything.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use vellev_core::TenantId;
 use vellev_storage::{State, StoppedPlanned};
 
 use crate::{Inner, Lost, Node, Open, Tenant};
+
+/// The default [`HardLine::spares_used_within`]. A load of a tenant large
+/// enough to reach the line takes seconds, so one asked for this lately is
+/// likely to be asked for before memory let go of has stopped being needed:
+/// the one second a sweep spares a tenant is shorter than such a load.
+pub const SPARES_USED_WITHIN: Duration = Duration::from_secs(10);
 
 /// How many settles a stopped build still running holds the next stop back.
 const LEAVING_AT_MOST: u32 = 3;
@@ -45,6 +53,11 @@ pub struct HardLine {
     /// How long after a stop before the next, and how long a line not armed
     /// must be met without a break before it acts.
     pub settle: Duration,
+    /// A tenant used less than this ago has its merge stopped and is kept, as
+    /// one a request holds is (DW-1052): let go, it is asked for again at
+    /// once, and loading it back takes more memory than letting go has yet
+    /// given back. [`SPARES_USED_WITHIN`] unless a test says otherwise.
+    pub spares_used_within: Duration,
     pub anon: Arc<dyn AnonBytes>,
 }
 
@@ -110,6 +123,8 @@ pub(crate) struct Watch {
     pub(crate) let_go: AtomicU64,
     /// The leases of the tenants let go at the line, on their way back.
     releasing: Mutex<JoinSet<()>>,
+    /// When each tenant let go at the line and not opened since was let go.
+    gone: Mutex<HashMap<TenantId, Instant>>,
 }
 
 impl Node {
@@ -156,7 +171,7 @@ impl Inner {
         if !state.due(line, anon, leaving, now) {
             return false;
         }
-        let Some(taken) = self.stop_the_last_planned() else {
+        let Some(taken) = self.stop_the_last_planned(line.spares_used_within) else {
             return false;
         };
         state.stopped(anon, now);
@@ -178,8 +193,12 @@ impl Inner {
     /// Stop the merge planned last that a stop still ends, if any, and take
     /// its tenant out of the node if nothing else holds it and its building
     /// lock is free. All under the node's lock, no tenant held meanwhile but
-    /// by the node, so that a tenant held by nothing else is found so.
-    fn stop_the_last_planned(&self) -> Option<Option<(Arc<Tenant>, vellev_storage::BuildingHeld)>> {
+    /// by the node, so that a tenant held by nothing else is found so. One
+    /// used less than `spares` ago is kept as a held one is.
+    fn stop_the_last_planned(
+        &self,
+        spares: Duration,
+    ) -> Option<Option<(Arc<Tenant>, vellev_storage::BuildingHeld)>> {
         let mut open = self.opened();
         let Open {
             tenants, stopped, ..
@@ -202,7 +221,9 @@ impl Inner {
             let Some(tenant) = opening.get() else {
                 continue;
             };
-            let unheld = Arc::strong_count(opening) == 1 && Arc::strong_count(tenant) == 1;
+            let unheld = Arc::strong_count(opening) == 1
+                && Arc::strong_count(tenant) == 1
+                && tenant.idle() >= spares;
             let building = unheld
                 .then(|| tenant.work.writer.building_if_free())
                 .flatten();
@@ -234,6 +255,11 @@ impl Inner {
         drop(building);
         self.hard_line.let_go.fetch_add(1, Ordering::Relaxed);
         tracing::info!(tenant = %tenant.id(), "let go of a tenant at the memory line");
+        self.hard_line
+            .gone
+            .lock()
+            .expect("gone lock")
+            .insert(tenant.id().clone(), Instant::now());
         let lease = tenant.work.writer.lease().clone();
         let counted = !tenant.work.hold.lease_was_lost();
         drop(tenant);
@@ -241,6 +267,24 @@ impl Inner {
         let mut releasing = self.hard_line.releasing.lock().expect("releasing lock");
         while releasing.try_join_next().is_some() {}
         releasing.spawn(async move { inner.release(&lease, counted).await });
+    }
+
+    /// Say that `tenant` is being opened again, if the line let it go, and
+    /// how long ago it did.
+    pub(crate) fn opening_after_the_line(&self, tenant: &TenantId) {
+        let gone = self
+            .hard_line
+            .gone
+            .lock()
+            .expect("gone lock")
+            .remove(tenant);
+        if let Some(at) = gone {
+            tracing::info!(
+                tenant = %tenant,
+                after_ms = at.elapsed().as_millis() as u64,
+                "opening again a tenant let go at the memory line"
+            );
+        }
     }
 
     /// Wait for the leases of tenants let go at the line to be given back,
@@ -277,6 +321,7 @@ mod tests {
             rise: 5,
             every: Duration::from_secs(1),
             settle: SETTLE,
+            spares_used_within: Duration::ZERO,
             anon: Arc::new(Unread),
         }
     }

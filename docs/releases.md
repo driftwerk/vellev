@@ -643,8 +643,10 @@ whole (write beside it and rename), so that none is read half-written.
 - **Merges are stopped at a hard line on measured memory.** A node whose
   cgroup has a `memory.max` watches its anonymous memory, and at
   `VELLEV_MEMORY_HARD_LINE_PERCENT` of it, 85 unless set (0 for no line),
-  stops the merge planned last and lets its tenant go if nothing is using
-  it. Counted in `vellev_hard_line_stops_total`, among
+  stops the merge planned last and lets its tenant go if nothing holds it
+  and it has not been used in the last ten seconds: one in use would be
+  asked for and loaded again at once. A tenant the line let go says so in
+  the log when it is opened again. Counted in `vellev_hard_line_stops_total`, among
   `vellev_merges_stopped_total{reason="let_go"}`, and the tenants in
   `vellev_tenants_let_go_total{reason="hard_line"}`.
 - **`vellev_merges_stopped_total{reason}` is new: merges stopped or cut off

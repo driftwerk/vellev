@@ -172,6 +172,7 @@ pub fn node_on(
             rise: 500,
             every: Duration::from_secs(1),
             settle,
+            spares_used_within: Duration::ZERO,
             anon: measure.clone(),
         }),
         ..Settings::new(NodeId::generate("node"))
