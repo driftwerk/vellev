@@ -1038,11 +1038,20 @@ enum LostAt {
     Building,
 }
 
+/// The keys of every file in `blobs`.
+async fn files(blobs: &dyn Blobs) -> BTreeSet<String> {
+    let listed = blobs.list("").await.unwrap();
+    listed.into_iter().map(|file| file.key).collect()
+}
+
 /// A hold lost under a request's flush, the lease still this node's: nothing
 /// is committed, the request is told, and every row written is there when the
 /// tenant is opened again.
 async fn lost_under_a_requested_flush(at: LostAt) {
-    let node = node(|settings| {
+    let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let node = node_on(blobs.clone(), |settings| {
         // Flushed only as the test asks.
         settings.flush_rows = 1_000;
         settings.tenant_idle = Duration::from_secs(60 * 60);
@@ -1053,6 +1062,7 @@ async fn lost_under_a_requested_flush(at: LostAt) {
     held.write(vec![notes()]).await.unwrap();
     let batch: Vec<Mutation> = (0..NOTES).map(note).collect();
     held.write(batch).await.unwrap();
+    let before = files(&*blobs).await;
     let writer = held.writer().clone();
     let position = writer.partition().read(State::position);
     let building = match at {
@@ -1093,6 +1103,13 @@ async fn lost_under_a_requested_flush(at: LostAt) {
     assert_eq!(now, position, "committed on a lost hold");
     assert_eq!(held.read(|state| state.segments().count()), 0);
     assert!(!writer.is_closed(), "giving way closed the writer");
+    // What it had uploaded is deleted, on a task of its own.
+    within(30, "what the flush uploaded was left", async {
+        while files(&*blobs).await != before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
     let opened = node.tenant(&tenant("lost")).await.unwrap();
     assert!(!Arc::ptr_eq(&opened, &held), "not opened again");
     assert_eq!(opened.read(State::rows), NOTES as usize, "a row was lost");
@@ -1132,14 +1149,7 @@ async fn a_requested_clean_gives_way_to_a_hold_lost() {
     }
     // Merged, and what the merge replaced kept for its grace.
     held.compact(Duration::from_secs(60 * 60)).await.unwrap();
-    let files = || async {
-        let listed = blobs.list("").await.unwrap();
-        listed
-            .into_iter()
-            .map(|file| file.key)
-            .collect::<BTreeSet<_>>()
-    };
-    let before = files().await;
+    let before = files(&*blobs).await;
     let writer = held.writer().clone();
     let building = writer.building_when_free().await;
     let asked = writer.cleans_asked_for_building();
@@ -1157,7 +1167,10 @@ async fn a_requested_clean_gives_way_to_a_hold_lost() {
         .await
         .unwrap();
     assert!(answered.is_err(), "a lost hold was not told: {answered:?}");
-    assert!(before.is_subset(&files().await), "deleted on a lost hold");
+    assert!(
+        before.is_subset(&files(&*blobs).await),
+        "deleted on a lost hold"
+    );
     let opened = node.tenant(&tenant("lost")).await.unwrap();
     let deleted = opened.compact(Duration::ZERO).await.unwrap();
     assert!(deleted > 0, "there was nothing to delete");

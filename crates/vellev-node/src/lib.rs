@@ -1945,7 +1945,9 @@ impl TenantWork {
         self.not_lost()?;
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
         let flushed = self.writer.flush_giving_way(&|| self.hold.is_lost()).await;
-        // One that gave way to the hold lost is no flush that failed.
+        // One that gave way to the hold lost is no flush that failed. A writer
+        // another commit closed answers the same, so that with the hold lost
+        // too by now, that failure is not counted either.
         let gave_way = matches!(flushed, Err(StorageError::Closed)) && self.hold.is_lost();
         if !gave_way {
             self.flush_tried(flushed.is_ok());

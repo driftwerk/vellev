@@ -1658,7 +1658,7 @@ pub struct Writer {
     /// has set one.
     #[cfg(test)]
     discarded_probe: std::sync::Mutex<Option<Arc<state::Probe>>>,
-    /// A probe for what the next merge builds, if a test has set one.
+    /// A probe for what the next merge or flush builds, if a test has set one.
     #[cfg(test)]
     built_probe: std::sync::Mutex<Option<Arc<state::Probe>>>,
     /// What a test has run where a segment is encoded, just before it is.
@@ -2931,10 +2931,11 @@ impl Writer {
     }
 
     /// What [`Self::flush`] does once it holds the building lock, as
-    /// `building`: which, if there is nothing to flush, built nothing. It
-    /// gives up before its commit once `stopping` is stopped, and sets
-    /// `adopted`, if given, as its checkpoint is adopted. It gives way to
-    /// `given_up` as [`Self::flush_giving_way`] says.
+    /// `building`: which built nothing if there is nothing to flush, or if it
+    /// gives way at its first look at `given_up`. It gives up before its
+    /// commit once `stopping` is stopped, and sets `adopted`, if given, as
+    /// its checkpoint is adopted. It gives way to `given_up` as
+    /// [`Self::flush_giving_way`] says.
     async fn flushing_held(
         &self,
         building: &mut Building<'_>,
@@ -3109,6 +3110,13 @@ impl Writer {
         let uploaded = self.uploaded(&mut snapshot, named_at, staged, stopping, held_at);
         let segment = match uploaded.await? {
             Some(prepared) => {
+                #[cfg(test)]
+                let prepared = {
+                    let mut prepared = prepared;
+                    prepared.built.parts.probe =
+                        self.built_probe.lock().expect("probe lock").take();
+                    prepared
+                };
                 let prepared = FreedOff::new(prepared);
                 Some(
                     self.fit(prepared, &snapshot.catalog, Some(stopping))
@@ -5551,8 +5559,11 @@ impl Writer {
             false => Ok(()),
         };
         self.not_lost()?;
-        let _building = self.building(Holder::Clean).await;
-        wanted()?;
+        let mut building = self.building(Holder::Clean).await;
+        if let Err(refused) = wanted() {
+            building.built_nothing();
+            return Err(refused);
+        }
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
         let Unneeded { orphans, below } = unneeded.await.map_err(|_| StorageError::Blob {
             key: Layout(&self.lease.key).prefix(),
@@ -8212,12 +8223,30 @@ mod tests {
         .expect("nothing counted once freed");
     }
 
-    /// Have the segment `writer`'s next merge builds say how it stands.
+    /// Have the segment `writer`'s next merge or flush builds say how it
+    /// stands.
     fn seeing_built(writer: &Writer) -> std::sync::mpsc::Receiver<Seen> {
         let (telling, seen) = telling(&writer.partition, |_| ());
         let probe = Arc::new(state::Probe::new(telling));
         *writer.built_probe.lock().unwrap() = Some(probe);
         seen
+    }
+
+    /// A flush that gives way once it has built frees its segment off the
+    /// async threads, as a merge stopped there does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_flush_that_gives_way_once_built_frees_it_off_the_async_threads() {
+        let writer = writer().await;
+        writer.commit(vec![create(), upsert(0)]).await.unwrap();
+        let seen = seeing_built(&writer);
+        // Wanted as it takes the building lock, and no more under the turn.
+        let asked = AtomicUsize::new(0);
+        let given_up = || asked.fetch_add(1, Ordering::SeqCst) > 0;
+        let flushed = writer.flush_giving_way(&given_up).await;
+        assert!(matches!(flushed, Err(StorageError::Closed)), "{flushed:?}");
+        for free in freed(&seen, 1) {
+            assert_ne!(free.thread, std::thread::current().id(), "{free:?}");
+        }
     }
 
     /// A merge stopped once it has built frees all it built off the async
