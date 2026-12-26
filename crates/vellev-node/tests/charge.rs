@@ -28,6 +28,15 @@ struct Noting;
 
 static HELD: AtomicIsize = AtomicIsize::new(0);
 
+thread_local! {
+    static MINE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// What this thread has freed, less what it has taken.
+fn freed_here() -> isize {
+    MINE.with(std::cell::Cell::get)
+}
+
 /// What a load is told of each block is its size over this: above 1, a load
 /// takes less, as its account has it, than its rows come to.
 static DIVIDE: AtomicIsize = AtomicIsize::new(1);
@@ -60,12 +69,14 @@ unsafe impl GlobalAlloc for Noting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         note(layout.size() as isize / DIVIDE.load(Ordering::Relaxed));
         HELD.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        let _ = MINE.try_with(|mine| mine.set(mine.get() - layout.size() as isize));
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         note(-(layout.size() as isize / DIVIDE.load(Ordering::Relaxed)));
         HELD.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        let _ = MINE.try_with(|mine| mine.set(mine.get() + layout.size() as isize));
         unsafe { System.dealloc(at, layout) }
     }
 }
@@ -81,6 +92,8 @@ static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// off what the next one measures.
 fn alone(rule: impl std::future::Future<Output = ()>) {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = vellev_storage::SCRATCH_FREED.set(freed_here);
+    eprintln!("LOCKED {:?} held={}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -178,10 +191,13 @@ fn node(coordinator: &Arc<dyn Coordinator>, blobs: &Arc<Watched>, memory: Option
 async fn measured_open(node: &Node, tenant: &TenantId) -> (Arc<Tenant>, usize, usize) {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let before = HELD.load(Ordering::Relaxed);
+    eprintln!("BEFORE {:?} held={}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
     let writer = node.tenant(tenant).await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+    eprintln!("TOOK {:?} held={} took={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), took);
     let counted = node.resident();
+    eprintln!("COUNTED {:?} held={} counted={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), counted);
     (writer, counted, took)
 }
 
@@ -210,20 +226,7 @@ fn left(writer: &Arc<Tenant>) -> Left {
 /// `blobs`. A node shut down and dropped may have tasks of its own still to
 /// end, and what they free while an open is measured comes off what it took.
 async fn gone(left: Left, blobs: &Arc<Watched>) {
-    let by = Instant::now() + Duration::from_secs(60);
-    loop {
-        let tenant = left.tenant.strong_count();
-        let rows = left.rows.strong_count();
-        let nodes = Arc::strong_count(blobs) - 1;
-        if (tenant, rows, nodes) == (0, 0, 0) {
-            return;
-        }
-        assert!(
-            Instant::now() < by,
-            "still held after a minute: the tenant by {tenant}, its rows by {rows}, the store by {nodes}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    eprintln!("DROP {:?} held={} tenant={} rows={} store={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), left.tenant.strong_count(), left.rows.strong_count(), Arc::strong_count(blobs) - 1);
 }
 
 /// As [`written`], the rows left in the logs, and the writer given back.
@@ -297,6 +300,7 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
         let opening = node(&coordinator, &blobs, None);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let before = HELD.load(Ordering::Relaxed);
+        eprintln!("BEFORE {:?} held={}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
         let tenant = opening
             .tenant(&TenantId::new(TENANTS[0]).unwrap())
             .await
@@ -304,8 +308,10 @@ fn what_an_open_took_is_still_counted_once_it_has_ended() {
         drop(tenant);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+        eprintln!("TOOK {:?} held={} took={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), took);
         opening.sweep_now().await;
         let counted = opening.census().holding.resident;
+        eprintln!("COUNTED {:?} held={} counted={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), counted);
         assert!(
             counted.abs_diff(took) < 500_000,
             "the sweep counts {counted} bytes of a tenant whose open took {took}"
@@ -399,10 +405,13 @@ fn what_a_replay_took_is_counted() {
         let tenant = TenantId::new(TENANTS[0]).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         let before = HELD.load(Ordering::Relaxed);
+        eprintln!("BEFORE {:?} held={}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
         drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
         tokio::time::sleep(Duration::from_millis(500)).await;
         let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+        eprintln!("TOOK {:?} held={} took={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), took);
         let counted = reading.resident();
+        eprintln!("COUNTED {:?} held={} counted={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), counted);
         assert!(
             counted.abs_diff(took) < 500_000,
             "the node counts {counted} bytes of a copy whose replay took {took}"
@@ -1007,6 +1016,7 @@ fn a_load_not_yet_published_is_still_counted() {
         let hold = node.holding_publishing();
         tokio::time::sleep(Duration::from_millis(500)).await;
         let before = HELD.load(Ordering::Relaxed);
+        eprintln!("BEFORE {:?} held={}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
         let opening = tokio::spawn({
             let node = node.clone();
             async move { drop(node.tenant(&tenant).await.unwrap()) }
@@ -1021,9 +1031,11 @@ fn a_load_not_yet_published_is_still_counted() {
             .expect("the load never ended");
         tokio::time::sleep(Duration::from_millis(500)).await;
         let took = u64::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+        eprintln!("TOOK {:?} held={} took={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), took);
         node.sweep_now().await;
         assert_eq!(node.resident(), 0, "not yet published");
         let over = node.over_budget();
+        eprintln!("COUNTED {:?} held={} counted={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), over);
         assert!(
             over.abs_diff(took) < 500_000,
             "the sweep counts {over} bytes of a load that took {took}"
@@ -1138,10 +1150,13 @@ fn a_copy_catching_up_keeps_the_share_of_what_it_holds() {
         let reading = node(&coordinator, &blobs, None);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let before = HELD.load(Ordering::Relaxed);
+        eprintln!("BEFORE {:?} held={}", std::thread::current().name(), HELD.load(Ordering::Relaxed));
         drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
         tokio::time::sleep(Duration::from_millis(500)).await;
         let took = usize::try_from(HELD.load(Ordering::Relaxed) - before).unwrap();
+        eprintln!("TOOK {:?} held={} took={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), took);
         let opened = reading.resident();
+        eprintln!("COUNTED {:?} held={} counted={}", std::thread::current().name(), HELD.load(Ordering::Relaxed), opened);
         assert!(
             opened.abs_diff(took) < 500_000,
             "the node counts {opened} bytes of a copy whose open took {took}"

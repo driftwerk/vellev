@@ -12,6 +12,18 @@ use crate::merge_builds::MergeBuild;
 /// lets it go may have given up waiting for that very turn, may hold a
 /// lock that other work waits for, or may be past waiting for anything.
 pub(crate) fn off_the_async_threads(free: impl FnOnce() + Send + 'static) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let sent = std::time::Instant::now();
+    let free = move || {
+        let read = || crate::SCRATCH_FREED.get().map_or(0, |count| count());
+        eprintln!("FREE start {id} after {:?}", sent.elapsed());
+        let began = std::time::Instant::now();
+        let before = read();
+        free();
+        let freed = read() - before;
+        eprintln!("FREE end {id} took {:?} freed {freed}", began.elapsed());
+    };
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => drop(runtime.spawn_blocking(crate::account::carried(free))),
         Err(_) => free(),

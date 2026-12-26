@@ -1,0 +1,41 @@
+name: Scratch rules
+on:
+  push:
+    branches: [scratch-vel12-s-frees]
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Full debug info for every test binary and example fills the runner's
+  # disk; line tables are enough for a backtrace.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: charge.rs without the wait, to the first failure or thirty rounds
+        run: |
+          set -o pipefail
+          cargo test --locked -p vellev-node --test charge --no-run
+          for round in $(seq 1 30); do
+            echo "ROUND $round"
+            cargo test --locked -p vellev-node --test charge -- --nocapture 2>&1 | tee round.log || true
+            ran=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' round.log)
+            echo "ROUND $round TESTS PASSED: ${ran:-none}"
+            if [ "$ran" != 19 ]; then
+              echo "FIRST FAILURE IN ROUND $round"
+              exit 1
+            fi
+          done
+          echo "NO FAILURE IN 30 ROUNDS"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: last-round
+          path: round.log

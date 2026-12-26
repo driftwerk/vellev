@@ -19,6 +19,8 @@ pub mod failures;
 #[doc(hidden)]
 pub mod format;
 mod freed;
+/// Scratch: what this thread has freed, as the test's allocator counts it.
+pub static SCRATCH_FREED: std::sync::OnceLock<fn() -> isize> = std::sync::OnceLock::new();
 mod gate;
 mod group;
 mod hybrid;
