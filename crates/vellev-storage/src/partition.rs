@@ -2961,6 +2961,9 @@ impl Writer {
         let mut staged = self.staging();
         let at = Some(HeldAt::Flush);
         let (snapshot, segment) = self.flushing(snapshot, &mut staged, stopping, at).await?;
+        // Not committed, as when giving way below, it is freed off the
+        // async threads, as a merge's is.
+        let segment = FreedOff::new(segment);
         let turn = self.turn().await?;
         if given_up() {
             return Err(StorageError::Closed);
@@ -2982,6 +2985,7 @@ impl Writer {
             position,
         };
         self.checkpoint(filed, turn, Some(taking), |state| {
+            let segment = segment.into_inner();
             let discarded = state.flushed(&key, position, snapshot, segment, Some(kept));
             // Committed, as `adopt` runs only once it is: told before the
             // checkpoint frees what it took out, where a cut may yet fall.
