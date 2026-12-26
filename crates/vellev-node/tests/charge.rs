@@ -76,10 +76,9 @@ static NOTING: Noting = Noting;
 /// One rule at a time: the count is the whole process's.
 static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Run `rule` with no other rule running, on a runtime of its own. The runtime
-/// is torn down before the next rule begins, so that its tasks, and what they
-/// hold, are gone by then: freed while the next rule measures, that would come
-/// off what it measures.
+/// Run `rule` with no other rule running, on a runtime of its own, torn down,
+/// along with whatever its tasks still hold, before the next rule begins: freed
+/// while the next rule measures, that would come off what it measures.
 fn alone(rule: impl std::future::Future<Output = ()>) {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     BEGAN.store(HELD.load(Ordering::Relaxed), Ordering::Relaxed);
