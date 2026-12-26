@@ -856,6 +856,8 @@ mod releasing {
     pub(super) struct Releasing {
         inner: Arc<dyn Coordinator>,
         pub(super) releases: Gate,
+        /// Its look-ups of who holds a tenant.
+        pub(super) looks: Gate,
     }
 
     impl Releasing {
@@ -863,6 +865,7 @@ mod releasing {
             Arc::new(Self {
                 inner: cluster.coordinator(),
                 releases: Gate::default(),
+                looks: Gate::default(),
             })
         }
     }
@@ -909,6 +912,7 @@ mod releasing {
         }
 
         async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>> {
+            self.looks.pass(&key.tenant.to_string()).await;
             self.inner.holder(key).await
         }
         async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
@@ -1429,6 +1433,25 @@ async fn waiting_out(cluster: &Cluster, within: Duration, room: usize) -> Served
         .await
 }
 
+/// The address of a stand-in node that answers every request `503` with
+/// `code` and `message`, and `Retry-After`; and how many it has had.
+async fn refuser(code: &'static str, message: &'static str) -> (String, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = asked.clone();
+    let router = axum::Router::new().fallback(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let body = json!({ "error": { "code": code, "message": message } });
+            let after = [(axum::http::header::RETRY_AFTER, "1")];
+            (Answered::SERVICE_UNAVAILABLE, after, axum::Json(body))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, asked)
+}
+
 /// A stand-in for the node that holds the notes, which answers every write
 /// `503` with `code` and `message`, and `Retry-After`, as a node that stops
 /// does; and a peer that waits as [`waiting_out`] says.
@@ -1447,19 +1470,7 @@ impl Refusing {
         within: Duration,
         room: usize,
     ) -> Self {
-        let asked = Arc::new(AtomicUsize::new(0));
-        let seen = asked.clone();
-        let router = axum::Router::new().fallback(move || {
-            seen.fetch_add(1, Ordering::SeqCst);
-            async move {
-                let body = json!({ "error": { "code": code, "message": message } });
-                let after = [(axum::http::header::RETRY_AFTER, "1")];
-                (Answered::SERVICE_UNAVAILABLE, after, axum::Json(body))
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (url, asked) = refuser(code, message).await;
         let cluster = Cluster::new();
         let holder = cluster.serve_advertising(&url).await;
         holder.with_notes(supplied()).await;
@@ -1511,6 +1522,157 @@ async fn a_write_that_may_have_been_done_is_not_sent_again() {
     let refusing = Refusing::with("uncertain", IS_STOPPING, NEVER, WAITING_ROOM).await;
     refusing.passed_back(&refusing.write().await, "uncertain");
     assert_eq!(refusing.asked(), 1);
+}
+
+/// What a holder does with a write it has taken, in place of answering it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fails {
+    /// Closes the connection.
+    Drops,
+    /// Says nothing.
+    Hangs,
+    /// Begins a stopping node's refusal, and closes the connection before
+    /// the end it gave for it.
+    CutsShort,
+}
+
+/// Assert that a write whose holder `fails` is answered `uncertain`, was
+/// sent once, and waited for nothing.
+async fn is_sent_once(fails: Fails) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let taken = Arc::new(AtomicUsize::new(0));
+    let seen = taken.clone();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            // To the end of the object, the last of the request.
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                if socket.read_buf(&mut request).await.unwrap() == 0 {
+                    break;
+                }
+            }
+            if request.starts_with(b"PUT ") {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            match fails {
+                Fails::Drops => {}
+                Fails::Hangs => open.push(socket),
+                Fails::CutsShort => {
+                    let body =
+                        json!({ "error": { "code": "unavailable", "message": IS_STOPPING } });
+                    let answer = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{body}"
+                    );
+                    socket.write_all(answer.as_bytes()).await.unwrap();
+                }
+            }
+        }
+    });
+    let cluster = Cluster::new();
+    let holder = cluster.serve_advertising(&url).await;
+    holder.with_notes(supplied()).await;
+    let peer = waiting_out(&cluster, NEVER, WAITING_ROOM).await;
+
+    let path = object(1);
+    let write = answered(&peer.http, Method::PUT, &peer.url, &path, Some(stored()));
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(60), write)
+        .await
+        .expect("the write is answered");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "uncertain", "{fails:?}");
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "{fails:?}: sent once");
+    for outcome in ["let_go", "timed_out", "no_room", "stopping"] {
+        assert_eq!(waits(&peer, outcome), Some(0.0), "{fails:?}: {outcome}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_whose_holder_drops_the_connection_is_not_sent_again() {
+    is_sent_once(Fails::Drops).await;
+}
+
+/// Takes as long as a node waits for the one it sent a write on to.
+#[tokio::test]
+async fn a_write_whose_holder_does_not_answer_in_time_is_not_sent_again() {
+    is_sent_once(Fails::Hangs).await;
+}
+
+#[tokio::test]
+async fn a_write_whose_refusal_is_cut_short_is_not_sent_again() {
+    is_sent_once(Fails::CutsShort).await;
+}
+
+#[tokio::test]
+async fn a_holder_that_cannot_be_connected_to_is_not_taken_for_one_that_stops() {
+    let cluster = Cluster::new();
+    let holder = cluster.serve_advertising("http://127.0.0.1:1").await;
+    holder.with_notes(supplied()).await;
+    let peer = waiting_out(&cluster, NEVER, WAITING_ROOM).await;
+    let path = object(1);
+    let write = answered(&peer.http, Method::PUT, &peer.url, &path, Some(stored()));
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(30), write)
+        .await
+        .expect("the write is answered");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "unavailable");
+    for outcome in ["let_go", "timed_out", "no_room", "stopping"] {
+        assert_eq!(waits(&peer, outcome), Some(0.0), "{outcome}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_a_stopping_holder_refused_is_sent_to_the_next_and_applied_once() {
+    let cluster = Cluster::new();
+    let (url, asked) = refuser("unavailable", IS_STOPPING).await;
+    let first = cluster.serve_advertising(&url).await;
+    first.with_notes(supplied()).await;
+    first.ok(Method::PUT, &object(1), Some(stored())).await;
+    let next = cluster.serve().await;
+    // The peer's look-ups are held, so that `next` has the tenant before
+    // the peer finds that `first` has let it go.
+    let coordinator = releasing::Releasing::to(&cluster);
+    let peer = cluster
+        .coordinated_through(coordinator.clone())
+        .serve_made(
+            |settings| settings,
+            |app| app.waiting_out_stops(NEVER, WAITING_ROOM),
+        )
+        .await;
+
+    const CHANGES: &str = "/v1/tenants/acme/changes";
+    let add_one = json!({ "changes": increment() });
+    let write = answered(&peer.http, Method::POST, &peer.url, CHANGES, Some(add_one));
+    let hand_over = async {
+        while asked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        coordinator.looks.arm("acme");
+        coordinator.looks.held().await;
+        first.stop().await;
+        next.ok(Method::PUT, &object(2), Some(stored())).await;
+        coordinator.looks.release();
+    };
+    let both = async { tokio::join!(write, hand_over) };
+    let ((status, _, body), ()) = tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .expect("the write is answered");
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the first had it once");
+    let labels = [
+        ("route", "/v1/tenants/{tenant}/changes"),
+        ("method", "POST"),
+        ("status", "2xx"),
+    ];
+    let measured = next.app.metrics().encoded();
+    let had = sample(&measured, "vellev_request_seconds_count", &labels);
+    assert_eq!(had, Some(1.0), "and the next once");
+    let (_, found) = next.get(&object(1)).await;
+    assert_eq!(found["properties"]["n"], 2, "added to 1 once");
+    assert_eq!(waits(&peer, "let_go"), Some(1.0));
 }
 
 #[tokio::test]

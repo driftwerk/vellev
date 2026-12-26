@@ -1024,6 +1024,9 @@ async fn forwarded(
     let body = buffered(&app, body).await?;
     let (mut holder, mut within) = (holder, timeout);
     loop {
+        // Sent again only when the holder answered, in full, that it had
+        // refused it: every other end may follow a write that was made, and
+        // is an error here.
         let (asked, sent) = (parts.clone(), body.clone());
         let answer = send_on(&app, &tenant, &holder, asked, sent, within).await?;
         let waits = timeout == FORWARD_TIMEOUT && answer.refused_by_stopping();
