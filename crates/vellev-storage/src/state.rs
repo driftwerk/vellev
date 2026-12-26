@@ -2426,6 +2426,8 @@ pub(crate) fn curves(indexes: &Indexes) -> Vec<SegmentCurve> {
 /// the partition with it (see [`crate::Partition::figures`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Figures {
+    /// As [`State::position`].
+    pub position: LogPosition,
     /// As [`State::resident`].
     pub resident: usize,
     /// As [`State::unflushed`].
@@ -2488,6 +2490,7 @@ impl State {
     /// What the state comes to: a walk over its segments, not its rows.
     pub fn figures(&self) -> Figures {
         let mut figures = Figures {
+            position: self.position(),
             resident: self.resident(),
             unflushed: self.unflushed(),
             unflushed_bytes: self.unflushed_bytes(),

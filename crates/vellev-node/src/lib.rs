@@ -4206,7 +4206,13 @@ impl Node {
         {
             return Ok(());
         }
-        let reader = self.current_copy(tenant).await?;
+        // No copy is to be had while a writer's open is under way here, or
+        // reads are held off after one gave up. The write goes on to it: if
+        // it then cannot embed, `give_up_if_unable` gives the tenant up.
+        let reader = match self.current_copy(tenant).await {
+            Err(NodeError::Opening { .. }) => return Ok(()),
+            reader => reader?,
+        };
         // A request answered already is answered as it was.
         let answered = batch
             .request
