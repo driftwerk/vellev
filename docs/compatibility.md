@@ -589,8 +589,10 @@ Protocol 4 (DW-1139): a node reads the breaks of a shipped timeline (see
   nothing is shipped for any tenant until then.
 - **If a restore is needed urgently during a deploy,** stop every node of
   protocol 3, wait that long after they were last heard from, and ask a node
-  of this release. Do not ask a node of protocol 3: it does not refuse, and
-  does not read breaks.
+  of this release. Do not ask a node of protocol 3: where it holds the
+  tenant it does not refuse, and it does not read breaks. (Where it does not
+  hold the tenant it sends the request on, and a holder of this release
+  refuses it.)
 - **Rolling back to protocol 3 once a break has been recorded:** the old
   nodes restore and ship as before, but they do not read the break. A restore from what was shipped of that tenant can
   then give back history the database lost, as if it were the tenant's: ask

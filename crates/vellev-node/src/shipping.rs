@@ -3,7 +3,7 @@
 //! seconds, and says how far behind it is.
 //!
 //! Off unless [`crate::Settings::shipping`] is set, and then only where
-//! every node registered speaks protocol 2 or later, whose releases keep
+//! every node registered speaks protocol 4 or later, whose releases keep
 //! what is yet to be shipped from being forgotten or cleaned. Shipping never
 //! delays or fails a write: it reads what has been committed, from the rows
 //! of the commits and the primary store, and a failure of the backup store
@@ -124,7 +124,8 @@ pub struct ShippingStatus {
 /// A run of shipping started again: see [`Node::restart_shipping`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Restarted {
-    /// The last position the database's history and what was shipped share.
+    /// The last position the database's history and what was shipped share;
+    /// 0 where they share none.
     pub shared: LogPosition,
     /// The position the run is based at now: what lies between the two is
     /// restored from nothing shipped.
@@ -355,10 +356,12 @@ impl Inner {
         // A step already finished is answered as it was.
         if let Some(done) = &recorded {
             let mut finished = made.iter().filter(|found| found.before == done.position);
-            if let Some(found) = finished
-                .next()
-                .filter(|_| current.position >= done.position)
-            {
+            // Based there, or past it with nothing wrong since: a run past
+            // it and stalled is for a new step.
+            if let Some(found) = finished.next().filter(|_| {
+                current.position == done.position
+                    || (current.position > done.position && shipping.stalled.is_none())
+            }) {
                 return Ok(Restarted {
                     shared: found.after,
                     base: found.before,
@@ -372,7 +375,8 @@ impl Inner {
         // from where the histories parted: that may no longer be told, rows
         // forgotten since.
         if let Some(done) = &recorded {
-            if let Some(step) = made.iter().find(|found| found.before == done.position) {
+            let step = made.iter().find(|found| found.before == done.position);
+            if let Some(step) = step.filter(|step| step.before > current.position) {
                 // Not based there, its checkpoint gone: a step made afresh.
                 if self
                     .based_past(&shipper, incarnation, &store, &timeline, *step)
@@ -392,10 +396,14 @@ impl Inner {
             .parting(incarnation, committed.log_position, shipping.shipped, &why)
             .await?
             .map_err(refused)?;
-        // A commit this request made before, its break not put.
-        if let Some(done) =
-            recorded.filter(|done| made.iter().all(|found| found.before != done.position))
-        {
+        // A commit this request made before, its break not put. Used only
+        // while it is still past every link and the run's base: the database
+        // may since have been restored, and the run started again, past it.
+        if let Some(done) = recorded.filter(|done| {
+            done.position > parting.newest
+                && done.position > current.position
+                && made.iter().all(|found| found.before != done.position)
+        }) {
             let step = Break {
                 after: parting.shared,
                 before: done.position,

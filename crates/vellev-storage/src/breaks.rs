@@ -66,6 +66,8 @@ impl Break {
         let earlier = match earlier {
             Some(from) if from == run.after => format!("position {}", from.0),
             Some(from) => format!("positions {} to {}", from.0, run.after.0),
+            // After 0: no position is shared.
+            None if run.after.0 == 0 => "nothing earlier".into(),
             None => format!("position {} and earlier", run.after.0),
         };
         let later = breaks.iter().map(|found| found.after);
@@ -121,9 +123,13 @@ pub async fn read(store: &Arc<dyn Blobs>, timeline: &Timeline) -> Result<Vec<Bre
 }
 
 /// Put `made`, once. The same break already there is left as it is; another
-/// under its name is an error.
+/// under its name is an error, as is one whose `after` is not below its
+/// `before`: [`read`] would refuse the whole timeline for it.
 pub async fn put(store: &Arc<dyn Blobs>, timeline: &Timeline, made: Break) -> Result<()> {
     let name = key(timeline, made.before);
+    if made.after >= made.before {
+        return Err(StorageError::corrupt(&name, "a break that ends before it"));
+    }
     let written = Written {
         after: made.after.0,
         before: made.before.0,

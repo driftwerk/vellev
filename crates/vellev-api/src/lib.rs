@@ -560,7 +560,8 @@ pub enum BackupState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ShippingRestarted {
-    /// The last position the database's history and what was shipped share.
+    /// The last position the database's history and what was shipped share;
+    /// 0 where they share none.
     pub shared: u64,
     /// The position the run is based at now.
     pub base: u64,

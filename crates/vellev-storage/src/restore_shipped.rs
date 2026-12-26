@@ -286,13 +286,15 @@ pub async fn assemble(
         let from = positions.partition_point(|position| *position < newest.before);
         candidates = &positions[from..];
         if candidates.is_empty() {
+            let earlier = match covered_below(&breaks, *newest).0 {
+                0 => "no earlier position can be asked for".to_string(),
+                position => format!("position {position} can be asked for"),
+            };
             return Err(StorageError::NotShipped {
                 reason: format!(
                     "the latest is not covered yet: nothing is shipped from position {} on, \
-                     where shipping started again after the database was restored; position {} \
-                     can be asked for",
+                     where shipping started again after the database was restored; {earlier}",
                     newest.before.0,
-                    covered_below(&breaks, *newest).0
                 ),
             });
         }

@@ -728,8 +728,9 @@ impl Shipper {
                 shipped.0
             )));
         }
+        // The database went back to before the first link: none is shared.
         Ok(Ok(Parting {
-            shared: LogPosition(lowest.0.saturating_sub(1)),
+            shared: LogPosition(0),
             newest,
         }))
     }
@@ -787,23 +788,25 @@ impl Shipper {
             }
             _ => return refused("the commit after it names no log"),
         }
-        // Only its start is read: it may be too large to hold.
+        // All of it is read, a part at a time and not held, as it may be
+        // large: what its start says is used only once its checksum holds.
         let mut parts = self.primary.parts(key);
         let mut prefix = Prefix::new(key);
-        let found = loop {
-            match parts.next().await {
-                Some(Ok(part)) => {
-                    if let Some(found) = prefix.feed(&part)? {
-                        break found;
-                    }
-                }
-                Some(Err(StorageError::Missing { .. })) => {
-                    return refused("the log after it is missing")
-                }
-                Some(Err(error)) => return Err(error),
-                None => break prefix.finish()?,
-            }
-        };
+        let mut framed = Framed::default();
+        while let Some(part) = parts.next().await {
+            let part = match part {
+                Ok(part) => part,
+                Err(StorageError::Missing { .. }) => return refused("the log after it is missing"),
+                Err(error) => return Err(error),
+            };
+            framed.update(&part);
+            prefix.feed(&part)?;
+        }
+        framed.came(key, Kind::Log)?;
+        let found = prefix.finish()?;
+        if found.position != next {
+            return refused("the log after it says it is of another position");
+        }
         match found.prev.as_deref() == Some(head) {
             true => Ok(Ok(())),
             false => other(),
