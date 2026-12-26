@@ -58,12 +58,6 @@ and come up on the next one: seen once, at 1,908 MiB, with the cause
 suspected and not measured. One write large enough is never split, and can
 kill the node on every restart.
 
-A node now refuses writes it used to take. One write holding more than a
-sixteenth of the node's memory is refused with 413 `too_large`, and one that
-would take a tenant's data past its share of the node with 507
-`over_capacity`, a new code that a client of 0.1 reads as unknown. Send large
-loads in smaller batches.
-
 A node that is killed while it builds those lots leaves what it stored, which
 is deleted only after a later commit. So that a node killed again and again
 does not go on adding to it, lots are switched off for a tenant once three
@@ -79,6 +73,12 @@ scraped, so the warning is the reliable sign. If such a node opens the tenant
 and stays up, there is nothing to do: lots are tried again after the tenant's
 next commit. If it is killed, start it with more memory. Waiting a day has lots
 tried again, and does not help a node too small to finish.
+
+A node now refuses writes it used to take. One write holding more than a
+sixteenth of the node's memory is refused with 413 `too_large`, and one that
+would take a tenant's data past its share of the node with 507
+`over_capacity`, a new code that a client of 0.1 reads as unknown. Send large
+loads in smaller batches.
 
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
