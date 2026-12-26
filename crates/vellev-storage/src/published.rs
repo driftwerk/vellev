@@ -221,6 +221,7 @@ impl Published {
         let mut figures = self.figures.lock().expect("figures lock");
         *figures = Figures {
             resident: state.resident(),
+            resident_live: state.resident_live(),
             unflushed: state.unflushed(),
             unflushed_bytes: state.unflushed_bytes(),
             ..*figures

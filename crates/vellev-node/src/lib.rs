@@ -49,6 +49,8 @@ mod opens;
 mod purging;
 mod reading;
 mod unflushed;
+
+use unflushed::{Refusal, Share};
 mod warm;
 
 use keys::Keys;
@@ -1560,77 +1562,53 @@ impl Tenant {
             })
     }
 
-    /// Refuse `batch`, reckoned to hold `reckoned` bytes, if this tenant's
-    /// data would no longer fit its share of the node. One that only
-    /// replaces rows there are, with none larger, is let go a little past
-    /// it, so that a full tenant can correct its data.
-    fn fits(&self, batch: &Batch, reckoned: usize) -> Result<()> {
-        let Some(capacity) = self.capacity else {
-            return Ok(());
+    /// What `refusal` of room for `batch` comes to. Dead rows that take the
+    /// tenant past its share are what the live rows alone do not show: they
+    /// are had merged away sooner, and the write is to be tried again.
+    fn refused(&self, refusal: Refusal) -> NodeError {
+        let held = match refusal {
+            Refusal::Refused(refused) => return refused,
+            Refusal::Dead { held } => held,
+            Refusal::LookUp => unreachable!("asked again with what was looked up"),
         };
-        let (resident, replaced) = self.read(|state| {
-            let resident = state.resident_live();
-            // Looked up only once it would not fit.
-            let over = resident.saturating_add(reckoned) > capacity;
-            (resident, over.then(|| state.replaced(&batch.mutations)))
-        });
-        let held = resident
-            + self.work.coming.load(Ordering::SeqCst)
-            + self.work.waiting.load(Ordering::SeqCst);
-        let after = held.saturating_add(reckoned);
-        if after <= capacity {
-            return self.fits_with_the_dead(reckoned, capacity);
-        }
-        let replaced = replaced.unwrap_or_else(|| self.read(|s| s.replaced(&batch.mutations)));
-        let corrects = replaced.is_some_and(|old| reckoned <= old);
-        if corrects && after <= capacity.saturating_add(capacity / FOR_CORRECTIONS) {
-            return self.fits_with_the_dead(reckoned, capacity);
-        }
-        Err(NodeError::OverCapacity {
-            tenant: self.work.id.clone(),
-            held,
-            capacity,
-        })
-    }
-
-    /// Refuse a write for now, to be tried again, while rows deleted or
-    /// replaced and not merged away take the tenant's memory past its
-    /// capacity by more than [`FOR_THE_DEAD`] allows: what the live rows
-    /// alone do not show. Has them merged away sooner.
-    fn fits_with_the_dead(&self, reckoned: usize, capacity: usize) -> Result<()> {
-        let (resident, live) = self.read(|state| (state.resident(), state.resident_live()));
-        let actual = resident
-            .saturating_add(reckoned)
-            .saturating_add(self.work.coming.load(Ordering::SeqCst))
-            .saturating_add(self.work.waiting.load(Ordering::SeqCst));
-        if resident == live || actual <= capacity.saturating_add(capacity / FOR_THE_DEAD) {
-            return Ok(());
-        }
+        let capacity = self.capacity.unwrap_or(usize::MAX);
         // Those still unflushed go with a flush, and those in segments with
-        // a merge.
-        // None of them unflushed, and no merge that could ever be built:
-        // trying again would change nothing.
+        // a merge. None of them unflushed, and no merge that could ever be
+        // built: trying again would change nothing.
         if self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
-            self.unflushed.never_fit.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                tenant = %self.work.id,
-                held = actual,
-                capacity,
-                "a write is refused for good: no merge of this node's can give its dead rows back"
-            );
-            return Err(NodeError::OverCapacity {
+            self.unflushed.never_fits(&self.work, held, capacity);
+            return NodeError::OverCapacity {
                 tenant: self.work.id.clone(),
-                held: actual,
+                held,
                 capacity,
-            });
+            };
         }
         self.work.writer.reclaim_dead();
         self.work.press();
         self.work.round_due.notify_one();
-        Err(NodeError::Full {
+        self.unflushed.full_of_dead.fetch_add(1, Ordering::Relaxed);
+        NodeError::Full {
             tenant: self.work.id.clone(),
             wait: Duration::from_secs(1),
-        })
+        }
+    }
+
+    /// Ask for room with `ask`, saying whether `batch` only corrects rows
+    /// there are once that is what it turns on.
+    fn asked<T>(
+        &self,
+        batch: &Batch,
+        reckoned: usize,
+        share: &mut Option<Share>,
+        mut ask: impl FnMut(Option<Share>) -> std::result::Result<T, Refusal>,
+    ) -> Result<T> {
+        let mut asked = ask(*share);
+        if let (Err(Refusal::LookUp), Some(share)) = (&asked, share.as_mut()) {
+            let replaced = self.read(|state| state.replaced(&batch.mutations));
+            share.corrects = Some(replaced.is_some_and(|old| reckoned <= old));
+            asked = ask(Some(*share));
+        }
+        asked.map_err(|refusal| self.refused(refusal))
     }
 
     /// Commit a batch as one atomic step, sharing the commit with whoever
@@ -1664,14 +1642,13 @@ impl Tenant {
             true => (Vec::new(), 0),
             false => self.work.writer.foreseen(&batch.mutations),
         };
-        // The tenant's own capacity is held to whether or not the node has
-        // any other bound.
-        if !answered && self.capacity.is_some() && unflushed::adds_rows(&batch) {
-            if let Err(refused) = self.fits(&batch, reckoned) {
-                return Err(given_back(refused));
-            }
-        }
-        let weighed = !answered && self.unflushed.weighs(&batch);
+        // Either limit of one write or one tenant is held to whether or not
+        // the node has any other bound.
+        let weighed = !answered
+            && unflushed::adds_rows(&batch)
+            && (self.unflushed.weighs(&batch)
+                || self.write_bytes.is_some()
+                || self.capacity.is_some());
         let reckoned = if weighed { reckoned } else { 0 };
         // One write over the whole bound is refused before any of its
         // vectors are made: what others hold, or none holding anything,
@@ -1698,10 +1675,32 @@ impl Tenant {
         // and taken once they are.
         let mut coming = None;
         let mut waiting = None;
+        let mut share = self.capacity.map(|capacity| Share {
+            capacity,
+            corrects: None,
+        });
+        // A write refused for the capacity may have been answered since it
+        // was asked: it is then answered as it was, and takes no room.
+        let taken = |refused: NodeError| {
+            let answered = matches!(refused, NodeError::OverCapacity { .. })
+                && batch
+                    .request
+                    .is_some_and(|request| self.read(|state| state.answered(request)));
+            match answered {
+                true => Ok(()),
+                false => Err(given_back(refused)),
+            }
+        };
         if weighed {
             if wanted.is_empty() {
-                let admitted = self.unflushed.admit(&self.work, reckoned);
-                coming = Some(admitted.map_err(given_back)?);
+                let admitted = self.asked(&batch, reckoned, &mut share, |share| {
+                    self.unflushed
+                        .admit_within(&self.work, reckoned, share, &mut None)
+                });
+                match admitted {
+                    Ok(admitted) => coming = Some(admitted),
+                    Err(refused) => taken(refused)?,
+                }
             } else {
                 let mut on: Vec<Embedding> = Vec::new();
                 for (embedding, _) in &wanted {
@@ -1709,15 +1708,27 @@ impl Tenant {
                         on.push(embedding.clone());
                     }
                 }
-                let admitted = self.unflushed.wait(&self.work, reckoned, on);
-                waiting = Some(admitted.map_err(given_back)?);
+                let admitted = self.asked(&batch, reckoned, &mut share, |share| {
+                    self.unflushed.wait(&self.work, reckoned, on.clone(), share)
+                });
+                match admitted {
+                    Ok(admitted) => waiting = Some(admitted),
+                    Err(refused) => taken(refused)?,
+                }
             }
         }
         let made = self.embedded(wanted).await;
         if waiting.is_some() {
-            drop(waiting);
-            let admitted = self.unflushed.admit(&self.work, reckoned);
-            coming = Some(admitted.map_err(given_back)?);
+            let admitted = self.asked(&batch, reckoned, &mut share, |share| {
+                self.unflushed
+                    .admit_within(&self.work, reckoned, share, &mut waiting)
+            });
+            match admitted {
+                Ok(admitted) => coming = Some(admitted),
+                Err(refused) => taken(refused)?,
+            }
+            // Given back already, unless the write was answered meanwhile.
+            drop(waiting.take());
         }
         let receipt = self
             .commits
@@ -2585,13 +2596,6 @@ fn lost_once_opened(opening: Opening) {
 /// told a restore is running, rather than making a try of its own.
 const RESTORE_WAITS: usize = 3;
 
-/// The part of a tenant's capacity over again that writes replacing its rows
-/// may take: the rows replaced stay in memory until they are merged away.
-const FOR_CORRECTIONS: usize = 12;
-/// The part of a tenant's capacity over again that its memory may take with
-/// the rows deleted or replaced and not yet merged away.
-const FOR_THE_DEAD: usize = 6;
-
 /// An open that replays much builds a segment whenever its unflushed rows
 /// come to this part of the node's bound on them: 1/32 of the memory limit at
 /// the default bound, 64 MiB at 2 GiB and 128 MiB at 4 GiB. Past it, the open
@@ -3286,6 +3290,12 @@ pub struct Flushing {
     /// Those of them refused as the process's measured memory was at the
     /// line, which its tenants share.
     pub full_at_line: u64,
+    /// Writes refused for good, [`NodeError::OverCapacity`], as their
+    /// tenant's data would not fit its share of the node.
+    pub over_capacity: u64,
+    /// Writes refused for now, to be tried again, while dead rows take their
+    /// tenant past its share of the node.
+    pub full_of_dead: u64,
     /// Writes refused for good, [`NodeError::OverCapacity`], for dead rows
     /// no merge of this node's can give back.
     pub never_fit: u64,
@@ -3803,6 +3813,8 @@ impl Node {
             backlogged: self.0.flushing.backlogged.load(Ordering::Relaxed),
             full: self.0.unflushed.refused.load(Ordering::Relaxed),
             full_at_line: self.0.unflushed.refused_at_line.load(Ordering::Relaxed),
+            over_capacity: self.0.unflushed.over_capacity.load(Ordering::Relaxed),
+            full_of_dead: self.0.unflushed.full_of_dead.load(Ordering::Relaxed),
             never_fit: self.0.unflushed.never_fit.load(Ordering::Relaxed),
             unflushed_rows: rows,
             unflushed_bytes: bytes,

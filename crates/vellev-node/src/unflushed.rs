@@ -44,7 +44,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -83,6 +83,12 @@ const AT_ONCE: usize = 2;
 /// failing may hold, and that one tenant's writes may wait to be embedded
 /// within.
 const SHARE: usize = 4;
+/// The part of a tenant's capacity over again that writes replacing its rows
+/// may take: the rows replaced stay in memory until they are merged away.
+const FOR_CORRECTIONS: usize = 12;
+/// The part of a tenant's capacity over again that its memory may take with
+/// the rows deleted or replaced and not yet merged away.
+const FOR_THE_DEAD: usize = 6;
 /// The least between two log lines saying writes are refused at the line.
 const SAID_EVERY: Duration = Duration::from_secs(60);
 
@@ -95,9 +101,15 @@ pub(crate) struct Unflushed {
     held: Mutex<Held>,
     /// Writes refused at the bound.
     pub(crate) refused: AtomicU64,
+    /// Writes refused for good as their tenant's data would not fit its
+    /// share of the node.
+    pub(crate) over_capacity: AtomicU64,
+    /// Writes refused for now while dead rows take a tenant past its share.
+    pub(crate) full_of_dead: AtomicU64,
     /// Writes refused for good for dead rows no merge will give back.
     pub(crate) never_fit: AtomicU64,
-    /// Those of them refused for the measured memory.
+    said_never_fit: Mutex<Option<Instant>>,
+    /// Those of [`Self::refused`] refused for the measured memory.
     pub(crate) refused_at_line: AtomicU64,
     said_at_line: Mutex<Option<Instant>>,
     /// Told as a write gives back room, for an open waiting for it.
@@ -138,6 +150,9 @@ impl Reserve {
 
 #[derive(Debug, Default)]
 struct Held {
+    /// A write just refused at the line, to be said once the lock is let go:
+    /// how many have been.
+    at_line: Option<u64>,
     tenants: Vec<Weak<TenantWork>>,
     /// What the writes waiting for their vectors are reckoned at.
     waiting: usize,
@@ -225,6 +240,30 @@ fn measured(tenant: &TenantWork) -> (usize, usize, bool) {
     (size, bytes, tenant.failing() || !tenant.held())
 }
 
+/// A tenant's share of the node, which a write is to fit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Share {
+    /// The most bytes the tenant's data may take.
+    pub(crate) capacity: usize,
+    /// Whether the write only replaces rows there are, and takes no more
+    /// than they did: looked up only once it would not fit, `None` until then.
+    pub(crate) corrects: Option<bool>,
+}
+
+/// Why room was not given to a write.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    Refused(NodeError),
+    /// It would not fit unless it only corrects: to be asked again with
+    /// [`Share::corrects`] said.
+    LookUp,
+    /// Dead rows take the tenant, at `held` bytes with this write, too far
+    /// past its share for now.
+    Dead {
+        held: usize,
+    },
+}
+
 /// The room a write takes until it is committed, or given up. Kept with the
 /// write wherever it goes, so that a caller that stops waiting frees nothing
 /// that is still to be applied.
@@ -256,11 +295,23 @@ pub(crate) struct Waiting {
     tenant: Weak<TenantWork>,
     bytes: usize,
     on: Vec<Embedding>,
+    /// Given back already, as the write was given room to come in.
+    released: bool,
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        let mut held = self.node.held.lock().expect("unflushed lock");
+        if !self.released {
+            let node = self.node.clone();
+            let mut held = node.held.lock().expect("unflushed lock");
+            self.release(&mut held);
+        }
+    }
+}
+
+impl Waiting {
+    fn release(&mut self, held: &mut Held) {
+        self.released = true;
         held.waiting -= self.bytes;
         for on in &self.on {
             if let Some(writes) = held.waiting_on.get_mut(on) {
@@ -297,7 +348,10 @@ impl Unflushed {
             line,
             held: Mutex::default(),
             refused: AtomicU64::new(0),
+            over_capacity: AtomicU64::new(0),
+            full_of_dead: AtomicU64::new(0),
             never_fit: AtomicU64::new(0),
+            said_never_fit: Mutex::default(),
             refused_at_line: AtomicU64::new(0),
             said_at_line: Mutex::default(),
             freed: Notify::new(),
@@ -517,16 +571,31 @@ impl Unflushed {
             work.press();
         }
         if look.over || look.hard {
-            self.at_line(work);
+            held.at_line = Some(self.refused_at_line.fetch_add(1, Ordering::Relaxed) + 1);
         }
         Err(self.full(work))
     }
 
-    /// Count a write refused as the whole process's memory is at the line,
-    /// whatever its own tenant holds, and say so now and then: it goes on as
-    /// long as what the node holds stays there.
-    fn at_line(&self, work: &TenantWork) {
-        let refused = self.refused_at_line.fetch_add(1, Ordering::Relaxed) + 1;
+    /// Let go of the lock every write takes, and only then say that writes
+    /// are refused at the line, if this one was and it is time to.
+    fn unlocked(
+        &self,
+        work: &TenantWork,
+        mut held: MutexGuard<'_, Held>,
+        refused: NodeError,
+    ) -> Refusal {
+        let at_line = held.at_line.take();
+        drop(held);
+        if let Some(refused) = at_line {
+            self.say_at_line(work, refused);
+        }
+        Refusal::Refused(refused)
+    }
+
+    /// Say now and then that writes are refused as the whole process's memory
+    /// is at the line, whatever their own tenants hold: it goes on as long as
+    /// what the node holds stays there.
+    fn say_at_line(&self, work: &TenantWork, refused: u64) {
         let mut said = self.said_at_line.lock().expect("said lock");
         if said.is_none_or(|at| at.elapsed() >= SAID_EVERY) {
             *said = Some(Instant::now());
@@ -583,6 +652,77 @@ impl Unflushed {
         (self.limit.is_some() || self.line.is_some()) && adds_rows(batch)
     }
 
+    /// Hold a write of `bytes` to `work`'s tenant to its share of the node,
+    /// `own` of the bytes waiting to be embedded being this write's. Looked
+    /// at under the lock every write takes its room under, so that no two
+    /// both take the last of it.
+    fn fits(
+        &self,
+        work: &TenantWork,
+        bytes: usize,
+        share: Option<Share>,
+        own: usize,
+    ) -> Result<(), Refusal> {
+        let Some(Share { capacity, corrects }) = share else {
+            return Ok(());
+        };
+        // Published before a commit gives back the room it held.
+        let figures = work.writer.partition().figures();
+        let in_flight = work.coming.load(Ordering::SeqCst)
+            + work.waiting.load(Ordering::SeqCst).saturating_sub(own);
+        let alone = figures.resident_live.saturating_add(bytes);
+        let after = alone.saturating_add(in_flight);
+        if after > capacity {
+            let Some(corrects) = corrects else {
+                return Err(Refusal::LookUp);
+            };
+            let allowed = match corrects {
+                true => capacity.saturating_add(capacity / FOR_CORRECTIONS),
+                false => capacity,
+            };
+            // For good only where it is too much with nothing else under
+            // way: that may yet come to nothing, or be this very write.
+            if alone > allowed {
+                self.over_capacity.fetch_add(1, Ordering::Relaxed);
+                return Err(Refusal::Refused(NodeError::OverCapacity {
+                    tenant: work.id.clone(),
+                    held: figures.resident_live,
+                    capacity,
+                }));
+            }
+            if after > allowed {
+                return Err(Refusal::Refused(self.full(work)));
+            }
+        }
+        let actual = figures
+            .resident
+            .saturating_add(bytes)
+            .saturating_add(in_flight);
+        if figures.resident > figures.resident_live
+            && actual > capacity.saturating_add(capacity / FOR_THE_DEAD)
+        {
+            return Err(Refusal::Dead { held: actual });
+        }
+        Ok(())
+    }
+
+    /// Say that a write is refused for good for dead rows, now and then.
+    pub(crate) fn never_fits(&self, work: &TenantWork, held: usize, capacity: usize) {
+        let refused = self.never_fit.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut said = self.said_never_fit.lock().expect("said lock");
+        if said.is_none_or(|at| at.elapsed() >= SAID_EVERY) {
+            *said = Some(Instant::now());
+            drop(said);
+            tracing::warn!(
+                tenant = %work.id,
+                held,
+                capacity,
+                refused,
+                "writes are refused for good: no merge of this node's can give back dead rows"
+            );
+        }
+    }
+
     /// Take room for a write of `bytes` to `work`'s tenant while its vectors
     /// are made by `on`, or refuse it. One whose embedders have nothing
     /// waiting on them is taken however much waits on others: a slow one is
@@ -592,14 +732,18 @@ impl Unflushed {
         work: &Arc<TenantWork>,
         bytes: usize,
         on: Vec<Embedding>,
-    ) -> Result<Waiting> {
+        share: Option<Share>,
+    ) -> Result<Waiting, Refusal> {
         let mut held = self.held.lock().expect("unflushed lock");
-        self.room_for(work, &mut held)?;
+        self.fits(work, bytes, share, 0)?;
+        if let Err(refused) = self.room_for(work, &mut held) {
+            return Err(self.unlocked(work, held, refused));
+        }
         if let Some(limit) = self.limit {
             let own = work.waiting.load(Ordering::SeqCst);
             let alone = on.iter().all(|on| !held.waiting_on.contains_key(on));
             if !alone && (held.waiting >= (limit / 2).max(1) || own >= (limit / SHARE).max(1)) {
-                return Err(self.full(work));
+                return Err(Refusal::Refused(self.full(work)));
             }
         }
         held.waiting += bytes;
@@ -612,14 +756,39 @@ impl Unflushed {
             tenant: Arc::downgrade(work),
             bytes,
             on,
+            released: false,
         })
     }
 
-    /// Take room for a write of `bytes` to `work`'s tenant until it is
-    /// committed, or refuse it.
+    /// [`Self::admit_within`] of a tenant with no share to fit.
+    #[cfg(test)]
     pub(crate) fn admit(self: &Arc<Self>, work: &Arc<TenantWork>, bytes: usize) -> Result<Coming> {
+        match self.admit_within(work, bytes, None, &mut None) {
+            Ok(coming) => Ok(coming),
+            Err(Refusal::Refused(refused)) => Err(refused),
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+
+    /// Take room for a write of `bytes` to `work`'s tenant until it is
+    /// committed, or refuse it, giving back in the same step the room it
+    /// took as `waiting` for its vectors: nothing takes it in between.
+    pub(crate) fn admit_within(
+        self: &Arc<Self>,
+        work: &Arc<TenantWork>,
+        bytes: usize,
+        share: Option<Share>,
+        waiting: &mut Option<Waiting>,
+    ) -> Result<Coming, Refusal> {
         let mut held = self.held.lock().expect("unflushed lock");
-        self.room_for(work, &mut held)?;
+        let own = waiting.as_ref().map_or(0, |waiting| waiting.bytes);
+        self.fits(work, bytes, share, own)?;
+        if let Some(mut waiting) = waiting.take() {
+            waiting.release(&mut held);
+        }
+        if let Err(refused) = self.room_for(work, &mut held) {
+            return Err(self.unlocked(work, held, refused));
+        }
         work.coming.fetch_add(bytes, Ordering::SeqCst);
         // The next write, to whichever tenant, is weighed with these.
         held.count(work);

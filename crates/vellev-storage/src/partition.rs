@@ -70,9 +70,12 @@ const RESTORED_DECODED_AT_ONCE: usize = 2;
 /// How many segments an open fetches besides what the node has spare.
 const FETCHED_AHEAD: usize = 2;
 
-/// The share of a segment's rows dead at which it is rewritten while dead
-/// rows are being reclaimed.
-const RECLAIMED_STALE: f64 = 0.1;
+/// The share of a segment's bytes dead at which it is rewritten while dead
+/// rows are being reclaimed. Small enough that a tenant let a twelfth past its
+/// capacity to correct rows, with this much of every segment dead, is still
+/// within the sixth over that it may hold with the dead: 13/12 / 0.95 is
+/// under 7/6. Larger, such a tenant would be told to wait for ever.
+const RECLAIMED_STALE: f64 = 0.05;
 /// How many times in all a restore from another store tries a step on
 /// local disk that did not answer in time, as it loads the state.
 const RELOAD_TRIES: usize = 3;
@@ -4844,16 +4847,27 @@ impl Writer {
             let spilled = spills.as_ref().map(Spills::held_going_up);
             // And what its turn takes of the allowance, if there is one.
             let limited = self.merge_builds.limited();
-            let merging = self.merging_in_room();
+            let (merging, reclaiming) = self.merging_in_room();
             let ((reckoned, over_cap), passed_over) = self.partition.read(|state| {
-                let (merge, over_cap) = state.merge_within(&merging, spilled);
-                if merge.is_none() {
+                let plan = |merging: &Merging| match reclaiming {
+                    true => state.merge_reclaiming(merging, spilled),
+                    false => state.merge_within(merging, spilled),
+                };
+                let (merge, over_cap) = plan(&merging);
+                // Only by a round that planned with it set: one planned
+                // before rows were to be reclaimed found nothing of theirs.
+                if merge.is_none() && reclaiming {
                     self.reclaiming.store(false, Ordering::SeqCst);
                 }
                 // Whether the merge due was passed over for want of room,
                 // for another or for none.
-                let passed_over = merging.room != usize::MAX
-                    && state.merge_within(&self.merging, spilled).0 != merge;
+                let passed_over = merging.room != usize::MAX && {
+                    let unbounded = Merging {
+                        room: usize::MAX,
+                        ..merging
+                    };
+                    plan(&unbounded).0 != merge
+                };
                 let reckoned = merge.map(|merge| match limited {
                     true => {
                         let above = merging.clustered_above;
@@ -4993,7 +5007,7 @@ impl Writer {
             ..self.merging
         };
         self.partition.read(|state| {
-            let (merge, over_cap) = state.merge_within(&merging, spilled);
+            let (merge, over_cap) = state.merge_reclaiming(&merging, spilled);
             merge.is_none() && !over_cap.is_empty()
         })
     }
@@ -5407,17 +5421,21 @@ impl Writer {
         }
     }
 
-    /// [`Self::merging`], held to the room in memory there is now.
-    fn merging_in_room(&self) -> Merging {
-        let stale = match self.reclaiming.load(Ordering::SeqCst) {
+    /// [`Self::merging`], held to the room in memory there is now, and
+    /// whether dead rows are being reclaimed: a merge is then planned by
+    /// [`State::merge_reclaiming`].
+    fn merging_in_room(&self) -> (Merging, bool) {
+        let reclaiming = self.reclaiming.load(Ordering::SeqCst);
+        let stale = match reclaiming {
             true => self.merging.stale.min(RECLAIMED_STALE),
             false => self.merging.stale,
         };
-        Merging {
+        let merging = Merging {
             stale,
             room: self.merge_builds.room(),
             ..self.merging
-        }
+        };
+        (merging, reclaiming)
     }
 
     /// Count a merge passed over for want of room, and say so once it has
@@ -5462,9 +5480,13 @@ impl Writer {
     fn merge_planned(&self) -> Option<MergePlanned> {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);
-        let merging = self.merging_in_room();
+        let (merging, reclaiming) = self.merging_in_room();
         self.partition.read(|state| {
-            let merge = state.merge_within(&merging, spilled).0?;
+            let merge = match reclaiming {
+                true => state.merge_reclaiming(&merging, spilled),
+                false => state.merge_within(&merging, spilled),
+            };
+            let merge = merge.0?;
             let above = self.merging.clustered_above;
             Some(MergePlanned {
                 run: state.merge_run(&merge),

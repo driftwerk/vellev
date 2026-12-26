@@ -1465,6 +1465,16 @@ impl Collector for Counted {
                 flushing.full_at_line,
             ),
             (
+                "writes_over_capacity",
+                "Writes refused for good as their tenant's data would not fit its share of the node",
+                flushing.over_capacity,
+            ),
+            (
+                "writes_held_for_dead_rows",
+                "Writes refused for now while rows deleted or replaced take their tenant past its share of the node",
+                flushing.full_of_dead,
+            ),
+            (
                 "writes_never_fitting",
                 "Writes refused for good as their tenant holds dead rows that no merge on this node can give back",
                 flushing.never_fit,
