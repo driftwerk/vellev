@@ -126,7 +126,8 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     /// `after` in key order, so that the first of a page is the least. True
     /// by default, as of S3 and a store in memory; false of a store on
     /// local disk, whose page is any `limit` of the files after `after`:
-    /// only asking for all of them, with no limit, finds the least.
+    /// only asking for all of them, with no limit, finds the least. A store
+    /// over another forwards this.
     fn lists_from_in_key_order(&self) -> bool {
         true
     }
@@ -1474,15 +1475,20 @@ impl Reading {
     }
 
     /// Whether what was received reaches exactly `upto` or the file's end.
+    /// An answer that reaches short of it or past it is the store failing,
+    /// not the file damaged: what reads it may pass over a damaged file.
     fn reached(&self, key: &str, upto: u64) -> Result<()> {
         let wanted = self.size().map_or(upto, |size| size.min(upto));
-        match self.at() == wanted {
-            true => Ok(()),
-            false => Err(StorageError::corrupt(
-                key,
-                format!("{} bytes came where {wanted} were asked for", self.at()),
-            )),
-        }
+        let kind = match self.at().cmp(&wanted) {
+            std::cmp::Ordering::Equal => return Ok(()),
+            std::cmp::Ordering::Less => std::io::ErrorKind::UnexpectedEof,
+            std::cmp::Ordering::Greater => std::io::ErrorKind::InvalidData,
+        };
+        let came = format!("{} bytes came where {wanted} were asked for", self.at());
+        Err(StorageError::Blob {
+            key: key.to_string(),
+            source: std::io::Error::new(kind, came).into(),
+        })
     }
 }
 
@@ -2846,6 +2852,10 @@ impl Blobs for CachedBlobs {
     /// wrapped in a cache: this is for a listing alone.
     async fn list_from(&self, prefix: &str, after: &str, limit: usize) -> Result<Vec<Listed>> {
         self.inner.list_from(prefix, after, limit).await
+    }
+
+    fn lists_from_in_key_order(&self) -> bool {
+        self.inner.lists_from_in_key_order()
     }
 
     /// The copy on local disk goes first, and the file only once it has:
@@ -5157,5 +5167,19 @@ mod tests {
         assert!(listed.is_err());
         assert_eq!(failed(StoreOp::List, StoreFault::Timeout), 1);
         assert_eq!(failed(StoreOp::List, StoreFault::Other), 0);
+    }
+
+    /// A cache lists as the store it is over does, and says so (DW-1121).
+    #[test]
+    fn a_cache_says_whether_its_store_lists_in_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let files = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let on_disk = ObjectBlobs::on_disk(Arc::new(files), dir.path());
+        let memory = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
+        for (store, ordered) in [(on_disk, false), (memory, true)] {
+            let cached = CachedBlobs::new(Arc::new(store), cache.path());
+            assert_eq!(cached.lists_from_in_key_order(), ordered);
+        }
     }
 }

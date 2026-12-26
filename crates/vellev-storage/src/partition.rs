@@ -552,9 +552,12 @@ impl Partition {
         self.state.freeing()
     }
 
-    /// Count full segments in [`Self::figures`] as `merging` has them.
+    /// Count full segments, and tell a merge due, in [`Self::figures`] as
+    /// `merging` has them.
     fn merging_as(&self, merging: Merging) {
-        self.state.merging_as(merging);
+        let spills = self.blobs.spills();
+        let spilled = spills.as_ref().map(Spills::held_going_up);
+        self.state.merging_as(merging, spilled);
     }
 
     /// Hold the free of what a merge's commit takes out from now on, at the
@@ -1744,6 +1747,9 @@ pub struct Writer {
     /// Whether the merge under way has planned, holding its turn: read only
     /// under `merge_stop`'s lock, and meaning nothing unless it holds a stop.
     merge_planned_mark: AtomicBool,
+    /// Set while the merge under way has found work: see
+    /// [`Self::merge_found`].
+    merge_found: Arc<AtomicBool>,
     /// Its place among all the node's plans, the later the greater: set with
     /// the planned mark, and meaning nothing without it.
     merge_planned_order: AtomicU64,
@@ -1786,6 +1792,7 @@ pub struct Writer {
 /// ends.
 struct MergeStopped {
     under_way: Arc<std::sync::Mutex<Option<Stop>>>,
+    found: Arc<AtomicBool>,
 }
 
 /// What a sweep finds as it takes the merges of a tenant it means to let go.
@@ -1840,6 +1847,8 @@ impl Drop for MergeStopped {
     /// leaves running, as a build whose merge was dropped unstopped, gives
     /// up rather than running on, holding its turn, for nobody.
     fn drop(&mut self) {
+        // After any commit of the merge's published what it left due.
+        self.found.store(false, Ordering::SeqCst);
         if let Some(stop) = lock(&self.under_way).take() {
             stop.stop();
         }
@@ -2222,6 +2231,7 @@ impl Writer {
             stops_past_loading: AtomicU64::new(0),
             merge_past_loading: AtomicBool::new(false),
             merge_planned_mark: AtomicBool::new(false),
+            merge_found: Arc::default(),
             merge_planned_order: AtomicU64::new(0),
             over_cap: std::sync::Mutex::default(),
             passed_over: AtomicU64::new(0),
@@ -2453,7 +2463,7 @@ impl Writer {
     pub fn creates(&self, mutations: &[Mutation]) -> Vec<vellev_core::Collection> {
         self.partition.read(|state| {
             let mut draft = Draft::new(state, self.writes());
-            let _ = draft.batch(mutations.to_vec());
+            let _ = draft.batch(mutations);
             let (ops, _) = draft.finish();
             ops.into_iter()
                 .filter_map(|op| match op {
@@ -2589,8 +2599,8 @@ impl Writer {
                         .iter()
                         .zip(decided)
                         .map(|(batch, decided)| match decided {
-                            false => draft.batch(batch.mutations.clone()),
-                            true => draft.batch(Vec::new()),
+                            false => draft.batch(&batch.mutations),
+                            true => draft.batch(&[]),
                         })
                         .collect();
                     (state.at(), outcomes, draft.finish())
@@ -2662,6 +2672,9 @@ impl Writer {
                 })
             })
             .collect();
+        // Nothing after this reads them: not held while the log is encoded
+        // and applied, which each take a copy of their own.
+        drop(batches);
         let position = if ops.is_empty() && answered.is_empty() {
             position
         } else {
@@ -3384,10 +3397,14 @@ impl Writer {
     /// index, under `names`: the vectors and the segment a part at a time,
     /// the segment last, as an upload puts it, and the index, read whole
     /// and given the copy's key, one at a time of all a restore copies, by
-    /// `indexing`. An index that cannot be read as one, or that indexes
-    /// another segment, is passed over, as every load of the source passed
-    /// it over; one the source cannot give fails the copy, as any file it
-    /// cannot give does.
+    /// `indexing`. An index that cannot be read as one, that the source
+    /// gives as damaged, or that indexes another segment, is passed over,
+    /// as every load of the source passed it over; one the source cannot
+    /// give fails the copy, as any file it cannot give does. A whole one
+    /// stamped newer than this release reads, or the index of this segment
+    /// stamped newer than this writer writes, fails it too. A backup gives
+    /// an index it does not list as damaged, so that one is passed over. A
+    /// segment whose index is passed over has none in the copy.
     ///
     /// The segment the live state holds under the key the source's had,
     /// `donor`, is taken for the copy if the copy is proved to be that
@@ -3415,15 +3432,28 @@ impl Writer {
         if let Some(index) = meta.index {
             self.still(held)?;
             let _one = indexing.lock().await;
-            let frame = source.get(&index).await?;
-            self.copy_stamped(&index, crate::format::stamp(&frame))?;
-            match rekeyed_index(&index, &frame, &meta.key, &names.segment) {
+            let read = match source.get(&index).await {
+                // What was shipped is summed as it is read, so that a
+                // damaged file is said here.
+                Err(error) if !matches!(error, StorageError::Corrupt { .. }) => return Err(error),
+                read => read,
+            };
+            // The stamp is acted on only once decoding has seen the file
+            // to be whole: a damaged one that reads as newer is as
+            // unreadable as any other. A segment or its vectors damaged so
+            // fail the restore whatever their stamp says.
+            let stamp = read.as_deref().ok().and_then(crate::format::stamp);
+            match read.and_then(|frame| rekeyed_index(&index, &frame, &meta.key, &names.segment)) {
                 Ok(rekeyed) => {
-                    drop(frame);
+                    self.copy_stamped(&index, stamp)?;
                     blobs.put(&names.index, rekeyed).await?;
                     files.push((index, names.index));
                 }
                 Err(error) => {
+                    // Whole, and written by a release newer than this one.
+                    if matches!(error, StorageError::UnsupportedVersion { .. }) {
+                        self.copy_stamped(&index, stamp)?;
+                    }
                     tracing::warn!(key = index, %error, "a segment's index file is not copied");
                     unused = Some(index);
                 }
@@ -3463,15 +3493,29 @@ impl Writer {
     /// copy and fails the restore on one that is not whole.
     fn copy_stamped(&self, key: &str, version: Option<u16>) -> Result<()> {
         let writes = self.writes();
-        match version {
-            Some(version) if version > writes => Err(StorageError::InvalidMutation(format!(
-                "{key} is stamped as file format {version}, and this cluster writes format \
-                 {writes}: a restore from it would leave files the release before cannot \
-                 read. Let every node write format {version} (VELLEV_MAX_FORMAT={version}) \
-                 first"
-            ))),
-            _ => Ok(()),
-        }
+        let Some(version) = version.filter(|version| *version > writes) else {
+            return Ok(());
+        };
+        let remedy = match version <= FORMAT_VERSION {
+            true => format!(
+                "If a newer node wrote it, let every node write format {version} \
+                 (VELLEV_MAX_FORMAT={version}) first"
+            ),
+            false => format!(
+                "This release reads formats up to {FORMAT_VERSION}: restore with the release \
+                 that wrote it"
+            ),
+        };
+        // An index is here only once its checksum has held.
+        let damaged = match key.ends_with(".index") {
+            true => "",
+            false => ". If none did, the file is damaged",
+        };
+        Err(StorageError::InvalidMutation(format!(
+            "{key} is stamped as file format {version}, and this cluster writes format \
+             {writes}: a restore from it would leave files the release before cannot read. \
+             {remedy}{damaged}"
+        )))
     }
 
     /// Put the file under `from` in `source` into the partition's store
@@ -4100,6 +4144,19 @@ impl Writer {
         Ok(Some(position))
     }
 
+    /// Whether a merge has found work and not yet ended. It is planned in the
+    /// room there is, and so may be one [`Figures::merge_due`], which takes no
+    /// account of room, does not say.
+    pub fn merge_found(&self) -> bool {
+        self.merge_found.load(Ordering::SeqCst)
+    }
+
+    /// Look again at whether a merge is due, for [`Partition::figures`] to
+    /// say: deaths since the last change of segments are not told there.
+    pub fn look_for_merge(&self) {
+        self.partition.state.republish();
+    }
+
     /// Carry out the merge the partition most needs, if any: replace a run
     /// of segments with one holding their live rows, in a checkpoint that
     /// also flushes what is unflushed, as [`Self::flush`] does. Both
@@ -4229,6 +4286,7 @@ impl Writer {
         }
         let _stopped = MergeStopped {
             under_way: self.merge_stop.clone(),
+            found: self.merge_found.clone(),
         };
         let may_merge = async {
             // Stopped while it waited its turn: the stop is looked for once
@@ -4287,6 +4345,7 @@ impl Writer {
                 return unmade.map(|unmade| unmade.err().unwrap_or(MergeOutcome::Nothing));
             }
         };
+        self.merge_found.store(true, Ordering::SeqCst);
         // Its turn among the node's merge builds, with which it plans, with
         // no lock, in one read; gathered, built, uploaded and loaded
         // without the lock, so that flushes go on meanwhile;
@@ -5549,7 +5608,11 @@ impl Writer {
             .chain(cap)
             .fold(position, std::cmp::min);
         let mut cursor = head;
-        let mut checkpoints: Vec<(String, Manifest)> = Vec::new();
+        // What is kept of the checkpoints walked: the files they list, and
+        // the oldest one's key and position. Not the checkpoints, each of
+        // which holds every answer remembered when it was made (DW-1052).
+        let mut kept: HashSet<String> = HashSet::new();
+        let mut oldest: Option<(String, LogPosition)> = None;
         // Whether the walk has passed the checkpoint a clean recorded it
         // deleted below: past it, and only there, a checkpoint missing is a
         // clean's work.
@@ -5563,39 +5626,34 @@ impl Writer {
                         missing = key,
                         "a clean's walk ends where an earlier clean deleted"
                     );
-                    break checkpoints.pop();
+                    break oldest;
                 }
                 fetched => fetched?,
             };
             cursor = match decode_head(&key, &frame)? {
                 Head::Log(log) => log.prev,
                 Head::Manifest(manifest) if manifest.position <= floor => {
-                    break Some((key, manifest))
+                    kept.extend(listed_by(&manifest).map(str::to_string));
+                    break Some((key, manifest.position));
                 }
                 Head::Manifest(manifest) => {
                     passed |= recorded
                         .as_ref()
                         .is_some_and(|recorded| recorded.base.0 == key);
-                    let prev = manifest.prev.clone();
-                    checkpoints.push((key, manifest));
-                    prev
+                    kept.extend(listed_by(&manifest).map(str::to_string));
+                    oldest = Some((key, manifest.position));
+                    manifest.prev
                 }
             };
         };
         let Some((base_key, base)) = base else {
             return Ok(Unneeded::default());
         };
-        let kept: HashSet<&str> = checkpoints
-            .iter()
-            .map(|(_, manifest)| manifest)
-            .chain([&base])
-            .flat_map(listed_by)
-            .collect();
         let merging = self.keeping.lock().expect("keeping lock").clone();
         let orphans = files
             .iter()
             .filter(|(file, at)| {
-                *at < base.position
+                *at < base
                     && file.modified < cutoff
                     && !kept.contains(file.key.as_str())
                     && !merging.contains(&file.key)
@@ -5607,7 +5665,7 @@ impl Writer {
             orphans,
             below: Some(Below {
                 base: ManifestRef(base_key),
-                position: base.position,
+                position: base,
                 recorded,
                 passed,
             }),
@@ -7063,7 +7121,8 @@ mod tests {
     #[tokio::test]
     async fn a_turn_at_a_large_file_is_kept_until_its_thread_is_done_whoever_stops_waiting() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = Disk::new(Duration::from_secs(60), 20 * 1024 * 1024, 4)
+        // Threads to spare, so that the load never waits for one.
+        let disk = Disk::new(Duration::from_secs(60), 20 * 1024 * 1024, 64)
             .loading_at_once(1)
             .unwrap();
         let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
@@ -7084,7 +7143,24 @@ mod tests {
         let made = std::process::Command::new("mkfifo").arg(&copy).status();
         assert!(made.unwrap().success());
         let opening = tokio::spawn(async move { Partition::load(key, blobs, &committed).await });
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Until the load has the turn. It starts the thread that reads in the
+        // same poll, a thread of the disk's being free and this runtime one
+        // thread, so whoever sees the turn taken sees its thread started.
+        let asked = std::time::Instant::now();
+        while tokio::time::timeout(Duration::ZERO, disk.loading())
+            .await
+            .is_ok()
+        {
+            if opening.is_finished() {
+                let ended = opening.await.unwrap().err();
+                panic!("the load ended without a turn: {ended:?}");
+            }
+            assert!(
+                asked.elapsed() < Duration::from_secs(30),
+                "the load takes the turn"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         opening.abort();
         assert!(opening.await.unwrap_err().is_cancelled());
 
@@ -7092,10 +7168,14 @@ mod tests {
         // turn on the disk is its own still.
         let another = tokio::time::timeout(Duration::from_millis(300), disk.loading());
         assert!(another.await.is_err(), "the turn is kept");
-        // Until the thread is done.
-        drop(std::fs::File::options().read(true).write(true).open(&copy));
+        // Until the thread is done. It may not have come to open the pipe
+        // yet, so the pipe is held open until then: dropped at once, a thread
+        // that came after would wait for good.
+        let pipe = std::fs::File::options().read(true).write(true).open(&copy);
+        let pipe = pipe.expect("the pipe opens");
         let freed = tokio::time::timeout(Duration::from_secs(30), disk.loading());
         drop(freed.await.expect("the turn is let go").unwrap());
+        drop(pipe);
     }
 
     #[tokio::test]

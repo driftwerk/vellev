@@ -166,7 +166,9 @@ async fn a_collection_left_out_is_absent_after_a_restore() {
     let backup = take(&backups, &cluster).await;
     assert_eq!(backup.left_out, [name("code")]);
     assert_eq!(backup.version, 2);
-    assert_holds_nothing_left_out(&kept(&store).await);
+    let files = kept(&store).await;
+    assert_holds_nothing_left_out(&files);
+    assert_encoded_as_whole(&files);
     // The primary holds it as before.
     cluster.open().await.partition().read(|state| {
         assert_eq!(n_of(state, "code", 2), Some(2));
@@ -336,6 +338,7 @@ async fn the_kept_collections_index_still_serves_after_a_restore() {
     let backup = take(&backups, &cluster).await;
     let files = kept(&store).await;
     assert_holds_nothing_left_out(&files);
+    assert_encoded_as_whole(&files);
     let indexed: Vec<usize> = files
         .iter()
         .filter(|(key, _)| key.contains("/index/"))
@@ -585,4 +588,101 @@ async fn a_partial_backup_takes_no_whole_ones_place_in_a_tier() {
     backups.prune(&owner, tiers, &Holding).await.unwrap();
     let listed = backups.list(&owner).await.unwrap();
     assert!(listed.iter().any(|b| b.id == taken[0].id), "{listed:?}");
+}
+
+/// A copy made a piece at a time is, byte for byte, what encoding the whole
+/// of it makes: what a copy made before was, and so what one made again is.
+fn assert_encoded_as_whole(files: &BTreeMap<String, Bytes>) {
+    fn again<T: serde::Serialize + serde::de::DeserializeOwned>(
+        kind: Kind,
+        key: &str,
+        file: &Bytes,
+    ) {
+        let value: T = format::decode(key, kind, file).unwrap();
+        let version = u16::from_le_bytes([file[5], file[6]]);
+        let whole = format::encode_as(kind, version, &value).unwrap();
+        assert!(whole == *file, "{key} is not as it would be encoded whole");
+    }
+    for (key, file) in files {
+        if key.contains("/segment/") {
+            again::<SegmentFile>(Kind::Segment, key, file);
+        } else if key.contains("/index/") {
+            again::<SegmentIndex>(Kind::Index, key, file);
+        } else if key.contains("/log/") {
+            again::<LogSegment>(Kind::Log, key, file);
+        }
+    }
+}
+
+/// A file found damaged as its copy is made fails the backup, and leaves no
+/// file under the copy's key.
+#[tokio::test]
+async fn a_damaged_segment_fails_the_backup_and_leaves_no_copy_of_it() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    writer.flush().await.unwrap();
+    let files = cluster.blobs.list("").await.unwrap();
+    let segment = files.into_iter().find(|f| f.key.contains("/segment/"));
+    let segment = segment.unwrap().key;
+    let mut damaged = cluster.blobs.get(&segment).await.unwrap().to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    cluster.blobs.put(&segment, damaged.into()).await.unwrap();
+
+    let store = memory();
+    let taken = Backups::new(store.clone())
+        .copy(
+            &cluster.blobs,
+            cluster.coordinator.as_ref(),
+            &owner(&cluster).await,
+            std::slice::from_ref(&cluster.key),
+            &Holding,
+        )
+        .await;
+    assert!(
+        matches!(taken, Err(StorageError::Corrupt { .. })),
+        "the damage is said"
+    );
+    let kept = kept(&store).await;
+    assert!(kept.keys().all(|key| !key.contains(&segment)), "{kept:?}");
+}
+
+/// A copy on local disk found damaged as a copy is made of it is passed
+/// over for the store's, and the backup is made.
+#[tokio::test]
+async fn a_damaged_copy_on_local_disk_is_read_from_the_store_instead() {
+    fn damage(dir: &std::path::Path) -> usize {
+        let mut damaged = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                damaged += damage(&path);
+                continue;
+            }
+            if !path.components().any(|part| part.as_os_str() == "segment") {
+                continue;
+            }
+            let mut file = std::fs::read(&path).unwrap();
+            if let Some(last) = file.last_mut() {
+                *last ^= 1;
+                std::fs::write(&path, file).unwrap();
+                damaged += 1;
+            }
+        }
+        damaged
+    }
+    let mut cluster = Cluster::new().await;
+    let cache = tempfile::tempdir().unwrap();
+    cluster.blobs = Arc::new(CachedBlobs::new(cluster.blobs.clone(), cache.path()));
+    let writer = written(&cluster).await;
+    writer.flush().await.unwrap();
+    assert!(damage(cache.path()) > 0, "there are copies on local disk");
+
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    let files = kept(&store).await;
+    assert_holds_nothing_left_out(&files);
+    assert_encoded_as_whole(&files);
+    restore(&backups, &backup, &cluster, &writer).await;
+    assert_restored(&cluster).await;
 }

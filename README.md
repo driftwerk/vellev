@@ -35,7 +35,7 @@ cargo run -p vellev -- health --url http://127.0.0.1:8080
 vellev import weaviate --from http://weaviate:8080 --to http://vellev:8080 --tenant acme
 ```
 
-Copies every class (or each `--class`) into a collection of the same name, with ids and vectors, keeping progress in `vellev-import-TENANT.json` so a run that stops resumes. A class vellev should embed itself instead takes `--embedding CLASS=embedding.json`. `--created-as` and `--updated-as` keep Weaviate's object times as date properties, and must be the same on every run; `--per-second` limits the load on the source.
+Copies every class (or each `--class`) into a collection of the same name, with ids and vectors, keeping progress in `vellev-import-TENANT.json` so a run that stops resumes. A node short of memory turns writes away for a while: the import waits as long as the node says and goes on, and stops only when one request is still being turned away after `--stall-secs` (15 minutes), saying each minute meanwhile that it is waiting. The Rust client gives a turned away request only its usual tries unless `Options::turned_away_for` says how long to wait, which a bulk writer should set. A class vellev should embed itself instead takes `--embedding CLASS=embedding.json`. `--created-as` and `--updated-as` keep Weaviate's object times as date properties, and must be the same on every run; `--per-second` limits the load on the source.
 
 Writes made in Weaviate during the import are caught up at the end of
 the run, and by every run after it, so an import can follow a Weaviate
@@ -189,9 +189,30 @@ Two imports of a tenant must not run at once, from one machine or two.
 A state file keeps out a second run that shares it, and nothing keeps
 out one with another. So every write over a ledger entry, and every
 forgetting of one, is made only if the entry is still at the version it
-was read at, and every first note of one only if there is still none: a
-run that finds the ledger written under it stops, saying so, having
-made nothing of the step that found it.
+was read at, and every first note of one only if there is still none, so
+a step that meets a write made meanwhile makes nothing.
+
+That write can be the import's own: one a stopped run, or a try given up
+on, had still on its way. Each entry, and the note of where a collection
+was imported from, names the run that wrote it, and the state file keeps
+the ids of its last 64 runs. Where an object is being copied or removed
+and the entry met is one of theirs, the run reads again and carries on.
+It stops, saying that its own write arrived late and to run it again,
+where the write is of the note, or of ledger entries written by
+themselves. It stops too where an entry is gone, as nothing then says
+who removed it: the message says it may have been an earlier delete of
+the import's own, or another import. It stops as for another import
+where what it met names no run the state file knows: another's, or its
+own if the state file was lost or the write was sent by an earlier
+release. An import running from a copy of the state file may know the
+run that wrote what it meets. So where the entry is of a later change of
+the object than the run read, as it also is where Weaviate has since
+been set back, the run asks Weaviate for the object again and goes by
+that; and a run that was removing the object stops where Weaviate holds
+it again. And at its end a run stops if the note of a collection it copied
+is gone, or names no run or another than itself, unless the import of
+the collection was ended: an import that began meanwhile wrote it, even
+one from a copy of the state file.
 
 The import keeps one more collection in the tenant, `vellev_imports`,
 which says of each class where it was imported from and how. If that
@@ -558,7 +579,9 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   `vellev_writes_held_for_memory_total` rising.
 
 The client crate asks again after a 429, up to its `attempts` (4); a bulk
-load is to keep waiting and asking past that.
+load is to keep waiting and asking past that, which it does with
+`Options::turned_away_for`. `vellev import weaviate` waits so for
+`--stall-secs` (900).
 
 The node runs on jemalloc rather than the system's malloc. A flush or merge
 copies a run's vectors and frees the copies among what it keeps; glibc's
@@ -1325,7 +1348,9 @@ longer than its timeout, with a wait before any address is asked again
 that doubles up to five seconds; a node that turns a request away with
 `Retry-After` is waited on that long, up to a minute: the same node for a
 tenant asking too much (429), and for a node too busy to answer a read
-(503) after any other address has been asked first.
+(503) after any other address has been asked first. A client given
+`Options::turned_away_for` is not held to its tries by a node that turns
+it away: within that time it goes on asking.
 
 ### How a node embeds
 

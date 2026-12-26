@@ -197,6 +197,9 @@ pub(crate) struct Sources {
     pub cache_stats: Option<CacheStatsSource>,
     /// The sampler of recall, if the node samples any.
     pub recall: Option<crate::sampler::Sampler>,
+    /// The node from when it is made, which may be before it is served
+    /// from: see [`crate::server::App::waiting`].
+    pub waiting: Arc<std::sync::OnceLock<Arc<Node>>>,
 }
 
 impl Default for Sources {
@@ -211,6 +214,7 @@ impl Default for Sources {
             cache: None,
             cache_stats: None,
             recall: None,
+            waiting: Arc::default(),
         }
     }
 }
@@ -1023,6 +1027,24 @@ impl Collector for Counted {
             recall.encode(&mut encoder)?;
         }
         self.memory(&mut encoder)?;
+        if let Some(node) = self.sources.waiting.get() {
+            if let Some(age) = node.mark_age() {
+                let behind = ConstGauge::new(i64::from(node.database_behind()));
+                behind.encode(encoder.encode_descriptor(
+                    "database_behind",
+                    "1 while the coordinator's database is behind the store: restored to an earlier time, or with commits lost. Nothing is served until `vellev coordinator renew-era` is run. Alert above 0",
+                    None,
+                    behind.metric_type(),
+                )?)?;
+                let age = ConstGauge::new(age.as_secs_f64());
+                age.encode(encoder.encode_descriptor(
+                    "database_mark_age_seconds",
+                    "How long since this node last put a mark of the database in the store, or since it started: a restore of the database to within that long is not noticed. Alert above 60",
+                    None,
+                    age.metric_type(),
+                )?)?;
+            }
+        }
         let Some(node) = self.node.get() else {
             return Ok(());
         };
@@ -1083,7 +1105,7 @@ impl Collector for Counted {
         let gauge = ConstGauge::new(i64::try_from(node.unsettled()).unwrap_or(i64::MAX));
         gauge.encode(encoder.encode_descriptor(
             "tenants_unsettled",
-            "Tenants this node writes for with a flush or merge due or under way",
+            "Tenants this node writes for with a flush or merge due or under way; a merge there is no room for stays due until there is, with no time limit (for memory, see vellev_merges_skipped_total{reason=\"no_room_in_memory\"})",
             None,
             gauge.metric_type(),
         )?)?;

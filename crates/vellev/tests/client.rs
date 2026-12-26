@@ -845,9 +845,9 @@ mod releasing {
     use vellev_core::{NodeId, RequestId, TenantId};
     use vellev_storage::coordinator::{
         Acquired, Adoption, Cleaned, ClusterId, Commit, Committed, Coordinator, Forgotten,
-        Generation, Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef, PartitionKey,
-        Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, ShipBase, Shipping,
-        TenantKey, Unshipped, Versions,
+        Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef, PartitionKey, Point,
+        PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, ShipBase, Shipping, TenantKey,
+        Unshipped, Versions,
     };
 
     use super::{Cluster, Gate};
@@ -1128,17 +1128,12 @@ mod releasing {
             self.inner.cluster().await
         }
 
-        async fn adopt_on_commit(
-            &self,
-            key: &PartitionKey,
-            generation: Generation,
-            adoption: &Adoption,
-        ) -> Result<bool> {
-            self.inner.adopt_on_commit(key, generation, adoption).await
+        async fn adopt_on_commit(&self, lease: &Lease, adoption: &Adoption) -> Result<bool> {
+            self.inner.adopt_on_commit(lease, adoption).await
         }
 
-        async fn adopt_no_more(&self, key: &PartitionKey, generation: Generation) -> Result<()> {
-            self.inner.adopt_no_more(key, generation).await
+        async fn adopt_no_more(&self, lease: &Lease) -> Result<()> {
+            self.inner.adopt_no_more(lease).await
         }
 
         async fn claim_backup(
@@ -2152,6 +2147,22 @@ async fn the_model_is_still_told_past_an_address_that_leaves_the_write_in_doubt(
 }
 
 #[tokio::test]
+async fn a_patient_client_waits_out_nothing_once_a_node_cannot_embed_the_write() {
+    let (unable, _) = modelless((200, json!(null))).await;
+    let other = Stub::answering(|_, _| (429, failure("limited"))).await;
+    let options = quick(4).turned_away_for(Duration::from_secs(30));
+    let client = Client::connect(&[&unable.url, &other.url], KEY, options).unwrap();
+    let notes = client.tenant(&tenant("acme")).collection(&notes_named());
+    let failed = notes
+        .put(oid(1), &content("fox", 1, None))
+        .await
+        .unwrap_err();
+    assert!(failed.is_model_unavailable(), "{failed}");
+    assert_eq!((unable.asked("acme"), other.asked("acme")), (1, 1));
+    assert_eq!(client.times_waited(), 0);
+}
+
+#[tokio::test]
 async fn a_strong_client_asks_for_every_read_to_be_strong() {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = asked.clone();
@@ -2170,6 +2181,93 @@ async fn a_strong_client_asks_for_every_read_to_be_strong() {
     acme.strong().collections().await.unwrap();
     acme.collections().await.unwrap();
     assert_eq!(*asked.lock().unwrap(), [Some("strong".to_string()), None]);
+}
+
+#[tokio::test]
+async fn a_patient_client_waits_out_a_node_that_turns_it_away_and_an_ordinary_one_does_not() {
+    // Turned away three times, a second apart, then taken.
+    let taking = || async {
+        let sent = AtomicUsize::new(0);
+        Stub::answering(move |_, _| match sent.fetch_add(1, Ordering::SeqCst) {
+            0..=2 => (429, failure("limited")),
+            _ => (
+                200,
+                json!({ "incarnation": 3, "position": 7, "outcomes": [{ "outcome": "applied" }] }),
+            ),
+        })
+        .await
+    };
+    let fox = content("fox", 1, None);
+
+    let node = taking().await;
+    let client = Client::connect(&[&node.url], KEY, quick(2)).unwrap();
+    let acme = client.tenant(&tenant("acme"));
+    let failed = acme.collection(&notes_named()).put(oid(1), &fox).await;
+    assert!(matches!(failed, Err(Error::Limited { .. })), "{failed:?}");
+    assert_eq!(node.asked("acme"), 2, "the tries, and no more");
+
+    let node = taking().await;
+    let client = Client::connect(&[&node.url], KEY, quick(1)).unwrap();
+    let acme = client.tenant(&tenant("acme"));
+    let notes = acme.patient(Duration::from_secs(30));
+    notes
+        .collection(&notes_named())
+        .put(oid(1), &fox)
+        .await
+        .unwrap();
+    assert_eq!(node.asked("acme"), 4);
+
+    // A time that runs out ends the request, however many tries are left.
+    let node = Stub::answering(|_, _| (429, failure("limited"))).await;
+    let options = quick(10).turned_away_for(Duration::from_millis(1500));
+    let client = Client::connect(&[&node.url], KEY, options).unwrap();
+    let acme = client.tenant(&tenant("acme"));
+    let failed = acme.collection(&notes_named()).put(oid(1), &fox).await;
+    assert!(matches!(failed, Err(Error::Limited { .. })), "{failed:?}");
+    assert_eq!(node.asked("acme"), 3);
+}
+
+#[tokio::test]
+async fn a_patient_client_waits_as_long_as_it_is_told_and_through_other_failures() {
+    let applied =
+        json!({ "incarnation": 3, "position": 7, "outcomes": [{ "outcome": "applied" }] });
+    let sent = Arc::new(AtomicUsize::new(0));
+    let router = axum::Router::new().fallback(move || {
+        let (nth, applied) = (sent.fetch_add(1, Ordering::SeqCst), applied.clone());
+        async move {
+            match nth {
+                0 => (
+                    Answered::TOO_MANY_REQUESTS,
+                    [("retry-after", "2")],
+                    axum::Json(failure("limited")),
+                )
+                    .into_response(),
+                1..=3 => (
+                    Answered::SERVICE_UNAVAILABLE,
+                    axum::Json(failure("unavailable")),
+                )
+                    .into_response(),
+                _ => axum::Json(applied).into_response(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let options = quick(2).turned_away_for(Duration::from_secs(30));
+    let client = Client::connect(&[&url], KEY, options).unwrap();
+    let notes = client.tenant(&tenant("acme")).collection(&notes_named());
+    let started = Instant::now();
+    notes.put(oid(1), &content("fox", 1, None)).await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "as long as told"
+    );
+    assert_eq!(
+        client.times_waited(),
+        4,
+        "the turning away and the failures"
+    );
 }
 
 /// A hybrid search's answer by the words alone, for the reason given.

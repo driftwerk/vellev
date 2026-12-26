@@ -9,6 +9,7 @@ use futures::FutureExt;
 use vellev_storage::backups::Held;
 use vellev_storage::blobs::Linked;
 use vellev_storage::coordinator::{Clock, Restore};
+use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
 use vellev_storage::{Merging, Partition, RestoreFrom};
 
 /// The objects every history here writes some of.
@@ -658,10 +659,16 @@ async fn a_segments_index_file_is_copied_as_its_copys_or_passed_over_as_unusable
     };
     // What becomes of the index file in the source, and whether the copy
     // then has one, or the restore fails.
-    let cases: [(&str, Option<bool>); 4] = [
+    let cases: [(&str, Option<bool>); 7] = [
         ("as it is", Some(true)),
         ("of another segment", Some(false)),
+        ("of another segment, in a format not written", Some(false)),
         ("unreadable", Some(false)),
+        ("damaged to say a format no release reads", Some(false)),
+        (
+            "damaged to say a format the cluster does not write",
+            Some(false),
+        ),
         ("gone", None),
     ];
     for (what, indexed) in cases {
@@ -675,10 +682,23 @@ async fn a_segments_index_file_is_copied_as_its_copys_or_passed_over_as_unusable
                 let rekeyed = format::rekeyed_index(&key, &frame, &segment, other).unwrap();
                 inner.put(&key, rekeyed).await.unwrap();
             }
+            "of another segment, in a format not written" => {
+                let frame = inner.get(&key).await.unwrap();
+                let mut other: SegmentIndex = format::decode(&key, Kind::Index, &frame).unwrap();
+                other.segment = "tenant-a/0/segment/another.segment".to_string();
+                let newer = format::encode_as(Kind::Index, DEFAULT_MAX_FORMAT + 1, &other);
+                inner.put(&key, newer.unwrap()).await.unwrap();
+            }
             "unreadable" => inner
                 .put(&key, Bytes::from_static(b"no index"))
                 .await
                 .unwrap(),
+            "damaged to say a format no release reads" => {
+                restamped(&**inner, &key, FORMAT_VERSION + 1).await;
+            }
+            "damaged to say a format the cluster does not write" => {
+                restamped(&**inner, &key, DEFAULT_MAX_FORMAT + 1).await;
+            }
             "gone" => inner.delete(&key).await.unwrap(),
             _ => {}
         }
@@ -712,6 +732,85 @@ async fn a_segments_index_file_is_copied_as_its_copys_or_passed_over_as_unusable
             frozen.rows,
             "{what}"
         );
+    }
+}
+
+/// Change the format the file under `key` says it is, and nothing else:
+/// the checksum is not made again, so that the file is a damaged one.
+async fn restamped(blobs: &dyn Blobs, key: &str, version: u16) {
+    let mut frame = blobs.get(key).await.unwrap().to_vec();
+    frame[5..7].copy_from_slice(&version.to_le_bytes());
+    blobs.put(key, Bytes::from(frame)).await.unwrap();
+}
+
+/// An index file that a newer release did write, whole, is not passed over
+/// as a damaged one is: the restore is refused and commits nothing.
+#[tokio::test]
+async fn a_restore_from_a_source_refuses_an_index_file_of_a_newer_format() {
+    let source = Cluster::new().await;
+    indexed(&source, 1).await;
+    for version in [DEFAULT_MAX_FORMAT + 1, FORMAT_VERSION + 1] {
+        let frozen = frozen(&source).await;
+        let checkpoint = frozen.checkpoint.as_ref().unwrap();
+        let key = checkpoint
+            .segments
+            .iter()
+            .find_map(|segment| segment.index.clone())
+            .expect("an index file");
+        let inner = &frozen.source.inner;
+        let frame = inner.get(&key).await.unwrap();
+        let index: SegmentIndex = format::decode(&key, Kind::Index, &frame).unwrap();
+        let newer = format::encode_as(Kind::Index, version, &index).unwrap();
+        inner.put(&key, newer).await.unwrap();
+        let target = Cluster::new().await;
+        let writer = lived_in(&target).await;
+        let before = target.committed().await;
+
+        let outcome = restored_from(&target, &writer, &frozen).await;
+
+        let Err(StorageError::InvalidMutation(why)) = &outcome else {
+            panic!("{version}: {outcome:?}");
+        };
+        assert!(
+            why.contains(&format!("stamped as file format {version}")),
+            "{why}"
+        );
+        let remedy = match version <= FORMAT_VERSION {
+            true => format!("If a newer node wrote it, let every node write format {version}"),
+            false => "restore with the release that wrote it".to_string(),
+        };
+        assert!(why.contains(&remedy), "{why}");
+        // Its checksum held: it is not offered as damaged.
+        assert!(!why.contains("damaged"), "{why}");
+        assert_eq!(target.committed().await, before, "{version}");
+    }
+}
+
+/// A segment or its vectors, which a restore cannot do without, damaged in
+/// the same byte, still fails it.
+#[tokio::test]
+async fn a_restore_from_a_source_refuses_a_segment_or_vectors_with_a_damaged_version_byte() {
+    let source = Cluster::new().await;
+    indexed(&source, 1).await;
+    for of_vectors in [false, true] {
+        let frozen = frozen(&source).await;
+        let segment = &frozen.checkpoint.as_ref().unwrap().segments[0];
+        let key = match of_vectors {
+            true => segment.vectors.clone().expect("a vectors file"),
+            false => segment.key.clone(),
+        };
+        restamped(&*frozen.source.inner, &key, FORMAT_VERSION + 1).await;
+        let target = Cluster::new().await;
+        let writer = lived_in(&target).await;
+        let before = target.committed().await;
+
+        let outcome = restored_from(&target, &writer, &frozen).await;
+
+        assert!(
+            matches!(&outcome, Err(StorageError::InvalidMutation(why)) if why.contains("If none did, the file is damaged")),
+            "{key}: {outcome:?}"
+        );
+        assert_eq!(target.committed().await, before, "{key}");
     }
 }
 

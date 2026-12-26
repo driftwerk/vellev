@@ -19,7 +19,7 @@ use vellev_index::vector::{BinaryIndex, Coded, Skipped, Ties, VectorIndex};
 use crate::answers::Answers;
 use crate::catalog::Catalog;
 use crate::column::{frame_bytes, Column, Gathering};
-use crate::coordinator::{Epoch, LogPosition};
+use crate::coordinator::{Committed, Epoch, LogPosition};
 use crate::draft::Draft;
 use crate::format::FORMAT_VERSION;
 use crate::format::{
@@ -2488,6 +2488,14 @@ pub struct Figures {
     pub probes: Probes,
     /// As [`State::full_unclustered`], under the writer's [`Merging`].
     pub full_unclustered: usize,
+    /// Whether the segments have a merge due under the writer's [`Merging`],
+    /// as of the last change of segments, or the last
+    /// [`crate::Writer::look_for_merge`]. Worked out with no account of the
+    /// room there is, in memory or on disk: a merge there is no room for is
+    /// due for as long as there is none, with no time limit. A node counts
+    /// those passed over for memory in
+    /// `vellev_merges_skipped_total{reason="no_room_in_memory"}`.
+    pub merge_due: bool,
 }
 
 impl Figures {
@@ -2797,6 +2805,16 @@ impl State {
         self.segments.iter().map(|segment| &segment.meta)
     }
 
+    /// Whether the state holds all of `committed`: it is past it, or at it
+    /// with its head. At one position under another head, the two are of
+    /// histories that parted, as a restore of the coordinator's database
+    /// makes (DW-997).
+    pub fn holds(&self, committed: &Committed) -> bool {
+        let head = committed.manifest.as_ref().map(|head| head.0.as_str());
+        self.position > committed.log_position
+            || (self.position == committed.log_position && self.head.as_deref() == head)
+    }
+
     pub(crate) fn at(&self) -> (LogPosition, Option<String>) {
         (self.position, self.head.clone())
     }
@@ -2829,7 +2847,7 @@ impl State {
         // One that cannot be made now adds nothing: its commit refuses it,
         // unless another write makes it possible in between, and then it is
         // taken uncounted.
-        let _ = draft.batch(mutations.to_vec());
+        let _ = draft.batch(mutations);
         let bytes = draft.held_bytes();
         let (_, wanted) = draft.finish();
         let wanted = wanted
