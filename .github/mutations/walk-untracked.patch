@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
+index 4fe0f8b6..f909607b 100644
+--- a/crates/vellev-storage/src/partition.rs
++++ b/crates/vellev-storage/src/partition.rs
+@@ -810,7 +810,7 @@ impl Ahead {
+                         };
+                         let decoding = key.clone();
+                         let lean = lean.clone();
+-                        let whole = whole.clone();
++                        let whole: Option<crate::freed::Whole> = None;
+                         #[cfg(test)]
+                         let held = partition.decoding.lock().expect("hook lock").clone();
+                         let (head, _whole) = tokio::task::spawn_blocking(account::carried(move || {

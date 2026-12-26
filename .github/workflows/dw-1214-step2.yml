@@ -1,10 +1,13 @@
 # DW-1214 scratch. DO NOT MERGE.
-# `all` must pass. The other job takes the tracker from the segment decode, and
-# copy_decodes must then fail: "the writer decoded beside the copy's".
+# `all` must pass. The other jobs each undo one part, and there the named tests
+# must fail by their own assertions.
+#   walk-untracked    partition a_load_given_up_is_not_freed_while_its_walk_decodes: "freed while the walk decoded"
+#   helper-untracked  copy_decodes: "the writer decoded beside the copy's"
+#                     open_decodes a_copy_load_given_up: "freed while its decodes ran"
 name: DW-1214 step 2
 on:
   push:
-    branches: ['dw-1214-check-21']
+    branches: ['dw-1214-check-22']
 permissions:
   contents: read
 jobs:
@@ -52,8 +55,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: segment-untracked
-            run: -p vellev-node --test copy_decodes
+          - name: walk-untracked
+            run: -p vellev-storage --lib a_load_given_up_is_not_freed
+          - name: helper-untracked
+            run: -p vellev-storage -p vellev-node --test copy_decodes --test open_decodes
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2

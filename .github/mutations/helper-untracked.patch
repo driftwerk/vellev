@@ -1,0 +1,17 @@
+diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
+index 4fe0f8b6..0bc1d757 100644
+--- a/crates/vellev-storage/src/partition.rs
++++ b/crates/vellev-storage/src/partition.rs
+@@ -2105,7 +2105,11 @@ async fn blocking_held<T: Send + 'static>(
+     whole: Option<crate::freed::Whole>,
+     work: impl FnOnce() -> T + Send + 'static,
+ ) -> Result<(T, Option<crate::freed::Whole>)> {
+-    blocking(move || (work(), whole)).await
++    blocking(move || {
++        drop(whole);
++        (work(), None)
++    })
++    .await
+ }
+ 
+ /// Run `work` off the async threads without waiting for a turn: for what
