@@ -754,7 +754,7 @@ impl Framed {
         if body.finalize() != crc {
             return Err(corrupt("checksum mismatch"));
         }
-        Ok((came, header.to_vec()))
+        Ok((came, header))
     }
 }
 

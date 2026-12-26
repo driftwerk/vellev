@@ -736,7 +736,7 @@ async fn a_segments_index_file_is_copied_as_its_copys_or_passed_over_as_unusable
 }
 
 /// Change the format the file under `key` says it is, and nothing else:
-/// damage, which its checksum does not cover for.
+/// the checksum is not made again, so that the file is a damaged one.
 async fn restamped(blobs: &dyn Blobs, key: &str, version: u16) {
     let mut frame = blobs.get(key).await.unwrap().to_vec();
     frame[5..7].copy_from_slice(&version.to_le_bytes());
@@ -797,7 +797,10 @@ async fn a_restore_from_a_source_refuses_a_segment_or_vectors_with_a_damaged_ver
 
         let outcome = restored_from(&target, &writer, &frozen).await;
 
-        assert!(outcome.is_err(), "{key}: {outcome:?}");
+        assert!(
+            matches!(&outcome, Err(StorageError::InvalidMutation(why)) if why.contains("stamped as file format")),
+            "{key}: {outcome:?}"
+        );
         assert_eq!(target.committed().await, before, "{key}");
     }
 }

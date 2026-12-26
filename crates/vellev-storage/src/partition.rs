@@ -3324,7 +3324,10 @@ impl Writer {
     /// as every load of the source passed it over; one the source cannot
     /// give fails the copy, as any file it cannot give does. A whole one
     /// stamped newer than this release reads, or the index of this segment
-    /// stamped newer than this writer writes, fails it too.
+    /// stamped newer than this writer writes, fails it too. A backup or a
+    /// shipped history gives an index it does not list as damaged, so that
+    /// one is passed over. A segment whose index is passed over has none in
+    /// the copy.
     ///
     /// The segment the live state holds under the key the source's had,
     /// `donor`, is taken for the copy if the copy is proved to be that
@@ -3417,9 +3420,10 @@ impl Writer {
             return Ok(());
         };
         let remedy = match version <= FORMAT_VERSION {
-            true => {
-                format!("Let every node write format {version} (VELLEV_MAX_FORMAT={version}) first")
-            }
+            true => format!(
+                "If a newer node wrote it, let every node write format {version} \
+                 (VELLEV_MAX_FORMAT={version}) first"
+            ),
             false => format!(
                 "This release reads formats up to {FORMAT_VERSION}: restore with the release \
                  that wrote it"
@@ -3428,7 +3432,7 @@ impl Writer {
         Err(StorageError::InvalidMutation(format!(
             "{key} is stamped as file format {version}, and this cluster writes format \
              {writes}: a restore from it would leave files the release before cannot read. \
-             {remedy}. If no release wrote that format, the file is damaged"
+             {remedy}. If none did, the file is damaged"
         )))
     }
 
