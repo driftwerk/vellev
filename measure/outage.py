@@ -264,9 +264,21 @@ def fill():
         if status != 200:
             print(f"FILL publishing: {status} {said[:200]}", flush=True)
         time.sleep(8)
-    time.sleep(30)
-    assert not target or held_mib() >= target, f"holds {held_mib()} MiB, not {target}"
-    print(f"FILL held after publishing: {held_mib()} MiB", flush=True)
+    # Measured once the tenant answers, and asked while it is: over the memory
+    # budget, one unused for a second may be let go, and the gauge then reads 0.
+    held, answered = 0, False
+    for _ in range(200):
+        status, _said = call("POST", f"/v1/tenants/{names[0]}/collections/docs/list", json.dumps({"limit": 1}).encode())
+        answered = answered or status == 200
+        # Well inside that second. The gauge is as of the node's last sweep.
+        time.sleep(0.3)
+        if status == 200:
+            held = max(held, held_mib())
+            if target and held >= target:
+                break
+    assert answered, "the tenant never answered"
+    assert not target or held >= target, f"holds {held} MiB, not {target}"
+    print(f"FILL held after publishing: {held} MiB", flush=True)
     print(f"FILL published on 4 GiB: {taken + 1} writes of {count} rows; {state()}", flush=True)
     inside("; ".join(f"chmod 555 {b}" for b in blocks))
     remake(int(os.environ.get("BACKLOG_GB") or NODE_MEMORY))
@@ -449,6 +461,24 @@ def said_stored(counted_):
     each = ", ".join(f"{kind} {n} files {b} bytes" for kind, (n, b) in sorted(kinds.items()))
     return f"{sum(n for n, _ in kinds.values())} files {sum(b for _, b in kinds.values())} bytes ({each})" + (f", {vanished} vanished while counted" if vanished else "")
 
+def queued(label):
+    """What the node said of its opens taking turns, since it was made."""
+    logs = subprocess.run(["docker", "logs", CONTAINER], capture_output=True, text=True, errors="replace")
+    waited = []
+    for line in (logs.stdout + logs.stderr).splitlines():
+        if "waiting in line" in line or "waiting for room to replay" in line or "replaying the backlog" in line:
+            try:
+                said = json.loads(line)
+                fields = said["fields"]
+                waited.append(f"{said['timestamp'][11:23]} {fields.get('tenant')} {fields['message']} {fields.get('waited', '')}".strip())
+            except (ValueError, KeyError):
+                waited.append(line[:200])
+    behind = sum("waiting" in line for line in waited)
+    print(f"QUEUE {label}: {behind} waits said; " + " | ".join(waited), flush=True)
+    queues[label] = behind
+
+queues = {}
+
 def restarts(starts=RESTARTS, label="RESTART", more=False):
     """Each start is a life. Nothing warms a tenant the node writes for, so one
     write of 10 rows opens it; no other load."""
@@ -507,6 +537,7 @@ def restarts(starts=RESTARTS, label="RESTART", more=False):
         print(f"{label} {n}: stored after {said_stored(stored(live=not life['died']))}{'' if life['died'] else ', the node still up'}", flush=True)
         if label.startswith("P-"):
             trace(label, life, opened, said_before)
+            queued(label)
         # The last is left as it is, so that its rows are counted on the node
         # in its own memory.
         if n == starts and not more:
@@ -742,6 +773,14 @@ def first_starts(order):
         print(f"COPY {label}: {verdict} memory_peak={top}MiB oom={first['oom']} oom_kill={first['oom_kill']} killed={first['died']} write_answered={first['opened'] is not None} "
               f"peak={first['peak']}MiB missing={lost} counted_on={how}", flush=True)
         results.append((arm, verdict, lost))
+    # QUEUED=1: the case is about opens taking turns, and a copy of the fix in
+    # which none waited shows nothing about that.
+    if os.environ.get("QUEUED"):
+        fixed = [label for label in queues if label.startswith("P-")]
+        waited = [label for label in fixed if queues[label]]
+        print(f"QUEUED: opens waited their turn in {len(waited)} of {len(fixed)} copies of the fix", flush=True)
+        if len(waited) != len(fixed) or not fixed:
+            results.append(("P", "FAIL", 0))
     for arm, name in (("M", "main"), ("P", "the fix"), ("W", "the way out")):
         mine = [verdict for a, verdict, _ in results if a == arm]
         print(f"FIRST {name}: {mine.count('PASS')} passed, {mine.count('UNSETTLED')} unsettled, "
