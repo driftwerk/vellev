@@ -852,6 +852,11 @@ impl Partition {
         self.state.figures()
     }
 
+    /// As [`Blobs::keeps_local`], of the store the partition's files are in.
+    pub fn keeps_local(&self) -> bool {
+        self.blobs.keeps_local()
+    }
+
     /// About how many bytes a checkpoint took out of this partition's state
     /// and has yet to free: a merge's replaced segments, with the rows of
     /// the flush committed with it. Not in [`Self::figures`], and held to
@@ -7170,6 +7175,9 @@ impl Blobs for Overlay {
         }
         self.put_by_the_restore(key)?;
         self.primary.local(key).await
+    }
+    fn keeps_local(&self) -> bool {
+        self.primary.keeps_local()
     }
     fn parts<'a>(&'a self, key: &'a str) -> futures::stream::BoxStream<'a, Result<Bytes>> {
         use futures::StreamExt;

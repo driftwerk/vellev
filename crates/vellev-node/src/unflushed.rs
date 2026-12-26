@@ -260,7 +260,7 @@ pub(crate) enum Refusal {
     /// It would not fit unless it only corrects: to be asked again with
     /// [`Share::corrects`] said.
     LookUp,
-    /// Only what its tenant's rows not yet flushed weigh keeps it out: they
+    /// Only the vectors of its tenant's rows not yet flushed keep it out: they
     /// are to be flushed, and the write tried again.
     Unflushed,
     /// Dead rows take the tenant, at `held` bytes with this write and those
@@ -692,9 +692,14 @@ impl Unflushed {
             // For good only where it is too much with nothing else under
             // way: that may yet come to nothing, or be this very write.
             if alone > allowed {
-                // What those rows come to once flushed is not counted here:
-                // the write may still be refused for good after the flush.
-                if alone - figures.unflushed_live <= allowed && !work.failing() {
+                // A flush frees their vectors only where they are then read
+                // from local disk. What it adds is not counted here: the
+                // write may still be refused for good after it.
+                let frees = match work.writer.partition().keeps_local() {
+                    true => figures.unflushed_vectors,
+                    false => 0,
+                };
+                if alone - frees <= allowed && !work.failing() {
                     return Err(Refusal::Unflushed);
                 }
                 return Err(Refusal::Refused(NodeError::OverCapacity {

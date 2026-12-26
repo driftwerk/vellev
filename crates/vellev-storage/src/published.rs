@@ -225,6 +225,7 @@ impl Published {
             unflushed: state.unflushed(),
             unflushed_bytes: state.unflushed_bytes(),
             unflushed_live: state.unflushed_live(),
+            unflushed_vectors: state.unflushed_vectors(),
             ..*figures
         };
         debug_assert_eq!(

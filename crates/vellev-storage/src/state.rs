@@ -1663,6 +1663,11 @@ fn row_bytes(Row { object, .. }: &Row) -> usize {
     object_bytes(object)
 }
 
+/// What `object`'s vector takes of [`object_bytes`].
+fn vector_bytes(object: &Object) -> usize {
+    object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
+}
+
 /// As [`row_bytes`], of an object.
 pub(crate) fn object_bytes(object: &Object) -> usize {
     let properties: usize = object
@@ -1678,7 +1683,7 @@ pub(crate) fn object_bytes(object: &Object) -> usize {
                 }
         })
         .sum();
-    ROW_BYTES + properties + object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
+    ROW_BYTES + properties + vector_bytes(object)
 }
 
 /// What the memtable's rows come to, added to as each is applied, dead or
@@ -1743,6 +1748,8 @@ struct Memtable {
     deaths: usize,
     /// What the dead among `rows` take of `bytes`.
     dead_bytes: usize,
+    /// What the vectors of the live among `rows` take.
+    vectors: usize,
     tombstones: Vec<RowKey>,
     indexes: Indexes,
     /// About how many bytes `rows` take, with what indexes them.
@@ -2522,6 +2529,8 @@ pub struct Figures {
     pub unflushed_bytes: usize,
     /// As [`State::unflushed_live`].
     pub unflushed_live: usize,
+    /// What the vectors of the live rows not yet flushed take.
+    pub unflushed_vectors: usize,
     /// Segments with an index file, and their rows as written.
     pub clustered: usize,
     pub clustered_rows: u64,
@@ -2583,6 +2592,7 @@ impl State {
             unflushed: self.unflushed(),
             unflushed_bytes: self.unflushed_bytes(),
             unflushed_live: self.unflushed_live(),
+            unflushed_vectors: self.unflushed_vectors(),
             probes: self.probes(),
             ..Figures::default()
         };
@@ -2728,6 +2738,12 @@ impl State {
     pub fn unflushed_live(&self) -> usize {
         let memtable = &self.memtable;
         live_share(self.unflushed_bytes(), memtable.bytes, memtable.dead_bytes)
+    }
+
+    /// What the vectors of the live rows not yet flushed take: what a flush
+    /// frees where they are then read from local disk.
+    pub fn unflushed_vectors(&self) -> usize {
+        self.memtable.vectors
     }
 
     /// How many rows are live. What a writer does in memory as it commits
@@ -3117,12 +3133,14 @@ impl State {
                     dead,
                     deaths,
                     dead_bytes,
+                    vectors,
                     indexes,
                     ..
                 } = &mut self.memtable;
                 if !dead[row] {
                     *deaths += 1;
                     *dead_bytes += object_bytes(&rows[row].object);
+                    *vectors -= vector_bytes(&rows[row].object);
                 }
                 dead[row] = true;
                 (rows.as_slice(), &*indexes, row)
@@ -3440,6 +3458,7 @@ impl State {
                         object: object.clone(),
                     };
                     self.memtable.bytes += row_bytes(&row);
+                    self.memtable.vectors += vector_bytes(&row.object);
                     self.memtable.sizes.add(&row);
                     self.memtable.rows.push(row);
                     self.memtable.dead.push(false);
@@ -4287,6 +4306,7 @@ impl State {
                         self.memtable.dead[*row] = true;
                         self.memtable.deaths += 1;
                         self.memtable.dead_bytes += object_bytes(&self.memtable.rows[*row].object);
+                        self.memtable.vectors -= vector_bytes(&self.memtable.rows[*row].object);
                     }
                     !still
                 })

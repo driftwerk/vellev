@@ -145,6 +145,12 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     fn lands_within(&self) -> Duration {
         Duration::ZERO
     }
+    /// Whether what is put here has a copy on local disk, so that a flushed
+    /// segment's vectors are read in place there and no longer held in
+    /// memory. By default not. A store over another forwards this.
+    fn keeps_local(&self) -> bool {
+        false
+    }
     /// The copy of the file on local disk, if the store has one there now.
     /// Nothing is fetched for it: a store that keeps copies makes one of
     /// each file as it is read or written. The copy is never written again
@@ -1946,6 +1952,10 @@ impl Blobs for ObjectBlobs {
         }
     }
 
+    fn keeps_local(&self) -> bool {
+        cfg!(unix) && self.root.is_some()
+    }
+
     async fn local(&self, key: &str) -> Result<Option<Local>> {
         let Some(path) = self.root.as_ref().filter(|_| is_plain(key)) else {
             return Ok(None);
@@ -2903,6 +2913,10 @@ impl Blobs for CachedBlobs {
 
     fn lands_within(&self) -> Duration {
         self.inner.lands_within()
+    }
+
+    fn keeps_local(&self) -> bool {
+        cfg!(unix)
     }
 
     async fn local(&self, key: &str) -> Result<Option<Local>> {

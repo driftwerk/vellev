@@ -40,12 +40,29 @@ struct Store {
     /// Writes of the log wait while this is set, and are counted.
     holding_log: AtomicBool,
     held_log: AtomicUsize,
+    /// Where its files are, for a store that keeps them on local disk.
+    _directory: Option<tempfile::TempDir>,
 }
 
 impl Store {
     fn new() -> Arc<Self> {
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        Self::over(ObjectBlobs::new(memory), None)
+    }
+
+    /// One whose flushed vectors are read from local disk, so that a flush
+    /// frees them.
+    fn on_disk() -> Arc<Self> {
+        let directory = tempfile::tempdir().unwrap();
+        let local = object_store::local::LocalFileSystem::new_with_prefix(directory.path());
+        let inner = ObjectBlobs::on_disk(Arc::new(local.unwrap()), directory.path());
+        Self::over(inner, Some(directory))
+    }
+
+    fn over(inner: ObjectBlobs, directory: Option<tempfile::TempDir>) -> Arc<Self> {
         Arc::new(Self {
-            inner: ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+            inner,
+            _directory: directory,
             failing: Mutex::default(),
             holding: AtomicBool::new(false),
             held: AtomicUsize::new(0),
@@ -95,6 +112,12 @@ impl Blobs for Store {
     }
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         self.inner.delete(key).await
+    }
+    fn keeps_local(&self) -> bool {
+        self.inner.keeps_local()
+    }
+    async fn local(&self, key: &str) -> vellev_storage::Result<Option<vellev_storage::Local>> {
+        self.inner.local(key).await
     }
 }
 
@@ -1864,11 +1887,14 @@ async fn until_refused(tenant: &Tenant) -> (Vec<Mutation>, NodeError) {
     panic!("never refused");
 }
 
-/// Rows not yet flushed take more than they will once flushed: a write that
-/// only they keep out is told to try again, and is taken once they are.
+/// Where flushed vectors are read from local disk, a write that only the
+/// unflushed ones keep out is told to try again, and is taken once they are
+/// flushed.
 #[tokio::test]
 async fn a_write_that_fits_once_the_unflushed_are_flushed_is_told_to_try_again() {
-    let node = node_of_capacity(200 * 1024);
+    let node = node_on(Store::on_disk(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+    });
     let acme = tenant(&node, "acme").await;
 
     let (batch, refused) = until_refused(&acme).await;
@@ -1884,7 +1910,7 @@ async fn a_write_that_fits_once_the_unflushed_are_flushed_is_told_to_try_again()
 /// Where the flush it is to wait for fails, it is refused for good instead.
 #[tokio::test]
 async fn a_write_waiting_on_a_flush_that_fails_is_refused_for_good() {
-    let store = Store::new();
+    let store = Store::on_disk();
     let node = node_on(store.clone(), |settings| {
         settings.tenant_capacity = Some(200 * 1024);
         settings.flush_backoff = Duration::from_secs(60);
@@ -1902,7 +1928,7 @@ async fn a_write_waiting_on_a_flush_that_fails_is_refused_for_good() {
 /// cause no more than one further flush between them.
 #[tokio::test]
 async fn retries_refused_while_a_flush_is_under_way_cause_at_most_one_more() {
-    let store = Store::new();
+    let store = Store::on_disk();
     let node = node_on(store.clone(), |settings| {
         settings.tenant_capacity = Some(200 * 1024);
     });
@@ -1933,4 +1959,36 @@ async fn retries_refused_while_a_flush_is_under_way_cause_at_most_one_more() {
 
     let flushes = store.vectors_put.load(Ordering::SeqCst);
     assert!((1..=2).contains(&flushes), "{flushes} flushes");
+}
+
+/// Rows with no vector come to no less once flushed: a write that does not
+/// fit beside them is refused for good at once, wherever the store is.
+#[tokio::test]
+async fn rows_without_vectors_are_refused_for_good_at_once() {
+    let node = node_on(Store::on_disk(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+    });
+    let acme = tenant(&node, "acme").await;
+
+    let mut refused = None;
+    for n in 0..1000u128 {
+        let batch: Vec<Mutation> = (n * 10..n * 10 + 10)
+            .map(|n| {
+                let mut row = note(n);
+                if let Mutation::Upsert { vector, .. } = &mut row {
+                    *vector = None;
+                }
+                row
+            })
+            .collect();
+        if let Err(error) = acme.write(batch).await {
+            refused = Some(error);
+            break;
+        }
+    }
+
+    assert!(
+        matches!(refused, Some(NodeError::OverCapacity { .. })),
+        "{refused:?}"
+    );
 }
