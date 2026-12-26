@@ -1050,24 +1050,18 @@ impl Inner {
         // bound, so that the logs are not in memory beside the rows (DW-1214).
         let (of, part) = (key(tenant), self.lot_bytes());
         let (blobs, commits) = (self.blobs.clone(), self.coordinator.clone());
+        // A writer that waits for this copy to go waits for it to be freed,
+        // one whose load fails among them.
+        let gone = &opening.kept;
         let follower = self
             .loads
             .of(|| {
-                Box::pin(async {
-                    match part {
-                        Some(part) => {
-                            Follower::open_in_parts(of, blobs, commits, &committed, part).await
-                        }
-                        None => Follower::open_through(of, blobs, commits, &committed).await,
-                    }
-                })
+                Box::pin(Follower::open_closing(
+                    of, blobs, commits, &committed, part, gone,
+                ))
             })
             .await?;
         follower.loading_into(self.loads.clone());
-        // A writer that waits for this copy to go waits for it to be freed.
-        follower
-            .partition()
-            .closing_once_freed(opening.kept.clone());
         self.copies_opened.fetch_add(1, Ordering::Relaxed);
         let followed = Arc::new(Followed {
             follower,
