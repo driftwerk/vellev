@@ -20,9 +20,9 @@ use vellev_embed::{EmbedError, Embedders};
 use vellev_storage::account::Loads;
 use vellev_storage::blobs::{Blobs, SpillFigures};
 use vellev_storage::coordinator::{
-    Acquired, Clock, Coordinator, CoordinatorError, Generation, Lease, Lineage, LogPosition,
-    ManifestRef, PartitionKey, Point, Restore, RestorePoint, Restored, SystemClock, TenantKey,
-    Versions, MAX_RESTORE_WINDOW,
+    Acquired, Clock, Coordinator, CoordinatorError, Lease, Lineage, LogPosition, ManifestRef,
+    PartitionKey, Point, Restore, RestorePoint, Restored, SystemClock, TenantKey, Versions,
+    MAX_RESTORE_WINDOW,
 };
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION, LEFT_OUT_FORMAT};
 use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
@@ -1695,9 +1695,9 @@ impl Tenant {
         Ok(cleaned.unwrap_or(0))
     }
 
-    /// The generation of the lease this node writes the tenant under.
-    pub(crate) fn generation(&self) -> Generation {
-        self.work.writer.lease().generation
+    /// The lease this node writes the tenant under.
+    pub(crate) fn lease(&self) -> Lease {
+        self.work.writer.lease().clone()
     }
 
     /// Put the tenant back as it stood at `head`, as `restore` asks, and
