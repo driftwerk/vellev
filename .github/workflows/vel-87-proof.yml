@@ -1,0 +1,77 @@
+name: VEL-87 proof (DO NOT MERGE)
+
+on:
+  push:
+    branches: [vel-87-proof]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  fixed:
+    name: The fixed test, 100 times beside busy processes
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked -p vellev-node --test gather -- -D warnings
+      - run: cargo test --locked -p vellev-node --test gather --no-run
+      - name: The whole of gather.rs once
+        run: cargo test --locked -p vellev-node --test gather
+      - name: 100 runs
+        run: |
+          for n in $(seq "$(( $(nproc) * 2 ))"); do timeout 35m sh -c 'while :; do :; done' & done
+          failed=0
+          for i in $(seq 100); do
+            if ! timeout 120 cargo test --locked -p vellev-node --test gather -- \
+              a_commit_waiting > run.log 2>&1; then
+              failed=$((failed + 1))
+              echo "run $i failed"; grep -A4 -E "panicked|test result" run.log || tail -20 run.log
+            fi
+          done
+          echo "VEL87 SUMMARY fixed: $failed of 100 runs failed"
+          kill $(jobs -p) || true
+          test "$failed" = 0
+
+  fault:
+    name: The fault put back
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Reads that do not wait with readable()
+        run: |
+          sed -i -E '/^\s*[A-Za-z_.()]+\.readable\(\)\.await;$/d' crates/vellev-node/src/reading.rs
+          git diff --stat
+          git diff crates/vellev-node/src/reading.rs
+          test "$(git diff --numstat crates/vellev-node/src/reading.rs | cut -f2)" = 6
+      - run: cargo test --locked -p vellev-node --test gather --no-run
+      - name: Each of the two tests, five times
+        run: |
+          for t in one_worker two_workers; do
+            failed=0
+            for i in 1 2 3 4 5; do
+              if ! timeout 200 cargo test --locked -p vellev-node --test gather -- --exact \
+                "a_commit_waiting_for_a_search_on_${t}_holds_up_no_timer_and_no_lease" \
+                > run.log 2>&1; then failed=$((failed + 1)); fi
+              echo "--- $t run $i"; grep -A6 -E "panicked" run.log | head -30; grep "test result" run.log || true
+            done
+            echo "VEL87 SUMMARY fault $t: $failed of 5 runs failed"
+          done
+
+  steady:
+    name: A writer among readers that keep coming
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          rustc --edition 2021 -O probes/vel87_steady.rs -o "$RUNNER_TEMP/steady"
+          timeout 10m "$RUNNER_TEMP/steady"
