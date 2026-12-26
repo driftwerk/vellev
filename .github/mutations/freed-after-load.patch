@@ -1,0 +1,20 @@
+diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
+index 0b5a9f6c..4bad2dc1 100644
+--- a/crates/vellev-storage/src/partition.rs
++++ b/crates/vellev-storage/src/partition.rs
+@@ -2132,7 +2132,6 @@ impl Follower {
+     ) -> Result<Self> {
+         let mut partition = Partition::empty(key, blobs, committed.incarnation);
+         partition.commits = Some(commits);
+-        partition.closing_once_freed(gone.clone());
+         let partition = Arc::new(partition);
+         match part_bytes {
+             Some(part) => partition.load_in_parts(committed, part.max(1)).await?,
+@@ -2142,6 +2141,7 @@ impl Follower {
+                     .await?;
+             }
+         }
++        partition.closing_once_freed(gone.clone());
+         Ok(Self(partition))
+     }
+ 

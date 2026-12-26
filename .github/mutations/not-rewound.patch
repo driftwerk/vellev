@@ -1,0 +1,13 @@
+diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
+index 0b5a9f6c..86e54762 100644
+--- a/crates/vellev-storage/src/partition.rs
++++ b/crates/vellev-storage/src/partition.rs
+@@ -422,7 +422,7 @@ impl InParts {
+             };
+             if let Some(after) = self.rewind.take() {
+                 let head = log.prev.clone();
+-                self.partition.changing(|now| now.rewound(after, head));
++                let _ = (after, head);
+             }
+             self.run.push((key, log));
+             self.bytes += length;

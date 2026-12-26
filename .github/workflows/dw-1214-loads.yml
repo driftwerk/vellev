@@ -1,0 +1,45 @@
+# DW-1214 scratch. DO NOT MERGE.
+# `all` must pass. Each other job takes out one change and runs the test that
+# should then fail, so for those a failing test is the expected result.
+name: DW-1214 failed loads
+on:
+  push:
+    branches: ['dw-1214-check-*']
+permissions:
+  contents: read
+jobs:
+  all:
+    name: All in place
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - name: copy_load
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-node --test copy_load --no-fail-fast
+      - name: lots
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vellev-storage --test lots --no-fail-fast
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p vellev-node -p vellev-storage --all-targets --keep-going -- -D warnings
+  without:
+    name: Without ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: not-shared, run: -p vellev-node --test copy_load -- reads_are_all_told}
+          - {name: freed-after-load, run: -p vellev-node --test copy_load -- a_writer_waits}
+          - {name: not-rewound, run: -p vellev-storage --test lots -- a_copy_loaded_in_parts_over_a_checkpoint}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - run: git apply .github/mutations/${{ matrix.name }}.patch
+      - run: cargo test --locked ${{ matrix.run }}
