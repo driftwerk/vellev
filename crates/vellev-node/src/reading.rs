@@ -809,7 +809,7 @@ impl Node {
         tenant: &TenantId,
         warmed: Option<usize>,
     ) -> Result<(Arc<Followed>, bool)> {
-        let (following, joined) = {
+        let (following, joined, asking) = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -820,15 +820,17 @@ impl Node {
             }
             let following = open.followers.entry(tenant.clone()).or_default().clone();
             following.asking.fetch_add(1, Ordering::Relaxed);
+            // Beside the count, so that the read is counted as gone however
+            // it ends, a panic included.
+            let asking = Asking(self.0.clone(), tenant.clone(), following.clone());
             // What had failed before this read asked, and nothing after.
             let joined = following.failures();
-            (following, joined)
+            (following, joined, asking)
         };
         let opened = Arc::new(AtomicBool::new(false));
         let (inner, id, opening) = (self.0.clone(), tenant.clone(), opened.clone());
         let followed = tokio::spawn(async move {
-            // Counted as gone however the load ends, a panic included.
-            let _asked = Asking(&inner, &id, &following);
+            let _asking = asking;
             let open = || async {
                 if let Some(error) = following.failed_since(joined) {
                     return Err(error);
@@ -1212,11 +1214,11 @@ pub(crate) type Followers = HashMap<TenantId, Following>;
 
 /// One read asking for a copy, no longer counted once this is dropped: see
 /// [`Inner::asked`].
-struct Asking<'a>(&'a Inner, &'a TenantId, &'a Following);
+struct Asking(Arc<Inner>, TenantId, Arc<Following>);
 
-impl Drop for Asking<'_> {
+impl Drop for Asking {
     fn drop(&mut self) {
-        self.0.asked(self.1, self.2);
+        self.0.asked(&self.1, &self.2);
     }
 }
 
