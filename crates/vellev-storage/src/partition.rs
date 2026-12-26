@@ -410,11 +410,13 @@ impl InParts {
             let (key, log) = match (held, stored) {
                 (Some(log), _) => (key, log),
                 (None, Some(stored)) => {
-                    blocking(move || {
+                    let whole = self.partition.state.whole();
+                    let (decoded, _whole) = blocking(move || {
                         let log: Result<LogSegment> = decode(&key, Kind::Log, &stored);
-                        log.map(|log| (key, log))
+                        (log.map(|log| (key, log)), whole)
                     })
-                    .await??
+                    .await?;
+                    decoded?
                 }
                 (None, None) => {
                     return Err(StorageError::corrupt(&key, "a log to replay was not read"));
@@ -674,6 +676,8 @@ struct Ahead {
     floor: Option<u64>,
     /// What may be held of the logs, if the walk is bounded.
     lean: Option<Arc<Lean>>,
+    /// Held by each decode under way, as what the state is freed with.
+    whole: Option<crate::freed::Whole>,
 }
 
 impl Ahead {
@@ -685,6 +689,7 @@ impl Ahead {
             incarnation: committed.incarnation,
             floor: None,
             lean: None,
+            whole: None,
         }
     }
 
@@ -1798,6 +1803,7 @@ impl Partition {
         let mut expected = committed.log_position;
         let mut ahead = Ahead::new(committed);
         ahead.lean = lean.clone();
+        ahead.whole = self.state.whole();
         let checkpoint = loop {
             let key = match cursor {
                 reached if reached.as_deref() == known && expected == position => break None,
@@ -1919,15 +1925,20 @@ impl Partition {
                     .await
                     .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
                 let working = decodes.clone();
-                let loaded = blocking(move || {
+                // What is decoded is part of what the state is freed with,
+                // also where the load ends first (DW-1214).
+                let whole = self.state.whole();
+                let (loaded, _whole) = blocking(move || {
                     // Held until the work ends, whoever stops waiting for it.
                     let _slot = slot;
                     working.held_here();
-                    threads.run(move || {
+                    let loaded = threads.run(move || {
                         let mut file: SegmentFile = decode(&key, Kind::Segment, &bytes)?;
                         let vectors = vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
                         Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
-                    })
+                    });
+                    // In this order: what was decoded goes first.
+                    (loaded, whole)
                 })
                 .await?;
                 // Held until it is decoded, unless the open ends first.

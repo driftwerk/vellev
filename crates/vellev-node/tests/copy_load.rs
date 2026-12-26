@@ -339,6 +339,11 @@ async fn a_writer_that_comes_after_a_failed_load_waits_for_what_it_held() {
         let node = node.clone();
         async move { node.tenant(&tenant()).await.map(|_| ()) }
     });
+    // One that did not wait may have come and gone.
+    until("the writer did not come to the copy", || {
+        node.replay_marks() == 1 || writer.is_finished()
+    })
+    .await;
     a_while().await;
     assert!(
         !writer.is_finished(),

@@ -750,8 +750,8 @@ pub enum NodeError {
     /// Looking a key up failed; each ask waiting on the lookup is told.
     #[error("looking the key up failed: {0}")]
     KeyLookup(Arc<StorageError>),
-    /// A copy's load failed with these reads waiting on it: each is given
-    /// its error.
+    /// A copy's load failed with other reads waiting on it: each is given
+    /// its error, the read that did the load too.
     #[error(transparent)]
     LoadFailed(Arc<StorageError>),
     /// Looking a key up panicked; each ask waiting on the lookup is told,
@@ -4923,10 +4923,7 @@ impl Inner {
         };
         // With a bound on unflushed rows, a long replay is flushed in lots
         // as it goes, rather than held whole.
-        let lot_bytes = self
-            .unflushed
-            .limit()
-            .map(|limit| limit / LOTS_OF_THE_BOUND);
+        let lot_bytes = self.lot_bytes();
         let opening = async {
             let (blobs, coordinator) = (self.blobs.clone(), self.coordinator.clone());
             let lease = lease.clone();
