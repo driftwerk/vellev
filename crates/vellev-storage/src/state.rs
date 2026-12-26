@@ -2537,22 +2537,17 @@ impl State {
         self.built_took = built;
         self.built_over = self.live.len();
         let unread = |segment: &&mut Segment| segment.charged.is_none();
-        let (count, read) = (self.segments.iter_mut().filter(unread))
-            .fold((0, 0), |(count, read), segment| {
-                (count + 1, read + segment.resident)
-            });
+        let read: usize = (self.segments.iter_mut().filter(unread))
+            .map(|segment| segment.resident)
+            .sum();
         let excess = took as i128 - read as i128;
         for segment in self.segments.iter_mut().filter(unread) {
-            // Where those read are reckoned at nothing, as segments of
-            // tombstones alone are, there are no sizes to share it by.
-            let share = match read {
-                0 => excess / count,
-                _ => excess * segment.resident as i128 / read as i128,
-            };
+            let share = excess * segment.resident as i128 / read.max(1) as i128;
             segment.charged = Some(share as isize);
         }
-        // With none read, it is no segment's.
-        if count == 0 {
+        // With none read, it is no segment's. One read is reckoned at some
+        // bytes even with no rows, so it has a size to take its share by.
+        if read == 0 {
             self.built_took += excess as isize;
         }
     }
@@ -4930,10 +4925,10 @@ mod tests {
         assert_eq!(built.state.charge(), 0);
     }
 
-    /// M6-R2b: what a load took for segments of tombstones alone, which are
-    /// reckoned at nothing, is charged to them all the same.
+    /// M6-R2b: what a load took is charged whether it read no segment, so
+    /// that none has a share of it, or only segments of tombstones.
     #[test]
-    fn what_tombstones_alone_took_is_charged() {
+    fn what_a_load_took_is_charged_where_it_read_no_rows() {
         let mut built = Built::new(&[]);
         built.commit(two_shapes(&[0]));
         built.commit((0..100).map(|n| titled(0, n, 2)).collect());
@@ -4942,14 +4937,17 @@ mod tests {
             built.commit(deleted.map(|n| delete(0, n)).collect());
             built.flush();
         }
-        for segment in &mut built.state.segments[1..] {
-            assert_eq!(segment.resident, 0, "reckoned at nothing");
-            segment.charged = None;
-        }
+        // Every segment held already, and charged.
         built.state.charge_segments(10_000, 0, 0);
         assert_eq!(built.state.charge(), 10_000);
-        let shares: Vec<_> = built.state.segments.iter().map(|s| s.charged).collect();
-        assert_eq!(shares, [Some(0), Some(5_000), Some(5_000)]);
+        // Those of tombstones alone read, the one of rows held.
+        let mut read = 0;
+        for segment in &mut built.state.segments[1..] {
+            segment.charged = None;
+            read += segment.resident as isize;
+        }
+        built.state.charge_segments(10_000, 0, 0);
+        assert_eq!(built.state.charge(), 10_000 - read);
     }
 
     /// A collection dropped beside a live one in a segment counts for
