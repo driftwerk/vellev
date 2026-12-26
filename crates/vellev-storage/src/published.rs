@@ -196,10 +196,7 @@ impl Published {
         let mut figures = state.figures();
         if let Some((merging, spilled)) = &*self.merging.lock().expect("merging lock") {
             figures.full_unclustered = state.full_unclustered(merging);
-            let due = match self.reclaiming() {
-                true => state.merge_reclaiming(&merging.reclaiming(), *spilled),
-                false => state.merge_within(merging, *spilled),
-            };
+            let due = state.merge_within(merging, *spilled);
             figures.merge_due = due.0.is_some();
         }
         *self.figures.lock().expect("figures lock") = figures;
