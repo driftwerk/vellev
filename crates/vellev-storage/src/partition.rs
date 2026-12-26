@@ -23,6 +23,7 @@ use crate::backups::{Choices, Held};
 use crate::blobs::{
     is_plain, Author, Blobs, Disk, Layout, Linked, Listed, Local, Spills, Transfers,
 };
+use crate::cache_counts::CacheCounts;
 use crate::catalog::Catalog;
 use crate::column::{self, Column, Gathering};
 use crate::coordinator::{
@@ -818,13 +819,15 @@ impl Partition {
     ///
     /// With neither, a store that keeps copies fetches the file into its
     /// copy, a part at a time, and the copy is read in place. Vectors a
-    /// store keeps copies of are never read whole into memory: they may be
-    /// more than it holds. A copy whose disk does not answer, or does not
-    /// take the file, fails the load, to be tried again, and one that
-    /// answers slowly is waited for as long as it gets on. Only from a
-    /// store that keeps no copies at all, which a node is not run on, are
-    /// they fetched and held in memory; and anywhere but on Unix, where no
-    /// file is read in place.
+    /// store keeps copies of are not read whole into memory, but for the
+    /// last case below: they may be more than it holds. A copy whose disk
+    /// does not answer, or does not take the file, fails the load, to be
+    /// tried again, and one that answers slowly is waited for as long as it
+    /// gets on. Only from a store that keeps no copies at all, which a node
+    /// is not run on, are they fetched and held in memory; anywhere but on
+    /// Unix, where no file is read in place; and where each copy fetched is
+    /// taken away before it is read, which is counted
+    /// ([`CacheCounts::vectors_held`]).
     async fn column(&self, key: &str, held: Option<Column>) -> Result<Column> {
         self.own(key)?;
         let in_place = cfg!(unix);
@@ -855,9 +858,14 @@ impl Partition {
             // Taken away each time it was fetched, as a cache with too
             // little room may: read from the store into memory, slowly,
             // and not failed as a damaged file.
-            None | Some(Mapped::Gone) => {
+            kept @ (None | Some(Mapped::Gone)) => {
                 let (name, bytes) = (key.to_string(), self.blobs.get(key).await?);
-                blocking(move || Column::decode(&name, &bytes)).await?
+                let column = blocking(move || Column::decode(&name, &bytes)).await??;
+                // None is a store that keeps no copy to vanish.
+                if kept.is_some() {
+                    CacheCounts::process().vector_held();
+                }
+                Ok(column)
             }
         }
     }
@@ -892,7 +900,8 @@ impl Partition {
     /// `key`, read in place from the store's copy on local disk: the copy
     /// the put made, or, if that is not there or not whole, one fetched
     /// afresh, as a load would. `held`, the column as built, is kept only
-    /// where the store keeps no copies at all, or anywhere but on Unix.
+    /// where the store keeps no copies at all, anywhere but on Unix, or
+    /// where each copy fetched is taken away before it is read.
     ///
     /// A store meant to keep copies whose disk does not take one, or does
     /// not answer in time, fails the build at once: nothing is committed,
@@ -933,7 +942,10 @@ impl Partition {
                 )),
                 // Taken away each time it was fetched: the caller reads the
                 // file as it reads one with no copy on local disk.
-                Some(Mapped::Gone) => Ok(None),
+                Some(Mapped::Gone) => {
+                    CacheCounts::process().vector_held();
+                    Ok(None)
+                }
             }
         };
         match read.await {
@@ -9075,6 +9087,7 @@ mod tests {
         let column = writer.partition.column(&key, None).await;
         assert!(column.is_ok(), "{column:?}");
         assert_eq!(taking.fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(CacheCounts::process().vectors_held(), 0);
     }
 
     /// A copy taken away every time it is fetched is read from the store
@@ -9096,6 +9109,38 @@ mod tests {
         let column = writer.partition.column(&key, None).await;
         assert!(column.is_ok(), "{column:?}");
         assert_eq!(taking.fetches.load(Ordering::SeqCst), 3);
+        // DW-1174: held in memory, and counted.
+        assert_eq!(CacheCounts::process().vectors_held(), 1);
+    }
+
+    /// DW-1174: vectors a store that keeps no copies reads into memory had
+    /// no copy to vanish.
+    #[tokio::test]
+    async fn vectors_of_a_store_that_keeps_no_copies_are_not_counted_as_held() {
+        let (writer, _) = flushed_twice(memory()).await;
+        let key = vectors_named(&writer.partition).pop().unwrap();
+        writer.partition.column(&key, None).await.unwrap();
+        assert_eq!(CacheCounts::process().vectors_held(), 0);
+    }
+
+    /// DW-1174: so is a segment just built, whose vectors stay in memory as
+    /// built where every copy fetched is taken away.
+    #[tokio::test]
+    async fn a_segment_built_whose_every_copy_is_taken_away_is_counted_as_held() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let cached: Arc<dyn Blobs> = Arc::new(crate::blobs::CachedBlobs::new(memory(), dir.path()));
+        let taking = Arc::new(TakesTheFirstFetch {
+            inner: cached,
+            armed: true.into(),
+            fetches: Default::default(),
+            takes: usize::MAX,
+        });
+        let (writer, _) = writer_on(taking.clone()).await;
+        writer.commit(vec![create(), upsert(1)]).await.unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(taking.fetches.load(Ordering::SeqCst), 3);
+        assert_eq!(CacheCounts::process().vectors_held(), 1);
     }
 
     /// The vectors files the partition's segments name.
