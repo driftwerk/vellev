@@ -3770,16 +3770,7 @@ impl Node {
         let existed = self.0.coordinator.remove(&key(tenant)).await?;
         self.0.keys.forget(tenant);
         self.0.opened().followers.remove(tenant);
-        let opening = {
-            let mut open = self.0.opened();
-            let removed = open.tenants.remove(tenant);
-            // A retry on it that opens later is not left unlisted, should
-            // the tenant be made again meanwhile.
-            if let Some(removed) = &removed {
-                removed.unlisted.store(true, Ordering::Relaxed);
-            }
-            removed
-        };
+        let opening = self.0.opened().tenants.remove(tenant);
         if let Some(opened) = opening.as_ref().and_then(|opening| opening.get()) {
             opened.work.hold.lose(Lost::Dropped);
         }
@@ -4809,10 +4800,7 @@ impl Inner {
             // Listed meanwhile by another caller. One no longer held is
             // refused, its lease left to whoever listed it.
             if !opening.unlisted.load(Ordering::Relaxed) || listed_here(&open) {
-                return match writer.held() {
-                    true => Ok(writer),
-                    false => Err(NodeError::Lost(tenant.clone())),
-                };
+                return Ok(writer);
             }
             let theirs = open.tenants.get(tenant).and_then(|other| other.get());
             let theirs = theirs.filter(|theirs| theirs.held()).cloned();
