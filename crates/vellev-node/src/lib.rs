@@ -2397,7 +2397,9 @@ pub(crate) struct WriterOpening {
     unlisted: AtomicBool,
     /// Set by the caller that takes on giving up the lease of a writer
     /// this opening made and the node never listed, so that one of them
-    /// does, whoever lost the hold on it. Under the node's lock.
+    /// does, whoever lost the hold on it. Also set on an entry that took a
+    /// writer listed on another, whose lease is not its to give up. Under the
+    /// node's lock.
     given_up: AtomicBool,
 }
 
