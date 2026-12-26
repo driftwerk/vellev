@@ -285,6 +285,19 @@ def change_tail():
     return changed
 
 
+def flush_finished(segment_files, manifests_before, manifests_after, newest):
+    """Why a flush must be taken to have finished, or None. `newest` is the key
+    of the newest committed file: it moves with every write, so it only has to
+    be a log still."""
+    if segment_files:
+        return f"finished segment files {segment_files}"
+    if manifests_after != manifests_before:
+        return f"the manifest files were {manifests_before} and are {manifests_after}"
+    if "/log/" not in newest:
+        return f"the newest committed file is no log: {newest!r}"
+    return None
+
+
 def checkpoint_now(data):
     """The key of the tenant's newest committed file, as the database names it,
     log or manifest (coordinator/mod.rs:103), and the manifest files in the
@@ -448,10 +461,9 @@ def fill_backlog():
         segment_files = [f for f in sh("sudo", "find", segments, "-type", "f").split() if "#" not in f]
         after = checkpoint_now(data)
         print(f"FILL after the kill: segment files {segment_files}; manifest before {before}, after {after}", flush=True)
-        # The newest committed file moves with every write: it only has to be a log.
-        logs = all("/log/" in row.split("|")[2] for row in after[0].splitlines())
-        if segment_files or after[1] != before[1] or not logs:
-            not_made("a flush finished: the backlog is not all unflushed on disk")
+        finished = flush_finished(segment_files, before[1], after[1], after[0].split("|")[2])
+        if finished:
+            not_made(f"a flush finished, the backlog is not all unflushed on disk: {finished}")
     finally:
         if frozen:
             sh("sudo", "fsfreeze", "-u", segments, check=False)
