@@ -163,13 +163,21 @@ def dimensions_of(vectors):
     return dimensions
 
 
+def count_rows(shard, dimensions):
+    """The rows of `shard`, which holds a whole number of them."""
+    rows, over = divmod(os.path.getsize(shard), 4 * dimensions)
+    if over:
+        raise ValueError(f"{shard}: no whole number of rows of {dimensions} dimensions")
+    return rows
+
+
 def read_rows(directory, stop=None, dimensions=DIMENSIONS):
     # One array of the whole, each shard read into its place: not a list of
     # parts joined into a second copy (twice the bytes, 61 GB at 10M rows).
     files = shards(directory)
     if not files:
         raise ValueError(f"no shards in {directory}")
-    sizes = [os.path.getsize(p) // (4 * dimensions) for p in files]
+    sizes = [count_rows(p, dimensions) for p in files]
     rows = np.empty((sum(sizes), dimensions), dtype="<f4")
     at = 0
     for path, size in zip(files, sizes):
@@ -209,9 +217,12 @@ def main(text, vectors, out, k=K, slice_rows=100_000, chunk=50_000, checked=CHEC
     dimensions = dimensions_of(vectors)
     queries = read_rows(vectors / "queries", dimensions=dimensions)
     rows = read_rows(vectors / "passages", dimensions=dimensions)
-    assert len(queries) == len(asked) and len(rows) == len(meta.bucket)
+    if len(queries) != len(asked) or len(rows) != len(meta.bucket):
+        raise ValueError(f"{len(queries)} query vectors for {len(asked)} questions, "
+                         f"{len(rows)} passage vectors for {len(meta.bucket)} passages")
     sample = sorted(random.Random("bench-truth-check").sample(range(len(asked)), min(checked, len(asked))))
-    report = {"k": k, "cases": list(CASES), "owner_case": "query_article_owner", "checked_queries": sample}
+    report = {"k": k, "dimensions": dimensions, "queries": len(asked), "cases": list(CASES),
+              "owner_case": "query_article_owner", "checked_queries": sample}
     for name, stop in (("truth.jsonl", len(rows)), (f"truth-{slice_rows}.jsonl", min(slice_rows, len(rows)))):
         part = rows[:stop]
         part_meta = Meta(meta.bucket[:stop], meta.owner[:stop], meta.deleted[:stop])

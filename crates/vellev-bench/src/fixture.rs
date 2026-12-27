@@ -33,13 +33,53 @@ fn dimensions_of(dir: &Path) -> Result<usize> {
         dimensions: std::num::NonZeroUsize,
     }
     let path = dir.join("vectors/manifest.json");
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Manifest>(&bytes)
+    read_if_there(&path)?.map_or(Ok(DIMENSIONS), |bytes| {
+        serde_json::from_slice::<Manifest>(&bytes)
             .map(|manifest| manifest.dimensions.get())
-            .wrap_err_with(|| path.display().to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DIMENSIONS),
+            .wrap_err_with(|| path.display().to_string())
+    })
+}
+
+/// The bytes of `path`, or none if there is no such file.
+fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).wrap_err_with(|| path.display().to_string()),
     }
+}
+
+/// Refuse the truth at `path` if it was computed from another fixture than
+/// the one run. `truth.py` records what it computed from in `truth.json`
+/// beside it; a truth with no such record is the published fixture's.
+pub fn check_truth(path: &Path, dimensions: usize, rows: u64, queries: usize) -> Result<()> {
+    let record = path.with_file_name("truth.json");
+    let said: serde_json::Value = read_if_there(&record)?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()
+        .wrap_err_with(|| record.display().to_string())?
+        .unwrap_or_default();
+    if said["dimensions"].is_null() {
+        ensure!(
+            dimensions == DIMENSIONS,
+            "{}: a truth with no record of its fixture is of {DIMENSIONS} dimensions, not the {dimensions} run",
+            path.display()
+        );
+        return Ok(());
+    }
+    let file = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let computed =
+        [&said["dimensions"], &said[file]["rows"], &said["queries"]].map(serde_json::Value::as_u64);
+    let run = [dimensions as u64, rows, queries as u64].map(Some);
+    ensure!(
+        computed == run,
+        "{}: computed from {computed:?} (dimensions, rows, queries), not the {run:?} run",
+        path.display()
+    );
+    Ok(())
 }
 
 /// The filter cases (§3c), each with `deleted = false` as well.
@@ -428,6 +468,67 @@ mod tests {
         let dir = written(Some(r#"{"dimensions":2}"#), 4);
         let fixture = Fixture::at(&dir).unwrap();
         assert!(fixture.queries("queries").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn passages_are_loaded_at_the_fixtures_dimensions_and_a_partial_row_is_refused() {
+        let dir = written(Some(r#"{"dimensions":1024}"#), 1024);
+        std::fs::create_dir_all(dir.join("vectors/passages")).unwrap();
+        for (floats, vector) in [(1024, Some(vec![1.0; 1024])), (1025, None)] {
+            std::fs::write(
+                dir.join("vectors/passages/00000.f32"),
+                1.0f32.to_le_bytes().repeat(floats),
+            )
+            .unwrap();
+            let mut passages = Fixture::at(&dir).unwrap().passages(1, 1).unwrap();
+            let loaded = passages.next().unwrap().ok();
+            assert_eq!(loaded.map(|rows| rows[0].vector.clone()), vector);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn warm_up_vectors_that_do_not_match_their_questions_are_an_error() {
+        let dir = written(Some(r#"{"dimensions":1}"#), 1);
+        std::fs::create_dir_all(dir.join("vectors/warmup")).unwrap();
+        std::fs::write(
+            dir.join("vectors/warmup/00000.f32"),
+            1.0f32.to_le_bytes().repeat(2),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("text/warmup.jsonl"),
+            r#"{"id":1,"text":"w","title":"a"}"#,
+        )
+        .unwrap();
+        assert!(Fixture::at(&dir).unwrap().queries("warmup").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_truth_of_another_fixture_is_refused() {
+        let dir = written(None, 1);
+        let truth = dir.join("truth.jsonl");
+        let fits =
+            |dimensions, rows, queries| check_truth(&truth, dimensions, rows, queries).is_ok();
+        for published in [None, Some(r#"{"k":100}"#)] {
+            if let Some(record) = published {
+                std::fs::write(dir.join("truth.json"), record).unwrap();
+            }
+            assert!(fits(DIMENSIONS, 5, 2));
+            assert!(!fits(1024, 5, 2));
+        }
+        std::fs::write(
+            dir.join("truth.json"),
+            r#"{"dimensions":1024,"queries":2,"truth.jsonl":{"rows":5}}"#,
+        )
+        .unwrap();
+        assert!(fits(1024, 5, 2));
+        assert!(!fits(DIMENSIONS, 5, 2));
+        assert!(!fits(1024, 6, 2));
+        assert!(!fits(1024, 5, 3));
+        assert!(check_truth(&dir.join("truth-3.jsonl"), 1024, 5, 2).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

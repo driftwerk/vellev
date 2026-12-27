@@ -12,8 +12,8 @@ use eyre::{ensure, Result, WrapErr};
 use serde_json::{json, Value};
 use vellev_bench::docker::{self, Pinning};
 use vellev_bench::engine::{Engine, Vellev, Weaviate};
-use vellev_bench::fixture::{Case, Filter, Fixture, Query, Truth};
-use vellev_bench::report;
+use vellev_bench::fixture::{check_truth, Case, Filter, Fixture, Query, Truth, DIMENSIONS};
+use vellev_bench::report::{self, Size};
 use vellev_bench::run::{self, Measured, Phases, Plan};
 use vellev_bench::sample::{self, Sampler};
 use vellev_bench::tenants;
@@ -902,30 +902,47 @@ async fn alone(
         }
         other => eyre::bail!("no engine {other:?}"),
     };
-    let results = json!({
-        "schema": 1,
-        "kind": format!("{engine} alone: no comparison, no gate"),
-        "rows": args.rows,
-        "environment": environment,
-        "vellev_diagnosis_env": args.vellev_env,
-        "engine": {
-            "image": run.image, "settings": run.settings, "phases": run.phases, "points": run.measured,
-            "query_floor": run.floor, "memory": run.memory, "opened": run.opened, "hybrid": run.hybrid, "keyword": run.keyword,
-        },
-        "many_tenants": many,
-    });
+    let size = Size {
+        rows: args.rows,
+        dimensions: fixture.dimensions(),
+    };
+    let results = results_of(
+        size,
+        environment,
+        json!({
+            "kind": format!("{engine} alone: no comparison, no gate"),
+            "vellev_diagnosis_env": args.vellev_env,
+            "engine": {
+                "image": run.image, "settings": run.settings, "phases": run.phases, "points": run.measured,
+                "query_floor": run.floor, "memory": run.memory, "opened": run.opened, "hybrid": run.hybrid, "keyword": run.keyword,
+            },
+            "many_tenants": many,
+            "many_tenants_dimensions": DIMENSIONS,
+        }),
+    );
     std::fs::write(
         args.out.join("results.json"),
         serde_json::to_string_pretty(&results)?,
     )?;
-    std::fs::write(
-        args.out.join("summary.md"),
-        format!(
-            "# {engine} alone, {} rows\n\nNo comparison and no gate: see results.json.\n",
-            args.rows
-        ),
-    )?;
+    std::fs::write(args.out.join("summary.md"), report::alone(engine, size))?;
     Ok(())
+}
+
+/// A run's results.json: what every one says of its run, and `said`, its
+/// kind's own.
+fn results_of(size: Size, environment: Value, said: Value) -> Value {
+    let head = json!({
+        "schema": 1,
+        "rows": size.rows,
+        "dimensions": size.dimensions,
+        "environment": environment,
+    });
+    match (head, said) {
+        (Value::Object(head), Value::Object(said)) => {
+            Value::Object(head.into_iter().chain(said).collect())
+        }
+        (head, _) => head,
+    }
 }
 
 /// The pull-request gate (§8): vellev alone at its defaults on the slice
@@ -951,16 +968,21 @@ async fn gate_only(
         cases,
         report::hybrid_check(&run.hybrid).into_iter().collect(),
     );
-    let results = json!({
-        "schema": 1,
-        "kind": "pull-request gate",
-        "rows": args.rows,
-        "queries": queries.len(),
-        "environment": environment,
-        "vellev_diagnosis_env": args.vellev_env,
-        "vellev": { "image": run.image, "settings": run.settings, "phases": run.phases, "points": run.measured, "hybrid": run.hybrid },
-        "gate": gate,
-    });
+    let size = Size {
+        rows: args.rows,
+        dimensions: fixture.dimensions(),
+    };
+    let results = results_of(
+        size,
+        environment,
+        json!({
+            "kind": "pull-request gate",
+            "queries": queries.len(),
+            "vellev_diagnosis_env": args.vellev_env,
+            "vellev": { "image": run.image, "settings": run.settings, "phases": run.phases, "points": run.measured, "hybrid": run.hybrid },
+            "gate": gate,
+        }),
+    );
     std::fs::write(
         args.out.join("results.json"),
         serde_json::to_string_pretty(&results)?,
@@ -969,7 +991,7 @@ async fn gate_only(
         "The pull-request gate: vellev at its defaults, limit 10. Segments once measured: {} clustered ({} rows), {} without a clustered index ({} rows).",
         segments["clustered"], segments["clustered_rows"], segments["plain"], segments["plain_rows"]
     );
-    let summary = report::summary(&[], &[], &[], &[], &gate, args.rows, &header);
+    let summary = report::summary(&[], &[], &[], &[], &gate, size, &header);
     std::fs::write(args.out.join("summary.md"), &summary)?;
     println!("{summary}");
     Vellev::same_segments(&settled, &segments)?;
@@ -996,6 +1018,8 @@ async fn main() -> Result<()> {
         .map(|name| Case::from_name(name))
         .collect::<Result<Vec<_>>>()?;
     let mut queries = fixture.queries("queries")?;
+    // Against every question of the fixture, before any are left out.
+    check_truth(&args.truth, fixture.dimensions(), args.rows, queries.len())?;
     if let Some(n) = args.queries {
         queries.truncate(n);
     }
@@ -1022,8 +1046,7 @@ async fn main() -> Result<()> {
         cpus: args.cpus,
         memory_mb: args.memory_mb,
     };
-    let mut environment = environment();
-    environment["dimensions"] = json!(fixture.dimensions());
+    let environment = environment();
     ensure!(
         !args.f5 || (!args.gate_only && args.only.as_deref().is_none_or(|only| only == "vellev")),
         "--f5 is a recheck of vellev's, in an ordinary run: not with --gate-only, and not with --only weaviate"
@@ -1123,27 +1146,33 @@ async fn main() -> Result<()> {
             "points": run.measured,
         })
     };
-    let results = json!({
-        "schema": 1,
-        "rows": args.rows,
-        "queries": queries.len(),
-        "order": if first_vellev { "vellev,weaviate" } else { "weaviate,vellev" },
-        "pinning": { "engine_cpuset": args.cpuset, "engine_cpus": args.cpus, "engine_memory_mb": args.memory_mb },
-        "reps": args.reps,
-        "targets": report::TARGETS.map(|t| t as f64 / 100.0),
-        "environment": environment,
-        "vellev_diagnosis_env": args.vellev_env,
-        "engines": { "vellev": engine_json(&vellev_run), "weaviate": engine_json(&weaviate_run) },
-        "matched": matches,
-        "many_tenants": {
-            "vellev": vellev_many,
-            "weaviate": weaviate_many,
-            "tenants": "200 of 593 rows and one of 50,000, cut independently from the SQuAD recall fixture's 118,609 rows; each query asks a tenant drawn with a fixed seed",
-            "settings": "vellev lets a tenant go after 10 minutes idle (VELLEV_TENANT_IDLE_SECS=600); Weaviate runs with ASYNC_INDEXING=true, which its dynamic index needs",
-            "idle_tenant_open": "not published: Weaviate has no equivalent of letting a tenant go once idle (its tenants go cold only when told), so the same event cannot be measured on both sides (§3e)",
-        },
-        "gate": gate,
-    });
+    let size = Size {
+        rows: args.rows,
+        dimensions: fixture.dimensions(),
+    };
+    let results = results_of(
+        size,
+        environment,
+        json!({
+            "queries": queries.len(),
+            "order": if first_vellev { "vellev,weaviate" } else { "weaviate,vellev" },
+            "pinning": { "engine_cpuset": args.cpuset, "engine_cpus": args.cpus, "engine_memory_mb": args.memory_mb },
+            "reps": args.reps,
+            "targets": report::TARGETS.map(|t| t as f64 / 100.0),
+            "vellev_diagnosis_env": args.vellev_env,
+            "engines": { "vellev": engine_json(&vellev_run), "weaviate": engine_json(&weaviate_run) },
+            "matched": matches,
+            "many_tenants": {
+                "vellev": vellev_many,
+                "weaviate": weaviate_many,
+                "tenants": "200 of 593 rows and one of 50,000, cut independently from the SQuAD recall fixture's 118,609 rows; each query asks a tenant drawn with a fixed seed",
+                "settings": "vellev lets a tenant go after 10 minutes idle (VELLEV_TENANT_IDLE_SECS=600); Weaviate runs with ASYNC_INDEXING=true, which its dynamic index needs",
+                "idle_tenant_open": "not published: Weaviate has no equivalent of letting a tenant go once idle (its tenants go cold only when told), so the same event cannot be measured on both sides (§3e)",
+            },
+            "many_tenants_dimensions": DIMENSIONS,
+            "gate": gate,
+        }),
+    );
     std::fs::write(
         args.out.join("results.json"),
         serde_json::to_string_pretty(&results)?,
@@ -1168,11 +1197,9 @@ async fn main() -> Result<()> {
         ("vellev", vellev_run.keyword.as_slice()),
         ("weaviate", weaviate_run.keyword.as_slice()),
     ];
-    let mut summary = report::summary(
-        &matches, &hybrids, &keywords, &floors, &gate, args.rows, &header,
-    );
+    let mut summary = report::summary(&matches, &hybrids, &keywords, &floors, &gate, size, &header);
     if !vellev_many.is_empty() || !weaviate_many.is_empty() {
-        summary.push_str("\n## Many tenants\n\n200 tenants of 593 rows and one of 50,000, each query asking a tenant drawn with a fixed seed, limit 10. The cost of opening an idle tenant is not published: Weaviate has no equivalent of letting a tenant go once idle.\n\n| Engine | Headline | p50 ms | p99 ms | anon MiB | load s |\n|---|---|---|---|---|---|\n");
+        summary.push_str(&format!("\n## Many tenants\n\n200 tenants of 593 rows and one of 50,000, at {DIMENSIONS} dimensions, each query asking a tenant drawn with a fixed seed, limit 10. The cost of opening an idle tenant is not published: Weaviate has no equivalent of letting a tenant go once idle.\n\n| Engine | Headline | p50 ms | p99 ms | anon MiB | load s |\n|---|---|---|---|---|---|\n"));
         for m in vellev_many.iter().chain(&weaviate_many) {
             summary.push_str(&format!(
                 "| {} | {} | {:.2} | {:.2} | {:.0} | {:.0} |\n",
@@ -1221,6 +1248,25 @@ mod tests {
         ];
         argv.extend_from_slice(extra);
         Args::try_parse_from(argv)
+    }
+
+    #[test]
+    fn results_say_the_size_searched_apart_from_what_the_run_ran_on() {
+        let size = Size {
+            rows: 5000,
+            dimensions: 1024,
+        };
+        let results = results_of(size, json!({"kernel": "k"}), json!({"kind": "a kind"}));
+        assert_eq!(
+            results,
+            json!({
+                "schema": 1,
+                "rows": 5000,
+                "dimensions": 1024,
+                "environment": {"kernel": "k"},
+                "kind": "a kind",
+            })
+        );
     }
 
     #[test]

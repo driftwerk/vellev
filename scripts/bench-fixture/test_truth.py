@@ -169,7 +169,10 @@ class Files(unittest.TestCase):
                 if r["case"] == "owner":
                     self.assertTrue(all((i % 6) % 8 == (r["query"] + 1) % 8 for i in r["ids"]))
             with open(tmp / "out" / "truth.json") as f:
-                self.assertEqual(json.load(f)["owner_case"], "query_article_owner")
+                said = json.load(f)
+            self.assertEqual(said["owner_case"], "query_article_owner")
+            self.assertEqual((said["dimensions"], said["queries"]), (768, q))
+            self.assertEqual((said["truth.jsonl"]["rows"], said["truth-12.jsonl"]["rows"]), (n, 12))
 
 
 class Dimensions(unittest.TestCase):
@@ -228,6 +231,14 @@ class ReadRowsTest(unittest.TestCase):
             # One array of the whole and a shard: a list of parts joined into
             # a second copy would peak at twice.
             self.assertLess(peak, 1.3 * total)
+
+    def test_a_shard_with_a_partial_row_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.shards(tmp, (2,))
+            with open(Path(tmp) / "00000.f32", "ab") as f:
+                f.write(bytes(4))
+            with self.assertRaisesRegex(ValueError, "no whole number of rows"):
+                truth.read_rows(Path(tmp))
 
     def test_no_shards_is_an_error_not_an_empty_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -54,8 +54,20 @@ def main(src, dst, copies, noise, seed, rows=None):
         raise ValueError("noise must be above 0")
     src, dst = Path(src), Path(dst)
     dimensions = truth.dimensions_of(src / "vectors")
-    shards = sorted((src / "vectors" / "passages").glob("*.f32"))
-    have = sum(os.path.getsize(s) // (4 * dimensions) for s in shards)
+    shards = truth.shards(src / "vectors" / "passages")
+    sizes = [truth.count_rows(s, dimensions) for s in shards]
+    have = sum(sizes)
+    # A source read at the wrong dimensions can hold whole rows by chance:
+    # its questions say whether it does.
+    for name in ("queries", "warmup"):
+        text = src / "text" / f"{name}.jsonl"
+        asked = 0
+        if text.exists():
+            with open(text) as f:
+                asked = sum(1 for _ in f)
+        held = sum(truth.count_rows(s, dimensions) for s in truth.shards(src / "vectors" / name))
+        if asked != held:
+            raise ValueError(f"{name}: {asked} questions and {held} vectors of {dimensions} dimensions")
     if rows is None:
         rows = have
     if not 1 <= rows <= have:
@@ -88,10 +100,10 @@ def main(src, dst, copies, noise, seed, rows=None):
 
     # Shards up to the one holding row `rows`, the last cut to fit.
     used, left = [], rows
-    for shard in shards:
+    for shard, size in zip(shards, sizes):
         if left <= 0:
             break
-        take = min(left, os.path.getsize(shard) // (4 * dimensions))
+        take = min(left, size)
         used.append((shard, take))
         left -= take
     for k in range(copies):

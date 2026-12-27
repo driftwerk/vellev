@@ -136,7 +136,7 @@ jobs:
           python3 - <<'PY'
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "results-wide", "results.json")))
-          assert d["environment"]["dimensions"] == 1024, d["environment"]
+          assert d["dimensions"] == 1024, d["dimensions"]
           PY
       # --matched-only and --disk-report end to end on the same fixture,
       # small (DW-638): fewer points are timed than a full run times, every
