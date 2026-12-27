@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use database::{Database, Slot};
 use object_store::memory::InMemory;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
@@ -497,7 +499,7 @@ async fn a_round_that_waits_for_another_says_how_long() {
     assert!(turn >= waited, "waited {waited:?}: {steps:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_raise_the_database_does_not_make_has_failed() {
     let Some(database) = Database::new().await else {
         return;
@@ -833,9 +835,42 @@ async fn what_is_written_after_a_purge_is_not_swept_from_a_database_behind() {
     assert!(purged.iter().all(|key| !left.contains(key)), "{left:?}");
 }
 
+/// A login under way when a test's database is dropped, as a task its node
+/// left behind can have: Postgres drops no database while it waits for the
+/// answer to a login, for up to its `authentication_timeout`, a minute unless
+/// set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let admin = &database.admin;
+    let mut login = TcpStream::connect((admin.get_host(), admin.get_port()))
+        .await
+        .unwrap();
+    let asked = format!("user\0{}\0\0", admin.get_username());
+    login.write_i32(8 + asked.len() as i32).await.unwrap();
+    login.write_i32(3 << 16).await.unwrap();
+    login.write_all(asked.as_bytes()).await.unwrap();
+    // The kind of the answer, its length, and what it asks for: 0 is nothing.
+    assert_eq!(login.read_u8().await.unwrap(), b'R');
+    login.read_i32().await.unwrap();
+    assert_ne!(login.read_i32().await.unwrap(), 0, "no password asked for");
+    tokio::spawn(async move {
+        // Long enough for the drop to have begun, on a slow runner too.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(login);
+    });
+
+    let began = Instant::now();
+    drop(database);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(30), "{took:?}");
+}
+
 /// The one that matters: a database copied, written past, and put back
 /// without a renewal.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_node_started_on_a_restored_database_serves_nothing_until_it_is_renewed() {
     let Some(database) = Database::new().await else {
         return;
@@ -882,7 +917,7 @@ async fn a_node_started_on_a_restored_database_serves_nothing_until_it_is_renewe
 /// Restored under a running node: each thing it would take up or delete
 /// raises the signal by itself. The node's pool connects anew to the
 /// database put back under the same name.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_running_node_finds_its_database_restored_before_it_acts() {
     for by in ["acquire", "purge", "prune", "round", "dropped column"] {
         let Some(database) = Database::new().await else {
@@ -958,7 +993,7 @@ async fn a_running_node_finds_its_database_restored_before_it_acts() {
 /// A database restored under an open writer, and another node's writes then
 /// brought to the writer's generation, at its position or short of it: a
 /// strong read does not answer from the writer.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
     for ahead in [false, true] {
         let Some(database) = Database::new().await else {
@@ -1001,7 +1036,7 @@ async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
 
 /// A restore to a point after the last round is not noticed, though it
 /// loses what was written since: the limit.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_database_restored_to_after_the_last_round_passes() {
     let Some(database) = Database::new().await else {
         return;
@@ -1034,7 +1069,7 @@ async fn a_database_restored_to_after_the_last_round_passes() {
 /// A writer on a partition that lost commits: its commit is refused, as
 /// fenced if the restored row has another generation and as gone back if it
 /// has the writer's, and its clean deletes nothing.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_writer_on_a_restored_partition_is_refused_and_cleans_nothing() {
     for case in ["another generation", "its generation", "not restored"] {
         let Some(database) = Database::new().await else {
@@ -1098,7 +1133,7 @@ async fn a_writer_on_a_restored_partition_is_refused_and_cleans_nothing() {
 
 /// Backup files written for a purged tenant are not swept from a database
 /// restored under the node, and are once it is renewed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_look_over_on_a_restored_database_sweeps_nothing() {
     let Some(database) = Database::new().await else {
         return;
@@ -1155,7 +1190,7 @@ async fn a_look_over_on_a_restored_database_sweeps_nothing() {
 
 /// A restore to before an earlier renewal is noticed, however many rounds
 /// follow, and so is a second restore after one.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_restore_to_before_a_renewal_is_noticed_each_time() {
     let Some(database) = Database::new().await else {
         return;
@@ -1192,7 +1227,7 @@ async fn a_restore_to_before_a_renewal_is_noticed_each_time() {
 /// A tenant removed, purged and made again after the point gone back to: the
 /// node that holds the new one is refused, and once renewed the old one's row
 /// is back, in another era, its files gone.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     let Some(database) = Database::new().await else {
         return;

@@ -236,7 +236,7 @@ async fn a_round_on_stop_ends_the_node_releasing_only_if_renewed() {
 }
 
 /// `coordinator renew-era` says the era it made, and nothing else on stdout.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn renew_era_says_the_era_it_made_and_nothing_else() {
     let Some(database) = Database::new().await else {
         return;
@@ -260,7 +260,7 @@ async fn renew_era_says_the_era_it_made_and_nothing_else() {
 
 /// A node stopped through `serve` marks what it committed up to the stop, so
 /// that a restore to any point before it is noticed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_restore_to_any_point_before_a_stop_is_noticed() {
     let Some(database) = Database::new().await else {
         return;
@@ -355,7 +355,7 @@ async fn wrote(served: &Served, tenant: &str, n: u64) {
 /// renewal: a node started on it serves nothing over HTTP and purges nothing
 /// when asked to, and once renewed purges and says no identity it said
 /// before.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_node_started_on_a_restored_database_refuses_the_api_until_renewed() {
     let Some(database) = Database::new().await else {
         return;

@@ -9,10 +9,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tokio::runtime::{Handle, RuntimeFlavor};
 use vellev_storage::coordinator::PostgresCoordinator;
 
 pub struct Database {
-    admin: PgConnectOptions,
+    pub admin: PgConnectOptions,
     pub name: String,
 }
 
@@ -25,6 +26,11 @@ pub enum Slot {
 
 impl Database {
     pub async fn new() -> Option<Self> {
+        assert_eq!(
+            Handle::current().runtime_flavor(),
+            RuntimeFlavor::MultiThread,
+            "dropping a database blocks the test's thread, so its tasks need another"
+        );
         let Ok(url) = std::env::var("VELLEV_TEST_DATABASE_URL") else {
             eprintln!("VELLEV_TEST_DATABASE_URL is not set; skipping a Postgres test");
             return None;
@@ -154,7 +160,8 @@ impl Drop for Database {
             self.copy_name(Slot::First),
             self.copy_name(Slot::Second),
         ];
-        // From a runtime of its own: the test's cannot be blocked on.
+        // From a runtime of its own: the test's cannot be blocked on. The
+        // test's tasks must go on meanwhile (see `new`).
         let dropped = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
