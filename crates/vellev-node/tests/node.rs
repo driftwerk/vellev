@@ -13695,7 +13695,7 @@ async fn a_copy_put_back_is_followed_though_its_poller_meant_to_let_it_go() {
         copy_let_go_within: Duration::from_secs(1),
         reads_held_off_for: Duration::from_millis(100),
         follow_every: Duration::from_millis(20),
-        follow_idle: Duration::from_secs(2),
+        follow_idle: Duration::from_secs(4),
         ..cluster.settings()
     };
     let node = Node::new(
@@ -13724,5 +13724,12 @@ async fn a_copy_put_back_is_followed_though_its_poller_meant_to_let_it_go() {
     assert_eq!(node.copies(), 1, "the copy was not put back");
     drop(held);
     // Only its poller lets an idle copy go.
-    until("the idle copy let go", || node.copies() == 0).await;
+    // This wait must outlast `follow_idle`, which `until` hardly does.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while node.copies() != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the idle copy was never let go");
 }
