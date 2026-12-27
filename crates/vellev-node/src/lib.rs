@@ -57,7 +57,7 @@ use limits::Limits;
 pub use claim_clock::{BootClock, ClaimClock};
 pub use hard_line::{AnonBytes, HardLine};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
-pub use mark::{End, Marked, MARKED_EVERY};
+pub use mark::{End, Marked, Step, Steps, MARKED_EVERY};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
 pub use reading::{Freshness, Reader, Sighting};
 
@@ -1670,7 +1670,8 @@ impl Tenant {
     /// However it is asked for, one that fails puts the next the node
     /// tries off, as [`Settings::flush_backoff`] says, and is counted in
     /// [`Node::flushing`]; one that goes through ends that. Refused with
-    /// [`StorageError::Closed`] once the hold on the tenant is lost.
+    /// [`StorageError::Closed`] once the hold on the tenant is lost: one
+    /// already waiting or building then commits nothing.
     pub async fn flush(&self) -> Result<LogPosition> {
         self.work.flush().await
     }
@@ -1943,8 +1944,14 @@ impl TenantWork {
     async fn flush(&self) -> Result<LogPosition> {
         self.not_lost()?;
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
-        let flushed = self.writer.flush().await;
-        self.flush_tried(flushed.is_ok());
+        let flushed = self.writer.flush_giving_way(&|| self.hold.is_lost()).await;
+        // One that gave way to the hold lost is no flush that failed. A writer
+        // another commit closed answers the same, so that with the hold lost
+        // too by now, that failure is not counted either.
+        let gave_way = matches!(flushed, Err(StorageError::Closed)) && self.hold.is_lost();
+        if !gave_way {
+            self.flush_tried(flushed.is_ok());
+        }
         // Not counted for a round to follow: none is asked for, and whether
         // it left a merge due is read from the segments.
         under_way.ended(false);
@@ -2114,7 +2121,10 @@ impl TenantWork {
         let mut deleted = 0;
         loop {
             self.not_lost()?;
-            let cleaned = self.writer.clean(grace).await;
+            let cleaned = self
+                .writer
+                .clean_giving_way(grace, &|| self.hold.is_lost())
+                .await;
             let more = cleaned.map_err(|error| self.failed(error))?;
             deleted += more;
             if more < Writer::CLEANED_AT_ONCE {
@@ -2458,6 +2468,32 @@ fn warn_unsent(sent: impl IntoIterator<Item = bool>, by: &str) {
     if unsent > 0 {
         tracing::warn!(unsent, "leases not released: {by} releases ran out of time");
     }
+}
+
+/// How many of the tenants slowest to be handed over a node names in its
+/// log as it shuts down.
+const SLOWEST_LOGGED: usize = 3;
+
+/// What became of a tenant's opening as its node shut down.
+enum HandedOver {
+    Released(Released),
+    /// It had not opened: there was no lease, or its opening gave it up.
+    Unopened,
+    /// It was still opening when the releases were over.
+    LeftOpening,
+}
+
+/// A tenant whose lease a node shutting down gave up, with how long after
+/// the node began to give them up each step had ended.
+struct Released {
+    tenant: TenantId,
+    /// Its opening, if one was under way.
+    opened: Duration,
+    /// Its release, its wait for a turn included.
+    released: Duration,
+    /// Whether the release was sent in time. One sent that failed or was
+    /// not answered is warned of on its own.
+    sent: bool,
 }
 
 /// Lose the hold of an opening shutdown did not wait for, once it opens,
@@ -4193,10 +4229,13 @@ impl Node {
     /// [`Settings::releases_at_once`] at once and all within
     /// [`Settings::release_within`]; one not given up by then runs out. An
     /// opening still running then is not waited for, and renews no hold.
+    /// How long each part took is logged, and the tenants slowest to go.
     pub async fn shutdown(&self) {
+        let began = Instant::now();
         // Warming stopped first, so that what was served until now, and
         // what it had yet to warm, is the last the list is written with.
         self.remember_warm_last().await;
+        let warm_list = began.elapsed();
         let openings: Vec<Opening> = {
             let mut open = self.0.opened();
             open.stopped = true;
@@ -4204,6 +4243,7 @@ impl Node {
             open.followers.clear();
             open.tenants.drain().map(|(_, opening)| opening).collect()
         };
+        let (tenants, handing) = (openings.len(), Instant::now());
         let releases = Releases::unflushed(&self.0.settings);
         let backing = self.0.backing_ended(releases.over());
         let releasing = openings.into_iter().map(|opening| {
@@ -4213,29 +4253,77 @@ impl Node {
                 let opened = opening.get_or_try_init(unopened);
                 match unless(releases.over(), opened).await {
                     Some(Ok(tenant)) => {
+                        let opened = handing.elapsed();
                         tenant.work.hold.lose(Lost::Shutdown);
                         let lease = tenant.work.writer.lease();
                         let counted = !tenant.work.hold.lease_was_lost();
-                        Some(self.0.released(lease, releases, counted).await)
+                        let sent = self.0.released(lease, releases, counted).await;
+                        HandedOver::Released(Released {
+                            tenant: tenant.id().clone(),
+                            opened,
+                            released: handing.elapsed(),
+                            sent,
+                        })
                     }
                     // Not opened: no lease is held, or its opening gave it up.
-                    Some(Err(_)) => None,
+                    Some(Err(_)) => HandedOver::Unopened,
                     None => {
                         lost_once_opened(opening);
-                        None
+                        HandedOver::LeftOpening
                     }
                 }
             }
         });
-        let (sent, ()) = tokio::join!(
-            async { join_all(releasing).await.into_iter().flatten() },
-            backing
+        let ((handed, leases), backing) = tokio::join!(
+            async { (join_all(releasing).await, handing.elapsed()) },
+            async {
+                backing.await;
+                handing.elapsed()
+            }
         );
-        warn_unsent(sent, "shutdown's");
+        let (mut unopened, mut left_opening) = (0, 0);
+        let mut released = Vec::new();
+        for tenant in handed {
+            match tenant {
+                HandedOver::Released(tenant) => released.push(tenant),
+                HandedOver::Unopened => unopened += 1,
+                HandedOver::LeftOpening => left_opening += 1,
+            }
+        }
+        warn_unsent(released.iter().map(|tenant| tenant.sent), "shutdown's");
+        released.sort_by_key(|tenant| std::cmp::Reverse(tenant.released));
+        for slow in released.iter().take(SLOWEST_LOGGED) {
+            tracing::info!(
+                tenant = %slow.tenant,
+                opened_after = ?slow.opened,
+                released_after = ?slow.released,
+                sent = slow.sent,
+                "stopping: one of the tenants slowest to be handed over"
+            );
+        }
+        tracing::info!(
+            tenants,
+            sent = released.iter().filter(|tenant| tenant.sent).count(),
+            unopened,
+            left_opening,
+            ?warm_list,
+            // These two ran at the same time.
+            ?leases,
+            ?backing,
+            "stopping: waited for the tenants to be handed over"
+        );
+        let ending = Instant::now();
         self.0.released_at_the_line().await;
+        let at_the_line = ending.elapsed();
         if let Err(error) = self.0.coordinator.depart(&self.0.settings.node).await {
             tracing::warn!(%error, "the node could not take itself off the register");
         }
+        let departing = ending.elapsed().saturating_sub(at_the_line);
+        tracing::info!(
+            ?at_the_line,
+            ?departing,
+            "stopping: waited to leave the register"
+        );
     }
 }
 

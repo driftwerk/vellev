@@ -114,6 +114,15 @@ jobs:
           # The gate is not held on synthetic data: only a run that did not
           # finish fails here.
           test -f "$RUNNER_TEMP/results/results.json"
+          # Both engines answered keyword searches under every case, and
+          # found something.
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "results", "results.json")))
+          for name, engine in d["engines"].items():
+              found = {p["case"]: p["results_per_query"] for p in engine["keyword"]}
+              assert len(found) == 4 and all(n > 0 for n in found.values()), (name, found)
+          PY
       # Both engines end to end at 1024 dimensions (DW-638): the fixture says
       # them, and the collections are made to match.
       - name: Harness at 1024 dimensions
