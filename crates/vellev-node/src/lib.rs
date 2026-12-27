@@ -4882,8 +4882,8 @@ impl Inner {
                 }
             };
             writer.work.hold.lose(match (dropped, fenced) {
-                (true, _) => Lost::Dropped,
-                (false, true) => Lost::Lease,
+                (_, true) => Lost::Lease,
+                (true, false) => Lost::Dropped,
                 (false, false) => Lost::LetGo,
             });
             let ours = !opening.given_up.swap(true, Ordering::Relaxed);
@@ -5759,6 +5759,25 @@ mod tests {
         assert!(matches!(refused, NodeError::Lost(_)), "{refused:?}");
         assert!(!node.0.opened().tenants.contains_key(&id), "listed");
         assert!(!writer.held(), "the hold was kept");
+    }
+
+    /// A refused renewal has lost the lease, though a tenant was dropped
+    /// meanwhile: it is counted lost, not given back (DW-1058).
+    #[tokio::test]
+    async fn a_refused_renewal_is_a_lease_lost_though_a_tenant_was_dropped() {
+        let (node, _, id) = a_node_with_acme().await;
+        let writer = node.0.opening(&id, false).await.unwrap();
+        let again = unlisted_with(&writer);
+        again.renewal.set((None, true, 0)).unwrap();
+        let other = TenantId::new("globex").unwrap();
+        node.drop_tenant(&other).await.unwrap();
+
+        let refused = node.0.list_writer(&id, &again, writer.clone()).await;
+
+        let refused = refused.expect_err("a refused writer was listed");
+        assert!(matches!(refused, NodeError::Lost(_)), "{refused:?}");
+        let leases = node.leases();
+        assert_eq!((leases.lost, leases.released), (1, 0));
     }
 
     /// A retry that took a newer lease than the listed writer's ends that
