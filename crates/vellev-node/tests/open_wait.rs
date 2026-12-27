@@ -845,7 +845,7 @@ async fn a_writer_waits_for_a_copy_dropped_as_idle() {
 /// Those asking while an opening runs share it. A look is what marks the
 /// tenant; an opening refused without one holds no read off.
 #[tokio::test]
-async fn looks_in_the_rest_are_apart_however_many_writers_queue() {
+async fn looks_in_the_rest_are_apart_however_many_writers_ask() {
     let shared = Shared::new();
     shared.written(&["acme"]).await;
     let node = shared.node_with(|told| {
