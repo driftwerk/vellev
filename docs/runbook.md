@@ -723,8 +723,11 @@ shipped, and is then started again only if what it shipped settles it (see
    a lower one where an earlier break covers `shared`.
 
 From then on the positions between `shared` and `base` are refused as not
-covered, as is a moment between the two commits. `shared` and earlier, and
-`base` and later, restore as before, unless an earlier break covers them.
+covered. So is a moment after the commit at `shared` and before the first
+commit shipped at `base` or past it; until one is shipped, that is every
+moment after the commit at `shared`. Where `shared` is 0, it is every moment
+before that first commit. `shared` and earlier, and `base` and later,
+restore as before, unless an earlier break covers them.
 
 A step that failed part way is finished by asking over the API again with
 the same `x-vellev-request`, **within a day**: after that the id is forgotten
@@ -734,6 +737,14 @@ which may commit another restore. The same id starts another step too where
 the run has stalled since, or where something has come past the first one's
 commit; where the run is sound it is answered with where the run is based,
 if a step based it there, and otherwise refused as not stalled.
+
+**Do not ask again while the tenant is moving between nodes.** A step that
+was under way on the node the tenant left can still start the run, and a step
+already asked of the node that has it now then starts the run a second time.
+What was shipped between their two bases is then refused as not covered,
+though nothing is wrong with it and nothing is deleted. Before asking again,
+look at `backups status`: a run that is no longer `stalled` needs no other
+step.
 
 **A success answer just after a database restore does not prove that backup is
 running:** until the stall is noticed, an old request asked again is still

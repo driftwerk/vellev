@@ -255,7 +255,7 @@ impl fmt::Display for Stall {
         match self {
             Stall::Fork { position, fields } => write!(
                 f,
-                "fork: the link at position {} is of another commit, differing in {}",
+                "{FORK}{} is of another commit, differing in {}",
                 position.0,
                 fields.join(", ")
             ),
@@ -293,7 +293,7 @@ impl fmt::Display for Stall {
             ),
             Stall::StoreAhead { key, committed } => write!(
                 f,
-                "T8: the backup store holds {key}, past the committed position {}: \
+                "{STORE_AHEAD}the backup store holds {key}, past the committed position {}: \
                  the coordinator may have been restored to an older state of its own",
                 committed.0
             ),

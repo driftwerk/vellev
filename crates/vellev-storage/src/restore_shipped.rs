@@ -160,21 +160,30 @@ async fn unbroken(
                 return Err(found.refusal(&format!("position {}", wanted.0), breaks))
             }
             // Which history was current cannot be told between the commit
-            // both share and the one shipping started again at.
+            // both share and the first shipped from where shipping started
+            // again.
             Point::At(moment) => {
                 let made = |position: LogPosition| async move {
-                    Ok::<_, StorageError>(match positions.binary_search(&position) {
-                        Ok(_) => Some(
-                            link_at(store, timeline, position)
-                                .await?
-                                .header
-                                .committed_at,
-                        ),
-                        Err(_) => None,
-                    })
+                    let link = link_at(store, timeline, position).await?;
+                    Ok::<_, StorageError>(link.header.committed_at)
                 };
-                let after_shared = made(found.after).await?.is_none_or(|at| moment > at);
-                if after_shared && made(found.before).await?.is_none_or(|at| moment < at) {
+                // No link is at `after` where nothing is shared, which is
+                // position 0, or where one has gone from the store: no moment
+                // is then known to be before the histories parted.
+                if positions.binary_search(&found.after).is_ok()
+                    && moment <= made(found.after).await?
+                {
+                    continue;
+                }
+                // Not the link at `before` itself: a step cut before its link
+                // was shipped, and another made past it, leaves none there
+                // for ever.
+                let from = positions.partition_point(|position| *position < found.before);
+                let before_again = match positions.get(from) {
+                    Some(&first) => moment < made(first).await?,
+                    None => true,
+                };
+                if before_again {
                     return Err(found.refusal("that moment", breaks));
                 }
             }
