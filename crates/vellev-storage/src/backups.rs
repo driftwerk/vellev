@@ -1105,15 +1105,18 @@ impl Backups {
             .map(|(key, (_, summary))| (key.clone(), summary.clone()))
             .chain(unproven)
             .collect();
-        found.sort_by(|(key, one), (other, than)| (one.taken_at, key).cmp(&(than.taken_at, other)));
-        let Records {
-            usable: found,
-            unusable,
-        } = Records {
+        found.sort_by(|(key, one), (other, than)| {
+            oldest_first(
+                (one.taken_at, key.as_str()),
+                (than.taken_at, other.as_str()),
+            )
+        });
+        let records = Records {
             usable: found,
             unusable,
         }
         .deletable(&home.tenant, now)?;
+        let (found, unusable) = (records.usable, records.unusable);
         if gone {
             // What it listed is not known, and it may have been written
             // again rather than gone for good.
@@ -1152,8 +1155,8 @@ impl Backups {
                 .filter(|key| !kept_whatever.iter().flatten().any(|kept| kept == key))
                 .collect(),
         };
-        let (gone, kept): (Vec<_>, Vec<_>) = found.iter().partition(|record| aged.out(record));
-        let gone: Vec<String> = gone
+        let (forgotten, kept): (Vec<_>, Vec<_>) = found.iter().partition(|record| aged.out(record));
+        let forgotten: Vec<String> = forgotten
             .into_iter()
             .map(|(key, _)| key.clone())
             .chain(unusable.into_iter().map(|(key, _)| key))
@@ -1161,7 +1164,7 @@ impl Backups {
         let unlisted = self
             .unlisted(home, kept.iter().map(|(_, backup)| backup), &memory.names)
             .await?;
-        if gone.is_empty() && unlisted.is_empty() {
+        if forgotten.is_empty() && unlisted.is_empty() {
             return Ok(0);
         }
         // Before anything goes: the records always kept still read as they
@@ -1191,12 +1194,12 @@ impl Backups {
             tracing::warn!(tenant = %home.tenant, "the backup records changed while they were pruned; nothing is pruned this pass");
             return Ok(0);
         }
-        self.delete(&home.tenant, &gone, held).await?;
-        for key in &gone {
+        self.delete(&home.tenant, &forgotten, held).await?;
+        for key in &forgotten {
             memory.records.remove(key);
         }
         self.delete(&home.tenant, &unlisted, held).await?;
-        Ok(gone.len())
+        Ok(forgotten.len())
     }
 
     /// The files kept in `home` that none of `kept` lists.
@@ -1811,11 +1814,19 @@ fn placed(key: &str, tenant: &TenantId, backup: Backup) -> std::result::Result<B
 }
 
 /// Oldest first, and by key among those taken at once.
+fn oldest_first(one: (DateTime<Utc>, &str), other: (DateTime<Utc>, &str)) -> std::cmp::Ordering {
+    one.cmp(&other)
+}
+
+/// [`oldest_first`], of records read.
 fn by_age(
     (key, backup): &(String, Backup),
     (other, than): &(String, Backup),
 ) -> std::cmp::Ordering {
-    (backup.taken_at, key).cmp(&(than.taken_at, other))
+    oldest_first(
+        (backup.taken_at, key.as_str()),
+        (than.taken_at, other.as_str()),
+    )
 }
 
 /// Whether the record under `key` was written longer than `kept` before
@@ -1842,10 +1853,10 @@ async fn read(
     store: &dyn Blobs,
     key: String,
 ) -> Result<Option<(String, std::result::Result<Backup, Unusable>)>> {
-    match store.get(&key).await {
-        Ok(bytes) => Ok(Some((key, usable(&bytes)))),
-        Err(StorageError::Missing { .. }) => Ok(None),
-        Err(error) => Err(error),
+    match fetched(store, key).await {
+        (key, Ok(bytes)) => Ok(Some((key, usable(&bytes)))),
+        (_, Err(StorageError::Missing { .. })) => Ok(None),
+        (_, Err(error)) => Err(error),
     }
 }
 

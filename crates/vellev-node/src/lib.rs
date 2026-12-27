@@ -3527,8 +3527,9 @@ impl Node {
         }
     }
 
-    /// About how many bytes the tenants and copies this node holds take
-    /// in memory together, as of now. Read under the node's own lock and
+    /// About how many bytes the tenants and copies this node holds, and what
+    /// it keeps of backup records between passes (DW-1005), take in memory
+    /// together, as of now. Read under the node's own lock and
     /// holding no tenant, as warming asks it before each copy it opens: a
     /// sweep lets go only what nothing else holds, so asking must never
     /// hold one. Each is a read of what its state counts as it changes.
@@ -4825,7 +4826,8 @@ impl Inner {
 
     /// What the tenants and copies held take, read under the node's lock
     /// from what each published as it last changed, holding none of them
-    /// and waiting on no lock of theirs: see [`Node::resident`].
+    /// and waiting on no lock of theirs, and what is kept of backup records:
+    /// see [`Node::resident`].
     fn resident(&self) -> usize {
         let open = self.opened();
         let writers: usize = (open.tenants.values())

@@ -8,9 +8,11 @@
 //! listed under another ETag. A store whose ETags are something else, and a
 //! record put in parts, are read every pass, as all were before.
 //!
-//! What is remembered takes at most what the node gives it, and a tenant
-//! that does not fit is read whole every pass. It is nothing a pass needs:
-//! forgetting it only costs reads.
+//! Between passes what is remembered takes at most what the node gives it,
+//! and a tenant that does not fit is read whole every pass. The limit is on
+//! what is kept: while a pass over a tenant runs, what it knows of all that
+//! tenant's records is held, whatever its size, and is not counted.
+//! Remembering is nothing a pass needs: forgetting only costs reads.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,16 +25,21 @@ use vellev_core::TenantId;
 use crate::backups::Backup;
 use crate::blobs::Listed;
 
-/// The most that is remembered on a node, whatever its memory budget.
-pub const MOST_BYTES: usize = 64 * 1024 * 1024;
+/// The most that is kept between passes on a node, whatever its memory budget.
+const MOST_BYTES: usize = 64 * 1024 * 1024;
 /// The share of a node's memory budget that may be remembered: one part in
 /// this many.
 const OF_BUDGET: usize = 16;
-/// About what a record costs besides its key, ETag and files.
-const RECORD: usize = 120;
+/// About what a record costs besides the letters of its key and ETag and the
+/// numbers of its files: its place in a tree whose nodes may be under half
+/// full, and what the allocator adds to each of its three blocks.
+const RECORD: usize = 320;
 /// About what a file's name costs besides its letters: it is held once, and
-/// pointed to from a list and from a map.
-const NAME: usize = 64;
+/// pointed to from a list and from a map, which may be under half full.
+const NAME: usize = 112;
+/// About what a tenant costs however few its records: the first node of its
+/// tree, and its place among the tenants.
+const TENANT: usize = 2048;
 
 /// What a listing shows of a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +131,7 @@ impl Memory {
                 *file = self.names.number(old.name(*file));
             }
         }
+        self.names.all.shrink_to_fit();
     }
 
     /// About how many bytes it takes.
@@ -133,12 +141,13 @@ impl Memory {
             let etag = tag.etag.as_ref().map_or(0, String::len);
             RECORD + key.len() + etag + summary.files.len() * std::mem::size_of::<u32>()
         });
-        names.sum::<usize>() + records.sum::<usize>()
+        TENANT + names.sum::<usize>() + records.sum::<usize>()
     }
 }
 
 /// Why a pass deleted nothing. A record gone is counted whether or not the
-/// pass had anything to delete, as it stops before it knows.
+/// pass had anything to delete, as it stops before it knows; the others only
+/// when it had.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum HeldBack {
     /// A record listed was gone when read.
@@ -192,7 +201,7 @@ impl Default for Summaries {
 }
 
 impl Summaries {
-    /// Remembering at most about `most` bytes.
+    /// Keeping at most about `most` bytes between passes.
     pub fn new(most: usize) -> Self {
         Self(Arc::new(Shared {
             most,
@@ -258,7 +267,8 @@ impl Summaries {
         kept.map(|(_, memory)| memory).unwrap_or_default()
     }
 
-    /// Remember `memory`, if there is room for it.
+    /// Keep `memory` for the next pass, if there is room for it. It has been
+    /// held whole by the pass that gives it back, room or not.
     pub(crate) fn put(&self, tenant: &TenantId, under: String, mut memory: Memory) {
         // What lies under another path is of a tenant of this name that has
         // gone since, and would only take up room.
@@ -351,5 +361,32 @@ mod tests {
         // Nor when there is nothing of the new one to keep.
         summaries.put(&tenant, "again".to_string(), Memory::default());
         assert_eq!(summaries.bytes(), others);
+    }
+
+    #[test]
+    fn what_a_node_may_keep_is_a_sixteenth_of_its_budget_and_no_more_than_the_most() {
+        let most = |budget| Summaries::within(budget).0.most;
+        assert_eq!(most(None), MOST_BYTES);
+        assert_eq!(most(Some(32 * 1024 * 1024)), 2 * 1024 * 1024);
+        assert_eq!(most(Some(usize::MAX)), MOST_BYTES);
+    }
+
+    #[test]
+    fn a_second_tenant_there_is_no_room_for_is_not_kept() {
+        let first = TenantId::new("acme").unwrap();
+        let second = TenantId::new("beta").unwrap();
+        let one = {
+            let summaries = Summaries::default();
+            summaries.put(&first, "first".to_string(), one_record());
+            summaries.bytes()
+        };
+        // Room for one of them exactly.
+        let summaries = Summaries::within(Some(one * OF_BUDGET));
+        summaries.put(&first, "first".to_string(), one_record());
+        summaries.put(&second, "second".to_string(), one_record());
+        assert_eq!(summaries.bytes(), one);
+        assert_eq!(summaries.counts().unfit, 1);
+        assert!(summaries.take(&second, "second").records.is_empty());
+        assert!(!summaries.take(&first, "first").records.is_empty());
     }
 }

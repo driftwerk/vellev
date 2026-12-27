@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use common::*;
@@ -70,6 +72,10 @@ struct Seen {
     failing: BTreeSet<String>,
     /// What is written over a record once it has next been read.
     after_read: HashMap<String, Bytes>,
+    /// A record that is written once another has next been read.
+    arriving: HashMap<String, (String, Bytes)>,
+    /// How many listings of the records are answered before one fails.
+    listing_fails_after: Option<usize>,
 }
 
 /// A store that says what it was asked, whose records are all listed as
@@ -191,10 +197,28 @@ impl Blobs for Tagged {
         if let Some(new) = new {
             self.inner.put(key, new).await?;
         }
+        let arriving = self.seen().arriving.remove(key);
+        if let Some((other, record)) = arriving {
+            self.inner.put(&other, record).await?;
+        }
         Ok(bytes)
     }
 
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        if is_record(prefix) {
+            let fails = {
+                let mut seen = self.seen();
+                let left = seen.listing_fails_after.take();
+                seen.listing_fails_after = left.and_then(|left| left.checked_sub(1));
+                left == Some(0)
+            };
+            if fails {
+                return Err(StorageError::Blob {
+                    key: prefix.to_string(),
+                    source: "made to fail".into(),
+                });
+            }
+        }
         let mut listed = Vec::new();
         for file in self.inner.list(prefix).await? {
             listed.push(self.listing(file).await?);
@@ -636,4 +660,127 @@ async fn a_record_sent_in_parts_is_never_remembered() {
         assert_eq!(summaries.counts().unproven, pass);
     }
     assert!(kept.store.has(&kept.file("part-299")).await);
+}
+
+#[tokio::test]
+async fn a_record_that_arrives_as_a_pass_runs_stops_it_deleting() {
+    let kept = kept(Etags::Md5).await;
+    let (old, _) = kept.keep(20, &["a"]).await;
+    kept.keep(10, &["c"]).await;
+    // The file of a backup whose record is yet to arrive: none lists it.
+    kept.put_file("b").await;
+    let new = kept.backup(5, &["b".to_string()]);
+    let arriving = (kept.key(&new, ".backup.json"), encoded(&new));
+    kept.store.seen().arriving.insert(old, arriving);
+
+    kept.prune(&kept.backups, LONG).await.unwrap();
+    assert!(kept.store.has(&kept.file("b")).await);
+    assert_eq!(kept.records().await, 3);
+    assert_eq!(kept.summaries.counts().held_back_listing, 1);
+
+    kept.prune(&kept.backups, LONG).await.unwrap();
+    for file in ["a", "b", "c"] {
+        assert!(kept.store.has(&kept.file(file)).await, "{file}");
+    }
+}
+
+/// What a pass is made to fail at.
+#[derive(Debug, Clone, Copy)]
+enum Fails {
+    FirstListing,
+    SecondListing,
+    ReadOfAKeptOne,
+}
+
+#[tokio::test]
+async fn a_failed_listing_or_last_read_deletes_nothing() {
+    const MINUTE: Duration = Duration::from_secs(60);
+    for fails in [
+        Fails::FirstListing,
+        Fails::SecondListing,
+        Fails::ReadOfAKeptOne,
+    ] {
+        let kept = kept(Etags::Md5).await;
+        kept.keep(20, &["a"]).await;
+        let (newest, _) = kept.keep(10, &["c"]).await;
+        kept.prune(&kept.backups, LONG).await.unwrap();
+        // Now the older record is due to be forgotten, and a file is listed
+        // by none.
+        kept.put_file("orphan").await;
+        match fails {
+            Fails::FirstListing => kept.store.seen().listing_fails_after = Some(0),
+            Fails::SecondListing => kept.store.seen().listing_fails_after = Some(1),
+            Fails::ReadOfAKeptOne => {
+                kept.store.seen().failing.insert(newest);
+            }
+        }
+
+        let pruned = kept.prune(&kept.backups, MINUTE).await;
+        assert!(
+            matches!(pruned, Err(StorageError::Blob { .. })),
+            "{fails:?}: {pruned:?}"
+        );
+        assert!(kept.store.has(&kept.file("orphan")).await, "{fails:?}");
+        assert!(kept.store.has(&kept.file("a")).await, "{fails:?}");
+        assert_eq!(kept.records().await, 2, "{fails:?}");
+
+        // Unhindered, the same pass forgets and deletes.
+        kept.store.seen().failing.clear();
+        assert_eq!(kept.prune(&kept.backups, MINUTE).await.unwrap(), 1);
+        assert!(!kept.store.has(&kept.file("orphan")).await, "{fails:?}");
+        assert!(!kept.store.has(&kept.file("a")).await, "{fails:?}");
+    }
+}
+
+/// The bytes each thread holds from the allocator, about as it hands them
+/// out: in blocks of 16, with 8 of its own.
+struct Counting;
+
+thread_local! {
+    static HELD: Cell<isize> = const { Cell::new(0) };
+}
+
+fn block(size: usize) -> isize {
+    (size + 8).next_multiple_of(16).max(32) as isize
+}
+
+// SAFETY: every call is the system allocator's own; only a count is kept.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = HELD.try_with(|held| held.set(held.get() + block(layout.size())));
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        let _ = HELD.try_with(|held| held.set(held.get() - block(layout.size())));
+        System.dealloc(pointer, layout)
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// The figure a node counts against its memory budget, held against what
+/// forgetting gives back to the allocator.
+#[tokio::test]
+async fn what_is_said_to_be_kept_covers_what_it_takes() {
+    for records in [1, 100, 1_000] {
+        let kept = kept(Etags::Md5).await;
+        for n in 1..=records {
+            let files: Vec<String> = (n..n + 5).map(|file| format!("log-{file}")).collect();
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            kept.keep(n, &files).await;
+        }
+        kept.prune(&kept.backups, LONG).await.unwrap();
+
+        let said = kept.summaries.bytes();
+        let before = HELD.with(Cell::get);
+        kept.summaries.drop_all();
+        let freed = usize::try_from(before - HELD.with(Cell::get)).unwrap();
+        assert!(freed <= said, "{records}: {said} said, {freed} freed");
+        // Few records are reckoned above what they take.
+        assert!(
+            records < 100 || said <= 2 * freed,
+            "{records}: {said} said, {freed} freed"
+        );
+    }
 }

@@ -3,7 +3,8 @@
 //! tenant it backs up, on made-up data and a store in memory, each call of
 //! which can be made to take as long as one to object storage would.
 //!
-//! A measurement, not a rule: it is ignored, and prints. Run it with
+//! A measurement: it is ignored by default, and prints. What it holds to is
+//! that a pass after a node's first reads few records (DW-1005). Run it with
 //!
 //! ```text
 //! SCALE_TENANTS=10 SCALE_RECORDS=3360 SCALE_DELAY_MS=30 \

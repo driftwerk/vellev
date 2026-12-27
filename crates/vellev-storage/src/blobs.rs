@@ -333,6 +333,16 @@ pub struct Listed {
     pub size: u64,
 }
 
+/// What the store's listing says of a file, as [`Listed`].
+fn as_listed(meta: object_store::ObjectMeta) -> Listed {
+    Listed {
+        key: meta.location.to_string(),
+        modified: meta.last_modified,
+        etag: meta.e_tag,
+        size: meta.size,
+    }
+}
+
 /// Who wrote a file: the lease's generation and the writer instance. Two
 /// writers never share both, so no two writers can produce the same key, even
 /// when one is reopened on a lease that is still current.
@@ -1894,12 +1904,7 @@ impl Blobs for ObjectBlobs {
         let mut listing = self.store.list(Some(&under));
         let mut listed = Vec::new();
         while let Some(meta) = bounded(StoreOp::List, prefix, within, listing.try_next()).await? {
-            listed.push(Listed {
-                key: meta.location.to_string(),
-                modified: meta.last_modified,
-                etag: meta.e_tag,
-                size: meta.size,
-            });
+            listed.push(as_listed(meta));
         }
         Ok(listed)
     }
@@ -1918,12 +1923,7 @@ impl Blobs for ObjectBlobs {
             else {
                 break;
             };
-            listed.push(Listed {
-                key: meta.location.to_string(),
-                modified: meta.last_modified,
-                etag: meta.e_tag,
-                size: meta.size,
-            });
+            listed.push(as_listed(meta));
         }
         Ok(listed)
     }
@@ -1938,12 +1938,7 @@ impl Blobs for ObjectBlobs {
         loop {
             let next = bounded(StoreOp::List, prefix, each, listing.try_next()).await?;
             match next {
-                Some(meta) => listed.push(Listed {
-                    key: meta.location.to_string(),
-                    modified: meta.last_modified,
-                    etag: meta.e_tag,
-                    size: meta.size,
-                }),
+                Some(meta) => listed.push(as_listed(meta)),
                 None => return Ok(listed),
             }
         }
