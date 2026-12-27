@@ -78,8 +78,8 @@ pub struct Merging {
 }
 
 impl Merging {
-    /// These, while dead rows are reclaimed: a segment is rewritten for no
-    /// more than [`crate::RECLAIMED_STALE`] of it dead.
+    /// These, while dead rows are reclaimed: a segment is rewritten once
+    /// at least [`crate::RECLAIMED_STALE`] of it is dead.
     pub(crate) fn reclaiming(self) -> Self {
         Self {
             stale: self.stale.min(crate::RECLAIMED_STALE),
@@ -2909,9 +2909,9 @@ impl State {
     /// to be made, and about the bytes they will add to what is held until
     /// the next flush (DW-1052). Counted from the rows the commit would
     /// hold, so a row changed in part is counted whole, once for each change
-    /// of it, one written again as it is not at all, and one with no vector
-    /// yet as if it had one. About, and not a ceiling: the codes its vectors
-    /// are searched by are taken as a quarter of a byte a dimension, and can
+    /// of it, one written again as it is not at all, and one whose vector is
+    /// still to be made as if it had it. About, and not a ceiling: the codes
+    /// its vectors are searched by are taken as a quarter of a byte a dimension, and can
     /// come to a few bytes a row more, as can room kept spare.
     pub fn foreseen(
         &self,
@@ -2922,11 +2922,13 @@ impl State {
         // One that cannot be made now is refused by its commit, unless
         // another write makes it possible in between: it is reckoned from
         // what it carries, so that it is not then taken uncounted.
-        let bytes = match draft.batch(mutations) {
-            Ok(_) => draft.held_bytes(),
-            Err(_) => mutations.iter().map(carried_bytes).sum(),
+        let made = draft.batch(mutations).is_ok();
+        // None of a batch that cannot be made.
+        let wanted = draft.wanted();
+        let bytes = match made {
+            true => draft.held_bytes(&wanted),
+            false => mutations.iter().map(carried_bytes).sum(),
         };
-        let (_, wanted) = draft.finish();
         let wanted = wanted
             .into_iter()
             .map(|wanted| (wanted.embedding, wanted.text))
@@ -4697,11 +4699,13 @@ mod tests {
     fn a_row_dropped_before_it_has_a_vector_is_not_counted_with_one() {
         let mut wide = schema("wide");
         wide.embedding.dimensions = 4096;
+        wide.embedding.provider = EmbeddingProvider::Local;
+        wide.embedding.properties = vec!["k".into()];
         let name = wide.name.clone();
         let row = Mutation::Upsert {
             collection: name.clone(),
             id: oid(1),
-            properties: Default::default(),
+            properties: serde_json::Map::from_iter([("k".into(), "text".into())]),
             vector: None,
             only_if_version: None,
         };
@@ -4711,6 +4715,36 @@ mod tests {
         let dropped = State::default().bytes_to_be_held(&[create, row, drop]);
         assert!(kept >= 4096 * 4, "{kept}");
         assert!(dropped < 4096, "{dropped}");
+    }
+
+    /// A row of a collection that embeds nothing is never given a vector, so
+    /// a new one is not charged for one, and a correction of one takes no
+    /// more than the row it writes over (DW-1052).
+    #[test]
+    fn a_row_that_will_have_no_vector_is_not_charged_for_one() {
+        let mut built = Built::new(&["a"]);
+        built.commit(vec![without_vector(0, 1)]);
+        let name = CollectionName::new("a").unwrap();
+        let new = |vector| Mutation::Upsert {
+            collection: name.clone(),
+            id: oid(2),
+            properties: serde_json::Map::from_iter([("n".into(), json!(2))]),
+            vector,
+            only_if_version: None,
+        };
+        let held = |mutation| built.state.bytes_to_be_held(&[mutation]);
+        assert_eq!(held(new(Some(vec![0.0, 0.0]))), held(new(None)) + 2 * 4);
+
+        let correction = [Mutation::Increment {
+            collection: name.clone(),
+            id: oid(1),
+            property: "n".into(),
+            by: 1.0,
+        }];
+        assert_eq!(
+            Some(built.state.bytes_to_be_held(&correction)),
+            built.state.replaced(&correction, FORMAT_VERSION)
+        );
     }
 
     /// A write that cannot be made as it is weighed, its collection not there
@@ -5341,6 +5375,29 @@ mod tests {
         assert!(by_rows.is_none(), "one row in 200 is not a share of them");
         let by_bytes = built.state.merge_reclaiming(&reclaimed, None).0;
         assert_eq!(by_bytes.map(|merge| merge.run), Some(0..1));
+    }
+
+    /// While dead rows are reclaimed, a segment is rewritten with at least a
+    /// twentieth of it dead, and left short of that.
+    #[test]
+    fn a_segment_is_reclaimed_at_a_twentieth_of_it_dead_and_not_before() {
+        let mut built = Built::new(&["a"]);
+        built.commit((0..200).map(|n| upsert(0, n, n as i64)).collect());
+        built.flush();
+        let reclaimed = Merging {
+            stale: crate::RECLAIMED_STALE,
+            ..Merging::default()
+        };
+        let planned = |built: &Built| {
+            let planned = built.state.merge_reclaiming(&reclaimed, None).0;
+            planned.map(|merge| merge.run)
+        };
+
+        built.commit((0..9).map(|n| delete(0, n)).collect());
+        assert_eq!(planned(&built), None, "9 rows of 200 are under it");
+
+        built.commit(vec![delete(0, 9)]);
+        assert_eq!(planned(&built), Some(0..1), "10 rows of 200 are at it");
     }
 
     /// A plan is held to the cap by what its build holds as it will be

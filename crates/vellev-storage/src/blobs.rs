@@ -1859,11 +1859,12 @@ impl Blobs for ObjectBlobs {
     async fn size(&self, key: &str) -> Result<Option<u64>> {
         let path = ObjectPath::from(key);
         let within = self.transfers.request_within;
-        let head = crate::account::unaccounted(|| {
-            bounded(StoreOp::Head, key, within, self.store.head(&path))
-        })
-        .await?;
-        Ok(Some(head.size))
+        // Bounded outside what books nothing, so that the answer counts as
+        // the open getting on.
+        let size = crate::account::unaccounted(|| async {
+            self.store.head(&path).await.map(|meta| meta.size)
+        });
+        Ok(Some(bounded(StoreOp::Head, key, within, size).await?))
     }
 
     /// A file comes down a range of [`Transfers::part_bytes`] at a time,

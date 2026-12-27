@@ -2,7 +2,7 @@
 benchmark harness end to end where the real fixture is not to be fetched:
 the harness's own CI check. Its numbers say nothing about either engine.
 
-    python3 synthetic.py OUT [--rows 5000] [--queries 100]
+    python3 synthetic.py OUT [--rows 5000] [--queries 100] [--dimensions 768]
 
 Writes OUT/text, OUT/vectors and OUT/truth (with truth.py), as the
 release unpacks. Vectors are unit vectors around 64 random centres, so
@@ -27,13 +27,13 @@ def unit(rows):
     return (rows / np.linalg.norm(rows, axis=1, keepdims=True)).astype("<f4")
 
 
-def main(out, rows, queries, seed=7):
+def main(out, rows, queries, seed=7, dimensions=truth.DIMENSIONS):
     out = Path(out)
     rng = np.random.default_rng(seed)
     words = random.Random(seed)
-    centres = rng.standard_normal((64, truth.DIMENSIONS))
+    centres = rng.standard_normal((64, dimensions))
     which = rng.integers(0, 64, rows)
-    vectors = unit(centres[which] + 0.6 * rng.standard_normal((rows, truth.DIMENSIONS)))
+    vectors = unit(centres[which] + 0.6 * rng.standard_normal((rows, dimensions)))
     deleted = random.Random("bench-deleted")
     (out / "text").mkdir(parents=True, exist_ok=True)
     titles = [f"article {n // 5}" for n in range(rows)]
@@ -52,7 +52,7 @@ def main(out, rows, queries, seed=7):
     for name, first in (("queries", 0), ("warmup", queries)):
         (out / "vectors" / name).mkdir(parents=True, exist_ok=True)
         asked = rng.integers(0, rows, queries)
-        unit(vectors[asked] + 0.3 * rng.standard_normal((queries, truth.DIMENSIONS))).tofile(
+        unit(vectors[asked] + 0.3 * rng.standard_normal((queries, dimensions))).tofile(
             out / "vectors" / name / "00000.f32"
         )
         with open(out / "text" / f"{name}.jsonl", "w") as f:
@@ -62,6 +62,7 @@ def main(out, rows, queries, seed=7):
     (out / "vectors" / "passages").mkdir(parents=True, exist_ok=True)
     for shard, start in enumerate(range(0, rows, 10_000)):
         vectors[start : start + 10_000].tofile(out / "vectors" / "passages" / f"{shard:05}.f32")
+    (out / "vectors" / "manifest.json").write_text(json.dumps({"dimensions": dimensions}) + "\n")
     truth.main(out / "text", out / "vectors", out / "truth", slice_rows=rows, checked=2)
 
 
@@ -70,5 +71,6 @@ if __name__ == "__main__":
     parser.add_argument("out")
     parser.add_argument("--rows", type=int, default=5000)
     parser.add_argument("--queries", type=int, default=100)
+    parser.add_argument("--dimensions", type=int, default=truth.DIMENSIONS)
     args = parser.parse_args()
-    main(args.out, args.rows, args.queries)
+    main(args.out, args.rows, args.queries, dimensions=args.dimensions)

@@ -60,7 +60,7 @@ use limits::Limits;
 pub use claim_clock::{BootClock, ClaimClock};
 pub use hard_line::{AnonBytes, HardLine};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
-pub use mark::{End, Marked, MARKED_EVERY};
+pub use mark::{End, Marked, Step, Steps, MARKED_EVERY};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
 pub use reading::{
     Freshness, QueryEmbedding, Reader, Sighting, COPY_LET_GO_WITHIN, READS_HELD_OFF_AT_MOST,
@@ -892,6 +892,12 @@ pub enum NodeError {
     Outdated { cluster: u16, reads: u16 },
     #[error(transparent)]
     Storage(#[from] StorageError),
+    /// An opening that others waited for failed to load, its storage failure
+    /// shared between them all. Not [`StorageError::Shared`], which says that
+    /// a commit failed as a whole: an opening begins no caller's write, so it
+    /// is answered as the failure itself is.
+    #[error("{0}")]
+    OpenFailed(Arc<StorageError>),
     #[error(transparent)]
     Embed(#[from] EmbedError),
     /// A collection was to be made with a model no build of this release
@@ -1644,13 +1650,6 @@ impl Tenant {
     /// tenant past its share are what the live rows alone do not show: they
     /// are had merged away sooner, and the write is to be tried again.
     fn refused(&self, batch: &Batch, refusal: Refusal) -> NodeError {
-        // One refused for good may turn out to have been answered: it is
-        // then answered as it was, and is not to be counted.
-        let answered = || {
-            batch
-                .request
-                .is_some_and(|request| self.read(|state| state.answered(request)))
-        };
         let alone = match refusal {
             Refusal::Unflushed => {
                 self.unflushed.ask_flush(&self.work);
@@ -1669,10 +1668,12 @@ impl Tenant {
                 };
             }
             Refusal::Refused(refused) => {
-                if matches!(refused, NodeError::OverCapacity { .. }) && !answered() {
-                    self.unflushed.over_capacity.fetch_add(1, Ordering::Relaxed);
+                if !matches!(refused, NodeError::OverCapacity { .. }) {
+                    return refused;
                 }
-                return refused;
+                return self.for_good(batch, refused, || {
+                    self.unflushed.over_capacity.fetch_add(1, Ordering::Relaxed);
+                });
             }
             Refusal::Dead { alone } => alone,
             Refusal::LookUp => unreachable!("asked again with what was looked up"),
@@ -1686,16 +1687,16 @@ impl Tenant {
         if alone && self.read(State::unflushed) == 0 && self.work.writer.reclaim_never_fits() {
             // What the tenant holds, this write and those under way left out.
             let held = self.work.writer.partition().figures().resident;
-            if !answered() {
-                self.unflushed.never_fits(&self.work, held, capacity);
-            }
-            return NodeError::OverCapacity {
+            let refused = NodeError::OverCapacity {
                 tenant: self.work.id.clone(),
                 held,
                 capacity,
                 advice: "give the node more memory: rows already deleted or replaced take \
                          the room, and no merge it may build can give them back",
             };
+            return self.for_good(batch, refused, || {
+                self.unflushed.never_fits(&self.work, held, capacity);
+            });
         }
         self.work.writer.reclaim_dead();
         self.unflushed.ask_flush(&self.work);
@@ -1722,20 +1723,34 @@ impl Tenant {
         }
     }
 
-    /// What `batch`, refused for room with `refused`, is told: one that
+    /// What `batch`, refused for good with `refused`, is told. One answered
+    /// meanwhile keeps the refusal, to be answered as it was. One that
     /// cannot be made as things are is told why instead, where it would
-    /// otherwise be sent away for want of room.
-    fn for_room(&self, batch: &Batch, refused: NodeError) -> NodeError {
-        if !matches!(
-            refused,
-            NodeError::OverCapacity { .. } | NodeError::TooLarge { .. }
-        ) {
+    /// otherwise be sent away for want of room. Only what is left is counted.
+    fn for_good(&self, batch: &Batch, refused: NodeError, count: impl FnOnce()) -> NodeError {
+        if self.answered_already(batch) {
             return refused;
         }
-        match self.work.writer.cannot_be_made(&batch.mutations) {
-            Some(why) => self.work.told(why),
-            None => refused,
+        let why = self.work.writer.cannot_be_made(&batch.mutations);
+        // Looked at again: a first try of it may have been made between the
+        // two looks, and be why it cannot be made now.
+        if self.answered_already(batch) {
+            return refused;
         }
+        match why {
+            Some(why) => self.work.told(why),
+            None => {
+                count();
+                refused
+            }
+        }
+    }
+
+    /// Whether `batch` names a request answered lately.
+    fn answered_already(&self, batch: &Batch) -> bool {
+        batch
+            .request
+            .is_some_and(|request| self.read(|state| state.answered(request)))
     }
 
     /// Ask for room with `ask`, saying whether `batch` only corrects rows
@@ -1783,13 +1798,13 @@ impl Tenant {
             refused
         };
         // The vectors to be made, and what the rows will be held at.
-        let (wanted, reckoned) = match answered {
+        let (mut wanted, reckoned) = match answered {
             true => (Vec::new(), 0),
             false => self.work.writer.foreseen(&batch.mutations),
         };
         // Either limit of one write or one tenant is held to whether or not
         // the node has any other bound.
-        let weighed = !answered
+        let mut weighed = !answered
             && unflushed::adds_rows(&batch)
             && (self.unflushed.weighs(&batch)
                 || self.write_bytes.is_some()
@@ -1803,20 +1818,21 @@ impl Tenant {
             .flatten()
             .min();
         if let Some(limit) = most.filter(|limit| reckoned > *limit) {
-            // A first try of it may have been answered since it was asked.
-            if !batch
-                .request
-                .is_some_and(|request| self.read(|state| state.answered(request)))
-            {
-                return Err(given_back(self.for_room(
-                    &batch,
-                    NodeError::TooLarge {
-                        tenant: self.work.id.clone(),
-                        reckoned,
-                        limit,
-                    },
-                )));
+            // A first try of it may have been answered since it was asked,
+            // or be as it is looked over here: it then gets that answer, which
+            // takes no room and no vectors.
+            if !self.answered_already(&batch) {
+                let refused = NodeError::TooLarge {
+                    tenant: self.work.id.clone(),
+                    reckoned,
+                    limit,
+                };
+                let refused = self.for_good(&batch, refused, || ());
+                if !self.answered_already(&batch) {
+                    return Err(given_back(refused));
+                }
             }
+            (wanted, weighed) = (Vec::new(), false);
         }
         // Kept with the batch until its rows are applied, and counted as
         // held by then. With vectors still to be made, only looked for now,
@@ -1836,7 +1852,7 @@ impl Tenant {
                     .is_some_and(|request| self.read(|state| state.answered(request)));
             match answered {
                 true => Ok(()),
-                false => Err(given_back(self.for_room(&batch, refused))),
+                false => Err(given_back(refused)),
             }
         };
         if weighed {
@@ -1861,7 +1877,11 @@ impl Tenant {
                 });
                 match admitted {
                     Ok(admitted) => waiting = Some(admitted),
-                    Err(refused) => taken(refused)?,
+                    // Answered meanwhile, it needs no vectors made.
+                    Err(refused) => {
+                        taken(refused)?;
+                        wanted.clear();
+                    }
                 }
             }
         }
@@ -1966,7 +1986,8 @@ impl Tenant {
     /// However it is asked for, one that fails puts the next the node
     /// tries off, as [`Settings::flush_backoff`] says, and is counted in
     /// [`Node::flushing`]; one that goes through ends that. Refused with
-    /// [`StorageError::Closed`] once the hold on the tenant is lost.
+    /// [`StorageError::Closed`] once the hold on the tenant is lost: one
+    /// already waiting or building then commits nothing.
     pub async fn flush(&self) -> Result<LogPosition> {
         self.work.flush().await
     }
@@ -2239,8 +2260,14 @@ impl TenantWork {
     async fn flush(&self) -> Result<LogPosition> {
         self.not_lost()?;
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
-        let flushed = self.writer.flush().await;
-        self.flush_tried(flushed.is_ok());
+        let flushed = self.writer.flush_giving_way(&|| self.hold.is_lost()).await;
+        // One that gave way to the hold lost is no flush that failed. A writer
+        // another commit closed answers the same, so that with the hold lost
+        // too by now, that failure is not counted either.
+        let gave_way = matches!(flushed, Err(StorageError::Closed)) && self.hold.is_lost();
+        if !gave_way {
+            self.flush_tried(flushed.is_ok());
+        }
         // Not counted for a round to follow: none is asked for, and whether
         // it left a merge due is read from the segments.
         under_way.ended(false);
@@ -2410,7 +2437,10 @@ impl TenantWork {
         let mut deleted = 0;
         loop {
             self.not_lost()?;
-            let cleaned = self.writer.clean(grace).await;
+            let cleaned = self
+                .writer
+                .clean_giving_way(grace, &|| self.hold.is_lost())
+                .await;
             let more = cleaned.map_err(|error| self.failed(error))?;
             deleted += more;
             if more < Writer::CLEANED_AT_ONCE {
@@ -2712,30 +2742,29 @@ pub(crate) struct WriterOpening {
     /// Told by the task that announced the opening as it ends, and closed
     /// should that task end with nothing said, which reads as failed.
     outcome: Mutex<Option<watch::Receiver<Outcome>>>,
-    /// How many callers are still asking for this opening: each from when it
-    /// takes this from the node's tenants until its task ends, counted under
-    /// the node's lock.
-    asking: AtomicUsize,
+    /// Why the last opening that failed did, for those that waited for it.
+    failed: Mutex<Option<NodeError>>,
+    /// The requests that wait for an opening, and would be told why it
+    /// failed. Counted under the node's lock, while the entry is in its map.
+    followers: AtomicUsize,
 }
 
-/// One caller's asking for a writer's opening, counted out as this is
-/// dropped. The last to go takes out an entry that never opened; one still
-/// asking opens in its turn, and its writer must be the one the node holds.
-struct AskingWriter<'a> {
+/// Held by an opening's task: takes out, as it is dropped, an entry that
+/// never opened, however the task ends.
+struct UnopenedEntry<'a> {
     node: &'a Inner,
     tenant: &'a TenantId,
     opening: &'a Opening,
 }
 
-impl Drop for AskingWriter<'_> {
+impl Drop for UnopenedEntry<'_> {
     fn drop(&mut self) {
         let mut open = self.node.opened();
-        let last = self.opening.asking.fetch_sub(1, Ordering::Relaxed) == 1;
         let unopened = open
             .tenants
             .get(self.tenant)
             .is_some_and(|held| Arc::ptr_eq(held, self.opening) && held.get().is_none());
-        if last && unopened {
+        if unopened {
             open.tenants.remove(self.tenant);
         }
     }
@@ -2774,6 +2803,59 @@ impl WriterOpening {
     }
 }
 
+impl NodeError {
+    /// The storage failure this is, if it is one.
+    fn storage(&self) -> Option<&StorageError> {
+        match self {
+            Self::Storage(error) => Some(error),
+            Self::OpenFailed(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// What an opening of `tenant` failed with, as told to its opener, and as
+    /// kept for those that waited for it: a storage failure is shared
+    /// between them.
+    fn told_twice(self, tenant: &TenantId) -> (Self, Self) {
+        match self {
+            Self::Storage(failure) => {
+                let shared = Arc::new(failure);
+                (Self::OpenFailed(shared.clone()), Self::OpenFailed(shared))
+            }
+            other => {
+                let again = other.again(tenant);
+                (other, again)
+            }
+        }
+    }
+
+    /// The failure of an opening of `tenant`, again. One an opening is not
+    /// known to end with is told as a lost hold is, to ask again: whoever
+    /// waited has had no write begun, and the next to ask opens the tenant
+    /// itself and is told what is wrong.
+    fn again(&self, tenant: &TenantId) -> Self {
+        match self {
+            Self::OpenFailed(shared) => Self::OpenFailed(shared.clone()),
+            Self::UnknownTenant(tenant) => Self::UnknownTenant(tenant.clone()),
+            Self::Elsewhere { tenant, holder } => Self::Elsewhere {
+                tenant: tenant.clone(),
+                holder: holder.clone(),
+            },
+            Self::Stopped => Self::Stopped,
+            Self::DatabaseBehind => Self::DatabaseBehind,
+            Self::DatabaseRenewed => Self::DatabaseRenewed,
+            Self::DatabaseUnchecked(why) => Self::DatabaseUnchecked(why.clone()),
+            Self::OpenStalled(tenant) => Self::OpenStalled(tenant.clone()),
+            Self::OpenRefused(tenant) => Self::OpenRefused(tenant.clone()),
+            Self::CopyHeld { tenant, wait } => Self::CopyHeld {
+                tenant: tenant.clone(),
+                wait: *wait,
+            },
+            _ => Self::Lost(tenant.clone()),
+        }
+    }
+}
+
 /// Warn once, with their count, of the leases `by` releases did not send
 /// in time.
 fn warn_unsent(sent: impl IntoIterator<Item = bool>, by: &str) {
@@ -2781,6 +2863,32 @@ fn warn_unsent(sent: impl IntoIterator<Item = bool>, by: &str) {
     if unsent > 0 {
         tracing::warn!(unsent, "leases not released: {by} releases ran out of time");
     }
+}
+
+/// How many of the tenants slowest to be handed over a node names in its
+/// log as it shuts down.
+const SLOWEST_LOGGED: usize = 3;
+
+/// What became of a tenant's opening as its node shut down.
+enum HandedOver {
+    Released(Released),
+    /// It had not opened: there was no lease, or its opening gave it up.
+    Unopened,
+    /// It was still opening when the releases were over.
+    LeftOpening,
+}
+
+/// A tenant whose lease a node shutting down gave up, with how long after
+/// the node began to give them up each step had ended.
+struct Released {
+    tenant: TenantId,
+    /// Its opening, if one was under way.
+    opened: Duration,
+    /// Its release, its wait for a turn included.
+    released: Duration,
+    /// Whether the release was sent in time. One sent that failed or was
+    /// not answered is warned of on its own.
+    sent: bool,
 }
 
 /// Lose the hold of an opening shutdown did not wait for, once it opens,
@@ -3503,6 +3611,11 @@ pub struct Flushing {
     /// Those of them refused as the process's measured memory was at the
     /// line, which its tenants share.
     pub full_at_line: u64,
+    /// Writes refused while as many waited for their vectors as may.
+    pub vectors_full: u64,
+    /// Writes refused as rows that could not be flushed, their tenant's
+    /// flushes failing or its hold out, held as much as they may.
+    pub unflushable: u64,
     /// Writes refused for good, [`NodeError::OverCapacity`], as their
     /// tenant's data would not fit its share of the node.
     pub over_capacity: u64,
@@ -4032,6 +4145,8 @@ impl Node {
             backlogged: self.0.flushing.backlogged.load(Ordering::Relaxed),
             full: self.0.unflushed.refused.load(Ordering::Relaxed),
             full_at_line: self.0.unflushed.refused_at_line.load(Ordering::Relaxed),
+            vectors_full: self.0.unflushed.vectors_full.load(Ordering::Relaxed),
+            unflushable: self.0.unflushed.unflushable.load(Ordering::Relaxed),
             over_capacity: self.0.unflushed.over_capacity.load(Ordering::Relaxed),
             own_writes: self.0.unflushed.own_writes.load(Ordering::Relaxed),
             full_of_dead: self.0.unflushed.full_of_dead.load(Ordering::Relaxed),
@@ -4218,12 +4333,14 @@ impl Node {
         for _ in 0..=RESTORE_WAITS {
             let (opened, lost) = match self.tenant(tenant).await {
                 Ok(opened) => (opened, false),
-                Err(NodeError::Storage(error))
+                Err(error)
                     if from_elsewhere
-                        && matches!(
-                            error.root(),
-                            StorageError::Missing { .. } | StorageError::Corrupt { .. }
-                        ) =>
+                        && error.storage().is_some_and(|error| {
+                            matches!(
+                                error.root(),
+                                StorageError::Missing { .. } | StorageError::Corrupt { .. }
+                            )
+                        }) =>
                 {
                     tracing::warn!(%tenant, %error, "the tenant's files are lost: opening it to be put back from another store");
                     (Box::pin(self.lost_tenant(tenant)).await?, true)
@@ -4337,12 +4454,13 @@ impl Node {
 
     /// The tenant, opened if this is the first call for it or its writer
     /// was lost. Callers arriving together share one opening, which runs
-    /// to its end even if they all stop waiting for it. A tenant the node
-    /// does not serve is refused before anything is kept for it or its
-    /// lease is asked for.
+    /// to its end even if they all stop waiting for it, and fails them all
+    /// if it fails: only a caller arriving after it ends starts another. A
+    /// tenant the node does not serve is refused before anything is kept for
+    /// it or its lease is asked for.
     pub async fn tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
         self.0.served(tenant)?;
-        let (opening, tell) = {
+        let (opening, tell, followed) = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -4363,18 +4481,36 @@ impl Node {
                 open.tenants.remove(tenant);
             }
             let opening = open.tenants.entry(tenant.clone()).or_default().clone();
-            opening.asking.fetch_add(1, Ordering::Relaxed);
             let tell = opening.announce();
-            (opening, tell)
+            let followed = match tell {
+                Some(_) => None,
+                None => opening.waiting(),
+            };
+            if followed.is_some() {
+                opening.followers.fetch_add(1, Ordering::SeqCst);
+            }
+            (opening, tell, followed)
+        };
+        if let Some(outcome) = followed {
+            return self.followed(tenant, &opening, outcome).await;
+        }
+        let Some(tell) = tell else {
+            // Open already. One that is not, with nothing to wait for, is
+            // one whose opener ended just now.
+            let held = opening.get().cloned();
+            let held = held.ok_or_else(|| NodeError::Lost(tenant.clone()))?;
+            held.touch();
+            self.0.opened().drop_copy(tenant);
+            self.bound();
+            return Ok(held);
         };
         let (node, id, shared) = (self.clone(), tenant.clone(), opening);
         let mut held_by_test = self.0.openings_held.subscribe();
         // Everything an open's end calls for is done on its task: whoever
         // asked may stop waiting.
         let opened = tokio::spawn(async move {
-            // Counted out by the task, which goes on though its caller
-            // stops waiting, and however it ends.
-            let _asking = AskingWriter {
+            // Here, as the task goes on though its caller stops waiting.
+            let _unopened = UnopenedEntry {
                 node: &node.0,
                 tenant: &id,
                 opening: &shared,
@@ -4389,19 +4525,41 @@ impl Node {
             let opened = shared
                 .get_or_try_init(move || inner.opening(of, false, mark))
                 .await;
-            let opened = opened.cloned();
-            if let Ok(held) = &opened {
-                node.0.opened().drop_copy(&id);
-                held.touch();
-                node.bound();
-            }
+            let opened = match opened.cloned() {
+                Ok(held) => {
+                    node.0.opened().drop_copy(&id);
+                    held.touch();
+                    node.bound();
+                    Ok(held)
+                }
+                Err(error) => {
+                    let followed = {
+                        let mut open = node.0.opened();
+                        let unopened = open
+                            .tenants
+                            .get(&id)
+                            .is_some_and(|held| Arc::ptr_eq(held, &shared) && held.get().is_none());
+                        if unopened {
+                            open.tenants.remove(&id);
+                        }
+                        // No more can come to wait: the entry is out of the map.
+                        shared.followers.load(Ordering::SeqCst) > 0
+                    };
+                    Err(match followed {
+                        true => {
+                            let (error, kept) = error.told_twice(&id);
+                            *shared.failed.lock().expect("failed lock") = Some(kept);
+                            error
+                        }
+                        false => error,
+                    })
+                }
+            };
             drop(replaying);
-            if let Some(tell) = tell {
-                tell.send_replace(match opened {
-                    Ok(_) => Outcome::Opened,
-                    Err(_) => Outcome::Failed,
-                });
-            }
+            tell.send_replace(match opened {
+                Ok(_) => Outcome::Opened,
+                Err(_) => Outcome::Failed,
+            });
             opened
         });
         match tokio::time::timeout(self.0.settings.open_answer_within, opened).await {
@@ -4414,6 +4572,37 @@ impl Node {
                 wait: OPENING_ASKED_AGAIN,
             }),
         }
+    }
+
+    /// Wait, as long as an opener would, for the opening of `tenant` that
+    /// another request started, and be told what it came to.
+    async fn followed(
+        &self,
+        tenant: &TenantId,
+        opening: &WriterOpening,
+        mut outcome: watch::Receiver<Outcome>,
+    ) -> Result<Arc<Tenant>> {
+        let ended = outcome.wait_for(|outcome| *outcome != Outcome::Opening);
+        let ended = tokio::time::timeout(self.0.settings.open_answer_within, ended).await;
+        let Ok(ended) = ended else {
+            return Err(NodeError::Opening {
+                tenant: tenant.clone(),
+                wait: OPENING_ASKED_AGAIN,
+            });
+        };
+        // Closed with nothing said: the opener's task ended.
+        if ended.is_err() {
+            return Err(NodeError::Lost(tenant.clone()));
+        }
+        if let Some(held) = opening.get() {
+            held.touch();
+            return Ok(held.clone());
+        }
+        let failed = opening.failed.lock().expect("failed lock");
+        Err(match failed.as_ref() {
+            Some(error) => error.again(tenant),
+            None => NodeError::Lost(tenant.clone()),
+        })
     }
 
     /// How many replays built no lots, as nodes died building those of the
@@ -4607,10 +4796,13 @@ impl Node {
     /// [`Settings::releases_at_once`] at once and all within
     /// [`Settings::release_within`]; one not given up by then runs out. An
     /// opening still running then is not waited for, and renews no hold.
+    /// How long each part took is logged, and the tenants slowest to go.
     pub async fn shutdown(&self) {
+        let began = Instant::now();
         // Warming stopped first, so that what was served until now, and
         // what it had yet to warm, is the last the list is written with.
         self.remember_warm_last().await;
+        let warm_list = began.elapsed();
         let openings: Vec<Opening> = {
             let mut open = self.0.opened();
             open.stopped = true;
@@ -4619,6 +4811,7 @@ impl Node {
             open.followers.clear();
             open.tenants.drain().map(|(_, opening)| opening).collect()
         };
+        let (tenants, handing) = (openings.len(), Instant::now());
         let releases = Releases::unflushed(&self.0.settings);
         let backing = self.0.backing_ended(releases.over());
         let releasing = openings.into_iter().map(|opening| {
@@ -4628,29 +4821,77 @@ impl Node {
                 let opened = opening.get_or_try_init(unopened);
                 match unless(releases.over(), opened).await {
                     Some(Ok(tenant)) => {
+                        let opened = handing.elapsed();
                         tenant.work.hold.lose(Lost::Shutdown);
                         let lease = tenant.work.writer.lease();
                         let counted = !tenant.work.hold.lease_was_lost();
-                        Some(self.0.released(lease, releases, counted).await)
+                        let sent = self.0.released(lease, releases, counted).await;
+                        HandedOver::Released(Released {
+                            tenant: tenant.id().clone(),
+                            opened,
+                            released: handing.elapsed(),
+                            sent,
+                        })
                     }
                     // Not opened: no lease is held, or its opening gave it up.
-                    Some(Err(_)) => None,
+                    Some(Err(_)) => HandedOver::Unopened,
                     None => {
                         lost_once_opened(opening);
-                        None
+                        HandedOver::LeftOpening
                     }
                 }
             }
         });
-        let (sent, ()) = tokio::join!(
-            async { join_all(releasing).await.into_iter().flatten() },
-            backing
+        let ((handed, leases), backing) = tokio::join!(
+            async { (join_all(releasing).await, handing.elapsed()) },
+            async {
+                backing.await;
+                handing.elapsed()
+            }
         );
-        warn_unsent(sent, "shutdown's");
+        let (mut unopened, mut left_opening) = (0, 0);
+        let mut released = Vec::new();
+        for tenant in handed {
+            match tenant {
+                HandedOver::Released(tenant) => released.push(tenant),
+                HandedOver::Unopened => unopened += 1,
+                HandedOver::LeftOpening => left_opening += 1,
+            }
+        }
+        warn_unsent(released.iter().map(|tenant| tenant.sent), "shutdown's");
+        released.sort_by_key(|tenant| std::cmp::Reverse(tenant.released));
+        for slow in released.iter().take(SLOWEST_LOGGED) {
+            tracing::info!(
+                tenant = %slow.tenant,
+                opened_after = ?slow.opened,
+                released_after = ?slow.released,
+                sent = slow.sent,
+                "stopping: one of the tenants slowest to be handed over"
+            );
+        }
+        tracing::info!(
+            tenants,
+            sent = released.iter().filter(|tenant| tenant.sent).count(),
+            unopened,
+            left_opening,
+            ?warm_list,
+            // These two ran at the same time.
+            ?leases,
+            ?backing,
+            "stopping: waited for the tenants to be handed over"
+        );
+        let ending = Instant::now();
         self.0.released_at_the_line().await;
+        let at_the_line = ending.elapsed();
         if let Err(error) = self.0.coordinator.depart(&self.0.settings.node).await {
             tracing::warn!(%error, "the node could not take itself off the register");
         }
+        let departing = ending.elapsed().saturating_sub(at_the_line);
+        tracing::info!(
+            ?at_the_line,
+            ?departing,
+            "stopping: waited to leave the register"
+        );
     }
 }
 
@@ -5295,6 +5536,12 @@ impl Inner {
         });
         if !lost {
             self.flushing(&work, wanted, flushed.clone());
+            // An open that committed lots flushed as any flush does, and
+            // may leave a merge due: a round is to follow it.
+            if work.writer.committed_lots() {
+                work.settling.flushed.fetch_add(1, Ordering::SeqCst);
+                flushed.notify_one();
+            }
             self.maintaining(&work, flushed);
             self.unflushed.opened(&work);
             // Rows replayed by the open ask for no flush of their own.
@@ -5357,6 +5604,10 @@ impl Inner {
             let _ends = ends;
             // A flush a write asked for, not yet looked at.
             let mut asked = false;
+            // An early flush put off as the hold ran out.
+            let mut put_off = false;
+            // Whether the hold was out when last looked at.
+            let mut lapsed = false;
             loop {
                 // While flushes fail, the next is tried as soon as its
                 // backoff lets it, whether or not a write asks for it. Only
@@ -5364,14 +5615,17 @@ impl Inner {
                 // would try one, and the wait would be over for good.
                 let wait = match work.upgrade() {
                     Some(work) if !work.held() => lapsed_every,
+                    // Back since it was looked at: not slept on.
+                    Some(_) if lapsed => Duration::ZERO,
                     Some(work) => work.flush_wait().map_or(every, |wait| every.min(wait)),
                     None => every,
                 };
-                asked |= match tokio::time::timeout(wait, wanted.recv()).await {
+                let woken = match tokio::time::timeout(wait, wanted.recv()).await {
                     Ok(Some(())) => true,
                     Ok(None) => return,
                     Err(_) => false,
                 };
+                asked |= woken;
                 let Some(work) = work.upgrade() else {
                     return;
                 };
@@ -5379,17 +5633,43 @@ impl Inner {
                     return;
                 }
                 if !work.held() {
-                    if work.pressed.load(Ordering::SeqCst) {
+                    lapsed = true;
+                    // Its place among the early flushes is another's while
+                    // the hold is out: left marked, it would flush beside
+                    // those given places meanwhile once the hold is back.
+                    if work.pressed.swap(false, Ordering::SeqCst) {
+                        put_off = true;
                         unflushed.place_freed();
                     }
                     continue;
                 }
-                // One that failed is tried again on its own, if no write
-                // asks, but never sooner than its backoff lets it.
-                let due = std::mem::take(&mut asked) || work.flush_retried_at().is_some();
-                // Asked for before this flush, which therefore answers it:
-                // one asked for while it is under way stays asked for.
+                let back = std::mem::take(&mut lapsed);
+                // Asked for again, to take a place or wait for one.
+                if back && std::mem::take(&mut put_off) {
+                    unflushed.ask_flush(&work);
+                }
+                // And one passed over while waiting is given a free one. Its
+                // hold may have come back before this task saw it out, and
+                // then only the wake-up it was sent tells.
+                if back || woken {
+                    unflushed.place_freed();
+                }
+                // Marked while its flushes failed, it has no place.
+                if work.pressed.load(Ordering::SeqCst) && !work.failing() {
+                    unflushed.take_place(&work);
+                }
+                // Asked for before this flush, which therefore answers it.
+                // One asked for while it is under way stays asked for only if
+                // this flush was not itself asked for: if it was, the mark
+                // goes as it ends, and the write refused meanwhile asks again
+                // as it is retried.
                 let early = work.pressed.load(Ordering::SeqCst);
+                // One that failed is tried again on its own, if no write
+                // asks, but never sooner than its backoff lets it. One still
+                // asked for is due on any wake: a flush made elsewhere may
+                // have ended the backoff its wake-up was used up before, and
+                // it may have a place no write will ask about again.
+                let due = std::mem::take(&mut asked) || early || work.flush_retried_at().is_some();
                 if due
                     && work.read(State::unflushed) >= work.flush_at()
                     && work.flush_may_be_tried()

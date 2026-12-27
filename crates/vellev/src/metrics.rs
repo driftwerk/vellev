@@ -196,6 +196,8 @@ pub(crate) struct Sources {
     pub cache: Option<Arc<CacheWatch>>,
     /// What the cache's size limit has done, if there is one.
     pub cache_stats: Option<CacheStatsSource>,
+    /// The waits for other nodes that stop.
+    pub handovers: Arc<crate::handovers::HandOvers>,
     /// The sampler of recall, if the node samples any.
     pub recall: Option<crate::sampler::Sampler>,
     /// The node from when it is made, which may be before it is served
@@ -214,6 +216,7 @@ impl Default for Sources {
             ))),
             cache: None,
             cache_stats: None,
+            handovers: Arc::default(),
             recall: None,
             waiting: Arc::default(),
         }
@@ -909,6 +912,21 @@ impl Collector for Counted {
             let counter = ConstCounter::new(count.load(std::sync::atomic::Ordering::Relaxed));
             counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
         }
+        let mut family = encoder.encode_descriptor(
+            "hand_over_waits",
+            "Waits of a write for a node that was stopping to let its tenant go, by how each ended: let_go, or given up as the time was up (timed_out), too much waited already (no_room) or this node was stopping too (stopping); a caller that stopped waiting is not counted, and a write that waits for one node after another is counted for each",
+            None,
+            MetricType::Counter,
+        )?;
+        for (outcome, count) in self.sources.handovers.ended() {
+            ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
+        }
+        gauge_of(self.sources.handovers.waiting_bytes()).encode(encoder.encode_descriptor(
+            "hand_over_waiting_bytes",
+            "Bytes of the bodies of writes that wait now for a node that is stopping to let their tenant go, each counted as at least 64 KiB",
+            None,
+            MetricType::Gauge,
+        )?)?;
         if let Some(stats) = self
             .sources
             .cache_stats
@@ -1497,6 +1515,16 @@ impl Collector for Counted {
                 "writes_held_at_memory_line",
                 "Those of writes_held_for_memory refused as the whole node's memory was at its line, whatever their own tenant held",
                 flushing.full_at_line,
+            ),
+            (
+                "writes_held_for_vectors",
+                "Writes refused while as many waited for their vectors to be made as may",
+                flushing.vectors_full,
+            ),
+            (
+                "writes_held_for_unflushable",
+                "Writes refused as rows that could not be flushed, their tenant's flushes failing or its hold out, held as much as they may",
+                flushing.unflushable,
             ),
             (
                 "writes_over_capacity",

@@ -500,8 +500,8 @@ async fn at_the_memory_line_tenants_are_flushed_two_at_a_time() {
 }
 
 /// A write is reckoned at what it will be held at, not at what it carries: a
-/// row changed in part whole, and a row given no vector with the one it is to
-/// be given.
+/// row changed in part whole, and a row that will have no vector charged for
+/// none.
 #[tokio::test]
 async fn a_write_is_reckoned_at_what_it_will_be_held_at() {
     let node = node_with(|_| {});
@@ -528,10 +528,11 @@ async fn a_write_is_reckoned_at_what_it_will_be_held_at() {
         vector: None,
         only_if_version: None,
     };
-    for mutation in [patch, no_vector] {
-        let reckoned = acme.read(|state| state.bytes_to_be_held(std::slice::from_ref(&mutation)));
-        assert!(reckoned > 256 * 4, "{reckoned} for {mutation:?}");
-    }
+    // The row patched keeps its vector. The new one is in a collection that
+    // embeds nothing, and will never have one.
+    let held = |mutation: &Mutation| reckoned(&acme, std::slice::from_ref(mutation));
+    assert!(held(&patch) > 256 * 4, "{}", held(&patch));
+    assert!(held(&no_vector) < 256 * 4, "{}", held(&no_vector));
 }
 
 /// A tenant that cannot be flushed, holding all that is held, does not stop
@@ -651,6 +652,8 @@ async fn writes_waiting_on_a_slow_embedder_do_not_stop_the_others() {
         matches!(more, Ok(Err(NodeError::Full { .. }))),
         "waiting writes are not bounded: {more:?}"
     );
+    assert_eq!(node.flushing().vectors_full, 1);
+    assert_eq!(node.flushing().full, 0);
     waiting.abort();
 }
 
@@ -1151,6 +1154,65 @@ async fn rows_sent_again_unchanged_make_no_room_for_a_larger_one() {
     );
 }
 
+/// A tenant asked for, whose flush failed and which was then flushed from
+/// elsewhere, so that no failed flush is left to be tried again.
+async fn failed_then_flushed_elsewhere(store: &Store, node: &Node) -> Arc<Tenant> {
+    let acme = tenant(node, "acme").await;
+    store.fail(&["acme"]);
+    until_refused(&acme).await;
+    until("no flush was tried", || node.flushing().failed >= 1).await;
+    store.fail(&[]);
+    acme.flush().await.unwrap();
+    acme
+}
+
+/// The wake-up for a flush asked for is used up as the flush fails. A flush
+/// from elsewhere then goes through, and rows are there again before the
+/// tenant's flush task looks: a write refused now still has its flush.
+#[tokio::test]
+async fn a_write_refused_after_a_flush_made_elsewhere_still_gets_its_flush() {
+    let store = Store::on_disk();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+        settings.flush_backoff = Duration::from_secs(60);
+    });
+    let acme = failed_then_flushed_elsewhere(&store, &node).await;
+
+    let mut from = 5000;
+    loop {
+        let batch: Vec<Mutation> = (from..from + 10).map(note).collect();
+        match acme.write(batch).await {
+            Ok(_) => from += 10,
+            Err(NodeError::OwnWrites { .. }) => break,
+            Err(other) => panic!("{other}"),
+        }
+    }
+
+    until("the refused write had no flush", || {
+        acme.partition().figures().unflushed == 0
+    })
+    .await;
+}
+
+/// As above with no write refused, as where the client has stopped trying:
+/// the tenant is still flushed, and so gives up its place.
+#[tokio::test]
+async fn a_tenant_still_asked_for_is_flushed_with_no_write_refused_again() {
+    let store = Store::on_disk();
+    let node = node_on(store.clone(), |settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+        settings.flush_backoff = Duration::from_secs(10);
+    });
+    let acme = failed_then_flushed_elsewhere(&store, &node).await;
+
+    written(&acme, 5000..5010).await;
+
+    until("the tenant was never flushed", || {
+        acme.partition().figures().unflushed == 0
+    })
+    .await;
+}
+
 /// The flushes asked for writes refused until they have had one are no more
 /// at once than those asked for to make room, however many tenants wait.
 #[tokio::test]
@@ -1281,6 +1343,51 @@ async fn a_tenant_far_past_its_share_is_taken_only_a_write_that_adds_nothing() {
         matches!(refused, Err(NodeError::OverCapacity { .. })),
         "{refused:?}"
     );
+}
+
+/// A write that only deletes, by id or by filter, is never refused for the
+/// share, however far past it its tenant is: room can always be made.
+#[tokio::test]
+async fn deletes_alone_are_taken_however_far_past_the_share() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |capacity| {
+        let settings = Settings {
+            warm: None,
+            tenant_capacity: capacity,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let embedders = Arc::new(Embedders::new(EmbedSettings::default()));
+        Node::new(coordinator.clone(), store.clone(), embedders, settings)
+    };
+    let first = node(None);
+    let acme = tenant(&first, "acme").await;
+    written(&acme, 0..200).await;
+    first.shutdown().await;
+    let second = node(Some(100 * 1024));
+    let id = TenantId::new("acme").unwrap();
+    let acme = second.tenant(&id).await.unwrap();
+    let refused = acme.write(vec![note(200)]).await;
+    assert!(
+        matches!(refused, Err(NodeError::OverCapacity { .. })),
+        "{refused:?}"
+    );
+
+    acme.write((0..10).map(gone).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let by_filter = Mutation::DeleteWhere {
+        collection: CollectionName::new("notes").unwrap(),
+        filter: serde_json::from_value(
+            serde_json::json!({ "eq": { "property": "title", "value": "a note" } }),
+        )
+        .unwrap(),
+        limit: None,
+    };
+    acme.write(vec![by_filter]).await.unwrap();
+
+    let notes = CollectionName::new("notes").unwrap();
+    assert_eq!(acme.read(|state| state.scan(&notes).count()), 0);
 }
 
 /// A row named twice in one write counts once towards what is corrected, by
@@ -1483,6 +1590,59 @@ async fn dead_rows_that_can_never_be_merged_away_refuse_for_good() {
     assert_eq!(node.flushing().never_fit, 1);
 }
 
+/// An insert of a row there is, too large for the room there is, is told that
+/// the row is there, and counted as no refusal for want of capacity.
+#[tokio::test]
+async fn a_write_that_cannot_be_made_is_not_counted_as_over_capacity() {
+    let node = node_of_capacity(200 * 1024);
+    let full = tenant(&node, "full").await;
+    brimmed(&full, 0, note).await;
+    let before = node.flushing().over_capacity;
+    let long = serde_json::json!({ "title": "x".repeat(64 * 1024) });
+    let inserted = Mutation::Insert {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(0)),
+        properties: long.as_object().unwrap().clone(),
+        vector: Some(vec![1.0; 256]),
+    };
+
+    let refused = full.write(vec![inserted]).await;
+
+    assert!(matches!(refused, Err(NodeError::Storage(_))), "{refused:?}");
+    assert_eq!(node.flushing().over_capacity, before);
+}
+
+/// As above where dead rows that will never be merged away keep the write
+/// out: it is not counted among those refused for good.
+#[tokio::test]
+async fn a_write_that_cannot_be_made_is_not_counted_as_never_fitting() {
+    let node = node_with(|settings| {
+        settings.tenant_capacity = Some(200 * 1024);
+        settings.merge_build_bytes = Some(1);
+    });
+    let tenant = tenant(&node, "stuck").await;
+    for from in (0..120).step_by(10) {
+        written(&tenant, from..from + 10).await;
+    }
+    tenant.flush().await.unwrap();
+    let deletes = (0..110).map(gone).collect::<Vec<_>>();
+    tenant.write(deletes).await.unwrap();
+    tenant.flush().await.unwrap();
+    let long = serde_json::json!({ "title": "x".repeat(64 * 1024) });
+    // A row that is still there.
+    let inserted = Mutation::Insert {
+        collection: CollectionName::new("notes").unwrap(),
+        id: ObjectId(uuid::Uuid::from_u128(115)),
+        properties: long.as_object().unwrap().clone(),
+        vector: Some(vec![1.0; 256]),
+    };
+
+    let refused = tenant.write(vec![inserted]).await;
+
+    assert!(matches!(refused, Err(NodeError::Storage(_))), "{refused:?}");
+    assert_eq!(node.flushing().never_fit, 0);
+}
+
 /// A node opening a tenant with more unflushed than it may hold builds
 /// segments as it replays, and ends with little of it unflushed.
 #[tokio::test]
@@ -1517,6 +1677,48 @@ async fn a_node_opens_a_long_replay_in_lots() {
 
     let left = opened.partition().read(|state| state.unflushed_bytes());
     assert!(left < held / 2, "{left} of {held} bytes left unflushed");
+}
+
+/// The segments an open in lots commits may leave a merge due: a round
+/// follows the open, with no write to ask for one.
+#[tokio::test]
+async fn a_merge_due_after_an_open_in_lots_is_made_without_a_write() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |bound: Option<usize>| {
+        let mut settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        settings.unflushed_bytes = bound;
+        Node::new(
+            coordinator.clone(),
+            store.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        )
+    };
+    let first = node(None);
+    let acme = tenant(&first, "acme").await;
+    for from in (0..200).step_by(10) {
+        written(&acme, from..from + 10).await;
+    }
+    let held = acme.partition().read(|state| state.unflushed_bytes());
+    let id = acme.id().clone();
+    drop(acme);
+    first.shutdown().await;
+
+    let second = node(Some(held / 2));
+    let opened = second.tenant(&id).await.unwrap();
+    assert!(opened.writer().committed_lots(), "nothing was built");
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while second.unsettled() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the merge the open left due was never made");
 }
 
 /// While uploads fail, a tenant with less than a lot to replay, a quarter of
@@ -2423,4 +2625,31 @@ async fn a_rewrite_due_once_a_write_is_refused_for_dead_rows_reads_as_unsettled(
         "{refused:?}"
     );
     assert_eq!(unsettled, 1, "read as settled with its rewrite due");
+}
+
+/// A write refused as rows that cannot be flushed hold what they may is told
+/// so, and counted apart from the node's own want of memory.
+#[tokio::test]
+async fn a_write_refused_for_failing_flushes_is_counted_apart() {
+    let store = Store::new();
+    let node = node_on(store.clone(), |settings| {
+        settings.unflushed_bytes = Some(200 * 1024);
+        settings.flush_backoff = Duration::from_secs(60);
+    });
+    let broken = tenant(&node, "broken").await;
+    store.fail(&["broken"]);
+    written(&broken, 0..90).await;
+    until("no flush ever failed", || node.flushing().failed > 0).await;
+
+    let refused = broken.write((90..100).map(note).collect::<Vec<_>>()).await;
+
+    let Err(refused) = refused else {
+        panic!("taken: {refused:?}");
+    };
+    assert!(
+        refused.to_string().contains("cannot be flushed"),
+        "{refused}"
+    );
+    assert_eq!(node.flushing().unflushable, 1);
+    assert_eq!(node.flushing().full, 0);
 }

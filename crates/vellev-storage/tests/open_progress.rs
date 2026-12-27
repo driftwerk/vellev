@@ -28,3 +28,18 @@ async fn each_part_and_range_counts_as_getting_on() {
     let down = account.steps() - up;
     assert!(down >= 8, "{down}");
 }
+
+/// Asking a file's size counts too: an open asks many before it reads.
+#[tokio::test]
+async fn each_size_asked_counts_as_getting_on() {
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let blobs = ObjectBlobs::new(store);
+    blobs
+        .put("sizes/file", bytes::Bytes::from_static(b"four"))
+        .await
+        .unwrap();
+    let account = Account::new();
+    let size = account.of(blobs.size("sizes/file")).await.unwrap();
+    assert_eq!(size, Some(4));
+    assert_eq!(account.steps(), 1);
+}
