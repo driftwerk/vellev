@@ -748,12 +748,15 @@ mod tests {
         );
     }
 
+    /// The error the lookup is made to fail with.
+    type Failure = fn(String) -> StorageError;
+
     /// A store that fails its reads while told to, or says the files read
     /// are not there.
     #[derive(Debug)]
     struct Failing {
         inner: Arc<dyn Blobs>,
-        with: std::sync::Mutex<Option<fn(String) -> StorageError>>,
+        with: std::sync::Mutex<Option<Failure>>,
     }
 
     #[async_trait::async_trait]
@@ -831,7 +834,7 @@ mod tests {
             first.shutdown().await;
             *store.with.lock().unwrap() = Some(failure);
 
-            let alone = node().tenant(&acme).await.err().expect("it opened");
+            let alone = node().tenant(&acme).await.expect_err("it opened");
             let alone = told(alone);
             assert_eq!(alone.1, expected);
 
@@ -839,7 +842,7 @@ mod tests {
             shared.hold_openings(OpeningHeld::Waiting);
             let caller = || {
                 let (node, acme) = (shared.clone(), acme.clone());
-                tokio::spawn(async move { node.tenant(&acme).await.err().expect("it opened") })
+                tokio::spawn(async move { node.tenant(&acme).await.expect_err("it opened") })
             };
             let callers = [caller(), caller()];
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;

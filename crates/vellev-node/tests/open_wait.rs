@@ -315,7 +315,7 @@ async fn a_read_with_a_copy_already_open_does_not_wait() {
 /// What a call for `name` on `node` fails with, on a task.
 fn failing(node: &Node, name: &'static str) -> tokio::task::JoinHandle<NodeError> {
     let node = node.clone();
-    tokio::spawn(async move { node.tenant(&tenant(name)).await.err().expect("it opened") })
+    tokio::spawn(async move { node.tenant(&tenant(name)).await.expect_err("it opened") })
 }
 
 /// Callers that stopped waiting for an opening start none of their own when
