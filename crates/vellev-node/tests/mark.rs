@@ -484,7 +484,7 @@ async fn a_round_that_waits_for_another_says_how_long() {
     assert!(turn >= waited, "waited {waited:?}: {steps:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_raise_the_database_does_not_make_has_failed() {
     let Some(database) = Database::new().await else {
         return;
