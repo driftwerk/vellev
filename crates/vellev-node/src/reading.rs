@@ -1279,8 +1279,8 @@ mod tests {
         assert_eq!(node.reads_waited_for_writer(), (0, 1));
     }
 
-    /// DW-1214. When every caller of an opening fails, the last to go takes
-    /// the entry out, also where a caller stopped waiting before the end.
+    /// DW-1214. The task of an opening that fails, or ends, takes the entry
+    /// out, also where a caller stopped waiting before the end.
     #[tokio::test]
     async fn an_opening_every_caller_of_fails_leaves_no_entry() {
         let store = object_store::memory::InMemory::new();
@@ -1314,12 +1314,24 @@ mod tests {
         second.abort();
         node.hold_openings(OpeningHeld::Not);
         assert!(!first.await.unwrap(), "opened beside the holder");
-        // The abandoned caller's task may end after the first's.
+        // The opening's task takes it out, though a caller of it has left.
         let left = tokio::time::timeout(Duration::from_secs(10), async {
             while node.0.opened().tenants.contains_key(&tenant) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
         assert!(left.await.is_ok(), "an empty entry was left");
+
+        // So too where the task ends with the opening neither made nor failed.
+        node.hold_openings(OpeningHeld::Waiting);
+        let third = ask();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(node.0.opened().tenants.contains_key(&tenant));
+        node.hold_openings(OpeningHeld::Dies);
+        assert!(third.await.unwrap_err().is_panic());
+        assert!(
+            !node.0.opened().tenants.contains_key(&tenant),
+            "an empty entry was left"
+        );
     }
 }

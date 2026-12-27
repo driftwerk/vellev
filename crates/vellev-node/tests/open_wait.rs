@@ -888,7 +888,7 @@ async fn looks_in_the_rest_are_apart_however_many_writers_queue() {
 /// answer soon: none waits for an opening of its own, as those asking while
 /// one runs are given its refusal.
 #[tokio::test]
-async fn every_queued_writer_is_answered_soon_in_the_rest() {
+async fn writers_asking_at_once_in_the_rest_are_all_soon_told_the_copy_is_held() {
     let shared = Shared::new();
     shared.written(&["acme"]).await;
     let node = shared.node_with(|told| {
@@ -920,7 +920,7 @@ async fn every_queued_writer_is_answered_soon_in_the_rest() {
     };
     tokio::time::timeout(Duration::from_secs(3), answers)
         .await
-        .expect("a queued writer waited too long");
+        .expect("a writer waited too long");
 }
 
 /// M6-R3c. While a read waits for one tenant's writer, another tenant's
@@ -1124,6 +1124,34 @@ async fn a_second_write_during_an_open_goes_on_to_it_on_a_node_that_cannot_embed
     );
     node.give_up_if_unable(&held, &error).await;
     assert!(!node.writes_for(&tenant("acme")), "the tenant was kept");
+}
+
+/// DW-1214. A writer's open keeps its mark while it replays: its hold on new
+/// copies gone, the mark alone refuses one.
+#[tokio::test]
+async fn a_writer_s_open_keeps_its_mark_while_it_replays() {
+    let shared = Shared::new();
+    written_for_another_build(&shared, &["other", "acme"]).await;
+    let node = shared.node();
+    met_such_a_model(&node, "other").await;
+    // Opening `other` marked it: hold only what is read once acme is.
+    let (of, before) = (node.clone(), node.replay_marks());
+    let marked = Only(Box::new(move || of.replay_marks() > before));
+    *shared.store.only.lock().unwrap() = Some(marked);
+    shared.store.held.send_replace(Some("acme"));
+    let first = opening(&node, "acme");
+    held_at(&shared, 1).await;
+    assert_eq!(node.copies_held_back(), 0);
+    let batch = a_note_to_embed();
+    let looked = within(
+        "the look",
+        node.refuse_unembeddable(&tenant("acme"), &batch),
+    )
+    .await;
+    assert!(looked.is_ok(), "{looked:?}");
+    assert_eq!(node.copies(), 0, "a copy was opened");
+    shared.store.held.send_replace(None);
+    assert!(within("the open", first).await.unwrap());
 }
 
 /// DW-1214. Nor is such a write's retry shut out while reads are held off

@@ -83,6 +83,14 @@ impl ApiError {
         }
     }
 
+    /// This failure, with `wait` to wait where it has none of its own.
+    pub(crate) fn or_after(self, wait: std::time::Duration) -> Self {
+        Self {
+            retry_after: self.retry_after.or(Some(wait)),
+            ..self
+        }
+    }
+
     /// A request that is invalid in a way HTTP has its own status for.
     pub fn refused(status: StatusCode, message: impl Into<String>) -> Self {
         Self {

@@ -616,7 +616,8 @@ share is not helped by it: its node may need more memory to open it.
 Nor does the share count a read copy of the tenant. A node opening a tenant to
 write to it lets go of that copy first, so that the two are not in memory
 together, unless the copy is small and up to date (`docs/releases.md` has the
-limits).
+limits). An open given up as stalled can still hold memory for a while, beside
+a copy loaded after it.
 
 A tenant more than a twelfth past its share, as one can be on upgrade, is
 refused every write that adds anything, one that makes a row smaller among

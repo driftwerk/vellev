@@ -74,6 +74,8 @@ kill the node on every restart.
 
 While a node loads a tenant it opens to write to it, it keeps no copy of
 that tenant for reads, so that the unflushed rows are not in memory twice.
+An open given up as stalled can still hold memory for a while, beside a copy
+loaded after it.
 Reads of the tenant on that node wait for the writer; before, a copy
 opened earlier answered them. A read that has waited 25 s gets `503
 unavailable` with `Retry-After: 15`, which the Rust client waits and
@@ -162,7 +164,9 @@ Earlier releases have no limit on how much one tenant holds in total.
 
 **Nor does the share count a read copy of the tenant.** A node opening a tenant
 to write to it lets go of that copy first, so that the two are not in memory
-together, unless the copy is small and up to date, as described above.
+together, unless the copy is small and up to date, as described above. An open
+given up as stalled can still hold memory for a while
+(`vellev_opens_abandoned_bytes`).
 
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
