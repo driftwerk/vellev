@@ -10,8 +10,15 @@ cannot see.
 
 A release is checked by every gate a commit to main is, and by two more.
 
-The benchmark's hard gate is run on the tagged commit, on 100,000 rows and
-on 1,000,000, and nothing is published if it fails.
+The benchmark's hard gate is run on the commit released, on 100,000 rows
+and on 1,000,000. If it fails, is cancelled or times out, no crate is
+published and no image is named by the version, though a tag's push still
+pushes the image `sha-<commit>`, which does not wait for the benchmark. A
+run of Publish by hand tests the branch or tag it was started from, which
+need not be a tagged commit. If the cause lay outside the commit, as an
+error from Docker Hub does, use "Re-run failed jobs". If the benchmark
+really failed, fix it and tag the commit that does; if any crate is already
+published at that version, bump the version too.
 
 No dependency may have an advisory in the RustSec database that
 `deny.toml` does not ignore. No per-commit gate is held to that, so that
@@ -21,10 +28,10 @@ advisory reported the morning of a release therefore stops it, until the
 dependency is moved off or the advisory is ignored in `deny.toml` with
 its reason, a date to look at it again, and the owner's OK.
 
-The check reads `deny.toml` as the tagged commit has it, so running the
-stopped release again changes nothing: tag the commit that carries the
-fix, a new version or the same one moved to it. Running Publish by hand
-from main instead publishes the crates but does not name the image.
+The check reads `deny.toml` as the tagged commit has it, so running a
+release an advisory stopped again changes nothing: tag the commit that
+carries the fix, a new version or the same one moved to it. Running Publish
+by hand from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 

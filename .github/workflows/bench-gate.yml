@@ -1,8 +1,8 @@
 name: Benchmark gate
 
-# The hard gate on pull requests (§8): vellev at its defaults on the
-# fixture's first 100,000 passages and on the whole 1M, against their own
-# truth. The nightly on 1M rows is the backstop.
+# The hard gate on pull requests and releases (§8): vellev at its defaults
+# on the fixture's first 100,000 passages and on the whole 1M, against their
+# own truth. The nightly on 1M rows is the backstop.
 #
 # It runs on every pull request, and each job's first step decides whether
 # the change needs it (scripts/bench-gate/needed.sh, its rule tested first);
