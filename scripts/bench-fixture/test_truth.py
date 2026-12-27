@@ -198,6 +198,26 @@ class Dimensions(unittest.TestCase):
             synthetic.main(tmp, rows=40, queries=3, dimensions=1024)
             self.assertEqual((tmp / "vectors" / "passages" / "00000.f32").stat().st_size, 40 * 4096)
             self.assertEqual(len(read(tmp / "truth" / "truth.jsonl")), 3 * len(truth.CASES))
+            self.assertEqual(json.loads((tmp / "truth" / "truth.json").read_text())["dimensions"], 1024)
+
+    def assert_refused(self, edit, message):
+        """That a fixture whose passages `edit` changed is refused."""
+        import synthetic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            synthetic.main(tmp, rows=4, queries=2, dimensions=8)
+            passages = tmp / "text" / "passages.jsonl"
+            passages.write_text("".join(edit(passages.read_text().splitlines(keepends=True))))
+            with self.assertRaisesRegex(ValueError, message):
+                truth.main(tmp / "text", tmp / "vectors", tmp / "out")
+
+    def test_vectors_that_are_not_one_to_a_passage_are_an_error(self):
+        self.assert_refused(lambda lines: lines + [lines[-1].replace('"id": 3', '"id": 4')],
+                            "4 passage vectors for 5 passages")
+
+    def test_passages_out_of_id_order_are_an_error(self):
+        self.assert_refused(lambda lines: lines[::-1], "in id order")
 
 
 class ReadRowsTest(unittest.TestCase):
