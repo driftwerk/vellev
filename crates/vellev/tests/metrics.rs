@@ -2040,3 +2040,55 @@ async fn writes_refused_at_the_line_and_for_good_are_counted() {
     );
     served.stop().await;
 }
+
+/// DW-1052: a write refused while as many wait for their vectors as may is
+/// counted on /metrics as that, not as one held for failing flushes.
+#[tokio::test]
+async fn a_write_refused_while_others_wait_for_vectors_is_counted_apart() {
+    // An endpoint that takes connections and answers none.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let taken = asked.clone();
+    tokio::spawn(async move {
+        let mut kept = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            kept.push(socket);
+            taken.notify_one();
+        }
+    });
+    let served = Cluster::new()
+        .serve_embedding_adjusted(std::slice::from_ref(&url), |settings| Settings {
+            unflushed_bytes: Some(200 * 1024),
+            ..settings
+        })
+        .await;
+    served
+        .with_notes(json!({
+            "provider": "http",
+            "api": "tei",
+            "url": url,
+            "model": "stand-in",
+            "dimensions": 2,
+            "properties": ["title"],
+        }))
+        .await;
+    // Over a quarter of the bound, which is all one tenant may have waiting.
+    let large = json!({ "properties": { "title": "x".repeat(40 * 1024) } });
+    let path = object(1);
+    let refused = async {
+        asked.notified().await;
+        let note = json!({ "properties": { "title": "a fox" } });
+        let (status, body) = served.put(&object(2), note).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        let vectors = told(&served, "vellev_writes_held_for_vectors_total");
+        assert_eq!(vectors, Some(1.0));
+        let unflushable = told(&served, "vellev_writes_held_for_unflushable_total");
+        assert_eq!(unflushable, Some(0.0));
+    };
+    tokio::select! {
+        answered = served.put(&path, large) => panic!("not waiting: {answered:?}"),
+        () = refused => {}
+    }
+    served.stop().await;
+}
