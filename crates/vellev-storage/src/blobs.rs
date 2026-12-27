@@ -91,6 +91,11 @@ pub trait Blobs: fmt::Debug + Send + Sync {
         None
     }
     async fn get(&self, key: &str) -> Result<Bytes>;
+    /// How many bytes the file under `key` holds, where the store says so
+    /// without sending it: `None` from one that cannot.
+    async fn size(&self, _key: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// Every file whose key starts with `prefix`.
     async fn list(&self, prefix: &str) -> Result<Vec<Listed>>;
     /// As [`Self::list`], given up as failed once the store has taken
@@ -771,6 +776,7 @@ impl Progress {
         }
         self.0.fetch_add(bytes as u64, Ordering::Relaxed);
         self.1.fetch_add(1, Ordering::Relaxed);
+        crate::account::stepped();
     }
 
     fn so_far(&self) -> u64 {
@@ -1015,7 +1021,10 @@ impl Disk {
                         ),
                     ))
                 }
-                Err(_) => seen = self.moved.load(Ordering::Relaxed),
+                Err(_) => {
+                    seen = self.moved.load(Ordering::Relaxed);
+                    crate::account::stepped();
+                }
             }
         }
     }
@@ -1646,7 +1655,12 @@ async fn bounded<T>(
     request: impl std::future::Future<Output = object_store::Result<T>>,
 ) -> Result<T> {
     let failures = Failures::process();
-    match tokio::time::timeout(within, request).await {
+    let answered = tokio::time::timeout(within, request).await;
+    // An answer, whatever it says, is an open getting on (DW-1052).
+    if answered.is_ok() {
+        crate::account::stepped();
+    }
+    match answered {
         Ok(answered) => answered.map_err(|error| {
             failures.store_failed(op, store_fault(&error));
             blob_error(key, error)
@@ -1834,6 +1848,17 @@ impl Blobs for ObjectBlobs {
                 Err(error)
             }
         }
+    }
+
+    async fn size(&self, key: &str) -> Result<Option<u64>> {
+        let path = ObjectPath::from(key);
+        let within = self.transfers.request_within;
+        // Bounded outside what books nothing, so that the answer counts as
+        // the open getting on.
+        let size = crate::account::unaccounted(|| async {
+            self.store.head(&path).await.map(|meta| meta.size)
+        });
+        Ok(Some(bounded(StoreOp::Head, key, within, size).await?))
     }
 
     /// A file comes down a range of [`Transfers::part_bytes`] at a time,
@@ -2845,6 +2870,17 @@ impl Blobs for CachedBlobs {
             forgetting.blobs = None;
         }
         put.and(forgot)
+    }
+
+    /// A file with a copy on local disk is the copy's size, asked of the
+    /// disk rather than the store.
+    async fn size(&self, key: &str) -> Result<Option<u64>> {
+        if let Some(path) = self.path(key) {
+            if let Ok(size) = self.disk.sized(&path).await {
+                return Ok(Some(size as u64));
+            }
+        }
+        self.inner.size(key).await
     }
 
     async fn get(&self, key: &str) -> Result<Bytes> {
@@ -4023,6 +4059,23 @@ mod tests {
         async fn delete(&self, key: &str) -> Result<()> {
             self.0.delete(key).await
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_with_a_copy_on_local_disk_is_sized_without_the_store() {
+        let store = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let dir = tempfile::tempdir().unwrap();
+        let cached = CachedBlobs::new(store.clone(), dir.path());
+        store.put("a/log", Bytes::from(vec![7; 100])).await.unwrap();
+        assert_eq!(cached.size("a/log").await.unwrap(), Some(100));
+
+        cached
+            .put("a/kept", Bytes::from(vec![7; 100]))
+            .await
+            .unwrap();
+        cached.get("a/kept").await.unwrap();
+        store.delete("a/kept").await.unwrap();
+        assert_eq!(cached.size("a/kept").await.unwrap(), Some(100));
     }
 
     #[tokio::test]

@@ -496,6 +496,7 @@ async fn main() -> Result<ExitCode> {
             // Uploads cut off by the stop are aborted on tasks of their
             // own, which a process that exits now would never run.
             let aborting = vellev_storage::blobs::Aborts::process();
+            let began = std::time::Instant::now();
             let left = tokio::select! {
                 left = aborting.finished(drain) => left,
                 () = asked(asked_to_stop, 2) => aborting.pending(),
@@ -509,7 +510,8 @@ async fn main() -> Result<ExitCode> {
                      the bucket's rule for incomplete uploads removes their parts"
                 ),
             }
-            tracing::info!("vellev stopped");
+            // How long the uploads' aborts were waited for.
+            tracing::info!(aborts = ?began.elapsed(), "vellev stopped");
             Ok(ExitCode::SUCCESS)
         }
         Command::Coordinator(CoordinatorAction::RenewEra { database_url }) => {

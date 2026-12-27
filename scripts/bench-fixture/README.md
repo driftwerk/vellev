@@ -30,6 +30,10 @@ LD_LIBRARY_PATH=/opt/ort/lib target/release/examples/embed_shards passages.jsonl
 
 Before the full run, 10,000 passages and 200 prefixed queries were re-embedded on the GPU and compared with the Mac's CPU vectors. The smallest cosine was 1.000000000 and the largest element difference 3.6e-7. The CUDA build can segfault at exit after its last shard is written, so judge a run by its shard sizes, not its exit code.
 
+## Dimensions
+
+`vectors/manifest.json`, `{"dimensions": 1024}`, says how many f32s a row has; a fixture without one has 768, as the published one does. `embed_shards` writes no manifest, so vectors of another size need one written with them. `synthetic.py --dimensions` writes a synthetic fixture and its manifest, and `scale.py` carries its source's. `truth.py` records the dimensions, rows and query count in `truth.json`, and the benchmark refuses a truth that does not match what it runs.
+
 ## Truth
 
 `truth.py` writes the exact top 100 rows by cosine, in f64, for every measured query under every filter case, with equal scores ordered by row id. Every case leaves out deleted rows:

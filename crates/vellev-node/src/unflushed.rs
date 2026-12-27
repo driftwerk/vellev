@@ -43,12 +43,14 @@
 //! a walk is made once they are [`SUMMED_FOR`] old.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use vellev_core::Embedding;
+use vellev_storage::account::Account;
 use vellev_storage::{Batch, Mutation};
 
 use crate::{HardLine, NodeError, Result, TenantWork};
@@ -91,6 +93,40 @@ pub(crate) struct Unflushed {
     held: Mutex<Held>,
     /// Writes refused at the bound.
     pub(crate) refused: AtomicU64,
+    /// Told as a write gives back room, for an open waiting for it.
+    pub(crate) freed: Notify,
+}
+
+/// Room counted for an open under way, or waiting first in line, until this
+/// goes: at the more of what it was let in with and what it holds.
+#[derive(Debug)]
+pub(crate) struct Reserve {
+    floor: usize,
+    /// Still waiting: counted only while there can be room for it.
+    waiting: AtomicBool,
+    account: Mutex<Option<Weak<Account>>>,
+    /// Counted only while the work followed goes on.
+    only_while_followed: AtomicBool,
+}
+
+impl Reserve {
+    /// Count what the work booked to `account` holds.
+    pub(crate) fn follows(&self, account: &Arc<Account>) {
+        *self.account.lock().expect("reserve lock") = Some(Arc::downgrade(account));
+    }
+
+    pub(crate) fn only_while_followed(&self) {
+        self.only_while_followed.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        let account = self.account.lock().expect("reserve lock");
+        match account.as_ref().and_then(Weak::upgrade) {
+            Some(account) => self.floor.max(account.holds()),
+            None if self.only_while_followed.load(Ordering::SeqCst) => 0,
+            None => self.floor,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -117,6 +153,8 @@ struct Held {
     pub(crate) walks: usize,
     /// The tenants last asked to flush early.
     asked: Vec<Weak<TenantWork>>,
+    /// The room counted for opens.
+    reserved: Vec<Weak<Reserve>>,
 }
 
 impl Held {
@@ -200,6 +238,7 @@ impl Drop for Coming {
         // Its rows are held by now, if it was committed: the last of a
         // burst is seen to here, whether or not its caller still waits.
         self.node.relieve_written(&mut held);
+        self.node.freed.notify_waiters();
     }
 }
 
@@ -236,6 +275,8 @@ struct Look {
     free: usize,
     /// Of those that cannot.
     stuck: usize,
+    /// What is counted for opens.
+    reserved: usize,
     /// The memory is at the line for writes, or past it.
     over: bool,
     /// And at the hard line.
@@ -249,7 +290,61 @@ impl Unflushed {
             line,
             held: Mutex::default(),
             refused: AtomicU64::new(0),
+            freed: Notify::new(),
         })
+    }
+
+    /// Count `floor` bytes for an open until what is given back goes. One
+    /// `waiting` for room is counted only while what cannot be freed leaves
+    /// room for it: else no healthy write is refused on its account.
+    pub(crate) fn reserve(&self, floor: usize, waiting: bool) -> Arc<Reserve> {
+        let reserve = Arc::new(Reserve {
+            floor,
+            waiting: AtomicBool::new(waiting),
+            account: Mutex::default(),
+            only_while_followed: AtomicBool::new(false),
+        });
+        let mut held = self.held.lock().expect("unflushed lock");
+        held.reserved.push(Arc::downgrade(&reserve));
+        reserve
+    }
+
+    /// Whether what is held and counted for opens is within the bound.
+    pub(crate) fn under_the_bound(&self) -> bool {
+        let Some(limit) = self.limit else {
+            return true;
+        };
+        let mut held = self.held.lock().expect("unflushed lock");
+        held.sum();
+        let look = self.look(&mut held);
+        look.free + look.stuck + look.reserved <= limit
+    }
+
+    /// Whether there is room now for the open waiting as `reserve`, asking
+    /// for the flushes that would make it.
+    pub(crate) fn room_for_open(&self, reserve: &Reserve) -> bool {
+        let Some(limit) = self.limit else {
+            return true;
+        };
+        let mut held = self.held.lock().expect("unflushed lock");
+        let (tenants, sizes) = held.sum();
+        let look = self.look(&mut held);
+        let fits = look.stuck.saturating_add(reserve.bytes()) <= limit
+            && look.free + look.stuck + look.reserved <= limit;
+        match fits {
+            true => reserve.waiting.store(false, Ordering::SeqCst),
+            false => self.press_for(&mut held, &look, &tenants, &sizes),
+        }
+        fits
+    }
+
+    /// Whether, `kept` bytes being held by opens given up, no flush makes
+    /// room for `lot` bytes.
+    pub(crate) fn never_room(&self, kept: usize, lot: usize) -> bool {
+        let mut held = self.held.lock().expect("unflushed lock");
+        held.sum();
+        self.limit
+            .is_some_and(|limit| kept.saturating_add(held.stuck).saturating_add(lot) > limit)
     }
 
     /// The running totals, free and stuck together.
@@ -320,6 +415,11 @@ impl Unflushed {
         let mut under = self
             .limit
             .map_or(usize::MAX, |limit| limit.saturating_sub(look.stuck) / 2);
+        // Room for an open is made as for writes: what is left must fit
+        // beside it.
+        if let Some(limit) = self.limit.filter(|_| look.reserved > 0) {
+            under = under.min(limit.saturating_sub(look.stuck + look.reserved) + 1);
+        }
         if look.over {
             under = under.min(self.worth());
         }
@@ -352,7 +452,21 @@ impl Unflushed {
         let line = self.line.as_ref();
         let past =
             |at: fn(&HardLine) -> u64| line.zip(anon).is_some_and(|(line, anon)| anon >= at(line));
+        let limit = self.limit.unwrap_or(usize::MAX);
+        let stuck = held.stuck;
+        let mut reserved = 0usize;
+        held.reserved.retain(|reserve| {
+            let Some(reserve) = reserve.upgrade() else {
+                return false;
+            };
+            let bytes = reserve.bytes();
+            if !reserve.waiting.load(Ordering::SeqCst) || stuck.saturating_add(bytes) <= limit {
+                reserved = reserved.saturating_add(bytes);
+            }
+            true
+        });
         Look {
+            reserved,
             free: held.free,
             stuck: held.stuck,
             over: past(|line| line.writes_at),
@@ -399,7 +513,7 @@ impl Unflushed {
     /// is held.
     fn refuses(&self, work: &TenantWork, look: &Look) -> bool {
         let limit = self.limit.unwrap_or(usize::MAX);
-        let total = look.free + look.stuck;
+        let total = look.free + look.stuck + look.reserved;
         let failing = work.failing();
         look.hard
             || match failing || !work.held() {

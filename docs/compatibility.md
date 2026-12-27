@@ -572,6 +572,14 @@ A release whose requests may hold something the previous one does not
 understand raises the protocol and sends such a request on only once
 every node registered speaks it.
 
+A node that stops refuses requests with `503`, `Retry-After`, the code
+`unavailable` and the message `the node is stopping`. A node that sent a write
+on knows by all four that the write had no effect and that the tenant is about
+to be let go, and waits for that (DW-1267). Nodes built since DW-682 refuse in
+the same way, so they are waited for too; the words are not to change. A node
+of release 0.1.0 refuses with no `Retry-After`, and is not waited for. A node
+built before DW-1267 does not itself wait.
+
 Protocol 4 (DW-1139): a node reads the breaks of a shipped timeline (see
 "Breaks"). While a node of protocol 3 is live, as in a rolling deploy:
 
