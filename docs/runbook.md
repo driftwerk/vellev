@@ -821,10 +821,11 @@ identities unchanged. Alert on the mark's age (below). Nor is it noticed
 when the store is rewound with the database (a snapshot of one machine
 holding both, or both restored to one time) or swapped for an empty one, or
 when the restore is to a point when only nodes of an older release ran.
-On a local directory shared by many nodes one look can also miss it (see
-"The store" below).
 After any of those, follow the steps above by hand (skipping the restore if
 the database is already restored).
+
+On a local directory shared by many nodes one look can also miss it (see
+"The store" below).
 
 **What you see.** `/health/live` is 200, `/health/ready` and every API call
 503 `unavailable`, saying the coordinator's database is behind the store. A
