@@ -63,6 +63,10 @@ struct Store {
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
     slow: std::sync::Mutex<Option<Duration>>,
+    /// Whether a read of a segment file takes a day, and how many have
+    /// been asked for so.
+    segments_stuck: AtomicBool,
+    segments_waited_for: AtomicUsize,
     /// The prefixes whose cached copies were dropped.
     forgotten: std::sync::Mutex<Vec<String>>,
     /// When each vectors file was asked to be written, right or wrong:
@@ -84,11 +88,6 @@ struct Store {
     holding_a_delete: AtomicBool,
     delete_reached: tokio::sync::Notify,
     deletes_let_go: tokio::sync::Notify,
-    /// Whether the next read that does not fail waits, once it has said so
-    /// in `read_reached`, until `read_let_go` lets it through.
-    holding_a_read: AtomicBool,
-    read_reached: tokio::sync::Notify,
-    read_let_go: tokio::sync::Notify,
 }
 
 impl Store {
@@ -164,16 +163,16 @@ impl Blobs for Store {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        if key.ends_with(".segment") && self.segments_stuck.load(Ordering::SeqCst) {
+            self.segments_waited_for.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) || once {
             return Err(StorageError::Blob {
                 key: key.into(),
                 source: "connection reset".into(),
             });
-        }
-        if self.holding_a_read.swap(false, Ordering::SeqCst) {
-            self.read_reached.notify_one();
-            self.read_let_go.notified().await;
         }
         self.inner.get(key).await
     }
@@ -223,6 +222,8 @@ impl Cluster {
                 unreadable: AtomicBool::new(false),
                 failing_once: AtomicBool::new(false),
                 slow: std::sync::Mutex::new(None),
+                segments_stuck: AtomicBool::new(false),
+                segments_waited_for: AtomicUsize::new(0),
                 forgotten: std::sync::Mutex::default(),
                 vectors_written: std::sync::Mutex::default(),
                 gate: tokio::sync::Semaphore::new(0),
@@ -231,9 +232,6 @@ impl Cluster {
                 listings: AtomicUsize::new(0),
                 deletes: AtomicUsize::new(0),
                 holding_a_delete: AtomicBool::new(false),
-                holding_a_read: AtomicBool::new(false),
-                read_reached: Default::default(),
-                read_let_go: Default::default(),
                 delete_reached: tokio::sync::Notify::new(),
                 deletes_let_go: tokio::sync::Notify::new(),
             }),
@@ -2141,38 +2139,81 @@ async fn acquire_gated(
 }
 
 /// Review of 31452e7, M1: a node that has shut down renews no lease. An
-/// opening held in `Writer::open`, its lease acquired, is not waited for by
-/// shutdown, and once shutdown returns its lease is renewed no more: it runs
-/// out at its TTL.
+/// opening held in its reads of the store, its lease acquired, is not waited
+/// for by shutdown, and once shutdown returns its lease is renewed no more: it
+/// runs out at its TTL. Here it is held sizing what it has to replay.
 #[tokio::test(start_paused = true)]
 async fn a_stuck_opening_s_lease_is_renewed_no_more_once_shutdown_returns() {
+    stuck_opening_s_lease(HeldIn::Sizing).await;
+}
+
+/// As above, held in `Writer::open`: sizing reads no segment file, and the
+/// load does.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_load_s_lease_is_renewed_no_more_once_shutdown_returns() {
+    stuck_opening_s_lease(HeldIn::Load).await;
+}
+
+enum HeldIn {
+    Sizing,
+    Load,
+}
+
+async fn stuck_opening_s_lease(held_in: HeldIn) {
     let cluster = Cluster::new();
     let stuck = tenant("stuck");
-    let first = cluster.node();
+    // For a load to read a segment, the tenant has to be flushed into one: a
+    // shutdown flushes nothing.
+    let first = match held_in {
+        HeldIn::Sizing => cluster.node(),
+        HeldIn::Load => cluster.node_with(1),
+    };
     first.create_tenant(&stuck).await.unwrap();
     let held = first.tenant(&stuck).await.unwrap();
     held.write(vec![schema(EmbeddingProvider::None)])
         .await
         .unwrap();
     held.write(ten_notes(0)).await.unwrap();
+    if let HeldIn::Load = held_in {
+        until("the flush", || held.read(State::unflushed) == 0).await;
+    }
     drop(held);
     first.shutdown().await;
     let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
     let node = node_over_budget(&cluster, &coordinator, |settings| {
         settings.memory = None;
+        // Whoever asked waits on: the opening is seen to go on by its caller.
+        settings.open_answer_within = Duration::from_secs(24 * 60 * 60);
     });
     let opening = acquire_gated(&coordinator, &node, stuck).await;
-    // Its reads take a day: it holds its lease in Writer::open.
-    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(24 * 60 * 60));
+    // Its reads take a day: it holds its lease.
+    match held_in {
+        HeldIn::Sizing => {
+            *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(24 * 60 * 60));
+        }
+        HeldIn::Load => cluster.store.segments_stuck.store(true, Ordering::SeqCst),
+    }
     coordinator.acquire_gate.add_permits(1);
     until("the opening's lease", || {
         coordinator.acquires_waiting.load(Ordering::SeqCst) == 0
     })
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
+    if let HeldIn::Load = held_in {
+        until("the load's read of a segment", || {
+            cluster.store.segments_waited_for.load(Ordering::SeqCst) > 0
+        })
+        .await;
+    }
     assert!(
         !given_up(&cluster, "stuck").await,
         "the opening holds no lease"
+    );
+    let loading = cluster.store.segments_waited_for.load(Ordering::SeqCst) > 0;
+    assert_eq!(
+        loading,
+        matches!(held_in, HeldIn::Load),
+        "where the opening is held"
     );
     let bound = RELEASE_WITHIN + Duration::from_secs(1);
     tokio::time::timeout(bound, node.shutdown())
@@ -2184,7 +2225,9 @@ async fn a_stuck_opening_s_lease_is_renewed_no_more_once_shutdown_returns() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         cluster.clock.advance(Duration::from_secs(1));
     }
-    assert!(!opening.is_finished(), "the opening ended");
+    if opening.is_finished() {
+        panic!("the opening ended: {:?}", opening.await);
+    }
     assert_eq!(
         coordinator.lease_renewals.load(Ordering::SeqCst),
         renewed,
@@ -2471,13 +2514,12 @@ async fn a_hold_lost_between_a_compact_s_merges_refuses_the_next() {
     );
 }
 
-/// Review of 93df871, L1: a compact's clean looks at the hold before each
-/// `Writer::clean` call, not only before it cleans. With more files to
-/// delete than one call does, the hold lost during the first call, the
-/// clean deletes no more once that call is done, and the compact is
-/// refused.
+/// Review of 93df871, L1, and DW-1083: a compact's clean looks at the hold
+/// before each lot it deletes, not only before it cleans. With more files to
+/// delete than one call does, the hold lost during the first lot, the clean
+/// deletes no more once that lot is done, and the compact is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_call() {
+async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_lot() {
     let LostTenant {
         cluster,
         coordinator,
@@ -2517,8 +2559,8 @@ async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_call() {
         .unwrap();
     assert_eq!(
         cluster.store.deletes.load(Ordering::SeqCst) - deleted,
-        at_once,
-        "the clean went on past its call"
+        Writer::CLEANED_IN_A_LOT,
+        "the clean went on past its lot"
     );
     assert!(
         matches!(compacted, Err(NodeError::Storage(StorageError::Closed))),
@@ -13614,149 +13656,58 @@ async fn a_real_backup_taken_while_the_head_is_a_log_does_not_stop_the_plan() {
     assert!(report.candidate_links >= 2, "{report:?}");
 }
 
-/// `acme`, written and flushed, so that opening it reads its files.
-async fn written_and_given_up(cluster: &Cluster) {
-    let node = cluster.node();
-    node.create_tenant(&tenant("acme")).await.unwrap();
-    let acme = node.tenant(&tenant("acme")).await.unwrap();
-    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+/// A restore that shares the opening of a tenant whose files are lost, and
+/// is told it failed, still puts the tenant back.
+#[tokio::test]
+async fn a_restore_that_shared_a_failed_opening_puts_back_lost_files() {
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let settings = || Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        shipping: true,
+        ..cluster.settings()
+    };
+    let node = cluster.node_from(settings());
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
         .await
         .unwrap();
-    acme.flush().await.unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    drop(opened);
     node.shutdown().await;
-}
-
-type Asking = tokio::task::JoinHandle<Result<Arc<Tenant>, NodeError>>;
-
-fn asking(node: &Node) -> Asking {
-    let node = node.clone();
-    tokio::spawn(async move { node.tenant(&tenant("acme")).await })
-}
-
-/// Two callers of one opening on `node`, whose first try fails and whose
-/// second reads slowly enough that the first caller has given the entry up
-/// long before it ends: the two, still asking.
-async fn a_retry_under_way(cluster: &Cluster, node: &Node) -> [Asking; 2] {
-    node.hold_openings(OpeningHeld::Waiting);
-    let callers = [asking(node), asking(node)];
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    cluster.store.failing_once.store(true, Ordering::SeqCst);
-    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
-    node.hold_openings(OpeningHeld::Not);
-    // The first try's read has failed, and the second's is under way.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    callers
-}
-
-/// Callers of one opening on `node`, whose first try fails and whose second
-/// is held at its first read until `read_let_go` is told: all of them, the
-/// one that failed having given the entry up. Fails rather than hangs if
-/// they do not come to that.
-async fn a_retry_held<const N: usize>(cluster: &Cluster, node: &Node) -> [Asking; N] {
-    node.hold_openings(OpeningHeld::Waiting);
-    let callers: [Asking; N] = std::array::from_fn(|_| asking(node));
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    cluster.store.failing_once.store(true, Ordering::SeqCst);
-    cluster.store.holding_a_read.store(true, Ordering::SeqCst);
-    node.hold_openings(OpeningHeld::Not);
-    let held = async {
-        cluster.store.read_reached.notified().await;
-        while !callers.iter().any(Asking::is_finished) {
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(60), held)
-        .await
-        .expect("no retry held with a caller finished");
-    callers
-}
-
-/// The writer the one of `callers` that succeeded was given; the other
-/// failed.
-async fn the_one_opened(callers: [Asking; 2]) -> Arc<Tenant> {
-    let [one, other] = callers;
-    match (one.await.unwrap(), other.await.unwrap()) {
-        (Ok(writer), Err(NodeError::Storage(_))) | (Err(NodeError::Storage(_)), Ok(writer)) => {
-            writer
-        }
-        other => panic!("one caller to fail and one to open: {other:?}"),
+    for file in cluster.store.list("acme/").await.unwrap() {
+        cluster.store.delete(&file.key).await.unwrap();
     }
-}
 
-/// DW-1058. A writer opened by a second try, after the first failed and its
-/// caller gave the entry up, is one the node lists.
-#[tokio::test(start_paused = true)]
-async fn a_writer_opened_by_a_retried_open_is_listed() {
-    let cluster = Cluster::new();
-    written_and_given_up(&cluster).await;
-    let node = cluster.node();
-    let writer = the_one_opened(a_retry_under_way(&cluster, &node).await).await;
-    *cluster.store.slow.lock().unwrap() = None;
-    assert!(node.writes_for(&tenant("acme")), "the writer is not listed");
-    let again = node.tenant(&tenant("acme")).await.unwrap();
-    assert!(Arc::ptr_eq(&writer, &again), "a second writer was opened");
-    assert_eq!(node.opens().writers, 1);
-}
-
-/// DW-1058. A retry still under way holds up no open that fails after it:
-/// failing opens do not wait behind each other.
-#[tokio::test(start_paused = true)]
-async fn an_open_that_fails_waits_behind_no_retry() {
-    let cluster = Cluster::new();
-    written_and_given_up(&cluster).await;
-    let node = cluster.node();
-    let callers = a_retry_under_way(&cluster, &node).await;
-    *cluster.store.slow.lock().unwrap() = None;
-    let asked = tokio::time::Instant::now();
-    for _ in 0..2 {
-        cluster.store.failing_once.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            node.tenant(&tenant("acme")).await,
-            Err(NodeError::Storage(_))
-        ));
-    }
-    assert_eq!(asked.elapsed(), Duration::ZERO, "waited behind the retry");
-    drop(callers);
-}
-
-/// DW-1058. A retry that ends once a newer open has made a writer leaves the
-/// node with one writer, the newer of the two, listed.
-#[tokio::test]
-async fn a_retry_ending_after_a_newer_open_leaves_the_newer_writer_listed() {
-    let cluster = Cluster::new();
-    written_and_given_up(&cluster).await;
-    let node = cluster.node();
-    let callers = a_retry_held(&cluster, &node).await;
-    let newer = node.tenant(&tenant("acme")).await.unwrap();
-    cluster.store.read_let_go.notify_one();
-    let retried = the_one_opened(callers).await;
-    assert!(Arc::ptr_eq(&newer, &retried), "the older writer was kept");
-    newer.write(vec![note(2, "hare", None)]).await.unwrap();
-    let again = node.tenant(&tenant("acme")).await.unwrap();
-    assert!(Arc::ptr_eq(&newer, &again));
-}
-
-/// DW-1058. A retry that ends before a newer open has taken its lease is
-/// listed, and the newer open takes that writer rather than make another.
-#[tokio::test(start_paused = true)]
-async fn a_newer_open_takes_the_writer_of_a_retry_that_ended_first() {
-    let cluster = Cluster::new();
-    written_and_given_up(&cluster).await;
-    let node = cluster.node();
-    let callers = a_retry_under_way(&cluster, &node).await;
-    // Held before it takes its lease, until the retry has ended.
+    let node = cluster.node_from(settings());
     node.hold_openings(OpeningHeld::Waiting);
-    let newer = asking(&node);
-    let retried = the_one_opened(callers).await;
-    assert!(!newer.is_finished());
-    assert!(node.writes_for(&tenant("acme")), "the writer is not listed");
+    let opening = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let restoring = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move {
+            node.restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
     node.hold_openings(OpeningHeld::Not);
-    let newer = newer.await.unwrap().unwrap();
-    *cluster.store.slow.lock().unwrap() = None;
-    assert!(Arc::ptr_eq(&retried, &newer), "a second writer was opened");
-    let listed = node.tenant(&tenant("acme")).await.unwrap();
-    assert!(Arc::ptr_eq(&retried, &listed), "the writer is not listed");
-    assert_eq!(node.opens().writers, 1);
+    let failed = opening.await.unwrap();
+    assert!(
+        matches!(failed, Err(NodeError::OpenFailed(_))),
+        "the opening was not shared: {failed:?}"
+    );
+    restoring.await.unwrap().unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
 }
 
 /// DW-1058. Once a second writer opens, even on the same node, a write
@@ -13781,121 +13732,4 @@ async fn a_writer_is_refused_once_a_second_opens_on_its_node_and_loses_nothing_c
     second.shutdown().await;
     let after = cluster.node().tenant(&tenant("acme")).await.unwrap();
     assert_eq!(after.read(count), 3);
-}
-
-/// DW-1058. A retry whose lease another has taken and given up meanwhile is
-/// not listed, though nothing else is.
-#[tokio::test]
-async fn a_retry_fenced_while_it_opened_is_not_listed() {
-    let cluster = Cluster::new();
-    written_and_given_up(&cluster).await;
-    let settings = cluster.settings();
-    let node = cluster.node_from(settings.clone());
-    let callers: [Asking; 2] = a_retry_held(&cluster, &node).await;
-    // Under the same node's name, so that it takes the lease over.
-    let other = cluster.node_from(settings);
-    let newer = other.tenant(&tenant("acme")).await.unwrap();
-    newer.write(vec![note(2, "hare", None)]).await.unwrap();
-    other.shutdown().await;
-    cluster.store.read_let_go.notify_one();
-    for caller in callers {
-        assert!(caller.await.unwrap().is_err());
-    }
-    assert!(
-        !node.writes_for(&tenant("acme")),
-        "a stale writer is listed"
-    );
-    let again = node.tenant(&tenant("acme")).await.unwrap();
-    assert_eq!(again.read(count), 2);
-}
-
-/// DW-1058. Every caller of a retry that a newer open has overtaken is given
-/// the newer writer, however many shared the entry.
-#[tokio::test]
-async fn every_caller_of_an_overtaken_retry_is_given_the_newer_writer() {
-    let cluster = Cluster::new();
-    written_and_given_up(&cluster).await;
-    let node = cluster.node();
-    let callers: [Asking; 3] = a_retry_held(&cluster, &node).await;
-    let newer = node.tenant(&tenant("acme")).await.unwrap();
-    cluster.store.read_let_go.notify_one();
-    let mut failed = 0;
-    for caller in callers {
-        match caller.await.unwrap() {
-            Ok(writer) => assert!(Arc::ptr_eq(&newer, &writer), "given an older writer"),
-            Err(_) => failed += 1,
-        }
-    }
-    assert_eq!(failed, 1);
-}
-
-/// DW-1058. Callers sharing a retried open renew its writer's lease once
-/// between them. On the real clock, with a lease too long for the renewals
-/// that keep a writer held to come due, so that none of them is counted.
-#[tokio::test]
-async fn callers_of_a_retried_open_renew_its_lease_once_between_them() {
-    let cluster = Cluster::new();
-    written_and_given_up(&cluster).await;
-    let coordinator = Arc::new(Unrenewing {
-        slowly: Duration::from_secs(1),
-        ..Unrenewing::new(cluster.coordinator.clone())
-    });
-    let node = node_leasing(&cluster, coordinator.clone(), LEASE * 120);
-    let callers: [Asking; 3] = a_retry_held(&cluster, &node).await;
-    cluster.store.read_let_go.notify_one();
-    let mut opened = 0;
-    for caller in callers {
-        opened += usize::from(caller.await.unwrap().is_ok());
-    }
-    assert_eq!(opened, 2);
-    assert_eq!(coordinator.lease_renewals.load(Ordering::SeqCst), 1);
-}
-
-/// A retry whose lease the coordinator of `node` will not renew as it ends:
-/// both callers are told, and the node lists no writer.
-async fn a_retry_not_renewed(slowly: Duration, fail: fn(&Unrenewing)) -> (u64, u64, u64) {
-    let cluster = Cluster::new();
-    written_and_given_up(&cluster).await;
-    let coordinator = Arc::new(Unrenewing {
-        slowly,
-        ..Unrenewing::new(cluster.coordinator.clone())
-    });
-    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
-    let callers = a_retry_under_way(&cluster, &node).await;
-    fail(&coordinator);
-    for caller in callers {
-        assert!(caller.await.unwrap().is_err());
-    }
-    assert!(!node.writes_for(&tenant("acme")), "listed");
-    let leases = node.leases();
-    (leases.acquired, leases.released, leases.lost)
-}
-
-/// DW-1058. A retry whose renewal fails gives its lease back: with the
-/// first try's, two given back and none lost.
-#[tokio::test(start_paused = true)]
-async fn a_retry_whose_renewal_fails_gives_its_lease_back() {
-    let counted = a_retry_not_renewed(Duration::ZERO, |coordinator| {
-        coordinator.failing.store(true, Ordering::SeqCst)
-    })
-    .await;
-    assert_eq!(counted, (2, 2, 0));
-}
-
-/// DW-1058. A retry whose renewal is not answered in time gives its lease
-/// back too.
-#[tokio::test(start_paused = true)]
-async fn a_retry_whose_renewal_takes_too_long_gives_its_lease_back() {
-    let counted = a_retry_not_renewed(LEASE, |_| ()).await;
-    assert_eq!(counted, (2, 2, 0));
-}
-
-/// DW-1058. A retry whose renewal is refused has lost its lease.
-#[tokio::test(start_paused = true)]
-async fn a_retry_whose_renewal_is_refused_has_lost_its_lease() {
-    let counted = a_retry_not_renewed(Duration::ZERO, |coordinator| {
-        coordinator.refusing.store(true, Ordering::SeqCst)
-    })
-    .await;
-    assert_eq!(counted, (2, 1, 1));
 }

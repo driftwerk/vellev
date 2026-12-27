@@ -6,7 +6,7 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use object_store::memory::InMemory;
@@ -17,7 +17,9 @@ use vellev_core::{
     ObjectId, Partition, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{End, Freshness, Marked, Node, NodeError, Settings, Tenant, LOOKED_OVER_EVERY};
+use vellev_node::{
+    End, Freshness, Marked, Node, NodeError, Settings, Step, Tenant, LOOKED_OVER_EVERY,
+};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{
     Coordinator, ManualClock, MemoryCoordinator, PartitionKey, PostgresCoordinator,
@@ -360,6 +362,139 @@ impl Store {
             .max()
             .unwrap()
     }
+}
+
+fn took(step: Step) -> bool {
+    matches!(step, Step::Took(_))
+}
+
+fn failed(step: Step) -> bool {
+    matches!(step, Step::Failed(_))
+}
+
+#[tokio::test]
+async fn a_round_says_which_steps_were_made_failed_or_were_not_reached() {
+    let (coordinator, store, a, _) = two().await;
+    let (found, steps) = a.mark_round_timed().await;
+    assert_eq!(found, Marked::Sound);
+    let made = [steps.turn, steps.list, steps.raise, steps.put];
+    assert!(made.into_iter().all(took), "{steps:?}");
+    // Not behind, and with few marks there.
+    assert_eq!([steps.behind, steps.deletes], [Step::NotNeeded; 2]);
+
+    store.list.fail.store(true, Ordering::SeqCst);
+    let (_, steps) = a.mark_round_timed().await;
+    assert!(failed(steps.list), "{steps:?}");
+    let after = [steps.raise, steps.behind, steps.put, steps.deletes];
+    assert_eq!(after, [Step::NotReached; 4]);
+    store.list.fail.store(false, Ordering::SeqCst);
+
+    store.put.fail.store(true, Ordering::SeqCst);
+    let (_, steps) = a.mark_round_timed().await;
+    assert!(took(steps.raise) && failed(steps.put), "{steps:?}");
+    assert_eq!(steps.deletes, Step::NotReached);
+    store.put.fail.store(false, Ordering::SeqCst);
+
+    for _ in 0..10 {
+        sound(&[&a]).await;
+    }
+    let (_, steps) = a.mark_round_timed().await;
+    assert!(took(steps.deletes), "{steps:?}");
+    store.delete.fail.store(true, Ordering::SeqCst);
+    let (found, steps) = a.mark_round_timed().await;
+    assert_eq!(found, Marked::Sound, "a delete that fails only warns");
+    assert!(failed(steps.deletes), "{steps:?}");
+
+    plant(coordinator.as_ref(), &store, 1 << 40).await;
+    let (found, steps) = a.mark_round_timed().await;
+    assert_eq!(found, Marked::Behind);
+    assert!(took(steps.raise) && took(steps.behind), "{steps:?}");
+    assert_eq!([steps.put, steps.deletes], [Step::NotReached; 2]);
+}
+
+#[tokio::test]
+async fn a_node_that_keeps_no_marks_needs_no_step_of_a_round() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let node = node_over(coordinator, Store::new(), |settings| settings.marks = None);
+    let (found, steps) = node.mark_round_timed().await;
+    assert_eq!(found, Marked::Sound);
+    let all = [
+        steps.turn,
+        steps.list,
+        steps.raise,
+        steps.behind,
+        steps.put,
+        steps.deletes,
+    ];
+    assert_eq!(all, [Step::NotNeeded; 6]);
+}
+
+/// A put is held for longer than all before it took, so that its time is in
+/// the step it belongs to and in no other, however slow the machine.
+#[tokio::test]
+async fn a_put_that_is_slow_is_in_the_time_of_its_own_step() {
+    let (_, store, a, _) = two().await;
+    store.put.hold_next();
+    let began = Instant::now();
+    let round = tokio::spawn(async move { a.mark_round_timed().await });
+    store.put.wait_reached().await;
+    let (before, held) = (began.elapsed(), Instant::now());
+    tokio::time::sleep(before + Duration::from_millis(200)).await;
+    let held = held.elapsed();
+    store.put.release();
+
+    let (found, steps) = round.await.unwrap();
+    assert_eq!(found, Marked::Sound);
+    let (Step::Took(list), Step::Took(raise), Step::Took(put)) =
+        (steps.list, steps.raise, steps.put)
+    else {
+        panic!("{steps:?}");
+    };
+    assert!(put >= held, "held for {held:?}: {steps:?}");
+    assert!(list + raise <= before, "reached in {before:?}: {steps:?}");
+}
+
+#[tokio::test]
+async fn a_round_that_waits_for_another_says_how_long() {
+    let (_, store, a, _) = two().await;
+    let a = Arc::new(a);
+    store.put.hold_next();
+    let first = tokio::spawn({
+        let a = a.clone();
+        async move { a.mark_round().await }
+    });
+    store.put.wait_reached().await;
+    let mut second = Box::pin(a.mark_round_timed());
+    // It has begun to wait once it was polled.
+    assert!(futures::poll!(&mut second).is_pending());
+    let waiting = Instant::now();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let waited = waiting.elapsed();
+    store.put.release();
+
+    assert_eq!(first.await.unwrap(), Marked::Sound);
+    let (found, steps) = second.await;
+    assert_eq!(found, Marked::Sound);
+    let Step::Took(turn) = steps.turn else {
+        panic!("{steps:?}");
+    };
+    assert!(turn >= waited, "waited {waited:?}: {steps:?}");
+}
+
+#[tokio::test]
+async fn a_raise_the_database_does_not_make_has_failed() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator, Store::new(), |_| {});
+    sound(&[&node]).await;
+    pool.close().await;
+    let (found, steps) = node.mark_round_timed().await;
+    assert!(matches!(found, Marked::Unread(_)), "{found:?}");
+    assert!(took(steps.list) && failed(steps.raise), "{steps:?}");
+    let after = [steps.behind, steps.put, steps.deletes];
+    assert_eq!(after, [Step::NotReached; 3]);
 }
 
 #[tokio::test]
