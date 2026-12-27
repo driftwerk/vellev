@@ -4100,9 +4100,9 @@ impl Node {
     /// was lost. Callers arriving together share one opening, which runs
     /// to its end even if they all stop waiting for it, and fails them all
     /// if it fails, or if the tenant is dropped as it opens: only a caller
-    /// arriving after it ends starts another. A tenant the node does not
-    /// serve is refused before anything is kept for it or its lease is asked
-    /// for.
+    /// arriving after it ends, or after the drop, starts another. A tenant
+    /// the node does not serve is refused before anything is kept for it or
+    /// its lease is asked for.
     pub async fn tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
         self.0.served(tenant)?;
         let (opening, tell, followed) = {
@@ -5873,6 +5873,22 @@ mod given_up_as_opened {
         assert!(matches!(refused, NodeError::Stopped), "{refused:?}");
         assert!(!writer.held(), "the hold was kept");
         assert_eq!(node.leases().released, 0);
+    }
+
+    /// The lease of a writer given up as it opened is let go at the
+    /// coordinator, not only counted so (DW-1058).
+    #[tokio::test]
+    async fn the_lease_of_a_writer_given_up_as_it_opened_is_freed() {
+        let (node, id, entry, writer) = unlisted().await;
+        let ours = Some(node.0.settings.node.clone());
+        assert_eq!(node.0.coordinator.holder(&key(&id)).await.unwrap(), ours);
+
+        let refused = node.listed_or_given_up(&id, &entry, writer).await;
+
+        let refused = refused.expect_err("an unlisted writer was handed out");
+        assert!(matches!(refused, NodeError::Lost(_)), "{refused:?}");
+        assert_eq!(node.0.coordinator.holder(&key(&id)).await.unwrap(), None);
+        assert_eq!(node.leases().released, 1);
     }
 
     /// A writer another call gave up first, as for a model the node cannot

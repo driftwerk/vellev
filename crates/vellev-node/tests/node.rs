@@ -2979,6 +2979,8 @@ async fn a_node_notices_that_another_took_its_tenant() {
 #[derive(Debug)]
 struct Unrenewing {
     inner: Arc<MemoryCoordinator>,
+    /// While true, releases of leases wait.
+    lease_releases_held: tokio::sync::watch::Sender<bool>,
     failing: AtomicBool,
     /// Renewals of leases are refused, as a lease another node took is.
     refusing: AtomicBool,
@@ -3125,6 +3127,7 @@ impl Unrenewing {
     fn new(inner: Arc<MemoryCoordinator>) -> Self {
         Self {
             inner,
+            lease_releases_held: Default::default(),
             failing: AtomicBool::new(false),
             refusing: AtomicBool::new(false),
             history_forgotten: AtomicUsize::new(0),
@@ -3275,6 +3278,8 @@ impl Coordinator for Unrenewing {
         if self.lease_releases_hang.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        let mut held = self.lease_releases_held.subscribe();
+        held.wait_for(|held| !held).await.expect("its own sender");
         self.inner.release(lease).await
     }
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed, CoordinatorError> {
@@ -13747,4 +13752,63 @@ async fn a_writer_is_refused_once_a_second_opens_under_the_same_nodes_name_and_l
         let found = after.read(|state| state.get(&notes(), id(n)).is_some());
         assert_eq!(found, there, "note {n}");
     }
+}
+
+/// DW-1058. A node shutting down waits for the release of the lease of a
+/// writer it gave up as it opened.
+#[tokio::test]
+async fn shutdown_waits_for_the_release_of_a_writer_given_up_as_it_opened() {
+    let cluster = Cluster::new();
+    let before = cluster.node();
+    before.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = before.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    before.shutdown().await;
+
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    coordinator.lease_releases_held.send_replace(true);
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    // Slow, so that the tenant is dropped with its lease taken and its load
+    // under way.
+    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
+    let caller = tokio::spawn({
+        let node = node.clone();
+        async move { node.tenant(&tenant("acme")).await }
+    });
+    let acquired = async {
+        while node.leases().acquired == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), acquired)
+        .await
+        .expect("no lease was taken");
+    assert!(node.drop_tenant(&tenant("acme")).await.unwrap());
+    *cluster.store.slow.lock().unwrap() = None;
+    let releasing = async {
+        while coordinator.lease_releases_in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), releasing)
+        .await
+        .expect("the lease was not released");
+
+    let stopping = tokio::spawn({
+        let node = node.clone();
+        async move { node.shutdown().await }
+    });
+    // Well within the time a release is given.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!stopping.is_finished(), "shutdown did not wait");
+    coordinator.lease_releases_held.send_replace(false);
+    tokio::time::timeout(Duration::from_secs(30), stopping)
+        .await
+        .expect("shutdown did not end")
+        .unwrap();
+    assert_eq!(node.leases().released, 1);
+    let told = caller.await.unwrap();
+    assert!(matches!(told, Err(NodeError::Lost(_))), "{:?}", told.err());
 }

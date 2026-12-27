@@ -109,7 +109,8 @@ pub(crate) struct Watch {
     line: Mutex<Line>,
     pub(crate) stops: AtomicU64,
     pub(crate) let_go: AtomicU64,
-    /// The leases of the tenants let go at the line, on their way back.
+    /// The leases of the tenants let go at the line, and of writers given up
+    /// as they opened, on their way back.
     releasing: Mutex<JoinSet<()>>,
 }
 
