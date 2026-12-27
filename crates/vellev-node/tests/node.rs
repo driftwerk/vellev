@@ -14044,3 +14044,64 @@ async fn a_restore_that_shared_a_failed_opening_puts_back_lost_files() {
     let opened = node.tenant(&acme).await.unwrap();
     assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
 }
+
+/// A segment loaded without its damaged index file is given one again by the
+/// node's own round, with nothing asking the writer to.
+#[tokio::test]
+async fn a_round_gives_a_segment_the_index_file_it_lost() {
+    let cluster = Cluster::new();
+    let settings = |flush_rows| Settings {
+        flush_rows,
+        clustered_above: 4_000,
+        ..cluster.settings()
+    };
+    let node = cluster.node_from(settings(50_000));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    let rows: Vec<u64> = (1..=4_100).collect();
+    for batch in rows.chunks(500) {
+        let row = |&n: &u64| note(n, "fox", Some(vec![(n as f32).cos(), (n as f32).sin()]));
+        opened.write(batch.iter().map(row).collect()).await.unwrap();
+    }
+    opened.flush().await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+
+    let files = cluster.store.list("").await.unwrap();
+    let indexes: Vec<_> = files
+        .iter()
+        .filter(|file| file.key.ends_with(".index"))
+        .collect();
+    assert!(!indexes.is_empty(), "no clustered index was made");
+    for index in indexes {
+        let mut bytes = cluster.store.get(&index.key).await.unwrap().to_vec();
+        bytes[5] = 0xff;
+        let damaged = Bytes::from(bytes);
+        cluster.store.put(&index.key, damaged).await.unwrap();
+    }
+
+    // Few rows to a flush, so that the small segments made here are never
+    // merged with the large one, which would index it afresh.
+    let node = cluster.node_from(settings(100));
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(node.segments().index_missing, 1);
+    // Each flush has a round run; one finds another tenant's pass under way
+    // and leaves the repair to the next.
+    for n in 5_000..5_030 {
+        opened
+            .write(vec![note(n, "owl", Some(vec![1.0, 0.0]))])
+            .await
+            .unwrap();
+        opened.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if node.segments().index_missing == 0 {
+            return;
+        }
+    }
+    panic!("no round gave the segment its index file");
+}

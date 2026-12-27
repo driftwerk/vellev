@@ -14,7 +14,7 @@ use vellev_storage::format::SegmentCurve;
 use vellev_storage::link::{self, Before, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point};
 use vellev_storage::shipper::{Batch, Begin, Shipper};
-use vellev_storage::{MergeBuilds, Room};
+use vellev_storage::{MergeBuilds, MergesEnded, Room};
 use vellev_storage::{Merging, Transfers};
 
 struct Always;
@@ -1085,6 +1085,41 @@ async fn a_queued_repair_gives_way_to_the_clearing_of_dead_rows() {
     gate.release.notify_one();
     assert!(first.await.unwrap().unwrap().is_some());
     assert_eq!(builds.turns_free(), 1, "no turn kept for the one gone");
+}
+
+#[tokio::test]
+async fn a_sweep_lets_go_of_a_tenant_whose_repair_is_queued_and_keeps_one_committing() {
+    let builds = MergeBuilds::new(1);
+    let among = builds.clone();
+    let (_first, holding) = restored_without_index(a_backup(), false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    let among = builds.clone();
+    let (lost, writer) = restored_without_index(a_backup(), false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    let gate = holding.hold_index_repairs();
+    let holding = Arc::new(holding);
+    let repairing = holding.clone();
+    let first = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    let writer = Arc::new(writer);
+    let repairing = writer.clone();
+    let queued = tokio::spawn(async move { repairing.rows_pass().await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!queued.is_finished());
+    assert_eq!(
+        writer.end_merges_unless_held(),
+        MergesEnded::Ended { stopped: true }
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(30), queued).await;
+    assert_eq!(ended.expect("still queued").unwrap().unwrap(), None);
+    assert_eq!(largest(&lost).await.index, None);
+    assert_eq!(holding.end_merges_unless_held(), MergesEnded::RowsPassing);
+    gate.release.notify_one();
+    assert!(first.await.unwrap().unwrap().is_some());
 }
 
 #[tokio::test]

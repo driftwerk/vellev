@@ -1187,7 +1187,7 @@ impl Collector for Counted {
             ),
             (
                 "segments_index_missing",
-                "Segments with vectors due a clustered index that lack its index file, as after a restore that passed a damaged one over: searched by a scan until it is built",
+                "Segments with vectors due a clustered index that lack its index file, as after a restore that passed a damaged one over: until it is built, searched by a scan, or by an index held in memory alone. One too large to build under the node's limits stays counted",
                 held.index_missing as u64,
             ),
             (

@@ -203,6 +203,10 @@ pub struct Settings {
     /// How many merge builds at once. `None` is derived from
     /// `merge_build_bytes`, or [`MERGE_BUILDS`] without one.
     pub merge_builds: Option<usize>,
+    /// How many rows a segment has before it is given a clustered index:
+    /// for tests that need one of few rows.
+    #[doc(hidden)]
+    pub clustered_above: usize,
     /// The most rows a tenant holds in memory unflushed: once it holds
     /// them, a write is refused, [`NodeError::Backlogged`], until a flush
     /// goes through. They pile up while flushes fail, as one does whose
@@ -513,6 +517,7 @@ impl Settings {
             flush_rows: 50_000,
             merge_build_bytes: None,
             merge_builds: None,
+            clustered_above: CLUSTERED_ABOVE,
             backlog_rows: None,
             unflushed_bytes: None,
             flush_backoff: Duration::from_secs(1),
@@ -5457,6 +5462,7 @@ impl Inner {
                 .merging_with(Merging {
                     flush_rows: *flush_rows,
                     build_at_most: self.settings.build_at_most(),
+                    clustered_above: self.settings.clustered_above,
                     ..Merging::default()
                 })
                 .merging_among(self.merge_builds.clone())

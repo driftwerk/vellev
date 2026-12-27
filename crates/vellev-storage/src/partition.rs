@@ -2037,6 +2037,8 @@ pub struct Writer {
     /// Until when no index repair is tried, one having been refused for
     /// memory.
     index_held_off: std::sync::Mutex<Option<Instant>>,
+    /// How many index repair passes in a row have found no room.
+    index_short: AtomicU64,
     /// The segments an index repair leaves as they are, each said once:
     /// over the cap on a build, or their file written by a newer release.
     index_left: std::sync::Mutex<HashSet<String>>,
@@ -2911,6 +2913,7 @@ impl Writer {
             index_gate: std::sync::Mutex::new(None),
             index_failed: std::sync::Mutex::default(),
             index_held_off: std::sync::Mutex::new(None),
+            index_short: AtomicU64::new(0),
             index_left: std::sync::Mutex::default(),
             flushes_asked: AtomicUsize::new(0),
             cleans_asked: AtomicUsize::new(0),
@@ -4988,6 +4991,44 @@ impl Writer {
         repaired
     }
 
+    /// Count the passes in a row that found a segment's index too large for
+    /// the room there is, and say so at the first and every
+    /// [`SAID_PASSED_OVER`] after it: a minute apart at the least where
+    /// nothing else fits.
+    fn note_repair_short(&self, short: bool) {
+        if !short {
+            self.index_short.store(0, Ordering::SeqCst);
+            return;
+        }
+        let times = self.index_short.fetch_add(1, Ordering::SeqCst) + 1;
+        if times % SAID_PASSED_OVER == 1 {
+            tracing::warn!(
+                partition = %self.lease.key,
+                times,
+                "a segment is not given its index file: there is no room in memory to build it"
+            );
+        }
+    }
+
+    /// Take an index repair past where a stop ends it, unless stopped
+    /// already: until here a sweep treats it as it does a merge, and from
+    /// here, a commit being all that is left, as a rows pass, which keeps
+    /// the tenant.
+    fn repair_past_stopping(
+        &self,
+        stopping: &Stopping,
+        build: &MergeBuild,
+    ) -> Option<RowsPassUnderWay> {
+        let _under_way = lock(&self.merge_stop);
+        if stopping.is_stopped() {
+            return None;
+        }
+        self.merge_past_loading.store(true, Ordering::SeqCst);
+        build.past_stopping();
+        self.rows_passes.fetch_add(1, Ordering::SeqCst);
+        Some(RowsPassUnderWay(self.rows_passes.clone()))
+    }
+
     /// Try no index repair for a while, one having been refused for memory:
     /// not a failure of its segment's.
     fn hold_off_index_repairs(&self) {
@@ -5083,6 +5124,7 @@ impl Writer {
             short_of_room |= peak <= cap && peak > room;
             peak <= cap.min(room)
         });
+        self.note_repair_short(short_of_room);
         let Some(unindexed) = fits else {
             if short_of_room {
                 self.hold_off_index_repairs();
@@ -5090,9 +5132,6 @@ impl Writer {
             return Ok(None);
         };
         *chosen = Some(unindexed.key.clone());
-        let Some(passing) = self.rows_passing() else {
-            return Ok(None);
-        };
         // Stopped as a merge is, by whoever lets the tenant go or finds the
         // node at its line.
         let stopping = Stopping::merge(*lock(&self.merge_stop_at), false);
@@ -5185,7 +5224,7 @@ impl Writer {
         // The build holds its turn and reckoning until it ends, whoever
         // stops waiting for it, and they are held on until it commits.
         let (made, build) = at_once(move || {
-            let (_turn, _passing) = (turn, passing);
+            let _turn = turn;
             if panics {
                 panic!("as a test asks");
             }
@@ -5215,6 +5254,12 @@ impl Writer {
         let listed = listed_key.as_deref();
         let Some(frame) = frame else {
             // The file named is whole and fits: only this copy lacked it.
+            let Some(_passing) = self.repair_past_stopping(&stopping, &build) else {
+                self.hold_off_index_repairs();
+                return Ok(None);
+            };
+            drop(stopped);
+            drop(unmerging);
             let indexes: Vec<_> = rebuilt.indexes.iter().map(|(_, i)| i.clone()).collect();
             let weighing = move || -> usize { indexes.iter().map(|index| index.resident()).sum() };
             let (guard, waited) = self.lock_to_commit(&build, weighing).await;
@@ -5233,6 +5278,7 @@ impl Writer {
                 if self.partition.read(|state| state.names_index(&key, listed)) {
                     self.partition
                         .changing(|state| state.reindexed(&key, index, &rebuilt.indexes, &[]));
+                    lock(&self.index_failed).remove(&key);
                 }
             }
             return Ok(None);
@@ -5268,21 +5314,10 @@ impl Writer {
             return Ok(None);
         }
         drop(frame);
-        // From here it commits, or is dropped by what it finds under the
-        // building lock: a stop no longer ends it.
-        let heeded = {
-            let _under_way = lock(&self.merge_stop);
-            let heeded = stopping.is_stopped();
-            if !heeded {
-                self.merge_past_loading.store(true, Ordering::SeqCst);
-                build.past_stopping();
-            }
-            heeded
-        };
-        if heeded {
+        let Some(_passing) = self.repair_past_stopping(&stopping, &build) else {
             self.hold_off_index_repairs();
             return Ok(None);
-        }
+        };
         drop(stopped);
         drop(unmerging);
         let gate = lock(&self.index_gate).clone();

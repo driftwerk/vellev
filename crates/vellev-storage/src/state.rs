@@ -2563,6 +2563,32 @@ struct Scanned {
     dimensions: usize,
 }
 
+/// [`Unindexed::peak`], of the most its training holds, the rows and
+/// dimensions of each index it builds and of each it holds, and whether the
+/// segment names a file to read first.
+fn repair_peak(
+    training: f64,
+    built: &[(usize, usize)],
+    held: &[(usize, usize)],
+    listed: bool,
+) -> usize {
+    let files = |indexes: &[(usize, usize)]| -> f64 {
+        indexes
+            .iter()
+            .map(|&(rows, dimensions)| index_file_bytes(rows as f64, dimensions))
+            .sum()
+    };
+    let (built, held) = (files(built), files(held));
+    // A file named is read first: its bytes, and what they decode to.
+    let read = match listed {
+        true => 2.0 * (built + held),
+        false => 0.0,
+    };
+    // Its file is encoded as a merge's is, beside what was built.
+    let encoding = (built + held) * ENCODED_AT_PEAK;
+    (read + built + training.max(encoding)) as usize
+}
+
 /// What [`Unindexed::build`] made.
 pub(crate) struct Rebuilt {
     /// Every clustered index the segment is to hold, in collection order.
@@ -2588,24 +2614,14 @@ impl Unindexed {
                 training_bytes(scanned.rows as f64, scanned.dimensions) + scanned.rows as f64 * each
             })
             .fold(0.0, f64::max);
-        let built: f64 = self
-            .scanned
-            .iter()
-            .map(|scanned| index_file_bytes(scanned.rows as f64, scanned.dimensions))
-            .sum();
-        let held: f64 = self
+        let sizes = |scanned: &Scanned| (scanned.rows, scanned.dimensions);
+        let built: Vec<_> = self.scanned.iter().map(sizes).collect();
+        let held: Vec<_> = self
             .held
             .iter()
-            .map(|(_, index, dimensions)| index_file_bytes(index.len() as f64, *dimensions))
-            .sum();
-        // A file named is read first: its bytes, and what they decode to.
-        let read = match &self.listed {
-            Some(_) => 2.0 * (built + held),
-            None => 0.0,
-        };
-        // Its file is encoded as a merge's is, beside what was built.
-        let encoding = (built + held) * ENCODED_AT_PEAK;
-        (read + built + training.max(encoding)) as usize
+            .map(|(_, index, dimensions)| (index.len(), *dimensions))
+            .collect();
+        repair_peak(training, &built, &held, self.listed.is_some())
     }
 
     /// Each collection searched by a scan given its index: the one in
@@ -4903,6 +4919,21 @@ pub(crate) struct Together {
 
 #[cfg(test)]
 mod tests {
+    /// Indexes held in memory alone, as of several collections, are all in
+    /// the one file encoded, at what encoding holds at its peak.
+    #[test]
+    fn a_repair_is_reckoned_to_encode_its_file_as_a_merge_does() {
+        let held = [(5_000, 768), (9_000, 384)];
+        let files: f64 = held
+            .iter()
+            .map(|&(rows, dimensions)| super::index_file_bytes(rows as f64, dimensions))
+            .sum();
+        let encoded = (files * super::ENCODED_AT_PEAK) as usize;
+        assert_eq!(super::repair_peak(0.0, &[], &held, false), encoded);
+        let read = (2.0 * files + files * super::ENCODED_AT_PEAK) as usize;
+        assert_eq!(super::repair_peak(0.0, &[], &held, true), read);
+    }
+
     use serde_json::json;
     use vellev_core::{Bm25, DataType, Distance, Embedding, EmbeddingProvider, Property};
 
