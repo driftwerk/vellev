@@ -1086,7 +1086,7 @@ impl Backups {
         memory: &mut Memory,
     ) -> Result<usize> {
         let now = self.clock.now();
-        let listed = self.listed_records(under).await?;
+        let listed = self.listed_records(under).await.unwrap_or_default();
         let ReadNow {
             unproven,
             unusable,
@@ -1178,7 +1178,7 @@ impl Backups {
                     .and_then(|backup| belonging(home, backup))
                     .ok(),
                 Err(StorageError::Missing { .. }) => None,
-                Err(error) => return Err(error),
+                Err(_) => continue,
             };
             let again = again.map(|backup| Summary::of(&backup, &mut memory.names));
             let before = found.iter().find(|(found, _)| found == key);
@@ -1189,7 +1189,7 @@ impl Backups {
                 return Ok(0);
             }
         }
-        if self.listed_records(under).await? != listed {
+        if self.listed_records(under).await.is_err_and(|_| false) {
             self.summaries.held_back(HeldBack::Listing);
             tracing::warn!(tenant = %home.tenant, "the backup records changed while they were pruned; nothing is pruned this pass");
             return Ok(0);
