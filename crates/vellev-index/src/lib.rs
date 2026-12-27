@@ -8,6 +8,8 @@ pub mod fusion;
 pub mod heap;
 pub mod pool;
 mod rotation;
+#[cfg(test)]
+mod scan_cost;
 pub mod stop;
 pub mod text;
 pub mod vector;
