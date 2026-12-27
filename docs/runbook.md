@@ -821,6 +821,8 @@ identities unchanged. Alert on the mark's age (below). Nor is it noticed
 when the store is rewound with the database (a snapshot of one machine
 holding both, or both restored to one time) or swapped for an empty one, or
 when the restore is to a point when only nodes of an older release ran.
+On a local directory shared by many nodes one look can also miss it (see
+"The store" below).
 After any of those, follow the steps above by hand (skipping the restore if
 the database is already restored).
 
@@ -893,11 +895,16 @@ versions, and remove expired delete markers. Without them the listing, which
 every opening of a tenant waits on, slows over weeks until openings are
 refused.
 
-**A local directory as the store is not for more than about 8 nodes.** Its
-listing reads the names first and then each file, and passes over one deleted
-in between. Nodes put and delete marks all the time, so a slow enough listing
-can miss recent ones, or all of them, and a database put back to an earlier
-time could then look sound for one check (DW-1264). The 8 is a margin chosen
+**A local directory as the store is not for more than about 8 nodes; with
+more, use an `s3://` store.** A listing of a local directory reads names
+before it reads each file, and passes over a file deleted in between. Nodes
+put and delete marks all the time, so a slow enough listing can miss recent
+marks, or all of them, and one look at a database put back to an earlier time
+could then find it sound (DW-1264). A look is what lets a node take a tenant
+up, delete a removed tenant's files and prune backups, and a delete is not
+undone. Stopping every node before a restore, as the steps above say, leaves
+nothing deleting marks while it is restored: what is exposed is a failover that
+loses commits, or a restore with nodes left running. The 8 is a margin chosen
 from reading the code, not a measured limit. S3 is not affected.
 
 **A restore drill** whose store is a copy of the live one may find the

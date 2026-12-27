@@ -1,7 +1,7 @@
 //! DW-1264: what a listing of the database's marks on local disk can come
 //! to when other nodes write and prune marks while it is stalled.
 //!
-//! `object_store`'s local listing reads the directory's names, then each
+//! `object_store`'s local listing reads names of the directory, then each
 //! file's details, and passes over a file gone in between. These run it with
 //! no tokio runtime, where it hands out the same walk an entry at a time, so
 //! that it is stalled exactly after its first: with a runtime it walks up to
@@ -10,7 +10,12 @@
 //! These record a known gap, which is why the runbook ("The store") limits how
 //! many nodes share a local directory. If a later `object_store` closes it and
 //! they fail, that is good news: revisit that limit then, and do not loosen
-//! them to pass.
+//! them to pass. Confirm it first on the path a node takes, with a runtime:
+//! these run the other, and call no code of `mark.rs`.
+//!
+//! They count on the directory order of a filesystem such as ext4, which CI
+//! has: a name made after the walk began is not returned, and, for the second,
+//! a new name can come first. A failure on another says nothing of the gap.
 
 use std::path::Path as Dir;
 
