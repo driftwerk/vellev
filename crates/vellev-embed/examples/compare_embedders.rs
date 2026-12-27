@@ -15,11 +15,12 @@
 //!   same text with a paragraph appended. The second shows both stop reading
 //!   within the text, which also shows the text is over the limit.
 //!
-//! Not compared: a longer text whose first 51,200 characters come to fewer
-//! than 512 tokens, as where much of them makes no token, or is unbroken
-//! runs of over a hundred letters and digits, which make one token each. TEI
-//! is given all of it and reads further than local, which cuts it there
-//! (docs/releases.md). Only such a text can differ for the cut.
+//! Not compared: a longer text whose first 51,200 characters, short of any
+//! word the cut splits, come to fewer than 512 tokens, as where much of them
+//! makes no token, or is unbroken runs of over a hundred letters and digits,
+//! which make one token each. TEI is given all of it and reads further than
+//! local, which cuts it there (docs/releases.md). Only such a text can
+//! differ for the cut.
 //!
 //! The limits are in `LIMITS` below. Those of the short texts were set
 //! before a first run, from what the fixture's GPU re-embedding showed

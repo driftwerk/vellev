@@ -125,8 +125,9 @@ jobs:
           PY
       # Both engines end to end at 1024 dimensions (DW-638): the fixture says
       # them, and the collections are made to match. The broad case alone, as
-      # the others are answered exactly at this size; each engine's default
-      # must still find most of what it should.
+      # vellev answers the others exactly at this size. The floor on each
+      # engine's default catches wrong rows or a wrong truth; it need not show
+      # that an index was searched.
       - name: Harness at 1024 dimensions
         run: |
           python scripts/bench-fixture/synthetic.py "$RUNNER_TEMP/wide" --rows 5000 --queries 50 --dimensions 1024
