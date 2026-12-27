@@ -2754,7 +2754,8 @@ impl Writer {
         let mut building = self.building(Holder::Flush).await;
         tracing::info!(partition = %self.lease.key, "replayed; committing what was built");
         // No hold to ask here: the node drops an open whose lease is lost,
-        // and one its node has shut down is refused at `open_wanted`.
+        // and one its node has shut down is refused at `open_wanted`. A commit
+        // under a lease since taken or released is refused as fenced.
         self.flushing_after(
             &mut building,
             &|| false,
