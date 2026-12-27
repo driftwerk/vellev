@@ -1325,6 +1325,19 @@ fn not_covered<T: std::fmt::Debug>(refused: Result<T, NodeError>, what: &str) {
     );
 }
 
+/// Refused as not covered, in words that end by naming `named` as what can
+/// be restored.
+fn not_covered_naming<T: std::fmt::Debug>(refused: Result<T, NodeError>, named: &str) {
+    assert!(
+        matches!(
+            &refused,
+            Err(NodeError::Storage(StorageError::NotShipped { reason }))
+                if reason.contains("not covered") && reason.ends_with(named)
+        ),
+        "{named}: {refused:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn shipping_is_started_again_after_a_restored_database_leaves_the_store_ahead() {
     started_again_and_restored_twice(false).await;
@@ -1480,8 +1493,8 @@ impl Parted {
     }
 
     /// The database put back and renewed, and a new node on it, which
-    /// writes `n` and finds its run stalled.
-    async fn put_back(mut self, later: bool, n: u128) -> Self {
+    /// writes `n` and finds its run stalled for a reason that begins `why`.
+    async fn put_back(mut self, later: bool, n: u128, why: &str) -> Self {
         match later {
             true => self.database.restore_to(Slot::Second).await,
             false => self.database.restore().await,
@@ -1499,7 +1512,11 @@ impl Parted {
         self.tenant.write(vec![note(n)]).await.unwrap();
         self.node.ship_due().await.unwrap();
         let run = self.coordinator.shipping(&key("acme")).await.unwrap();
-        assert!(run.stalled.is_some(), "{run:?}");
+        let said = run.stalled.as_deref();
+        assert!(
+            said.is_some_and(|said| said.starts_with(why)),
+            "{why}: {run:?}"
+        );
         self
     }
 }
@@ -1531,7 +1548,8 @@ async fn started_again_and_restored_twice(forked: bool) {
     // Before the new base's link ships, the latest is not quietly the last
     // position both histories share: it is refused, and names it.
     let refused = parted.restored(ShippedPoint::Latest).await;
-    not_covered(refused, &format!("position {}", restored_to.0));
+    let named = format!("position {} can be asked for", restored_to.0);
+    not_covered_naming(refused, &named);
 
     parted.tenant.write(vec![note(20)]).await.unwrap();
     parted.ships_from(made.base).await;
@@ -1541,7 +1559,11 @@ async fn started_again_and_restored_twice(forked: bool) {
     // A position of the history the database lost, and a moment in it.
     let lost = LogPosition(restored_to.0 + 1);
     let refused = parted.restored(ShippedPoint::Position(lost)).await;
-    not_covered(refused, "not covered");
+    let named = format!(
+        "Can be restored: position {} and earlier, and position {} and later",
+        restored_to.0, made.base.0
+    );
+    not_covered_naming(refused, &named);
     let refused = parted.restored(ShippedPoint::At(between)).await;
     not_covered(refused, "not covered");
 
@@ -1561,7 +1583,7 @@ async fn started_again_and_restored_twice(forked: bool) {
     // Restored again, to the same copy: the history the first step started
     // is now lost to the database too.
     parted.stop().await;
-    let parted = parted.put_back(false, 30).await;
+    let parted = parted.put_back(false, 30, "T8: ").await;
     let before = held(&parted.backups).await;
     let second = parted.step(RequestId::generate()).await.unwrap();
     assert_eq!(second.shared, restored_to);
@@ -1588,6 +1610,26 @@ async fn started_again_and_restored_twice(forked: bool) {
     assert_eq!(parted.written().await, 1);
 }
 
+/// Past a base that was never shipped: a moment between the histories,
+/// `between`, is refused, and the moment of a commit shipped since is
+/// restored by.
+async fn restored_by_moment_past_an_unshipped_base(
+    parted: &Parted,
+    between: chrono::DateTime<chrono::Utc>,
+) {
+    let refused = parted.restored(ShippedPoint::At(between)).await;
+    not_covered(refused, "between the histories");
+    let latest = parted.restored(ShippedPoint::Latest).await.unwrap();
+    let from = latest.restored.restore.from;
+    let at = latest.restored.restore.from_at;
+    let by_moment = parted.restored(ShippedPoint::At(at)).await;
+    assert!(
+        by_moment.is_ok(),
+        "the moment of a shipped commit: {by_moment:?}"
+    );
+    assert_eq!(by_moment.unwrap().restored.restore.from, from);
+}
+
 /// Restored a second time before the new base's link ships: the next step
 /// takes a base past the first, whose record stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -1597,11 +1639,33 @@ async fn a_second_restore_before_the_new_link_ships_takes_a_higher_base() {
     };
     let first = parted.step(RequestId::generate()).await.unwrap();
     parted.stop().await;
-    let parted = parted.put_back(false, 30).await;
+    let parted = parted.put_back(false, 30, "T8: ").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let between = chrono::Utc::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let second = parted.step(RequestId::generate()).await.unwrap();
     assert!(second.base > first.base, "{first:?} {second:?}");
     parted.tenant.write(vec![note(31)]).await.unwrap();
     parted.ships_from(second.base).await;
+    restored_by_moment_past_an_unshipped_base(&parted, between).await;
+}
+
+/// A step cut after its break, and asked again under a new id, as the
+/// command does: the cut one's base is never shipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_step_made_past_a_cut_ones_break_leaves_later_moments_restorable() {
+    let Some(parted) = parted(false).await else {
+        return;
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let between = chrono::Utc::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let cut_at = parted.cut(RequestId::generate()).await;
+    let made = parted.step(RequestId::generate()).await.unwrap();
+    assert!(made.base > cut_at, "{made:?}");
+    parted.tenant.write(vec![note(50)]).await.unwrap();
+    parted.ships_from(made.base).await;
+    restored_by_moment_past_an_unshipped_base(&parted, between).await;
 }
 
 /// Restored a second time to between the split and the step: what was
@@ -1632,7 +1696,7 @@ async fn a_second_restore_to_between_the_split_and_the_step_shares_no_more() {
     let first = parted.step(RequestId::generate()).await.unwrap();
     parted.ships_from(first.base).await;
     parted.stop().await;
-    parted = parted.put_back(true, 30).await;
+    parted = parted.put_back(true, 30, "T8: ").await;
     let second = parted.step(RequestId::generate()).await.unwrap();
     assert_eq!(second.shared, parted.restored_to);
     parted.tenant.write(vec![note(31)]).await.unwrap();
@@ -1672,11 +1736,34 @@ async fn a_second_restore_to_after_the_step_leaves_what_lies_between_the_breaks(
         ..parted
     };
     parted.stop().await;
-    parted = parted.put_back(true, 30).await;
+    parted = parted.put_back(true, 30, "T8: ").await;
     let second = parted.step(RequestId::generate()).await.unwrap();
     assert_eq!(second.shared, first.base);
+    // Before the second base's link ships, the latest is refused and names
+    // where the newest break starts.
+    let refused = parted.restored(ShippedPoint::Latest).await;
+    not_covered_naming(
+        refused,
+        &format!("position {} can be asked for", first.base.0),
+    );
     parted.tenant.write(vec![note(31)]).await.unwrap();
     parted.ships_from(second.base).await;
+    // Inside each of the two breaks, which meet at the first base: what is
+    // named is what neither has.
+    let lost = LogPosition(first.shared.0 + 1);
+    let refused = parted.restored(ShippedPoint::Position(lost)).await;
+    let named = format!(
+        "Can be restored: position {} and earlier, and position {}",
+        first.shared.0, first.base.0
+    );
+    not_covered_naming(refused, &named);
+    let lost = LogPosition(first.base.0 + 1);
+    let refused = parted.restored(ShippedPoint::Position(lost)).await;
+    let named = format!(
+        "Can be restored: position {}, and position {} and later",
+        first.base.0, second.base.0
+    );
+    not_covered_naming(refused, &named);
     let asked = ShippedPoint::Position(first.base);
     let between = parted.restored(asked).await.unwrap();
     assert_eq!(between.restored.restore.from, first.base);
@@ -2081,7 +2168,7 @@ async fn a_finished_step_asked_again_while_stalled_at_its_base_is_made_afresh() 
     parted.tenant.write(vec![note(50)]).await.unwrap();
     parted.ships_from(first.base).await;
     parted.stop().await;
-    let parted = parted.put_back(true, 53).await;
+    let parted = parted.put_back(true, 53, "fork: ").await;
     let run = parted.coordinator.shipping(&key("acme")).await.unwrap();
     assert_eq!(run.base.unwrap().position, first.base);
 
@@ -2184,7 +2271,7 @@ async fn a_cut_steps_old_commit_is_not_used_after_another_restore() {
         }
         parted.node.ship_due().await.unwrap();
         parted.stop().await;
-        let parted = parted.put_back(true, 53).await;
+        let parted = parted.put_back(true, 53, "T8: ").await;
 
         let made = parted.step(request).await.unwrap();
         assert_eq!(made.shared, copied, "{break_put}");
@@ -2403,7 +2490,9 @@ async fn one_tenants_step_does_not_hold_up_anothers() {
         node.restart_shipping(&id("acme"), RequestId::generate())
             .await
     });
-    hooked.breaks.wait_reached().await;
+    tokio::time::timeout(Duration::from_secs(30), hooked.breaks.wait_reached())
+        .await
+        .expect("held at the listing of breaks");
     let other_id = id("other");
     let other = parted
         .node
