@@ -1331,7 +1331,14 @@ impl ObjectBlobs {
                 within,
                 reading.more(self.store.as_ref(), path, upto),
             );
-            match asked.await.and_then(|()| reading.reached(key, upto)) {
+            // An answer of the wrong length is a try the store failed too,
+            // which `bounded` cannot see (VEL-89).
+            let read = asked.await.and_then(|()| {
+                reading.reached(key, upto).inspect_err(|_| {
+                    Failures::process().store_failed(StoreOp::Get, StoreFault::Other)
+                })
+            });
+            match read {
                 Err(StorageError::Missing { key }) => return Err(StorageError::Missing { key }),
                 Err(error) if tries < RANGE_TRIES => {
                     tracing::warn!(key, %error, at = reading.at(), "a range of a file is asked for again");
