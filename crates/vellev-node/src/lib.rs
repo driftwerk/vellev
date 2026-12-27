@@ -2455,7 +2455,8 @@ pub(crate) struct WriterOpening {
     /// Told by the task that announced the opening as it ends, and closed
     /// should that task end with nothing said, which reads as failed.
     outcome: Mutex<Option<watch::Receiver<Outcome>>>,
-    /// Why the last opening that failed did, for those that waited for it.
+    /// Why the last opening that failed did, or that its writer was given up
+    /// as it opened, for those that waited for it.
     failed: Mutex<Option<NodeError>>,
     /// The requests that wait for an opening, and would be told why it
     /// failed. Counted under the node's lock, while the entry is in its map.
@@ -4156,10 +4157,30 @@ impl Node {
             let opened = shared.get_or_try_init(|| node.0.opening(&id, false)).await;
             let opened = match opened.cloned() {
                 Ok(held) => {
-                    node.0.opened().followers.remove(&id);
-                    held.touch();
-                    node.bound();
-                    Ok(held)
+                    // Dropped while it opened: no call would find this
+                    // writer. What a node shutting down took out of the map
+                    // is for its shutdown to give up.
+                    let unlisted = {
+                        let open = node.0.opened();
+                        let listed = open.tenants.get(&id);
+                        let listed = listed.is_some_and(|listed| Arc::ptr_eq(listed, &shared));
+                        !listed && !open.stopped
+                    };
+                    if unlisted {
+                        // Before those that wait are told, who would
+                        // otherwise take the writer from the entry.
+                        let lost = NodeError::Lost(id.clone());
+                        *shared.failed.lock().expect("failed lock") = Some(lost);
+                        held.work.hold.lose(Lost::Dropped);
+                        let counted = !held.work.hold.lease_was_lost();
+                        node.0.release(held.work.writer.lease(), counted).await;
+                        Err(NodeError::Lost(id.clone()))
+                    } else {
+                        node.0.opened().followers.remove(&id);
+                        held.touch();
+                        node.bound();
+                        Ok(held)
+                    }
                 }
                 Err(error) => {
                     let followed = {
@@ -4222,15 +4243,16 @@ impl Node {
         if ended.is_err() {
             return Err(NodeError::Lost(tenant.clone()));
         }
-        if let Some(held) = opening.get() {
-            held.touch();
-            return Ok(held.clone());
-        }
+        // Looked at first: a writer given up as it opened is in the entry.
         let failed = opening.failed.lock().expect("failed lock");
-        Err(match failed.as_ref() {
-            Some(error) => error.again(tenant),
-            None => NodeError::Lost(tenant.clone()),
-        })
+        if let Some(error) = failed.as_ref() {
+            return Err(error.again(tenant));
+        }
+        let held = opening
+            .get()
+            .ok_or_else(|| NodeError::Lost(tenant.clone()))?;
+        held.touch();
+        Ok(held.clone())
     }
 
     /// How many replays built no lots, as nodes died building those of the
