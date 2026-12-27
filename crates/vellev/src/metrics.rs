@@ -196,6 +196,8 @@ pub(crate) struct Sources {
     pub cache: Option<Arc<CacheWatch>>,
     /// What the cache's size limit has done, if there is one.
     pub cache_stats: Option<CacheStatsSource>,
+    /// The waits for other nodes that stop.
+    pub handovers: Arc<crate::handovers::HandOvers>,
     /// The sampler of recall, if the node samples any.
     pub recall: Option<crate::sampler::Sampler>,
     /// The node from when it is made, which may be before it is served
@@ -214,6 +216,7 @@ impl Default for Sources {
             ))),
             cache: None,
             cache_stats: None,
+            handovers: Arc::default(),
             recall: None,
             waiting: Arc::default(),
         }
@@ -909,6 +912,21 @@ impl Collector for Counted {
             let counter = ConstCounter::new(count.load(std::sync::atomic::Ordering::Relaxed));
             counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
         }
+        let mut family = encoder.encode_descriptor(
+            "hand_over_waits",
+            "Waits of a write for a node that was stopping to let its tenant go, by how each ended: let_go, or given up as the time was up (timed_out), too much waited already (no_room) or this node was stopping too (stopping); a caller that stopped waiting is not counted, and a write that waits for one node after another is counted for each",
+            None,
+            MetricType::Counter,
+        )?;
+        for (outcome, count) in self.sources.handovers.ended() {
+            ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
+        }
+        gauge_of(self.sources.handovers.waiting_bytes()).encode(encoder.encode_descriptor(
+            "hand_over_waiting_bytes",
+            "Bytes of the bodies of writes that wait now for a node that is stopping to let their tenant go, each counted as at least 64 KiB",
+            None,
+            MetricType::Gauge,
+        )?)?;
         if let Some(stats) = self
             .sources
             .cache_stats
@@ -1120,6 +1138,20 @@ impl Collector for Counted {
                 gauge.metric_type(),
             )?)?;
         }
+        let counter = ConstCounter::new(node.replays_without_lots());
+        counter.encode(encoder.encode_descriptor(
+            "replays_without_lots",
+            "Openings of a tenant that replayed its backlog without building lots, as starts that built them ended early three times within a day: if such an open kills the node, start it with more memory. A node killed soon after may not have been scraped: the warning in its log, which names the tenant, is the reliable sign",
+            None,
+            counter.metric_type(),
+        )?)?;
+        let gauge = gauge_of(node.opens_abandoned_bytes());
+        gauge.encode(encoder.encode_descriptor(
+            "opens_abandoned_bytes",
+            "About how many bytes are held by openings of tenants given up for getting no further, whose work has not ended: while they leave no room, tenants with a backlog are not opened",
+            None,
+            gauge.metric_type(),
+        )?)?;
         if let Some(budget) = node.memory_budget() {
             let gauge = gauge_of(budget);
             gauge.encode(encoder.encode_descriptor(
