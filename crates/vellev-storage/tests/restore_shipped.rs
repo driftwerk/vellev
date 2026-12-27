@@ -805,7 +805,10 @@ async fn a_failed_index_upload_or_build_leaves_the_tenant_whole_and_backs_off() 
     writer.panic_merges_in_build(true);
     writer.retry_index_repairs();
     writer.rows_pass().await.unwrap_err();
-    assert_eq!(largest(&lost).await.index, None);
+    // The newest file committed is a log by now, after the write above.
+    lost.open().await.partition().read(|state| {
+        assert!(state.segments().all(|segment| segment.index.is_none()));
+    });
 
     writer.panic_merges_in_build(false);
     writer.retry_index_repairs();
