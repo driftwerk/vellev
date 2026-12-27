@@ -13756,7 +13756,7 @@ async fn a_writer_is_refused_once_a_second_opens_under_the_same_nodes_name_and_l
 
 /// DW-1058. A node shutting down waits for the release of the lease of a
 /// writer it gave up as it opened.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_waits_for_the_release_of_a_writer_given_up_as_it_opened() {
     let cluster = Cluster::new();
     let before = cluster.node();
