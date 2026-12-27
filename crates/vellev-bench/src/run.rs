@@ -884,7 +884,7 @@ mod tests {
             }
         }
 
-        async fn create(&self) -> Result<()> {
+        async fn create(&self, _: usize) -> Result<()> {
             unreachable!("keyword searches only")
         }
 

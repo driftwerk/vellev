@@ -142,6 +142,24 @@ pub fn hybrid_matched(points: &[crate::run::HybridPoint]) -> Option<crate::run::
     matched(&measured, GATE).map(|at| points[at].clone())
 }
 
+/// What a run searched, as its summary and results say it.
+#[derive(Debug, Clone, Copy)]
+pub struct Size {
+    pub rows: u64,
+    pub dimensions: usize,
+}
+
+impl std::fmt::Display for Size {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} rows at {} dimensions", self.rows, self.dimensions)
+    }
+}
+
+/// The summary of a run of one engine alone.
+pub fn alone(engine: &str, size: Size) -> String {
+    format!("# {engine} alone, {size}\n\nNo comparison and no gate: see results.json.\n")
+}
+
 /// The Markdown summary: the matched points first, then the gate.
 pub fn summary(
     matches: &[Match],
@@ -149,10 +167,10 @@ pub fn summary(
     keywords: &[(&str, &[crate::run::KeywordPoint])],
     floors: &[(&str, crate::run::Floor)],
     gate: &Gate,
-    rows: u64,
+    size: Size,
     header: &str,
 ) -> String {
-    let mut out = format!("# vellev against Weaviate, {rows} rows\n\n{header}\n\n");
+    let mut out = format!("# vellev against Weaviate, {size}\n\n{header}\n\n");
     out.push_str("## Matched points (recall@10, vector-only, limit 10)\n\n");
     out.push_str("| Case | Target | Engine | Point | recall@10 | p50 ms | p99 ms |\n|---|---|---|---|---|---|---|\n");
     for m in matches {
@@ -369,8 +387,22 @@ mod tests {
             &[("vellev", &points[..]), ("weaviate", &points[..])],
             &[],
             &gate,
-            10,
+            Size {
+                rows: 10,
+                dimensions: 1024,
+            },
             "",
+        );
+        let heading = "# vellev against Weaviate, 10 rows at 1024 dimensions\n";
+        assert!(out.starts_with(heading), "{out}");
+        let size = Size {
+            rows: 10,
+            dimensions: 1024,
+        };
+        let one = alone("vellev", size);
+        assert!(
+            one.starts_with("# vellev alone, 10 rows at 1024 dimensions\n"),
+            "{one}"
         );
         for engine in ["vellev", "weaviate"] {
             let row = format!("| {engine} | mid | 7.5 | 1.00 | 2.00 (2.00–2.00) |");
