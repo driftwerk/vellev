@@ -14066,7 +14066,8 @@ async fn a_round_gives_a_segment_the_index_file_it_lost() {
     let rows: Vec<u64> = (1..=4_100).collect();
     for batch in rows.chunks(500) {
         let row = |&n: &u64| note(n, "fox", Some(vec![(n as f32).cos(), (n as f32).sin()]));
-        opened.write(batch.iter().map(row).collect()).await.unwrap();
+        let batch: Vec<Mutation> = batch.iter().map(row).collect();
+        opened.write(batch).await.unwrap();
     }
     opened.flush().await.unwrap();
     drop(opened);
