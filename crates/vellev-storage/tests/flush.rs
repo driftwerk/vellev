@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use vellev_storage::{backlog, Backlog};
 
 /// A collection as a reader sees it: its name, schema, and every live
 /// object's `n`.
@@ -246,4 +247,84 @@ async fn a_manifest_whose_replay_does_not_start_where_its_segments_end_is_refuse
         Follower::open(cluster.key.clone(), cluster.blobs.clone(), &pointed).await,
         Err(StorageError::Corrupt { .. })
     ));
+}
+
+/// A store that holds every answer to a log's size, and counts those waiting.
+#[derive(Debug)]
+struct SizesHeld {
+    inner: Arc<dyn Blobs>,
+    waiting: std::sync::atomic::AtomicUsize,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl Blobs for SizesHeld {
+    async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        if key.contains("/log/") {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            self.release.acquire().await.expect("held").forget();
+        }
+        self.inner.size(key).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<bytes::Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn the_sizes_of_the_logs_a_checkpoint_replays_are_asked_together() {
+    let mut cluster = Cluster::new().await;
+    let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
+    let writer = Arc::new(cluster.writer().await);
+    writer
+        .commit(vec![create("notes"), upsert("notes", 60, 1)])
+        .await
+        .unwrap();
+    paused.armed.store(true, Ordering::SeqCst);
+    let flushing = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.flush().await }
+    });
+    let reached = tokio::time::timeout(Duration::from_secs(10), stored.recv()).await;
+    assert_eq!(reached.expect("no segment was stored"), Some("stored"));
+    paused.armed.store(false, Ordering::SeqCst);
+    for n in 1..=6 {
+        writer
+            .commit(vec![upsert("notes", n, i64::from(n))])
+            .await
+            .unwrap();
+    }
+    paused.release.notify_one();
+    flushing.await.unwrap().unwrap();
+
+    let held = Arc::new(SizesHeld {
+        inner: cluster.blobs.clone(),
+        waiting: Default::default(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let committed = cluster.committed().await;
+    let asking = tokio::spawn({
+        let (held, coordinator) = (held.clone(), cluster.coordinator.clone());
+        let key = cluster.key.clone();
+        async move { backlog(held, coordinator, &key, &committed, usize::MAX).await }
+    });
+    let together = tokio::time::timeout(Duration::from_secs(10), async {
+        while held.waiting.load(Ordering::SeqCst) < 6 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let waiting = held.waiting.load(Ordering::SeqCst);
+    assert!(together.is_ok(), "only {waiting} size asked for at a time");
+    held.release.add_permits(1_000);
+    assert_eq!(asking.await.unwrap().unwrap(), Backlog::Small);
 }

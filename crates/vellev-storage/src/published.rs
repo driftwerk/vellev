@@ -88,6 +88,9 @@ pub(crate) struct Published {
     freeing: Arc<AtomicUsize>,
     /// Where a test holds frees, if it does: see [`Self::hold_frees`].
     frees_held: Mutex<Option<Arc<FreesHeld>>>,
+    /// Where a test holds the free of what each lot of an open discards.
+    #[cfg(test)]
+    pub(crate) lot_frees_held: Mutex<Option<Arc<FreesHeld>>>,
 }
 
 impl Published {
