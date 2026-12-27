@@ -14091,14 +14091,14 @@ async fn a_round_gives_a_segment_the_index_file_it_lost() {
     let node = cluster.node_from(settings(100));
     let opened = node.tenant(&acme).await.unwrap();
     assert_eq!(node.segments().index_missing, 1);
-    // Each flush has a round run; one finds another tenant's pass under way
-    // and leaves the repair to the next.
-    for n in 5_000..5_030 {
-        opened
-            .write(vec![note(n, "owl", Some(vec![1.0, 0.0]))])
-            .await
-            .unwrap();
-        opened.flush().await.unwrap();
+    // As many rows as make the node flush of itself, each flush having a
+    // round run; one finds another tenant's pass under way and leaves the
+    // repair to the next. Thirty such are fewer rows than the large segment's.
+    for from in (5_000..8_000).step_by(100) {
+        let rows: Vec<Mutation> = (from..from + 100)
+            .map(|n| note(n, "owl", Some(vec![1.0, 0.0])))
+            .collect();
+        opened.write(rows).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         if node.segments().index_missing == 0 {
             return;
