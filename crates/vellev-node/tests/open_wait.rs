@@ -241,7 +241,9 @@ async fn a_read_of_a_tenant_whose_writer_is_opening_waits_for_it() {
 }
 
 /// M6-R3b. A read asking once the writer's entry is made, and before its
-/// open begins, waits for it too.
+/// open begins, waits for it too. Only the announced open holds it off here:
+/// nothing is marked or held back yet, so this is the test of that hold
+/// alone (DW-1214).
 #[tokio::test]
 async fn a_read_asking_before_the_writer_s_open_begins_waits_for_it() {
     let shared = Shared::new();
@@ -250,6 +252,7 @@ async fn a_read_asking_before_the_writer_s_open_begins_waits_for_it() {
     node.hold_openings(OpeningHeld::Waiting);
     let writer = opening(&node, "acme");
     a_while().await;
+    assert_eq!((node.replay_marks(), node.copies_held_back()), (0, 0));
     let read = reading(&node, "acme");
     a_while().await;
     assert!(!read.is_finished(), "the read did not wait");
