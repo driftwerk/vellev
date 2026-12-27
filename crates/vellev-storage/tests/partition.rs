@@ -422,6 +422,67 @@ async fn a_failed_upload_closes_the_writer() {
         .read(|state| assert_eq!(state.count(&name("notes")), 0));
 }
 
+/// DW-1261. A writer overtaken, whose own state does not hold the row another
+/// has written since, is not to answer a delete of it as though it had been
+/// asked of the tenant as it is.
+#[tokio::test]
+async fn an_overtaken_writer_does_not_answer_a_delete_of_a_row_written_since() {
+    let cluster = Cluster::new().await;
+    let stalled = cluster.writer().await;
+    stalled.commit(vec![create("notes")]).await.unwrap();
+    let successor = cluster.writer().await;
+    successor.commit(vec![upsert("notes", 1, 1)]).await.unwrap();
+
+    let answered = stalled.commit(vec![delete("notes", 1)]).await;
+
+    cluster
+        .open()
+        .await
+        .partition()
+        .read(|state| assert_eq!(n_of(state, "notes", 1), Some(1)));
+    assert!(
+        matches!(
+            answered,
+            Err(StorageError::Coordinator(CoordinatorError::Fenced { .. }))
+        ),
+        "{answered:?}"
+    );
+}
+
+/// DW-1261. The same of a delete-where that matches nothing the overtaken
+/// writer holds.
+#[tokio::test]
+async fn an_overtaken_writer_does_not_answer_a_delete_where_that_matches_nothing_it_holds() {
+    let cluster = Cluster::new().await;
+    let stalled = cluster.writer().await;
+    stalled.commit(vec![create("notes")]).await.unwrap();
+    let successor = cluster.writer().await;
+    successor.commit(vec![upsert("notes", 1, 1)]).await.unwrap();
+
+    let matching = Mutation::DeleteWhere {
+        collection: name("notes"),
+        filter: Filter::Gte {
+            property: "n".into(),
+            value: json!(1),
+        },
+        limit: None,
+    };
+    let answered = stalled.commit(vec![matching]).await;
+
+    cluster
+        .open()
+        .await
+        .partition()
+        .read(|state| assert_eq!(n_of(state, "notes", 1), Some(1)));
+    assert!(
+        matches!(
+            answered,
+            Err(StorageError::Coordinator(CoordinatorError::Fenced { .. }))
+        ),
+        "{answered:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_fenced_writer_cannot_checkpoint() {
     let cluster = Cluster::new().await;
