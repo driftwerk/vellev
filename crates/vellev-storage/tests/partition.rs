@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use vellev_storage::{Batch, Outcome};
 
 #[tokio::test]
 async fn data_survives_a_restart_with_nothing_held_locally() {
@@ -481,6 +482,144 @@ async fn an_overtaken_writer_does_not_answer_a_delete_where_that_matches_nothing
         ),
         "{answered:?}"
     );
+}
+
+#[tokio::test]
+async fn a_write_that_changes_nothing_fails_where_the_coordinator_does_not_answer() {
+    let cluster = Cluster::new().await;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let writer = cluster.writer_on(unreliable.clone()).await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+
+    // Each try is waited for a share of the lease: on the clock, not for real.
+    tokio::time::pause();
+    unreliable.unread.store(true, Ordering::SeqCst);
+    let unanswered = writer.commit(vec![delete("notes", 1)]).await;
+    assert!(
+        matches!(
+            unanswered,
+            Err(StorageError::Coordinator(CoordinatorError::Backend(_)))
+        ),
+        "{unanswered:?}"
+    );
+    assert_eq!(unreliable.reads.load(Ordering::SeqCst), 3);
+    assert!(!writer.is_closed(), "nothing was tried to be committed");
+
+    unreliable.unread.store(false, Ordering::SeqCst);
+    let answered = writer.commit(vec![delete("notes", 1)]).await.unwrap();
+    assert_eq!(answered.outcomes, [Outcome::Unchanged]);
+}
+
+#[tokio::test]
+async fn a_group_of_replays_alone_asks_nothing_of_the_coordinator() {
+    let cluster = Cluster::new().await;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let writer = cluster.writer_on(unreliable.clone()).await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    let request = RequestId::generate();
+    let named = || Batch {
+        request: Some(request),
+        mutations: vec![upsert("notes", 1, 1)],
+    };
+    let commit = |batch| writer.commit_batches(vec![batch], Default::default());
+    let made = commit(named()).await.unwrap().pop().unwrap().unwrap();
+
+    let before = unreliable.reads.load(Ordering::SeqCst);
+    let again = commit(named()).await.unwrap().pop().unwrap().unwrap();
+    assert_eq!(again, made);
+    assert_eq!(unreliable.reads.load(Ordering::SeqCst), before);
+
+    // The same write unnamed changes nothing, and is asked about once.
+    writer.commit(vec![upsert("notes", 1, 1)]).await.unwrap();
+    assert_eq!(unreliable.reads.load(Ordering::SeqCst), before + 1);
+}
+
+#[tokio::test]
+async fn an_overtaken_writer_does_not_answer_an_unchanged_upsert() {
+    let cluster = Cluster::new().await;
+    let stalled = cluster.writer().await;
+    let first = vec![create("notes"), upsert("notes", 1, 1)];
+    stalled.commit(first).await.unwrap();
+    let successor = cluster.writer().await;
+    successor.commit(vec![upsert("notes", 1, 2)]).await.unwrap();
+
+    let answered = stalled.commit(vec![upsert("notes", 1, 1)]).await;
+    assert!(
+        matches!(
+            answered,
+            Err(StorageError::Coordinator(CoordinatorError::Fenced { .. }))
+        ),
+        "{answered:?}"
+    );
+    assert!(stalled.is_closed());
+    cluster
+        .open()
+        .await
+        .partition()
+        .read(|state| assert_eq!(n_of(state, "notes", 1), Some(2)));
+}
+
+/// DW-1261. The writer's own flush, and then its own merge, asked for while
+/// the coordinator's answer is on its way back: neither lands until the
+/// answer has been judged, so neither makes the writer take itself for
+/// overtaken. Were the writer not held, the checkpoint would move its head
+/// past the one answered.
+#[tokio::test]
+async fn a_writers_own_checkpoint_does_not_fence_it_as_it_asks_who_is_current() {
+    let cluster = Cluster::new().await;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let writer = Arc::new(cluster.writer_on(unreliable.clone()).await);
+    writer.commit(vec![create("notes")]).await.unwrap();
+    writer.flush().await.unwrap();
+    for round in 0..4u8 {
+        let writes = (0..10).map(|n| upsert("notes", round * 10 + n, i64::from(round)));
+        writer.commit(writes.collect()).await.unwrap();
+        // The last round is left for the flush below.
+        if round < 3 {
+            writer.flush().await.unwrap();
+        }
+    }
+    let segments = || async {
+        let prefix = Layout(&cluster.key).prefix();
+        let listed = cluster.blobs.list(&prefix).await.unwrap();
+        listed
+            .iter()
+            .filter(|file| file.key.ends_with(".segment"))
+            .count()
+    };
+
+    for merging in [false, true] {
+        let gate = Arc::new(Gate::default());
+        *unreliable.read_gate.lock().unwrap() = Some(gate.clone());
+        let asking = writer.clone();
+        let unchanged =
+            tokio::spawn(async move { asking.commit(vec![delete("notes", 200)]).await });
+        gate.reached.notified().await;
+
+        let (head, built) = (cluster.committed().await, segments().await);
+        let checkpointing = writer.clone();
+        let checkpoint = tokio::spawn(async move {
+            match merging {
+                false => checkpointing.flush().await.map(Some),
+                true => checkpointing.merge().await,
+            }
+        });
+        // Its segment is built and stored before it waits for the writer.
+        while segments().await == built {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!checkpoint.is_finished(), "it did not wait for the writer");
+        assert_eq!(cluster.committed().await, head);
+
+        gate.release.notify_one();
+        let answered = unchanged.await.unwrap().unwrap();
+        assert_eq!(answered.outcomes, [Outcome::Unchanged]);
+        assert!(checkpoint.await.unwrap().unwrap().is_some(), "none made");
+        assert_ne!(cluster.committed().await.manifest, head.manifest);
+        // And with the checkpoint landed, the writer is current still.
+        writer.commit(vec![delete("notes", 200)]).await.unwrap();
+    }
 }
 
 #[tokio::test]
