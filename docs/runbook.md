@@ -893,6 +893,13 @@ versions, and remove expired delete markers. Without them the listing, which
 every opening of a tenant waits on, slows over weeks until openings are
 refused.
 
+**A local directory as the store is not for more than about 8 nodes.** Its
+listing reads the names first and then each file, and passes over one deleted
+in between. Nodes put and delete marks all the time, so a slow enough listing
+can miss recent ones, or all of them, and a database put back to an earlier
+time could then look sound for one check (DW-1264). The 8 is a margin chosen
+from reading the code, not a measured limit. S3 is not affected.
+
 **A restore drill** whose store is a copy of the live one may find the
 copy's marks past the dump's: it is behind until the `renew-era` the drill
 runs anyway. Two databases cloned from one must not share a store.

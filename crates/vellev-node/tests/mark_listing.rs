@@ -6,6 +6,11 @@
 //! no tokio runtime, where it hands out the same walk an entry at a time, so
 //! that it is stalled exactly after its first: with a runtime it walks up to
 //! 1,024 entries in one blocking step, and the stall is that thread's.
+//!
+//! These record a known gap, which is why the runbook ("The store") limits how
+//! many nodes share a local directory. If a later `object_store` closes it and
+//! they fail, that is good news: revisit that limit then, and do not loosen
+//! them to pass.
 
 use std::path::Path as Dir;
 
