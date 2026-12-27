@@ -693,13 +693,23 @@ enum Fails {
 }
 
 #[tokio::test]
-async fn a_failed_listing_or_last_read_deletes_nothing() {
+async fn a_failed_first_listing_deletes_nothing() {
+    failed_deletes_nothing(Fails::FirstListing).await;
+}
+
+#[tokio::test]
+async fn a_failed_second_listing_deletes_nothing() {
+    failed_deletes_nothing(Fails::SecondListing).await;
+}
+
+#[tokio::test]
+async fn a_failed_read_of_a_kept_record_deletes_nothing() {
+    failed_deletes_nothing(Fails::ReadOfAKeptOne).await;
+}
+
+async fn failed_deletes_nothing(fails: Fails) {
     const MINUTE: Duration = Duration::from_secs(60);
-    for fails in [
-        Fails::FirstListing,
-        Fails::SecondListing,
-        Fails::ReadOfAKeptOne,
-    ] {
+    {
         let kept = kept(Etags::Md5).await;
         kept.keep(20, &["a"]).await;
         let (newest, _) = kept.keep(10, &["c"]).await;
