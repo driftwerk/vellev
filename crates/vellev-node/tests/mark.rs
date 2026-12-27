@@ -14,6 +14,8 @@ use database::{run as run_on, Database, Slot};
 use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use sqlx::postgres::PgConnectOptions;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
@@ -511,7 +513,7 @@ async fn a_round_that_waits_for_another_says_how_long() {
     assert!(turn >= waited, "waited {waited:?}: {steps:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_raise_the_database_does_not_make_has_failed() {
     let Some(database) = Database::new().await else {
         return;
@@ -847,9 +849,42 @@ async fn what_is_written_after_a_purge_is_not_swept_from_a_database_behind() {
     assert!(purged.iter().all(|key| !left.contains(key)), "{left:?}");
 }
 
+/// A login under way when a test's database is dropped, as a task its node
+/// left behind can have: Postgres drops no database while it waits for the
+/// answer to a login, for up to its `authentication_timeout`, a minute unless
+/// set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let admin = &database.admin;
+    let mut login = TcpStream::connect((admin.get_host(), admin.get_port()))
+        .await
+        .unwrap();
+    let asked = format!("user\0{}\0\0", admin.get_username());
+    login.write_i32(8 + asked.len() as i32).await.unwrap();
+    login.write_i32(3 << 16).await.unwrap();
+    login.write_all(asked.as_bytes()).await.unwrap();
+    // The kind of the answer, its length, and what it asks for: 0 is nothing.
+    assert_eq!(login.read_u8().await.unwrap(), b'R');
+    login.read_i32().await.unwrap();
+    assert_ne!(login.read_i32().await.unwrap(), 0, "no password asked for");
+    tokio::spawn(async move {
+        // Long enough for the drop to have begun, on a slow runner too.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(login);
+    });
+
+    let began = Instant::now();
+    drop(database);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(30), "{took:?}");
+}
+
 /// The one that matters: a database copied, written past, and put back
 /// without a renewal.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_node_started_on_a_restored_database_serves_nothing_until_it_is_renewed() {
     let Some(database) = Database::new().await else {
         return;
@@ -896,7 +931,7 @@ async fn a_node_started_on_a_restored_database_serves_nothing_until_it_is_renewe
 /// Restored under a running node: each thing it would take up or delete
 /// raises the signal by itself. The node's pool connects anew to the
 /// database put back under the same name.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_running_node_finds_its_database_restored_before_it_acts() {
     for by in ["acquire", "purge", "prune", "round", "dropped column"] {
         let Some(database) = Database::new().await else {
@@ -972,7 +1007,7 @@ async fn a_running_node_finds_its_database_restored_before_it_acts() {
 /// A database restored under an open writer, and another node's writes then
 /// brought to the writer's generation, at its position or short of it: a
 /// strong read does not answer from the writer.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
     for ahead in [false, true] {
         let Some(database) = Database::new().await else {
@@ -1015,7 +1050,7 @@ async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
 
 /// A restore to a point after the last round is not noticed, though it
 /// loses what was written since: the limit.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_database_restored_to_after_the_last_round_passes() {
     let Some(database) = Database::new().await else {
         return;
@@ -1048,7 +1083,7 @@ async fn a_database_restored_to_after_the_last_round_passes() {
 /// A writer on a partition that lost commits: its commit is refused, as
 /// fenced if the restored row has another generation and as gone back if it
 /// has the writer's, and its clean deletes nothing.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_writer_on_a_restored_partition_is_refused_and_cleans_nothing() {
     for case in ["another generation", "its generation", "not restored"] {
         let Some(database) = Database::new().await else {
@@ -1112,7 +1147,7 @@ async fn a_writer_on_a_restored_partition_is_refused_and_cleans_nothing() {
 
 /// Backup files written for a purged tenant are not swept from a database
 /// restored under the node, and are once it is renewed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_look_over_on_a_restored_database_sweeps_nothing() {
     let Some(database) = Database::new().await else {
         return;
@@ -1169,7 +1204,7 @@ async fn a_look_over_on_a_restored_database_sweeps_nothing() {
 
 /// A restore to before an earlier renewal is noticed, however many rounds
 /// follow, and so is a second restore after one.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_restore_to_before_a_renewal_is_noticed_each_time() {
     let Some(database) = Database::new().await else {
         return;
@@ -1206,7 +1241,7 @@ async fn a_restore_to_before_a_renewal_is_noticed_each_time() {
 /// A tenant removed, purged and made again after the point gone back to: the
 /// node that holds the new one is refused, and once renewed the old one's row
 /// is back, in another era, its files gone.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_tenant_removed_and_made_again_is_not_written_on_the_old_ones_row() {
     let Some(database) = Database::new().await else {
         return;
@@ -1290,12 +1325,12 @@ fn not_covered<T: std::fmt::Debug>(refused: Result<T, NodeError>, what: &str) {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn shipping_is_started_again_after_a_restored_database_leaves_the_store_ahead() {
     started_again_and_restored_twice(false).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn shipping_is_started_again_after_writes_to_a_restored_database_fork_the_run() {
     started_again_and_restored_twice(true).await;
 }
@@ -1555,7 +1590,7 @@ async fn started_again_and_restored_twice(forked: bool) {
 
 /// Restored a second time before the new base's link ships: the next step
 /// takes a base past the first, whose record stands.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_second_restore_before_the_new_link_ships_takes_a_higher_base() {
     let Some(parted) = parted(false).await else {
         return;
@@ -1571,7 +1606,7 @@ async fn a_second_restore_before_the_new_link_ships_takes_a_higher_base() {
 
 /// Restored a second time to between the split and the step: what was
 /// written meanwhile was never shipped, and is not covered.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_second_restore_to_between_the_split_and_the_step_shares_no_more() {
     let Some(parted) = parted(false).await else {
         return;
@@ -1608,7 +1643,7 @@ async fn a_second_restore_to_between_the_split_and_the_step_shares_no_more() {
 
 /// Restored a second time to after the step: two breaks apart, and what was
 /// shipped between them is restored.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_second_restore_to_after_the_step_leaves_what_lies_between_the_breaks() {
     let Some(parted) = parted(false).await else {
         return;
@@ -1675,7 +1710,7 @@ async fn records(backups: &Arc<dyn Blobs>) -> Vec<String> {
 /// The step cut before the run is based again, and asked again later under
 /// the same id: with its record kept or lost, after writes, a flush, a clean
 /// and history forgotten, and with its checkpoint gone.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_step_cut_before_the_re_base_is_finished_when_asked_again() {
     for lose in ["nothing", "the record", "the checkpoint"] {
         let Some(parted) = parted(false).await else {
@@ -1728,7 +1763,7 @@ async fn a_step_cut_before_the_re_base_is_finished_when_asked_again() {
 /// The commit rows of what was shipped are forgotten, as a restore window
 /// passed forgets them: what was shipped still says where the histories
 /// parted.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn the_step_finds_the_parting_once_history_is_forgotten_up_to_what_was_shipped() {
     let Some(parted) = parted(false).await else {
         return;
@@ -1763,7 +1798,7 @@ async fn the_step_finds_the_parting_once_history_is_forgotten_up_to_what_was_shi
 /// A step cut after its break was put is finished from the two, though by
 /// then where the histories parted can no longer be told: a checkpoint is
 /// at `shipped + 1`, and the row at `shipped` is forgotten.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_cut_step_is_finished_from_its_break_where_the_parting_cannot_be_told() {
     let Some(parted) = parted(false).await else {
         return;
@@ -1948,7 +1983,7 @@ impl Parted {
 /// A step cut, then finished when asked again, links shipped past it, and the
 /// database restored to between the two: asked once more, the old commit is
 /// not taken up, whether its break is there or not.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_cut_steps_old_commit_is_not_used_once_links_are_past_it() {
     for break_there in [true, false] {
         let Some(parted) = parted(false).await else {
@@ -1978,7 +2013,7 @@ async fn a_cut_steps_old_commit_is_not_used_once_links_are_past_it() {
 /// A step cut, another finished past it with its link not yet shipped, and the
 /// database restored to between the two: the first, asked again, does not
 /// take up its commit under the other's break.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_cut_steps_old_commit_is_not_used_once_another_break_ends_past_it() {
     for break_there in [true, false] {
         let Some(parted) = parted(false).await else {
@@ -2006,7 +2041,7 @@ async fn a_cut_steps_old_commit_is_not_used_once_another_break_ends_past_it() {
 
 /// The run's base past a cut step's commit is enough alone: no link and no
 /// break is past it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_cut_steps_old_commit_is_not_used_once_the_run_is_based_past_it() {
     for break_there in [true, false] {
         let Some(parted) = parted(false).await else {
@@ -2035,7 +2070,7 @@ async fn a_cut_steps_old_commit_is_not_used_once_the_run_is_based_past_it() {
 /// A step finished, links shipped, and the database restored to just after
 /// it: the run stalls at the step's own base, and asking again under its id
 /// is a new step, not the old answer.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_finished_step_asked_again_while_stalled_at_its_base_is_made_afresh() {
     let Some(parted) = parted(false).await else {
         return;
@@ -2059,7 +2094,7 @@ async fn a_finished_step_asked_again_while_stalled_at_its_base_is_made_afresh() 
 
 /// A step cut, and another finished: the first, asked again, is answered with
 /// where the run is based, never with a base it was not at.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_cut_step_asked_again_after_another_finished_is_answered_with_the_runs_base() {
     let Some(parted) = parted(false).await else {
         return;
@@ -2079,7 +2114,7 @@ async fn a_cut_step_asked_again_after_another_finished_is_answered_with_the_runs
 /// keeps that from being taken as the histories having parted below every
 /// link. Asked again, it is answered by what is left: found, where `shipped`
 /// says it, and else refused for good.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn rows_forgotten_while_the_parting_is_looked_for_refuse_it() {
     for said in [true, false] {
         let Some(parted) = parted(false).await else {
@@ -2119,7 +2154,7 @@ async fn rows_forgotten_while_the_parting_is_looked_for_refuse_it() {
 /// A step cut after its checkpoint, another made in its place, and the
 /// database restored again: the first, asked again, does not take its old
 /// commit for the new stall, whether its break was put or not.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_cut_steps_old_commit_is_not_used_after_another_restore() {
     for break_put in [false, true] {
         let Some(parted) = parted(false).await else {
@@ -2182,7 +2217,7 @@ async fn a_cut_steps_old_commit_is_not_used_after_another_restore() {
 
 /// The commit at `shipped`, its row forgotten, is the head committed: it is
 /// shared if the link is of that very commit.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn the_head_committed_says_whether_what_is_shipped_is_shared() {
     let Some(parted) = parted(false).await else {
         return;
@@ -2210,7 +2245,7 @@ async fn the_head_committed_says_whether_what_is_shipped_is_shared() {
 
 /// The log after `shipped` says whether it is shared only if it is there, is
 /// whole, and is of that position.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn the_log_after_what_is_shipped_is_read_whole_before_it_is_believed() {
     let Some(parted) = parted(false).await else {
         return;
@@ -2266,7 +2301,7 @@ async fn the_log_after_what_is_shipped_is_read_whole_before_it_is_believed() {
 
 /// The database went back to before every link: none is said to be shared,
 /// and no restore of one is offered.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn where_no_link_is_of_the_databases_history_none_is_said_to_be_shared() {
     let Some(parted) = parted(false).await else {
         return;
@@ -2305,7 +2340,7 @@ async fn where_no_link_is_of_the_databases_history_none_is_said_to_be_shared() {
 
 /// A node of protocol 3 reads no breaks: while one runs, the step is not
 /// made, nor a restore.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_node_of_protocol_3_holds_off_the_step_and_restores() {
     let Some(parted) = parted(false).await else {
         return;
@@ -2331,7 +2366,7 @@ async fn a_node_of_protocol_3_holds_off_the_step_and_restores() {
 }
 
 /// A request id a restore was made under does not start shipping again.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn the_step_is_refused_under_the_id_of_another_request() {
     let Some(parted) = parted(false).await else {
         return;
@@ -2352,7 +2387,7 @@ async fn the_step_is_refused_under_the_id_of_another_request() {
 }
 
 /// One tenant's step, held part way, does not hold up another's.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn one_tenants_step_does_not_hold_up_anothers() {
     let Some(parted) = parted(false).await else {
         return;
@@ -2388,7 +2423,7 @@ async fn one_tenants_step_does_not_hold_up_anothers() {
 /// of the history lost, or followed by a checkpoint; no row naming any link
 /// up to what is said to be shipped; and a record that cannot be read, which
 /// a restore does not take for no break either.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
     for by in [
         "damage",
@@ -2646,7 +2681,7 @@ async fn begun_inside_a_break(past: bool) -> Option<BegunInside> {
 /// A copy from before any run of shipping, put back after a step: the run
 /// `begin` starts there is based past every link and below the break's end.
 /// It stalls before shipping anything, and the step starts it past the break.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_run_begun_inside_a_break_stalls_and_the_step_starts_it_past() {
     let Some(inside) = begun_inside_a_break(false).await else {
         return;
@@ -2691,7 +2726,7 @@ async fn a_run_begun_inside_a_break_stalls_and_the_step_starts_it_past() {
 /// With links shipped past the break's end, the run begun inside it is one
 /// the store is ahead of, and stalls as that: the newest of them can still be
 /// taken back before shipping is started again.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_run_inside_a_break_with_links_past_it_stalls_as_the_store_ahead() {
     let Some(inside) = begun_inside_a_break(true).await else {
         return;
@@ -2713,7 +2748,7 @@ async fn a_run_inside_a_break_with_links_past_it_stalls_as_the_store_ahead() {
 /// A run that has shipped, on a database put back to a copy taken before a
 /// step and after what the step's break leaves out: it ships nothing on into
 /// the break.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_run_that_has_shipped_does_not_ship_on_into_a_break() {
     let Some(database) = Database::new().await else {
         return;
@@ -2792,7 +2827,7 @@ async fn a_run_that_has_shipped_does_not_ship_on_into_a_break() {
 /// on a database restored to before it: the run is based again at the
 /// restore's checkpoint, past every link and below the break's end. It stalls
 /// before shipping anything, and the step starts it past the break.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_run_based_again_inside_a_break_stalls_and_the_step_starts_it_past() {
     let Some(parted) = parted(true).await else {
         return;
