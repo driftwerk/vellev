@@ -4,7 +4,9 @@
 mod common;
 
 use common::*;
+use futures::stream::BoxStream;
 use vellev_storage::backups::Held;
+use vellev_storage::blobs::Created;
 use vellev_storage::coordinator::{ClusterId, Lineage, Restore, ShipBase};
 use vellev_storage::curve::{Curve, Source};
 use vellev_storage::format;
@@ -511,6 +513,7 @@ struct Flaky {
     fail_index_puts: AtomicBool,
     fail_index_gets: AtomicBool,
     index_puts: AtomicUsize,
+    last_index: Mutex<String>,
 }
 
 impl Flaky {
@@ -520,6 +523,7 @@ impl Flaky {
             fail_index_puts: AtomicBool::new(false),
             fail_index_gets: AtomicBool::new(false),
             index_puts: AtomicUsize::new(0),
+            last_index: Mutex::default(),
         })
     }
 
@@ -543,9 +547,43 @@ impl Blobs for Flaky {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         if key.ends_with(".index") {
             self.index_puts.fetch_add(1, Ordering::SeqCst);
+            *self.last_index.lock().unwrap() = key.to_string();
         }
         Self::refused(key, &self.fail_index_puts)?;
         self.inner.put(key, bytes).await
+    }
+    fn as_written(&self, key: &str) -> bool {
+        self.inner.as_written(key)
+    }
+    async fn put_new(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<Created> {
+        self.inner.put_new(key, bytes).await
+    }
+    fn creates_at_most(&self) -> Option<usize> {
+        self.inner.creates_at_most()
+    }
+    fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
+        self.inner.parts(key)
+    }
+    async fn put_parts(
+        &self,
+        key: &str,
+        parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
+    ) -> vellev_storage::Result<()> {
+        self.inner.put_parts(key, parts).await
+    }
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list_from(prefix, after, limit).await
+    }
+    fn lists_from_in_key_order(&self) -> bool {
+        self.inner.lists_from_in_key_order()
+    }
+    fn lands_within(&self) -> Duration {
+        self.inner.lands_within()
     }
     async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
         self.inner.size(key).await
@@ -683,13 +721,16 @@ fn deleting(rows: std::ops::RangeInclusive<u32>) -> Vec<Mutation> {
 
 #[tokio::test]
 async fn a_segment_merged_away_while_its_index_is_built_is_not_brought_back() {
-    let (lost, writer) = restored_without_index(a_backup(), false, clustered).await;
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_index(store.clone(), false, clustered).await;
     let writer = Arc::new(writer);
     let old = largest(&lost).await.key;
     let gate = writer.hold_index_repairs();
     let repairing = writer.clone();
     let repair = tokio::spawn(async move { repairing.rows_pass().await });
     gate.reached.notified().await;
+    let uploaded = store.last_index.lock().unwrap().clone();
+    store.inner.get(&uploaded).await.expect("uploaded");
     // Over half of it dead: a merge writes it anew.
     for batch in deleting(2..=2_101).chunks(500) {
         writer.commit(batch.to_vec()).await.unwrap();
@@ -700,6 +741,15 @@ async fn a_segment_merged_away_while_its_index_is_built_is_not_brought_back() {
     gate.release.notify_one();
     assert_eq!(repair.await.unwrap().unwrap(), None);
     assert_eq!(lost.committed().await.log_position, merged);
+    // Named by no commit, the upload is deleted, on a task of its own.
+    let deleted = async {
+        while store.inner.get(&uploaded).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), deleted)
+        .await
+        .expect("the upload is still there");
     let follower = lost.open().await;
     follower.partition().read(|state| {
         assert!(state.segments().all(|segment| segment.key != old));
