@@ -420,11 +420,12 @@ impl Replays {
     }
 
     /// How long an opening of `tenant` may wait for the copy, `within` at
-    /// most, and what to tell its caller to wait should it give up. Openings
-    /// queue, each with a mark reads wait on: none waits past `at_most`
-    /// after the first that gave up began, and in the rest after that, half
-    /// as long, one only looks whether the copy is free, [`LOOKS_FOR`] at
-    /// most.
+    /// most, and what to tell its callers to wait should it give up. A
+    /// tenant's openings follow one another, each shared by those who ask
+    /// while it runs, and one that waits marks the tenant, which reads wait
+    /// on: none waits past `at_most` after the first that gave up began, and
+    /// in the rest after that, half as long, one only looks whether the copy
+    /// is free, [`LOOKS_FOR`] at most.
     fn may_wait(
         &self,
         tenant: &TenantId,
@@ -450,8 +451,8 @@ impl Replays {
 
     /// Whether an opening of `tenant` in the rest looked for the copy less
     /// than [`LOOKS_APART`] ago. Another one that finds it held does not
-    /// look too, so that however many queue, reads have the time between,
-    /// and none of them waits its turn.
+    /// look too, and is refused at once, so that however soon one opening
+    /// follows another, reads have the time between.
     fn just_looked(&self, tenant: &TenantId, at_most: Duration) -> bool {
         let now = Instant::now();
         let given_up = self.given_up.lock().expect("given up lock");

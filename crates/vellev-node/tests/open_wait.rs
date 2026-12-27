@@ -840,9 +840,10 @@ async fn a_writer_waits_for_a_copy_dropped_as_idle() {
         .unwrap());
 }
 
-/// DW-1214. However many writers are queued, their looks in the rest come
-/// apart, so that reads have the time between them. A look is what marks the
-/// tenant; a writer refused without one holds no read off.
+/// DW-1214. However many callers ask for the writer again and again, the
+/// looks in the rest come apart, so that reads have the time between them.
+/// Those asking while an opening runs share it. A look is what marks the
+/// tenant; an opening refused without one holds no read off.
 #[tokio::test]
 async fn looks_in_the_rest_are_apart_however_many_writers_queue() {
     let shared = Shared::new();
@@ -883,8 +884,9 @@ async fn looks_in_the_rest_are_apart_however_many_writers_queue() {
     }
 }
 
-/// DW-1214. However many writers are queued in the rest, each has its answer
-/// soon: none waits its turn to look.
+/// DW-1214. However many callers ask for the writer in the rest, each has its
+/// answer soon: none waits for an opening of its own, as those asking while
+/// one runs are given its refusal.
 #[tokio::test]
 async fn every_queued_writer_is_answered_soon_in_the_rest() {
     let shared = Shared::new();
