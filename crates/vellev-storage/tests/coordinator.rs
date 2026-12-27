@@ -4298,6 +4298,39 @@ impl Drop for ScratchDatabase {
     }
 }
 
+/// A login under way when a test's database is dropped, as a task it left
+/// behind can have: Postgres drops no database while it waits for the answer
+/// to a login, for up to its `authentication_timeout`, a minute unless set.
+#[tokio::test]
+async fn postgres_a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
+    let Some(options) = database_options() else {
+        return;
+    };
+    let _granted = granted(SCRATCH).await;
+    let scratch = ScratchDatabase::create(options.clone()).await;
+    let mut login = TcpStream::connect((options.get_host(), options.get_port()))
+        .await
+        .unwrap();
+    let asked = format!("user\0{}\0\0", options.get_username());
+    login.write_i32(8 + asked.len() as i32).await.unwrap();
+    login.write_i32(3 << 16).await.unwrap();
+    login.write_all(asked.as_bytes()).await.unwrap();
+    // The kind of the answer, its length, and what it asks for: 0 is nothing.
+    assert_eq!(login.read_u8().await.unwrap(), b'R');
+    login.read_i32().await.unwrap();
+    assert_ne!(login.read_i32().await.unwrap(), 0, "no password asked for");
+    tokio::spawn(async move {
+        // Long enough for the drop to have begun, on a slow runner too.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(login);
+    });
+
+    let began = std::time::Instant::now();
+    drop(scratch);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(30), "{took:?}");
+}
+
 #[tokio::test]
 async fn postgres_raises_no_format_past_a_node_announcing_meanwhile() {
     let Some(options) = database_options() else {
