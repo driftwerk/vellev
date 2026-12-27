@@ -169,7 +169,35 @@ class Files(unittest.TestCase):
                 if r["case"] == "owner":
                     self.assertTrue(all((i % 6) % 8 == (r["query"] + 1) % 8 for i in r["ids"]))
             with open(tmp / "out" / "truth.json") as f:
-                self.assertEqual(json.load(f)["owner_case"], "query_article_owner")
+                said = json.load(f)
+            self.assertEqual(said["owner_case"], "query_article_owner")
+            self.assertEqual((said["dimensions"], said["queries"]), (768, q))
+            self.assertEqual((said["truth.jsonl"]["rows"], said["truth-12.jsonl"]["rows"]), (n, 12))
+
+
+class Dimensions(unittest.TestCase):
+    def test_a_fixture_with_no_manifest_has_the_published_dimensions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(truth.dimensions_of(tmp), 768)
+
+    def test_a_manifest_says_them_and_one_that_does_not_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            manifest.write_text('{"dimensions": 1024, "model": "m"}')
+            self.assertEqual(truth.dimensions_of(tmp), 1024)
+            for wrong in ('{"dimensions": 0}', '{"dimensions": "1024"}', "{}", "not json"):
+                manifest.write_text(wrong)
+                with self.assertRaises((ValueError, KeyError), msg=wrong):
+                    truth.dimensions_of(tmp)
+
+    def test_the_truth_is_computed_at_the_dimensions_the_manifest_says(self):
+        import synthetic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            synthetic.main(tmp, rows=40, queries=3, dimensions=1024)
+            self.assertEqual((tmp / "vectors" / "passages" / "00000.f32").stat().st_size, 40 * 4096)
+            self.assertEqual(len(read(tmp / "truth" / "truth.jsonl")), 3 * len(truth.CASES))
 
 
 class ReadRowsTest(unittest.TestCase):
@@ -203,6 +231,14 @@ class ReadRowsTest(unittest.TestCase):
             # One array of the whole and a shard: a list of parts joined into
             # a second copy would peak at twice.
             self.assertLess(peak, 1.3 * total)
+
+    def test_a_shard_with_a_partial_row_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.shards(tmp, (2,))
+            with open(Path(tmp) / "00000.f32", "ab") as f:
+                f.write(bytes(4))
+            with self.assertRaisesRegex(ValueError, "no whole number of rows"):
+                truth.read_rows(Path(tmp))
 
     def test_no_shards_is_an_error_not_an_empty_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:

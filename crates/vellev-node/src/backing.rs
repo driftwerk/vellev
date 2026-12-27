@@ -109,8 +109,8 @@ use vellev_core::{CollectionName, RequestId, TenantId};
 use vellev_storage::backups::{Backup, Backups, Choices, Held, Owner, Retention};
 use vellev_storage::blobs::{unanswered, Blobs, Created, Listed};
 use vellev_storage::coordinator::{
-    Adoption, BackupAges, Coordinator, CoordinatorError, Generation, Identity, LogPosition,
-    ManifestRef, PartitionKey, Restored, MAX_BACKUP_HOLD,
+    Adoption, BackupAges, Coordinator, CoordinatorError, Identity, Lease, LogPosition, ManifestRef,
+    PartitionKey, Restored, MAX_BACKUP_HOLD,
 };
 use vellev_storage::link::Timeline;
 use vellev_storage::restore_shipped::assemble;
@@ -699,8 +699,8 @@ impl Node {
                         .restored_from(&backups, &opened, &backup, asked, asking, &claim)
                         .await;
                     if restored.is_err() {
-                        let generation = opened.generation();
-                        node.0.adopting_no_more(tenant, asked, generation).await;
+                        let lease = opened.lease();
+                        node.0.adopting_no_more(tenant, asked, &lease).await;
                     }
                     // A restore is no backup: a tenant put back as a backup
                     // took it, its own or one it has taken up, is as due one
@@ -773,10 +773,8 @@ impl Node {
         // The tenant the backup is to make it is noted just before the
         // commit that makes it, under the lease the node holds then.
         if let Asked::ToAdopt { with_keys } = asked {
-            let generation = opened.generation();
-            let noting = self
-                .0
-                .adopting(backup, taken.position, with_keys, generation);
+            let lease = opened.lease();
+            let noting = self.0.adopting(backup, taken.position, with_keys, &lease);
             claim.during(noting).await?;
         }
         claim.still()?;
@@ -972,18 +970,17 @@ impl Inner {
     }
 
     /// Have the tenant `backup` is of become that tenant with the commit
-    /// that restores its partition from `position`, by the lease this node
-    /// holds on it now, at `generation`, and with no other: its lineage,
+    /// that restores its partition from `position`, by `lease`, which this
+    /// node holds on it now, and with no other: its lineage,
     /// its restore window and, `with_keys`, its keys.
     async fn adopting(
         &self,
         backup: &Backup,
         position: LogPosition,
         with_keys: bool,
-        generation: Generation,
+        lease: &Lease,
     ) -> Result<()> {
         let tenant = &backup.tenant;
-        let key = key(tenant);
         let at = position.next().ok_or_else(|| StorageError::Corrupt {
             key: backup.id.to_string(),
             reason: format!("backup {} is at the last position there is", backup.id),
@@ -994,9 +991,7 @@ impl Inner {
             keys: backup.keys.iter().filter(|_| with_keys).cloned().collect(),
             restore_window: backup.restore_window,
         };
-        let noted = self
-            .coordinator
-            .adopt_on_commit(&key, generation, &adoption);
+        let noted = self.coordinator.adopt_on_commit(lease, &adoption);
         if noted.await? {
             return Ok(());
         }
@@ -1004,16 +999,15 @@ impl Inner {
         Err(NodeError::Lost(tenant.clone()))
     }
 
-    /// Give up the adoption `asked` for, if one was, noted or not, by the
-    /// lease at `generation`: its restore failed. One noted since by
+    /// Give up the adoption `asked` for, if one was, noted or not, by
+    /// `lease`: its restore failed. One noted since by
     /// another lease, which took the tenant over meanwhile, is that
     /// lease's to make.
-    async fn adopting_no_more(&self, tenant: &TenantId, asked: Asked, generation: Generation) {
+    async fn adopting_no_more(&self, tenant: &TenantId, asked: Asked, lease: &Lease) {
         if asked == Asked::ItsOwn {
             return;
         }
-        let key = key(tenant);
-        let given_up = self.coordinator.adopt_no_more(&key, generation);
+        let given_up = self.coordinator.adopt_no_more(lease);
         if let Err(error) = given_up.await {
             tracing::warn!(%tenant, %error, "an adoption given up was left noted");
         }
@@ -1187,7 +1181,10 @@ impl Inner {
             tiers => Retention::Tiers(tiers.to_vec()),
         };
         let pruning = backups.prune(&owner, retention, &*claim);
-        let pruned = claim.during(async { Ok(pruning.await?) }).await;
+        let pruned = match self.database_sound().await {
+            Ok(()) => claim.during(async { Ok(pruning.await?) }).await,
+            Err(refused) => Err(refused),
+        };
         if pruned.is_err() {
             self.backup_stats.failed(BackupStage::Prune);
         }
@@ -1446,6 +1443,9 @@ impl Blobs for Within {
             }
         }
     }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.bounded(key, self.inner.size(key)).await
+    }
     /// The file's parts, each within its bound, put together: see above.
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         use futures::TryStreamExt;
@@ -1527,6 +1527,9 @@ impl Blobs for Deleting {
         parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
     ) -> vellev_storage::Result<()> {
         self.inner.put_parts(key, parts).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await
@@ -1614,6 +1617,9 @@ impl Blobs for Pruning {
         parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
     ) -> vellev_storage::Result<()> {
         self.inner.put_parts(key, parts).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await

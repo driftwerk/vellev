@@ -12,8 +12,8 @@ use eyre::{ensure, Result, WrapErr};
 use serde_json::{json, Value};
 use vellev_bench::docker::{self, Pinning};
 use vellev_bench::engine::{Engine, Vellev, Weaviate};
-use vellev_bench::fixture::{Case, Filter, Fixture, Query, Truth};
-use vellev_bench::report;
+use vellev_bench::fixture::{check_truth, Case, Filter, Fixture, Query, Truth, DIMENSIONS};
+use vellev_bench::report::{self, Size};
 use vellev_bench::run::{self, Measured, Phases, Plan};
 use vellev_bench::sample::{self, Sampler};
 use vellev_bench::tenants;
@@ -202,6 +202,7 @@ struct EngineRun {
     floor: run::Floor,
     hybrid: Vec<run::HybridPoint>,
     hybrid_reference: &'static str,
+    keyword: Vec<run::KeywordPoint>,
     memory: Value,
     opened: Vec<run::Opened>,
     image: Value,
@@ -221,7 +222,7 @@ async fn measured(
     warmup: &[Query],
 ) -> Result<(Phases, Vec<Measured>, run::Floor, Value)> {
     let dirs = sampler.dirs.as_slice();
-    engine.create().await?;
+    engine.create(fixture.dimensions()).await?;
     sampler.phase("load");
     // A run that cannot report its disk fails at once, not after hours: the
     // directories must be there and measurable within 45 s of the load
@@ -452,6 +453,8 @@ async fn vellev(
         sampler.phase("hybrid");
         let reference = run::vellev_reference(&engine, queries, truth).await?;
         let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only || plan.matched_only).await?;
+        sampler.phase("keyword");
+        let keyword = run::keyword(engine.as_ref(), queries, plan).await?;
         let mut settings = engine.settings().await?;
         // The segments once the writes settled, beside those after
         // measuring: the gate holds them to be the same.
@@ -539,6 +542,7 @@ async fn vellev(
             measured,
             floor,
             hybrid,
+            keyword,
             hybrid_reference: "the truth's exact top 100 as the vector leg, vellev's keyword search as the keyword leg, fused by vellev's own fusion (vellev_index::fusion::fuse) at alpha 0.75 with relative scores; fused in f32 from f64 cosines, so fused scores within about 1e-6 may swap at the 10th place",
             memory,
             opened,
@@ -584,6 +588,8 @@ async fn weaviate(
         sampler.phase("hybrid");
         let reference = run::weaviate_reference(engine.as_ref(), queries, plan.rows).await?;
         let hybrid = run::hybrid(engine.as_ref(), queries, &reference, plan.reps, plan.defaults_only || plan.matched_only).await?;
+        sampler.phase("keyword");
+        let keyword = run::keyword(engine.as_ref(), queries, plan).await?;
         let settings = engine.settings().await?;
         sampler.phase("open");
         engine.set(engine.points(10)[0]).await?;
@@ -607,6 +613,7 @@ async fn weaviate(
             measured,
             floor,
             hybrid,
+            keyword,
             hybrid_reference: "Weaviate's own hybrid (alpha 0.75, relativeScoreFusion) with ef set to the number of rows: near-exhaustive, not proven exact",
             memory,
             opened,
@@ -803,8 +810,9 @@ fn resources(runs: &[(&str, &EngineRun)], matches: &[report::Match]) -> String {
             .map(|b| b.refused)
             .sum();
         let hybrid: u64 = run.hybrid.iter().map(|h| h.refused).sum();
+        let keyword: u64 = run.keyword.iter().map(|k| k.refused).sum();
         out.push_str(&format!(
-            "- {name}: {points} of the single queries, {bursts} in bursts, {hybrid} hybrid, {} warm-up, {} of the empty collection\n",
+            "- {name}: {points} of the single queries, {bursts} in bursts, {hybrid} hybrid, {keyword} keyword, {} warm-up, {} of the empty collection\n",
             run.phases.warmup_refused, run.floor.refused
         ));
     }
@@ -894,30 +902,47 @@ async fn alone(
         }
         other => eyre::bail!("no engine {other:?}"),
     };
-    let results = json!({
-        "schema": 1,
-        "kind": format!("{engine} alone: no comparison, no gate"),
-        "rows": args.rows,
-        "environment": environment,
-        "vellev_diagnosis_env": args.vellev_env,
-        "engine": {
-            "image": run.image, "settings": run.settings, "phases": run.phases, "points": run.measured,
-            "query_floor": run.floor, "memory": run.memory, "opened": run.opened, "hybrid": run.hybrid,
-        },
-        "many_tenants": many,
-    });
+    let size = Size {
+        rows: args.rows,
+        dimensions: fixture.dimensions(),
+    };
+    let results = results_of(
+        size,
+        environment,
+        json!({
+            "kind": format!("{engine} alone: no comparison, no gate"),
+            "vellev_diagnosis_env": args.vellev_env,
+            "engine": {
+                "image": run.image, "settings": run.settings, "phases": run.phases, "points": run.measured,
+                "query_floor": run.floor, "memory": run.memory, "opened": run.opened, "hybrid": run.hybrid, "keyword": run.keyword,
+            },
+            "many_tenants": many,
+            "many_tenants_dimensions": DIMENSIONS,
+        }),
+    );
     std::fs::write(
         args.out.join("results.json"),
         serde_json::to_string_pretty(&results)?,
     )?;
-    std::fs::write(
-        args.out.join("summary.md"),
-        format!(
-            "# {engine} alone, {} rows\n\nNo comparison and no gate: see results.json.\n",
-            args.rows
-        ),
-    )?;
+    std::fs::write(args.out.join("summary.md"), report::alone(engine, size))?;
     Ok(())
+}
+
+/// A run's results.json: what every one says of its run, and `said`, its
+/// kind's own.
+fn results_of(size: Size, environment: Value, said: Value) -> Value {
+    let head = json!({
+        "schema": 1,
+        "rows": size.rows,
+        "dimensions": size.dimensions,
+        "environment": environment,
+    });
+    match (head, said) {
+        (Value::Object(head), Value::Object(said)) => {
+            Value::Object(head.into_iter().chain(said).collect())
+        }
+        (head, _) => head,
+    }
 }
 
 /// The pull-request gate (§8): vellev alone at its defaults on the slice
@@ -943,16 +968,21 @@ async fn gate_only(
         cases,
         report::hybrid_check(&run.hybrid).into_iter().collect(),
     );
-    let results = json!({
-        "schema": 1,
-        "kind": "pull-request gate",
-        "rows": args.rows,
-        "queries": queries.len(),
-        "environment": environment,
-        "vellev_diagnosis_env": args.vellev_env,
-        "vellev": { "image": run.image, "settings": run.settings, "phases": run.phases, "points": run.measured, "hybrid": run.hybrid },
-        "gate": gate,
-    });
+    let size = Size {
+        rows: args.rows,
+        dimensions: fixture.dimensions(),
+    };
+    let results = results_of(
+        size,
+        environment,
+        json!({
+            "kind": "pull-request gate",
+            "queries": queries.len(),
+            "vellev_diagnosis_env": args.vellev_env,
+            "vellev": { "image": run.image, "settings": run.settings, "phases": run.phases, "points": run.measured, "hybrid": run.hybrid },
+            "gate": gate,
+        }),
+    );
     std::fs::write(
         args.out.join("results.json"),
         serde_json::to_string_pretty(&results)?,
@@ -961,7 +991,7 @@ async fn gate_only(
         "The pull-request gate: vellev at its defaults, limit 10. Segments once measured: {} clustered ({} rows), {} without a clustered index ({} rows).",
         segments["clustered"], segments["clustered_rows"], segments["plain"], segments["plain_rows"]
     );
-    let summary = report::summary(&[], &[], &[], &gate, args.rows, &header);
+    let summary = report::summary(&[], &[], &[], &[], &gate, size, &header);
     std::fs::write(args.out.join("summary.md"), &summary)?;
     println!("{summary}");
     Vellev::same_segments(&settled, &segments)?;
@@ -980,7 +1010,7 @@ async fn gate_only(
 async fn main() -> Result<()> {
     let args = Args::parse();
     std::fs::create_dir_all(&args.out)?;
-    let fixture = Fixture::at(&args.fixture);
+    let fixture = Fixture::at(&args.fixture)?;
     let truth = Truth::read(&args.truth).wrap_err("the truth")?;
     let cases = args
         .cases
@@ -988,6 +1018,8 @@ async fn main() -> Result<()> {
         .map(|name| Case::from_name(name))
         .collect::<Result<Vec<_>>>()?;
     let mut queries = fixture.queries("queries")?;
+    // Against every question of the fixture, before any are left out.
+    check_truth(&args.truth, fixture.dimensions(), args.rows, queries.len())?;
     if let Some(n) = args.queries {
         queries.truncate(n);
     }
@@ -1107,33 +1139,40 @@ async fn main() -> Result<()> {
             "phases": run.phases,
             "notes": run.extra,
             "query_floor": run.floor,
+            "keyword": run.keyword,
             "memory": run.memory,
             "opened": run.opened,
             "hybrid": { "reference": run.hybrid_reference, "points": run.hybrid, "matched_0_99": report::hybrid_matched(&run.hybrid) },
             "points": run.measured,
         })
     };
-    let results = json!({
-        "schema": 1,
-        "rows": args.rows,
-        "queries": queries.len(),
-        "order": if first_vellev { "vellev,weaviate" } else { "weaviate,vellev" },
-        "pinning": { "engine_cpuset": args.cpuset, "engine_cpus": args.cpus, "engine_memory_mb": args.memory_mb },
-        "reps": args.reps,
-        "targets": report::TARGETS.map(|t| t as f64 / 100.0),
-        "environment": environment,
-        "vellev_diagnosis_env": args.vellev_env,
-        "engines": { "vellev": engine_json(&vellev_run), "weaviate": engine_json(&weaviate_run) },
-        "matched": matches,
-        "many_tenants": {
-            "vellev": vellev_many,
-            "weaviate": weaviate_many,
-            "tenants": "200 of 593 rows and one of 50,000, cut independently from the SQuAD recall fixture's 118,609 rows; each query asks a tenant drawn with a fixed seed",
-            "settings": "vellev lets a tenant go after 10 minutes idle (VELLEV_TENANT_IDLE_SECS=600); Weaviate runs with ASYNC_INDEXING=true, which its dynamic index needs",
-            "idle_tenant_open": "not published: Weaviate has no equivalent of letting a tenant go once idle (its tenants go cold only when told), so the same event cannot be measured on both sides (§3e)",
-        },
-        "gate": gate,
-    });
+    let size = Size {
+        rows: args.rows,
+        dimensions: fixture.dimensions(),
+    };
+    let results = results_of(
+        size,
+        environment,
+        json!({
+            "queries": queries.len(),
+            "order": if first_vellev { "vellev,weaviate" } else { "weaviate,vellev" },
+            "pinning": { "engine_cpuset": args.cpuset, "engine_cpus": args.cpus, "engine_memory_mb": args.memory_mb },
+            "reps": args.reps,
+            "targets": report::TARGETS.map(|t| t as f64 / 100.0),
+            "vellev_diagnosis_env": args.vellev_env,
+            "engines": { "vellev": engine_json(&vellev_run), "weaviate": engine_json(&weaviate_run) },
+            "matched": matches,
+            "many_tenants": {
+                "vellev": vellev_many,
+                "weaviate": weaviate_many,
+                "tenants": "200 of 593 rows and one of 50,000, cut independently from the SQuAD recall fixture's 118,609 rows; each query asks a tenant drawn with a fixed seed",
+                "settings": "vellev lets a tenant go after 10 minutes idle (VELLEV_TENANT_IDLE_SECS=600); Weaviate runs with ASYNC_INDEXING=true, which its dynamic index needs",
+                "idle_tenant_open": "not published: Weaviate has no equivalent of letting a tenant go once idle (its tenants go cold only when told), so the same event cannot be measured on both sides (§3e)",
+            },
+            "many_tenants_dimensions": DIMENSIONS,
+            "gate": gate,
+        }),
+    );
     std::fs::write(
         args.out.join("results.json"),
         serde_json::to_string_pretty(&results)?,
@@ -1154,9 +1193,13 @@ async fn main() -> Result<()> {
         ("vellev", report::hybrid_matched(&vellev_run.hybrid)),
         ("weaviate", report::hybrid_matched(&weaviate_run.hybrid)),
     ];
-    let mut summary = report::summary(&matches, &hybrids, &floors, &gate, args.rows, &header);
+    let keywords = [
+        ("vellev", vellev_run.keyword.as_slice()),
+        ("weaviate", weaviate_run.keyword.as_slice()),
+    ];
+    let mut summary = report::summary(&matches, &hybrids, &keywords, &floors, &gate, size, &header);
     if !vellev_many.is_empty() || !weaviate_many.is_empty() {
-        summary.push_str("\n## Many tenants\n\n200 tenants of 593 rows and one of 50,000, each query asking a tenant drawn with a fixed seed, limit 10. The cost of opening an idle tenant is not published: Weaviate has no equivalent of letting a tenant go once idle.\n\n| Engine | Headline | p50 ms | p99 ms | anon MiB | load s |\n|---|---|---|---|---|---|\n");
+        summary.push_str(&format!("\n## Many tenants\n\n200 tenants of 593 rows and one of 50,000, at {DIMENSIONS} dimensions, each query asking a tenant drawn with a fixed seed, limit 10. The cost of opening an idle tenant is not published: Weaviate has no equivalent of letting a tenant go once idle.\n\n| Engine | Headline | p50 ms | p99 ms | anon MiB | load s |\n|---|---|---|---|---|---|\n"));
         for m in vellev_many.iter().chain(&weaviate_many) {
             summary.push_str(&format!(
                 "| {} | {} | {:.2} | {:.2} | {:.0} | {:.0} |\n",
@@ -1205,6 +1248,25 @@ mod tests {
         ];
         argv.extend_from_slice(extra);
         Args::try_parse_from(argv)
+    }
+
+    #[test]
+    fn results_say_the_size_searched_apart_from_what_the_run_ran_on() {
+        let size = Size {
+            rows: 5000,
+            dimensions: 1024,
+        };
+        let results = results_of(size, json!({"kernel": "k"}), json!({"kind": "a kind"}));
+        assert_eq!(
+            results,
+            json!({
+                "schema": 1,
+                "rows": 5000,
+                "dimensions": 1024,
+                "environment": {"kernel": "k"},
+                "kind": "a kind",
+            })
+        );
     }
 
     #[test]

@@ -6,9 +6,14 @@
 //! and the writing back cost many times the body, so it is done for one change
 //! at a time, the changes not yet looked at left as the bytes they were sent
 //! in. What is refused, and in which words and order, is as it was for the
-//! body read whole. A body with a key `serde_json` takes for its own is read
-//! whole, as before, from where that key is met: a tree swaps such an object
-//! for what its string holds, which reading a change at a time does not.
+//! body read whole.
+//!
+//! A change's `properties` are kept just as they are sent, so nothing in them
+//! can go unread: they are read once, apart from the rest of their change,
+//! which is what is written back and compared. A body with a key `serde_json`
+//! takes for its own is read whole, as before, from where that key is met: a
+//! tree swaps such an object for what its string holds, which reading a change
+//! at a time does not.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -205,8 +210,8 @@ fn listed(sent: &RawValue) -> Result<(Vec<Change>, Option<String>), ApiError> {
     let mut changes = Vec::new();
     let mut unknown = None;
     for (at, sent) in sent.into_iter().enumerate() {
-        let sent: Document = serde_json::from_str(sent.get()).map_err(invalid)?;
-        let change = Change::deserialize(&sent).map_err(invalid)?;
+        let (sent, properties) = apart(sent)?;
+        let mut change = Change::deserialize(&sent).map_err(invalid)?;
         if unknown.is_none() {
             let understood = serde_json::to_value(&change).map_err(invalid)?;
             unknown = not_understood(&sent, &understood).map(|steps| {
@@ -215,7 +220,45 @@ fn listed(sent: &RawValue) -> Result<(Vec<Change>, Option<String>), ApiError> {
                 path(&from_the_top)
             });
         }
+        if let Some(properties) = properties {
+            put_back(&mut change, properties)?;
+        }
         changes.push(change);
     }
     Ok((changes, unknown))
+}
+
+/// The change `sent` as a tree with its `properties`, if they are an object,
+/// left empty in it, and those properties' own bytes. An object reads as
+/// properties whatever it holds, so leaving it out changes no refusal.
+fn apart(sent: &RawValue) -> Result<(Document, Option<&RawValue>), ApiError> {
+    if !sent.get().starts_with('{') {
+        return Ok((serde_json::from_str(sent.get()).map_err(invalid)?, None));
+    }
+    // The last of a name kept, as a tree has it.
+    let fields: BTreeMap<String, &RawValue> = serde_json::from_str(sent.get()).map_err(invalid)?;
+    let mut tree = serde_json::Map::new();
+    let mut properties = None;
+    for (name, value) in fields {
+        let value = if name == "properties" && value.get().starts_with('{') {
+            properties = Some(value);
+            json!({})
+        } else {
+            serde_json::from_str(value.get()).map_err(invalid)?
+        };
+        tree.insert(name, value);
+    }
+    Ok((Document::Object(tree), properties))
+}
+
+/// Give `change` the properties [`apart`] left out of it.
+fn put_back(change: &mut Change, sent: &RawValue) -> Result<(), ApiError> {
+    // A change of any other kind was refused for having them.
+    if let Change::Upsert { properties, .. }
+    | Change::Insert { properties, .. }
+    | Change::Patch { properties, .. } = change
+    {
+        *properties = serde_json::from_str(sent.get()).map_err(invalid)?;
+    }
+    Ok(())
 }

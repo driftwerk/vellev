@@ -309,6 +309,7 @@ impl Inner {
         if !backups.any_kept(&kept).await? {
             return Ok(());
         }
+        self.database_sound().await?;
         let dead = Dead {
             coordinator: self.coordinator.as_ref(),
             removed,
@@ -472,6 +473,7 @@ impl Inner {
     /// Returns how many files were found.
     async fn deleted(&self, removed: &Removed, claim: &Claim) -> Result<usize> {
         let tenant = &removed.tenant;
+        self.database_sound().await?;
         held(claim, tenant).await?;
         let files = self.files(tenant).await?;
         let store = claim.deleting_through(Arc::new(self.store()));

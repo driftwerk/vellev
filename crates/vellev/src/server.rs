@@ -18,6 +18,7 @@ use futures::FutureExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::openapi::OpenApi;
 use utoipa::{Modify, OpenApi as _};
@@ -26,14 +27,15 @@ use utoipa_axum::routes;
 use uuid::Uuid;
 use vellev_api::{Bounded, Code, Missing};
 use vellev_core::{Collection, EmbeddingProvider, NodeId, TenantId};
-use vellev_node::{Node, NodeError};
+use vellev_node::{End, Marked, Node, NodeError, MARKED_EVERY};
 use vellev_storage::coordinator::MAX_RESTORE_WINDOW;
 use vellev_storage::{DEFAULT_CANDIDATES, DEFAULT_OVERSAMPLE, DELETED_AT_MOST};
 
-use crate::admission::Admission;
+use crate::admission::{Admission, Asked};
 use crate::allocator::Allocator;
 use crate::api;
 use crate::audit::{self, Actor, ActorSlot, AdminLabel};
+use crate::handovers::{self, HandOvers, STOPPING};
 use crate::identity::{Caller, IdentityKeys};
 use crate::memory::MemoryFiles;
 use crate::metrics::{self, Metrics, Sources, Stage};
@@ -112,6 +114,10 @@ impl Reading {
 #[derive(Clone)]
 pub struct App {
     node: Arc<OnceLock<Arc<Node>>>,
+    /// The node made and not yet served from: see [`Self::waiting`].
+    waiting: Arc<OnceLock<Arc<Node>>>,
+    /// Told once the node is served from.
+    serving: Arc<watch::Sender<bool>>,
     /// Set once the node has been told to stop: it reports not ready, and
     /// asks callers to close each connection after its answer, for as long
     /// as it serves before it closes its port.
@@ -184,6 +190,8 @@ impl App {
         let reading = Turns::new(limits.reads);
         let memory = Sources::default();
         Self {
+            waiting: memory.waiting.clone(),
+            serving: Arc::default(),
             metrics: Arc::new(Metrics::new(node.clone(), reading.clone(), memory.clone())),
             memory,
             node,
@@ -269,6 +277,19 @@ impl App {
         self.measuring(memory)
     }
 
+    /// Wait for a node that stops to let a tenant go until `within` a
+    /// request's coming, and with no more than `room` bytes of requests
+    /// at once, in place of as long and as many as a node does. Finding who
+    /// has the tenant then may take as long after that as it always may.
+    #[doc(hidden)]
+    pub fn waiting_out_stops(self, within: Duration, room: usize) -> Self {
+        let memory = Sources {
+            handovers: Arc::new(HandOvers::new(within, room)),
+            ..self.memory.clone()
+        };
+        self.measuring(memory)
+    }
+
     /// Report what the cache's size limit has done, as `stats` says: none
     /// where it says none. The node passes [`crate::metrics::node_cache_stats`],
     /// which says zeros until its cache is made.
@@ -336,19 +357,42 @@ impl App {
             node.shipping_up();
             node.log_plan_up();
             node.purging();
+            node.marking();
         }
+    }
+
+    /// Note the node that is to be served from once its database is found
+    /// sound, so that what it measures and why it waits can be said.
+    pub fn waiting(&self, node: Arc<Node>) {
+        let _ = self.waiting.set(node);
     }
 
     /// Serve from `node` from now on, leaving what a node does of its own
     /// accord to whoever asks it to. Returns whether it is the node served
     /// from: only the first given is kept.
     pub fn serve_from(&self, node: Arc<Node>) -> bool {
-        self.node.set(node).is_ok()
+        let _ = self.waiting.set(node.clone());
+        let first = self.node.set(node).is_ok();
+        if first {
+            self.serving.send_replace(true);
+        }
+        first
+    }
+
+    /// Resolves once the node served from says the process must end.
+    async fn must_end(&self) -> (Arc<Node>, End) {
+        let mut serving = self.serving.subscribe();
+        let _ = serving.wait_for(|serving| *serving).await;
+        match self.started() {
+            Some(node) => (node.clone(), node.ended().await),
+            None => std::future::pending().await,
+        }
     }
 
     /// Report not ready from now on: the node is about to stop.
     pub fn stopping(&self) {
         self.stopping.store(true, Ordering::Relaxed);
+        self.memory.handovers.stop();
     }
 
     /// What the node measures of the requests it answers.
@@ -362,8 +406,16 @@ impl App {
     }
 
     pub(crate) fn node(&self) -> Result<&Arc<Node>, ApiError> {
-        self.started()
-            .ok_or_else(|| ApiError::unavailable("the node is still starting"))
+        self.started().ok_or_else(|| {
+            let behind = self
+                .waiting
+                .get()
+                .is_some_and(|node| node.database_behind());
+            match behind {
+                true => ApiError::from(NodeError::DatabaseBehind),
+                false => ApiError::unavailable("the node is still starting"),
+            }
+        })
     }
 
     /// The most a caller may ask of the node, as it is published and as
@@ -469,7 +521,7 @@ async fn live() -> Json<Health> {
 
 async fn ready(Shared(app): Shared<App>) -> Result<Json<Health>, ApiError> {
     if app.stopping.load(Ordering::Relaxed) {
-        return Err(ApiError::unavailable("the node is stopping"));
+        return Err(ApiError::unavailable(STOPPING));
     }
     app.node()?.ready().await?;
     Ok(Json(OK))
@@ -505,9 +557,19 @@ async fn admitting(Shared(app): Shared<App>, request: Request, next: Next) -> Re
         slot.iter()
             .for_each(|slot| slot.set_if_empty(Actor::Undetermined))
     };
-    let Some(_admitted) = app.admission.admit() else {
+    let asked = Asked {
+        method: request.method().clone(),
+        route: request.extensions().get::<MatchedPath>().cloned(),
+        uri: request.uri().clone(),
+        sent_on: request.headers().contains_key(FORWARDED),
+        at: Instant::now(),
+    };
+    let sent_on = asked.sent_on;
+    let admitted = app.admission.admit();
+    let Some(_admitted) = admitted.map(|admitted| admitted.asking(asked)) else {
+        app.admission.refuse(sent_on);
         unplaced();
-        return ApiError::unavailable("the node is stopping")
+        return ApiError::unavailable(STOPPING)
             .after(HANDING_OVER_RETRY)
             .into_response();
     };
@@ -903,12 +965,15 @@ async fn served(
 
 /// Send a request for a tenant that another node holds on to that node,
 /// and answer with its answer. A request that has been sent on once goes
-/// no further: the node it reached answers for itself.
+/// no further: the node it reached answers for itself. One that node
+/// refuses because it stops waits for the tenant to be let go (see
+/// [`crate::handovers`]), but for a restore.
 async fn forwarded(
     Shared(app): Shared<App>,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    let came = tokio::time::Instant::now();
     let matched = request.extensions().get::<MatchedPath>();
     let embedded = matched.is_some_and(|route| EMBEDDED.contains(&route.as_str()));
     if embedded && !request.headers().contains_key(FORWARDED) {
@@ -940,6 +1005,8 @@ async fn forwarded(
     } else {
         match node.tenant(&tenant).await {
             Err(NodeError::Elsewhere { holder, .. }) => holder,
+            // Waited for long enough: not waited for again by the handler.
+            Err(error @ NodeError::Opening { .. }) => return Err(error.into()),
             _ => return Ok(next.run(request).await),
         }
     };
@@ -958,9 +1025,37 @@ async fn forwarded(
     };
     let (parts, body) = request.into_parts();
     let body = buffered(&app, body).await?;
-    Ok(send_on(&app, &tenant, &holder, parts, body, timeout)
-        .await?
-        .into_response())
+    let (mut holder, mut within) = (holder, timeout);
+    loop {
+        // Sent again only when the holder answered, in full, that it had
+        // refused it: every other end may follow a write that was made, and
+        // is an error here.
+        let (asked, sent) = (parts.clone(), body.clone());
+        let answer = send_on(&app, &tenant, &holder, asked, sent, within).await?;
+        if timeout != FORWARD_TIMEOUT || !answer.refused_by_stopping() {
+            return Ok(answer.into_response());
+        }
+        let (stops, bytes) = (&app.memory.handovers, body.len());
+        let Some(let_go) = stops.let_go(node, &tenant, &holder, bytes, came).await else {
+            return Ok(answer.into_response());
+        };
+        let by = stops.found_by(came);
+        let found =
+            tokio::time::timeout_at(by, handovers::holder_now(node, &tenant, let_go.next)).await;
+        drop(let_go.room);
+        holder = match found {
+            Ok(Ok(Some(holder))) => holder,
+            Ok(Ok(None)) => {
+                let request = Request::from_parts(parts, Body::from(body));
+                return Ok(next.run(request).await);
+            }
+            Ok(Err(error)) => return Err(error.after(HANDING_OVER_RETRY)),
+            // Too late to be sent on with time to be done.
+            Err(_) => return Ok(answer.into_response()),
+        };
+        let left = FORWARD_TIMEOUT.saturating_sub(came.elapsed());
+        within = left.max(handovers::SENT_ON_WITH);
+    }
 }
 
 /// A query answered here, or by the node that holds its tenant if this one
@@ -1024,6 +1119,11 @@ struct SentOn {
 }
 
 impl SentOn {
+    /// Whether the node refused it because it stops.
+    fn refused_by_stopping(&self) -> bool {
+        handovers::refused_by_stopping(self.status, &self.headers, &self.body)
+    }
+
     /// Whether it answered the query, and not by words alone.
     fn in_full(&self) -> bool {
         #[derive(serde::Deserialize)]
@@ -1210,6 +1310,20 @@ impl Stopping {
     }
 }
 
+/// Serve `app` from `node` once a round finds its database sound, asking
+/// again every [`MARKED_EVERY`] until one does (DW-997).
+pub async fn start_once_sound(app: &App, node: Arc<Node>) {
+    app.waiting(node.clone());
+    loop {
+        match node.mark_round().await {
+            Marked::Sound => break,
+            found => tracing::warn!(?found, "not ready yet: the coordinator's database"),
+        }
+        tokio::time::sleep(MARKED_EVERY).await;
+    }
+    app.start(node);
+}
+
 /// Serve until `stop` resolves with how to stop, then hand over:
 /// 1. report not ready, and serve on for [`Stopping::delay`];
 /// 2. refuse every new request to the API, have `settled` end and the
@@ -1220,6 +1334,15 @@ impl Stopping {
 ///    while this still answers;
 /// 4. close the port, and wait for the connections to end for at most
 ///    [`Stopping::drain`], past which they are left.
+///
+/// A round of the database's mark is begun as the node is told to stop, and
+/// another run once it has given up its tenants.
+///
+/// How long each step took is logged as it ends.
+///
+/// A node that must end (see [`Node::ended`]) is left where it is, with no
+/// drain and no handover, but for releasing its leases if its database was
+/// renewed: whoever serves it then exits.
 ///
 /// Once `hurry` resolves, what is open is cut and waited for, for at most
 /// [`Stopping::drain`], and every other wait is skipped; giving up the
@@ -1244,16 +1367,58 @@ pub async fn serve(
             let stopping = stop.await;
             tracing::info!(delay = ?stopping.delay, "stopping: not ready, still serving");
             app.stopping();
+            let began = Instant::now();
+            // On a task of its own, so that a round under way is not given
+            // up with a put unanswered.
+            let round = app
+                .started()
+                .cloned()
+                .map(|node| Aborting(tokio::spawn(async move { node.mark_round().await })));
             unless(hurried.clone(), tokio::time::sleep(stopping.delay)).await;
+            let delayed = began.elapsed();
+            if let Some(round) = round {
+                unless(hurried.clone(), round).await;
+            }
+            let mark_round = began.elapsed().saturating_sub(delayed);
+            if app.started().is_some_and(|node| node.ending().is_some()) {
+                // Taken up by what waits on the node to end.
+                std::future::pending::<()>().await;
+            }
             app.admission.drain();
+            let refusing = Instant::now();
+            tracing::info!(
+                ?delayed,
+                // Waited for past the delay.
+                ?mark_round,
+                open = app.admission.open(),
+                "stopping: refusing new requests"
+            );
             settled.await;
+            let settling = refusing.elapsed();
             if let Some(node) = app.started() {
                 node.stop_warming().await;
             }
+            let warming = refusing.elapsed().saturating_sub(settling);
             let emptied = app.admission.emptied(stopping.drain);
             if unless(hurried, emptied).await.is_none() {
                 app.admission.cut_within(stopping.drain).await;
             }
+            let last = app.admission.take_last();
+            let asked = last.as_ref().map(|last| &last.asked);
+            let tenant = asked.and_then(|asked| tenant_of(asked.uri.path()));
+            tracing::info!(
+                took = ?refusing.elapsed(),
+                // Of that: the start given up, then warming stopped.
+                ?settling,
+                ?warming,
+                left = app.admission.open(),
+                last_method = asked.map(|asked| asked.method.as_str()),
+                last_route = asked.and_then(|asked| asked.route.as_ref()).map(MatchedPath::as_str),
+                last_tenant = tenant.as_ref().map(TenantId::as_str),
+                last_sent_on = asked.map(|asked| asked.sent_on),
+                last_open_for = last.as_ref().map(|last| tracing::field::debug(last.open_for)),
+                "stopping: waited for the requests admitted to end"
+            );
             stopping.drain
         }
     };
@@ -1266,22 +1431,61 @@ pub async fn serve(
     ));
     tokio::pin!(drained);
     let ended = tokio::select! {
+        biased;
+        (node, end) = app.must_end() => {
+            tracing::error!(?end, "the process must end: no drain, no handover");
+            node.release_to_end(end).await;
+            return Ok(());
+        }
         served = &mut server => Err(served),
         drain = &mut drained => Ok(drain),
     };
     settled.await;
     if let Some(node) = app.started() {
         node.shutdown().await;
+        // Each try counts. Tries still sent on after this say that a lease
+        // was left behind.
+        let [direct, sent_on] = app.admission.refused();
+        tracing::info!(
+            direct,
+            sent_on,
+            "stopping: tries refused until the tenants went"
+        );
+        let marking = Instant::now();
+        // What was committed since the last round, so that a restore to any
+        // earlier point is noticed. A failure only warns.
+        let (found, steps) = node.mark_round_timed().await;
+        if let Marked::Unread(why) = found {
+            tracing::warn!(why, "the database was not marked as the node stopped");
+        }
+        tracing::info!(
+            took = ?marking.elapsed(),
+            turn = %steps.turn,
+            list = %steps.list,
+            raise = %steps.raise,
+            behind = %steps.behind,
+            put = %steps.put,
+            deletes = %steps.deletes,
+            "stopping: the last round of the mark has ended"
+        );
     }
     match ended {
         Err(served) => served_by(served),
         Ok(drain) => {
             let _ = close.send(());
+            let began = Instant::now();
             let closing = tokio::time::timeout(drain, &mut server);
-            unless(hurried, closing)
-                .await
-                .and_then(Result::ok)
-                .map_or(Ok(()), served_by)
+            let served = unless(hurried, closing).await.and_then(Result::ok);
+            let [refused_direct, refused_sent_on] = app.admission.refused();
+            tracing::info!(
+                took = ?began.elapsed(),
+                in_time = served.is_some(),
+                // Since refusals began, those already logged included.
+                refused_direct,
+                refused_sent_on,
+                "stopping: waited for the connections to close"
+            );
+            served.map_or(Ok(()), served_by)
         }
     }
 }

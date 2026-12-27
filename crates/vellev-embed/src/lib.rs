@@ -16,7 +16,7 @@ pub use bedrock::{Bedrock, UNREACHED_FOR};
 pub use embedder::{Embedder, DOCUMENTS_WITHIN, FAULT_STANDS, LONGEST_QUERY_WITHIN, QUERY_WITHIN};
 pub use http::Http;
 #[cfg(feature = "local")]
-pub use local::Local;
+pub use local::{Local, LONGEST_TEXT};
 pub use registry::{
     Embedders, Settings, DEFAULT_LOCAL_MODEL, LOCAL_MODELS, LOCAL_MODEL_IDLE, SHORTEST_KEY,
 };
