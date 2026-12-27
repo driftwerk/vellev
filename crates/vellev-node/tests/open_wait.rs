@@ -344,6 +344,63 @@ async fn an_opening_that_fails_is_tried_once_for_all_who_asked() {
     assert_eq!(node.leases().acquired, 2);
 }
 
+/// DW-1058. An opening that failed for all who shared it was tried once,
+/// and the writer the next to ask opens is one the node lists.
+#[tokio::test]
+async fn the_writer_opened_after_a_shared_failure_is_listed() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    shared.store.held.send_replace(Some("acme"));
+    let callers: Vec<_> = (0..4).map(|_| failing(&node, "acme")).collect();
+    a_while().await;
+    shared.store.failing.store(true, Ordering::SeqCst);
+    shared.store.held.send_replace(None);
+    for caller in callers {
+        within("a caller", caller).await.unwrap();
+    }
+    assert_eq!(node.leases().acquired, 1, "a second try was made");
+
+    shared.store.failing.store(false, Ordering::SeqCst);
+    let writer = node.tenant(&tenant("acme")).await.unwrap();
+    assert!(node.writes_for(&tenant("acme")), "the writer is not listed");
+    let again = node.tenant(&tenant("acme")).await.unwrap();
+    assert!(Arc::ptr_eq(&writer, &again), "a second writer was opened");
+    assert_eq!(node.leases().acquired, 2);
+}
+
+/// DW-1058. A tenant dropped and made again while it opens, before its lease
+/// is taken: the writer opened is one the node would not list, so it is
+/// given up, its lease released, and all who asked are told to ask again.
+#[tokio::test]
+async fn an_open_under_way_as_its_tenant_is_dropped_and_made_again_gives_its_writer_up() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    let acme = tenant("acme");
+    node.hold_openings(OpeningHeld::Waiting);
+    let callers = [failing(&node, "acme"), failing(&node, "acme")];
+    a_while().await;
+    assert!(node.drop_tenant(&acme).await.unwrap());
+    let kept = Duration::from_secs(60);
+    let purge = shared.coordinator.claim_purge(&acme, Duration::ZERO, kept);
+    let purge = purge.await.unwrap().expect("the tenant is to be purged");
+    let purged = shared.coordinator.purged(&acme, purge.id, kept);
+    purged.await.unwrap();
+    node.create_tenant(&acme).await.unwrap();
+    node.hold_openings(OpeningHeld::Not);
+
+    for caller in callers {
+        let told = within("a caller", caller).await.unwrap();
+        assert!(matches!(told, NodeError::Lost(_)), "{told:?}");
+    }
+    assert!(!node.writes_for(&acme), "listed");
+    let leases = node.leases();
+    assert_eq!((leases.acquired, leases.released, leases.lost), (1, 1, 0));
+    node.tenant(&acme).await.unwrap();
+    assert!(node.writes_for(&acme), "the writer is not listed");
+}
+
 /// Callers still waiting are told how the one attempt failed.
 #[tokio::test]
 async fn callers_waiting_for_an_opening_are_told_how_it_failed() {
