@@ -56,7 +56,6 @@ pub static OPTIONS: vellev::allocator::Options =
 
 const KEY: &str = "step3-bench-key";
 const COLLECTION: &str = "passages";
-const DIMENSIONS: usize = 768;
 /// The uid the image runs as.
 const IMAGE_UID: u32 = 10001;
 /// CAP_SYS_NICE's bit in a capability set.
@@ -451,7 +450,7 @@ fn object_id(at: usize, n: u64) -> ObjectId {
     ObjectId(uuid::Uuid::from_u128(((at as u128) << 64) | u128::from(n)))
 }
 
-fn schema() -> Collection {
+fn schema(dimensions: usize) -> Collection {
     Collection {
         name: CollectionName::new(COLLECTION).unwrap(),
         properties: vec![
@@ -462,7 +461,7 @@ fn schema() -> Collection {
         embedding: Embedding {
             provider: EmbeddingProvider::None,
             model: "bge-base-en-v1.5".into(),
-            dimensions: DIMENSIONS as u32,
+            dimensions: dimensions as u32,
             query_prefix: None,
             document_prefix: None,
             properties: vec![],
@@ -484,18 +483,20 @@ struct Passages {
 
 impl Passages {
     fn of(fixture: &Path) -> Passages {
+        let opened = Fixture::at(fixture).expect("the fixture");
         let rows = std::fs::read_dir(fixture.join("vectors/passages"))
             .expect("the fixture's passage vectors")
             .filter(|entry| {
                 let path = entry.as_ref().unwrap().path();
                 path.extension().is_some_and(|ext| ext == "f32")
             })
-            .map(|entry| entry.unwrap().metadata().unwrap().len() / (DIMENSIONS as u64 * 4))
+            .map(|entry| {
+                entry.unwrap().metadata().unwrap().len() / (opened.dimensions() as u64 * 4)
+            })
             .sum();
-        let fixture = Fixture::at(fixture).expect("the fixture");
-        let current = fixture.passages(rows, 1).expect("the fixture's passages");
+        let current = opened.passages(rows, 1).expect("the fixture's passages");
         Passages {
-            fixture,
+            fixture: opened,
             rows,
             current,
         }
@@ -650,7 +651,9 @@ async fn preload(
         preloading.create_tenant(&id).await.unwrap();
         let tenant = preloading.tenant(&id).await.unwrap();
         tenant
-            .write(vec![Mutation::CreateCollection(Box::new(schema()))])
+            .write(vec![Mutation::CreateCollection(Box::new(schema(
+                passages.fixture.dimensions(),
+            )))])
             .await
             .unwrap();
         let scaled = |rows: u64| scaled(rows, bench.scale);
