@@ -60,7 +60,7 @@ use limits::Limits;
 pub use claim_clock::{BootClock, ClaimClock};
 pub use hard_line::{AnonBytes, HardLine};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
-pub use mark::{End, Marked, MARKED_EVERY};
+pub use mark::{End, Marked, Step, Steps, MARKED_EVERY};
 pub use purging::{LOOKED_FOR_EVERY as PURGES_LOOKED_FOR_EVERY, LOOKED_OVER_EVERY, REMEMBERED};
 pub use reading::{Freshness, Reader, Sighting};
 
@@ -863,6 +863,12 @@ pub enum NodeError {
     Outdated { cluster: u16, reads: u16 },
     #[error(transparent)]
     Storage(#[from] StorageError),
+    /// An opening that others waited for failed to load, its storage failure
+    /// shared between them all. Not [`StorageError::Shared`], which says that
+    /// a commit failed as a whole: an opening begins no caller's write, so it
+    /// is answered as the failure itself is.
+    #[error("{0}")]
+    OpenFailed(Arc<StorageError>),
     #[error(transparent)]
     Embed(#[from] EmbedError),
     /// A collection was to be made with a model no build of this release
@@ -1951,7 +1957,8 @@ impl Tenant {
     /// However it is asked for, one that fails puts the next the node
     /// tries off, as [`Settings::flush_backoff`] says, and is counted in
     /// [`Node::flushing`]; one that goes through ends that. Refused with
-    /// [`StorageError::Closed`] once the hold on the tenant is lost.
+    /// [`StorageError::Closed`] once the hold on the tenant is lost: one
+    /// already waiting or building then commits nothing.
     pub async fn flush(&self) -> Result<LogPosition> {
         self.work.flush().await
     }
@@ -2224,8 +2231,14 @@ impl TenantWork {
     async fn flush(&self) -> Result<LogPosition> {
         self.not_lost()?;
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
-        let flushed = self.writer.flush().await;
-        self.flush_tried(flushed.is_ok());
+        let flushed = self.writer.flush_giving_way(&|| self.hold.is_lost()).await;
+        // One that gave way to the hold lost is no flush that failed. A writer
+        // another commit closed answers the same, so that with the hold lost
+        // too by now, that failure is not counted either.
+        let gave_way = matches!(flushed, Err(StorageError::Closed)) && self.hold.is_lost();
+        if !gave_way {
+            self.flush_tried(flushed.is_ok());
+        }
         // Not counted for a round to follow: none is asked for, and whether
         // it left a merge due is read from the segments.
         under_way.ended(false);
@@ -2395,7 +2408,10 @@ impl TenantWork {
         let mut deleted = 0;
         loop {
             self.not_lost()?;
-            let cleaned = self.writer.clean(grace).await;
+            let cleaned = self
+                .writer
+                .clean_giving_way(grace, &|| self.hold.is_lost())
+                .await;
             let more = cleaned.map_err(|error| self.failed(error))?;
             deleted += more;
             if more < Writer::CLEANED_AT_ONCE {
@@ -2697,6 +2713,11 @@ pub(crate) struct WriterOpening {
     /// Told by the task that announced the opening as it ends, and closed
     /// should that task end with nothing said, which reads as failed.
     outcome: Mutex<Option<watch::Receiver<Outcome>>>,
+    /// Why the last opening that failed did, for those that waited for it.
+    failed: Mutex<Option<NodeError>>,
+    /// The requests that wait for an opening, and would be told why it
+    /// failed. Counted under the node's lock, while the entry is in its map.
+    followers: AtomicUsize,
 }
 
 impl std::ops::Deref for WriterOpening {
@@ -2732,6 +2753,55 @@ impl WriterOpening {
     }
 }
 
+impl NodeError {
+    /// The storage failure this is, if it is one.
+    fn storage(&self) -> Option<&StorageError> {
+        match self {
+            Self::Storage(error) => Some(error),
+            Self::OpenFailed(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// What an opening of `tenant` failed with, as told to its opener, and as
+    /// kept for those that waited for it: a storage failure is shared
+    /// between them.
+    fn told_twice(self, tenant: &TenantId) -> (Self, Self) {
+        match self {
+            Self::Storage(failure) => {
+                let shared = Arc::new(failure);
+                (Self::OpenFailed(shared.clone()), Self::OpenFailed(shared))
+            }
+            other => {
+                let again = other.again(tenant);
+                (other, again)
+            }
+        }
+    }
+
+    /// The failure of an opening of `tenant`, again. One an opening is not
+    /// known to end with is told as a lost hold is, to ask again: whoever
+    /// waited has had no write begun, and the next to ask opens the tenant
+    /// itself and is told what is wrong.
+    fn again(&self, tenant: &TenantId) -> Self {
+        match self {
+            Self::OpenFailed(shared) => Self::OpenFailed(shared.clone()),
+            Self::UnknownTenant(tenant) => Self::UnknownTenant(tenant.clone()),
+            Self::Elsewhere { tenant, holder } => Self::Elsewhere {
+                tenant: tenant.clone(),
+                holder: holder.clone(),
+            },
+            Self::Stopped => Self::Stopped,
+            Self::DatabaseBehind => Self::DatabaseBehind,
+            Self::DatabaseRenewed => Self::DatabaseRenewed,
+            Self::DatabaseUnchecked(why) => Self::DatabaseUnchecked(why.clone()),
+            Self::OpenStalled(tenant) => Self::OpenStalled(tenant.clone()),
+            Self::OpenRefused(tenant) => Self::OpenRefused(tenant.clone()),
+            _ => Self::Lost(tenant.clone()),
+        }
+    }
+}
+
 /// Warn once, with their count, of the leases `by` releases did not send
 /// in time.
 fn warn_unsent(sent: impl IntoIterator<Item = bool>, by: &str) {
@@ -2739,6 +2809,32 @@ fn warn_unsent(sent: impl IntoIterator<Item = bool>, by: &str) {
     if unsent > 0 {
         tracing::warn!(unsent, "leases not released: {by} releases ran out of time");
     }
+}
+
+/// How many of the tenants slowest to be handed over a node names in its
+/// log as it shuts down.
+const SLOWEST_LOGGED: usize = 3;
+
+/// What became of a tenant's opening as its node shut down.
+enum HandedOver {
+    Released(Released),
+    /// It had not opened: there was no lease, or its opening gave it up.
+    Unopened,
+    /// It was still opening when the releases were over.
+    LeftOpening,
+}
+
+/// A tenant whose lease a node shutting down gave up, with how long after
+/// the node began to give them up each step had ended.
+struct Released {
+    tenant: TenantId,
+    /// Its opening, if one was under way.
+    opened: Duration,
+    /// Its release, its wait for a turn included.
+    released: Duration,
+    /// Whether the release was sent in time. One sent that failed or was
+    /// not answered is warned of on its own.
+    sent: bool,
 }
 
 /// Lose the hold of an opening shutdown did not wait for, once it opens,
@@ -4165,12 +4261,14 @@ impl Node {
         for _ in 0..=RESTORE_WAITS {
             let (opened, lost) = match self.tenant(tenant).await {
                 Ok(opened) => (opened, false),
-                Err(NodeError::Storage(error))
+                Err(error)
                     if from_elsewhere
-                        && matches!(
-                            error.root(),
-                            StorageError::Missing { .. } | StorageError::Corrupt { .. }
-                        ) =>
+                        && error.storage().is_some_and(|error| {
+                            matches!(
+                                error.root(),
+                                StorageError::Missing { .. } | StorageError::Corrupt { .. }
+                            )
+                        }) =>
                 {
                     tracing::warn!(%tenant, %error, "the tenant's files are lost: opening it to be put back from another store");
                     (Box::pin(self.lost_tenant(tenant)).await?, true)
@@ -4283,12 +4381,13 @@ impl Node {
 
     /// The tenant, opened if this is the first call for it or its writer
     /// was lost. Callers arriving together share one opening, which runs
-    /// to its end even if they all stop waiting for it. A tenant the node
-    /// does not serve is refused before anything is kept for it or its
-    /// lease is asked for.
+    /// to its end even if they all stop waiting for it, and fails them all
+    /// if it fails: only a caller arriving after it ends starts another. A
+    /// tenant the node does not serve is refused before anything is kept for
+    /// it or its lease is asked for.
     pub async fn tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
         self.0.served(tenant)?;
-        let (opening, tell) = {
+        let (opening, tell, followed) = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -4310,7 +4409,27 @@ impl Node {
             }
             let opening = open.tenants.entry(tenant.clone()).or_default().clone();
             let tell = opening.announce();
-            (opening, tell)
+            let followed = match tell {
+                Some(_) => None,
+                None => opening.waiting(),
+            };
+            if followed.is_some() {
+                opening.followers.fetch_add(1, Ordering::SeqCst);
+            }
+            (opening, tell, followed)
+        };
+        if let Some(outcome) = followed {
+            return self.followed(tenant, &opening, outcome).await;
+        }
+        let Some(tell) = tell else {
+            // Open already. One that is not, with nothing to wait for, is
+            // one whose opener ended just now.
+            let held = opening.get().cloned();
+            let held = held.ok_or_else(|| NodeError::Lost(tenant.clone()))?;
+            held.touch();
+            self.0.opened().followers.remove(tenant);
+            self.bound();
+            return Ok(held);
         };
         let (node, id, shared) = (self.clone(), tenant.clone(), opening.clone());
         let mut held_by_test = self.0.openings_held.subscribe();
@@ -4321,30 +4440,40 @@ impl Node {
             let dies = held.await.is_ok_and(|held| *held == OpeningHeld::Dies);
             assert!(!dies, "an opening's task ends, as a test asks");
             let opened = shared.get_or_try_init(|| node.0.opening(&id, false)).await;
-            let opened = opened.cloned();
-            match &opened {
+            let opened = match opened.cloned() {
                 Ok(held) => {
                     node.0.opened().followers.remove(&id);
                     held.touch();
                     node.bound();
+                    Ok(held)
                 }
-                Err(_) => {
-                    let mut open = node.0.opened();
-                    let unopened = open
-                        .tenants
-                        .get(&id)
-                        .is_some_and(|held| Arc::ptr_eq(held, &shared) && held.get().is_none());
-                    if unopened {
-                        open.tenants.remove(&id);
-                    }
+                Err(error) => {
+                    let followed = {
+                        let mut open = node.0.opened();
+                        let unopened = open
+                            .tenants
+                            .get(&id)
+                            .is_some_and(|held| Arc::ptr_eq(held, &shared) && held.get().is_none());
+                        if unopened {
+                            open.tenants.remove(&id);
+                        }
+                        // No more can come to wait: the entry is out of the map.
+                        shared.followers.load(Ordering::SeqCst) > 0
+                    };
+                    Err(match followed {
+                        true => {
+                            let (error, kept) = error.told_twice(&id);
+                            *shared.failed.lock().expect("failed lock") = Some(kept);
+                            error
+                        }
+                        false => error,
+                    })
                 }
-            }
-            if let Some(tell) = tell {
-                tell.send_replace(match opened {
-                    Ok(_) => Outcome::Opened,
-                    Err(_) => Outcome::Failed,
-                });
-            }
+            };
+            tell.send_replace(match opened {
+                Ok(_) => Outcome::Opened,
+                Err(_) => Outcome::Failed,
+            });
             opened
         });
         match tokio::time::timeout(self.0.settings.open_answer_within, opened).await {
@@ -4357,6 +4486,37 @@ impl Node {
                 wait: OPENING_ASKED_AGAIN,
             }),
         }
+    }
+
+    /// Wait, as long as an opener would, for the opening of `tenant` that
+    /// another request started, and be told what it came to.
+    async fn followed(
+        &self,
+        tenant: &TenantId,
+        opening: &WriterOpening,
+        mut outcome: watch::Receiver<Outcome>,
+    ) -> Result<Arc<Tenant>> {
+        let ended = outcome.wait_for(|outcome| *outcome != Outcome::Opening);
+        let ended = tokio::time::timeout(self.0.settings.open_answer_within, ended).await;
+        let Ok(ended) = ended else {
+            return Err(NodeError::Opening {
+                tenant: tenant.clone(),
+                wait: OPENING_ASKED_AGAIN,
+            });
+        };
+        // Closed with nothing said: the opener's task ended.
+        if ended.is_err() {
+            return Err(NodeError::Lost(tenant.clone()));
+        }
+        if let Some(held) = opening.get() {
+            held.touch();
+            return Ok(held.clone());
+        }
+        let failed = opening.failed.lock().expect("failed lock");
+        Err(match failed.as_ref() {
+            Some(error) => error.again(tenant),
+            None => NodeError::Lost(tenant.clone()),
+        })
     }
 
     /// How many replays built no lots, as nodes died building those of the
@@ -4543,10 +4703,13 @@ impl Node {
     /// [`Settings::releases_at_once`] at once and all within
     /// [`Settings::release_within`]; one not given up by then runs out. An
     /// opening still running then is not waited for, and renews no hold.
+    /// How long each part took is logged, and the tenants slowest to go.
     pub async fn shutdown(&self) {
+        let began = Instant::now();
         // Warming stopped first, so that what was served until now, and
         // what it had yet to warm, is the last the list is written with.
         self.remember_warm_last().await;
+        let warm_list = began.elapsed();
         let openings: Vec<Opening> = {
             let mut open = self.0.opened();
             open.stopped = true;
@@ -4555,6 +4718,7 @@ impl Node {
             open.followers.clear();
             open.tenants.drain().map(|(_, opening)| opening).collect()
         };
+        let (tenants, handing) = (openings.len(), Instant::now());
         let releases = Releases::unflushed(&self.0.settings);
         let backing = self.0.backing_ended(releases.over());
         let releasing = openings.into_iter().map(|opening| {
@@ -4564,29 +4728,77 @@ impl Node {
                 let opened = opening.get_or_try_init(unopened);
                 match unless(releases.over(), opened).await {
                     Some(Ok(tenant)) => {
+                        let opened = handing.elapsed();
                         tenant.work.hold.lose(Lost::Shutdown);
                         let lease = tenant.work.writer.lease();
                         let counted = !tenant.work.hold.lease_was_lost();
-                        Some(self.0.released(lease, releases, counted).await)
+                        let sent = self.0.released(lease, releases, counted).await;
+                        HandedOver::Released(Released {
+                            tenant: tenant.id().clone(),
+                            opened,
+                            released: handing.elapsed(),
+                            sent,
+                        })
                     }
                     // Not opened: no lease is held, or its opening gave it up.
-                    Some(Err(_)) => None,
+                    Some(Err(_)) => HandedOver::Unopened,
                     None => {
                         lost_once_opened(opening);
-                        None
+                        HandedOver::LeftOpening
                     }
                 }
             }
         });
-        let (sent, ()) = tokio::join!(
-            async { join_all(releasing).await.into_iter().flatten() },
-            backing
+        let ((handed, leases), backing) = tokio::join!(
+            async { (join_all(releasing).await, handing.elapsed()) },
+            async {
+                backing.await;
+                handing.elapsed()
+            }
         );
-        warn_unsent(sent, "shutdown's");
+        let (mut unopened, mut left_opening) = (0, 0);
+        let mut released = Vec::new();
+        for tenant in handed {
+            match tenant {
+                HandedOver::Released(tenant) => released.push(tenant),
+                HandedOver::Unopened => unopened += 1,
+                HandedOver::LeftOpening => left_opening += 1,
+            }
+        }
+        warn_unsent(released.iter().map(|tenant| tenant.sent), "shutdown's");
+        released.sort_by_key(|tenant| std::cmp::Reverse(tenant.released));
+        for slow in released.iter().take(SLOWEST_LOGGED) {
+            tracing::info!(
+                tenant = %slow.tenant,
+                opened_after = ?slow.opened,
+                released_after = ?slow.released,
+                sent = slow.sent,
+                "stopping: one of the tenants slowest to be handed over"
+            );
+        }
+        tracing::info!(
+            tenants,
+            sent = released.iter().filter(|tenant| tenant.sent).count(),
+            unopened,
+            left_opening,
+            ?warm_list,
+            // These two ran at the same time.
+            ?leases,
+            ?backing,
+            "stopping: waited for the tenants to be handed over"
+        );
+        let ending = Instant::now();
         self.0.released_at_the_line().await;
+        let at_the_line = ending.elapsed();
         if let Err(error) = self.0.coordinator.depart(&self.0.settings.node).await {
             tracing::warn!(%error, "the node could not take itself off the register");
         }
+        let departing = ending.elapsed().saturating_sub(at_the_line);
+        tracing::info!(
+            ?at_the_line,
+            ?departing,
+            "stopping: waited to leave the register"
+        );
     }
 }
 
@@ -5207,6 +5419,12 @@ impl Inner {
         });
         if !lost {
             self.flushing(&work, wanted, flushed.clone());
+            // An open that committed lots flushed as any flush does, and
+            // may leave a merge due: a round is to follow it.
+            if work.writer.committed_lots() {
+                work.settling.flushed.fetch_add(1, Ordering::SeqCst);
+                flushed.notify_one();
+            }
             self.maintaining(&work, flushed);
             self.unflushed.opened(&work);
             // Rows replayed by the open ask for no flush of their own.

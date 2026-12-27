@@ -18,9 +18,9 @@ use vellev_core::{
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{
-    BackupStage, ClaimClock, Freshness, Node, NodeError, Reader, RequestBounds, Served, Settings,
-    ShippedPoint, Tenant, LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY, RELEASES_AT_ONCE, RELEASE_WITHIN,
-    REMEMBERED, WORST_BACKUPS,
+    BackupStage, ClaimClock, Freshness, Node, NodeError, OpeningHeld, Reader, RequestBounds,
+    Served, Settings, ShippedPoint, Tenant, LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY,
+    RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED, WORST_BACKUPS,
 };
 use vellev_storage::backups::{Backup, Backups, DELETED_AT_ONCE};
 use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs};
@@ -2514,13 +2514,12 @@ async fn a_hold_lost_between_a_compact_s_merges_refuses_the_next() {
     );
 }
 
-/// Review of 93df871, L1: a compact's clean looks at the hold before each
-/// `Writer::clean` call, not only before it cleans. With more files to
-/// delete than one call does, the hold lost during the first call, the
-/// clean deletes no more once that call is done, and the compact is
-/// refused.
+/// Review of 93df871, L1, and DW-1083: a compact's clean looks at the hold
+/// before each lot it deletes, not only before it cleans. With more files to
+/// delete than one call does, the hold lost during the first lot, the clean
+/// deletes no more once that lot is done, and the compact is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_call() {
+async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_lot() {
     let LostTenant {
         cluster,
         coordinator,
@@ -2560,8 +2559,8 @@ async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_call() {
         .unwrap();
     assert_eq!(
         cluster.store.deletes.load(Ordering::SeqCst) - deleted,
-        at_once,
-        "the clean went on past its call"
+        Writer::CLEANED_IN_A_LOT,
+        "the clean went on past its lot"
     );
     assert!(
         matches!(compacted, Err(NodeError::Storage(StorageError::Closed))),
@@ -13655,4 +13654,58 @@ async fn a_real_backup_taken_while_the_head_is_a_log_does_not_stop_the_plan() {
     assert_eq!(report.stopped["backup_needs"], 0, "{report:?}");
     assert_eq!(report.stopped.values().sum::<u64>(), 0, "{report:?}");
     assert!(report.candidate_links >= 2, "{report:?}");
+}
+
+/// A restore that shares the opening of a tenant whose files are lost, and
+/// is told it failed, still puts the tenant back.
+#[tokio::test]
+async fn a_restore_that_shared_a_failed_opening_puts_back_lost_files() {
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let settings = || Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        shipping: true,
+        ..cluster.settings()
+    };
+    let node = cluster.node_from(settings());
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+    for file in cluster.store.list("acme/").await.unwrap() {
+        cluster.store.delete(&file.key).await.unwrap();
+    }
+
+    let node = cluster.node_from(settings());
+    node.hold_openings(OpeningHeld::Waiting);
+    let opening = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let restoring = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move {
+            node.restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    node.hold_openings(OpeningHeld::Not);
+    let failed = opening.await.unwrap();
+    assert!(
+        matches!(failed, Err(NodeError::OpenFailed(_))),
+        "the opening was not shared: {failed:?}"
+    );
+    restoring.await.unwrap().unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
 }

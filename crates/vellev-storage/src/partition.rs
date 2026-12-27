@@ -420,8 +420,12 @@ pub async fn backlog(
         return Ok(Backlog::None);
     }
     let mut spent = lean.spent.load(Ordering::Relaxed);
-    for key in listed {
-        let Some(size) = partition.size_of(&key).await else {
+    let asked = &partition;
+    let mut sizes = futures::stream::iter(listed)
+        .map(|key| async move { asked.size_of(&key).await })
+        .buffered(SIZES_ASKED_AT_ONCE);
+    while let Some(size) = sizes.next().await {
+        let Some(size) = size else {
             return Ok(Backlog::Large);
         };
         spent = spent.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
@@ -1948,6 +1952,8 @@ pub struct Writer {
     lots_off: Arc<AtomicU64>,
     /// See [`Self::opening_until`].
     stopped: Arc<AtomicBool>,
+    /// See [`Self::committed_lots`].
+    in_lots: AtomicBool,
     /// Held by whatever is deciding or making a commit, one at a time.
     writing: Mutex<()>,
     /// Set for good once an attempt fails or is given up part way.
@@ -1992,6 +1998,9 @@ pub struct Writer {
     /// How many flushes have asked for the building lock: see
     /// [`Self::flushes_asked_for_building`].
     flushes_asked: AtomicUsize,
+    /// How many cleans have asked for the building lock: see
+    /// [`Self::cleans_asked_for_building`].
+    cleans_asked: AtomicUsize,
     /// A gate a checkpoint waits at once adopted, with what it took out of
     /// memory, if a test has set one: where one may be dropped. See
     /// [`Self::hold_checkpoints_once_adopted`].
@@ -2000,7 +2009,7 @@ pub struct Writer {
     /// has set one.
     #[cfg(test)]
     discarded_probe: std::sync::Mutex<Option<Arc<state::Probe>>>,
-    /// A probe for what the next merge builds, if a test has set one.
+    /// A probe for what the next merge or flush builds, if a test has set one.
     #[cfg(test)]
     built_probe: std::sync::Mutex<Option<Arc<state::Probe>>>,
     /// What a test has run where a segment is encoded, just before it is.
@@ -2244,7 +2253,7 @@ impl BuildingHeld {
             ended: false,
         };
         let flushed = writer
-            .flushing_held(&mut flushing.building, &stopping, Some(adopted))
+            .flushing_held(&mut flushing.building, &|| false, &stopping, Some(adopted))
             .await;
         flushing.ended = true;
         flushed?;
@@ -2479,6 +2488,12 @@ impl Writer {
     /// deleted as many may have left some, which another finds.
     pub const CLEANED_AT_ONCE: usize = 1_000;
 
+    /// How many of those files a call deletes in one lot, all at once: once a
+    /// lot is asked for, [`Self::clean_giving_way`] does not stop it. For
+    /// tests.
+    #[doc(hidden)]
+    pub const CLEANED_IN_A_LOT: usize = CLEANING_AT_ONCE;
+
     /// Start writing from the state the lease was taken at: `committed` must
     /// be what the coordinator returned together with `lease`.
     pub async fn open(
@@ -2521,6 +2536,12 @@ impl Writer {
             .counted(|| Box::pin(writer.replay_in_lots(committed, lot_bytes.max(1))))
             .await?;
         Ok(writer)
+    }
+
+    /// Whether this writer's open committed segments it built as it
+    /// replayed, which may leave a merge due.
+    pub fn committed_lots(&self) -> bool {
+        self.in_lots.load(Ordering::SeqCst)
     }
 
     /// Load an empty partition as `committed`, as [`Self::open_in_lots`] says.
@@ -2732,9 +2753,18 @@ impl Writer {
         }
         let mut building = self.building(Holder::Flush).await;
         tracing::info!(partition = %self.lease.key, "replayed; committing what was built");
-        self.flushing_after(&mut building, &Stopping::never(), None, Some(&mut lots))
-            .await?;
+        // No hold to ask here: the node drops an open whose lease is lost,
+        // and one its node has shut down is refused at `open_wanted`.
+        self.flushing_after(
+            &mut building,
+            &|| false,
+            &Stopping::never(),
+            None,
+            Some(&mut lots),
+        )
+        .await?;
         tracing::info!(partition = %self.lease.key, "committed what was replayed");
+        self.in_lots.store(true, Ordering::SeqCst);
         Ok(true)
     }
 
@@ -2818,6 +2848,7 @@ impl Writer {
             clock: Arc::new(SystemClock),
             lots_off: Default::default(),
             stopped: Default::default(),
+            in_lots: AtomicBool::new(false),
             writing: Mutex::new(()),
             closed: AtomicBool::new(false),
             building: Arc::new(Mutex::new(())),
@@ -2832,6 +2863,7 @@ impl Writer {
             asked_gate: std::sync::Mutex::new(None),
             rows_pass_gate: std::sync::Mutex::new(None),
             flushes_asked: AtomicUsize::new(0),
+            cleans_asked: AtomicUsize::new(0),
             adopted_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             discarded_probe: std::sync::Mutex::new(None),
@@ -2985,6 +3017,9 @@ impl Writer {
     /// The building lock, for `holder`, its wait and then its hold timed.
     async fn building(&self, holder: Holder) -> Building<'_> {
         let asked = Instant::now();
+        if holder == Holder::Clean {
+            self.cleans_asked.fetch_add(1, Ordering::SeqCst);
+        }
         if holder == Holder::Flush {
             self.flushes_asked.fetch_add(1, Ordering::SeqCst);
         }
@@ -3525,8 +3560,22 @@ impl Writer {
     /// checkpoint was committed at, or the current one when nothing needed
     /// flushing or a checkpoint made meanwhile left nothing to do.
     pub async fn flush(&self) -> Result<LogPosition> {
+        self.flush_giving_way(&|| false).await
+    }
+
+    /// As [`Self::flush`], giving way to a caller that wants no flush made
+    /// any more, as once its hold on the tenant is lost: refused with
+    /// [`StorageError::Closed`], with nothing committed and its rows left in
+    /// memory and in the log. `given_up` is asked once this flush holds the
+    /// building lock, before it builds, and again once nothing else can
+    /// commit, before its own commit. Nothing stops a build under way, which
+    /// runs to its end and is then thrown away.
+    pub async fn flush_giving_way(
+        &self,
+        given_up: &(dyn Fn() -> bool + Sync),
+    ) -> Result<LogPosition> {
         let mut building = self.building(Holder::Flush).await;
-        self.flushing_held(&mut building, &Stopping::never(), None)
+        self.flushing_held(&mut building, given_up, &Stopping::never(), None)
             .await
     }
 
@@ -3541,7 +3590,7 @@ impl Writer {
             building.built_nothing();
             return Ok(None);
         }
-        self.flushing_held(&mut building, &Stopping::never(), None)
+        self.flushing_held(&mut building, &|| false, &Stopping::never(), None)
             .await
             .map(Some)
     }
@@ -3564,16 +3613,20 @@ impl Writer {
     }
 
     /// What [`Self::flush`] does once it holds the building lock, as
-    /// `building`: which, if there is nothing to flush, built nothing. It
-    /// gives up before its commit once `stopping` is stopped, and sets
-    /// `adopted`, if given, as its checkpoint is adopted.
+    /// `building`: which built nothing if there is nothing to flush, or if it
+    /// gives way at its first look at `given_up`. It gives up before its
+    /// commit once `stopping` is stopped, and sets `adopted`, if given, as
+    /// its checkpoint is adopted. It gives way to `given_up` as
+    /// [`Self::flush_giving_way`] says.
     async fn flushing_held(
         &self,
         building: &mut Building<'_>,
+        given_up: &(dyn Fn() -> bool + Sync),
         stopping: &Stopping,
         adopted: Option<&AtomicBool>,
     ) -> Result<LogPosition> {
-        self.flushing_after(building, stopping, adopted, None).await
+        self.flushing_after(building, given_up, stopping, adopted, None)
+            .await
     }
 
     /// As [`Self::flushing_held`], the commit naming too the files `earlier`
@@ -3581,11 +3634,16 @@ impl Writer {
     async fn flushing_after(
         &self,
         building: &mut Building<'_>,
+        given_up: &(dyn Fn() -> bool + Sync),
         stopping: &Stopping,
         adopted: Option<&AtomicBool>,
         earlier: Option<&mut Staged>,
     ) -> Result<LogPosition> {
         self.not_lost()?;
+        if given_up() {
+            building.built_nothing();
+            return Err(StorageError::Closed);
+        }
         // Noted under the lock it is taken under, so that no rows are
         // applied between: the rows it takes are exactly those it notes.
         let taken = self.partition.read(|state| {
@@ -3600,7 +3658,13 @@ impl Writer {
         let mut staged = self.staging();
         let at = Some(HeldAt::Flush);
         let (snapshot, segment) = self.flushing(snapshot, &mut staged, stopping, at).await?;
+        // Not committed, as when giving way below, it is freed off the
+        // async threads, as a merge's is.
+        let segment = FreedOff::new(segment);
         let turn = self.turn().await?;
+        if given_up() {
+            return Err(StorageError::Closed);
+        }
         let position = following(self.partition.read(State::position))?;
         let key = Layout(&self.lease.key).manifest(position, &self.author);
         let manifest = self
@@ -3626,6 +3690,7 @@ impl Writer {
             position,
         };
         self.checkpoint(filed, turn, Some(taking), |state| {
+            let segment = segment.into_inner();
             let discarded = state.flushed(&key, position, snapshot, segment, Some(kept));
             // Committed, as `adopt` runs only once it is: told before the
             // checkpoint frees what it took out, where a cut may yet fall.
@@ -3749,6 +3814,13 @@ impl Writer {
         let uploaded = self.uploaded(&mut snapshot, named_at, staged, stopping, held_at);
         let segment = match uploaded.await? {
             Some(prepared) => {
+                #[cfg(test)]
+                let prepared = {
+                    let mut prepared = prepared;
+                    prepared.built.parts.probe =
+                        self.built_probe.lock().expect("probe lock").take();
+                    prepared
+                };
                 let prepared = FreedOff::new(prepared);
                 Some(
                     self.fit(prepared, &snapshot.catalog, Some(stopping))
@@ -5501,9 +5573,12 @@ impl Writer {
     /// the rows go with the commit, as they always did, and nothing is
     /// lost. If it closed the writer the merge ends here, as a commit
     /// would be refused once it had built the rows again. A stop can't end
-    /// it, being past where a stop ends a merge. Losing the hold aborts it
-    /// with the merge, by the same fence as any flush, and the rows are in
-    /// the log.
+    /// it, being past where a stop ends a merge, nor is it asked whether the
+    /// hold is lost, as the merge it goes before commits all the same. Losing
+    /// the hold aborts it only where it aborts the task that runs the merge,
+    /// one of the tenant's own: a request's merge goes on, this flush with
+    /// it, and commits if the lease is still this writer's. Either way the
+    /// rows are in the log.
     async fn flushed_first(
         &self,
         guard: MutexGuard<'_, ()>,
@@ -5517,7 +5592,7 @@ impl Writer {
             timed: true,
         };
         let flushed = self
-            .flushing_held(&mut building, &Stopping::never(), None)
+            .flushing_held(&mut building, &|| false, &Stopping::never(), None)
             .await;
         (flush_first.tried)(flushed.is_ok());
         match flushed {
@@ -6036,6 +6111,13 @@ impl Writer {
         self.flushes_asked.load(Ordering::SeqCst)
     }
 
+    /// How many cleans have asked for the building lock since the writer
+    /// opened, as [`Self::flushes_asked_for_building`] counts flushes.
+    #[doc(hidden)]
+    pub fn cleans_asked_for_building(&self) -> usize {
+        self.cleans_asked.load(Ordering::SeqCst)
+    }
+
     /// Hold every checkpoint from now on once it is committed and adopted,
     /// before it frees what it took out of memory, at the gate given back,
     /// until it is released. For tests that cut a flush there.
@@ -6222,8 +6304,29 @@ impl Writer {
     /// the next call, which finds it again. Finding what to delete is
     /// given a minute too, and a call that takes longer fails.
     pub async fn clean(&self, grace: Duration) -> Result<usize> {
+        self.clean_giving_way(grace, &|| false).await
+    }
+
+    /// As [`Self::clean`], giving way to a caller that wants nothing more
+    /// deleted, as once its hold on the tenant is lost: refused with
+    /// [`StorageError::Closed`]. `given_up` is asked once this holds the
+    /// building lock, again once what to delete is found, and before each
+    /// lot it deletes.
+    pub async fn clean_giving_way(
+        &self,
+        grace: Duration,
+        given_up: &(dyn Fn() -> bool + Sync),
+    ) -> Result<usize> {
+        let wanted = || match given_up() {
+            true => Err(StorageError::Closed),
+            false => Ok(()),
+        };
         self.not_lost()?;
-        let _building = self.building(Holder::Clean).await;
+        let mut building = self.building(Holder::Clean).await;
+        if let Err(refused) = wanted() {
+            building.built_nothing();
+            return Err(refused);
+        }
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
         let Unneeded {
             orphans,
@@ -6233,6 +6336,7 @@ impl Writer {
             key: Layout(&self.lease.key).prefix(),
             source: format!("what to clean up was not found within {CLEANING_WITHIN:?}").into(),
         })??;
+        wanted()?;
         if let (Some(below), false) = (below, orphans.is_empty()) {
             self.recorded(below).await?;
         }
@@ -6240,18 +6344,19 @@ impl Writer {
         // again that the partition is this writer's still and where it has
         // it: see `current`.
         let blobs = &self.partition.blobs;
-        let given_up = tokio::time::sleep(CLEANING_WITHIN);
-        tokio::pin!(given_up);
+        let out_of_time = tokio::time::sleep(CLEANING_WITHIN);
+        tokio::pin!(out_of_time);
         let mut deleted = 0;
         for lot in orphans
             .chunks(CLEANING_AT_ONCE)
             .chain(notes.chunks(CLEANING_AT_ONCE))
         {
             self.current().await?;
+            wanted()?;
             let deleting = try_join_all(lot.iter().map(|key| blobs.delete(key)));
             tokio::select! {
                 biased;
-                () = &mut given_up => break,
+                () = &mut out_of_time => break,
                 done = deleting => done.map(|_| deleted += lot.len())?,
             }
         }
@@ -9107,12 +9212,30 @@ mod tests {
         .expect("nothing counted once freed");
     }
 
-    /// Have the segment `writer`'s next merge builds say how it stands.
+    /// Have the segment `writer`'s next merge or flush builds say how it
+    /// stands.
     fn seeing_built(writer: &Writer) -> std::sync::mpsc::Receiver<Seen> {
         let (telling, seen) = telling(&writer.partition, |_| ());
         let probe = Arc::new(state::Probe::new(telling));
         *writer.built_probe.lock().unwrap() = Some(probe);
         seen
+    }
+
+    /// A flush that gives way once it has built frees its segment off the
+    /// async threads, as a merge stopped there does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_flush_that_gives_way_once_built_frees_it_off_the_async_threads() {
+        let writer = writer().await;
+        writer.commit(vec![create(), upsert(0)]).await.unwrap();
+        let seen = seeing_built(&writer);
+        // Wanted as it takes the building lock, and no more under the turn.
+        let asked = AtomicUsize::new(0);
+        let given_up = || asked.fetch_add(1, Ordering::SeqCst) > 0;
+        let flushed = writer.flush_giving_way(&given_up).await;
+        assert!(matches!(flushed, Err(StorageError::Closed)), "{flushed:?}");
+        for free in freed(&seen, 1) {
+            assert_ne!(free.thread, std::thread::current().id(), "{free:?}");
+        }
     }
 
     /// A merge stopped once it has built frees all it built off the async
@@ -9696,13 +9819,17 @@ mod tests {
         ready.commit().await
     }
 
-    /// The segments the partition holds, each file by where it lies in
-    /// memory.
-    fn segment_files(partition: &Partition) -> Vec<*const SegmentFile> {
+    /// The files of the segments the partition holds.
+    fn segment_files(partition: &Partition) -> Vec<Arc<SegmentFile>> {
         partition.read(|state| {
             let held = state.loaded_segments();
-            held.map(|(_, loaded)| Arc::as_ptr(&loaded.file)).collect()
+            held.map(|(_, loaded)| loaded.file).collect()
         })
+    }
+
+    /// Whether `file` itself, not one equal to it, is among `files`.
+    fn among(files: &[Arc<SegmentFile>], file: &Arc<SegmentFile>) -> bool {
+        files.iter().any(|other| Arc::ptr_eq(other, file))
     }
 
     /// A writer with two segments flushed, each with its vectors, and a
@@ -9741,7 +9868,7 @@ mod tests {
 
         let after = segment_files(&writer.partition);
         for held in &before {
-            assert!(after.contains(held), "a segment was decoded again");
+            assert!(among(&after, held), "a segment was decoded again");
         }
         assert_eq!(ns(&writer.partition), [true, true, true]);
     }
@@ -9801,7 +9928,6 @@ mod tests {
         let inner = memory();
         let (writer, coordinator) = flushed_twice(inner.clone()).await;
         let (source, committed) = own_backup(&writer, &coordinator).await;
-        let before = segment_files(&writer.partition);
         // The writer's store, its restores' copies of segments failing to
         // stream the first time each is asked for.
         let unstreamed = Arc::new(Unstreamed {
@@ -9815,14 +9941,14 @@ mod tests {
         let writer = Writer::open(unstreamed, coordinator.clone(), lease, &at)
             .await
             .unwrap();
-        let before_reopened = segment_files(&writer.partition);
-        assert_ne!(before, before_reopened);
+        let before = segment_files(&writer.partition);
+        assert_eq!(before.len(), 2);
 
         restored_from(&writer, source, &committed).await.unwrap();
 
         let after = segment_files(&writer.partition);
-        for held in &before_reopened {
-            assert!(!after.contains(held), "a segment was taken unproved");
+        for held in &before {
+            assert!(!among(&after, held), "a segment was taken unproved");
         }
         assert_eq!(ns(&writer.partition), [true, true, true]);
     }
@@ -10129,6 +10255,7 @@ mod tests {
         let (writer, coordinator) = flushed_twice(blobs.clone()).await;
         let (source, committed) = own_backup(&writer, &coordinator).await;
         let before = segment_files(&writer.partition);
+        assert_eq!(before.len(), 2);
         let vectors_before = vectors_named(&writer.partition);
         assert!(!vectors_before.is_empty(), "the segments have vectors");
 
@@ -10137,7 +10264,7 @@ mod tests {
         let after = segment_files(&writer.partition);
         for held in &before {
             assert!(
-                !after.contains(held),
+                !among(&after, held),
                 "a segment was taken though its vectors were not linked"
             );
         }
@@ -10170,12 +10297,13 @@ mod tests {
         use futures::StreamExt;
         assert!(parts.count().await > 2, "the backup sends a file in parts");
         let before = segment_files(&writer.partition);
+        assert_eq!(before.len(), 2);
 
         restored_from(&writer, source, &committed).await.unwrap();
 
         let after = segment_files(&writer.partition);
         for held in &before {
-            assert!(after.contains(held), "a segment was decoded again");
+            assert!(among(&after, held), "a segment was decoded again");
         }
         assert_eq!(ns(&writer.partition), [true, true, true]);
     }
@@ -10207,14 +10335,14 @@ mod tests {
         let before = writer.partition.read(|state| {
             let held_now = state.loaded_segments();
             let mut held_now = held_now.filter(|(key, _)| *key == held);
-            Arc::as_ptr(&held_now.next().unwrap().1.file)
+            held_now.next().unwrap().1.file
         });
 
         restored_from(&writer, source, &committed).await.unwrap();
 
         let after = segment_files(&writer.partition);
         assert!(
-            !after.contains(&before),
+            !among(&after, &before),
             "a segment was taken though its vectors' key is not the live state's"
         );
         assert_eq!(ns(&writer.partition), [true, true, true]);

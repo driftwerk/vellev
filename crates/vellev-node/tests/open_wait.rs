@@ -1,7 +1,7 @@
 //! A read waits for a writer's opening under way on its node rather than
 //! open a copy beside it (node memory note, M6a).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use vellev_core::{
     Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{Freshness, Node, OpeningHeld, Settings};
+use vellev_node::{Freshness, Node, NodeError, OpeningHeld, Settings};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
 use vellev_storage::Mutation;
@@ -23,6 +23,8 @@ struct Store {
     inner: Arc<dyn Blobs>,
     held: tokio::sync::watch::Sender<Option<&'static str>>,
     waiting: AtomicUsize,
+    /// While set, every read fails.
+    failing: AtomicBool,
 }
 
 #[async_trait]
@@ -35,6 +37,10 @@ impl Blobs for Store {
         if held.borrow().is_some_and(|tenant| key.contains(tenant)) {
             self.waiting.fetch_add(1, Ordering::SeqCst);
             held.wait_for(Option::is_none).await.unwrap();
+        }
+        if self.failing.load(Ordering::SeqCst) {
+            let failed = "made to fail".to_string();
+            return Err(vellev_storage::StorageError::Background(failed));
         }
         self.inner.get(key).await
     }
@@ -62,12 +68,19 @@ impl Shared {
                 inner,
                 held: tokio::sync::watch::Sender::default(),
                 waiting: AtomicUsize::new(0),
+                failing: AtomicBool::new(false),
             }),
         }
     }
 
     fn node(&self) -> Node {
+        self.answering_within(Duration::from_secs(25))
+    }
+
+    /// A node whose callers wait `within` for an opening.
+    fn answering_within(&self, within: Duration) -> Node {
         let settings = Settings {
+            open_answer_within: within,
             warm: None,
             purge_after: Duration::ZERO,
             ..Settings::new(NodeId::generate("node"))
@@ -297,4 +310,88 @@ async fn a_read_with_a_copy_already_open_does_not_wait() {
     node.hold_openings(OpeningHeld::Not);
     assert!(within("the open", writer).await.unwrap());
     assert_eq!(node.opens().copies, 1);
+}
+
+/// What a call for `name` on `node` fails with, on a task.
+fn failing(node: &Node, name: &'static str) -> tokio::task::JoinHandle<NodeError> {
+    let node = node.clone();
+    tokio::spawn(async move { node.tenant(&tenant(name)).await.expect_err("it opened") })
+}
+
+/// Callers that stopped waiting for an opening start none of their own when
+/// it fails: one attempt is made. A caller arriving later opens the tenant.
+#[tokio::test]
+async fn an_opening_that_fails_is_tried_once_for_all_who_asked() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.answering_within(Duration::from_millis(100));
+    shared.store.held.send_replace(Some("acme"));
+    let callers: Vec<_> = (0..4).map(|_| failing(&node, "acme")).collect();
+    for caller in callers {
+        let told = within("a caller", caller).await.unwrap();
+        assert!(matches!(told, NodeError::Opening { .. }), "{told:?}");
+    }
+    shared.store.failing.store(true, Ordering::SeqCst);
+    shared.store.held.send_replace(None);
+    a_while().await;
+    a_while().await;
+    assert_eq!(node.leases().acquired, 1, "a caller that left opened again");
+
+    shared.store.failing.store(false, Ordering::SeqCst);
+    assert!(within("the later open", opening(&node, "acme"))
+        .await
+        .unwrap());
+    assert_eq!(node.leases().acquired, 2);
+}
+
+/// Callers still waiting are told how the one attempt failed.
+#[tokio::test]
+async fn callers_waiting_for_an_opening_are_told_how_it_failed() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    shared.store.held.send_replace(Some("acme"));
+    let callers: Vec<_> = (0..4).map(|_| failing(&node, "acme")).collect();
+    a_while().await;
+    shared.store.failing.store(true, Ordering::SeqCst);
+    shared.store.held.send_replace(None);
+    for caller in callers {
+        let told = within("a caller", caller).await.unwrap();
+        assert!(told.to_string().contains("made to fail"), "{told:?}");
+    }
+    assert_eq!(node.leases().acquired, 1);
+}
+
+/// A caller waiting for an opening whose opener ended is told to ask again.
+#[tokio::test]
+async fn a_caller_waiting_for_an_opener_that_ended_is_told_to_ask_again() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    node.hold_openings(OpeningHeld::Waiting);
+    let opener = opening(&node, "acme");
+    a_while().await;
+    let waiter = failing(&node, "acme");
+    a_while().await;
+    node.hold_openings(OpeningHeld::Dies);
+    assert!(within("the opener", opener).await.unwrap_err().is_panic());
+    let told = within("the waiter", waiter).await.unwrap();
+    assert!(matches!(told, NodeError::Lost(_)), "{told:?}");
+}
+
+/// A caller waiting for an opening as its node shuts down is told so.
+#[tokio::test]
+async fn a_caller_waiting_for_an_opening_as_its_node_stops_is_told_so() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    node.hold_openings(OpeningHeld::Waiting);
+    let callers = [failing(&node, "acme"), failing(&node, "acme")];
+    a_while().await;
+    within("the shutdown", node.shutdown()).await;
+    node.hold_openings(OpeningHeld::Not);
+    for caller in callers {
+        let told = within("a caller", caller).await.unwrap();
+        assert!(matches!(told, NodeError::Stopped), "{told:?}");
+    }
 }

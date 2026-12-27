@@ -1679,6 +1679,48 @@ async fn a_node_opens_a_long_replay_in_lots() {
     assert!(left < held / 2, "{left} of {held} bytes left unflushed");
 }
 
+/// The segments an open in lots commits may leave a merge due: a round
+/// follows the open, with no write to ask for one.
+#[tokio::test]
+async fn a_merge_due_after_an_open_in_lots_is_made_without_a_write() {
+    let coordinator = Arc::new(MemoryCoordinator::default());
+    let store = Store::new();
+    let node = |bound: Option<usize>| {
+        let mut settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        settings.unflushed_bytes = bound;
+        Node::new(
+            coordinator.clone(),
+            store.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        )
+    };
+    let first = node(None);
+    let acme = tenant(&first, "acme").await;
+    for from in (0..200).step_by(10) {
+        written(&acme, from..from + 10).await;
+    }
+    let held = acme.partition().read(|state| state.unflushed_bytes());
+    let id = acme.id().clone();
+    drop(acme);
+    first.shutdown().await;
+
+    let second = node(Some(held / 2));
+    let opened = second.tenant(&id).await.unwrap();
+    assert!(opened.writer().committed_lots(), "nothing was built");
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while second.unsettled() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the merge the open left due was never made");
+}
+
 /// While uploads fail, a tenant with less than a lot to replay, a quarter of
 /// the node's bound, still opens: it uploads nothing as it does. One with
 /// more does not.
