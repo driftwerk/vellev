@@ -1670,7 +1670,8 @@ impl Tenant {
     /// However it is asked for, one that fails puts the next the node
     /// tries off, as [`Settings::flush_backoff`] says, and is counted in
     /// [`Node::flushing`]; one that goes through ends that. Refused with
-    /// [`StorageError::Closed`] once the hold on the tenant is lost.
+    /// [`StorageError::Closed`] once the hold on the tenant is lost: one
+    /// already waiting or building then commits nothing.
     pub async fn flush(&self) -> Result<LogPosition> {
         self.work.flush().await
     }
@@ -1943,8 +1944,14 @@ impl TenantWork {
     async fn flush(&self) -> Result<LogPosition> {
         self.not_lost()?;
         let under_way = FlushUnderWay::new(&self.settling, &self.round_due);
-        let flushed = self.writer.flush().await;
-        self.flush_tried(flushed.is_ok());
+        let flushed = self.writer.flush_giving_way(&|| self.hold.is_lost()).await;
+        // One that gave way to the hold lost is no flush that failed. A writer
+        // another commit closed answers the same, so that with the hold lost
+        // too by now, that failure is not counted either.
+        let gave_way = matches!(flushed, Err(StorageError::Closed)) && self.hold.is_lost();
+        if !gave_way {
+            self.flush_tried(flushed.is_ok());
+        }
         // Not counted for a round to follow: none is asked for, and whether
         // it left a merge due is read from the segments.
         under_way.ended(false);
@@ -2114,7 +2121,10 @@ impl TenantWork {
         let mut deleted = 0;
         loop {
             self.not_lost()?;
-            let cleaned = self.writer.clean(grace).await;
+            let cleaned = self
+                .writer
+                .clean_giving_way(grace, &|| self.hold.is_lost())
+                .await;
             let more = cleaned.map_err(|error| self.failed(error))?;
             deleted += more;
             if more < Writer::CLEANED_AT_ONCE {
