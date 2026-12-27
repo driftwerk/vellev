@@ -1842,7 +1842,11 @@ impl Tenant {
                 });
                 match admitted {
                     Ok(admitted) => waiting = Some(admitted),
-                    Err(refused) => taken(refused)?,
+                    // Answered meanwhile, it needs no vectors made.
+                    Err(refused) => {
+                        taken(refused)?;
+                        wanted.clear();
+                    }
                 }
             }
         }
@@ -5281,11 +5285,12 @@ impl Inner {
                     Some(work) => work.flush_wait().map_or(every, |wait| every.min(wait)),
                     None => every,
                 };
-                asked |= match tokio::time::timeout(wait, wanted.recv()).await {
+                let woken = match tokio::time::timeout(wait, wanted.recv()).await {
                     Ok(Some(())) => true,
                     Ok(None) => return,
                     Err(_) => false,
                 };
+                asked |= woken;
                 let Some(work) = work.upgrade() else {
                     return;
                 };
@@ -5303,12 +5308,15 @@ impl Inner {
                     }
                     continue;
                 }
-                if std::mem::take(&mut lapsed) {
-                    // Asked for again, to take a place or wait for one.
-                    if std::mem::take(&mut put_off) {
-                        unflushed.ask_flush(&work);
-                    }
-                    // And one passed over while waiting is given a free one.
+                let back = std::mem::take(&mut lapsed);
+                // Asked for again, to take a place or wait for one.
+                if back && std::mem::take(&mut put_off) {
+                    unflushed.ask_flush(&work);
+                }
+                // And one passed over while waiting is given a free one. Its
+                // hold may have come back before this task saw it out, and
+                // then only the wake-up it was sent tells.
+                if back || woken {
                     unflushed.place_freed();
                 }
                 // Marked while its flushes failed, it has no place.

@@ -1965,8 +1965,9 @@ fn told(served: &Served, name: &str) -> Option<f64> {
         .and_then(|value| value.parse().ok())
 }
 
-/// DW-1052: a write refused at the node's memory line, and one refused for
-/// good for dead rows, are each counted on /metrics.
+/// DW-1052: a write refused at the node's memory line, one refused for good as
+/// over its tenant's share, and one for good for dead rows, are each counted
+/// on /metrics.
 #[tokio::test]
 async fn writes_refused_at_the_line_and_for_good_are_counted() {
     let measure = Arc::new(Measure::default());
@@ -2007,6 +2008,12 @@ async fn writes_refused_at_the_line_and_for_good_are_counted() {
         })
         .await;
     served.with_notes(supplied()).await;
+    // More than the share by itself.
+    let huge = json!({ "properties": { "title": "x".repeat(100 * 1024) }, "vector": [1.0, 0.0] });
+    let (status, body) = served.put(&object(5000), huge).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+    let over = told(&served, "vellev_writes_over_capacity_total");
+    assert_eq!(over, Some(1.0));
     let long = json!({ "properties": { "title": "x".repeat(2000) }, "vector": [1.0, 0.0] });
     let mut rows = 0;
     while served.put(&object(rows), long.clone()).await.0.is_success() {

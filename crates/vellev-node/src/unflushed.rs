@@ -1281,9 +1281,10 @@ mod tests {
     async fn a_write_refused_while_the_hold_is_out_is_counted_apart() {
         let node = empty_node_with(|settings| settings.unflushed_bytes = Some(200 * 1024));
         let tenant = unflushed_row(&node, "acme").await;
-        // Over a quarter of the bound, and under the half that asks for a flush.
+        // Reckoned at about 80 KiB, text counting twice: over a quarter of the
+        // bound, and under the half that asks for a flush.
         let large = |id: u128| {
-            let title = serde_json::json!({ "title": "x".repeat(60 * 1024) });
+            let title = serde_json::json!({ "title": "x".repeat(40 * 1024) });
             vec![Mutation::Upsert {
                 collection: CollectionName::new("notes").unwrap(),
                 id: ObjectId(uuid::Uuid::from_u128(id)),
@@ -1303,6 +1304,29 @@ mod tests {
         );
         assert_eq!(node.flushing().unflushable, 1);
         assert_eq!(node.flushing().full, 0);
+    }
+
+    /// A tenant passed over while waiting, whose hold is back before its flush
+    /// task has looked, is given a free place all the same.
+    #[tokio::test]
+    async fn a_tenant_back_before_its_task_looks_is_given_a_free_place() {
+        let node = empty_node();
+        let lapsing = unflushed_row(&node, "lapsing").await;
+        let busy = unflushed_row(&node, "busy").await;
+        let also = unflushed_row(&node, "also").await;
+        let work = lapsing.work.clone();
+        takes_a_place(&node, &busy);
+        takes_a_place(&node, &also);
+        node.0.unflushed.ask_flush(&work);
+        busy.work.pressed.store(false, Ordering::SeqCst);
+
+        // All of this before any flush task runs: the runtime has one thread.
+        *work.deadline.lock().unwrap() = Instant::now();
+        node.0.unflushed.place_freed();
+        assert_eq!(node.0.unflushed.held.lock().unwrap().wanting.len(), 1);
+        *work.deadline.lock().unwrap() = Instant::now() + Duration::from_secs(60);
+
+        until("it was never flushed", || flushed(&lapsing)).await;
     }
 
     /// A tenant marked while its flushes failed, with no place, waits for one
