@@ -489,6 +489,9 @@ pub(crate) struct Loaded {
     pub tokenized_at_once: usize,
     /// What its rows and indexes come to, if worked out as they were built.
     pub parts: Option<Parts>,
+    /// The index file the manifest named for it as these indexes were made,
+    /// if it has been adopted: a manifest naming another is loaded afresh.
+    pub index_key: Option<String>,
 }
 
 impl Loaded {
@@ -501,6 +504,7 @@ impl Loaded {
             tokenized_on: 0,
             tokenized_at_once: 0,
             parts: None,
+            index_key: None,
         }
     }
 
@@ -2415,6 +2419,258 @@ pub(crate) fn curves(indexes: &Indexes) -> Vec<SegmentCurve> {
     curves
 }
 
+/// A segment to be given the index file it lacks: one with a collection due
+/// a clustered index that is searched by a scan, as when a restore passed a
+/// damaged file over, or whose clustered index is in memory and in no file.
+pub(crate) struct Unindexed {
+    pub key: String,
+    /// The index file the segment's entry names, if any.
+    pub listed: Option<String>,
+    /// The clustered indexes it holds already, with their dimensions.
+    held: Vec<(CollectionId, Arc<ClusteredIndex>, usize)>,
+    /// The collections searched by a scan.
+    scanned: Vec<Scanned>,
+    file: Arc<SegmentFile>,
+    vectors: Arc<Column>,
+}
+
+/// A collection of a segment searched by a scan that is due a clustered
+/// index.
+struct Scanned {
+    collection: CollectionId,
+    distance: Distance,
+    rows: usize,
+    dimensions: usize,
+}
+
+/// What [`Unindexed::build`] made.
+pub(crate) struct Rebuilt {
+    /// Every clustered index the segment is to hold, in collection order.
+    pub indexes: Vec<(CollectionId, Arc<ClusteredIndex>)>,
+    /// The curves of those built here, in place of any their collections
+    /// had.
+    pub curves: Vec<SegmentCurve>,
+    /// Whether any was built here, rather than held or read from the file
+    /// named already.
+    pub built: bool,
+}
+
+impl Unindexed {
+    /// About how many bytes [`Self::build`] and the encoding of its file
+    /// hold at their peak, past what the segment holds already: the rows
+    /// given to one build at a time, its training, and the file.
+    pub fn peak(&self) -> usize {
+        let each = std::mem::size_of::<(u32, &[f32])>() as f64;
+        let training = self
+            .scanned
+            .iter()
+            .map(|scanned| {
+                training_bytes(scanned.rows as f64, scanned.dimensions) + scanned.rows as f64 * each
+            })
+            .fold(0.0, f64::max);
+        let built: f64 = self
+            .scanned
+            .iter()
+            .map(|scanned| index_file_bytes(scanned.rows as f64, scanned.dimensions))
+            .sum();
+        let held: f64 = self
+            .held
+            .iter()
+            .map(|(_, index, dimensions)| index_file_bytes(index.len() as f64, *dimensions))
+            .sum();
+        (training + built + held) as usize
+    }
+
+    /// Each collection searched by a scan given its index: the one in
+    /// `listed`, the file the segment names, if that fits its vectors, and
+    /// otherwise one built here, as a merge would.
+    pub fn build(
+        &self,
+        listed: &Stored,
+        stop: &vellev_index::stop::Stop,
+        on: OnPool<'_>,
+    ) -> std::result::Result<Rebuilt, vellev_index::stop::Stopped> {
+        let mut indexes: Vec<(CollectionId, Arc<ClusteredIndex>)> = self
+            .held
+            .iter()
+            .map(|(collection, index, _)| (*collection, index.clone()))
+            .collect();
+        let mut curves = Vec::new();
+        let mut built = false;
+        for scanned in &self.scanned {
+            let collection = scanned.collection;
+            let rows: Vec<(u32, &[f32])> = self
+                .file
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.collection == collection)
+                .filter_map(|(row, _)| Some((row as u32, self.vectors.get(row)?)))
+                .collect();
+            let kept = listed
+                .get(&collection)
+                .filter(|index| index.fit(scanned.distance, &rows).is_ok());
+            if let Some(index) = kept {
+                indexes.push((collection, index.clone()));
+                continue;
+            }
+            let index = ClusteredIndex::build_stopping_on(scanned.distance, &rows, stop, on)?;
+            let Some(index) = index else {
+                continue;
+            };
+            if let Some(curve) = index.rows_curve() {
+                curves.push(SegmentCurve {
+                    collection,
+                    band: 0,
+                    curve,
+                });
+            }
+            built = true;
+            indexes.push((collection, Arc::new(index)));
+        }
+        indexes.sort_by_key(|(collection, _)| *collection);
+        Ok(Rebuilt {
+            indexes,
+            curves,
+            built,
+        })
+    }
+}
+
+/// `meta` naming the index file under `index`, with `curves` in place of
+/// every curve their collections had, of the indexes they replace.
+fn reindexed_meta(meta: &mut SegmentMeta, index: &str, curves: &[SegmentCurve]) {
+    meta.index = Some(index.to_string());
+    meta.probes.retain(|kept| {
+        curves
+            .iter()
+            .all(|curve| curve.collection != kept.collection)
+    });
+    meta.probes.extend(curves.iter().cloned());
+    meta.probes
+        .sort_by_key(|entry| (entry.collection, entry.band));
+}
+
+impl State {
+    /// The collections of `segment` searched by a scan that are due a
+    /// clustered index, a writer building one for more vectors than `above`.
+    fn scanned(&self, segment: &Segment, above: usize) -> Vec<Scanned> {
+        let above = above.max(SHORTLIST_ABOVE);
+        segment
+            .indexes
+            .iter()
+            .filter_map(|(collection, index)| match &index.vectors {
+                Some(Vectors::Binary(codes)) if codes.len() > above => {
+                    let schema = self.catalog.schema(*collection)?;
+                    Some(Scanned {
+                        collection: *collection,
+                        distance: schema.distance,
+                        rows: codes.len(),
+                        dimensions: schema.embedding.dimensions as usize,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `segment` lacks an index file it is due.
+    fn lacks_index(&self, segment: &Segment, above: usize) -> bool {
+        let clustered = |index: &LayerIndex| matches!(index.vectors, Some(Vectors::Clustered(_)));
+        !self.scanned(segment, above).is_empty()
+            || segment.meta.index.is_none() && segment.indexes.values().any(clustered)
+    }
+
+    /// How many segments lack an index file they are due, a writer building
+    /// clustered indexes for more vectors than `above`.
+    pub fn index_missing(&self, above: usize) -> usize {
+        self.segments
+            .iter()
+            .filter(|segment| self.lacks_index(segment, above))
+            .count()
+    }
+
+    /// Each segment [`Self::index_missing`] counts, oldest first.
+    pub(crate) fn unindexed(&self, above: usize) -> Vec<Unindexed> {
+        self.segments
+            .iter()
+            .filter(|segment| self.lacks_index(segment, above))
+            .map(|segment| {
+                let held = stored(&segment.meta.key, &segment.indexes).vectors;
+                let held = held.into_iter().map(|(collection, index)| {
+                    let schema = self.catalog.schema(collection);
+                    let dimensions =
+                        schema.map_or(0, |schema| schema.embedding.dimensions as usize);
+                    (collection, index, dimensions)
+                });
+                Unindexed {
+                    key: segment.meta.key.clone(),
+                    listed: segment.meta.index.clone(),
+                    held: held.collect(),
+                    scanned: self.scanned(segment, above),
+                    file: segment.file.clone(),
+                    vectors: segment.vectors.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the segment `key` is held, its entry naming `listed`.
+    pub(crate) fn names_index(&self, key: &str, listed: Option<&str>) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| segment.meta.key == key && segment.meta.index.as_deref() == listed)
+    }
+
+    /// The manifest a commit of the index file under `index` for the segment
+    /// `key` makes at `position`, as a flush built from `snapshot` commits:
+    /// none if the segment is no longer there, or names another file than
+    /// `listed` now.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reindexed_manifest(
+        &self,
+        position: LogPosition,
+        snapshot: &Snapshot,
+        flushed: Option<&Fit>,
+        key: &str,
+        listed: Option<&str>,
+        index: &str,
+        curves: &[SegmentCurve],
+    ) -> Result<Option<Manifest>> {
+        if !self.names_index(key, listed) {
+            return Ok(None);
+        }
+        let mut manifest = self.flushed_manifest(position, snapshot, flushed)?;
+        for meta in manifest.segments.iter_mut().filter(|meta| meta.key == key) {
+            reindexed_meta(meta, index, curves);
+        }
+        Ok(Some(manifest))
+    }
+
+    /// Have the segment `key` search with `indexes`, and name the index file
+    /// under `index` with `curves`.
+    pub(crate) fn reindexed(
+        &mut self,
+        key: &str,
+        index: &str,
+        indexes: &[(CollectionId, Arc<ClusteredIndex>)],
+        curves: &[SegmentCurve],
+    ) {
+        for segment in self.segments.iter_mut().filter(|s| s.meta.key == key) {
+            let before = indexes_bytes(&segment.indexes);
+            let held = Arc::make_mut(&mut segment.indexes);
+            for (collection, clustered) in indexes {
+                if let Some(layer) = held.get_mut(collection) {
+                    layer.vectors = Some(Vectors::Clustered(clustered.clone()));
+                }
+            }
+            let after = indexes_bytes(&segment.indexes);
+            segment.resident = (segment.resident + after).saturating_sub(before);
+            reindexed_meta(&mut segment.meta, index, curves);
+        }
+    }
+}
+
 /// What a state comes to, for what is read of a partition without its
 /// lock: what it holds in memory, what waits for a flush, and its
 /// segments by whether they are clustered, with their rows and where their
@@ -2442,6 +2698,8 @@ pub struct Figures {
     pub probes: Probes,
     /// As [`State::full_unclustered`], under the writer's [`Merging`].
     pub full_unclustered: usize,
+    /// As [`State::index_missing`], under the writer's [`Merging`].
+    pub index_missing: usize,
     /// Whether the segments have a merge due under the writer's [`Merging`],
     /// as of the last change of segments, or the last
     /// [`crate::Writer::look_for_merge`]. Worked out with no account of the
@@ -2953,6 +3211,7 @@ impl State {
                 tokenized_on: 0,
                 tokenized_at_once: 0,
                 parts: Some(segment.parts.clone()),
+                index_key: segment.meta.index.clone(),
             };
             (segment.meta.key.as_str(), loaded)
         })

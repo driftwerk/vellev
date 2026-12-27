@@ -59,6 +59,10 @@ use vellev_index::stop::Stop;
 /// How many times a commit whose outcome is unknown is tried. Repeating is
 /// safe because the coordinator accepts an identical commit twice.
 const COMMIT_ATTEMPTS: u32 = 3;
+/// How long after a failed index repair the next is tried, at first.
+const INDEX_REPAIR_AGAIN: Duration = Duration::from_secs(60);
+/// And at the most, however many have failed in a row.
+const INDEX_REPAIR_AGAIN_AT_MOST: Duration = Duration::from_secs(60 * 60);
 /// How many rows a flush copies from memory while commits wait.
 const COPIED_AT_ONCE: usize = 4_096;
 /// How many segments a restore from another store is copying at once.
@@ -1619,7 +1623,12 @@ impl Partition {
         let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
         let segment = |meta: &SegmentMeta| {
             let (decodes, own) = (decodes.clone(), &own);
-            let held = held.get(&meta.key).cloned();
+            // One whose entry names another index file than it was loaded
+            // with, as one given the file it lacked, is read afresh.
+            let held = held
+                .get(&meta.key)
+                .filter(|loaded| meta.index.is_none() || loaded.index_key == meta.index)
+                .cloned();
             let catalog = catalog.clone();
             let meta = meta.clone();
             let threads = threads.clone();
@@ -1727,19 +1736,21 @@ impl Partition {
     /// in which case the segment is searched by a scan of its codes until
     /// it is next loaded.
     async fn stored(&self, key: &str, segment: &str) -> Stored {
-        let read = async {
-            let index = decode::<SegmentIndex>(key, Kind::Index, &self.fetch(key).await?)?;
-            match index.segment == segment {
-                true => Ok(index),
-                false => Err(StorageError::corrupt(key, "it indexes another segment")),
-            }
-        };
-        match read.await {
-            Ok(index) => index.into(),
+        match self.read_index(key, segment).await {
+            Ok(index) => index,
             Err(error) => {
                 tracing::warn!(key, %error, "a segment's index file is not used");
                 Stored::default()
             }
+        }
+    }
+
+    /// As [`Self::stored`], saying why where the file cannot be used.
+    async fn read_index(&self, key: &str, segment: &str) -> Result<Stored> {
+        let index = decode::<SegmentIndex>(key, Kind::Index, &self.fetch(key).await?)?;
+        match index.segment == segment {
+            true => Ok(index.into()),
+            false => Err(StorageError::corrupt(key, "it indexes another segment")),
         }
     }
 }
@@ -1973,6 +1984,15 @@ pub struct Writer {
     /// Where a test holds each rows pass off the async threads: see
     /// [`Self::hold_rows_passes`].
     rows_pass_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
+    /// Where a test holds each index repair, its file uploaded and nothing
+    /// committed: see [`Self::hold_index_repairs`].
+    index_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
+    /// How many index repairs in a row have failed, and until when none is
+    /// tried again.
+    index_backoff: std::sync::Mutex<(u32, Option<Instant>)>,
+    /// The segments an index repair leaves as they are, each said once:
+    /// over the cap on a build, or their file written by a newer release.
+    index_left: std::sync::Mutex<HashSet<String>>,
     /// How many flushes have asked for the building lock: see
     /// [`Self::flushes_asked_for_building`].
     flushes_asked: AtomicUsize,
@@ -2840,6 +2860,9 @@ impl Writer {
             plan_gate: std::sync::Mutex::new(None),
             asked_gate: std::sync::Mutex::new(None),
             rows_pass_gate: std::sync::Mutex::new(None),
+            index_gate: std::sync::Mutex::new(None),
+            index_backoff: std::sync::Mutex::new((0, None)),
+            index_left: std::sync::Mutex::default(),
             flushes_asked: AtomicUsize::new(0),
             cleans_asked: AtomicUsize::new(0),
             adopted_gate: std::sync::Mutex::new(None),
@@ -4212,6 +4235,10 @@ impl Writer {
         let (came, stamp) = self.put_copy(source, &meta.key, &names.segment).await?;
         sent.push((Kind::Segment, names.segment.clone(), came));
         self.copy_stamped(&meta.key, stamp)?;
+        let copied_index = files
+            .iter()
+            .find(|(_, to)| to.ends_with(".index"))
+            .map(|(_, to)| to.clone());
         let linked = meta.vectors.clone().zip(Some(names.vectors));
         // Nor is the live state's file the source's where the source reads
         // something else under its key.
@@ -4221,7 +4248,16 @@ impl Writer {
         let reused = match donor {
             Some(donor) if written && donor.vectors == meta.vectors => {
                 let reused = self.reused(donor, &sent, linked, held).await?;
-                reused.map(|loaded| (names.segment.clone(), loaded))
+                reused.map(|loaded| {
+                    let index_key = copied_index;
+                    (
+                        names.segment.clone(),
+                        Loaded {
+                            index_key,
+                            ..loaded
+                        },
+                    )
+                })
             }
             _ => None,
         };
@@ -4753,7 +4789,9 @@ impl Writer {
             None => vectors.into_inner(),
         };
         let (file, indexes, parts, _segment, _column, _index, _probe) = held.into_inner();
+        let index_key = meta.index.clone();
         let loaded = Loaded {
+            index_key,
             file: Arc::new(file),
             vectors: Arc::new(vectors),
             indexes: Some(Arc::new(indexes)),
@@ -4791,7 +4829,18 @@ impl Writer {
     /// Counted as under way until the work off the async threads ends,
     /// however long after the caller stops waiting for it, so that no sweep
     /// lets the tenant go while that work holds its segments.
+    ///
+    /// Then, as [`Self::indexes_pass`], gives a segment the index file it
+    /// lacks, one at a call.
     pub async fn rows_pass(&self) -> Result<Option<LogPosition>> {
+        let curves = self.curves_pass().await?;
+        let indexed = self.indexes_pass(&|| false).await?;
+        Ok(indexed.or(curves))
+    }
+
+    /// The curves alone of [`Self::rows_pass`]: for a caller beside whose
+    /// merges it runs, which an index build would hold up.
+    pub async fn curves_pass(&self) -> Result<Option<LogPosition>> {
         let Some(passing) = self.rows_passing() else {
             return Ok(None);
         };
@@ -4816,6 +4865,282 @@ impl Writer {
         })
         .await?;
         self.commit_curves(curves).await
+    }
+
+    /// Give the oldest segment that lacks an index file it is due
+    /// ([`State::index_missing`]) that file, built from the vectors the
+    /// segment holds, and commit a checkpoint that names it, with its curve.
+    /// Built with a turn among the node's merge builds, reckoned and stopped
+    /// as a merge is, with no lock that holds up writes or flushes; `None`
+    /// while it waits, if `flush_due` says a flush is due. One segment at a
+    /// call. `None` too where there is nothing to do, a merge of this writer
+    /// is under way, the segment was replaced meanwhile, or a failure is
+    /// still being backed off from: one minute after the first, twice as long
+    /// after each in a row, an hour at most.
+    pub async fn indexes_pass(
+        &self,
+        flush_due: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<LogPosition>> {
+        if self.index_repair_waits().is_some() {
+            return Ok(None);
+        }
+        let repaired = self.index_repaired(flush_due).await;
+        match &repaired {
+            Ok(Some(_)) => *lock(&self.index_backoff) = (0, None),
+            Ok(None) => {}
+            Err(_) => {
+                let mut backoff = lock(&self.index_backoff);
+                let failures = backoff.0.saturating_add(1);
+                let wait = INDEX_REPAIR_AGAIN
+                    .saturating_mul(1 << (failures - 1).min(16))
+                    .min(INDEX_REPAIR_AGAIN_AT_MOST);
+                *backoff = (failures, Some(Instant::now() + wait));
+            }
+        }
+        repaired
+    }
+
+    /// How long until an index repair is tried again, if one has failed and
+    /// that is still to come. For tests.
+    #[doc(hidden)]
+    pub fn index_repair_waits(&self) -> Option<Duration> {
+        let until = lock(&self.index_backoff).1?;
+        let left = until.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// Try the next index repair at once, the failures before it still
+    /// counted. For tests.
+    #[doc(hidden)]
+    pub fn retry_index_repairs(&self) {
+        lock(&self.index_backoff).1 = None;
+    }
+
+    /// Hold every index repair from now on once its file is uploaded, with
+    /// no lock or turn held and nothing committed, at the gate given back,
+    /// until it is released. For tests.
+    #[doc(hidden)]
+    pub fn hold_index_repairs(&self) -> Arc<MergeGate> {
+        let gate = Arc::new(MergeGate::default());
+        *lock(&self.index_gate) = Some(gate.clone());
+        gate
+    }
+
+    /// What [`Self::indexes_pass`] does when it is not backing off.
+    async fn index_repaired(
+        &self,
+        flush_due: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<LogPosition>> {
+        if self.restoring.load(Ordering::SeqCst) || self.is_primary_lost() || self.is_closed() {
+            return Ok(None);
+        }
+        // Not beside this writer's own merge, which may replace the segment,
+        // and whose memory this would add to.
+        let Ok(unmerging) = self.merge_build.try_lock() else {
+            return Ok(None);
+        };
+        let above = self.merging.clustered_above;
+        let found = self.partition.read(|state| state.unindexed(above));
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let cap = self.merging.build_at_most;
+        let room = self.merging_in_room().room;
+        let fits = found.into_iter().find(|unindexed| {
+            let mut left = lock(&self.index_left);
+            if left.contains(&unindexed.key) {
+                return false;
+            }
+            let peak = unindexed.peak();
+            if peak > cap {
+                tracing::warn!(
+                    key = %unindexed.key,
+                    peak,
+                    cap,
+                    "a segment is left with no index: building it is over the cap"
+                );
+                left.insert(unindexed.key.clone());
+            }
+            peak <= cap.min(room)
+        });
+        let Some(unindexed) = fits else {
+            return Ok(None);
+        };
+        let Some(passing) = self.rows_passing() else {
+            return Ok(None);
+        };
+        // Stopped as a merge is, by whoever lets the tenant go or finds the
+        // node at its line.
+        let stopping = Stopping::merge(*lock(&self.merge_stop_at), false);
+        {
+            let mut under_way = lock(&self.merge_stop);
+            if self.merges_closed.load(Ordering::SeqCst)
+                || self.merges_spared.load(Ordering::SeqCst)
+            {
+                return Ok(None);
+            }
+            self.merge_past_loading.store(false, Ordering::SeqCst);
+            self.merge_planned_mark.store(false, Ordering::SeqCst);
+            *lock(&self.merge_task) = tokio::task::try_id();
+            *under_way = Some(stopping.stop().clone());
+        }
+        let stopped = MergeStopped {
+            under_way: self.merge_stop.clone(),
+            found: self.merge_found.clone(),
+        };
+        // A file named already is tried first: one that could not be read
+        // for a passing fault of the store's is not built again.
+        let mut listed = Stored::default();
+        if let Some(index) = &unindexed.listed {
+            match self.partition.read_index(index, &unindexed.key).await {
+                Ok(read) => listed = read,
+                Err(error) => {
+                    let newer = matches!(error.root(), StorageError::UnsupportedVersion { .. });
+                    if newer {
+                        lock(&self.index_left).insert(unindexed.key.clone());
+                        return Ok(None);
+                    }
+                    let unusable = matches!(
+                        error.root(),
+                        StorageError::Corrupt { .. } | StorageError::Missing { .. }
+                    );
+                    if !unusable {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let peak = unindexed.peak();
+        let bytes = match self.merge_builds.limited() {
+            true => peak.saturating_mul(PLANNED_FACTOR),
+            false => 0,
+        };
+        let Some(build) = self.merge_turn(&stopping, flush_due, bytes).await? else {
+            return Ok(None);
+        };
+        if !matches!(self.marked_planned(&stopping), Marking::Planned) {
+            return Ok(None);
+        }
+        build.reckon_planned(peak);
+        let turn = working().acquire_owned();
+        let Some(turn) = stopping.unless_stopped(MergeStage::Turn, turn).await else {
+            return Ok(None);
+        };
+        let turn = turn.map_err(|error| StorageError::Background(error.to_string()))?;
+        let format = self.writes();
+        let panics = self.merge_panics.load(Ordering::SeqCst);
+        let stop = stopping.stop().clone();
+        let (key, listed_key) = (unindexed.key.clone(), unindexed.listed.clone());
+        // The build holds its turn and reckoning until it ends, whoever
+        // stops waiting for it.
+        let built = at_once(move || {
+            let (_turn, _passing, build) = (turn, passing, build);
+            if panics {
+                panic!("as a test asks");
+            }
+            let Ok(rebuilt) = unindexed.build(&listed, &stop, OnPool::merge(&build)) else {
+                return Ok::<_, StorageError>(None);
+            };
+            let file = SegmentIndex {
+                segment: unindexed.key.clone(),
+                vectors: rebuilt.indexes.clone(),
+            };
+            let frame = match rebuilt.built || unindexed.listed.is_none() {
+                true => Some(encode_as(Kind::Index, format, &file)?),
+                false => None,
+            };
+            Ok(Some((rebuilt, frame)))
+        })
+        .await??;
+        let Some((rebuilt, frame)) = built else {
+            return Ok(None);
+        };
+        if rebuilt.indexes.is_empty() {
+            return Err(StorageError::Background(format!(
+                "no index could be built for segment {key}"
+            )));
+        }
+        let listed = listed_key.as_deref();
+        let Some(frame) = frame else {
+            // The file named is whole and fits: only this copy lacked it.
+            let _building = self.building(Holder::Curves).await;
+            if let Some(index) = listed {
+                if self.partition.read(|state| state.names_index(&key, listed)) {
+                    self.partition
+                        .changing(|state| state.reindexed(&key, index, &rebuilt.indexes, &[]));
+                }
+            }
+            return Ok(None);
+        };
+        let there = self.partition.read(|state| {
+            let meta = state.segments().find(|meta| meta.key == key);
+            meta.cloned()
+        });
+        let Some(meta) = there else {
+            return Ok(None);
+        };
+        let position = self.partition.read(State::position);
+        let name = self.named(position, "-merged").index;
+        let _keeping = self.keep(&SegmentMeta {
+            index: Some(name.clone()),
+            ..meta
+        });
+        let mut staged = self.staging();
+        staged.keys.push(name.clone());
+        self.partition.blobs.put(&name, frame).await?;
+        if stopping.is_stopped() {
+            return Ok(None);
+        }
+        // Nothing of the build is held from here but the index itself.
+        drop(stopped);
+        drop(unmerging);
+        let gate = lock(&self.index_gate).clone();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+        let _building = self.building(Holder::Curves).await;
+        if self.restoring.load(Ordering::SeqCst)
+            || !self.partition.read(|state| state.names_index(&key, listed))
+        {
+            return Ok(None);
+        }
+        let (snapshot, taking) = self.taken_noted();
+        let (snapshot, segment) = self
+            .flushing(snapshot, &mut staged, &Stopping::never(), None)
+            .await?;
+        let turn = self.turn().await?;
+        let position = following(self.partition.read(State::position))?;
+        let manifest_key = Layout(&self.lease.key).manifest(position, &self.author);
+        let Some(manifest) = self.partition.read(|state| {
+            state.reindexed_manifest(
+                position,
+                &snapshot,
+                segment.as_ref(),
+                &key,
+                listed,
+                &name,
+                &rebuilt.curves,
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        let frame = self.stamped(Kind::Manifest, &manifest, manifest.least_format())?;
+        staged.keep();
+        let kept = self.partition.read(|state| state.kept(&snapshot));
+        let filed = Filed {
+            kind: CommitKind::Curves,
+            key: &manifest_key,
+            frame,
+            position,
+        };
+        self.checkpoint(filed, turn, Some(taking), |state| {
+            state.reindexed(&key, &name, &rebuilt.indexes, &rebuilt.curves);
+            state.flushed(&manifest_key, position, snapshot, segment, Some(kept))
+        })
+        .await?;
+        Ok(Some(position))
     }
 
     /// A rows pass counted as under way, unless the writer is being let go.

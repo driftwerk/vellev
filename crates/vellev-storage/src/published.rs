@@ -192,6 +192,7 @@ impl Published {
         let mut figures = state.figures();
         if let Some((merging, spilled)) = &*self.merging.lock().expect("merging lock") {
             figures.full_unclustered = state.full_unclustered(merging);
+            figures.index_missing = state.index_missing(merging.clustered_above);
             figures.merge_due = state.merge_within(merging, *spilled).0.is_some();
         }
         *self.figures.lock().expect("figures lock") = figures;
@@ -248,6 +249,7 @@ impl Published {
             *figures,
             Figures {
                 full_unclustered: figures.full_unclustered,
+                index_missing: figures.index_missing,
                 merge_due: figures.merge_due,
                 ..state.figures()
             },

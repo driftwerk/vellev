@@ -6,10 +6,13 @@ mod common;
 use common::*;
 use vellev_storage::backups::Held;
 use vellev_storage::coordinator::{ClusterId, Lineage, Restore, ShipBase};
+use vellev_storage::curve::{Curve, Source};
 use vellev_storage::format;
+use vellev_storage::format::SegmentCurve;
 use vellev_storage::link::{self, Before, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point};
 use vellev_storage::shipper::{Batch, Begin, Shipper};
+use vellev_storage::MergeBuilds;
 use vellev_storage::{Merging, Transfers};
 
 struct Always;
@@ -489,6 +492,375 @@ async fn a_segment_restored_without_its_index_gets_one_again() {
         after.index.is_some(),
         "the segment still has no index: {after:?}"
     );
+}
+
+const CLUSTERED_HERE: usize = 4_000;
+const ROWS: u32 = 4_100;
+
+fn clustering() -> Merging {
+    Merging {
+        clustered_above: CLUSTERED_HERE,
+        ..Merging::default()
+    }
+}
+
+/// A store that can be made to fail on index files, counting those put.
+#[derive(Debug)]
+struct Flaky {
+    inner: Arc<dyn Blobs>,
+    fail_index_puts: AtomicBool,
+    fail_index_gets: AtomicBool,
+    index_puts: AtomicUsize,
+}
+
+impl Flaky {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: a_backup(),
+            fail_index_puts: AtomicBool::new(false),
+            fail_index_gets: AtomicBool::new(false),
+            index_puts: AtomicUsize::new(0),
+        })
+    }
+
+    fn put_so_far(&self) -> usize {
+        self.index_puts.load(Ordering::SeqCst)
+    }
+
+    fn refused(key: &str, fail: &AtomicBool) -> vellev_storage::Result<()> {
+        if key.ends_with(".index") && fail.load(Ordering::SeqCst) {
+            return Err(StorageError::Blob {
+                key: key.into(),
+                source: "connection reset".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Blobs for Flaky {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        if key.ends_with(".index") {
+            self.index_puts.fetch_add(1, Ordering::SeqCst);
+        }
+        Self::refused(key, &self.fail_index_puts)?;
+        self.inner.put(key, bytes).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        Self::refused(key, &self.fail_index_gets)?;
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// One full segment in `cluster`, flushed with its index by the writer given
+/// back.
+async fn one_segment(cluster: &Cluster) -> Writer {
+    let writer = cluster.writer().await.merging_with(clustering());
+    writer.commit(vec![create("notes")]).await.unwrap();
+    let rows: Vec<u32> = (1..=ROWS).collect();
+    for batch in rows.chunks(500) {
+        let row = |n: &u32| Mutation::Upsert {
+            collection: name("notes"),
+            id: ObjectId(uuid::Uuid::from_u128(u128::from(*n))),
+            properties: json!({ "n": n }).as_object().unwrap().clone(),
+            vector: Some(vec![(*n as f32).cos(), (*n as f32).sin()]),
+            only_if_version: None,
+        };
+        writer
+            .commit(batch.iter().map(row).collect())
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    writer
+}
+
+/// A cluster of nothing, its files in `into`, restored from a segment whose
+/// shipped index file is damaged, by a writer set up by `set_up`. With
+/// `from_questions`, the segment's curve was one made of questions.
+async fn restored_without_index(
+    into: Arc<dyn Blobs>,
+    from_questions: bool,
+    set_up: impl FnOnce(Writer) -> Writer,
+) -> (Cluster, Writer) {
+    let cluster = Cluster::new().await;
+    let writer = one_segment(&cluster).await;
+    if from_questions {
+        let segment = largest(&cluster).await;
+        let built = segment.probes[0].clone();
+        let clusters = built.curve.clusters;
+        let ranks = (0..500).map(|n| n % clusters).collect();
+        let asked = SegmentCurve {
+            collection: built.collection,
+            band: 0,
+            curve: Curve::of(Source::Queries, 50, clusters, ranks).unwrap(),
+        };
+        writer
+            .commit_curves(vec![(segment.key.clone(), asked)])
+            .await
+            .unwrap()
+            .expect("a curve committed");
+    }
+    // A log after the checkpoint, for the shipper to ship.
+    writer.commit(vec![upsert("notes", 1, 1)]).await.unwrap();
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let files = backup
+        .list(&format!("{}files/", timeline.prefix()))
+        .await
+        .unwrap();
+    for index in files.iter().filter(|file| file.key.ends_with(".index")) {
+        let mut bytes = backup.get(&index.key).await.unwrap().to_vec();
+        bytes[5] = 0xff;
+        backup.put(&index.key, Bytes::from(bytes)).await.unwrap();
+    }
+
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    let lost = Cluster {
+        blobs: into,
+        ..Cluster::new().await
+    };
+    let writer = set_up(lost.writer().await);
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = writer
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    ready.commit().await.unwrap();
+    assert_eq!(largest(&lost).await.index, None);
+    assert_eq!(missing(&writer), 1);
+    (lost, writer)
+}
+
+fn clustered(writer: Writer) -> Writer {
+    writer.merging_with(clustering())
+}
+
+fn missing(writer: &Writer) -> usize {
+    writer.partition().figures().index_missing
+}
+
+fn notes(writer: &Writer) -> usize {
+    writer.partition().read(|state| state.count(&name("notes")))
+}
+
+fn held(writer: &Writer, n: u32) -> bool {
+    let id = ObjectId(uuid::Uuid::from_u128(u128::from(n)));
+    writer
+        .partition()
+        .read(|state| state.get(&name("notes"), id).is_some())
+}
+
+fn deleting(rows: std::ops::RangeInclusive<u32>) -> Vec<Mutation> {
+    rows.map(|n| Mutation::Delete {
+        collection: name("notes"),
+        id: ObjectId(uuid::Uuid::from_u128(u128::from(n))),
+        only_if_version: None,
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a_segment_merged_away_while_its_index_is_built_is_not_brought_back() {
+    let (lost, writer) = restored_without_index(a_backup(), false, clustered).await;
+    let writer = Arc::new(writer);
+    let old = largest(&lost).await.key;
+    let gate = writer.hold_index_repairs();
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    // Over half of it dead: a merge writes it anew.
+    for batch in deleting(2..=2_101).chunks(500) {
+        writer.commit(batch.to_vec()).await.unwrap();
+    }
+    while writer.merge().await.unwrap().is_some() {}
+    assert_ne!(largest(&lost).await.key, old, "it was not merged away");
+    let merged = lost.committed().await.log_position;
+    gate.release.notify_one();
+    assert_eq!(repair.await.unwrap().unwrap(), None);
+    assert_eq!(lost.committed().await.log_position, merged);
+    let follower = lost.open().await;
+    follower.partition().read(|state| {
+        assert!(state.segments().all(|segment| segment.key != old));
+        assert_eq!(state.count(&name("notes")), ROWS as usize - 2_100);
+    });
+    assert_eq!(notes(&writer), ROWS as usize - 2_100);
+}
+
+#[tokio::test]
+async fn deletes_made_while_an_index_is_built_are_not_lost() {
+    let (lost, writer) = restored_without_index(a_backup(), false, clustered).await;
+    let writer = Arc::new(writer);
+    let gate = writer.hold_index_repairs();
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    writer.commit(deleting(2..=3)).await.unwrap();
+    gate.release.notify_one();
+    assert!(repair.await.unwrap().unwrap().is_some());
+    assert!(largest(&lost).await.index.is_some());
+    assert_eq!(missing(&writer), 0);
+    assert!(!held(&writer, 2) && !held(&writer, 3) && held(&writer, 4));
+    assert_eq!(notes(&writer), ROWS as usize - 2);
+    drop(writer);
+    let successor = clustered(lost.writer().await);
+    assert!(!held(&successor, 2) && !held(&successor, 3) && held(&successor, 4));
+    assert_eq!(notes(&successor), ROWS as usize - 2);
+    assert_eq!(missing(&successor), 0);
+}
+
+#[tokio::test]
+async fn a_failed_index_upload_or_build_leaves_the_tenant_whole_and_backs_off() {
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+    let before = store.put_so_far();
+    store.fail_index_puts.store(true, Ordering::SeqCst);
+    writer.rows_pass().await.unwrap_err();
+    assert_eq!(store.put_so_far(), before + 1);
+    let first = writer.index_repair_waits().expect("a wait");
+    assert!(first > Duration::from_secs(50) && first <= Duration::from_secs(60));
+    // Not tried again until the wait is over, and the tenant serves.
+    assert_eq!(writer.rows_pass().await.unwrap(), None);
+    assert_eq!(store.put_so_far(), before + 1);
+    writer.commit(vec![upsert("notes", 2, 2)]).await.unwrap();
+    assert_eq!(notes(&writer), ROWS as usize);
+
+    writer.retry_index_repairs();
+    writer.rows_pass().await.unwrap_err();
+    let second = writer.index_repair_waits().expect("a wait");
+    assert!(second > Duration::from_secs(110) && second <= Duration::from_secs(120));
+
+    store.fail_index_puts.store(false, Ordering::SeqCst);
+    writer.panic_merges_in_build(true);
+    writer.retry_index_repairs();
+    writer.rows_pass().await.unwrap_err();
+    assert_eq!(largest(&lost).await.index, None);
+
+    writer.panic_merges_in_build(false);
+    writer.retry_index_repairs();
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    assert_eq!(writer.index_repair_waits(), None);
+    assert!(largest(&lost).await.index.is_some());
+}
+
+#[tokio::test]
+async fn a_node_stopping_before_the_checkpoint_leaves_the_segment_to_be_repaired() {
+    let (lost, writer) = restored_without_index(a_backup(), false, clustered).await;
+    let writer = Arc::new(writer);
+    let gate = writer.hold_index_repairs();
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    repair.abort();
+    assert!(repair.await.unwrap_err().is_cancelled());
+    drop(writer);
+    let successor = clustered(lost.writer().await);
+    assert_eq!(largest(&lost).await.index, None);
+    assert_eq!(missing(&successor), 1);
+    assert_eq!(notes(&successor), ROWS as usize);
+    assert!(successor.rows_pass().await.unwrap().is_some());
+    assert_eq!(missing(&successor), 0);
+}
+
+#[tokio::test]
+async fn an_index_over_the_cap_is_left_alone_and_takes_no_turn() {
+    let builds = MergeBuilds::new(1);
+    let among = builds.clone();
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_index(store.clone(), false, move |writer| {
+        writer
+            .merging_with(Merging {
+                build_at_most: 1,
+                ..clustering()
+            })
+            .merging_among(among)
+    })
+    .await;
+    let (put, taken) = (store.put_so_far(), builds.turns_taken());
+    let position = lost.committed().await.log_position;
+    for _ in 0..3 {
+        assert_eq!(writer.rows_pass().await.unwrap(), None);
+    }
+    assert_eq!(writer.index_repair_waits(), None, "nothing failed");
+    assert_eq!(store.put_so_far(), put);
+    assert_eq!(builds.turns_taken(), taken);
+    assert_eq!(lost.committed().await.log_position, position);
+    assert_eq!(missing(&writer), 1);
+}
+
+#[tokio::test]
+async fn a_read_copy_picks_up_the_index_and_its_curve() {
+    let (lost, writer) = restored_without_index(a_backup(), true, clustered).await;
+    let restored = largest(&lost).await;
+    assert_eq!(restored.probes.len(), 1);
+    assert_eq!(restored.probes[0].curve.source, Source::Queries);
+    let follower = lost.open().await;
+    assert_eq!(follower.partition().read(State::probes).rows, 0);
+
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    let repaired = largest(&lost).await;
+    assert_eq!(repaired.key, restored.key);
+    assert_eq!(repaired.probes.len(), 1);
+    assert_eq!(repaired.probes[0].curve.source, Source::Rows);
+    follower
+        .partition()
+        .catch_up(&lost.committed().await)
+        .await
+        .unwrap();
+    let probes = follower.partition().read(State::probes);
+    assert_eq!((probes.rows, probes.queries, probes.unfit), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn a_passing_fault_reading_a_named_index_does_not_build_it_again() {
+    let store = Flaky::new();
+    let cluster = Cluster {
+        blobs: store.clone(),
+        ..Cluster::new().await
+    };
+    drop(one_segment(&cluster).await);
+    let named = largest(&cluster).await.index.expect("an index");
+    store.fail_index_gets.store(true, Ordering::SeqCst);
+    let writer = clustered(cluster.writer().await);
+    assert_eq!(missing(&writer), 1);
+    let put = store.put_so_far();
+    writer.rows_pass().await.unwrap_err();
+    assert!(writer.index_repair_waits().is_some());
+    assert_eq!(store.put_so_far(), put);
+
+    store.fail_index_gets.store(false, Ordering::SeqCst);
+    writer.retry_index_repairs();
+    let position = cluster.committed().await.log_position;
+    assert_eq!(writer.rows_pass().await.unwrap(), None);
+    assert_eq!(missing(&writer), 0);
+    assert_eq!(
+        store.put_so_far(),
+        put,
+        "the named file was read, not built"
+    );
+    assert_eq!(cluster.committed().await.log_position, position);
+    assert_eq!(largest(&cluster).await.index, Some(named));
 }
 
 #[tokio::test]
