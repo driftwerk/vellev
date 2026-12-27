@@ -2002,14 +2002,15 @@ async fn writes_refused_at_the_line_and_for_good_are_counted() {
     // No merge of this node's can build anything, so dead rows stay.
     let served = Cluster::new()
         .serve_unstarted_with(|settings| Settings {
-            tenant_capacity: Some(100 * 1024),
+            tenant_capacity: Some(60 * 1024),
             merge_build_bytes: Some(1),
             ..settings
         })
         .await;
     served.with_notes(supplied()).await;
-    // More than the share by itself.
-    let huge = json!({ "properties": { "title": "x".repeat(100 * 1024) }, "vector": [1.0, 0.0] });
+    // More than the share by itself, text being held at twice its length, and
+    // in a body no larger than the server takes.
+    let huge = json!({ "properties": { "title": "x".repeat(40 * 1024) }, "vector": [1.0, 0.0] });
     let (status, body) = served.put(&object(5000), huge).await;
     assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
     let over = told(&served, "vellev_writes_over_capacity_total");
