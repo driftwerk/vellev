@@ -14104,5 +14104,9 @@ async fn a_round_gives_a_segment_the_index_file_it_lost() {
             return;
         }
     }
-    panic!("no round gave the segment its index file");
+    panic!(
+        "no round gave the segment its index file: {} rows passes, a repair waiting {:?}",
+        opened.rows_passes(),
+        opened.writer().index_repair_waits(),
+    );
 }
