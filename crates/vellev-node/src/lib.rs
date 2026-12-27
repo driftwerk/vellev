@@ -2457,8 +2457,20 @@ impl TenantWork {
     async fn rows_passed(&self) {
         if let Ok(_one) = ROWS_PASSES.try_acquire() {
             self.settling.rows_passes.fetch_add(1, Ordering::SeqCst);
-            if let Err(error) = self.writer.rows_pass().await {
+            if let Err(error) = self.writer.curves_pass().await {
                 tracing::warn!(tenant = %self.id, %error, "the curves of segments' rows were not made");
+            }
+        }
+    }
+
+    /// Give a segment the index file it lacks, taking the rows passes' turn
+    /// as [`Self::rows_passed`] does: once the round's merges are done, as
+    /// the build takes a turn among the node's merge builds.
+    async fn reindexed(&self) {
+        if let Ok(_one) = ROWS_PASSES.try_acquire() {
+            let flush_due = || self.flush_due();
+            if let Err(error) = self.writer.indexes_pass(&flush_due).await {
+                tracing::warn!(tenant = %self.id, %error, "a segment was not given its index file");
             }
         }
     }
@@ -2587,6 +2599,7 @@ impl TenantWork {
             return Ok(Some(0));
         };
         self.rows_passed().await;
+        self.reindexed().await;
         Ok(Some(deleted))
     }
 
@@ -3370,6 +3383,9 @@ pub struct Segments {
     /// Segments left as full, to be merged with no other, that have vectors
     /// with no clustered index.
     pub full_unclustered: usize,
+    /// Segments with vectors due a clustered index that lack its file, as a
+    /// restore that passed a damaged one over leaves them.
+    pub index_missing: usize,
 }
 
 pub use vellev_storage::Probes;
@@ -3384,6 +3400,7 @@ impl Segments {
         self.unmerged_rows += figures.unmerged_rows;
         self.probes += figures.probes;
         self.full_unclustered += figures.full_unclustered;
+        self.index_missing += figures.index_missing;
     }
 }
 
@@ -6162,6 +6179,7 @@ mod segment_tests {
                 unmerged_rows: 250_000,
                 probes: Probes::default(),
                 full_unclustered: 3,
+                index_missing: 0,
             }
         );
     }
