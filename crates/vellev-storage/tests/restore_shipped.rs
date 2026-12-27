@@ -397,6 +397,100 @@ async fn a_damaged_shipped_index_file_does_not_stop_a_restore() {
     );
 }
 
+/// The largest segment of what `cluster` has committed.
+async fn largest(cluster: &Cluster) -> SegmentMeta {
+    let committed = cluster.committed().await;
+    let head = &committed.manifest.as_ref().expect("a checkpoint").0;
+    let frame = cluster.blobs.get(head).await.unwrap();
+    let manifest: Manifest = format::decode(head, Kind::Manifest, &frame).unwrap();
+    manifest
+        .segments
+        .into_iter()
+        .max_by_key(|segment| segment.rows)
+        .expect("a segment")
+}
+
+/// A segment whose damaged index a restore passed over gets one again
+/// without anything more being written: merges and the rows pass have their
+/// chance first.
+#[tokio::test]
+async fn a_segment_restored_without_its_index_gets_one_again() {
+    let clustering = Merging {
+        clustered_above: 4_000,
+        ..Merging::default()
+    };
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await.merging_with(clustering);
+    writer.commit(vec![create("notes")]).await.unwrap();
+    let rows: Vec<u32> = (1..=4_100).collect();
+    for batch in rows.chunks(500) {
+        let row = |n: &u32| Mutation::Upsert {
+            collection: name("notes"),
+            id: ObjectId(uuid::Uuid::from_u128(u128::from(*n))),
+            properties: json!({ "n": n }).as_object().unwrap().clone(),
+            vector: Some(vec![(*n as f32).cos(), (*n as f32).sin()]),
+            only_if_version: None,
+        };
+        writer
+            .commit(batch.iter().map(row).collect())
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    // A log after the checkpoint, for the shipper to ship.
+    writer.commit(vec![upsert("notes", 1, 1)]).await.unwrap();
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let files = backup
+        .list(&format!("{}files/", timeline.prefix()))
+        .await
+        .unwrap();
+    let index = files
+        .iter()
+        .find(|file| file.key.ends_with(".index"))
+        .expect("a shipped index file");
+    let mut bytes = backup.get(&index.key).await.unwrap().to_vec();
+    bytes[5] = 0xff;
+    backup.put(&index.key, Bytes::from(bytes)).await.unwrap();
+
+    let assembled = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    let lost = Cluster {
+        blobs: a_backup(),
+        ..Cluster::new().await
+    };
+    let writer = lost.writer().await.merging_with(clustering);
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = writer
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    ready.commit().await.unwrap();
+
+    let restored = largest(&lost).await;
+    assert_eq!(restored.rows, 4_100);
+    assert_eq!(restored.index, None, "the damaged index was passed over");
+
+    while writer.merge().await.unwrap().is_some() {}
+    while writer.rows_pass().await.unwrap().is_some() {}
+
+    let after = largest(&lost).await;
+    assert!(
+        after.index.is_some(),
+        "the segment still has no index: {after:?}"
+    );
+}
+
 #[tokio::test]
 async fn nothing_shipped_is_nothing_to_restore() {
     let (cluster, _writer) = written().await;
