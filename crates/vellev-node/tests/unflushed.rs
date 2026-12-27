@@ -500,8 +500,8 @@ async fn at_the_memory_line_tenants_are_flushed_two_at_a_time() {
 }
 
 /// A write is reckoned at what it will be held at, not at what it carries: a
-/// row changed in part whole, and a row given no vector with the one it is to
-/// be given.
+/// row changed in part whole, and a row that will have no vector charged for
+/// none.
 #[tokio::test]
 async fn a_write_is_reckoned_at_what_it_will_be_held_at() {
     let node = node_with(|_| {});
@@ -652,6 +652,8 @@ async fn writes_waiting_on_a_slow_embedder_do_not_stop_the_others() {
         matches!(more, Ok(Err(NodeError::Full { .. }))),
         "waiting writes are not bounded: {more:?}"
     );
+    assert_eq!(node.flushing().vectors_full, 1);
+    assert_eq!(node.flushing().full, 0);
     waiting.abort();
 }
 

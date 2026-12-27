@@ -738,7 +738,9 @@ impl Unflushed {
                 tenant.pressed.load(Ordering::SeqCst) && !tenant.failing() && tenant.held()
             })
         });
-        // Those whose hold is out keep their turn, and are passed over.
+        // Those whose hold is out keep their turn, and are passed over. Each
+        // is woken, so that its flush task sees the hold out, and looks for
+        // its turn again once it is back.
         let mut lapsed = Vec::new();
         while held.asked.len() < AT_ONCE {
             let Some(waits) = held.wanting.pop_front() else {
@@ -748,6 +750,7 @@ impl Unflushed {
                 continue;
             };
             if !tenant.held() {
+                let _ = tenant.flushes.try_send(());
                 lapsed.push(waits);
                 continue;
             }
@@ -1056,7 +1059,7 @@ mod tests {
     use vellev_storage::{Mutation, Stop};
 
     use super::{FOR_CORRECTIONS, FOR_THE_DEAD};
-    use crate::{Node, Settings, Tenant};
+    use crate::{Node, NodeError, Settings, Tenant};
 
     /// A node holding one tenant with one row not yet flushed, and no bound
     /// that would ask for its flush.
@@ -1067,11 +1070,16 @@ mod tests {
     }
 
     fn empty_node() -> Node {
+        empty_node_with(|_| {})
+    }
+
+    fn empty_node_with(set: impl FnOnce(&mut Settings)) -> Node {
         let store = ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new()));
-        let settings = Settings {
+        let mut settings = Settings {
             warm: None,
             ..Settings::new(NodeId::generate("node"))
         };
+        set(&mut settings);
         Node::new(
             Arc::new(MemoryCoordinator::default()),
             Arc::new(store),
@@ -1233,7 +1241,6 @@ mod tests {
         let run_out = || *work.deadline.lock().unwrap() = Instant::now();
         let come_back = || {
             *work.deadline.lock().unwrap() = Instant::now() + Duration::from_secs(60);
-            let _ = work.flushes.try_send(());
         };
         let waiting = || node.0.unflushed.held.lock().unwrap().wanting.len();
         node.0.unflushed.ask_flush(&work);
@@ -1242,21 +1249,60 @@ mod tests {
         until("its mark stayed", || !work.pressed.load(Ordering::SeqCst)).await;
         takes_a_place(&node, &also);
         come_back();
+        let _ = work.flushes.try_send(());
         until("it did not wait for a place", || waiting() == 1).await;
 
+        // Passed over while out, which is all that wakes its flush task.
         run_out();
-        let _ = work.flushes.try_send(());
-        until("the lapse was never seen", || {
-            work.flushes.capacity() == work.flushes.max_capacity()
-        })
-        .await;
         busy.work.pressed.store(false, Ordering::SeqCst);
         node.0.unflushed.place_freed();
         assert_eq!(waiting(), 1);
         assert!(!flushed(&lapsing));
+        until("the lapse was never seen", || {
+            work.flushes.capacity() == work.flushes.max_capacity()
+        })
+        .await;
 
+        // The task finds its hold back on its own, a third of a lease after
+        // it last looked.
         come_back();
-        until("it was never flushed", || flushed(&lapsing)).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !flushed(&lapsing) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("it was never flushed");
+    }
+
+    /// A write refused as its tenant's hold is out, its rows holding what they
+    /// may until it is back, is counted with those of failing flushes.
+    #[tokio::test]
+    async fn a_write_refused_while_the_hold_is_out_is_counted_apart() {
+        let node = empty_node_with(|settings| settings.unflushed_bytes = Some(200 * 1024));
+        let tenant = unflushed_row(&node, "acme").await;
+        // Over a quarter of the bound, and under the half that asks for a flush.
+        let large = |id: u128| {
+            let title = serde_json::json!({ "title": "x".repeat(60 * 1024) });
+            vec![Mutation::Upsert {
+                collection: CollectionName::new("notes").unwrap(),
+                id: ObjectId(uuid::Uuid::from_u128(id)),
+                properties: title.as_object().unwrap().clone(),
+                vector: Some(vec![1.0, 0.0]),
+                only_if_version: None,
+            }]
+        };
+        tenant.write(large(2)).await.unwrap();
+        *tenant.work.deadline.lock().unwrap() = Instant::now();
+
+        let refused = tenant.write(large(3)).await;
+
+        assert!(
+            matches!(&refused, Err(NodeError::Full { why, .. }) if why.contains("cannot be flushed")),
+            "{refused:?}"
+        );
+        assert_eq!(node.flushing().unflushable, 1);
+        assert_eq!(node.flushing().full, 0);
     }
 
     /// A tenant marked while its flushes failed, with no place, waits for one

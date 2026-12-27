@@ -1693,19 +1693,29 @@ impl Tenant {
     /// cannot be made as things are is told why instead, where it would
     /// otherwise be sent away for want of room. Only what is left is counted.
     fn for_good(&self, batch: &Batch, refused: NodeError, count: impl FnOnce()) -> NodeError {
-        let answered = batch
-            .request
-            .is_some_and(|request| self.read(|state| state.answered(request)));
-        if answered {
+        if self.answered_already(batch) {
             return refused;
         }
-        match self.work.writer.cannot_be_made(&batch.mutations) {
+        let why = self.work.writer.cannot_be_made(&batch.mutations);
+        // Looked at again: a first try of it may have been made between the
+        // two looks, and be why it cannot be made now.
+        if self.answered_already(batch) {
+            return refused;
+        }
+        match why {
             Some(why) => self.work.told(why),
             None => {
                 count();
                 refused
             }
         }
+    }
+
+    /// Whether `batch` names a request answered lately.
+    fn answered_already(&self, batch: &Batch) -> bool {
+        batch
+            .request
+            .is_some_and(|request| self.read(|state| state.answered(request)))
     }
 
     /// Ask for room with `ask`, saying whether `batch` only corrects rows
@@ -1753,13 +1763,13 @@ impl Tenant {
             refused
         };
         // The vectors to be made, and what the rows will be held at.
-        let (wanted, reckoned) = match answered {
+        let (mut wanted, reckoned) = match answered {
             true => (Vec::new(), 0),
             false => self.work.writer.foreseen(&batch.mutations),
         };
         // Either limit of one write or one tenant is held to whether or not
         // the node has any other bound.
-        let weighed = !answered
+        let mut weighed = !answered
             && unflushed::adds_rows(&batch)
             && (self.unflushed.weighs(&batch)
                 || self.write_bytes.is_some()
@@ -1773,18 +1783,21 @@ impl Tenant {
             .flatten()
             .min();
         if let Some(limit) = most.filter(|limit| reckoned > *limit) {
-            // A first try of it may have been answered since it was asked.
-            if !batch
-                .request
-                .is_some_and(|request| self.read(|state| state.answered(request)))
-            {
+            // A first try of it may have been answered since it was asked,
+            // or be as it is looked over here: it then gets that answer, which
+            // takes no room and no vectors.
+            if !self.answered_already(&batch) {
                 let refused = NodeError::TooLarge {
                     tenant: self.work.id.clone(),
                     reckoned,
                     limit,
                 };
-                return Err(given_back(self.for_good(&batch, refused, || ())));
+                let refused = self.for_good(&batch, refused, || ());
+                if !self.answered_already(&batch) {
+                    return Err(given_back(refused));
+                }
             }
+            (wanted, weighed) = (Vec::new(), false);
         }
         // Kept with the batch until its rows are applied, and counted as
         // held by then. With vectors still to be made, only looked for now,

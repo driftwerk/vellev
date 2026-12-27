@@ -590,10 +590,10 @@ does not change: delete rows first, or give the node more memory. Neither
 this limit nor the one on one write refuses a write that only deletes (a
 tenant's backlog and rate limits still can). A write that both deletes and adds
 is judged by what it adds alone, with nothing taken off for what it deletes, so
-at the share it is refused whole with 507: send the deletes first, as a write
-of their own. A write that could not be made anyway, as one naming an object
-that is not there, is told so in place of 507 or 413; refused with 429, it
-learns that once there is room. And a write that only
+at the share it is refused whole, with 507 where nothing else would make room:
+send the deletes first, as a write of their own. A write that could not be made
+anyway, as one naming an object that is not there, is told so in place of 507 or
+413; refused with 429, it learns that once there is room. And a write that only
 changes rows there are, taking no more between them than those rows did, is
 taken a twelfth past the share: it is the write's total that is judged, not
 each row. Where it is too much only with writes of the tenant's still being made,
