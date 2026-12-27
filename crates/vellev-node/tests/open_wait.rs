@@ -396,9 +396,8 @@ async fn a_read_waiting_for_a_replay_that_fails_is_answered_from_a_new_copy() {
     assert_eq!(node.opens().copies, 2);
 }
 
-/// DW-1214. The open a second caller tries after the first failed announces
-/// nothing to wait on: its replay is marked all the same, and a read asking
-/// then waits for it.
+/// DW-1214. A caller asking after an open failed starts another: a read
+/// asking while that one replays waits for it.
 #[tokio::test]
 async fn a_read_waits_for_a_second_caller_s_replay_and_opens_no_copy() {
     let shared = Shared::new();
@@ -407,14 +406,15 @@ async fn a_read_waits_for_a_second_caller_s_replay_and_opens_no_copy() {
     shared.store.held.send_replace(Some("acme"));
     let first = opening(&node, "acme");
     held_at(&shared, 1).await;
-    let second = opening(&node, "acme");
-    a_while().await;
-    let gets = shared.store.waiting.load(Ordering::SeqCst);
-    *shared.store.fails.lock().unwrap() = Some(Some("acme"));
+    *shared.store.fails.lock().unwrap() = Some(None);
     shared.store.held.send_replace(None);
     assert!(!within("the first open", first).await.unwrap(), "it opened");
+    shared.store.only_once_marked(&node);
+    shared.store.held.send_replace(Some("acme"));
+    let gets = shared.store.waiting.load(Ordering::SeqCst);
+    let second = opening(&node, "acme");
     held_at(&shared, gets + 1).await;
-    a_while().await;
+    assert_eq!(node.replay_marks(), 1, "held before its replay");
     let read = reading(&node, "acme");
     a_while().await;
     assert!(!read.is_finished(), "the read did not wait");
@@ -425,8 +425,8 @@ async fn a_read_waits_for_a_second_caller_s_replay_and_opens_no_copy() {
     assert_eq!(node.opens().copies, 0);
 }
 
-/// DW-1214. So long and no longer also for a second caller's open that is
-/// still sizing the backlog, which nothing announces.
+/// DW-1214. So long and no longer also for a second caller's open, begun
+/// after the first failed, that is still sizing the backlog.
 #[tokio::test]
 async fn a_read_held_off_a_second_caller_s_sizing_is_told_to_ask_again() {
     let shared = Shared::new();
@@ -435,13 +435,14 @@ async fn a_read_held_off_a_second_caller_s_sizing_is_told_to_ask_again() {
     shared.store.held.send_replace(Some("acme"));
     let first = opening(&node, "acme");
     held_at(&shared, 1).await;
-    let _second = opening(&node, "acme");
-    a_while().await;
-    let gets = shared.store.waiting.load(Ordering::SeqCst);
-    *shared.store.fails.lock().unwrap() = Some(Some("acme"));
+    *shared.store.fails.lock().unwrap() = Some(None);
     shared.store.held.send_replace(None);
     assert!(!within("the first open", first).await.unwrap(), "it opened");
+    shared.store.held.send_replace(Some("acme"));
+    let gets = shared.store.waiting.load(Ordering::SeqCst);
+    let _second = opening(&node, "acme");
     held_at(&shared, gets + 1).await;
+    assert_eq!(node.copies_held_back(), 1, "held past its sizing");
     let acme = tenant("acme");
     let read = node.reader(&acme, Freshness::Eventual);
     let refused = within("the read", read).await.err();
