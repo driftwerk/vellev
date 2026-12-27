@@ -4900,8 +4900,14 @@ impl Writer {
         repaired
     }
 
-    /// How long until an index repair is tried again, if one has failed and
-    /// that is still to come. For tests.
+    /// Try no index repair for a while, one having been refused for memory:
+    /// not a failure, so the wait does not grow.
+    fn hold_off_index_repairs(&self) {
+        lock(&self.index_backoff).1 = Some(Instant::now() + INDEX_REPAIR_AGAIN);
+    }
+
+    /// How long until an index repair is tried again, if one has failed or
+    /// been refused for memory and that is still to come. For tests.
     #[doc(hidden)]
     pub fn index_repair_waits(&self) -> Option<Duration> {
         let until = lock(&self.index_backoff).1?;
@@ -4946,6 +4952,7 @@ impl Writer {
         }
         let cap = self.merging.build_at_most;
         let room = self.merging_in_room().room;
+        let mut short_of_room = false;
         let fits = found.into_iter().find(|unindexed| {
             let mut left = lock(&self.index_left);
             if left.contains(&unindexed.key) {
@@ -4961,9 +4968,13 @@ impl Writer {
                 );
                 left.insert(unindexed.key.clone());
             }
+            short_of_room |= peak <= cap && peak > room;
             peak <= cap.min(room)
         });
         let Some(unindexed) = fits else {
+            if short_of_room {
+                self.hold_off_index_repairs();
+            }
             return Ok(None);
         };
         let Some(passing) = self.rows_passing() else {
@@ -5015,15 +5026,22 @@ impl Writer {
             true => peak.saturating_mul(PLANNED_FACTOR),
             false => 0,
         };
+        // A build stopped, as at the memory line, or refused as the tenant
+        // is spared, waits before it is tried again.
         let Some(build) = self.merge_turn(&stopping, flush_due, bytes).await? else {
+            if stopping.is_stopped() {
+                self.hold_off_index_repairs();
+            }
             return Ok(None);
         };
         if !matches!(self.marked_planned(&stopping), Marking::Planned) {
+            self.hold_off_index_repairs();
             return Ok(None);
         }
         build.reckon_planned(peak);
         let turn = working().acquire_owned();
         let Some(turn) = stopping.unless_stopped(MergeStage::Turn, turn).await else {
+            self.hold_off_index_repairs();
             return Ok(None);
         };
         let turn = turn.map_err(|error| StorageError::Background(error.to_string()))?;
@@ -5053,6 +5071,7 @@ impl Writer {
         })
         .await??;
         let Some((rebuilt, frame)) = built else {
+            self.hold_off_index_repairs();
             return Ok(None);
         };
         if rebuilt.indexes.is_empty() {
@@ -5089,6 +5108,7 @@ impl Writer {
         staged.keys.push(name.clone());
         self.partition.blobs.put(&name, frame).await?;
         if stopping.is_stopped() {
+            self.hold_off_index_repairs();
             return Ok(None);
         }
         // Nothing of the build is held from here but the index itself.

@@ -12,7 +12,7 @@ use vellev_storage::format::SegmentCurve;
 use vellev_storage::link::{self, Before, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point};
 use vellev_storage::shipper::{Batch, Begin, Shipper};
-use vellev_storage::MergeBuilds;
+use vellev_storage::{MergeBuilds, Room};
 use vellev_storage::{Merging, Transfers};
 
 struct Always;
@@ -809,6 +809,44 @@ async fn an_index_over_the_cap_is_left_alone_and_takes_no_turn() {
     assert_eq!(missing(&writer), 1);
 }
 
+/// A node's room for builds, as the test sets it.
+#[derive(Debug)]
+struct Left(AtomicUsize);
+
+impl Room for Left {
+    fn bytes(&self) -> Option<usize> {
+        Some(self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[tokio::test]
+async fn a_repair_refused_for_want_of_room_waits_before_it_is_tried_again() {
+    let builds = MergeBuilds::new(1);
+    let room = Arc::new(Left(AtomicUsize::new(usize::MAX)));
+    builds.fitting_in(room.clone());
+    let among = builds.clone();
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_index(store.clone(), false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    let (put, taken) = (store.put_so_far(), builds.turns_taken());
+    room.0.store(1, Ordering::SeqCst);
+    assert_eq!(writer.rows_pass().await.unwrap(), None);
+    let wait = writer.index_repair_waits().expect("a wait");
+    assert!(wait > Duration::from_secs(50) && wait <= Duration::from_secs(60));
+    // Room again: still not tried until the wait is over.
+    room.0.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(writer.rows_pass().await.unwrap(), None);
+    assert_eq!(store.put_so_far(), put);
+    assert_eq!(builds.turns_taken(), taken);
+    assert_eq!(largest(&lost).await.index, None);
+
+    writer.retry_index_repairs();
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    assert_eq!(missing(&writer), 0);
+}
+
 #[tokio::test]
 async fn a_read_copy_picks_up_the_index_and_its_curve() {
     let (lost, writer) = restored_without_index(a_backup(), true, clustered).await;
@@ -823,11 +861,7 @@ async fn a_read_copy_picks_up_the_index_and_its_curve() {
     assert_eq!(repaired.key, restored.key);
     assert_eq!(repaired.probes.len(), 1);
     assert_eq!(repaired.probes[0].curve.source, Source::Rows);
-    follower
-        .partition()
-        .catch_up(&lost.committed().await)
-        .await
-        .unwrap();
+    follower.catch_up(&lost.committed().await).await.unwrap();
     let probes = follower.partition().read(State::probes);
     assert_eq!((probes.rows, probes.queries, probes.unfit), (1, 0, 0));
 }
