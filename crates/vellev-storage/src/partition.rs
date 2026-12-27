@@ -2031,8 +2031,9 @@ pub struct Writer {
     /// Where a test holds each index repair, its file uploaded and nothing
     /// committed: see [`Self::hold_index_repairs`].
     index_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
-    /// For each segment whose index repair has failed: how many times in a
-    /// row, and until when it is not tried again.
+    /// For each segment whose index repair has failed or been stopped: how
+    /// many times in a row it has failed, and until when it is not tried
+    /// again.
     index_failed: std::sync::Mutex<HashMap<String, (u32, Instant)>>,
     /// Until when no index repair is tried, one having been refused for
     /// memory.
@@ -4961,7 +4962,8 @@ impl Writer {
     /// do, a merge of this writer is under way, dead rows are being cleared,
     /// or the segment was replaced meanwhile. A segment whose repair fails
     /// waits, a minute after the first failure, twice as long after each in a
-    /// row, an hour at most, and those behind it are tried meanwhile.
+    /// row, an hour at most, one whose repair is stopped waits a minute, and
+    /// those behind it are tried meanwhile.
     pub async fn indexes_pass(
         &self,
         flush_due: &(dyn Fn() -> bool + Sync),
@@ -5029,14 +5031,23 @@ impl Writer {
         Some(RowsPassUnderWay(self.rows_passes.clone()))
     }
 
+    /// Try the segment `key` again only after a while, its repair having
+    /// been stopped, and those behind it meanwhile: no failure of its, so
+    /// none is counted.
+    fn wait_after_stopped_repair(&self, key: &str) {
+        let until = Instant::now() + INDEX_REPAIR_AGAIN;
+        let mut failed = lock(&self.index_failed);
+        failed.entry(key.to_string()).or_insert((0, until)).1 = until;
+    }
+
     /// Try no index repair for a while, one having been refused for memory:
     /// not a failure of its segment's.
     fn hold_off_index_repairs(&self) {
         *lock(&self.index_held_off) = Some(Instant::now() + INDEX_REPAIR_AGAIN);
     }
 
-    /// The longest wait still to come, after a failed repair of a segment
-    /// or a refusal for memory. For tests.
+    /// The longest wait still to come, after a failed or stopped repair of
+    /// a segment or a refusal for memory. For tests.
     #[doc(hidden)]
     pub fn index_repair_waits(&self) -> Option<Duration> {
         let now = Instant::now();
@@ -5162,7 +5173,7 @@ impl Writer {
         let gives_way = || flush_due() || self.partition.state.reclaiming();
         let Some(build) = self.merge_turn(&stopping, &gives_way, bytes).await? else {
             if stopping.is_stopped() {
-                self.hold_off_index_repairs();
+                self.wait_after_stopped_repair(&unindexed.key);
             }
             // Its place is not kept for the merge that clears them.
             if self.partition.state.reclaiming() {
@@ -5178,9 +5189,22 @@ impl Writer {
             self.hold_off_index_repairs();
             return Ok(None);
         }
-        if !matches!(self.marked_planned(&stopping), Marking::Planned) {
+        // The room may have gone while it queued. Its own build, not yet
+        // reckoned, is not counted against it.
+        if peak > self.merge_builds.room() {
             self.hold_off_index_repairs();
             return Ok(None);
+        }
+        match self.marked_planned(&stopping) {
+            Marking::Planned => {}
+            Marking::Stopped => {
+                self.wait_after_stopped_repair(&unindexed.key);
+                return Ok(None);
+            }
+            Marking::Spared => {
+                self.hold_off_index_repairs();
+                return Ok(None);
+            }
         }
         build.reckon_planned(peak);
         // A file named already is tried first: one that could not be read
@@ -5190,7 +5214,7 @@ impl Writer {
         if let Some(index) = &unindexed.listed {
             let read = self.partition.read_index(index, &unindexed.key);
             let Some(read) = stopping.unless_stopped(MergeStage::Turn, read).await else {
-                self.hold_off_index_repairs();
+                self.wait_after_stopped_repair(&unindexed.key);
                 return Ok(None);
             };
             match read {
@@ -5213,7 +5237,7 @@ impl Writer {
         }
         let turn = working().acquire_owned();
         let Some(turn) = stopping.unless_stopped(MergeStage::Turn, turn).await else {
-            self.hold_off_index_repairs();
+            self.wait_after_stopped_repair(&unindexed.key);
             return Ok(None);
         };
         let turn = turn.map_err(|error| StorageError::Background(error.to_string()))?;
@@ -5242,7 +5266,7 @@ impl Writer {
         })
         .await?;
         let Some((rebuilt, frame)) = made? else {
-            self.hold_off_index_repairs();
+            self.wait_after_stopped_repair(&key);
             return Ok(None);
         };
         let build = Arc::new(build);
@@ -5255,7 +5279,7 @@ impl Writer {
         let Some(frame) = frame else {
             // The file named is whole and fits: only this copy lacked it.
             let Some(_passing) = self.repair_past_stopping(&stopping, &build) else {
-                self.hold_off_index_repairs();
+                self.wait_after_stopped_repair(&key);
                 return Ok(None);
             };
             drop(stopped);
@@ -5310,12 +5334,12 @@ impl Writer {
             Some(&uploading),
         );
         if !up.await? {
-            self.hold_off_index_repairs();
+            self.wait_after_stopped_repair(&key);
             return Ok(None);
         }
         drop(frame);
         let Some(_passing) = self.repair_past_stopping(&stopping, &build) else {
-            self.hold_off_index_repairs();
+            self.wait_after_stopped_repair(&key);
             return Ok(None);
         };
         drop(stopped);

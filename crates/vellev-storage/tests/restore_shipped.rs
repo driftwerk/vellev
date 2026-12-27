@@ -996,9 +996,9 @@ async fn a_segment_whose_repair_fails_does_not_hold_up_the_one_behind_it() {
         let segments = state.segments();
         segments.map(|s| s.index.is_some()).collect::<Vec<_>>()
     };
-    // The third is the one row written after the last flush: the restore
-    // keeps it in memory and the repair's commit flushes it along, far too
-    // few rows to be due an index.
+    // The third is the one row written after the last flush: the restore's
+    // commit writes it as a segment of its own, far too few rows to be due
+    // an index.
     assert_eq!(
         lost.open().await.partition().read(indexed),
         [false, true, false]
@@ -1126,6 +1126,69 @@ async fn a_sweep_lets_go_of_a_tenant_whose_repair_is_queued_and_keeps_one_commit
     assert_eq!(holding.end_merges_unless_held(), MergesEnded::RowsPassing);
     gate.release.notify_one();
     assert!(first.await.unwrap().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_repair_queued_as_the_room_goes_is_not_built() {
+    let builds = MergeBuilds::new(1);
+    let room = Arc::new(Left(AtomicUsize::new(usize::MAX)));
+    builds.fitting_in(room.clone());
+    let among = builds.clone();
+    let (_first, holding) = restored_without_index(a_backup(), false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    let among = builds.clone();
+    let (lost, writer) = restored_without_index(a_backup(), false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    // The first holds the one turn at its gate; the second queues for it.
+    let gate = holding.hold_index_repairs();
+    let holding = Arc::new(holding);
+    let repairing = holding.clone();
+    let first = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    let writer = Arc::new(writer);
+    let repairing = writer.clone();
+    let queued = tokio::spawn(async move { repairing.rows_pass().await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!queued.is_finished());
+    room.0.store(1, Ordering::SeqCst);
+    gate.release.notify_one();
+    assert!(first.await.unwrap().unwrap().is_some());
+    assert_eq!(queued.await.unwrap().unwrap(), None);
+    assert_eq!(builds.turns_taken(), 2, "it never had its turn");
+    assert!(writer.index_repair_waits().is_some());
+    assert_eq!(largest(&lost).await.index, None);
+    assert_eq!(builds.turns_free(), 1);
+}
+
+#[tokio::test]
+async fn a_stopped_repair_does_not_hold_up_the_segment_behind_it() {
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_indexes(store.clone(), 2, false, clustered).await;
+    let writer = Arc::new(writer);
+    store.hang_index_puts.store(true, Ordering::SeqCst);
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    store.hung.notified().await;
+    assert!(writer.stop_merges());
+    let ended = tokio::time::timeout(Duration::from_secs(30), repair).await;
+    assert_eq!(ended.expect("not stopped").unwrap().unwrap(), None);
+    store.hang_index_puts.store(false, Ordering::SeqCst);
+    // The older one waits; the newer is repaired at once.
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    assert!(writer.index_repair_waits().is_some());
+    assert_eq!(missing(&writer), 1);
+    let indexed = |state: &State| {
+        let segments = state.segments();
+        segments.map(|s| s.index.is_some()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lost.open().await.partition().read(indexed),
+        [false, true, false]
+    );
 }
 
 #[tokio::test]
