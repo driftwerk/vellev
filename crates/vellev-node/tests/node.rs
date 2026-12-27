@@ -13710,10 +13710,11 @@ async fn a_restore_that_shared_a_failed_opening_puts_back_lost_files() {
     assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
 }
 
-/// DW-1058. Once a second writer opens, even on the same node, a write
-/// through the first is refused, and every confirmed write is still there.
+/// DW-1058. Once a second writer opens, even under the same node's name, a
+/// write through the first is refused, and every confirmed write is still there.
 #[tokio::test]
-async fn a_writer_is_refused_once_a_second_opens_on_its_node_and_loses_nothing_confirmed() {
+async fn a_writer_is_refused_once_a_second_opens_under_the_same_nodes_name_and_loses_nothing_confirmed(
+) {
     let cluster = Cluster::new();
     let settings = cluster.settings();
     let first = cluster.node_from(settings.clone());
@@ -13727,9 +13728,23 @@ async fn a_writer_is_refused_once_a_second_opens_on_its_node_and_loses_nothing_c
     let second = cluster.node_from(settings);
     let newer = second.tenant(&tenant("acme")).await.unwrap();
     newer.write(vec![note(2, "hare", None)]).await.unwrap();
-    assert!(older.write(vec![note(3, "stoat", None)]).await.is_err());
+    let refused = older.write(vec![note(3, "stoat", None)]).await;
+    let refused = refused.expect_err("the older writer's write was taken");
+    assert!(
+        matches!(
+            &refused,
+            NodeError::Storage(error) if matches!(
+                error.root(),
+                StorageError::Coordinator(CoordinatorError::Fenced { .. })
+            )
+        ),
+        "{refused:?}"
+    );
     newer.write(vec![note(4, "vole", None)]).await.unwrap();
     second.shutdown().await;
     let after = cluster.node().tenant(&tenant("acme")).await.unwrap();
-    assert_eq!(after.read(count), 3);
+    for (n, there) in [(1, true), (2, true), (3, false), (4, true)] {
+        let found = after.read(|state| state.get(&notes(), id(n)).is_some());
+        assert_eq!(found, there, "note {n}");
+    }
 }
