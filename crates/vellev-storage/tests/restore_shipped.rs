@@ -996,7 +996,13 @@ async fn a_segment_whose_repair_fails_does_not_hold_up_the_one_behind_it() {
         let segments = state.segments();
         segments.map(|s| s.index.is_some()).collect::<Vec<_>>()
     };
-    assert_eq!(lost.open().await.partition().read(indexed), [false, true]);
+    // The third is the one row written after the last flush: the restore
+    // keeps it in memory and the repair's commit flushes it along, far too
+    // few rows to be due an index.
+    assert_eq!(
+        lost.open().await.partition().read(indexed),
+        [false, true, false]
+    );
     writer.retry_index_repairs();
     assert!(writer.rows_pass().await.unwrap().is_some());
     assert_eq!(writer.index_repair_waits(), None);
