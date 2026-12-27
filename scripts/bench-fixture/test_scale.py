@@ -15,15 +15,16 @@ from pathlib import Path
 import numpy as np
 
 import scale
+import truth
 
-D = scale.DIMENSIONS
+D = truth.DIMENSIONS
 ROWS = 30
 
 
-def source(root):
+def source(root, dimensions=D):
     """A 30 row fixture in two shards of 20 and 10, owners 0..7, one deleted."""
     rng = np.random.default_rng(3)
-    v = rng.standard_normal((ROWS, D))
+    v = rng.standard_normal((ROWS, dimensions))
     v = (v / np.linalg.norm(v, axis=1, keepdims=True)).astype("<f4")
     (root / "text").mkdir(parents=True)
     (root / "vectors" / "passages").mkdir(parents=True)
@@ -37,6 +38,8 @@ def source(root):
     (root / "text" / "queries.jsonl").write_text('{"id": 0, "text": "q"}\n')
     (root / "text" / "warmup.jsonl").write_text('{"id": 1, "text": "w"}\n')
     v[:1].tofile(root / "vectors" / "queries" / "00000.f32")
+    (root / "vectors" / "warmup").mkdir()
+    v[1:2].tofile(root / "vectors" / "warmup" / "00000.f32")
     return v
 
 
@@ -153,11 +156,46 @@ class ScaleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             scale.main(self.src, self.dst, copies=2, noise=0.3, seed=5)
 
+    def refused(self, saying):
+        with self.assertRaisesRegex(ValueError, saying):
+            scale.main(self.src, self.dst, copies=2, noise=0.3, seed=5, rows=10)
+        self.assertFalse(self.dst.exists())
+
+    def test_a_shard_with_a_partial_row_is_refused_before_anything_is_written(self):
+        with open(self.src / "vectors" / "passages" / "00001.f32", "ab") as f:
+            f.write(bytes(4))
+        self.refused("no whole number of rows")
+
+    def test_warm_up_vectors_that_do_not_match_their_questions_are_refused(self):
+        self.v[:2].tofile(self.src / "vectors" / "warmup" / "00000.f32")
+        self.refused("warmup: 1 questions and 2 vectors")
+
+    def test_whole_rows_of_the_wrong_dimensions_are_refused_by_the_questions(self):
+        # 3 rows of 1024 are exactly 4 of 768, and no manifest says 1024.
+        np.zeros((3, 1024), "<f4").tofile(self.src / "vectors" / "passages" / "00000.f32")
+        np.zeros((3, 1024), "<f4").tofile(self.src / "vectors" / "passages" / "00001.f32")
+        np.zeros((3, 1024), "<f4").tofile(self.src / "vectors" / "queries" / "00000.f32")
+        (self.src / "text" / "queries.jsonl").write_text('{"id": 0, "text": "q"}\n' * 3)
+        self.refused("queries: 3 questions and 4 vectors")
+
     def test_noise_must_be_positive_and_copies_at_least_one(self):
         with self.assertRaises(ValueError):
             scale.main(self.src, self.dst, copies=0, noise=0.3, seed=5)
         with self.assertRaises(ValueError):
             scale.main(self.src, self.dst, copies=2, noise=0.0, seed=5)
+
+
+class Dimensions(unittest.TestCase):
+    def test_a_source_of_other_dimensions_is_scaled_at_them_and_says_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "src", Path(tmp) / "dst"
+            source(src, 1024)
+            (src / "vectors" / "manifest.json").write_text('{"dimensions": 1024}')
+            said = scale.main(src, dst, 2, 0.3, 1)
+            self.assertEqual(truth.dimensions_of(dst / "vectors"), 1024)
+            self.assertEqual(said["rows"], 2 * ROWS)
+            self.assertEqual(truth.read_rows(dst / "vectors" / "passages", dimensions=1024).shape,
+                             (2 * ROWS, 1024))
 
 
 if __name__ == "__main__":
