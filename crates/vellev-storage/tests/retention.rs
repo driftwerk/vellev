@@ -574,6 +574,92 @@ async fn a_floor_that_starts_lower_than_an_earlier_plan_did_is_stopped() {
     assert!(matches!(less, Outcome::Plan(_)), "{less:?}");
 }
 
+/// Guards the comparison in `plan()` that stops with `LogKeptRaised`: the
+/// start now found is held against the start an earlier plan found, and not
+/// the floor against it.
+///
+/// `a_floor_that_starts_lower_than_an_earlier_plan_did_is_stopped` cannot
+/// show that. The writer's histories here are serial writes and flushes, so
+/// every checkpoint replays nothing, and its start is its own position: floor
+/// and start are the same number, and comparing either gives the same answer.
+/// They differ for a checkpoint that replays logs from below itself, which
+/// production can make (a flush that races commits takes the logs written
+/// since its snapshot) and no history built here does. So this one is made by
+/// hand: after a first plan, the floor's own manifest and link are rewritten
+/// to replay the three logs just before it. The floor is the same
+/// checkpoint, and the start it gives is three lower than the first plan's.
+/// Compared as floors, the second plan sees nothing moved and goes on to list
+/// links below a start that is lower than the one it was told; compared as
+/// starts, it stops.
+///
+/// The crafted checkpoint passes every check `plan()` makes before the
+/// comparison (it is the checkpoint the first plan took, with the same link
+/// key, header and time; its replay is three real logs, named by their keys,
+/// directly before it, so `down` and `restorable` accept it), so what is
+/// asserted is the stop itself and not an earlier one.
+#[tokio::test]
+async fn a_floor_that_replays_from_below_the_start_an_earlier_plan_found_is_stopped() {
+    let run = history(60, 10).await;
+    let records = Records::default();
+    let store = ReadOnly::new(run.backup.clone());
+    let keep = HOUR * 20;
+    let (floor, start, _) = model(&run, keep).await;
+    assert_eq!(start, floor, "a writer's checkpoint replays nothing");
+    // Three logs lie just before it, so there is something to replay.
+    const BELOW: u64 = 3;
+    assert!(floor.0 > BELOW + 1, "the floor is {floor:?}");
+    for position in floor.0 - BELOW..floor.0 {
+        let found = header(&run, position).await.expect("a link");
+        assert_eq!(found.head, Head::Log, "position {position}");
+    }
+
+    let mut resume = Resume::default();
+    let asked = ask(&run, &records, keep, Limits::default());
+    match plan(&store, &asked, &mut resume).await.unwrap() {
+        Outcome::Plan(found) => {
+            assert_eq!(found.floor, floor, "{found:?}");
+            assert_eq!(found.start, floor, "{found:?}");
+        }
+        other => panic!("the first plan is not stopped: {other:?}"),
+    }
+
+    // The floor's manifest, made to replay the three logs before it, and its
+    // link made to sum that frame.
+    let key = run.timeline.link(floor);
+    let mut link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
+    let frame = link.frame.clone().expect("a checkpoint's frame is inline");
+    let format::Head::Manifest(mut manifest) =
+        format::decode_head(&link.header.key, &frame).unwrap()
+    else {
+        panic!("a checkpoint is a manifest");
+    };
+    let mut replay = Vec::new();
+    for position in floor.0 - BELOW..floor.0 {
+        replay.push(header(&run, position).await.unwrap().key);
+    }
+    manifest.replay = replay;
+    manifest.replay_after = LogPosition(floor.0 - BELOW - 1);
+    let crafted = format::encode(Kind::Manifest, &manifest).unwrap();
+    link.header.sum = Sum::of(&crafted);
+    link.header.size = crafted.len() as u64;
+    run.backup
+        .put(&key, link::encode(&link.header, Some(&crafted)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_start(&manifest),
+        LogPosition(floor.0 - BELOW),
+        "the crafted checkpoint starts below itself"
+    );
+
+    // The same floor, now starting lower than the first plan did.
+    let asked = ask(&run, &records, keep, Limits::default());
+    assert_eq!(
+        plan(&store, &asked, &mut resume).await.unwrap(),
+        Outcome::Stopped(Stopped::LogKeptRaised)
+    );
+}
+
 #[tokio::test]
 async fn candidates_are_counted_and_not_reads() {
     // A checkpoint every second commit: most links are checkpoints.
