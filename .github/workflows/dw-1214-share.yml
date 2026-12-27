@@ -1,0 +1,65 @@
+# DW-1214 scratch. DO NOT MERGE.
+# One tenant on a 2 GiB node, killed with a large backlog waiting to be saved and
+# started again: this head (#366 with #348) against main and #348 alone, 3
+# starts of each per job, in two cases: read then write, and warm-up then write.
+# Made-up data, standard runners only.
+# Pushing a branch of this name starts it.
+name: DW-1214 restart at the share
+on:
+  push:
+    branches: ['dw-1214-share-*']
+permissions:
+  contents: read
+env:
+  MERGE: b2a3f22d3702c94e3585d8e24573fe2b70a5bb2c
+  MAIN: 4f4b4975e10db040250cc166768c92a246053ace
+  BASE: 4ad9588ed4fbca01b3d47d510e81516112afad2e
+jobs:
+  restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        case: [read, warm]
+        job: [1, 2, 3, 4]
+    name: Restart, ${{ matrix.case }}, job ${{ matrix.job }}
+    steps:
+      - name: Room for the images and the node
+        run: |
+          free -g; nproc; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build the three images
+        run: |
+          set -euo pipefail
+          cp -r measure "$RUNNER_TEMP/measure"
+          for arm in merge:$MERGE main:$MAIN base:$BASE; do
+            git checkout -q "${arm#*:}"
+            docker build -q -t "vellev:${arm%%:*}" .
+          done
+          df -h /
+      - name: Node's neighbours
+        run: |
+          set -euo pipefail
+          docker network create prove
+          docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev -e POSTGRES_DB=vellev postgres:17
+          docker run -d --name embed --network prove -v "$RUNNER_TEMP/measure:/m:ro" python:3-slim python -u /m/embed.py
+          sleep 10
+          until docker exec pg pg_isready -h 127.0.0.1 -U vellev; do sleep 1; done
+      - name: Restart
+        run: |
+          set -o pipefail
+          status=0
+          python3 -u "$RUNNER_TEMP/measure/share.py" ${{ matrix.case }} ${{ matrix.job }} | tee share.out || status=$?
+          # No job is green without a state made, however it ended.
+          if ! grep -q '^STATE OK' share.out; then
+            echo "::error title=NOT MADE, NO RESULT::${{ matrix.case }}, job ${{ matrix.job }}: no state was made, so this job says nothing"
+            echo "**NOT MADE, NO RESULT: ${{ matrix.case }}, job ${{ matrix.job }}**" >> "$GITHUB_STEP_SUMMARY"
+            status=1
+          fi
+          { echo '```'; grep -E '^(FILL|STATE|RESULT|TALLY|PASS|FAIL)' share.out | awk '!seen[$0]++'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
