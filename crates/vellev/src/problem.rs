@@ -70,6 +70,11 @@ impl ApiError {
         Self::new(Code::Unavailable, message)
     }
 
+    /// Whether what was asked had no effect, and may be asked again.
+    pub(crate) fn is_unavailable(&self) -> bool {
+        self.problem.code == Code::Unavailable
+    }
+
     /// This failure, with word of how long to wait before asking again.
     pub fn after(self, wait: std::time::Duration) -> Self {
         Self {
