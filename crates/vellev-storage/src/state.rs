@@ -1649,7 +1649,11 @@ struct Memtable {
     rows: Vec<Row>,
     dead: Vec<bool>,
     deaths: usize,
-    tombstones: Vec<RowKey>,
+    /// The rows deleted since the last checkpoint. Keyed, as every upsert
+    /// looks its row up among them while the state is locked to apply it,
+    /// and there may be millions: a scan would cost far more than the
+    /// writer's bound in memory allows for (DW-1173).
+    tombstones: BTreeSet<RowKey>,
     indexes: Indexes,
     /// About how many bytes `rows` take, with what indexes them.
     bytes: usize,
@@ -2438,6 +2442,14 @@ pub struct Figures {
     pub probes: Probes,
     /// As [`State::full_unclustered`], under the writer's [`Merging`].
     pub full_unclustered: usize,
+    /// Whether the segments have a merge due under the writer's [`Merging`],
+    /// as of the last change of segments, or the last
+    /// [`crate::Writer::look_for_merge`]. Worked out with no account of the
+    /// room there is, in memory or on disk: a merge there is no room for is
+    /// due for as long as there is none, with no time limit. A node counts
+    /// those passed over for memory in
+    /// `vellev_merges_skipped_total{reason="no_room_in_memory"}`.
+    pub merge_due: bool,
 }
 
 impl State {
@@ -3241,9 +3253,7 @@ impl State {
                 Op::Upsert { collection, object } => {
                     let key = (*collection, object.id);
                     self.forget(key);
-                    self.memtable
-                        .tombstones
-                        .retain(|tombstone| *tombstone != key);
+                    self.memtable.tombstones.remove(&key);
                     let row = self.memtable.rows.len();
                     self.live.insert(key, Location::Memtable(row));
                     // A memtable is flushed long before it holds as many
@@ -3294,7 +3304,7 @@ impl State {
                 Op::Delete { collection, id } => {
                     let key = (*collection, *id);
                     if self.forget(key) {
-                        self.memtable.tombstones.push(key);
+                        self.memtable.tombstones.insert(key);
                     }
                 }
             }
@@ -3922,7 +3932,7 @@ impl State {
             catalog: self.catalog.clone(),
             rows: Vec::with_capacity(at.len()),
             vectors,
-            tombstones: self.memtable.tombstones.clone(),
+            tombstones: self.memtable.tombstones.iter().copied().collect(),
             at,
             held: self.memtable.rows.len(),
             logs: self.since.len(),
@@ -4128,6 +4138,24 @@ impl State {
         discarded
     }
 
+    /// Adopt a flush built from `snapshot` that nothing has committed, as an
+    /// open in lots does: its rows leave memory for the segment, and the
+    /// state stays at the position, head and checkpoint it had, for the
+    /// logs after them to be applied to.
+    pub(crate) fn adopted_uncommitted(
+        &mut self,
+        snapshot: Snapshot,
+        segment: Option<Fit>,
+        kept: Kept,
+    ) -> Discarded {
+        let (position, head, checkpoint) =
+            (self.position, self.head.clone(), self.checkpoint.clone());
+        let discarded = self.flushed("", position, snapshot, segment, Some(kept));
+        self.head = head;
+        self.checkpoint = checkpoint;
+        discarded
+    }
+
     /// The memtable as a flush that holds its first `held` rows leaves it:
     /// the rows after them indexed and, past [`CODE_FROM`] versions of a
     /// collection, coded, numbered as they will be. Made under the state's
@@ -4278,27 +4306,33 @@ impl State {
         let Some((_, first)) = logs.first() else {
             return Ok((self, Together::default()));
         };
-        let mut state = State {
-            position: after,
-            head: first.prev.clone(),
-            ..self
-        };
+        let mut state = self;
+        state.rewound(after, first.prev.clone());
         let together = state.apply_together(logs)?;
-        if state.position.next() != Some(position) {
+        state.reached(key, position)?;
+        Ok((state, together))
+    }
+
+    /// Stand the state of a manifest's segments at `after`, on `head`, for
+    /// the manifest's replayed logs to be applied to.
+    pub(crate) fn rewound(&mut self, after: LogPosition, head: Option<String>) {
+        self.position = after;
+        self.head = head;
+    }
+
+    /// Stand at the manifest under `key` at `position` again, its replayed
+    /// logs applied.
+    pub(crate) fn reached(&mut self, key: &str, position: LogPosition) -> Result<()> {
+        if self.position.next() != Some(position) {
             return Err(StorageError::corrupt(
                 key,
                 "its replayed logs do not end just before it",
             ));
         }
-        Ok((
-            State {
-                position,
-                head: Some(key.to_string()),
-                checkpoint: Some(key.to_string()),
-                ..state
-            },
-            together,
-        ))
+        self.position = position;
+        self.head = Some(key.to_string());
+        self.checkpoint = Some(key.to_string());
+        Ok(())
     }
 
     /// Applies `logs` in turn, [`REPLAYED_TOGETHER`] at a time: the text
@@ -4445,6 +4479,43 @@ mod tests {
             collection: CollectionId(collection),
             id: oid(id),
         }
+    }
+
+    /// DW-1173: what an upsert costs as it is applied, with the state locked,
+    /// does not grow with the rows deleted since the last checkpoint: after
+    /// a mass delete, a bulk write is as quick as before it. A scan of a
+    /// million delete markers for each upsert takes hundreds of times as
+    /// long, and longer than the writer's bound in memory.
+    #[test]
+    fn an_upsert_does_not_scan_the_rows_deleted_before_it() {
+        /// The quickest of three commits of 500 upserts.
+        fn quickest(built: &mut Built) -> std::time::Duration {
+            (0..3u128)
+                .map(|round| {
+                    let ops = (0..500u128)
+                        .map(|n| upsert(0, round * 500 + n, n as i64))
+                        .collect();
+                    let begun = std::time::Instant::now();
+                    built.commit(ops);
+                    begun.elapsed()
+                })
+                .min()
+                .unwrap()
+        }
+
+        let without = quickest(&mut Built::new(&["notes"]));
+        let mut built = Built::new(&["notes"]);
+        built
+            .state
+            .memtable
+            .tombstones
+            .extend((0..1_000_000u128).map(|n| (CollectionId(0), oid(1_000_000 + n))));
+        let with = quickest(&mut built);
+        // Wide margins, for a busy machine.
+        assert!(
+            with < without * 5 + std::time::Duration::from_millis(250),
+            "{with:?} with a million rows deleted, {without:?} with none"
+        );
     }
 
     /// Rows of two collections with text to search, and of one dropped

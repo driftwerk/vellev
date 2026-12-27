@@ -15,6 +15,7 @@ pub mod cache_watch;
 mod changed;
 pub mod config;
 pub mod database_url;
+mod handovers;
 pub mod identity;
 pub mod import;
 pub mod inherited;

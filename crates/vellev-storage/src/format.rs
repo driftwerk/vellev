@@ -711,14 +711,28 @@ impl Framed {
         if self.header.len() < HEADER {
             return Err(StorageError::corrupt(key, "shorter than a frame header"));
         }
-        let kind = kind(key, &self.header)?;
-        self.came(key, kind).map(|_| ())
+        self.summed(key)
+            .and_then(|(_, header)| kind(key, &header).map(|_| ()))
     }
 
     /// What the file came to, if it is one whole frame of `expected`, of
     /// a format this release reads; a failure saying how it is not
     /// otherwise.
     pub fn came(self, key: &str, expected: Kind) -> Result<Came> {
+        let (came, header) = self.summed(key)?;
+        if kind(key, &header)? != expected {
+            return Err(StorageError::corrupt(
+                key,
+                "not the kind of file it is named for",
+            ));
+        }
+        Ok(came)
+    }
+
+    /// What the file came to and its header, if it is a vellev file of the
+    /// length and sum it says. Its version is not looked at: as in
+    /// [`open`], damage is told apart from a newer format first.
+    fn summed(self, key: &str) -> Result<(Came, Vec<u8>)> {
         let corrupt = |reason: &str| StorageError::corrupt(key, reason);
         let Self {
             whole,
@@ -731,9 +745,6 @@ impl Framed {
         if header[..4] != MAGIC {
             return Err(corrupt("not a vellev file"));
         }
-        if kind(key, &header)? != expected {
-            return Err(corrupt("not the kind of file it is named for"));
-        }
         let came = whole.came();
         let length = u64::from_le_bytes(header[7..15].try_into().expect("eight bytes"));
         if Some(length) != came.length.checked_sub(HEADER as u64) {
@@ -743,7 +754,7 @@ impl Framed {
         if body.finalize() != crc {
             return Err(corrupt("checksum mismatch"));
         }
-        Ok(came)
+        Ok((came, header))
     }
 }
 
@@ -844,6 +855,32 @@ mod tests {
             framed_by(&other, 4).came("k", Kind::Index),
         );
         assert_ne!(one.unwrap(), two.unwrap());
+    }
+
+    /// A file going by is of a newer format only if it is whole: one whose
+    /// version byte is damaged is damaged.
+    #[test]
+    fn a_file_going_by_is_newer_only_if_it_is_whole() {
+        let newer = frame(Kind::Index, FORMAT_VERSION + 1, b"body");
+        let mut damaged = encode(Kind::Index, &(7u64, "seven")).unwrap().to_vec();
+        damaged[5] = 0xff;
+        for (file, whole) in [(&newer, true), (&damaged, false)] {
+            for came in [
+                framed_by(file, 5).came("k", Kind::Index).map(|_| ()),
+                framed_by(file, 5).came_whole("k"),
+            ] {
+                match whole {
+                    true => assert!(
+                        matches!(came, Err(StorageError::UnsupportedVersion { .. })),
+                        "{came:?}"
+                    ),
+                    false => assert!(
+                        matches!(came, Err(StorageError::Corrupt { .. })),
+                        "{came:?}"
+                    ),
+                }
+            }
+        }
     }
 
     fn log() -> LogSegment {

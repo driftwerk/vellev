@@ -5,6 +5,7 @@ mod answers;
 pub mod backups;
 pub mod blobs;
 pub mod budget;
+pub mod cache_counts;
 mod catalog;
 pub mod chain;
 mod column;
@@ -59,9 +60,10 @@ pub use merge_builds::{
 pub use mutation::{
     Batch, Condition, Mutation, Outcome, Receipt, Unembedded, Vectorize, Weight, DELETED_AT_MOST,
 };
+pub use partition::{backlog, Backlog};
 pub use partition::{
     BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergeOutcome, MergesEnded, Observer,
-    Partition, RestoreFrom, StoppedPlanned, Writer, GATHERED_AT_ONCE,
+    Partition, RestoreFrom, StoppedPlanned, Stuck, Writer, GATHERED_AT_ONCE,
 };
 pub use published::{off_the_runtime, FreesHeld};
 pub use search::{Hit, Query, DEFAULT_OVERSAMPLE};

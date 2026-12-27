@@ -24,6 +24,20 @@ from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+`vellev_tenants_unsettled` now counts every tenant with a merge due, so it
+can stay above 0 for an hour or more after a node restarts, and for as long
+as there is no room for a merge.
+
+When a node that is stopping refuses a write sent on to it, the node that
+sent it on waits up to 10 seconds for the tenant to be let go, then sends
+the write to whoever holds the tenant or takes the tenant up (DW-1267). A
+restore is refused as before. A client that gives a request less than about
+15 seconds can now time out where it was told to try again: give it more than
+15 to have the refusal, which mostly comes by 10, and 30, the default of
+vellev's own client, to have the write made after a wait.
+`vellev_hand_over_waits_total` counts these waits, and
+`vellev_hand_over_waiting_bytes` is what waits now.
+
 A node notices that the coordinator's database was restored to an earlier
 time, or lost commits, and serves nothing from it until `vellev coordinator
 renew-era` is run (DW-997). A restore to about the last 10 seconds before it
@@ -34,6 +48,68 @@ to answer a listing before it starts. See `docs/runbook.md` and
 
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
+
+A node with a bound on unflushed rows that opens a tenant with much log to
+replay builds segments as it goes, rather than holding it all unflushed. A
+lot is a quarter of the unflushed bound, so at the default bound 1/32 of
+the node's memory limit: 64 MiB, decoded, on a node of 2 GiB, and 128 MiB
+on one of 4. A segment is stored once what is replayed comes to a lot with
+more log still to apply, and such an open needs uploads: while the store
+refuses them, writes to the tenant are unavailable until they work again,
+and reads are answered from a read copy, which holds the whole backlog in
+memory (DW-1214). A read that finds no copy loads one; if the tenant's
+open for writes is still under way, it waits for that to end first.
+Nothing is lost. A tenant with less waiting, or past that only by the last
+few logs applied together (up to 16), stores nothing as it opens, and
+opens as before. No size is a clean limit on memory. On 2 GiB nodes
+running the code before this change, with a write as the first request
+after each restart: 62 MiB waiting, no kill seen in 9 restarts (peak up to
+1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988 MiB; 125 MiB in 16
+small writes, 9 of 9 up (peak up to 1,536 MiB), while one write of 125 MiB
+was killed three times. A read followed by a write can still get such
+a node killed (DW-1214). A start can also be killed near the final commit
+and come up on the next one: seen once, at 1,908 MiB, with the cause
+suspected and not measured. One write large enough is never split, and can
+kill the node on every restart.
+
+A node that is killed while it builds those lots leaves what it stored, which
+is deleted only after a later commit. So that a node killed again and again
+does not go on adding to it, lots are switched off for a tenant once three
+starts within a day, on nodes with at least as much memory, have had their node
+killed, or stopped, while building them or committing what they built. A start
+that fails with its node still running does not count, unless the store also
+refuses to delete its note; if it fails at or after the final upload its files
+stay until a later commit. The next starts replay the whole backlog into
+memory, as before this change, and so hold as much memory as the backlog takes,
+with no bound. That is logged as a warning naming the tenant, and counted in
+`vellev_replays_without_lots_total`; a node killed soon after may not have been
+scraped, so the warning is the reliable sign. If such a node opens the tenant
+and stays up, there is nothing to do: lots are tried again after the tenant's
+next commit. If it is killed, start it with more memory. Waiting a day has lots
+tried again, and does not help a node too small to finish.
+
+A node no longer opens every tenant with a backlog of log at once. It first
+sizes what each has to replay, four tenants at a time. A tenant with nothing
+to replay then opens as before, waiting for no other tenant's open. It can
+wait for the sizing: should the store stop answering for the logs of four
+tenants being sized, no other tenant with anything written is opened until
+the requests of one time out, which takes some minutes at the default
+settings. At most
+four with up to 16 MiB (or a lot, if less) open at once. The rest open one at
+a time, in turn, and with
+a bound on unflushed rows only once a lot fits under it; writes are refused
+with 429 where they would take that room. A request for a tenant still
+opening after 25 seconds, a read with no read copy among them, is answered
+503 with a `retry-after`, while the open goes on. An open that gets no
+further, for about eleven minutes at the default settings, is given up and
+tried again when next asked for. Should work of it that cannot be stopped
+leave no room, tenants with a backlog are refused until it ends; see
+`vellev_opens_abandoned_bytes`.
+
+This keeps a node from being killed for opening many backlogs together only
+where the tenants it has loaded come to 1,229 MiB or less, the backlog
+counted. Above that no claim is made. Small opens do not limit what is
+loaded, and neither do tenants already open.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a
@@ -390,9 +466,11 @@ whole (write beside it and rename), so that none is read half-written.
 - **A text is cut to 51,200 characters before a local model is given
   it.** No model here reads more than 512 tokens of a text, so most
   vectors are unchanged. One can differ where much of the text before
-  the cut is what a tokenizer makes one token of or none: words longer
-  than a hundred characters (long hex, base64, URLs without a break),
-  white space, control characters and characters of no width.
+  the cut is what a tokenizer makes one token of or none: unbroken runs
+  of more than a hundred letters and digits, such as long hex, white
+  space, control characters and characters of no width. A
+  text-embeddings-inference server is given the whole text, so of such a
+  text it reads further than a local model does.
 - **Bedrock calls are the node's**, ten in all, shared among the regions
   it calls and every size of Titan in a region, each region with a call
   kept for searches: writes have 8, 4, 2, 1 or 1 calls at once in each
@@ -524,9 +602,10 @@ whole (write beside it and rename), so that none is read half-written.
   see the README. `vellev-storage`'s `State` gains `search_counted`,
   `keyword_counted` and `hybrid_counted`, which add what a search did to a
   `Work`; the uncounted forms are unchanged.
-- **Vectors are never held in memory by a node with a cache directory.**
-  A tenant whose vectors the cache cannot take, or whose disk does not
-  answer, does not open, and is `unavailable` until it does.
+- **Vectors are never held in memory by a node with a cache directory**,
+  unless each copy fetched is taken away again before it is read. A tenant
+  whose vectors the cache cannot take, or whose disk does not answer, does
+  not open, and is `unavailable` until it does.
 - **A merge gathers its vectors in the cache directory**, in a file of its
   own that becomes the merged segment's copy: what it holds in memory falls
   by its vectors' bytes at every stage but their upload, where it holds a
@@ -544,6 +623,12 @@ whole (write beside it and rename), so that none is read half-written.
   in memory; one that forwards `put_spilled` forwards
   `spilled_up_in_parts_of` too, or its merges are reckoned to hold whole
   frames as they go up.
+- **Three things about the disk cache show in the metrics** (DW-1174):
+  `vellev_cache_copy_failures_total`, copies the cache failed to make;
+  `vellev_cache_vectors_held_total`, segments' vectors held as built or in
+  memory as their copy was taken away each time it was fetched; and
+  `vellev_cache_loading_wait_seconds`, how long each wait for a turn at a
+  large file took.
 - **Every object read carries `version`**: 32 hexadecimal characters, a
   hash of its properties and vector (docs/compatibility.md says exactly
   how), from `GET …/objects/{id}`, `/list`, `/nearest`, `/keyword` and
@@ -846,8 +931,15 @@ whole (write beside it and rename), so that none is read half-written.
   besides, what a node commits together with other writers' requests.
 - Two runs with the same state file: the second is refused. Two with
   different ones are not kept apart, but the ledger is written only over
-  what was read, at the version it was read at: a run that finds it
-  written under it stops.
+  what was read, at the version it was read at. A run that finds it
+  written under it by another import stops; one that meets a late write
+  of its own import carries on where it is copying or removing that
+  object, and otherwise stops saying to run it again. Carrying on, it
+  asks Weaviate again for an object whose entry is of a later change than
+  it read, and stops where it was removing an object Weaviate holds
+  again. A run also stops at
+  its end if the note of a collection is gone, or names no run or one
+  other than itself, unless the import of it was ended.
 - A node of 0.1 among those asked refuses a write conditional on a
   version; the run stops at it, saying so, with or without
   `--skip-refused`.

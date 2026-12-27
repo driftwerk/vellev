@@ -33,6 +33,7 @@ use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use vellev_node::{BackupStage, Node};
+use vellev_storage::cache_counts::CacheCounts;
 use vellev_storage::failures::{CoordinatorFault, CoordinatorOp, Failures, StoreFault, StoreOp};
 use vellev_storage::timings::{CommitKind, Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
 use vellev_storage::Work;
@@ -195,6 +196,8 @@ pub(crate) struct Sources {
     pub cache: Option<Arc<CacheWatch>>,
     /// What the cache's size limit has done, if there is one.
     pub cache_stats: Option<CacheStatsSource>,
+    /// The waits for other nodes that stop.
+    pub handovers: Arc<crate::handovers::HandOvers>,
     /// The sampler of recall, if the node samples any.
     pub recall: Option<crate::sampler::Sampler>,
     /// The node from when it is made, which may be before it is served
@@ -213,6 +216,7 @@ impl Default for Sources {
             ))),
             cache: None,
             cache_stats: None,
+            handovers: Arc::default(),
             recall: None,
             waiting: Arc::default(),
         }
@@ -947,6 +951,21 @@ impl Collector for Counted {
             let counter = ConstCounter::new(count.load(std::sync::atomic::Ordering::Relaxed));
             counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
         }
+        let mut family = encoder.encode_descriptor(
+            "hand_over_waits",
+            "Waits of a write for a node that was stopping to let its tenant go, by how each ended: let_go, or given up as the time was up (timed_out), too much waited already (no_room) or this node was stopping too (stopping); a caller that stopped waiting is not counted, and a write that waits for one node after another is counted for each",
+            None,
+            MetricType::Counter,
+        )?;
+        for (outcome, count) in self.sources.handovers.ended() {
+            ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
+        }
+        gauge_of(self.sources.handovers.waiting_bytes()).encode(encoder.encode_descriptor(
+            "hand_over_waiting_bytes",
+            "Bytes of the bodies of writes that wait now for a node that is stopping to let their tenant go, each counted as at least 64 KiB",
+            None,
+            MetricType::Gauge,
+        )?)?;
         if let Some(stats) = self
             .sources
             .cache_stats
@@ -1062,6 +1081,32 @@ impl Collector for Counted {
                 )?;
             }
         }
+        // As the cache's other series, only of a node that has one.
+        if self.sources.cache.is_some() {
+            let cache = CacheCounts::process();
+            for (name, help, count) in [
+                (
+                    "cache_copy_failures",
+                    "Copies of files (links of one to a new name among them) the cache failed to make on local disk, as the disk refused (full, or a directory it may not write) or did not answer in time; merges' vectors as they are gathered or read back to go up are counted apart, in merge_spill_failures. A turn to write a copy that is not had is left out, and files not copied for want of room are in cache_writes_skipped",
+                    cache.copies_failed(),
+                ),
+                (
+                    "cache_vectors_held",
+                    "Times a segment's vectors were not read from the cache's copy, taken away each time it was fetched, as a cache with too little room may do, and were held instead: read whole into memory on a load, or as built (a merge's in the mapping of the file it was gathered in)",
+                    cache.vectors_held(),
+                ),
+            ] {
+                let counter = ConstCounter::new(count);
+                counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
+            }
+            let waits = ConstSeconds(cache.loading_waits());
+            waits.encode(encoder.encode_descriptor(
+                "cache_loading_wait_seconds",
+                "How long each wait for a turn to read or write a whole large file on local disk took, however it ended: with a turn, told to ask again, or given up by whoever waited",
+                None,
+                waits.metric_type(),
+            )?)?;
+        }
         if let Some(recall) = &self.sources.recall {
             recall.encode(&mut encoder)?;
         }
@@ -1132,6 +1177,20 @@ impl Collector for Counted {
                 gauge.metric_type(),
             )?)?;
         }
+        let counter = ConstCounter::new(node.replays_without_lots());
+        counter.encode(encoder.encode_descriptor(
+            "replays_without_lots",
+            "Openings of a tenant that replayed its backlog without building lots, as starts that built them ended early three times within a day: if such an open kills the node, start it with more memory. A node killed soon after may not have been scraped: the warning in its log, which names the tenant, is the reliable sign",
+            None,
+            counter.metric_type(),
+        )?)?;
+        let gauge = gauge_of(node.opens_abandoned_bytes());
+        gauge.encode(encoder.encode_descriptor(
+            "opens_abandoned_bytes",
+            "About how many bytes are held by openings of tenants given up for getting no further, whose work has not ended: while they leave no room, tenants with a backlog are not opened",
+            None,
+            gauge.metric_type(),
+        )?)?;
         if let Some(budget) = node.memory_budget() {
             let gauge = gauge_of(budget);
             gauge.encode(encoder.encode_descriptor(
@@ -1144,7 +1203,7 @@ impl Collector for Counted {
         let gauge = ConstGauge::new(i64::try_from(node.unsettled()).unwrap_or(i64::MAX));
         gauge.encode(encoder.encode_descriptor(
             "tenants_unsettled",
-            "Tenants this node writes for with a flush or merge due or under way",
+            "Tenants this node writes for with a flush or merge due or under way; a merge there is no room for stays due until there is, with no time limit (for memory, see vellev_merges_skipped_total{reason=\"no_room_in_memory\"})",
             None,
             gauge.metric_type(),
         )?)?;
