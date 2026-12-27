@@ -492,7 +492,7 @@ impl Passages {
             })
             .map(|entry| entry.unwrap().metadata().unwrap().len() / (DIMENSIONS as u64 * 4))
             .sum();
-        let fixture = Fixture::at(fixture);
+        let fixture = Fixture::at(fixture).expect("the fixture");
         let current = fixture.passages(rows, 1).expect("the fixture's passages");
         Passages {
             fixture,
@@ -3538,6 +3538,7 @@ async fn load(bench: Bench, running: Running) {
     // load: the node gives only seconds between ready and the start.
     let queries: Arc<Vec<Vec<f32>>> = Arc::new(
         Fixture::at(&bench.fixture)
+            .expect("the fixture")
             .queries("queries")
             .expect("the fixture's queries")
             .into_iter()
