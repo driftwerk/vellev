@@ -1,8 +1,11 @@
 //! DW-1052 scratch, not for main: what one tenant's reload holds, at its
 //! peak above its start and at rest, with 16,384 and 4,096 rows' text
 //! tokenized at once. All threads, at the allocator's real sizes.
-//! Fixed before any run: if 4,096 saves under 60 MiB of the peak at 5
-//! segments (medians of three), the choice is looked at again.
+//! Each reload is opened under an account of its own, as a node opens it.
+//! Limits fixed before any run, on medians of six:
+//! - if 4,096 saves under 60 MiB of the peak at 5 segments, the choice is
+//!   looked at again;
+//! - a load at 4,096 may be at most 10% slower than at 16,384.
 
 mod common;
 
@@ -13,6 +16,7 @@ use std::time::Instant;
 use common::*;
 use object_store::local::LocalFileSystem;
 use tikv_jemallocator::{Jemalloc, usable_size};
+use vellev_storage::account::Account;
 
 struct Counting;
 static NOW: AtomicUsize = AtomicUsize::new(0);
@@ -62,7 +66,7 @@ static COUNTING: Counting = Counting;
 
 const DIMENSIONS: usize = 768;
 const CHUNKS: [usize; 2] = [16_384, 4_096];
-const ROUNDS: usize = 3;
+const ROUNDS: usize = 6;
 
 fn mib(bytes: usize) -> f64 {
     bytes as f64 / f64::from(1 << 20)
@@ -70,7 +74,7 @@ fn mib(bytes: usize) -> f64 {
 
 fn median(mut of: Vec<f64>) -> f64 {
     of.sort_by(f64::total_cmp);
-    of[of.len() / 2]
+    (of[(of.len() - 1) / 2] + of[of.len() / 2]) / 2.0
 }
 
 fn next(seed: &mut u64) -> u64 {
@@ -155,21 +159,25 @@ struct Reload {
     seconds: f64,
 }
 
-async fn reload(cluster: &Cluster, at_once: usize) -> Reload {
+async fn reload(cluster: &Cluster, at_once: usize, held_at_once: usize) -> Reload {
     vellev_storage::tokenize_at_once(at_once);
     let committed = cluster.committed().await;
+    // Made before the first reading and dropped after the last, so its own
+    // few KiB are in neither figure: it is there to say whose the work is,
+    // and is the same whatever the chunk size.
+    let account = Account::new();
     let before = NOW.load(Ordering::SeqCst);
     PEAK.store(before, Ordering::SeqCst);
     let started = Instant::now();
-    let follower = Follower::open(cluster.key.clone(), cluster.blobs.clone(), &committed)
-        .await
-        .unwrap();
+    let open = Follower::open(cluster.key.clone(), cluster.blobs.clone(), &committed);
+    let follower = account.of(open).await.unwrap();
     let seconds = started.elapsed().as_secs_f64();
     let peak = PEAK.load(Ordering::SeqCst).saturating_sub(before);
     let rest = NOW.load(Ordering::SeqCst).saturating_sub(before);
     let tokens = follower.partition().replayed().tokenized_at_once;
     drop(follower);
     let left = NOW.load(Ordering::SeqCst).saturating_sub(before);
+    drop(account);
     vellev_storage::tokenize_at_once(vellev_storage::TOKENIZED_AT_ONCE);
     println!(
         "reload at_once={at_once} peak_mib={:.1} rest_mib={:.1} seconds={seconds:.2} \
@@ -178,7 +186,8 @@ async fn reload(cluster: &Cluster, at_once: usize) -> Reload {
         mib(rest),
         mib(left),
     );
-    assert!(tokens > 0 && tokens <= at_once, "the chunk size did not take");
+    assert_eq!(tokens, held_at_once, "the chunk size did not take");
+    assert!(peak > 0 && rest > 0, "nothing was counted: {peak}, {rest}");
     Reload {
         peak: mib(peak),
         rest: mib(rest),
@@ -190,24 +199,29 @@ async fn reload(cluster: &Cluster, at_once: usize) -> Reload {
 async fn what_one_tenants_reload_holds() {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     assert_eq!(cores, 3, "run under taskset -c 0-2");
-    let layouts: [(&str, Vec<usize>); 3] = [
-        ("five", vec![18_700; 5]),
-        ("eleven", vec![8_500; 11]),
+    // Beside each layout, the rows' tokens one segment must be found to
+    // have held at once, for each of CHUNKS.
+    let layouts: [(&str, Vec<usize>, [usize; 2]); 3] = [
+        ("five", vec![18_700; 5], [16_384, 4_096]),
+        ("eleven", vec![8_500; 11], [8_500, 4_096]),
         (
             "uneven",
             vec![34_000, 26_000, 17_000, 9_000, 4_000, 2_000, 1_000, 500],
+            [16_384, 4_096],
         ),
     ];
-    for (layout, sizes) in layouts {
+    for (layout, sizes, held) in layouts {
         assert_eq!(sizes.iter().sum::<usize>(), 93_500);
         println!("layout {layout}: {sizes:?}");
         let (cluster, _dir, _cache) = written(&sizes).await;
         // What a first open sets up for the process is not counted.
-        reload(&cluster, CHUNKS[0]).await;
+        reload(&cluster, CHUNKS[0], held[0]).await;
         let mut measured: [Vec<Reload>; 2] = [Vec::new(), Vec::new()];
-        for _ in 0..ROUNDS {
-            for (arm, at_once) in CHUNKS.into_iter().enumerate() {
-                measured[arm].push(reload(&cluster, at_once).await);
+        for round in 0..ROUNDS {
+            // Each chunk size goes first in every other round.
+            let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+            for arm in order {
+                measured[arm].push(reload(&cluster, CHUNKS[arm], held[arm]).await);
             }
         }
         let of =
@@ -233,5 +247,11 @@ async fn what_one_tenants_reload_holds() {
             };
             println!("verdict chunk_saving: {verdict}");
         }
+        let verdict = if slower <= 0.10 {
+            "within 10%"
+        } else {
+            "over 10%"
+        };
+        println!("verdict load_time {layout}: {verdict}");
     }
 }
