@@ -3,8 +3,9 @@
 //!
 //! The queue is the process's, and the end of any round moves it on. These
 //! tests tell which call moved it, so they live in a file of their own,
-//! where no round runs but theirs, and run one at a time in it. The test
-//! itself holds the repair, so that no tenant's repair ending wakes another.
+//! where no round runs but theirs, and run one at a time in it. The first
+//! two hold the repair themselves, so that no tenant's repair ending wakes
+//! another.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -208,9 +209,12 @@ async fn a_repair_that_ends_wakes_one_tenant_only() {
     queued(&beta, 1).await;
     let gamma = node.tenant(&tenant("gamma")).await.unwrap();
     queued(&gamma, 2).await;
+    // The third's own repair is held, so that its round cannot end first.
+    let held = gamma.writer().hold_index_repairs();
     gate.release.notify_one();
     until("the second's repair", || lacking(&beta) == 0).await;
     assert_eq!(gamma.rounds_ended(), 1, "woken beside the one ahead");
+    held.release.notify_one();
     until("the third's repair", || {
         lacking(&gamma) == 0 && gamma.rounds_ended() > 1
     })
