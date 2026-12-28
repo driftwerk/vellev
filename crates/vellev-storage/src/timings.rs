@@ -337,7 +337,7 @@ pub const BOUNDS: [f64; 22] = {
 
 /// One histogram of seconds.
 #[derive(Debug, Default)]
-struct Histogram {
+pub(crate) struct Histogram {
     /// How many fell in each bucket: at most its bound and over the one
     /// before; the last, past every bound. The count is their sum, worked
     /// out as they are read, so that a read made while one is observed
@@ -351,7 +351,7 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn observe(&self, took: Duration) {
+    pub(crate) fn observe(&self, took: Duration) {
         let seconds = took.as_secs_f64();
         let bucket = BOUNDS
             .iter()
@@ -374,7 +374,7 @@ impl Histogram {
         }
     }
 
-    fn read(&self) -> Seconds {
+    pub(crate) fn read(&self) -> Seconds {
         let each: [u64; BOUNDS.len() + 1] =
             std::array::from_fn(|bucket| self.buckets[bucket].load(Ordering::Relaxed));
         let mut cumulative = 0;

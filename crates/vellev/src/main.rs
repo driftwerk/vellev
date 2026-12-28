@@ -112,6 +112,11 @@ enum BackupAction {
     /// Show what shipping the tenant's history is doing: how far it has
     /// got, and how long what waits has waited. Changes nothing.
     Status,
+    /// Start the tenant's shipping again after the coordinator's database
+    /// was restored to an earlier time and left it stalled. Read the runbook
+    /// first: what is wanted of the history the database lost is restored
+    /// before this, and clients fetch everything again after it.
+    ShippingRestart,
     /// Put the tenant back as it stood at a moment, a commit, a backup, or what was shipped.
     #[command(group(clap::ArgGroup::new("to").required(true)))]
     Restore {
@@ -491,6 +496,7 @@ async fn main() -> Result<ExitCode> {
             // Uploads cut off by the stop are aborted on tasks of their
             // own, which a process that exits now would never run.
             let aborting = vellev_storage::blobs::Aborts::process();
+            let began = std::time::Instant::now();
             let left = tokio::select! {
                 left = aborting.finished(drain) => left,
                 () = asked(asked_to_stop, 2) => aborting.pending(),
@@ -504,7 +510,8 @@ async fn main() -> Result<ExitCode> {
                      the bucket's rule for incomplete uploads removes their parts"
                 ),
             }
-            tracing::info!("vellev stopped");
+            // How long the uploads' aborts were waited for.
+            tracing::info!(aborts = ?began.elapsed(), "vellev stopped");
             Ok(ExitCode::SUCCESS)
         }
         Command::Coordinator(CoordinatorAction::RenewEra { database_url }) => {
@@ -542,6 +549,9 @@ async fn main() -> Result<ExitCode> {
                 BackupAction::List => serde_json::to_value(tenant.backups().await?)?,
                 BackupAction::Points => serde_json::to_value(tenant.restore_points().await?)?,
                 BackupAction::Status => serde_json::to_value(tenant.backup_status().await?)?,
+                BackupAction::ShippingRestart => {
+                    serde_json::to_value(tenant.restart_shipping().await?)?
+                }
                 BackupAction::Restore {
                     at,
                     position,
