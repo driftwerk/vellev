@@ -14138,6 +14138,18 @@ async fn written(held: &Tenant, rows: std::ops::Range<u64>) -> LogPosition {
     position.expect("some rows")
 }
 
+/// [`until`] for what waits on an index build, which takes a debug build
+/// longer than that gives.
+async fn until_repaired(what: &str, holds: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while !holds() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} never came"));
+}
+
 /// Damage every index file `cluster` holds; returns how many.
 async fn damage_indexes(cluster: &Cluster) -> usize {
     let files = cluster.store.list("").await.unwrap();
@@ -14190,16 +14202,171 @@ async fn an_idle_restored_tenant_is_given_every_index_it_lost() {
     node.restore(&acme, Point::Position(last), RequestId::generate())
         .await
         .unwrap();
-    for _ in 0..3_000 {
-        if node.segments().index_missing == 0 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!(
-        "{} segments still lack their index files",
-        node.segments().index_missing
+    until_repaired("segments still lack their index files", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(opened.rounds_asked_for_indexes(), 1);
+    assert_eq!(
+        opened.read(|state| state.segments().count()),
+        2,
+        "merged, so that nothing was repaired"
     );
+}
+
+/// A restore that leaves no index file missing asks for no round.
+#[tokio::test]
+async fn a_restore_with_no_index_missing_asks_for_no_round() {
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    assert!(node
+        .set_restore_window(&acme, Some(Duration::from_secs(60 * 60)))
+        .await
+        .unwrap());
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    let last = written(&opened, 1..101).await;
+    opened.flush().await.unwrap();
+    node.restore(&acme, Point::Position(last), RequestId::generate())
+        .await
+        .unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(opened.rounds_asked_for_indexes(), 0);
+}
+
+/// A tenant restored from a backup whose index file is damaged is given one
+/// with nothing written to it and no timed round due.
+#[tokio::test]
+async fn a_tenant_restored_from_a_backup_is_given_the_index_it_lost() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let backups: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let settings = || Settings {
+        backups: Some(backups.clone()),
+        backups_scheduled: false,
+        ..indexing(&cluster, 50_000)
+    };
+    let node = cluster.node_from(settings());
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    let backup = node.back_up(&acme).await.unwrap();
+    let kept = backups.list("").await.unwrap();
+    let kept: Vec<_> = kept
+        .iter()
+        .filter(|file| file.key.ends_with(".index"))
+        .collect();
+    assert_eq!(kept.len(), 1, "no index was backed up");
+    let mut bytes = backups.get(&kept[0].key).await.unwrap().to_vec();
+    *bytes.last_mut().unwrap() ^= 0xff;
+    backups.put(&kept[0].key, Bytes::from(bytes)).await.unwrap();
+
+    node.restore_backup(&acme, backup.id, RequestId::generate())
+        .await
+        .unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(opened.rounds_asked_for_indexes(), 1);
+    until_repaired("the restored segment was given no index", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+}
+
+/// A tenant whose round finds another's repair under way is woken when that
+/// ends, with nothing written and no timed round due.
+#[tokio::test]
+async fn a_tenant_waiting_for_a_repair_is_woken_when_it_ends() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let (acme, beta) = (tenant("acme"), tenant("beta"));
+    for id in [&acme, &beta] {
+        node.create_tenant(id).await.unwrap();
+        let opened = node.tenant(id).await.unwrap();
+        opened
+            .write(vec![schema(EmbeddingProvider::None)])
+            .await
+            .unwrap();
+        written(&opened, 1..4_101).await;
+        opened.flush().await.unwrap();
+    }
+    node.shutdown().await;
+    assert_eq!(damage_indexes(&cluster).await, 2);
+
+    let node = cluster.node_from(indexing(&cluster, 100));
+    let first = node.tenant(&acme).await.unwrap();
+    let gate = first.writer().hold_index_repairs();
+    written(&first, 5_000..5_100).await;
+    tokio::time::timeout(Duration::from_secs(30), gate.reached.notified())
+        .await
+        .expect("no repair was begun");
+    // A flush, for a round, which finds the repair taken.
+    let other = node.tenant(&beta).await.unwrap();
+    written(&other, 5_000..5_100).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(node.segments().index_missing, 2);
+    gate.release.notify_one();
+    until_repaired("the tenant that waited was not woken", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+}
+
+/// A repair that fails asks for one more round while another segment can be
+/// tried, and for none once each has failed.
+#[tokio::test]
+async fn a_failed_repair_asks_for_a_round_only_while_another_can_be_tried() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    assert!(node
+        .set_restore_window(&acme, Some(Duration::from_secs(60 * 60)))
+        .await
+        .unwrap());
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    written(&opened, 4_101..8_201).await;
+    opened.flush().await.unwrap();
+    let last = written(&opened, 8_201..8_202).await;
+    drop(opened);
+    node.shutdown().await;
+    assert_eq!(damage_indexes(&cluster).await, 2);
+
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    node.tenant(&acme).await.unwrap();
+    cluster.store.fault(Some(("index", Fault::Fails)));
+    node.restore(&acme, Point::Position(last), RequestId::generate())
+        .await
+        .unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    let writer = opened.writer().clone();
+    until_repaired("the second segment was not tried", || {
+        writer.index_repairs_given_up() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(writer.index_repairs_given_up(), 2);
+    assert_eq!(node.segments().index_missing, 2);
+    cluster.store.fault(None);
 }
 
 /// One tenant's index repair, held, keeps no other tenant's rows pass from
@@ -14238,20 +14405,20 @@ async fn a_repair_under_way_holds_up_no_other_tenants_rows_pass() {
     let other = node.tenant(&beta).await.unwrap();
     let passes = other.rows_passes();
     let mut made = false;
-    // Each of these flushes has a round run; another test's pass may be
-    // under way at one of them.
-    for from in (0..2_000).step_by(100) {
-        written(&other, 10_000 + from..10_100 + from).await;
+    // Each of these flushes has a round run; other tests' passes, one at a
+    // time in the process, may be under way at many of them.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut from = 10_000;
+    while !made && std::time::Instant::now() < deadline {
+        written(&other, from..from + 100).await;
+        from += 100;
         tokio::time::sleep(Duration::from_millis(100)).await;
         made = other.rows_passes() > passes;
-        if made {
-            break;
-        }
     }
     assert!(made, "no rows pass while another tenant's repair was held");
     assert_eq!(node.segments().index_missing, 1, "the repair was not held");
     gate.release.notify_one();
-    until("the repair never committed", || {
+    until_repaired("the repair never committed", || {
         node.segments().index_missing == 0
     })
     .await;

@@ -522,8 +522,24 @@ pub(crate) struct Loaded {
     /// What its rows and indexes come to, if worked out as they were built.
     pub parts: Option<Parts>,
     /// The index file the manifest named for it as these indexes were made,
-    /// if it has been adopted: a manifest naming another is loaded afresh.
+    /// if it has been adopted and that file was taken: a load whose
+    /// manifest names another takes up that file alone.
     pub index_key: Option<String>,
+    /// Set where the file its entry names was not taken.
+    pub not_taken: Option<NotTaken>,
+}
+
+/// That the index file a segment's entry names was not taken by this copy,
+/// which searches as it did before. Kept with the segment, so that it is
+/// adopted with the state that holds it and goes when the segment does.
+#[derive(Debug, Clone)]
+pub(crate) struct NotTaken {
+    /// The file not taken: one named since is tried at once.
+    pub index: String,
+    /// How many times in a row it was not.
+    pub tries: u32,
+    /// Not tried again before this.
+    pub until: tokio::time::Instant,
 }
 
 impl Loaded {
@@ -537,6 +553,7 @@ impl Loaded {
             tokenized_at_once: 0,
             parts: None,
             index_key: None,
+            not_taken: None,
         }
     }
 
@@ -571,6 +588,7 @@ impl Loaded {
             // Worked out again, of the indexes it has now.
             parts: None,
             index_key: Some(index_key),
+            not_taken: None,
             ..self.clone()
         })
     }
@@ -735,6 +753,9 @@ struct Segment {
     resident: usize,
     /// What its rows and indexes come to, for a merge's reckoning.
     parts: Parts,
+    /// Set where the index file [`Self::meta`] names was not taken: the
+    /// segment then lacks it, whatever it searches with.
+    not_taken: Option<NotTaken>,
 }
 
 impl Segment {
@@ -2518,10 +2539,11 @@ pub(crate) struct Missing {
     vectors: Arc<Column>,
 }
 
-/// What a curve pass is reckoned to hold for each row of a segment, its two
-/// lists of rows as they grow, and besides them, its samples and what each
-/// thread of the pool works with.
+/// What a curve pass is reckoned to hold for each row of a segment: its two
+/// lists of rows, as they grow.
 const CURVE_ROW_BYTES: usize = 96;
+/// And what it is reckoned to hold however many rows there are: its samples,
+/// and what each thread of its pool works with.
 const CURVE_FIXED_BYTES: usize = 8 << 20;
 
 impl Missing {
@@ -2597,8 +2619,9 @@ pub(crate) struct Unindexed {
     pub key: String,
     /// The index file the segment's entry names, if any.
     pub listed: Option<String>,
-    /// The clustered indexes it holds already, with their dimensions.
-    held: Vec<(CollectionId, Arc<ClusteredIndex>, usize)>,
+    /// The clustered indexes it holds already, with their dimensions and,
+    /// but for a collection dropped since, their metric.
+    held: Vec<(CollectionId, Arc<ClusteredIndex>, usize, Option<Distance>)>,
     /// The collections searched by a scan.
     scanned: Vec<Scanned>,
     file: Arc<SegmentFile>,
@@ -2670,14 +2693,16 @@ impl Unindexed {
         let held: Vec<_> = self
             .held
             .iter()
-            .map(|(_, index, dimensions)| (index.len(), *dimensions))
+            .map(|(_, index, dimensions, _)| (index.len(), *dimensions))
             .collect();
         repair_peak(training, &built, &held, self.listed.is_some())
     }
 
     /// Each collection searched by a scan given its index: the one in
     /// `listed`, the file the segment names, if that fits its vectors, and
-    /// otherwise one built here, as a merge would.
+    /// otherwise one built here, as a merge would. An index held already is
+    /// kept; where `listed` has one for its collection that does not fit,
+    /// the file is to be written anew, as though one had been built.
     pub fn build(
         &self,
         listed: &Stored,
@@ -2687,20 +2712,29 @@ impl Unindexed {
         let mut indexes: Vec<(CollectionId, Arc<ClusteredIndex>)> = self
             .held
             .iter()
-            .map(|(collection, index, _)| (*collection, index.clone()))
+            .map(|(collection, index, ..)| (*collection, index.clone()))
             .collect();
         let mut curves = Vec::new();
-        let mut built = false;
-        for scanned in &self.scanned {
-            let collection = scanned.collection;
-            let rows: Vec<(u32, &[f32])> = self
-                .file
+        let rows_of = |collection: CollectionId| -> Vec<(u32, &[f32])> {
+            self.file
                 .rows
                 .iter()
                 .enumerate()
                 .filter(|(_, row)| row.collection == collection)
                 .filter_map(|(row, _)| Some((row as u32, self.vectors.get(row)?)))
-                .collect();
+                .collect()
+        };
+        let mut built = self.held.iter().any(|(collection, _, _, distance)| {
+            listed
+                .get(collection)
+                .zip(*distance)
+                .is_some_and(|(index, distance)| {
+                    index.fit(distance, &rows_of(*collection)).is_err()
+                })
+        });
+        for scanned in &self.scanned {
+            let collection = scanned.collection;
+            let rows = rows_of(collection);
             let kept = listed
                 .get(&collection)
                 .filter(|index| index.fit(scanned.distance, &rows).is_ok());
@@ -2771,7 +2805,8 @@ impl State {
     /// Whether `segment` lacks an index file it is due.
     fn lacks_index(&self, segment: &Segment, above: usize) -> bool {
         let clustered = |index: &LayerIndex| matches!(index.vectors, Some(Vectors::Clustered(_)));
-        !self.scanned(segment, above).is_empty()
+        segment.not_taken.is_some()
+            || !self.scanned(segment, above).is_empty()
             || segment.meta.index.is_none() && segment.indexes.values().any(clustered)
     }
 
@@ -2795,7 +2830,8 @@ impl State {
                     let schema = self.catalog.schema(collection);
                     let dimensions =
                         schema.map_or(0, |schema| schema.embedding.dimensions as usize);
-                    (collection, index, dimensions)
+                    let distance = schema.map(|schema| schema.distance);
+                    (collection, index, dimensions, distance)
                 });
                 Unindexed {
                     key: segment.meta.key.clone(),
@@ -2861,6 +2897,7 @@ impl State {
             let after = indexes_bytes(&segment.indexes);
             segment.resident = (segment.resident + after).saturating_sub(before);
             reindexed_meta(&mut segment.meta, index, curves);
+            segment.not_taken = None;
         }
     }
 }
@@ -3482,7 +3519,12 @@ impl State {
                 tokenized_on: 0,
                 tokenized_at_once: 0,
                 parts: Some(segment.parts.clone()),
-                index_key: segment.meta.index.clone(),
+                // None where it was not taken, so that a load tries again.
+                index_key: match segment.not_taken {
+                    Some(_) => None,
+                    None => segment.meta.index.clone(),
+                },
+                not_taken: segment.not_taken.clone(),
             };
             (segment.meta.key.as_str(), loaded)
         })
@@ -3617,7 +3659,12 @@ impl State {
     ) -> Result<()> {
         let indexes = loaded.indexed(&meta.key, &self.catalog)?;
         let parts = loaded.parts_of(&indexes);
-        let Loaded { file, vectors, .. } = loaded;
+        let Loaded {
+            file,
+            vectors,
+            not_taken,
+            ..
+        } = loaded;
         let corrupt = |reason: &str| StorageError::corrupt(&meta.key, reason);
         if u32::try_from(file.rows.len()).is_err() {
             return Err(corrupt("more rows than a segment can number"));
@@ -3671,6 +3718,7 @@ impl State {
             indexes,
             dead,
             parts,
+            not_taken,
         });
         Ok(())
     }
@@ -4466,6 +4514,7 @@ impl State {
             indexes,
             dead,
             parts,
+            not_taken: None,
         };
         let segments: Vec<Segment> = self.segments.splice(run, [merged]).collect();
         Discarded {
@@ -4707,6 +4756,7 @@ impl State {
                 indexes,
                 dead,
                 parts,
+                not_taken: None,
             });
         }
         let flushed: HashSet<RowKey> = snapshot.tombstones.into_iter().collect();

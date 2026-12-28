@@ -732,6 +732,53 @@ async fn a_curve_pass_with_no_room_for_it_is_left_for_later() {
     assert_eq!(builds.bytes_taken(), 0, "held on to");
 }
 
+/// Curves are made one segment at a time, so one too large for the room
+/// there is holds back none that fits, and is counted.
+#[tokio::test]
+async fn a_curve_too_large_for_the_room_does_not_hold_back_one_that_fits() {
+    use std::sync::atomic::Ordering;
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await.merging_with(Merging {
+        clustered_above: 4_000,
+        ..Merging::default()
+    });
+    writer.commit(vec![wide("notes")]).await.unwrap();
+    let vectors = vectors();
+    for (from, rows) in [(0, ROWS), (ROWS, 4_100)] {
+        let batch: Vec<u32> = (0..rows).collect();
+        for chunk in batch.chunks(500) {
+            let upsert = |n: &u32| row("notes", from + n, vectors[*n as usize].clone());
+            writer
+                .commit(chunk.iter().map(upsert).collect())
+                .await
+                .unwrap();
+        }
+        writer.flush().await.unwrap();
+    }
+    drop(writer);
+    // Room for the curve of 4,100 rows, and not for that of 4,500.
+    let room = Arc::new(Under(std::sync::atomic::AtomicUsize::new(8_800_000)));
+    let builds = vellev_storage::MergeBuilds::new(1);
+    builds.fitting_in(room.clone());
+    let writer = read_as_before_curves(&cluster)
+        .await
+        .merging_among(builds.clone());
+    assert!(writer.curves_pass().await.unwrap().is_some());
+    let curved = |segments: Vec<SegmentMeta>| -> Vec<bool> {
+        segments.iter().map(|s| !s.probes.is_empty()).collect()
+    };
+    let held = |writer: &Writer| -> Vec<SegmentMeta> {
+        writer
+            .partition()
+            .read(|state| state.segments().cloned().collect())
+    };
+    assert_eq!(curved(held(&writer)), [false, true]);
+    assert_eq!(builds.curves_skipped(), 1);
+    room.0.store(1 << 30, Ordering::SeqCst);
+    assert!(writer.curves_pass().await.unwrap().is_some());
+    assert_eq!(curved(held(&writer)), [true, true]);
+}
+
 /// A writer of `cluster`'s partition, its lease free, that reads its
 /// segments as from before curves.
 async fn read_as_before_curves(cluster: &Cluster) -> Writer {

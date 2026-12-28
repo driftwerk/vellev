@@ -233,6 +233,8 @@ pub struct MergeBuilds {
     /// What the curve passes under way are reckoned to hold: see
     /// [`Self::curving`].
     curving: AtomicUsize,
+    /// See [`Self::curves_skipped`].
+    curves_skipped: AtomicU64,
 }
 
 /// A curve pass's reckoning, held against the node's merge memory until it
@@ -438,6 +440,7 @@ impl MergeBuilds {
             flushing: AtomicUsize::new(0),
             last_flush_reckoned: AtomicUsize::new(0),
             curving: AtomicUsize::new(0),
+            curves_skipped: AtomicU64::new(0),
         })
     }
 
@@ -554,6 +557,18 @@ impl MergeBuilds {
             bytes,
             _charge: charge,
         })
+    }
+
+    /// How many times a segment's curve has been left for a later pass, for
+    /// want of room in the merge memory.
+    #[doc(hidden)]
+    pub fn curves_skipped(&self) -> u64 {
+        self.curves_skipped.load(Ordering::SeqCst)
+    }
+
+    /// Count one such: how many there have been with it.
+    pub(crate) fn skip_curve(&self) -> u64 {
+        self.curves_skipped.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Count a merge passed over for want of room.

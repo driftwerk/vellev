@@ -1,7 +1,7 @@
 //! One node's part in the database: the tenants it writes for, each opened
 //! when first asked for and written to through one shared queue.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -1132,6 +1132,8 @@ struct Settling {
     maintained: AtomicU64,
     /// Passes over its segments' rows made.
     rows_passes: AtomicU64,
+    /// Rounds asked for because a restore left an index file missing.
+    index_rounds: AtomicU64,
 }
 
 /// A flush under way, from before it starts until it is counted. One
@@ -1539,6 +1541,13 @@ impl Tenant {
     #[doc(hidden)]
     pub fn rows_passes(&self) -> u64 {
         self.work.settling.rows_passes.load(Ordering::SeqCst)
+    }
+
+    /// How many rounds restores have asked for because they left an index
+    /// file missing. For tests.
+    #[doc(hidden)]
+    pub fn rounds_asked_for_indexes(&self) -> u64 {
+        self.work.settling.index_rounds.load(Ordering::SeqCst)
     }
 
     /// How many times writes refused for dead rows have woken the round that
@@ -2041,9 +2050,7 @@ impl Tenant {
             .restore_recorded(head.as_ref(), restore.clone(), adopting)
             .await
             .map_err(|error| self.work.told(error))?;
-        // A round now: the restore may have passed over a damaged index file,
-        // and the next timed round may be an hour off.
-        self.work.round_due.notify_one();
+        self.work.round_for_missing_indexes();
         Ok(Restored {
             restore,
             incarnation: self.work.writer.partition().incarnation(),
@@ -2471,29 +2478,50 @@ impl TenantWork {
         }
     }
 
+    /// Ask for a round now if a segment lacks its index file, as after a
+    /// restore that passed over a damaged one: the next timed round may be
+    /// an hour off. A tenant with none missing is not woken.
+    fn round_for_missing_indexes(&self) {
+        if self.writer.partition().figures().index_missing > 0 {
+            self.settling.index_rounds.fetch_add(1, Ordering::SeqCst);
+            self.round_due.notify_one();
+        }
+    }
+
     /// Give a segment the index file it lacks, if no other tenant is being
     /// given one: once the round's merges are done, as the build takes a
-    /// turn among the node's merge builds. While others are missing still,
-    /// one given asks for another round at once; a repair that fails, is
-    /// stopped or waits asks for none.
+    /// turn among the node's merge builds. A tenant that finds another's
+    /// repair under way is woken when it ends. While others are missing
+    /// still, one given asks for another round at once, and one that failed
+    /// or was stopped does only if another segment can be tried now.
     async fn reindexed(&self) {
         let missing = || self.writer.partition().figures().index_missing;
-        // The permit is for those with something to repair.
+        // The permit is for those with something to repair. A place kept in
+        // the queue of merge builds is given up where none is made now, as a
+        // turn granted it would sit idle.
         if missing() == 0 {
+            self.writer.give_up_repair_place();
             return;
         }
-        if let Ok(_one) = INDEX_REPAIRS.try_acquire() {
-            let flush_due = || self.flush_due();
-            let before = missing();
-            let repaired = self.writer.indexes_pass(&flush_due).await;
-            if let Err(error) = &repaired {
-                tracing::warn!(tenant = %self.id, %error, "a segment was not given its index file");
-            }
-            // A file a read copy lacked alone is taken up with no commit.
-            let after = missing();
-            if after > 0 && (matches!(repaired, Ok(Some(_))) || after < before) {
-                self.round_due.notify_one();
-            }
+        let Some(_turn) = RepairTurn::take(&self.writer, &self.round_due) else {
+            self.writer.give_up_repair_place();
+            return;
+        };
+        let flush_due = || self.flush_due();
+        let (before, given_up) = (missing(), self.writer.index_repairs_given_up());
+        let repaired = self.writer.indexes_pass(&flush_due).await;
+        if let Err(error) = &repaired {
+            tracing::warn!(tenant = %self.id, %error, "a segment was not given its index file");
+        }
+        // A file a read copy lacked alone is taken up with no commit.
+        let after = missing();
+        let went_on = after > 0 && (matches!(repaired, Ok(Some(_))) || after < before);
+        // The one given up on waits now, so this comes to each in turn once
+        // and then asks no more.
+        let next = self.writer.index_repairs_given_up() > given_up
+            && self.writer.index_repair_due();
+        if went_on || next {
+            self.round_due.notify_one();
         }
     }
 
@@ -3378,6 +3406,60 @@ static ROWS_PASSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1
 /// curves wait that out. A curve pass counts itself against the node's
 /// merge memory, as the repair's build does.
 static INDEX_REPAIRS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// The tenants that found [`INDEX_REPAIRS`] taken, first come first: each
+/// time it is let go, the first that still lacks an index file is woken, and
+/// no other.
+static REPAIRS_WAITING: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+
+type Waiting = (Weak<Writer>, Weak<tokio::sync::Notify>);
+
+fn repairs_waiting() -> std::sync::MutexGuard<'static, VecDeque<Waiting>> {
+    REPAIRS_WAITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The node's one index repair, held.
+struct RepairTurn(Option<tokio::sync::SemaphorePermit<'static>>);
+
+impl RepairTurn {
+    /// The turn for the tenant of `writer`, or `None`, the tenant noted to
+    /// be woken through `round_due`, if another's repair has it. Both under
+    /// the queue's lock, so that none lets go between the two.
+    fn take(writer: &Arc<Writer>, round_due: &Arc<tokio::sync::Notify>) -> Option<Self> {
+        let mut waiting = repairs_waiting();
+        let of_this = |(other, _): &Waiting| std::ptr::eq(other.as_ptr(), Arc::as_ptr(writer));
+        match INDEX_REPAIRS.try_acquire() {
+            Ok(permit) => {
+                waiting.retain(|one| !of_this(one));
+                Some(Self(Some(permit)))
+            }
+            Err(_) => {
+                if !waiting.iter().any(of_this) {
+                    waiting.push_back((Arc::downgrade(writer), Arc::downgrade(round_due)));
+                }
+                None
+            }
+        }
+    }
+}
+
+impl Drop for RepairTurn {
+    fn drop(&mut self) {
+        let mut waiting = repairs_waiting();
+        drop(self.0.take());
+        while let Some((writer, round_due)) = waiting.pop_front() {
+            let (Some(writer), Some(round_due)) = (writer.upgrade(), round_due.upgrade()) else {
+                continue;
+            };
+            if writer.partition().figures().index_missing > 0 {
+                round_due.notify_one();
+                break;
+            }
+        }
+    }
+}
 
 /// The node's one rows pass at a time, held: no tenant of this process
 /// makes a rows pass, nor counts one, until it is dropped. Waits for a pass

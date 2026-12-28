@@ -46,8 +46,8 @@ use crate::merge_builds::{
 use crate::mutation::{Batch, Mutation, Receipt, Unembedded, Vectorize, Weight};
 use crate::published::{FreesHeld, Published};
 use crate::state::{
-    self, Discarded, Figures, Fit, Indexes, Loaded, Merge, Merging, Names, Reckoning, Run, Shape,
-    Snapshot, State, Stored, PLANNED_FACTOR,
+    self, Discarded, Figures, Fit, Indexes, Loaded, Merge, Merging, Names, NotTaken, Reckoning,
+    Run, Shape, Snapshot, State, Stored, PLANNED_FACTOR,
 };
 use crate::stopping::{MergeStage, Stopping};
 use crate::timings::{
@@ -262,9 +262,6 @@ pub struct Partition {
     commits: Option<Arc<dyn Coordinator>>,
     /// What replaying commits into this copy has done.
     replayed: std::sync::Mutex<Replayed>,
-    /// Segments held behind the index file their manifest names, it having
-    /// not been taken: tried again at the next load.
-    index_behind: std::sync::Mutex<HashSet<String>>,
 }
 
 /// A weak, read-only look at a partition: it does not keep the partition in
@@ -980,7 +977,6 @@ impl Partition {
             replaying: std::sync::Mutex::new(None),
             commits: None,
             replayed: std::sync::Mutex::default(),
-            index_behind: std::sync::Mutex::default(),
         }
     }
 
@@ -1676,16 +1672,29 @@ impl Partition {
             let meta = meta.clone();
             let threads = threads.clone();
             async move {
-                if let Some(loaded) = held {
+                if let Some(mut loaded) = held {
                     // One whose entry names another index file than it was
                     // loaded with, as one given the file it lacked, takes up
                     // that file alone: its other files never change.
-                    let named = meta.index.is_none() || loaded.index_key == meta.index;
-                    let behind = !named || lock(&self.index_behind).contains(&meta.key);
-                    return Ok::<_, StorageError>(match behind {
-                        true => self.taking_index(loaded, &meta, &catalog).await?,
-                        false => loaded,
-                    });
+                    let named = meta.index.as_ref();
+                    let Some(index) = named.filter(|_| loaded.index_key != meta.index) else {
+                        loaded.not_taken = None;
+                        return Ok::<_, StorageError>(loaded);
+                    };
+                    let waits = loaded
+                        .not_taken
+                        .as_ref()
+                        .is_some_and(|note| note.index == *index && note.until > Instant::now());
+                    if waits {
+                        return Ok(loaded);
+                    }
+                    let _fetching = decodes
+                        .fetching(own)
+                        .await
+                        .ok_or_else(|| StorageError::Background("no leave to fetch".to_string()))?;
+                    return self
+                        .taking_index(loaded, index, &meta.key, &catalog)
+                        .await;
                 }
                 // Every segment's vectors are loaded at once, outside the
                 // bound on fetching ahead: a node maps them from its disk
@@ -1774,41 +1783,40 @@ impl Partition {
         Ok(state)
     }
 
-    /// `loaded`, held of the segment `meta` names, searching with the
-    /// clustered indexes of the file `meta` names, if that file is of this
-    /// segment and fits its rows. Otherwise as it is held, and noted to be
-    /// tried again at the next load.
+    /// `loaded`, held of the segment under `segment`, searching with the
+    /// clustered indexes of the file under `index`, if that file is of this
+    /// segment and fits its rows. Otherwise as it is held, noting on it that
+    /// the file was not taken, to be tried again at a load after a wait that
+    /// doubles each time.
     async fn taking_index(
         &self,
-        loaded: Loaded,
-        meta: &SegmentMeta,
+        mut loaded: Loaded,
+        index: &str,
+        segment: &str,
         catalog: &Arc<Catalog>,
     ) -> Result<Loaded> {
-        let Some(index) = &meta.index else {
-            lock(&self.index_behind).remove(&meta.key);
-            return Ok(loaded);
-        };
-        let stored = match self.read_index(index, &meta.key).await {
-            Ok(stored) => stored,
+        match self.read_index(index, segment).await {
+            Ok(stored) => {
+                let (catalog, key, held) = (catalog.clone(), index.to_string(), loaded.clone());
+                let taken = blocking(move || held.with_index(&stored, key, &catalog)).await?;
+                match taken {
+                    Some(taken) => return Ok(taken),
+                    None => tracing::warn!(key = %index, "a segment's index file does not fit it"),
+                }
+            }
             Err(error) => {
                 tracing::warn!(key = %index, %error, "a segment's index file is not taken up");
-                lock(&self.index_behind).insert(meta.key.clone());
-                return Ok(loaded);
-            }
-        };
-        let (catalog, index, held) = (catalog.clone(), index.clone(), loaded.clone());
-        let taken = blocking(move || held.with_index(&stored, index, &catalog)).await?;
-        match taken {
-            Some(taken) => {
-                lock(&self.index_behind).remove(&meta.key);
-                Ok(taken)
-            }
-            None => {
-                tracing::warn!(key = %meta.key, "a segment's index file does not fit it");
-                lock(&self.index_behind).insert(meta.key.clone());
-                Ok(loaded)
             }
         }
+        let before = loaded.not_taken.filter(|note| note.index == index);
+        let tries = before.map_or(0, |note| note.tries).saturating_add(1);
+        loaded.not_taken = Some(NotTaken {
+            index: index.to_string(),
+            tries,
+            until: Instant::now() + index_wait(tries),
+        });
+        loaded.index_key = None;
+        Ok(loaded)
     }
 
     /// Counts in [`Replayed`] how many threads made what logs applied
@@ -2084,6 +2092,8 @@ pub struct Writer {
     index_held_off: std::sync::Mutex<Option<Instant>>,
     /// How many index repair passes in a row have found no room.
     index_short: AtomicU64,
+    /// See [`Self::index_repairs_given_up`].
+    index_given_up: AtomicU64,
     /// The segments an index repair leaves as they are, each said once:
     /// over the cap on a build, or their file written by a newer release.
     index_left: std::sync::Mutex<HashSet<String>>,
@@ -2177,7 +2187,7 @@ pub struct Writer {
     /// gives way to a flush: see [`Reservation`].
     merge_place: std::sync::Mutex<Option<Reservation>>,
     /// Whether the place kept there is an index repair's, which a merge
-    /// round with nothing to do leaves: see [`Self::drop_repair_place`].
+    /// round with nothing to do leaves: see [`Self::give_up_repair_place`].
     place_is_repairs: AtomicBool,
     /// The stop of the index repair that has its turn and is not yet past
     /// stopping: clearing dead rows stops it.
@@ -2252,6 +2262,30 @@ impl Drop for MergeStopped {
         if let Some(stop) = lock(&self.under_way).take() {
             stop.stop();
         }
+    }
+}
+
+/// How long an index file is left after `failures` in a row to build, write
+/// or read it.
+fn index_wait(failures: u32) -> Duration {
+    INDEX_REPAIR_AGAIN
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(INDEX_REPAIR_AGAIN_AT_MOST)
+}
+
+/// The stop an index repair can be ended by, noted until this is dropped.
+struct Stoppable<'a>(&'a std::sync::Mutex<Option<Stop>>);
+
+impl<'a> Stoppable<'a> {
+    fn by(noted: &'a std::sync::Mutex<Option<Stop>>, stop: Stop) -> Self {
+        *lock(noted) = Some(stop);
+        Self(noted)
+    }
+}
+
+impl Drop for Stoppable<'_> {
+    fn drop(&mut self) {
+        lock(self.0).take();
     }
 }
 
@@ -2965,6 +2999,7 @@ impl Writer {
             index_failed: std::sync::Mutex::default(),
             index_held_off: std::sync::Mutex::new(None),
             index_short: AtomicU64::new(0),
+            index_given_up: AtomicU64::new(0),
             index_left: std::sync::Mutex::default(),
             flushes_asked: AtomicUsize::new(0),
             cleans_asked: AtomicUsize::new(0),
@@ -4619,6 +4654,7 @@ impl Writer {
             carrying: None,
             flushing: None,
             again_if_cut_short: false,
+            cut_short: false,
         }
     }
 
@@ -4882,6 +4918,8 @@ impl Writer {
         match stopping.unless_stopped(MergeStage::Uploading, put).await {
             Some(Ok(put)) => {
                 staged.putting.pop();
+                // A failed upload may have sent a write that lands yet.
+                staged.cut_short |= put.is_err();
                 put?;
             }
             Some(Err(failed)) => {
@@ -4929,6 +4967,7 @@ impl Writer {
         let index_key = meta.index.clone();
         let loaded = Loaded {
             index_key,
+            not_taken: None,
             file: Arc::new(file),
             vectors: Arc::new(vectors),
             indexes: Some(Arc::new(indexes)),
@@ -4982,31 +5021,46 @@ impl Writer {
             return Ok(None);
         };
         let missing = self.partition.read(State::curves_missing);
-        // One segment at a time, so the largest is the most it holds. It may
-        // run beside an index repair: left for a later pass if it does not
-        // fit in the merge memory now.
-        let Some(reckoned) = missing.iter().map(|missing| missing.reckoned()).max() else {
+        if missing.is_empty() {
             return Ok(None);
-        };
-        let Some(share) = self.merge_builds.curving(reckoned) else {
-            return Ok(None);
-        };
-        let gate = lock(&self.rows_pass_gate)
+        }
+        let mut gate = lock(&self.rows_pass_gate)
             .clone()
             .map(|gate| (gate, Handle::current()));
+        let builds = self.merge_builds.clone();
         let curves = blocking(move || {
-            if let Some((gate, runtime)) = gate {
-                gate.reached.notify_one();
-                runtime.block_on(gate.release.notified());
+            let mut curves = Vec::new();
+            for missing in missing {
+                // It may run beside an index repair: each is counted against
+                // the merge memory as it is made, and one that does not fit
+                // now is left for a later pass, the others made.
+                let Some(share) = builds.curving(missing.reckoned()) else {
+                    let skipped = builds.skip_curve();
+                    if skipped % SAID_PASSED_OVER == 1 {
+                        tracing::warn!(
+                            key = %missing.key,
+                            skipped,
+                            "a segment's curve is not made: there is no room in memory for it"
+                        );
+                    }
+                    continue;
+                };
+                if let Some((gate, runtime)) = gate.take() {
+                    gate.reached.notify_one();
+                    runtime.block_on(gate.release.notified());
+                }
+                if let Some(curve) = missing.curve() {
+                    curves.push((missing.key.clone(), curve));
+                }
+                drop(share);
             }
-            let curves = missing
-                .into_iter()
-                .filter_map(|missing| Some((missing.key.clone(), missing.curve()?)))
-                .collect::<Vec<_>>();
-            drop((passing, share));
+            drop(passing);
             curves
         })
         .await?;
+        if curves.is_empty() {
+            return Ok(None);
+        }
         self.commit_curves(curves).await
     }
 
@@ -5042,10 +5096,9 @@ impl Writer {
                 Err(_) => {
                     let failures = failed.get(&key).map_or(0, |(failures, _)| *failures);
                     let failures = failures.saturating_add(1);
-                    let wait = INDEX_REPAIR_AGAIN
-                        .saturating_mul(1 << (failures - 1).min(16))
-                        .min(INDEX_REPAIR_AGAIN_AT_MOST);
+                    let wait = index_wait(failures);
                     failed.insert(key, (failures, Instant::now() + wait));
+                    self.index_given_up.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }
@@ -5092,8 +5145,9 @@ impl Writer {
     }
 
     /// Give up the place an index repair kept as it gave way, there being
-    /// no repair left to take it up.
-    fn drop_repair_place(&self) {
+    /// no repair to take it up soon: a turn granted it would sit idle.
+    #[doc(hidden)]
+    pub fn give_up_repair_place(&self) {
         if self.place_is_repairs.swap(false, Ordering::SeqCst) {
             lock(&self.merge_place).take();
         }
@@ -5106,6 +5160,42 @@ impl Writer {
         let until = Instant::now() + INDEX_REPAIR_AGAIN;
         let mut failed = lock(&self.index_failed);
         failed.entry(key.to_string()).or_insert((0, until)).1 = until;
+        self.index_given_up.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many index repairs have failed or been stopped.
+    #[doc(hidden)]
+    pub fn index_repairs_given_up(&self) -> u64 {
+        self.index_given_up.load(Ordering::SeqCst)
+    }
+
+    /// Whether [`Self::indexes_pass`], asked now, would come to a segment to
+    /// repair: one lacks its index file that is not waiting, left, or too
+    /// large for the cap or the room, and nothing holds repairs off.
+    #[doc(hidden)]
+    pub fn index_repair_due(&self) -> bool {
+        let held = self.restoring.load(Ordering::SeqCst)
+            || self.is_primary_lost()
+            || self.is_closed()
+            || self.partition.state.reclaiming()
+            || self.merges_closed.load(Ordering::SeqCst)
+            || self.merges_spared.load(Ordering::SeqCst);
+        let now = Instant::now();
+        if held || lock(&self.index_held_off).is_some_and(|until| until > now) {
+            return false;
+        }
+        let above = self.merging.clustered_above;
+        let found = self.partition.read(|state| state.unindexed(above));
+        let most = self.merging.build_at_most.min(self.merge_builds.room());
+        let failed = lock(&self.index_failed);
+        let left = lock(&self.index_left);
+        found.iter().any(|unindexed| {
+            !left.contains(&unindexed.key)
+                && !failed
+                    .get(&unindexed.key)
+                    .is_some_and(|(_, until)| *until > now)
+                && unindexed.peak() <= most
+        })
     }
 
     /// Try no index repair for a while, one having been refused for memory:
@@ -5171,7 +5261,7 @@ impl Writer {
         lock(&self.index_failed)
             .retain(|key, _| found.iter().any(|unindexed| unindexed.key == *key));
         if found.is_empty() {
-            self.drop_repair_place();
+            self.give_up_repair_place();
             return Ok(None);
         }
         let cap = self.merging.build_at_most;
@@ -5206,7 +5296,7 @@ impl Writer {
         });
         self.note_repair_short(short_of_room);
         let Some(unindexed) = fits else {
-            self.drop_repair_place();
+            self.give_up_repair_place();
             if short_of_room {
                 self.hold_off_index_repairs();
             }
@@ -5263,7 +5353,7 @@ impl Writer {
         };
         // Before dead rows are looked for again, so that clearing them
         // begun from here on stops it.
-        *lock(&self.repair_stop) = Some(stopping.stop().clone());
+        let _stoppable = Stoppable::by(&self.repair_stop, stopping.stop().clone());
         if self.partition.state.reclaiming() {
             return Ok(None);
         }
@@ -5294,6 +5384,9 @@ impl Writer {
         // for a passing fault of the store's is not built again. Read only
         // with the turn held, being counted in what the build holds.
         let mut listed = Stored::default();
+        // Whether the file named is of no use, and another is to be written
+        // even if every index for it is held already.
+        let mut unusable_file = false;
         if let Some(index) = &unindexed.listed {
             let read = self.partition.read_index(index, &unindexed.key);
             let Some(read) = stopping.unless_stopped(MergeStage::Turn, read).await else {
@@ -5315,6 +5408,7 @@ impl Writer {
                     if !unusable {
                         return Err(error);
                     }
+                    unusable_file = true;
                 }
             }
         }
@@ -5341,7 +5435,7 @@ impl Writer {
                     segment: unindexed.key.clone(),
                     vectors: rebuilt.indexes.clone(),
                 };
-                let new = rebuilt.built || unindexed.listed.is_none();
+                let new = rebuilt.built || unusable_file || unindexed.listed.is_none();
                 let frame = new.then(|| encode_as(Kind::Index, format, &file));
                 Ok::<_, StorageError>((rebuilt, frame.transpose()?))
             });
@@ -7723,11 +7817,13 @@ struct Staged {
     /// A flush's, which each of its uploads keeps until it ends, awaited or
     /// not.
     flushing: Option<Arc<FlushShare>>,
-    /// Delete the files a second time, should an upload be aborted before
-    /// it ended, once a write it had sent can no longer land
+    /// Delete the files a second time, should an upload fail or be aborted,
+    /// once a write it had sent can no longer land
     /// ([`Blobs::lands_within`]). Only for files whose names no other
     /// upload will ever take.
     again_if_cut_short: bool,
+    /// Whether an upload has failed.
+    cut_short: bool,
 }
 
 impl Staged {
@@ -7766,7 +7862,7 @@ impl Drop for Staged {
         }
         let carrying = carrying.map(UnlessDeleted::new);
         let (blobs, keys) = (self.blobs.clone(), std::mem::take(&mut self.keys));
-        let again = self.again_if_cut_short;
+        let (again, failed) = (self.again_if_cut_short, self.cut_short);
         // Counted as on its way, as an upload's abort is, so that a
         // process that stops waits for the deletes for as long as it gives
         // them.
@@ -7792,9 +7888,9 @@ impl Drop for Staged {
             // upload in parts after it was sent. Such a file is referenced
             // by nothing and kept by nothing, and cleaning up deletes it
             // once it is older than the grace.
-            let mut cut_short = false;
+            let mut cut_short = failed;
             for put in putting {
-                cut_short |= put.await.is_err_and(|ended| ended.is_cancelled());
+                cut_short |= !matches!(put.await, Ok(Ok(())));
             }
             delete(keys.clone()).await;
             if let Some(carrying) = carrying {
