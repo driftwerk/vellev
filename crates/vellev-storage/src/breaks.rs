@@ -63,8 +63,8 @@ impl Break {
     /// shipping has started again, none do, and it says that nothing after
     /// the break can be restored yet. Between two breaks with no link from
     /// the one's `before` to the other's `after`, it says that nothing is
-    /// there, and names no position of the links beyond, which are of a lost
-    /// run.
+    /// there, and names no position of the links beyond the later one's
+    /// `after`, which are of its lost run or past it.
     pub(crate) fn refusal(
         &self,
         what: &str,
@@ -108,7 +108,8 @@ impl Break {
             (Some(from), Some(to)) if from < to => format!("positions {} to {}", from.0, to.0),
             (Some(from), None) => format!("position {} and later", from.0),
             // A later break, and no link from where shipping started again
-            // up to its `after`: what is shipped beyond is of its lost run.
+            // up to its `after`: what is shipped beyond is of its lost run or
+            // past it.
             (_, Some(to)) => format!("nothing from position {} to {}", run.before.0, to.0),
             (None, None) => format!(
                 "nothing after that yet: nothing is shipped from position {} on",
@@ -244,7 +245,8 @@ mod tests {
             "nothing from position 8 to 10, and position 15 and later"
         );
         // The same from the first break: 11 and 15 are shipped, but they are
-        // of the second break's lost run, and no link is from 8 to 10.
+        // of the second break's lost run or past it, and no link is from 8 to
+        // 10.
         let said = restorable_of(both[0], &both, &positions(&[1, 2, 3, 4, 5, 6, 7, 11, 15]));
         assert_eq!(
             said,

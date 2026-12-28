@@ -31,9 +31,8 @@
 //! missing at `after` refuses likewise. Limits: commits the restored database
 //! took before shipping started again have no link, so a moment between such
 //! a commit and the base can still be given the shared history (the store
-//! cannot show it); a moment before the oldest link, or before the base where
-//! the base is the oldest, finds nothing and is refused without naming a
-//! position; and a base link that cannot be read fails a restore by moment
+//! cannot show it); a moment before the oldest link may find nothing and is
+//! then refused without naming a position; and a base link that cannot be read fails a restore by moment
 //! from before the break, loudly. `Latest` proves
 //! the chain of headers and the checkpoint's manifest, not that each
 //! checkpoint file is there and whole: that is found as each is read, which
@@ -256,11 +255,9 @@ async fn resolved(
             }
             match low {
                 0 => Err(StorageError::NotShipped {
-                    reason:
-                        "no shipped commit is dated at or before that moment: it is before the \
-                             oldest link, or the commit times after a break are behind it, and a \
+                    reason: "that moment is before the commit of the oldest link shipped; a \
                              position can be asked for instead"
-                            .into(),
+                        .into(),
                 }),
                 low => {
                     // Commits were lost between this one and the next, and

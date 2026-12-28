@@ -1328,3 +1328,20 @@ async fn an_older_break_that_is_ambiguous_refuses_though_the_newer_is_sound() {
         asked.map(|assembled| assembled.position)
     );
 }
+
+/// A moment before the commit of the oldest link shipped is refused, and the
+/// message says that, and that a position can be asked for.
+#[tokio::test]
+async fn a_moment_before_the_oldest_link_is_refused_saying_so() {
+    let (backup, timeline) = shipped_to_ten([0, 10, 20, 30, 40, 50, 60, 70]).await;
+    let reason = told(
+        assemble(&backup, &timeline, Point::At(ten_oclock(-1)))
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        reason.contains("before the commit of the oldest link shipped")
+            && reason.contains("a position can be asked for"),
+        "{reason}"
+    );
+}
