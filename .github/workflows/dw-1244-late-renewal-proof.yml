@@ -1,0 +1,47 @@
+# DW-1244 proof, not for main.
+# Both late-renewal tests, run with their two fixes taken out: the job passes
+# only if each fails because a no came back as a yes.
+name: DW-1244 late renewal proof
+
+on:
+  push:
+    branches: [dw-1244-late-renewal-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: Late-renewal tests fail without their fixes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - shell: bash
+        run: |
+          set -u
+          fail() { echo "::error::$1"; exit 1; }
+
+          # Expected to exit with an error. A build error does too, and is
+          # told apart by there being no result line below.
+          status=0
+          cargo test -p vellev-node --lib --locked late_renewal > proof.log 2>&1 || status=$?
+          cat proof.log
+          [ "$status" -ne 0 ] || fail "the command succeeded"
+
+          grep -qF 'test result: FAILED. 0 passed; 2 failed; 0 ignored;' proof.log \
+            || fail "not exactly two tests that both failed"
+
+          for test in \
+            a_claim_the_coordinator_will_not_confirm_is_not_confirmed_by_a_late_renewal \
+            a_claim_the_coordinator_says_is_gone_is_not_held_by_a_late_renewal
+          do
+            grep -qxF "test backing::tests::$test ... FAILED" proof.log \
+              || fail "$test did not fail"
+            awk -v head="---- backing::tests::$test stdout ----" '
+              $0 == head { on = 1; next }
+              /^---- / || /^failures:/ { on = 0 }
+              on' proof.log > one.log
+            grep -qF 'a no came back as a yes' one.log \
+              || fail "$test failed for another reason"
+          done

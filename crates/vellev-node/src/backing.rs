@@ -2003,10 +2003,7 @@ impl Held for Claim {
         let renewal = tokio::time::timeout(until.saturating_sub(asked), self.of.renewal());
         match renewal.await {
             Ok(Ok(true)) => extended(&self.deadline, self.of.held_until(asked)),
-            Ok(Ok(false)) => {
-                lost(&self.deadline, self.of.clock.now());
-                return Ok(false);
-            }
+            Ok(Ok(false)) => lost(&self.deadline, self.of.clock.now()),
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => {}
         }
@@ -2029,10 +2026,7 @@ impl Held for Claim {
             // A no is the answer, whatever the deadline reads next: a
             // renewal answered before it may be applied after, and move it
             // on again.
-            Ok(Ok(false)) => {
-                lost(&self.deadline, self.of.clock.now());
-                return Ok(false);
-            }
+            Ok(Ok(false)) => lost(&self.deadline, self.of.clock.now()),
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => return Ok(false),
         }
