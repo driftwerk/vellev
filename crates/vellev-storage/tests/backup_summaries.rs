@@ -26,6 +26,9 @@ impl Held for Always {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
     fn still(&self) -> bool {
         true
     }
@@ -37,6 +40,9 @@ struct Limited(AtomicUsize);
 #[async_trait]
 impl Held for Limited {
     async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(self.0.load(Ordering::SeqCst) > 0)
+    }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
         Ok(self.0.load(Ordering::SeqCst) > 0)
     }
     fn still(&self) -> bool {

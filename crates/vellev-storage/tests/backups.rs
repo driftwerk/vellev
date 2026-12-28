@@ -20,6 +20,9 @@ impl Held for Claimed {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(self.0)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(self.0)
+    }
     fn still(&self) -> bool {
         self.0
     }
@@ -869,6 +872,9 @@ impl Held for Expiring {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(self.still())
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(self.still())
+    }
     fn still(&self) -> bool {
         self.0
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -988,6 +994,9 @@ impl Held for Until {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(self.still())
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(self.still())
+    }
     fn still(&self) -> bool {
         !self.0.load(Ordering::SeqCst)
     }
@@ -1071,6 +1080,9 @@ struct RenewedOnce(AtomicUsize);
 #[async_trait]
 impl Held for RenewedOnce {
     async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(self.0.fetch_add(1, Ordering::SeqCst) == 0)
+    }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
         Ok(self.0.fetch_add(1, Ordering::SeqCst) == 0)
     }
     fn still(&self) -> bool {

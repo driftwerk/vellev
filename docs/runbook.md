@@ -587,8 +587,16 @@ Three things this does not close:
 - **A tenant's store that does not have what it should.** A node pointed at
   an empty or wrong bucket, or a store that has lost the files, lists
   nothing, and every copy no record lists is deleted, as before this release.
+  With the store on local disk, a listing can also skip a file whose details
+  cannot be read, and a missing folder lists as empty rather than failing.
   Files undeleted in the tenant's store after a pass listed it without them
   can lose a copy to a delete sent before.
+
+Also, a backup can still be left short if the tenant's store has already lost
+a segment's `.index` file and nothing else. A point restore still succeeds and
+names the file; a backup after it reuses the copy the backup store has, if it
+has one, which a delete sent before the restore can still take. With no copy
+left, that backup fails instead.
 
 ## What a backup pass costs (DW-667)
 
@@ -613,8 +621,10 @@ it always keeps (the newest, and the newest holding data: 1 to 3 gets) and
 lists the records a second time, then deletes. Since DW-1244, a pass that
 has a file no record lists also lists the tenant's own store, once, whether
 or not anything then goes, which for a tenant written to is most passes. The
-keys listed are held in memory while the pass sorts them, outside the memory
-budget, so this grows with the tenant's files, its log among them. Neither
+listing is held in memory whole while the pass goes through it, outside the
+memory budget, so this grows with the tenant's files, its log among them: an
+estimate, from the sizes of what is held and not measured, is 250 to 400 bytes
+a file at the peak, 0.3 to 0.4 GB for a million files. Neither
 the time nor the memory is in the figures below: they are measured with a
 tenant's store that is empty and not counted. A listing is a call for each
 1,000 keys. Which records it remembers (DW-1005, "Reading every record"

@@ -111,10 +111,9 @@ pub trait Held: Send + Sync {
     /// Whether whoever grants the right says now that it is still held:
     /// asked before a backup is recorded as complete (DW-1244). Unlike
     /// [`Self::held`], one that does not answer must not be taken for a
-    /// yes, however long the right has left.
-    async fn confirmed(&self) -> Result<bool> {
-        self.held().await
-    }
+    /// yes, however long the right has left. Every right says for itself
+    /// how it is confirmed, as [`Self::held`] may be a yes unanswered.
+    async fn confirmed(&self) -> Result<bool>;
     /// Whether the right is still held as of now, without asking anyone:
     /// by the clock, so that one that ran out while its holder stalled is
     /// not taken for held.
@@ -1263,18 +1262,24 @@ impl Backups {
         home: &Home,
         unlisted: Vec<String>,
     ) -> Result<Vec<String>> {
-        let listed = primary.list(&format!("{}/", home.tenant)).await?;
-        let present: HashSet<String> = listed.into_iter().map(|listed| listed.key).collect();
         let prefix = home.files();
-        // A partial backup keeps a file under a marked name: the primary is
-        // asked by the name it has it under.
-        Ok(unlisted
-            .into_iter()
-            .filter(|key| {
-                let file = key.strip_prefix(&prefix);
-                !file.is_some_and(|file| present.contains(lean::original(file)))
-            })
-            .collect())
+        // By the name the primary would have each under: a partial backup
+        // keeps a file under a marked name. One not under these files'
+        // prefix cannot be asked for, and is kept.
+        let mut gone: HashMap<String, Vec<String>> = HashMap::new();
+        for key in unlisted {
+            let Some(file) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let name = lean::original(file).to_string();
+            gone.entry(name).or_default().push(key);
+        }
+        // Struck off as the listing names them: no set of the primary's keys
+        // is built beside it.
+        for listed in primary.list(&format!("{}/", home.tenant)).await? {
+            gone.remove(&listed.key);
+        }
+        Ok(gone.into_values().flatten().collect())
     }
 
     /// Delete `keys` of `tenant`'s backups, [`DELETED_AT_ONCE`] at a time

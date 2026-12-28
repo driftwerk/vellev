@@ -2021,7 +2021,13 @@ impl Held for Claim {
         let renewal = tokio::time::timeout(until.saturating_sub(asked), self.of.renewal());
         match renewal.await {
             Ok(Ok(true)) => extended(&self.deadline, self.of.held_until(asked)),
-            Ok(Ok(false)) => lost(&self.deadline, self.of.clock.now()),
+            // A no is the answer, whatever the deadline reads next: a
+            // renewal answered before it may be applied after, and move it
+            // on again.
+            Ok(Ok(false)) => {
+                lost(&self.deadline, self.of.clock.now());
+                return Ok(false);
+            }
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => return Ok(false),
         }
@@ -2588,6 +2594,36 @@ mod tests {
         fn now(&self) -> Duration {
             Duration::ZERO
         }
+    }
+
+    /// A clock standing still that, read once the claim has been found
+    /// lost, first moves the deadline on again: as a renewal answered
+    /// before that does when it is applied after.
+    #[derive(Debug, Default)]
+    struct Late {
+        deadline: std::sync::OnceLock<Arc<watch::Sender<Duration>>>,
+    }
+
+    impl ClaimClock for Late {
+        fn now(&self) -> Duration {
+            let found_lost = self.deadline.get().filter(|held| held.borrow().is_zero());
+            if let Some(deadline) = found_lost {
+                extended(deadline, Duration::from_secs(40));
+            }
+            Duration::ZERO
+        }
+    }
+
+    /// DW-1244: the coordinator's no to a confirmation stays a no, though a
+    /// renewal from before it moves the deadline on as it is being read.
+    /// The coordinator here has given the claim to no one.
+    #[tokio::test]
+    async fn a_claim_the_coordinator_will_not_confirm_is_not_confirmed_by_a_late_renewal() {
+        let (mut claim, _releasing) = claim_to(Right::BackUp);
+        let late = Arc::new(Late::default());
+        late.deadline.set(claim.deadline.clone()).unwrap();
+        claim.of.clock = late;
+        assert!(!claim.confirmed().await.unwrap(), "a no came back as a yes");
     }
 
     /// A claim to `right` on a tenant, taken as if at time zero, and the
