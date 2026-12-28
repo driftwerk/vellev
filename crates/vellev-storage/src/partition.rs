@@ -4566,6 +4566,7 @@ impl Writer {
             putting: Vec::new(),
             carrying: None,
             flushing: None,
+            again_if_cut_short: false,
         }
     }
 
@@ -5327,6 +5328,8 @@ impl Writer {
             ..meta
         });
         let mut staged = self.staging();
+        // Named with a nonce of its own, so never another upload's name.
+        staged.again_if_cut_short = true;
         // As a merge's files go up: carrying its share of the build, and
         // given up if it is stopped.
         let uploading = Uploading::new(build.clone());
@@ -7633,6 +7636,11 @@ struct Staged {
     /// A flush's, which each of its uploads keeps until it ends, awaited or
     /// not.
     flushing: Option<Arc<FlushShare>>,
+    /// Delete the files a second time, should an upload be aborted before
+    /// it ended, once a write it had sent can no longer land
+    /// ([`Blobs::lands_within`]). Only for files whose names no other
+    /// upload will ever take.
+    again_if_cut_short: bool,
 }
 
 impl Staged {
@@ -7671,6 +7679,7 @@ impl Drop for Staged {
         }
         let carrying = carrying.map(UnlessDeleted::new);
         let (blobs, keys) = (self.blobs.clone(), std::mem::take(&mut self.keys));
+        let again = self.again_if_cut_short;
         // Counted as on its way, as an upload's abort is, so that a
         // process that stops waits for the deletes for as long as it gives
         // them.
@@ -7696,12 +7705,21 @@ impl Drop for Staged {
             // upload in parts after it was sent. Such a file is referenced
             // by nothing and kept by nothing, and cleaning up deletes it
             // once it is older than the grace.
+            let mut cut_short = false;
             for put in putting {
-                let _ = put.await;
+                cut_short |= put.await.is_err_and(|ended| ended.is_cancelled());
             }
-            delete(keys).await;
+            delete(keys.clone()).await;
             if let Some(carrying) = carrying {
                 carrying.deleted();
+            }
+            let within = blobs.lands_within();
+            if again && cut_short && !within.is_zero() {
+                // A process that stops meanwhile does not wait this out:
+                // what lands is left to cleaning up.
+                drop(_deleting);
+                tokio::time::sleep(within).await;
+                delete(keys).await;
             }
         });
     }

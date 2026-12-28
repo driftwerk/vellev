@@ -516,6 +516,9 @@ struct Flaky {
     last_index: Mutex<String>,
     hang_index_puts: AtomicBool,
     hung: tokio::sync::Notify,
+    /// An index put is never answered, and its write lands a while later,
+    /// given up or not.
+    late_index_puts: AtomicBool,
 }
 
 impl Flaky {
@@ -528,6 +531,7 @@ impl Flaky {
             last_index: Mutex::default(),
             hang_index_puts: AtomicBool::new(false),
             hung: tokio::sync::Notify::new(),
+            late_index_puts: AtomicBool::new(false),
         })
     }
 
@@ -557,6 +561,16 @@ impl Blobs for Flaky {
         if key.ends_with(".index") && self.hang_index_puts.load(Ordering::SeqCst) {
             self.hung.notify_one();
             std::future::pending::<()>().await;
+        }
+        if key.ends_with(".index") && self.late_index_puts.load(Ordering::SeqCst) {
+            let (inner, key) = (self.inner.clone(), key.to_string());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                inner.put(&key, bytes).await.unwrap();
+            });
+            self.hung.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!("never answered");
         }
         self.inner.put(key, bytes).await
     }
@@ -591,7 +605,10 @@ impl Blobs for Flaky {
         self.inner.lists_from_in_key_order()
     }
     fn lands_within(&self) -> Duration {
-        self.inner.lands_within()
+        match self.late_index_puts.load(Ordering::SeqCst) {
+            true => Duration::from_secs(2),
+            false => self.inner.lands_within(),
+        }
     }
     fn keeps_local(&self) -> bool {
         self.inner.keeps_local()
@@ -1256,6 +1273,24 @@ async fn an_index_commit_of_unclear_outcome_closes_the_writer_and_keeps_the_file
             assert_eq!(missing(&successor), 0);
         }
     }
+}
+
+#[tokio::test]
+async fn an_upload_given_up_that_lands_all_the_same_is_deleted() {
+    let store = Flaky::new();
+    let (_lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+    let writer = Arc::new(writer);
+    store.late_index_puts.store(true, Ordering::SeqCst);
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    store.hung.notified().await;
+    assert!(writer.stop_merges());
+    let ended = tokio::time::timeout(Duration::from_secs(30), repair).await;
+    assert_eq!(ended.expect("not stopped").unwrap().unwrap(), None);
+    let uploaded = store.last_index.lock().unwrap().clone();
+    // Past the write's landing and the second delete.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(store.inner.get(&uploaded).await.is_err(), "left behind");
 }
 
 #[tokio::test]
