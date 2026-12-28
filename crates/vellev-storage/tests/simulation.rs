@@ -248,7 +248,11 @@ struct SimBlobs {
     /// How many files had ever landed when the store was last asked to
     /// list them, which only a clean asks.
     listed: AtomicUsize,
-    delayed: Mutex<Vec<(String, Bytes)>>,
+    /// Each put to be made late, and for a head file given up, how many
+    /// head keys had been named when it was.
+    delayed: Mutex<Vec<(String, Bytes, Option<usize>)>>,
+    /// The puts of head files refused for good.
+    given_up: AtomicUsize,
     rewritten: Mutex<Vec<String>>,
     /// The deletes given up by whoever asked for them, which the store has
     /// yet to make.
@@ -401,12 +405,19 @@ impl SimBlobs {
         (asked, self.deleted.load(Ordering::SeqCst))
     }
 
-    async fn deliver_delayed(&self) {
+    /// Make the puts given up, and say how many of them were of head files
+    /// given up before a later writer's commit.
+    async fn deliver_delayed(&self) -> usize {
         let delayed = std::mem::take(&mut *self.delayed.lock().unwrap());
-        for (key, bytes) in delayed {
+        let mut overtaken = 0;
+        for (key, bytes, given_up) in delayed {
+            // Its writer closed, so what was named since is a later one's.
+            let named = self.named.lock().unwrap().len();
+            overtaken += usize::from(given_up.is_some_and(|then| named > then));
             self.note_written(&key, &bytes, true);
             self.store_landed(&key, bytes).await.unwrap();
         }
+        overtaken
     }
 
     async fn remove(&self, key: &str) -> vellev_storage::Result<()> {
@@ -484,12 +495,17 @@ impl Blobs for SimBlobs {
             Some(PutFault::Refuse) => Err(lost()),
             Some(PutFault::LandThenFail) => self.land(key, bytes).await.and(Err(lost())),
             Some(PutFault::Delay) => {
-                self.delayed.lock().unwrap().push((key.to_string(), bytes));
+                (self.delayed.lock().unwrap()).push((key.to_string(), bytes, None));
                 Err(lost())
             }
-            Some(PutFault::Deny) => Err(denied()),
+            Some(PutFault::Deny) => {
+                self.given_up.fetch_add(usize::from(head), Ordering::SeqCst);
+                Err(denied())
+            }
             Some(PutFault::DenyLate) => {
-                self.delayed.lock().unwrap().push((key.to_string(), bytes));
+                self.given_up.fetch_add(usize::from(head), Ordering::SeqCst);
+                let then = head.then(|| self.named.lock().unwrap().len());
+                (self.delayed.lock().unwrap()).push((key.to_string(), bytes, then));
                 Err(denied())
             }
         };
@@ -1999,9 +2015,7 @@ fn action() -> impl Strategy<Value = Action> {
     let put_fault = prop_oneof![
         Just(PutFault::Refuse),
         Just(PutFault::LandThenFail),
-        Just(PutFault::Delay),
-        Just(PutFault::Deny),
-        Just(PutFault::DenyLate)
+        Just(PutFault::Delay)
     ];
     let commit_fault = prop_oneof![Just(CommitFault::Refuse), Just(CommitFault::LoseResponse)];
     // Three failed tries close a writer, so most runs of faults stop short of that.
@@ -2486,6 +2500,12 @@ struct Made {
     stale_held: usize,
     stale_notes_fenced: usize,
     stale_stalls_fenced: usize,
+    /// Puts of head files refused for good, those of them that landed late,
+    /// before the history's end, after a later writer had committed, and
+    /// takeovers made because the newest writer was closed (DW-1170).
+    given_up: usize,
+    overtaken: usize,
+    closed_takeovers: usize,
 }
 
 impl Made {
@@ -2529,6 +2549,9 @@ impl Made {
             stale_held: self.stale_held + other.stale_held,
             stale_notes_fenced: self.stale_notes_fenced + other.stale_notes_fenced,
             stale_stalls_fenced: self.stale_stalls_fenced + other.stale_stalls_fenced,
+            given_up: self.given_up + other.given_up,
+            overtaken: self.overtaken + other.overtaken,
+            closed_takeovers: self.closed_takeovers + other.closed_takeovers,
         }
     }
 }
@@ -2619,6 +2642,7 @@ impl World {
             written: Mutex::default(),
             listed: AtomicUsize::new(0),
             delayed: Mutex::default(),
+            given_up: AtomicUsize::new(0),
             rewritten: Mutex::default(),
             held: Mutex::default(),
             unanswered: AtomicUsize::new(0),
@@ -3175,6 +3199,7 @@ impl World {
             Who::Any(pick) => pick % self.seats.len(),
             Who::Current => {
                 if !self.seats[self.seats.len() - 1].open {
+                    self.made.closed_takeovers += 1;
                     self.take_over().await;
                 }
                 self.seats.len() - 1
@@ -4088,7 +4113,9 @@ impl World {
                 .extend(std::iter::repeat_n(fault, times)),
             Action::FailReads(times) => self.faults.lock().unwrap().failing_gets += times,
             Action::FailRecord(fault) => self.faults.lock().unwrap().records.push_back(fault),
-            Action::DeliverDelayed => self.blobs.deliver_delayed().await,
+            Action::DeliverDelayed => {
+                self.made.overtaken += self.blobs.deliver_delayed().await;
+            }
             Action::DelayDelete(after) => {
                 self.faults.lock().unwrap().held_delete = Some(after);
                 self.made.delays += 1;
@@ -4808,6 +4835,7 @@ async fn simulate(
     let (held, took) = world.blobs.deliver_held_deletes().await;
     world.made.held += held;
     world.made.late += took;
+    world.made.given_up = world.blobs.given_up.load(Ordering::SeqCst);
     world.made.passed = world.in_reach();
     world.made.stale_notes_fenced = world.stale_fences.notes.load(Ordering::SeqCst);
     world.made.stale_stalls_fenced = world.stale_fences.stalls.load(Ordering::SeqCst);
@@ -4975,6 +5003,65 @@ proptest! {
     }
 }
 
+/// A history of the partition with its commits shipped, in which head files
+/// are given up too (DW-1170): [`action`] and [`shipping_action`], a put
+/// refused for good and now and then made late, and a node taken over from
+/// shipping on after its successor's write. Apart from [`histories`] and
+/// [`shipping_histories`], whose fixed seeds their canaries keep.
+fn given_up_histories() -> impl Strategy<Value = (Clocks, Vec<Action>)> {
+    let give_up = prop_oneof![Just(PutFault::Deny), Just(PutFault::DenyLate)];
+    let stale = vec![Action::Takeover, written(), Action::ShipStale(5)];
+    let part = prop_oneof![
+        12 => action().prop_map(|action| vec![action]),
+        8 => shipping_action().prop_map(|action| vec![action]),
+        2 => give_up.prop_map(|fault| vec![Action::FailUpload(fault)]),
+        1 => Just(stale),
+    ];
+    let actions = prop::collection::vec(part, 1..60).prop_map(|parts| {
+        let mut history = vec![
+            Action::BackupCreatesAtMost(HEADERS_FIT),
+            written(),
+            flushed(),
+            Action::BeginShipping,
+        ];
+        history.extend(parts.concat());
+        history
+    });
+    let clocks =
+        (-3..=3i64, -AHEAD..=0).prop_map(|(coordinator, node)| Clocks { coordinator, node });
+    (clocks, actions)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        // As for the shipping histories.
+        failure_persistence: Some(Box::new(
+            proptest::test_runner::FileFailurePersistence::WithSource("proptest-regressions"),
+        )),
+        ..ProptestConfig::with_cases(256)
+    })]
+
+    #[test]
+    fn no_history_of_puts_given_up_loses_a_write_or_ships_what_was_not_committed(
+        history in given_up_histories()
+    ) {
+        run_on(history, None).map_err(TestCaseError::fail)?;
+    }
+}
+
+#[test]
+fn puts_given_up_are_met_with_shipping_and_break_nothing() {
+    let (violation, made) = first_violation_in(given_up_histories(), 200, None);
+    writeln!(std::io::stderr(), "puts given up: {made:?}").unwrap();
+    assert_eq!(violation, None);
+    // Each about half what the fixed seed makes: 388, 11, 246 and 228.
+    assert!(made.given_up > 190 && made.overtaken > 5, "{made:?}");
+    assert!(
+        made.closed_takeovers > 120 && made.stale_shipped > 110,
+        "{made:?}"
+    );
+}
+
 /// A handover re-ships the base (bootstrap note F): the old node's
 /// create of the base's link was answered as failed and landed later, so
 /// nothing of the run was noted; the node that takes the partition over
@@ -5102,7 +5189,9 @@ fn caught_shipping(canary: Canary) -> String {
 
 #[test]
 fn the_checker_passes_healthy_shipping_and_catches_a_broken_backup() {
-    let (violation, made) = first_violation_in(shipping_histories(), 200, None);
+    // Twice the histories a canary's run takes, for the counts below to
+    // have room over their floors.
+    let (violation, made) = first_violation_in(shipping_histories(), 400, None);
     // Written past the test harness's capture, so that a passing run shows
     // how far over its floor each count is.
     writeln!(std::io::stderr(), "healthy shipping: {made:?}").unwrap();
@@ -5110,15 +5199,22 @@ fn the_checker_passes_healthy_shipping_and_catches_a_broken_backup() {
     // Shipping is done in earnest: commits and checkpoints shipped, the
     // watermark checked, and batches failed by the store and tried again.
     assert!(
-        made.shipped > 50 && made.shipped_checkpoints > 300 && made.watermarks > 300,
+        made.shipped > 100 && made.shipped_checkpoints > 600 && made.watermarks > 600,
         "{made:?}"
     );
-    assert!(made.ship_failed > 30, "{made:?}");
+    assert!(made.ship_failed > 60, "{made:?}");
     // Frames go inline and spill both.
-    assert!(made.inlined > 120 && made.spilled > 25, "{made:?}");
-    assert!(made.spilled_logs > 10, "{made:?}");
-    // And nodes taken over from ship on as they last saw the run.
-    assert!(made.stale_shipped > 10 && made.stale_failed > 5, "{made:?}");
+    assert!(made.inlined > 240 && made.spilled > 50, "{made:?}");
+    assert!(made.spilled_logs > 20, "{made:?}");
+    // And nodes taken over from ship on as they last saw the run. The floor
+    // on what they ship is not doubled with the histories: they measure 19,
+    // as a writer that tries a put again is taken over from less (DW-1170).
+    // Stale shipping is covered on purpose by
+    // `puts_given_up_are_met_with_shipping_and_break_nothing`.
+    assert!(
+        made.stale_shipped > 10 && made.stale_failed > 10,
+        "{made:?}"
+    );
 
     let dropped = caught_shipping(Canary::DropsLinks);
     assert!(
