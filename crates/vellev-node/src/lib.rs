@@ -153,8 +153,9 @@ const FORGOTTEN_AT_ONCE: usize = 10_000;
 /// lease and the coordinator's bound, and with both, as raising one alone
 /// may change nothing where the other is the lesser: it should exceed one
 /// request to object storage plus three times the lesser of a quarter of
-/// the lease and the coordinator's bound, plus some twenty seconds for
-/// the file's copy to local disk, with room to spare.
+/// the lease and the coordinator's bound, plus up to fifteen seconds in
+/// which a failed upload is tried again and some twenty seconds for the
+/// file's copy to local disk, with room to spare.
 pub const LEAST_GRACE: Duration = Duration::from_secs(15 * 60);
 
 /// How long object storage having answered counts for readiness, so that

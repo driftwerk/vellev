@@ -730,8 +730,8 @@ may take with its tries where that is longer (it is 9 minutes 21 seconds as
 a node is set up by default, so fifteen minutes is the least): the grace is
 all that keeps a file a restore within the window names from being deleted,
 and it must cover a file being written a few minutes before it is
-committed (its upload, its copy to local disk and three tries to commit: 3
-minutes 51 seconds at most by default), a restore waiting up to a minute
+committed (the tries to upload it, its copy to local disk and three tries to
+commit: 4 minutes 6 seconds at most by default), a restore waiting up to a minute
 for a clean-up to settle what it deletes, and what the clocks of the node,
 the store and Postgres differ by. That least is a stop-gap for a node set
 up near its defaults, and follows the store's bound only. It does not cover

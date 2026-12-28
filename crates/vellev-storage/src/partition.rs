@@ -6215,11 +6215,13 @@ impl Writer {
     /// a restore may wait behind a call of this, and the clocks may differ
     /// by, may delete files such a restore needs, and that is the caller's
     /// breach. The first of those is as long as a publish may take: the
-    /// head file's upload, one request to the store for a file of one part
-    /// and as many as its parts and three more for a larger one, plus its
-    /// copy to local disk, which is made once the store has it, plus three
-    /// tries to commit, each a quarter of the lease or as long as the
-    /// coordinator is given if that is less, and the waits between them.
+    /// time within which a failed put of the head file is tried again, 15
+    /// seconds or half the lease if that is shorter, then the upload, one
+    /// request to the store for a file of one part and as many as its parts
+    /// and three more for a larger one, plus its copy to local disk, which
+    /// is made once the store has it, plus three tries to commit, each a
+    /// quarter of the lease or as long as the coordinator is given if that
+    /// is less, and the waits between them.
     /// The second is the minute a call of this is given to find what to
     /// delete, in which it reads the clock: it may hold the building lock
     /// for longer, but deletes only what it found then. A reader of a

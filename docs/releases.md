@@ -177,8 +177,8 @@ request of more than four and a half. The grace is how much longer than
 a tenant's restore window a file nothing reaches any more is kept, and it
 is all that keeps cleaning up from deleting a file a restore within the
 window names: it has to cover a file being written a few minutes before
-its commit (its upload, its copy to local disk and three tries to commit:
-3 minutes 51 seconds at most by default), a restore waiting up to a minute
+its commit (the tries to upload it, its copy to local disk and three tries
+to commit: 4 minutes 6 seconds at most by default), a restore waiting up to a minute
 for a clean-up to settle what it deletes, and what the clocks of the node,
 the store and Postgres differ by. A node left at the default, an hour,
 starts as before.
