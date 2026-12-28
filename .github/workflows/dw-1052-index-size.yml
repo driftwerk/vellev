@@ -4,6 +4,9 @@ name: DW-1052 index size
 on:
   push:
     branches: [dw-1052-index-size]
+    paths:
+      - .github/workflows/dw-1052-index-size.yml
+      - crates/vellev-storage/tests/rest_memory.rs
 
 permissions:
   contents: read
@@ -16,6 +19,6 @@ jobs:
       - uses: actions/checkout@v5
       - run: |
           set -o pipefail
-          cargo test -p vellev-index --release --locked --test text_memory -- --nocapture | tee "$RUNNER_TEMP/test.log"
+          cargo test -p vellev-storage --release --locked --test rest_memory -- --nocapture | tee "$RUNNER_TEMP/test.log"
           # Fails unless exactly one test ran.
-          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/test.log"
+          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$RUNNER_TEMP/test.log"
