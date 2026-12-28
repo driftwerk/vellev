@@ -3031,6 +3031,9 @@ struct Unrenewing {
     /// How many renewals of a claim are answered before the rest are
     /// refused, if any are to be.
     renewals_refused_after: std::sync::Mutex<Option<usize>>,
+    /// Once so many renewals have been asked for, each after finds the
+    /// claim on a backup another's.
+    disowned_after: std::sync::Mutex<Option<usize>>,
     /// Whether each renewal and release of a claim on a backup first looks
     /// for the claim having lapsed meanwhile, by taking it with an id of
     /// no one's.
@@ -3141,6 +3144,7 @@ impl Unrenewing {
             renewals_failing: AtomicUsize::new(0),
             renewals_refused: AtomicBool::new(false),
             renewals_refused_after: std::sync::Mutex::new(None),
+            disowned_after: std::sync::Mutex::new(None),
             watching: AtomicBool::new(false),
             lapsed: AtomicBool::new(false),
             disowning_on_commit: AtomicBool::new(false),
@@ -3698,7 +3702,10 @@ impl Coordinator for Unrenewing {
         self.watch_lapse(tenant).await?;
         self.renewal_let_through().await?;
         let renewed = self.inner.renew_backup(tenant, claim, hold).await?;
-        Ok(renewed && !self.disowning.load(Ordering::SeqCst))
+        let asked = self.renewals.load(Ordering::SeqCst);
+        let after = *self.disowned_after.lock().unwrap();
+        let disowned = after.is_some_and(|after| asked > after);
+        Ok(renewed && !disowned && !self.disowning.load(Ordering::SeqCst))
     }
 
     async fn release_backup(
@@ -6086,7 +6093,10 @@ async fn pruning_stops_once_a_renewal_finds_the_claim_lost() {
         .await
         .unwrap();
     let first = node.back_up(&tenant("acme")).await.unwrap();
-    coordinator.disowning.store(true, Ordering::SeqCst);
+    // The next renewal confirms the claim before the record; the one after,
+    // before the first delete, finds it lost.
+    let confirming = coordinator.renewals.load(Ordering::SeqCst) + 1;
+    *coordinator.disowned_after.lock().unwrap() = Some(confirming);
     let second = node.back_up(&tenant("acme")).await.unwrap();
     assert_eq!(
         node.backups(&tenant("acme")).await.unwrap(),
@@ -8019,16 +8029,17 @@ async fn a_claim_renewed_slowly_before_a_delete_is_held_from_when_that_was_asked
     let first = node.back_up(&tenant("acme")).await.unwrap();
 
     // The next backup prunes the first: the claim is renewed before the
-    // delete, answered five seconds after it was asked, and never again;
-    // and the delete takes longer than the claim lasts.
+    // record is written and again before the delete, each answered five
+    // seconds after it was asked, and never again; and the delete takes
+    // longer than the claim lasts.
     tokio::time::pause();
     *store.deletes.lock().unwrap() = hold() * 2;
-    coordinator.renewals_answered.store(1, Ordering::SeqCst);
+    coordinator.renewals_answered.store(2, Ordering::SeqCst);
     let started = tokio::time::Instant::now();
     let second = node.back_up(&tenant("acme")).await.unwrap();
     took_about(
         started.elapsed(),
-        hold() - hold() / 3,
+        Duration::from_secs(5) + hold() - hold() / 3,
         "pruning stops a margin before the claim, renewed when asked, runs out",
     );
     *store.deletes.lock().unwrap() = Duration::ZERO;
