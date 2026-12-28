@@ -774,7 +774,7 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
     let start = needed.links.first().copied().unwrap_or(floor);
     // Less kept than an earlier plan kept: a higher floor may start lower, so
     // it is the start that is compared.
-    if resume.start.is_some_and(|before| start < before) {
+    if resume.start.is_some_and(|before| floor < before) {
         // Said once: the next plan begins again from what it finds, keeping
         // only which links are known to be checkpoints, as the stop is a
         // report and not a state a tenant is held in.
