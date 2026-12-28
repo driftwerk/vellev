@@ -833,8 +833,9 @@ flushes go through; nothing guarantees either. `vellev_opens_abandoned_bytes`
 shows what the work holds. If it does not clear, ask another node that serves
 the tenant, if there is one. Otherwise check that the store takes uploads, then
 restart the node once. If it logs `vellev stopped` and does not exit, kill it.
-Do not restart it again and again: after nodes die three times within 24 hours
-replaying the same backlog, the next replays it with no bound on memory.
+Do not restart it again and again: once three starts within 24 hours have been
+killed, or stopped, part way through replaying the same backlog, the next
+replays it with no bound on memory.
 A `500` gives no reason in its answer: it is in the node's log. A damaged
 link, break or log is answered so.
 
