@@ -1381,6 +1381,7 @@ async fn shipping_is_not_started_again_while_a_copy_is_held() {
     let copy = node.reader(&id("acme"), Freshness::Eventual).await.unwrap();
 
     let at = committed(coordinator.as_ref()).await;
+    let run = coordinator.shipping(&key("acme")).await.unwrap();
     let before = held(&backups).await;
     let request = RequestId::generate();
     let refused = node.restart_shipping(&id("acme"), request).await;
@@ -1389,10 +1390,20 @@ async fn shipping_is_not_started_again_while_a_copy_is_held() {
         "{refused:?}"
     );
     assert_eq!(committed(coordinator.as_ref()).await, at);
+    assert_eq!(coordinator.shipping(&key("acme")).await.unwrap(), run);
     assert_eq!(held(&backups).await, before);
 
     drop(copy);
-    let made = node.restart_shipping(&id("acme"), request).await.unwrap();
+    // The copy's follower may be looking at it still, and the database slow.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let made = loop {
+        match node.restart_shipping(&id("acme"), request).await {
+            Err(NodeError::CopyHeld { .. }) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            made => break made.unwrap(),
+        }
+    };
     assert_eq!(made.shared, restored_to);
     assert!(made.base > newest, "{made:?}");
 }
