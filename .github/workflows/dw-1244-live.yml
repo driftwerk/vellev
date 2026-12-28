@@ -1,0 +1,22 @@
+# DO NOT MERGE: DW-1244, the backup reuse tests against the live build.
+# On a scratch branch only; runs on a push to that branch and nothing else.
+name: DW-1244 live build
+
+on:
+  push:
+    branches: [dw-1244-live-3fdd13b6]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test --locked -p vellev-node --test backup_reuse
