@@ -3439,7 +3439,7 @@ fn repairs_waiting() -> std::sync::MutexGuard<'static, VecDeque<Waiting>> {
 
 /// The node's one index repair, held. Dropping it wakes nobody: the end of
 /// the round that held it does, by [`pass_on`].
-struct RepairTurn(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
+struct RepairTurn(Option<tokio::sync::SemaphorePermit<'static>>);
 
 impl RepairTurn {
     /// The turn for the tenant of `writer`, or `None`, the tenant noted to
@@ -3451,7 +3451,7 @@ impl RepairTurn {
         match INDEX_REPAIRS.try_acquire() {
             Ok(permit) => {
                 waiting.retain(|one| !of_this(one));
-                Some(Self(permit))
+                Some(Self(Some(permit)))
             }
             Err(_) => {
                 if !waiting.iter().any(of_this) {
@@ -3460,6 +3460,14 @@ impl RepairTurn {
                 None
             }
         }
+    }
+}
+
+impl Drop for RepairTurn {
+    fn drop(&mut self) {
+        let mut waiting = repairs_waiting();
+        drop(self.0.take());
+        wake_first(&mut waiting);
     }
 }
 
@@ -3503,7 +3511,6 @@ struct LeavesRepairs(Weak<Writer>);
 impl Drop for LeavesRepairs {
     fn drop(&mut self) {
         repairs_waiting().retain(|(writer, _)| !writer.ptr_eq(&self.0));
-        pass_on();
     }
 }
 
@@ -5957,8 +5964,6 @@ impl Inner {
                     return;
                 }
                 if !work.held() {
-                    // It may have been woken for the repair.
-                    pass_on();
                     continue;
                 }
                 told = false;
