@@ -283,6 +283,7 @@ impl From<NodeError> for ApiError {
             NodeError::BackingUp(_)
             | NodeError::Restoring(_)
             | NodeError::NotLost(_)
+            | NodeError::NotRestartable(_)
             | NodeError::Keyed(_) => Self::new(Code::Conflict, error.to_string()),
             NodeError::Purging { wait, .. } => {
                 Self::new(Code::Purging, error.to_string()).after(wait)
@@ -311,10 +312,12 @@ impl From<NodeError> for ApiError {
             }
             NodeError::Limited { wait, .. }
             | NodeError::Backlogged { wait, .. }
-            | NodeError::Full { wait, .. } => Self {
+            | NodeError::Full { wait, .. }
+            | NodeError::OwnWrites { wait, .. } => Self {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },
+            NodeError::OverCapacity { .. } => Self::new(Code::OverCapacity, error.to_string()),
             NodeError::Opening { wait, .. } => Self::unavailable(error.to_string()).after(wait),
             NodeError::TooLarge { limit, .. } => {
                 let message = error.to_string();
@@ -387,6 +390,7 @@ mod tests {
         let refused = NodeError::Full {
             tenant: TenantId::new("code").unwrap(),
             wait: std::time::Duration::from_secs(1),
+            why: "the node has no memory for more writes now",
         };
         let ApiError {
             status,

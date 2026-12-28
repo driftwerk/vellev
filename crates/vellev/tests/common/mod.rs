@@ -119,6 +119,18 @@ impl Cluster {
         served
     }
 
+    /// As [`Self::serve_embedding_through`], with its settings as `adjusted`
+    /// makes them.
+    pub async fn serve_embedding_adjusted(
+        &self,
+        urls: &[String],
+        adjusted: impl FnOnce(Settings) -> Settings,
+    ) -> Served {
+        let served = self.unstarted_with(urls, None, &[], adjusted).await;
+        served.app.start(served.node.clone());
+        served
+    }
+
     /// As [`Self::serve_embedding_through`], with the bearer token this
     /// node sends the endpoint at `url`.
     pub async fn serve_embedding_keyed(&self, url: &str, key: &str) -> Served {
@@ -319,7 +331,8 @@ impl Cluster {
             .await
     }
 
-    async fn unstarted_with(
+    /// As [`Self::unstarted`], of settings `adjusted`.
+    pub async fn unstarted_with(
         &self,
         urls: &[String],
         advertised: Option<&str>,

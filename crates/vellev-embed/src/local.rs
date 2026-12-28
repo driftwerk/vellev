@@ -18,17 +18,17 @@ use crate::{Activity, EmbedError, Provider, Purpose, Result};
 /// also how long a query can be kept waiting by documents, and it bounds
 /// the memory a run takes.
 const RUN: usize = 32;
-/// The most characters of a text a model is given. No model here reads
+/// The most characters of a text a local model is given. No model here reads
 /// more than 512 tokens of a text, and a word of text is seldom less
 /// than a token: so for most texts what comes after these is read by
 /// none. Not for all. What a tokenizer makes one token of, or none,
-/// however long it is, takes up characters here and few tokens there: a
-/// word of more than a hundred characters, as a long run of hex, base64
-/// or a URL without a break is, is one token whatever its length; and
+/// however long it is, takes up characters here and few tokens there: an
+/// unbroken run of more than a hundred letters and digits, such as long
+/// hex, is one token whatever its length; and
 /// white space, control characters and characters of no width are
 /// dropped. A text with enough of those before the cut has less of it
 /// read than a model would have read of the whole.
-pub(crate) const LONGEST_TEXT: usize = 512 * 100;
+pub const LONGEST_TEXT: usize = 512 * 100;
 /// As many tokens of a text as a model reads. A byte may be a token, as
 /// in punctuation, digits and JSON, which run to three to five times the
 /// tokens of prose to the byte: so a text counts for its bytes up to
