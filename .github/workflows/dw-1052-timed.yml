@@ -1,0 +1,101 @@
+# DW-1052 scratch. DO NOT MERGE.
+# The five timed tests at af2b7bd7, release build, one at a time. No test or
+# limit is changed: this branch adds only this file. A test that does not pass
+# is not run again here; it is run once at 2648b5e6 (main before #347) on the
+# same runner, to compare.
+name: DW-1052 timed tests
+on:
+  push:
+    branches: [dw-1052-five-timed]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  STOP: >-
+    a_merge_stopped_at_any_moment_gives_up_within_two_seconds
+    a_merge_gathered_on_disk_stopped_at_any_moment_gives_up_within_two_seconds
+  CODES: >-
+    reaching_the_threshold_keeps_readers_waiting_a_millisecond_at_most
+    adopting_a_flush_keeps_readers_waiting_a_few_milliseconds_however_much_it_keeps
+    a_batch_to_a_coded_collection_is_coded_before_the_lock
+jobs:
+  timed:
+    name: Five timed tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: The runner
+        run: nproc; free -g; df -h /; cargo --version; git rev-parse HEAD
+      - name: merge_stop
+        timeout-minutes: 75
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          cargo test --release --locked -p vellev-storage --test merge_stop -- --ignored --exact --test-threads=1 --nocapture $STOP 2>&1 \
+            | tee "$RUNNER_TEMP/logs/af2b7bd7-merge_stop.log"
+      - name: memtable_codes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: |
+          cargo test --release --locked -p vellev-storage --test memtable_codes -- --exact --test-threads=1 --nocapture $CODES 2>&1 \
+            | tee "$RUNNER_TEMP/logs/af2b7bd7-memtable_codes.log"
+      - name: Each test's own result, and any that did not pass at 2648b5e6
+        if: ${{ !cancelled() }}
+        timeout-minutes: 70
+        run: |
+          cat > "$RUNNER_TEMP/verdict.py" <<'PY'
+          # verdict.py COMMIT FILE NAME... : each test's result as its log has it.
+          # Passed only if its own "ok" is there; "ignored" or absent is not run.
+          import re, sys
+          commit, log, names = sys.argv[1], sys.argv[2], sys.argv[3:]
+          try:
+              text = open(log, errors="replace").read()
+          except OSError:
+              text = ""
+          parts = re.split(r"^test (\S+) \.\.\. ", text, flags=re.M)
+          said = dict(zip(parts[1::2], parts[2::2]))
+          for name in names:
+              body = said.get(name)
+              found = re.search(r"^(ok|FAILED|ignored\b.*)$", body, re.M) if body is not None else None
+              result = found.group(1) if found else ("NO RESULT LINE" if body is not None else "NOT RUN")
+              print(f"RESULT {commit} {name}: {result}")
+              if body is not None:
+                  for line in body[:found.end() if found else 3000].splitlines():
+                      print("    " + line)
+          PY
+          cd "$GITHUB_WORKSPACE"
+          logs="$RUNNER_TEMP/logs"
+          { python3 -I "$RUNNER_TEMP/verdict.py" af2b7bd7 "$logs/af2b7bd7-merge_stop.log" $STOP
+            python3 -I "$RUNNER_TEMP/verdict.py" af2b7bd7 "$logs/af2b7bd7-memtable_codes.log" $CODES
+          } | tee "$logs/results.txt"
+          grep -h '^test result\|^running' "$logs"/af2b7bd7-*.log | tee -a "$logs/results.txt"
+          failed_stop=""; failed_codes=""
+          for t in $STOP; do grep -qx "RESULT af2b7bd7 $t: ok" "$logs/results.txt" || failed_stop="$failed_stop $t"; done
+          for t in $CODES; do grep -qx "RESULT af2b7bd7 $t: ok" "$logs/results.txt" || failed_codes="$failed_codes $t"; done
+          if [ -n "$failed_stop$failed_codes" ]; then
+            git checkout -q 2648b5e64457f3f098dd42d78eb21d65e7429a4d
+            git rev-parse HEAD
+            if [ -n "$failed_stop" ]; then
+              cargo test --release --locked -p vellev-storage --test merge_stop -- --ignored --exact --test-threads=1 --nocapture $failed_stop 2>&1 \
+                | tee "$logs/2648b5e6-merge_stop.log" || true
+              python3 -I "$RUNNER_TEMP/verdict.py" 2648b5e6 "$logs/2648b5e6-merge_stop.log" $failed_stop | tee -a "$logs/results.txt"
+            fi
+            if [ -n "$failed_codes" ]; then
+              cargo test --release --locked -p vellev-storage --test memtable_codes -- --exact --test-threads=1 --nocapture $failed_codes 2>&1 \
+                | tee "$logs/2648b5e6-memtable_codes.log" || true
+              python3 -I "$RUNNER_TEMP/verdict.py" 2648b5e6 "$logs/2648b5e6-memtable_codes.log" $failed_codes | tee -a "$logs/results.txt"
+            fi
+          fi
+          { echo '```'; cat "$logs/results.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [ -z "$failed_stop$failed_codes" ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timed-tests
+          path: ${{ runner.temp }}/logs/
