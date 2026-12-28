@@ -8038,6 +8038,33 @@ async fn a_claim_renewed_slowly_before_a_delete_is_held_from_when_that_was_asked
     );
 }
 
+/// DW-1244: a backup asks the coordinator for its claim before it records
+/// itself complete, and one that cannot, the coordinator failing or not
+/// answering, fails and records nothing.
+#[tokio::test]
+async fn a_backup_whose_claim_cannot_be_confirmed_is_not_recorded_as_complete() {
+    for unanswered in [false, true] {
+        let cluster = Cluster::new();
+        let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+        let store = Arc::new(SlowStore::new(Duration::ZERO));
+        let node = backing_up_through(&cluster, coordinator.clone(), store.clone()).await;
+        tokio::time::pause();
+        if unanswered {
+            coordinator.renewals_answered.store(0, Ordering::SeqCst);
+        } else {
+            coordinator
+                .renewals_failing
+                .store(usize::MAX, Ordering::SeqCst);
+        }
+
+        let ended = node.back_up(&tenant("acme")).await;
+
+        assert!(ended.is_err(), "unanswered {unanswered}: {ended:?}");
+        let records = store.list("_backups/acme/records/").await.unwrap();
+        assert!(records.is_empty(), "unanswered {unanswered}: {records:?}");
+    }
+}
+
 /// A store one kind of request to which, once told, takes `long`.
 #[derive(Debug)]
 struct Unanswering {

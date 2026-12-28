@@ -6,28 +6,35 @@
 //! A clean-up that judged one unlisted before that may still be deleting it
 //! as the next backup, finding the copy there, reuses it.
 //!
-//! The claims, their renewal and every `held` check are the node's own. Only
-//! the backup store is a wrapper, which holds a listing or a delete where a
-//! test says; nothing sleeps. All on made-up data in stores in memory, which
-//! each test makes and only that test deletes from.
+//! The claims, their renewal and every `held` check are the node's own. The
+//! backup store is a wrapper, which holds a listing or a delete where a test
+//! says, and the tenant's own store one whose listing of the tenant can be
+//! made to fail; nothing sleeps. All on made-up data in stores in memory,
+//! which each test makes and only that test deletes from.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
+use futures::stream::{self, BoxStream, StreamExt};
 use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use tokio::sync::{Notify, Semaphore};
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
     ObjectId, Property, RequestId, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
-use vellev_node::{Node, Settings};
-use vellev_storage::backups::Backup;
+use vellev_node::{Node, NodeError, Settings};
+use vellev_storage::backups::{Backup, Choices};
 use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{Clock, Coordinator, LogPosition, MemoryCoordinator, Point};
 use vellev_storage::{Mutation, StorageError};
@@ -79,6 +86,95 @@ enum Deletes {
     TimeOut,
 }
 
+/// What a listing of everything the tenant's own store keeps of it comes to.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum Listing {
+    #[default]
+    Whole,
+    /// Answered with an error.
+    Fails,
+    /// Ends in an error after its first file.
+    CutShort,
+}
+
+/// The tenant's own store.
+#[derive(Debug, Default)]
+struct Primary {
+    inner: InMemory,
+    listing: Mutex<Listing>,
+    /// How many times everything of the tenant was listed.
+    asked: AtomicUsize,
+}
+
+impl std::fmt::Display for Primary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the tenant's store")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Primary {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn delete(&self, location: &Path) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let whole = self.inner.list(prefix);
+        if prefix.map(Path::as_ref) != Some("acme") {
+            return whole;
+        }
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let failed = || {
+            stream::iter([Err(object_store::Error::Generic {
+                store: "primary",
+                source: "the listing failed".into(),
+            })])
+        };
+        match *self.listing.lock().unwrap() {
+            Listing::Whole => whole,
+            Listing::Fails => failed().boxed(),
+            Listing::CutShort => whole.take(1).chain(failed()).boxed(),
+        }
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
 /// The backup store.
 #[derive(Debug)]
 struct Store {
@@ -94,6 +190,8 @@ struct Store {
     /// How many listings of the records to answer up to and with the one
     /// that is held.
     listings: Mutex<Option<usize>>,
+    /// The same, of the listings of the backed up files.
+    files_listings: Mutex<Option<usize>>,
     /// A listing is held.
     listed: Notify,
     resume: Semaphore,
@@ -112,6 +210,7 @@ impl Store {
             held: Notify::new(),
             answers: Semaphore::new(0),
             listings: Mutex::default(),
+            files_listings: Mutex::default(),
             listed: Notify::new(),
             resume: Semaphore::new(0),
             land_on_record: AtomicBool::new(false),
@@ -130,9 +229,10 @@ impl Store {
         }
     }
 
-    /// Whether this listing of the records is the one to hold.
-    fn holds_this_listing(&self) -> bool {
-        let mut listings = self.listings.lock().unwrap();
+    /// Whether this listing, one of those `counting` counts, is the one to
+    /// hold.
+    fn holds_this_listing(counting: &Mutex<Option<usize>>) -> bool {
+        let mut listings = counting.lock().unwrap();
         match listings.take() {
             Some(1) => true,
             left => {
@@ -159,7 +259,14 @@ impl Blobs for Store {
 
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
         let listed = self.inner.list(prefix).await?;
-        if prefix.contains("/records/") && self.holds_this_listing() {
+        let counting = if prefix.contains("/records/") {
+            Some(&self.listings)
+        } else if prefix.contains("/data/") {
+            Some(&self.files_listings)
+        } else {
+            None
+        };
+        if counting.is_some_and(Self::holds_this_listing) {
             self.listed.notify_one();
             let _resumed = self.resume.acquire().await.unwrap();
         }
@@ -271,6 +378,9 @@ fn node_on(
 struct Case {
     wall: Arc<Wall>,
     store: Arc<Store>,
+    /// The tenant's own store, and the wrapper its listing fails through.
+    primary: Arc<dyn Blobs>,
+    own: Arc<Primary>,
     writer: Node,
     /// Forgets every backup but the newest as it backs up.
     pruning: Node,
@@ -286,7 +396,8 @@ impl Case {
     async fn new() -> Self {
         let wall = Arc::new(Wall::new());
         let coordinator = Arc::new(MemoryCoordinator::new(wall.clone()));
-        let primary = Arc::new(memory());
+        let own = Arc::new(Primary::default());
+        let primary = Arc::new(ObjectBlobs::new(own.clone()));
         let store = Arc::new(Store::new());
         let node = |kept| node_on(coordinator.clone(), primary.clone(), store.clone(), kept);
         let hour = Duration::from_secs(60 * 60);
@@ -308,6 +419,8 @@ impl Case {
         let case = Self {
             wall,
             store,
+            primary,
+            own,
             writer,
             pruning,
             other,
@@ -339,6 +452,38 @@ impl Case {
             .collect();
         assert!(!reused.is_empty(), "the new backup reuses a doomed file");
         reused
+    }
+
+    /// Keep a file no record lists, under `name` in the tenant's part of
+    /// the backup store, and in the tenant's own store too if
+    /// `in_primary`. Returns where the backup store has it.
+    async fn leftover(&self, name: &str, in_primary: bool) -> String {
+        let file = format!("acme/{name}");
+        let copy = kept_at(&self.first, &file);
+        self.store
+            .inner
+            .put(&copy, Bytes::from_static(b"made up"))
+            .await
+            .unwrap();
+        if in_primary {
+            self.primary
+                .put(&file, Bytes::from_static(b"made up"))
+                .await
+                .unwrap();
+        }
+        copy
+    }
+
+    /// The backed up files the backup store holds.
+    async fn kept_files(&self) -> BTreeSet<String> {
+        let listed = self.store.inner.list("_backups/acme/data/").await.unwrap();
+        listed.into_iter().map(|listed| listed.key).collect()
+    }
+
+    /// The backups kept, by id, oldest first.
+    async fn kept_ids(&self) -> Vec<uuid::Uuid> {
+        let kept = self.writer.backups(&acme()).await.unwrap();
+        kept.into_iter().map(|backup| backup.id).collect()
     }
 
     /// What is wrong with any backup kept: a file it lists that is not
@@ -406,10 +551,11 @@ async fn a_delete_in_flight_as_the_claim_changes_hands_loses_no_file() {
     case.store.deleting(Deletes::Held);
     let node = case.pruning.clone();
     let mut pruning = tokio::spawn(async move { node.back_up(&acme()).await });
-    tokio::select! {
-        () = case.store.held.notified() => {}
-        ended = &mut pruning => panic!("it never deleted a file: {ended:?}"),
-    }
+    // Until a delete of a file is held, or the run ends having sent none.
+    let ended = tokio::select! {
+        () = case.store.held.notified() => None,
+        ended = &mut pruning => Some(ended),
+    };
     case.store.deleting(Deletes::Done);
 
     case.restore(case.with).await;
@@ -417,11 +563,17 @@ async fn a_delete_in_flight_as_the_claim_changes_hands_loses_no_file() {
     let third = case.other.back_up(&acme()).await.unwrap();
     case.store.land().await;
     case.store.answers.add_permits(1_000);
-    let second = pruning.await.unwrap().unwrap();
+    let ended = match ended {
+        Some(ended) => ended,
+        None => pruning.await,
+    };
+    let second = ended.unwrap().unwrap();
 
-    let sent = case.store.sent.lock().unwrap().clone();
-    let reused = case.reused(&second, &third);
-    assert!(reused.iter().all(|file| sent.contains(file)), "{sent:?}");
+    case.reused(&second, &third);
+    assert!(
+        !case.kept_ids().await.contains(&case.first.id),
+        "nothing was pruned"
+    );
     assert_eq!(case.faults().await, Vec::<String>::new());
 }
 
@@ -432,6 +584,10 @@ async fn timed_out(lands_before_the_look: bool) {
     case.store.deleting(Deletes::TimeOut);
     let second = case.pruning.back_up(&acme()).await.unwrap();
     case.store.deleting(Deletes::Done);
+    assert!(
+        !case.kept_ids().await.contains(&case.first.id),
+        "nothing was pruned"
+    );
 
     case.restore(case.with).await;
     case.store
@@ -441,9 +597,7 @@ async fn timed_out(lands_before_the_look: bool) {
     let third = case.other.back_up(&acme()).await.unwrap();
     case.store.land().await;
 
-    let sent = case.store.sent.lock().unwrap().clone();
-    let reused = case.reused(&second, &third);
-    assert!(reused.iter().all(|file| sent.contains(file)), "{sent:?}");
+    case.reused(&second, &third);
     assert_eq!(case.faults().await, Vec::<String>::new());
 }
 
@@ -457,4 +611,204 @@ async fn a_timed_out_delete_that_lands_before_the_new_backup_looks_again_loses_n
 #[tokio::test]
 async fn a_timed_out_delete_that_lands_after_the_new_backup_looked_again_loses_no_file() {
     timed_out(false).await;
+}
+
+/// What the primary still has stays, though no record lists it, as what a run
+/// that failed left behind: in several partitions, and more than a thousand
+/// files. Once the primary has deleted it, it goes.
+#[tokio::test]
+async fn an_unlisted_file_is_kept_while_the_primary_has_it_and_deleted_once_it_has_not() {
+    let case = Case::new().await;
+    let (mut held, mut gone) = (Vec::new(), Vec::new());
+    for n in 0..1_500 {
+        let partition = n % 3;
+        held.push(case.leftover(&format!("{partition}/left/{n}"), true).await);
+        gone.push(case.leftover(&format!("{partition}/gone/{n}"), false).await);
+    }
+
+    case.pruning.back_up(&acme()).await.unwrap();
+
+    let kept = case.kept_files().await;
+    let lost = held.iter().filter(|key| !kept.contains(*key)).count();
+    assert_eq!(lost, 0, "deleted though the primary has them");
+    let left = gone.iter().filter(|key| kept.contains(*key)).count();
+    assert_eq!(left, 0, "kept though the primary has not got them");
+
+    // As a clean of the primary does.
+    for n in 0..1_500 {
+        let file = format!("acme/{}/left/{n}", n % 3);
+        case.primary.delete(&file).await.unwrap();
+    }
+    case.pruning.back_up(&acme()).await.unwrap();
+
+    let kept = case.kept_files().await;
+    let left = held.iter().filter(|key| kept.contains(*key)).count();
+    assert_eq!(left, 0, "kept after the primary deleted them");
+    assert_eq!(case.faults().await, Vec::<String>::new());
+}
+
+/// A pass that cannot list the tenant's own store whole deletes no file,
+/// not even one the primary has not got.
+async fn a_pass_without_the_primary_listing_deletes_no_file(listing: Listing) {
+    let case = Case::new().await;
+    let gone = case.leftover("0/gone/1", false).await;
+    let before = case.kept_files().await;
+    *case.own.listing.lock().unwrap() = listing;
+
+    case.pruning.back_up(&acme()).await.unwrap();
+
+    let kept = case.kept_files().await;
+    let deleted: Vec<&String> = before.difference(&kept).collect();
+    assert!(deleted.is_empty(), "deleted: {deleted:?}");
+    assert!(
+        case.own.asked.load(Ordering::SeqCst) > 0,
+        "the primary was never listed"
+    );
+
+    *case.own.listing.lock().unwrap() = Listing::Whole;
+    case.pruning.back_up(&acme()).await.unwrap();
+    assert!(!case.kept_files().await.contains(&gone));
+}
+
+#[tokio::test]
+async fn a_pass_whose_primary_listing_fails_deletes_no_file() {
+    a_pass_without_the_primary_listing_deletes_no_file(Listing::Fails).await;
+}
+
+#[tokio::test]
+async fn a_pass_whose_primary_listing_is_cut_short_deletes_no_file() {
+    a_pass_without_the_primary_listing_deletes_no_file(Listing::CutShort).await;
+}
+
+/// A delete of a file the primary has not got, done late, harms nothing: no
+/// restore can name that file again.
+#[tokio::test]
+async fn a_late_delete_of_a_file_the_primary_has_not_got_harms_no_backup() {
+    let case = Case::new().await;
+    let second = case.writer.back_up(&acme()).await.unwrap();
+    let listed: BTreeSet<&String> = second.files().collect();
+    let gone: Vec<&String> = case
+        .first
+        .files()
+        .filter(|file| !listed.contains(file))
+        .collect();
+    assert!(!gone.is_empty());
+    // As a clean of the primary does once the window has passed them.
+    for file in &gone {
+        case.primary.delete(file).await.unwrap();
+    }
+    case.store.deleting(Deletes::TimeOut);
+    case.pruning.back_up(&acme()).await.unwrap();
+    case.store.deleting(Deletes::Done);
+    let sent = case.store.sent.lock().unwrap().clone();
+    assert!(
+        gone.iter()
+            .all(|file| sent.contains(&kept_at(&case.first, file))),
+        "{sent:?}"
+    );
+
+    let restored = case
+        .writer
+        .restore(&acme(), Point::Position(case.with), RequestId::generate())
+        .await;
+    assert!(restored.is_err(), "it names files that are gone");
+    case.other.back_up(&acme()).await.unwrap();
+    case.store.land().await;
+
+    assert_eq!(case.faults().await, Vec::<String>::new());
+}
+
+/// Another node takes the claim before the record is written, as while this
+/// one is paused: it records nothing as complete.
+#[tokio::test]
+async fn a_backup_whose_claim_another_node_took_is_not_recorded_as_complete() {
+    let case = Case::new().await;
+    // Its second listing of the files is the last look before the record.
+    *case.store.files_listings.lock().unwrap() = Some(2);
+    let node = case.pruning.clone();
+    let mut backing_up = tokio::spawn(async move { node.back_up(&acme()).await });
+    tokio::select! {
+        () = case.store.listed.notified() => {}
+        ended = &mut backing_up => panic!("it never listed the files twice: {ended:?}"),
+    }
+
+    case.wall.jump(PAST_A_CLAIM);
+    let third = case.other.back_up(&acme()).await.unwrap();
+    case.store.resume.add_permits(1);
+
+    let ended = backing_up.await.unwrap();
+    assert!(matches!(ended, Err(NodeError::ClaimLost(_))), "{ended:?}");
+    assert_eq!(case.kept_ids().await, [case.first.id, third.id]);
+}
+
+/// A backup that leaves a collection out keeps its files under marked names:
+/// what the primary has is asked by the names it has them under.
+#[tokio::test]
+async fn a_partial_backups_file_is_kept_while_the_primary_has_what_it_was_copied_from() {
+    let primary = Arc::new(memory());
+    let store = Arc::new(Store::new());
+    let coordinator = Arc::new(MemoryCoordinator::new(Arc::new(Wall::new())));
+    let node = |kept| node_on(coordinator.clone(), primary.clone(), store.clone(), kept);
+    let (writer, pruning) = (node(Duration::from_secs(60 * 60)), node(Duration::ZERO));
+    let drafts = CollectionName::new("drafts").unwrap();
+    let Mutation::CreateCollection(mut also) = schema() else {
+        unreachable!("the schema creates a collection");
+    };
+    also.name = drafts.clone();
+    let Mutation::Upsert {
+        id,
+        properties,
+        vector,
+        ..
+    } = note(2)
+    else {
+        unreachable!("a note is an upsert");
+    };
+    let draft = Mutation::Upsert {
+        collection: drafts,
+        id,
+        properties,
+        vector,
+        only_if_version: None,
+    };
+    // A cluster writes partial backups only once every node in it reads
+    // them, which a node learns by asking.
+    let versions = writer.versions();
+    let name = NodeId::generate("node");
+    coordinator.announce(&name, versions).await.unwrap();
+    coordinator.raise_format(versions.format).await.unwrap();
+    writer.ready().await.unwrap();
+    writer.create_tenant(&acme()).await.unwrap();
+    let tenant = writer.tenant(&acme()).await.unwrap();
+    tenant
+        .write(vec![
+            schema(),
+            Mutation::CreateCollection(also),
+            note(1),
+            draft,
+        ])
+        .await
+        .unwrap();
+    tenant.flush().await.unwrap();
+    let partial = writer
+        .back_up_choosing(&acme(), Choices::from([(notes(), false)]))
+        .await
+        .unwrap();
+    let marked: Vec<String> = partial
+        .files()
+        .filter(|file| file.contains(".lean"))
+        .map(|file| kept_at(&partial, file))
+        .collect();
+    assert!(!marked.is_empty(), "{partial:?}");
+
+    pruning.back_up(&acme()).await.unwrap();
+
+    let kept = writer.backups(&acme()).await.unwrap();
+    assert!(
+        kept.iter().all(|backup| backup.id != partial.id),
+        "nothing was pruned"
+    );
+    for key in &marked {
+        store.inner.get(key).await.expect("a marked file is kept");
+    }
 }
