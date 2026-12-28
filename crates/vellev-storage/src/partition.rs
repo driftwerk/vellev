@@ -4929,9 +4929,15 @@ impl Writer {
             return Ok(None);
         };
         let missing = self.partition.read(State::curves_missing);
-        if missing.is_empty() {
+        // One segment at a time, so the largest is the most it holds. It may
+        // run beside an index repair: left for a later pass if it does not
+        // fit in the merge memory now.
+        let Some(reckoned) = missing.iter().map(|missing| missing.reckoned()).max() else {
             return Ok(None);
-        }
+        };
+        let Some(share) = self.merge_builds.curving(reckoned) else {
+            return Ok(None);
+        };
         let gate = lock(&self.rows_pass_gate)
             .clone()
             .map(|gate| (gate, Handle::current()));
@@ -4944,7 +4950,7 @@ impl Writer {
                 .into_iter()
                 .filter_map(|missing| Some((missing.key.clone(), missing.curve()?)))
                 .collect::<Vec<_>>();
-            drop(passing);
+            drop((passing, share));
             curves
         })
         .await?;

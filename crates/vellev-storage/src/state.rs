@@ -2483,7 +2483,23 @@ pub(crate) struct Missing {
     vectors: Arc<Column>,
 }
 
+/// What a curve pass is reckoned to hold for each row of a segment, its two
+/// lists of rows as they grow, and besides them, its samples and what each
+/// thread of the pool works with.
+const CURVE_ROW_BYTES: usize = 96;
+const CURVE_FIXED_BYTES: usize = 8 << 20;
+
 impl Missing {
+    /// What making the curve is reckoned to hold, beside the segment's
+    /// rows and vectors, which are held already.
+    pub fn reckoned(&self) -> usize {
+        self.file
+            .rows
+            .len()
+            .saturating_mul(CURVE_ROW_BYTES)
+            .saturating_add(CURVE_FIXED_BYTES)
+    }
+
     /// The curve the index's build would have given: of the rows it
     /// indexes, the segment's rows of its collection with a vector, in row
     /// order, as they were given to the build.

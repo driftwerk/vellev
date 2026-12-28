@@ -2041,6 +2041,9 @@ impl Tenant {
             .restore_recorded(head.as_ref(), restore.clone(), adopting)
             .await
             .map_err(|error| self.work.told(error))?;
+        // A round now: the restore may have passed over a damaged index file,
+        // and the next timed round may be an hour off.
+        self.work.round_due.notify_one();
         Ok(Restored {
             restore,
             incarnation: self.work.writer.partition().incarnation(),
@@ -2468,14 +2471,24 @@ impl TenantWork {
         }
     }
 
-    /// Give a segment the index file it lacks, taking the rows passes' turn
-    /// as [`Self::rows_passed`] does: once the round's merges are done, as
-    /// the build takes a turn among the node's merge builds.
+    /// Give a segment the index file it lacks, if no other tenant is being
+    /// given one: once the round's merges are done, as the build takes a
+    /// turn among the node's merge builds. While others are missing still,
+    /// one given asks for another round at once; a repair that fails, is
+    /// stopped or waits asks for none.
     async fn reindexed(&self) {
-        if let Ok(_one) = ROWS_PASSES.try_acquire() {
+        if let Ok(_one) = INDEX_REPAIRS.try_acquire() {
             let flush_due = || self.flush_due();
-            if let Err(error) = self.writer.indexes_pass(&flush_due).await {
+            let missing = || self.writer.partition().figures().index_missing;
+            let before = missing();
+            let repaired = self.writer.indexes_pass(&flush_due).await;
+            if let Err(error) = &repaired {
                 tracing::warn!(tenant = %self.id, %error, "a segment was not given its index file");
+            }
+            // A file a read copy lacked alone is taken up with no commit.
+            let after = missing();
+            if after > 0 && (matches!(repaired, Ok(Some(_))) || after < before) {
+                self.round_due.notify_one();
             }
         }
     }
@@ -3355,6 +3368,12 @@ struct FlushCounts {
 /// each is a pass over a segment's vectors, and after an upgrade every
 /// clustered segment of every tenant needs one.
 static ROWS_PASSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// One index repair at a time on this node, apart from [`ROWS_PASSES`]: a
+/// repair waits for its turn, builds and uploads, and no other tenant's
+/// curves wait that out. A curve pass counts itself against the node's
+/// merge memory, as the repair's build does.
+static INDEX_REPAIRS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// The node's one rows pass at a time, held: no tenant of this process
 /// makes a rows pass, nor counts one, until it is dropped. Waits for a pass

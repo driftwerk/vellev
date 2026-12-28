@@ -14045,10 +14045,15 @@ async fn a_restore_that_shared_a_failed_opening_puts_back_lost_files() {
     assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
 }
 
+/// Held by each test that repairs an index: a node makes one repair at a
+/// time, so that one test's would be another's to wait for.
+static REPAIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A segment loaded without its damaged index file is given one again by the
 /// node's own round, with nothing asking the writer to.
 #[tokio::test]
 async fn a_round_gives_a_segment_the_index_file_it_lost() {
+    let _alone = REPAIRING.lock().await;
     let cluster = Cluster::new();
     let settings = |flush_rows| Settings {
         flush_rows,
@@ -14109,4 +14114,145 @@ async fn a_round_gives_a_segment_the_index_file_it_lost() {
         opened.rows_passes(),
         opened.writer().index_repair_waits(),
     );
+}
+
+/// Settings under which a few thousand rows get a clustered index.
+fn indexing(cluster: &Cluster, flush_rows: usize) -> Settings {
+    Settings {
+        flush_rows,
+        clustered_above: 4_000,
+        ..cluster.settings()
+    }
+}
+
+/// Rows `rows` of notes with vectors, written to `held`; the position of the
+/// last write.
+async fn written(held: &Tenant, rows: std::ops::Range<u64>) -> LogPosition {
+    let rows: Vec<u64> = rows.collect();
+    let mut position = None;
+    for batch in rows.chunks(500) {
+        let row = |&n: &u64| note(n, "fox", Some(vec![(n as f32).cos(), (n as f32).sin()]));
+        let batch: Vec<Mutation> = batch.iter().map(row).collect();
+        position = Some(held.write(batch).await.unwrap().position);
+    }
+    position.expect("some rows")
+}
+
+/// Damage every index file `cluster` holds; returns how many.
+async fn damage_indexes(cluster: &Cluster) -> usize {
+    let files = cluster.store.list("").await.unwrap();
+    let mut damaged = 0;
+    for index in files.iter().filter(|file| file.key.ends_with(".index")) {
+        let mut bytes = cluster.store.get(&index.key).await.unwrap().to_vec();
+        *bytes.last_mut().unwrap() ^= 0xff;
+        cluster
+            .store
+            .put(&index.key, Bytes::from(bytes))
+            .await
+            .unwrap();
+        damaged += 1;
+    }
+    damaged
+}
+
+/// A tenant restored past two damaged index files is given both again with
+/// nothing written to it and no timed round due: the restore asks for a
+/// round, and each repair that leaves one missing asks for the next.
+#[tokio::test]
+async fn an_idle_restored_tenant_is_given_every_index_it_lost() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    assert!(node
+        .set_restore_window(&acme, Some(Duration::from_secs(60 * 60)))
+        .await
+        .unwrap());
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    written(&opened, 4_101..8_201).await;
+    opened.flush().await.unwrap();
+    let last = written(&opened, 8_201..8_202).await;
+    drop(opened);
+    node.shutdown().await;
+    assert_eq!(damage_indexes(&cluster).await, 2, "an index for each flush");
+
+    // Its timed rounds are a minute apart.
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    node.tenant(&acme).await.unwrap();
+    assert_eq!(node.segments().index_missing, 2);
+    node.restore(&acme, Point::Position(last), RequestId::generate())
+        .await
+        .unwrap();
+    for _ in 0..3_000 {
+        if node.segments().index_missing == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "{} segments still lack their index files",
+        node.segments().index_missing
+    );
+}
+
+/// One tenant's index repair, held, keeps no other tenant's rows pass from
+/// being made.
+#[tokio::test]
+async fn a_repair_under_way_holds_up_no_other_tenants_rows_pass() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let (acme, beta) = (tenant("acme"), tenant("beta"));
+    for id in [&acme, &beta] {
+        node.create_tenant(id).await.unwrap();
+        let opened = node.tenant(id).await.unwrap();
+        opened
+            .write(vec![schema(EmbeddingProvider::None)])
+            .await
+            .unwrap();
+        opened.flush().await.unwrap();
+    }
+    let opened = node.tenant(&acme).await.unwrap();
+    written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+    assert_eq!(damage_indexes(&cluster).await, 1);
+
+    let node = cluster.node_from(indexing(&cluster, 100));
+    let opened = node.tenant(&acme).await.unwrap();
+    let gate = opened.writer().hold_index_repairs();
+    // A flush, for a round, which comes to the repair and is held there.
+    written(&opened, 5_000..5_100).await;
+    tokio::time::timeout(Duration::from_secs(30), gate.reached.notified())
+        .await
+        .expect("no repair was begun");
+
+    let other = node.tenant(&beta).await.unwrap();
+    let passes = other.rows_passes();
+    let mut made = false;
+    // Each of these flushes has a round run; another test's pass may be
+    // under way at one of them.
+    for from in (0..2_000).step_by(100) {
+        written(&other, 10_000 + from..10_100 + from).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        made = other.rows_passes() > passes;
+        if made {
+            break;
+        }
+    }
+    assert!(made, "no rows pass while another tenant's repair was held");
+    assert_eq!(node.segments().index_missing, 1, "the repair was not held");
+    gate.release.notify_one();
+    until("the repair never committed", || {
+        node.segments().index_missing == 0
+    })
+    .await;
 }

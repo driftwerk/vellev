@@ -230,6 +230,24 @@ pub struct MergeBuilds {
     flushing: AtomicUsize,
     /// See [`Self::last_flush_reckoned`].
     last_flush_reckoned: AtomicUsize,
+    /// What the curve passes under way are reckoned to hold: see
+    /// [`Self::curving`].
+    curving: AtomicUsize,
+}
+
+/// A curve pass's reckoning, held against the node's merge memory until it
+/// is dropped, with the work it was reckoned for.
+#[derive(Debug)]
+pub(crate) struct CurveShare {
+    builds: Arc<MergeBuilds>,
+    bytes: usize,
+    _charge: Charge,
+}
+
+impl Drop for CurveShare {
+    fn drop(&mut self) {
+        self.builds.curving.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
 }
 
 /// A flush's reckoning, counted in its node's
@@ -419,6 +437,7 @@ impl MergeBuilds {
             top_level_cpu: AtomicU64::new(0),
             flushing: AtomicUsize::new(0),
             last_flush_reckoned: AtomicUsize::new(0),
+            curving: AtomicUsize::new(0),
         })
     }
 
@@ -518,6 +537,23 @@ impl MergeBuilds {
             .map(|build| build.bytes.load(Ordering::SeqCst))
             .sum();
         room.saturating_sub(under_way)
+            .saturating_sub(self.curving.load(Ordering::SeqCst))
+    }
+
+    /// Count a curve pass reckoned to hold `bytes` beside the builds, so
+    /// that none is begun in memory the pass is about to take. `None`, and
+    /// nothing counted, if it does not fit beside them now.
+    pub(crate) fn curving(self: &Arc<Self>, bytes: usize) -> Option<CurveShare> {
+        if bytes > self.room() {
+            return None;
+        }
+        let charge = self.turns.try_charge(bytes)?;
+        self.curving.fetch_add(bytes, Ordering::SeqCst);
+        Some(CurveShare {
+            builds: self.clone(),
+            bytes,
+            _charge: charge,
+        })
     }
 
     /// Count a merge passed over for want of room.
