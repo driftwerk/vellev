@@ -1458,6 +1458,74 @@ async fn clearing_dead_rows_stops_a_repair_that_is_uploading() {
 }
 
 #[tokio::test]
+async fn a_repair_under_a_byte_allowance_holds_its_bytes_until_it_has_committed() {
+    let builds = MergeBuilds::new(1);
+    builds.allow(1 << 30);
+    let among = builds.clone();
+    let (_lost, writer) = restored_without_index(a_backup(), false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    let writer = Arc::new(writer);
+    let gate = writer.hold_index_repairs();
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    assert!(builds.bytes_taken() > 0, "built with none of the allowance");
+    gate.release.notify_one();
+    assert!(repair.await.unwrap().unwrap().is_some());
+    assert_eq!(builds.bytes_taken(), 0, "held on to");
+}
+
+#[tokio::test]
+async fn a_writer_restored_in_place_while_its_index_is_repaired_keeps_its_rows() {
+    let (lost, writer) = restored_without_index(a_backup(), false, clustered).await;
+    let writer = Arc::new(writer);
+    let gate = writer.hold_index_repairs();
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    let committed = lost.committed().await;
+    let head = committed.manifest.expect("a checkpoint");
+    let restore = writer.restore(Some(&head), committed.log_position);
+    let restored = tokio::time::timeout(Duration::from_secs(60), restore).await;
+    restored
+        .expect("the restore waits on the repair")
+        .unwrap();
+    gate.release.notify_one();
+    repair.await.unwrap().unwrap();
+    assert_eq!(notes(&writer), ROWS as usize);
+    writer.retry_index_repairs();
+    while writer.rows_pass().await.unwrap().is_some() {}
+    assert_eq!(missing(&writer), 0);
+    drop(writer);
+    let successor = clustered(lost.writer().await);
+    assert_eq!(notes(&successor), ROWS as usize);
+    assert_eq!(missing(&successor), 0);
+}
+
+#[tokio::test]
+async fn an_index_file_from_a_newer_release_is_left_where_it_is() {
+    let store = Flaky::new();
+    let cluster = Cluster {
+        blobs: store.clone(),
+        ..Cluster::new().await
+    };
+    drop(one_segment(&cluster).await);
+    let named = largest(&cluster).await.index.expect("an index");
+    let newer = format::encode_as(format::Kind::Index, format::FORMAT_VERSION + 1, &0u8).unwrap();
+    store.inner.put(&named, newer.clone()).await.unwrap();
+    let writer = clustered(cluster.writer().await);
+    assert_eq!(missing(&writer), 1);
+    let put = store.put_so_far();
+    assert_eq!(writer.rows_pass().await.unwrap(), None);
+    assert_eq!(writer.index_repair_waits(), None, "no failure");
+    assert_eq!(store.put_so_far(), put, "built over");
+    assert_eq!(store.inner.get(&named).await.unwrap(), newer);
+    assert_eq!(largest(&cluster).await.index, Some(named));
+}
+
+#[tokio::test]
 async fn nothing_shipped_is_nothing_to_restore() {
     let (cluster, _writer) = written().await;
     let now = cluster.committed().await.incarnation;
