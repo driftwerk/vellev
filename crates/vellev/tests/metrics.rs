@@ -599,11 +599,17 @@ async fn a_segment_missing_its_index_file_is_counted() {
         let row = |&n: &u64| vellev_storage::Mutation::Upsert {
             collection: vellev_core::CollectionName::new("notes").unwrap(),
             id: vellev_core::ObjectId(uuid::Uuid::from_u128(u128::from(n))),
-            properties: json!({ "title": "fox", "n": n }).as_object().unwrap().clone(),
+            properties: json!({ "title": "fox", "n": n })
+                .as_object()
+                .unwrap()
+                .clone(),
             vector: Some(vec![(n as f32).cos(), (n as f32).sin()]),
             only_if_version: None,
         };
-        tenant.write(batch.iter().map(row).collect()).await.unwrap();
+        tenant
+            .write(batch.iter().map(row).collect::<Vec<_>>())
+            .await
+            .unwrap();
     }
     tenant.flush().await.unwrap();
     drop(tenant);

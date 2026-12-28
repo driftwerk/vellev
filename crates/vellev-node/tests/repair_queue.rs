@@ -89,7 +89,9 @@ async fn written(held: &Tenant, rows: std::ops::Range<u64>) {
             vector: Some(vec![(n as f32).cos(), (n as f32).sin()]),
             only_if_version: None,
         };
-        held.write(batch.iter().map(row).collect()).await.unwrap();
+        held.write(batch.iter().map(row).collect::<Vec<_>>())
+            .await
+            .unwrap();
     }
 }
 

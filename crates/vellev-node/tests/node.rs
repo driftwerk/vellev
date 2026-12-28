@@ -14489,7 +14489,7 @@ async fn a_round_that_makes_no_repair_gives_up_the_place_kept_for_one() {
         let merge = merging.hold_merges_at_plan();
         for (flushes, from) in (1..).zip((0..400).step_by(100)) {
             let rows = (from..from + 100).map(|n| note(n, "owl", None));
-            merging.write(rows.collect()).await.unwrap();
+            merging.write(rows.collect::<Vec<_>>()).await.unwrap();
             until_repaired("a flush", || {
                 merging.writer().partition().figures().unmerged == flushes
             })

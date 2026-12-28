@@ -1601,7 +1601,7 @@ async fn a_file_lacking_an_index_the_segment_holds_is_written_anew() {
                 only_if_version: None,
             };
             writer
-                .commit(batch.iter().map(row).collect())
+                .commit(batch.iter().map(row).collect::<Vec<_>>())
                 .await
                 .unwrap();
         }
