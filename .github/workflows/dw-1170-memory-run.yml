@@ -53,6 +53,11 @@ jobs:
           pattern: image-*
           merge-multiple: true
           path: images
+      - name: The scripts parse
+        run: |
+          set -euo pipefail
+          for f in measure/*.sh; do bash -n "$f"; done
+          for f in measure/*.py; do python3 -I -m py_compile "$f"; done
       - run: python3 -I measure/test_proxy.py && python3 -I measure/test_judge.py
       - run: bash measure/neighbours.sh
       - name: The two programs differ
