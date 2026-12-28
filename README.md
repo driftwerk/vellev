@@ -642,12 +642,13 @@ The node runs on jemalloc rather than the system's malloc. A flush or merge
 copies a run's vectors and frees the copies among what it keeps; glibc's
 malloc did not give that memory back, so a node held its high-water mark
 until it was killed (a 1M-row, 768-dimension load in 10 GiB). jemalloc gives
-it back: on Linux a background thread purges freed pages after about 10
-seconds (`background_thread:true`, jemalloc's default decay), so memory
-falls while the node is idle too. `_RJEM_MALLOC_CONF` tunes it further if
-ever needed, for example `dirty_decay_ms:1000` for a shorter decay: the
-jemalloc the node links has its names prefixed, so `MALLOC_CONF` is not
-read and setting it does nothing.
+it back at once (`background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0`,
+with no decay time), so memory falls while the node is idle too. Kept for
+jemalloc's default of about 10 seconds, the pages a tenant freed as it was let
+go could still be resident while it was loaded again, and the node be killed.
+`_RJEM_MALLOC_CONF` overrides it, for example `dirty_decay_ms:1000` to keep
+freed pages a second: the jemalloc the node links has its names prefixed, so
+`MALLOC_CONF` is not read and setting it does nothing.
 
 `VELLEV_TENANT_QUERIES_PER_SECOND` and
 `VELLEV_TENANT_WRITES_PER_SECOND` (objects) bound what one tenant may ask of

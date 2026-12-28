@@ -171,9 +171,9 @@ fn memory_freed_among_what_is_kept_is_given_back() {
     // the rest of the process: 227 MiB of pages in use and 14 MiB of
     // jemalloc's own). glibc kept all 890 MiB.
     let bound = before.total() + 4 * held + 64 * MIB;
-    // Judged at rest: jemalloc gives freed pages back gradually, over its
-    // decay time of 10 s, and anonymous memory falls with them. Read part
-    // way down, it holds pages it is about to give back; so the test waits
+    // Judged at rest: anonymous memory falls as jemalloc gives freed pages
+    // back. Read part way down, it holds pages it is about to give back; so
+    // the test waits
     // until none are left to give back, or the deadline. jemalloc takes
     // pages off that count before it has handed them to the system, so the
     // test also waits while the memory is above the bound.

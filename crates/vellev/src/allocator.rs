@@ -7,10 +7,12 @@
 //! was killed for memory loading 1M rows of 768 dimensions in 10 GiB.
 //! With jemalloc the same load settled at 3.1-3.3 GiB.
 //!
-//! On Linux a background thread purges what was freed, so memory goes back
-//! while the node is idle too, not only as it next allocates: dirty pages
-//! after 10 s, as jemalloc decays them by default, then given back to the
-//! system. jemalloc runs the same on macOS, purging as it allocates.
+//! Freed pages are given back at once, not after jemalloc's default decay of
+//! 10 s (DW-1052). A node near its memory limit that lets a tenant go and
+//! loads it straight back took new pages for the load while the freed ones
+//! were still resident, and was killed for memory. On Linux a background
+//! thread runs as well. jemalloc runs the same on macOS, purging as it
+//! allocates.
 
 use std::alloc::{GlobalAlloc, Layout};
 
@@ -125,11 +127,11 @@ unsafe impl GlobalAlloc for Allocator {
 
 /// The options the `vellev` binary gives jemalloc, which reads them once
 /// as it starts from the symbol `_rjem_malloc_conf` (tikv-jemalloc-sys
-/// prefixes jemalloc's names): a background thread that purges freed pages
-/// on Linux, so that memory goes back while the node is idle too. Only a
+/// prefixes jemalloc's names): a background thread on Linux, and no decay
+/// time for freed pages, dirty or muzzy, so they are given back at once. Only a
 /// binary exports that symbol, so that a crate depending on this library
 /// is not given the node's options, nor kept from setting its own.
-pub const OPTIONS: &std::ffi::CStr = c"background_thread:true";
+pub const OPTIONS: &std::ffi::CStr = c"background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0";
 
 /// What exports [`OPTIONS`] under the name jemalloc reads them from: a
 /// pointer to a static C string, which nothing writes.

@@ -56,8 +56,9 @@ const HARD_LINE_RISE: u64 = 2;
 const WRITES_UNDER: u8 = 10;
 /// How often the node looks at its memory.
 const HARD_LINE_LOOKS_EVERY: Duration = Duration::from_secs(1);
-/// How long after a stop before the next: jemalloc's default decay, in which
-/// what was freed leaves the anonymous memory.
+/// How long after a stop before the next, for what was freed to leave the
+/// anonymous memory. It was chosen as jemalloc's default decay; the node now
+/// gives freed pages back at once ([`crate::allocator::OPTIONS`]).
 const HARD_LINE_SETTLES_FOR: Duration = Duration::from_secs(10);
 
 /// The share of the cgroup's limit that unflushed rows may take, unless set:
