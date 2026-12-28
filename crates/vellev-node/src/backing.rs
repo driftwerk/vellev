@@ -1995,13 +1995,18 @@ impl Drop for Claim {
 impl Held for Claim {
     /// Renew the claim now, waiting for the answer no longer than it is
     /// held, then say whether it still is, by its clock after the answer.
+    /// A no is the answer, whatever the deadline reads next: a renewal
+    /// answered before it may be applied after, and move it on again.
     async fn held(&self) -> vellev_storage::Result<bool> {
         let asked = self.of.clock.now();
         let until = *self.deadline.borrow();
         let renewal = tokio::time::timeout(until.saturating_sub(asked), self.of.renewal());
         match renewal.await {
             Ok(Ok(true)) => extended(&self.deadline, self.of.held_until(asked)),
-            Ok(Ok(false)) => lost(&self.deadline, self.of.clock.now()),
+            Ok(Ok(false)) => {
+                lost(&self.deadline, self.of.clock.now());
+                return Ok(false);
+            }
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => {}
         }
@@ -2624,6 +2629,17 @@ mod tests {
         late.deadline.set(claim.deadline.clone()).unwrap();
         claim.of.clock = late;
         assert!(!claim.confirmed().await.unwrap(), "a no came back as a yes");
+    }
+
+    /// DW-1244: nor does such a renewal make a yes of the no asked for
+    /// before files are deleted.
+    #[tokio::test]
+    async fn a_claim_the_coordinator_says_is_gone_is_not_held_by_a_late_renewal() {
+        let (mut claim, _releasing) = claim_to(Right::BackUp);
+        let late = Arc::new(Late::default());
+        late.deadline.set(claim.deadline.clone()).unwrap();
+        claim.of.clock = late;
+        assert!(!claim.held().await.unwrap(), "a no came back as a yes");
     }
 
     /// A claim to `right` on a tenant, taken as if at time zero, and the
