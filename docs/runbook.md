@@ -624,7 +624,8 @@ or not anything then goes, which for a tenant written to is most passes. The
 listing is held in memory whole while the pass goes through it, outside the
 memory budget, so this grows with the tenant's files, its log among them: an
 estimate, from the sizes of what is held and not measured, is 250 to 400 bytes
-a file at the peak, 0.3 to 0.4 GB for a million files. Neither
+a file at the peak, 0.3 to 0.4 GB for a million files, and 250 to 300 bytes
+more for each file no record lists. Neither
 the time nor the memory is in the figures below: they are measured with a
 tenant's store that is empty and not counted. A listing is a call for each
 1,000 keys. Which records it remembers (DW-1005, "Reading every record"

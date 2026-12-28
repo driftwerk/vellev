@@ -1263,23 +1263,21 @@ impl Backups {
         unlisted: Vec<String>,
     ) -> Result<Vec<String>> {
         let prefix = home.files();
-        // By the name the primary would have each under: a partial backup
-        // keeps a file under a marked name. One not under these files'
-        // prefix cannot be asked for, and is kept.
-        let mut gone: HashMap<String, Vec<String>> = HashMap::new();
-        for key in unlisted {
-            let Some(file) = key.strip_prefix(&prefix) else {
-                continue;
-            };
-            let name = lean::original(file).to_string();
-            gone.entry(name).or_default().push(key);
-        }
-        // Struck off as the listing names them: no set of the primary's keys
-        // is built beside it.
-        for listed in primary.list(&format!("{}/", home.tenant)).await? {
-            gone.remove(&listed.key);
-        }
-        Ok(gone.into_values().flatten().collect())
+        // Struck off as the listing names them: the names borrow from
+        // `unlisted`, and no set of the primary's keys is built beside it.
+        let gone: Vec<bool> = {
+            let asked = unlisted.iter().filter_map(|key| primarys(key, &prefix));
+            let mut names: HashSet<&str> = asked.collect();
+            for listed in primary.list(&format!("{}/", home.tenant)).await? {
+                names.remove(listed.key.as_str());
+            }
+            unlisted
+                .iter()
+                .map(|key| primarys(key, &prefix).is_some_and(|name| names.contains(name)))
+                .collect()
+        };
+        let gone = unlisted.into_iter().zip(gone);
+        Ok(gone.filter_map(|(key, gone)| gone.then_some(key)).collect())
     }
 
     /// Delete `keys` of `tenant`'s backups, [`DELETED_AT_ONCE`] at a time
@@ -1350,6 +1348,13 @@ impl Backups {
             .map(|listed| listed.key)
             .collect())
     }
+}
+
+/// The name the primary would have the file kept as `key` under: a partial
+/// backup keeps a file under a marked one. `None` for a key not under
+/// `prefix`, which there is no name to ask for, so the file is kept.
+fn primarys<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    key.strip_prefix(prefix).map(lean::original)
 }
 
 /// The keys, under `prefix`, of the files `backup` lists that are not
