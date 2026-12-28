@@ -548,9 +548,9 @@ async fn written(sizes: &[usize], merge: Option<Way>) -> (Store, Option<Merged>)
         let compact = probe::held();
         probe::drop_held();
         assert_eq!(
-            compact > 0,
-            way != Way::Today,
-            "the switch did not take in the merge: {compact} held"
+            compact,
+            usize::from(way != Way::Today),
+            "the switch did not take in the merge"
         );
         merged = Some(Merged {
             highest: mib(highest),
@@ -703,7 +703,7 @@ async fn test_one() {
             let t = text_saved[at].0[arm - 1];
             let peak = median(peaks(arm));
             let d = today - peak;
-            let at_stages = measured[arm]
+            let at_stages: Vec<f64> = measured[arm]
                 .iter()
                 .map(|r| {
                     r.stages
@@ -712,6 +712,7 @@ async fn test_one() {
                         .fold(f64::MIN, f64::max)
                 })
                 .collect();
+            println!("adjusted {segments} {way:?} peaks={at_stages:.1?}");
             let k = peak - median(at_stages);
             let saving = 1.7 * t + 2.0 * rows_saved + k + d;
             let saving_30 = 1.4 * t + 2.0 * rows_saved + k + d;
@@ -755,35 +756,6 @@ async fn test_one() {
         }
     }
 
-    // A merge of a whole customer into one segment, each way, against its
-    // estimate.
-    let mut merged_today = None;
-    for way in WAYS {
-        let (store, merged) = written(&[46_750, 46_750], Some(way)).await;
-        let of = merged.expect("the merge was measured");
-        println!(
-            "merge {way:?} highest_mib={:.1} merge_planned_mib={:.1} merge_reckoned_mib={:.1} \
-             over_the_estimate={}",
-            of.highest,
-            of.planned,
-            of.reckoned,
-            of.highest > of.reckoned
-        );
-        if way == Way::Today {
-            merged_today = Some(store);
-        }
-    }
-
-    // And that one segment reloaded.
-    let store = merged_today.expect("today's merge");
-    reload(&store, Way::Today, 1, TOKENIZED_AT_ONCE).await;
-    for way in WAYS {
-        for _ in 0..2 {
-            let of = reload(&store, way, 1, TOKENIZED_AT_ONCE).await;
-            println!("one segment {way:?} reload_peak_mib={:.1}", of.peak);
-        }
-    }
-
     // The verdicts.
     let same = small_same && text_saved.iter().all(|(_, same)| *same);
     println!("verdict run_counts: {counts}");
@@ -814,5 +786,34 @@ async fn test_one() {
     }
     if !counts {
         println!("THE RUN DOES NOT COUNT: today's arm is outside its resting or peak range");
+    }
+
+    // A merge of a whole customer into one segment, each way, against its
+    // estimate.
+    let mut merged_today = None;
+    for way in WAYS {
+        let (store, merged) = written(&[46_750, 46_750], Some(way)).await;
+        let of = merged.expect("the merge was measured");
+        println!(
+            "merge {way:?} highest_mib={:.1} merge_planned_mib={:.1} merge_reckoned_mib={:.1} \
+             over_the_estimate={}",
+            of.highest,
+            of.planned,
+            of.reckoned,
+            of.highest > of.reckoned
+        );
+        if way == Way::Today {
+            merged_today = Some(store);
+        }
+    }
+
+    // And that one segment reloaded.
+    let store = merged_today.expect("today's merge");
+    reload(&store, Way::Today, 1, TOKENIZED_AT_ONCE).await;
+    for way in WAYS {
+        for _ in 0..2 {
+            let of = reload(&store, way, 1, TOKENIZED_AT_ONCE).await;
+            println!("one segment {way:?} reload_peak_mib={:.1}", of.peak);
+        }
     }
 }
