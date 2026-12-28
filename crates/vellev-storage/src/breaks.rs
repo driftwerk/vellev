@@ -57,9 +57,17 @@ impl Break {
     }
 
     /// The refusal of a restore of `what`, which this break does not cover,
-    /// `breaks` being all of the timeline's: what it names as restorable is
-    /// inside none of them.
-    pub(crate) fn refusal(&self, what: &str, breaks: &[Break]) -> StorageError {
+    /// `breaks` being all of the timeline's and `shipped` the positions that
+    /// have a link, in order: what it names as restorable is inside none of
+    /// the breaks, and the positions it names after them have a link. Before
+    /// shipping has started again, none do, and it says that nothing after
+    /// the break can be restored yet.
+    pub(crate) fn refusal(
+        &self,
+        what: &str,
+        breaks: &[Break],
+        shipped: &[LogPosition],
+    ) -> StorageError {
         let run = self.joined(breaks);
         let earlier = breaks.iter().map(|found| found.before);
         let earlier = earlier.filter(|before| *before <= run.after).max();
@@ -72,10 +80,20 @@ impl Break {
         };
         let later = breaks.iter().map(|found| found.after);
         let later = later.filter(|after| *after >= run.before).min();
-        let later = match later {
-            Some(to) if to == run.before => format!("position {}", to.0),
-            Some(to) => format!("positions {} to {}", run.before.0, to.0),
-            None => format!("position {} and later", run.before.0),
+        // From the first position with a link at or above where shipping was
+        // to start again: the base may never have been shipped, and a step
+        // cut before it was shipped leaves none there yet.
+        let first = shipped
+            .get(shipped.partition_point(|position| *position < run.before))
+            .copied();
+        let later = match (first, later) {
+            (Some(from), Some(to)) if from == to => format!("position {}", to.0),
+            (Some(from), Some(to)) if from < to => format!("positions {} to {}", from.0, to.0),
+            (Some(from), None) => format!("position {} and later", from.0),
+            _ => format!(
+                "nothing after that yet: nothing is shipped from position {} on",
+                run.before.0
+            ),
         };
         StorageError::NotShipped {
             reason: format!(
@@ -154,10 +172,42 @@ mod tests {
         }
     }
 
-    /// What a refusal of `found` says can be restored.
+    /// What a refusal of `found` says can be restored, every position up to
+    /// 30 having a link.
     fn restorable(found: Break, breaks: &[Break]) -> String {
-        let said = found.refusal("that", breaks).to_string();
+        let shipped: Vec<LogPosition> = (1..=30).map(LogPosition).collect();
+        restorable_of(found, breaks, &shipped)
+    }
+
+    /// The same, with only `shipped` having a link.
+    fn restorable_of(found: Break, breaks: &[Break], shipped: &[LogPosition]) -> String {
+        let said = found.refusal("that", breaks, shipped).to_string();
         said.split("Can be restored: ").nth(1).unwrap().to_string()
+    }
+
+    #[test]
+    fn a_refusal_names_no_position_that_has_no_link() {
+        let positions = |list: &[u64]| list.iter().copied().map(LogPosition).collect::<Vec<_>>();
+        let broken = made(3, 8);
+        // Shipping has not started again: nothing after the break can be
+        // restored yet, and 8 is not named as if it could.
+        let said = restorable_of(broken, &[broken], &positions(&[1, 2, 3, 4, 5, 6, 7]));
+        assert_eq!(
+            said,
+            "position 3 and earlier, and nothing after that yet: nothing is shipped from \
+             position 8 on"
+        );
+        // The base was never shipped, and the run goes on from 9: 9 is named.
+        let said = restorable_of(broken, &[broken], &positions(&[1, 2, 3, 4, 5, 6, 7, 9, 10]));
+        assert_eq!(said, "position 3 and earlier, and position 9 and later");
+        // With a later break whose `after` is 10, 9 to 10.
+        let both = [made(3, 8), made(10, 15)];
+        let said = restorable_of(
+            both[0],
+            &both,
+            &positions(&[1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 15]),
+        );
+        assert_eq!(said, "position 3 and earlier, and positions 9 to 10");
     }
 
     #[test]

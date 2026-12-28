@@ -14,7 +14,12 @@
 //! Two limits, said plainly. `Point::At` takes commit times to rise with
 //! position, as the shipper keeps them (a run whose time went back is
 //! stalled), and finds the last by halving; where they do not it may give
-//! an earlier commit than the last at or before the moment. `Latest` proves
+//! an earlier commit than the last at or before the moment. **Times are not
+//! checked across a break** (DW-1139): a run's first link is never compared
+//! in time with older links, and the clock of a database restored to an
+//! earlier time can be behind the commits it lost. A moment after the commit
+//! at a break's `after` that the halving settles at or below `after` is
+//! therefore refused (DW-1285), not answered with the shared history. `Latest` proves
 //! the chain of headers and the checkpoint's manifest, not that each
 //! checkpoint file is there and whole: that is found as each is read, which
 //! fails the restore and goes on to no older point.
@@ -157,7 +162,7 @@ async fn unbroken(
     for found in breaks {
         match point {
             Point::Position(wanted) if found.has(wanted) => {
-                return Err(found.refusal(&format!("position {}", wanted.0), breaks))
+                return Err(found.refusal(&format!("position {}", wanted.0), breaks, positions))
             }
             // Which history was current cannot be told between the commit
             // both share and the first shipped from where shipping started
@@ -184,7 +189,7 @@ async fn unbroken(
                     None => true,
                 };
                 if before_again {
-                    return Err(found.refusal("that moment", breaks));
+                    return Err(found.refusal("that moment", breaks, positions));
                 }
             }
             _ => {}
@@ -311,7 +316,23 @@ pub async fn assemble(
     let mut broken = None;
     for target in resolved(store, timeline, candidates, point).await? {
         if let Some(found) = breaks.iter().find(|found| found.has(target)) {
-            return Err(found.refusal(&format!("position {}", target.0), &breaks));
+            return Err(found.refusal(&format!("position {}", target.0), &breaks, &positions));
+        }
+        // Times are not checked across a break, and the clock of a database
+        // restored to an earlier time can be behind the commits it lost: the
+        // new history's links can then be older than the lost ones, and the
+        // halving above lands at or below the break for a moment that is
+        // after the commit at its `after`. That is an older state than the
+        // moment asked for, and it is refused, not given.
+        if let Point::At(moment) = point {
+            for found in &breaks {
+                if target <= found.after && positions.binary_search(&found.after).is_ok() {
+                    let shared = link_at(store, timeline, found.after).await?;
+                    if moment > shared.header.committed_at {
+                        return Err(found.refusal("that moment", &breaks, &positions));
+                    }
+                }
+            }
         }
         match assembled(store, timeline, &positions, target, newest_shipped).await {
             Ok(assembled) => return Ok(assembled),
