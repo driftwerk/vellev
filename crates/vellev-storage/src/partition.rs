@@ -7772,7 +7772,7 @@ impl Drop for Staged {
         // them.
         let deleting = crate::blobs::Aborts::process().begun();
         runtime.spawn(async move {
-            let _deleting = deleting;
+            let counted = deleting;
             // Dropped unrun, as the runtime goes, it lets the share go.
             let carrying = carrying;
             let delete = |keys: Vec<String>| {
@@ -7804,7 +7804,7 @@ impl Drop for Staged {
             if again && cut_short && !within.is_zero() {
                 // A process that stops meanwhile does not wait this out:
                 // what lands is left to cleaning up.
-                drop(_deleting);
+                drop(counted);
                 tokio::time::sleep(within).await;
                 delete(keys).await;
             }

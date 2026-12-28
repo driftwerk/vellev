@@ -2477,9 +2477,13 @@ impl TenantWork {
     /// one given asks for another round at once; a repair that fails, is
     /// stopped or waits asks for none.
     async fn reindexed(&self) {
+        let missing = || self.writer.partition().figures().index_missing;
+        // The permit is for those with something to repair.
+        if missing() == 0 {
+            return;
+        }
         if let Ok(_one) = INDEX_REPAIRS.try_acquire() {
             let flush_due = || self.flush_due();
-            let missing = || self.writer.partition().figures().index_missing;
             let before = missing();
             let repaired = self.writer.indexes_pass(&flush_due).await;
             if let Err(error) = &repaired {
