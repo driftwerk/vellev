@@ -4242,7 +4242,9 @@ impl Node {
                 None
             } else {
                 // A node shutting down empties the map, and gives up itself
-                // what it takes out of it.
+                // what it takes out of it. An entry that left the map before
+                // that, as by a drop, it does not take: no release is sent
+                // for that lease, which is left to run out.
                 let (refused, kept, why) = match open.stopped {
                     true => (NodeError::Stopped, NodeError::Stopped, Lost::Shutdown),
                     false => (
@@ -4258,10 +4260,10 @@ impl Node {
                 // hold: what ended it before saw to the lease, or left it to
                 // run out.
                 let ours = held.work.hold.lose(why);
+                // Counted: the hold was ended here, and not as a lost lease.
                 let released = (ours && !open.stopped).then(|| {
-                    let counted = !held.work.hold.lease_was_lost();
                     let lease = held.work.writer.lease().clone();
-                    self.0.release_awaited(lease, counted)
+                    self.0.release_awaited(lease, true)
                 });
                 Some((refused, released))
             }
@@ -5860,8 +5862,8 @@ mod given_up_as_opened {
     }
 
     /// A node shutting down that no longer has the entry, as after a drop,
-    /// refuses the writer, and leaves its lease to what drained the map
-    /// (DW-1058).
+    /// refuses the writer and sends no release: the shutdown did not take
+    /// the entry either, so the lease is left to run out (DW-1058).
     #[tokio::test]
     async fn a_writer_of_an_unlisted_entry_of_a_stopping_node_is_refused() {
         let (node, id, entry, writer) = unlisted().await;
