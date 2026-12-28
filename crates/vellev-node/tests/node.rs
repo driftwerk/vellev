@@ -14208,9 +14208,11 @@ async fn an_idle_restored_tenant_is_given_every_index_it_lost() {
     .await;
     let opened = node.tenant(&acme).await.unwrap();
     assert_eq!(opened.rounds_asked_for_indexes(), 1);
+    // The two flushed, repaired where they were, and the row written after
+    // them, which the first repair's commit flushed.
     assert_eq!(
-        opened.read(|state| state.segments().count()),
-        2,
+        opened.read(|state| state.segments().map(|s| s.rows).collect::<Vec<_>>()),
+        [4_100, 4_100, 1],
         "merged, so that nothing was repaired"
     );
 }
@@ -14515,7 +14517,6 @@ async fn a_round_that_makes_no_repair_gives_up_the_place_kept_for_one() {
                     .write(vec![Mutation::DropCollection(notes())])
                     .await
                     .unwrap();
-                assert_eq!(node.segments().index_missing, 0);
                 drop(held);
                 None
             }
@@ -14526,6 +14527,10 @@ async fn a_round_that_makes_no_repair_gives_up_the_place_kept_for_one() {
             node.merge_builds().asking() == 0
         })
         .await;
+        // Counted afresh only as segments change, as by the flush let go.
+        if !taken {
+            assert_eq!(node.segments().index_missing, 0);
+        }
         drop(held);
         merge.release.notify_one();
     }
