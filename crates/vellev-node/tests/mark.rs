@@ -1348,6 +1348,55 @@ async fn shipping_is_started_again_after_writes_to_a_restored_database_fork_the_
     started_again_and_restored_twice(true).await;
 }
 
+/// DW-1214. The step opens the tenant to be written, so while a copy of it on
+/// the node is held it is refused, with nothing committed or shipped, and the
+/// same request then goes through once the copy is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn shipping_is_not_started_again_while_a_copy_is_held() {
+    let Some(parted) = parted(false).await else {
+        return;
+    };
+    let Parted {
+        database: _database,
+        store,
+        backups,
+        coordinator,
+        pool: _pool,
+        node,
+        tenant,
+        restored_to,
+        newest,
+    } = parted;
+    drop(tenant);
+    node.shutdown().await;
+
+    // A node that does not write the tenant, so that it is read from a copy.
+    let shipping = shipping_to(&backups);
+    let node = node_over(coordinator.clone(), store, move |settings| {
+        shipping(&mut *settings);
+        settings.copy_waited_for_from = Some(0);
+        settings.copy_let_go_within = Duration::from_millis(500);
+    });
+    sound(&[&node]).await;
+    let copy = node.reader(&id("acme"), Freshness::Eventual).await.unwrap();
+
+    let at = committed(coordinator.as_ref()).await;
+    let before = held(&backups).await;
+    let request = RequestId::generate();
+    let refused = node.restart_shipping(&id("acme"), request).await;
+    assert!(
+        matches!(refused, Err(NodeError::CopyHeld { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(committed(coordinator.as_ref()).await, at);
+    assert_eq!(held(&backups).await, before);
+
+    drop(copy);
+    let made = node.restart_shipping(&id("acme"), request).await.unwrap();
+    assert_eq!(made.shared, restored_to);
+    assert!(made.base > newest, "{made:?}");
+}
+
 fn shipping_to(backups: &Arc<dyn Blobs>) -> impl FnOnce(&mut Settings) {
     let backups = backups.clone();
     move |settings| {

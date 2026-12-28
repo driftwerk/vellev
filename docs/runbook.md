@@ -823,7 +823,8 @@ These refusals pass:
   tenant's next writes. Otherwise there is nothing to do.
 
 So does a `503` for the coordinator or a store not answering, another node
-holding the tenant, a lost lease, or a node stopping or restarting: ask again.
+holding the tenant, a lost lease, a node stopping or restarting, or a copy of
+the tenant still in use on the node: ask again.
 A `500` gives no reason in its answer: it is in the node's log. A damaged
 link, break or log is answered so.
 
