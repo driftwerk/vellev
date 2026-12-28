@@ -346,19 +346,14 @@ impl Coordinator for SlowCoordinator {
 
     async fn adopt_on_commit(
         &self,
-        key: &PartitionKey,
-        generation: vellev_storage::coordinator::Generation,
+        lease: &Lease,
         adoption: &vellev_storage::coordinator::Adoption,
     ) -> Result<bool, CoordinatorError> {
-        self.inner.adopt_on_commit(key, generation, adoption).await
+        self.inner.adopt_on_commit(lease, adoption).await
     }
 
-    async fn adopt_no_more(
-        &self,
-        key: &PartitionKey,
-        generation: vellev_storage::coordinator::Generation,
-    ) -> Result<(), CoordinatorError> {
-        self.inner.adopt_no_more(key, generation).await
+    async fn adopt_no_more(&self, lease: &Lease) -> Result<(), CoordinatorError> {
+        self.inner.adopt_no_more(lease).await
     }
 
     async fn claim_purge(

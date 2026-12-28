@@ -8,14 +8,16 @@ use axum::http::{Method as Asked, StatusCode as Answered, Uri};
 use common::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
+use vellev::server::App;
 use vellev_api::{
     Bounded, Change, Changes, Code, Content, Hybrid, Keyword, Limit, Missing, Nearest, OnlyIf,
     Outcome, Page, Reason, RestoreTo, AFTER, REQUEST,
 };
 use vellev_client::api::After;
 use vellev_client::{Client, Error, Options};
-use vellev_core::{Collection, CollectionName, ObjectId, Property, TenantId};
+use vellev_core::{Collection, CollectionName, NodeId, ObjectId, Partition, Property, TenantId};
 use vellev_index::filter::Filter;
+use vellev_storage::coordinator::{Acquired, PartitionKey};
 
 /// A wait so long that a test which waits it has failed.
 const NEVER: Duration = Duration::from_secs(600);
@@ -837,15 +839,17 @@ async fn answered(
 /// The cluster's coordinator as a node reaches it, holding its releases of
 /// leases as its gate is armed.
 mod releasing {
-    use std::sync::Arc;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use async_trait::async_trait;
     use uuid::Uuid;
     use vellev_core::{NodeId, RequestId, TenantId};
     use vellev_storage::coordinator::{
-        Acquired, Adoption, Cleaned, ClusterId, Commit, Committed, Coordinator, Forgotten,
-        Generation, Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef, PartitionKey,
+        Acquired, Adoption, Cleaned, ClusterId, Commit, Committed, Coordinator, CoordinatorError,
+        Forgotten, Identity, Incarnation, KeyHash, Lease, LogPosition, ManifestRef, PartitionKey,
         Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result, ShipBase, Shipping,
         TenantKey, Unshipped, Versions,
     };
@@ -856,6 +860,39 @@ mod releasing {
     pub(super) struct Releasing {
         inner: Arc<dyn Coordinator>,
         pub(super) releases: Gate,
+        /// Whether look-ups of who holds a tenant are held, every one.
+        pub(super) looks_held: tokio::sync::watch::Sender<bool>,
+        pub(super) looks: Arc<Looks>,
+    }
+
+    /// The look-ups of who holds a tenant.
+    #[derive(Debug, Default)]
+    pub(super) struct Looks {
+        /// Whether each is to fail.
+        pub(super) fail: AtomicBool,
+        pub(super) failed: AtomicUsize,
+        /// How many were ever begun.
+        pub(super) all: AtomicUsize,
+        /// How many are unanswered now, by tenant.
+        now: Mutex<HashMap<TenantId, usize>>,
+        /// The most there were at once, of all tenants and of any one.
+        pub(super) most: AtomicUsize,
+        pub(super) most_of_one: AtomicUsize,
+    }
+
+    impl Looks {
+        fn begun(&self, tenant: &TenantId) {
+            self.all.fetch_add(1, Ordering::SeqCst);
+            let mut now = self.now.lock().unwrap();
+            *now.entry(tenant.clone()).or_default() += 1;
+            let (all, one) = (now.values().sum(), now[tenant]);
+            self.most.fetch_max(all, Ordering::SeqCst);
+            self.most_of_one.fetch_max(one, Ordering::SeqCst);
+        }
+
+        fn ended(&self, tenant: &TenantId) {
+            *self.now.lock().unwrap().get_mut(tenant).unwrap() -= 1;
+        }
     }
 
     impl Releasing {
@@ -863,6 +900,8 @@ mod releasing {
             Arc::new(Self {
                 inner: cluster.coordinator(),
                 releases: Gate::default(),
+                looks_held: tokio::sync::watch::Sender::new(false),
+                looks: Arc::default(),
             })
         }
     }
@@ -908,9 +947,26 @@ mod releasing {
             self.inner.commit(lease, commit).await
         }
 
+        /// Goes on until it is answered though its caller leaves, as what a
+        /// database was asked does.
         async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>> {
-            self.inner.holder(key).await
+            let (inner, looks) = (self.inner.clone(), self.looks.clone());
+            let (key, mut held) = (key.clone(), self.looks_held.subscribe());
+            let look = tokio::spawn(async move {
+                looks.begun(&key.tenant);
+                let _ = held.wait_for(|held| !*held).await;
+                let found = inner.holder(&key).await;
+                looks.ended(&key.tenant);
+                if looks.fail.load(Ordering::SeqCst) {
+                    looks.failed.fetch_add(1, Ordering::SeqCst);
+                    let error = std::io::Error::other("the look-up fails, as a test asks");
+                    return Err(CoordinatorError::backend(error));
+                }
+                found
+            });
+            look.await.unwrap()
         }
+
         async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
             self.inner.committed(key).await
         }
@@ -1128,17 +1184,12 @@ mod releasing {
             self.inner.cluster().await
         }
 
-        async fn adopt_on_commit(
-            &self,
-            key: &PartitionKey,
-            generation: Generation,
-            adoption: &Adoption,
-        ) -> Result<bool> {
-            self.inner.adopt_on_commit(key, generation, adoption).await
+        async fn adopt_on_commit(&self, lease: &Lease, adoption: &Adoption) -> Result<bool> {
+            self.inner.adopt_on_commit(lease, adoption).await
         }
 
-        async fn adopt_no_more(&self, key: &PartitionKey, generation: Generation) -> Result<()> {
-            self.inner.adopt_no_more(key, generation).await
+        async fn adopt_no_more(&self, lease: &Lease) -> Result<()> {
+            self.inner.adopt_no_more(lease).await
         }
 
         async fn claim_backup(
@@ -1251,6 +1302,31 @@ async fn leaving_and_staying() -> (Arc<Holding>, Served, Served) {
     (holding, leaving, cluster.serve().await)
 }
 
+/// How many of the node's waits for a stopping one ended as `outcome` says.
+fn waits(node: &Served, outcome: &str) -> Option<f64> {
+    let labels = [("outcome", outcome)];
+    let measured = node.app.metrics().encoded();
+    sample(&measured, "vellev_hand_over_waits_total", &labels)
+}
+
+/// How many bytes of writes wait at the node now, as it counts them.
+fn waiting(node: &Served) -> Option<f64> {
+    let measured = node.app.metrics().encoded();
+    sample(&measured, "vellev_hand_over_waiting_bytes", &[])
+}
+
+/// Wait until `is` so.
+async fn until(what: &str, is: impl Fn() -> bool) {
+    let so = async {
+        while !is() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), so)
+        .await
+        .unwrap_or_else(|_| panic!("not so in time: {what}"));
+}
+
 /// A write of [`stored`] to the notes at `node`, held in flight at its put.
 async fn a_write_held(node: &Served, holding: &Holding) -> tokio::task::JoinHandle<Answer> {
     node.with_notes(supplied()).await;
@@ -1273,7 +1349,11 @@ const OBJECT: &str = "/v1/tenants/{tenant}/collections/{collection}/objects/{id}
 
 #[tokio::test]
 async fn a_stopping_node_refuses_new_work_with_a_retry_and_finishes_what_it_was_doing() {
-    let (holding, leaving, staying) = leaving_and_staying().await;
+    let cluster = Cluster::new();
+    let holding = Holding::to(&cluster);
+    let leaving = cluster.through(holding.clone()).serve().await;
+    // Its peer waits for the stopping node, but not for long.
+    let staying = waiting_out(&cluster, Duration::from_millis(300), WAITING_ROOM).await;
     let write = a_write_held(&leaving, &holding).await;
     let (http, url, other) = (
         leaving.http.clone(),
@@ -1315,6 +1395,7 @@ async fn a_stopping_node_refuses_new_work_with_a_retry_and_finishes_what_it_was_
         (StatusCode::SERVICE_UNAVAILABLE, true),
         "sent on by a peer"
     );
+    assert_eq!(waits(&staying, "timed_out"), Some(1.0), "which waited");
     let (status, _, _) = answered(&http, Method::GET, &url, "/health/ready", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     for (path, expected) in [
@@ -1339,6 +1420,664 @@ async fn a_stopping_node_refuses_new_work_with_a_retry_and_finishes_what_it_was_
     );
     let (status, _, _) = answered(&http, Method::PUT, &other, &object(2), Some(stored())).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// Wait until the node at `url` refuses new work, as one does that has
+/// begun to hand over.
+async fn refusing(http: &reqwest::Client, url: &str) {
+    let refused = async {
+        while answered(http, Method::GET, url, "/v1/limits", None).await.0
+            != StatusCode::SERVICE_UNAVAILABLE
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), refused)
+        .await
+        .expect("the stopping node begins to refuse");
+}
+
+/// DW-1267: a node that stops keeps every tenant until the last request it
+/// had taken on has ended. However long one of them takes, within what a
+/// peer waits, no write a client then makes through the peer fails: not
+/// one for the tenant of the slow request, nor for another.
+#[tokio::test]
+async fn one_slow_request_on_a_stopping_node_fails_no_write_made_through_a_peer() {
+    let (holding, leaving, staying) = leaving_and_staying().await;
+    leaving.ok(Method::PUT, "/v1/tenants/beta", None).await;
+    let beta_notes = "/v1/tenants/beta/collections/notes";
+    leaving
+        .ok(Method::PUT, beta_notes, Some(notes(supplied())))
+        .await;
+    let slow = a_write_held(&leaving, &holding).await;
+    let (http, url) = (leaving.http.clone(), leaving.url.clone());
+    let stopping = tokio::spawn(leaving.stop());
+    refusing(&http, &url).await;
+
+    // Longer than the client's tries last, told to wait a second between.
+    const HELD: Duration = Duration::from_secs(6);
+    let client = Client::connect(&[&staying.url], KEY, Options::default()).unwrap();
+    let write = |name: &'static str, n: u64| {
+        let notes = client.tenant(&tenant(name)).collection(&notes_named());
+        async move {
+            let content = content("hen", n, Some([1.0, 0.0]));
+            (name, notes.put(oid(n), &content).await.map(drop))
+        }
+    };
+    let writes = futures::future::join_all(
+        ["acme", "beta"]
+            .into_iter()
+            .flat_map(|name| (2..5).map(move |n| (name, n)))
+            .map(|(name, n)| write(name, n)),
+    );
+    let (written, ()) = tokio::join!(writes, async {
+        tokio::time::sleep(HELD).await;
+        holding.puts.release();
+    });
+    let failed: Vec<_> = written.iter().filter(|(_, wrote)| wrote.is_err()).collect();
+    assert!(
+        failed.is_empty(),
+        "writes failed while the node stopped: {failed:?}"
+    );
+
+    let (status, _, _) = slow.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "the slow write is finished");
+    stopping.await.unwrap();
+    for (name, n) in [("acme", 1), ("acme", 4), ("beta", 4)] {
+        let notes = client.tenant(&tenant(name)).collection(&notes_named());
+        let found = notes.get(oid(n)).await.unwrap();
+        assert!(found.is_some(), "{name} has object {n}");
+    }
+}
+
+const WAITING_ROOM: usize = 1024 * 1024;
+
+/// A node that waits for one that stops until `within` a write's coming,
+/// with no more than `room` bytes of writes at once.
+async fn waiting_out(cluster: &Cluster, within: Duration, room: usize) -> Served {
+    cluster
+        .serve_made(
+            |settings| settings,
+            |app| app.waiting_out_stops(within, room),
+        )
+        .await
+}
+
+/// The address of a stand-in node that answers every request `503` with
+/// `code` and `message`, and `Retry-After`, once it has read it whole; and
+/// how many it has had.
+async fn refuser(code: &'static str, message: &'static str) -> (String, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = asked.clone();
+    let refuse = move |_whole: axum::body::Bytes| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let body = json!({ "error": { "code": code, "message": message } });
+            let after = [(axum::http::header::RETRY_AFTER, "1")];
+            (Answered::SERVICE_UNAVAILABLE, after, axum::Json(body))
+        }
+    };
+    let router = axum::Router::new()
+        .fallback(refuse)
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, asked)
+}
+
+/// A stand-in for the node that holds the notes, which answers every write
+/// `503` with `code` and `message`, and `Retry-After`, as a node that stops
+/// does; and a peer that waits as [`waiting_out`] says.
+struct Refusing {
+    /// How many writes the stand-in was sent.
+    asked: Arc<AtomicUsize>,
+    peer: Served,
+    /// The node that holds the tenant's lease under the stand-in's address.
+    _holder: Served,
+}
+
+impl Refusing {
+    async fn with(
+        code: &'static str,
+        message: &'static str,
+        within: Duration,
+        room: usize,
+    ) -> Self {
+        let (url, asked) = refuser(code, message).await;
+        let cluster = Cluster::new();
+        let holder = cluster.serve_advertising(&url).await;
+        holder.with_notes(supplied()).await;
+        Self {
+            asked,
+            peer: waiting_out(&cluster, within, room).await,
+            _holder: holder,
+        }
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    /// What a write made through the peer is answered.
+    async fn write(&self) -> (StatusCode, Option<String>, Value) {
+        let (http, url, path) = (&self.peer.http, &self.peer.url, object(1));
+        let write = answered(http, Method::PUT, url, &path, Some(stored()));
+        tokio::time::timeout(Duration::from_secs(30), write)
+            .await
+            .expect("the write is answered")
+    }
+
+    /// Assert that a write was answered with the stand-in's own refusal.
+    fn passed_back(&self, (status, wait, body): &(StatusCode, Option<String>, Value), code: &str) {
+        assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(wait.as_deref(), Some("1"), "with its Retry-After");
+        assert_eq!(body["error"]["code"], code);
+    }
+}
+
+/// What a stopping node says, written out: nodes built since DW-682 say it
+/// too, so a node must go on knowing it.
+const IS_STOPPING: &str = "the node is stopping";
+
+#[tokio::test]
+async fn a_refusal_of_a_holder_that_is_not_stopping_is_passed_back_at_once() {
+    let refusing = Refusing::with("unavailable", "the node is busy", NEVER, WAITING_ROOM).await;
+    refusing.passed_back(&refusing.write().await, "unavailable");
+    assert_eq!(refusing.asked(), 1);
+    for outcome in ["let_go", "timed_out", "no_room", "stopping"] {
+        assert_eq!(waits(&refusing.peer, outcome), Some(0.0), "{outcome}");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_does_not_wait_for_a_stopping_holder() {
+    let refusing = Refusing::with("unavailable", IS_STOPPING, NEVER, WAITING_ROOM).await;
+    let (http, url) = (&refusing.peer.http, &refusing.peer.url);
+    let path = "/v1/tenants/acme/restore";
+    let to = json!({ "position": 1 });
+    let answer = answered(http, Method::POST, url, path, Some(to)).await;
+    refusing.passed_back(&answer, "unavailable");
+    assert_eq!(refusing.asked(), 1);
+}
+
+#[tokio::test]
+async fn a_write_that_may_have_been_done_is_not_sent_again() {
+    // All but the code is as a node that stops refuses.
+    let refusing = Refusing::with("uncertain", IS_STOPPING, NEVER, WAITING_ROOM).await;
+    refusing.passed_back(&refusing.write().await, "uncertain");
+    assert_eq!(refusing.asked(), 1);
+}
+
+/// A caller that waits for longer than a node does for another.
+fn patient() -> reqwest::Client {
+    let within = Duration::from_secs(60);
+    reqwest::Client::builder().timeout(within).build().unwrap()
+}
+
+/// What a holder does with a write it has taken, in place of answering it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fails {
+    /// Closes the connection.
+    Drops,
+    /// Says nothing.
+    Hangs,
+    /// Begins a stopping node's refusal, and closes the connection before
+    /// the end it gave for it.
+    CutsShort,
+}
+
+/// Assert that a write whose holder `fails` is answered `uncertain`, was
+/// sent once, and waited for nothing.
+async fn is_sent_once(fails: Fails) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let taken = Arc::new(AtomicUsize::new(0));
+    let seen = taken.clone();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            // To the end of the object, the last of the request.
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                if socket.read_buf(&mut request).await.unwrap() == 0 {
+                    break;
+                }
+            }
+            if request.starts_with(b"PUT ") {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            match fails {
+                Fails::Drops => {}
+                Fails::Hangs => open.push(socket),
+                Fails::CutsShort => {
+                    let body =
+                        json!({ "error": { "code": "unavailable", "message": IS_STOPPING } });
+                    let answer = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{body}"
+                    );
+                    socket.write_all(answer.as_bytes()).await.unwrap();
+                }
+            }
+        }
+    });
+    let cluster = Cluster::new();
+    let holder = cluster.serve_advertising(&url).await;
+    holder.with_notes(supplied()).await;
+    let peer = waiting_out(&cluster, NEVER, WAITING_ROOM).await;
+
+    let http = patient();
+    let path = object(1);
+    let write = answered(&http, Method::PUT, &peer.url, &path, Some(stored()));
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(60), write)
+        .await
+        .expect("the write is answered");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "uncertain", "{fails:?}");
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "{fails:?}: sent once");
+    for outcome in ["let_go", "timed_out", "no_room", "stopping"] {
+        assert_eq!(waits(&peer, outcome), Some(0.0), "{fails:?}: {outcome}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_whose_holder_drops_the_connection_is_not_sent_again() {
+    is_sent_once(Fails::Drops).await;
+}
+
+/// Takes as long as a node waits for the one it sent a write on to.
+#[tokio::test]
+async fn a_write_whose_holder_does_not_answer_in_time_is_not_sent_again() {
+    is_sent_once(Fails::Hangs).await;
+}
+
+#[tokio::test]
+async fn a_write_whose_refusal_is_cut_short_is_not_sent_again() {
+    is_sent_once(Fails::CutsShort).await;
+}
+
+#[tokio::test]
+async fn a_holder_that_cannot_be_connected_to_is_not_taken_for_one_that_stops() {
+    let cluster = Cluster::new();
+    let holder = cluster.serve_advertising("http://127.0.0.1:1").await;
+    holder.with_notes(supplied()).await;
+    let peer = waiting_out(&cluster, NEVER, WAITING_ROOM).await;
+    let path = object(1);
+    let write = answered(&peer.http, Method::PUT, &peer.url, &path, Some(stored()));
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(30), write)
+        .await
+        .expect("the write is answered");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "unavailable");
+    for outcome in ["let_go", "timed_out", "no_room", "stopping"] {
+        assert_eq!(waits(&peer, outcome), Some(0.0), "{outcome}");
+    }
+}
+
+/// A node that holds the notes, whose stand-in refuses what it is sent as a
+/// node that stops does; and a peer whose look-ups of who holds a tenant a
+/// test can hold, so that another node has the tenant before the peer finds
+/// that `first` has let it go.
+struct Handing {
+    cluster: Cluster,
+    first: Served,
+    /// How many requests the stand-in was sent.
+    asked: Arc<AtomicUsize>,
+    looking: Arc<releasing::Releasing>,
+    peer: Served,
+}
+
+impl Handing {
+    async fn over(cluster: Cluster, made: impl FnOnce(App) -> App) -> Self {
+        let (url, asked) = refuser("unavailable", IS_STOPPING).await;
+        let first = cluster.serve_advertising(&url).await;
+        first.with_notes(supplied()).await;
+        first.ok(Method::PUT, &object(1), Some(stored())).await;
+        let looking = releasing::Releasing::to(&cluster);
+        let peer = cluster
+            .coordinated_through(looking.clone())
+            .serve_made(|settings| settings, made)
+            .await;
+        Self {
+            cluster,
+            first,
+            asked,
+            looking,
+            peer,
+        }
+    }
+}
+
+const CHANGES: &str = "/v1/tenants/acme/changes";
+
+/// What a caller of `node` that is patient is answered.
+fn asking(
+    node: &Served,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> tokio::task::JoinHandle<Answer> {
+    let (url, path) = (node.url.clone(), path.to_string());
+    tokio::spawn(async move { answered(&patient(), method, &url, &path, Some(body)).await })
+}
+
+/// Assert that a write was answered with a stopping node's refusal.
+fn is_refusal((status, wait, body): &Answer) {
+    assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(wait.as_deref(), Some("1"), "with its Retry-After");
+    assert_eq!(body["error"]["message"], IS_STOPPING);
+}
+
+#[tokio::test]
+async fn a_write_a_stopping_holder_refused_is_sent_to_the_next_and_applied_once() {
+    let made = |app: App| app.waiting_out_stops(NEVER, WAITING_ROOM);
+    let handing = Handing::over(Cluster::new(), made).await;
+    let (asked, peer) = (handing.asked, handing.peer);
+    let next = handing.cluster.serve().await;
+
+    handing.looking.looks_held.send_replace(true);
+    let add_one = json!({ "changes": increment() });
+    let write = asking(&peer, Method::POST, CHANGES, add_one);
+    until("the first is asked", || asked.load(Ordering::SeqCst) == 1).await;
+    handing.first.stop().await;
+    next.ok(Method::PUT, &object(2), Some(stored())).await;
+    handing.looking.looks_held.send_replace(false);
+    let (status, _, body) = write.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the first had it once");
+    let labels = [
+        ("route", "/v1/tenants/{tenant}/changes"),
+        ("method", "POST"),
+        ("status", "2xx"),
+    ];
+    let measured = next.app.metrics().encoded();
+    let had = sample(&measured, "vellev_request_seconds_count", &labels);
+    assert_eq!(had, Some(1.0), "and the next once");
+    let (_, found) = next.get(&object(1)).await;
+    assert_eq!(found["properties"]["n"], 2, "added to 1 once");
+    assert_eq!(waits(&peer, "let_go"), Some(1.0));
+}
+
+/// With room for one write, which must give it back between its two waits.
+#[tokio::test]
+async fn a_write_waits_for_a_second_holder_that_stops_too_and_is_applied_once() {
+    let made = |app: App| app.waiting_out_stops(NEVER, 64 * 1024);
+    let handing = Handing::over(Cluster::new(), made).await;
+    let (asked, peer) = (handing.asked, handing.peer);
+    let (url, next_asked) = refuser("unavailable", IS_STOPPING).await;
+    let next = handing.cluster.serve_advertising(&url).await;
+
+    handing.looking.looks_held.send_replace(true);
+    let add_one = json!({ "changes": increment() });
+    let write = asking(&peer, Method::POST, CHANGES, add_one);
+    until("the first is asked", || asked.load(Ordering::SeqCst) == 1).await;
+    handing.first.stop().await;
+    next.ok(Method::PUT, &object(2), Some(stored())).await;
+    handing.looking.looks_held.send_replace(false);
+    until("the next is asked", || {
+        next_asked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    next.stop().await;
+    let (status, _, body) = write.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the first had it once");
+    assert_eq!(next_asked.load(Ordering::SeqCst), 1, "and the next once");
+    let (_, found) = peer.get(&object(1)).await;
+    assert_eq!(found["properties"]["n"], 2, "added to 1 once");
+    assert_eq!(waits(&peer, "let_go"), Some(2.0), "one for each holder");
+    assert_eq!(waits(&peer, "no_room"), Some(0.0));
+    assert_eq!(waiting(&peer), Some(0.0));
+}
+
+/// Of the node that waits only: the stand-in reads all of what it refuses,
+/// and a node that stops does not.
+#[tokio::test]
+async fn a_large_write_waits_at_its_size_and_is_sent_whole() {
+    const SPACES: usize = 2 * 1024 * 1024;
+    let made = |app: App| app.waiting_out_stops(NEVER, 2 * SPACES);
+    let handing = Handing::over(Cluster::new().taking(2 * SPACES), made).await;
+    let peer = handing.peer;
+    let next = handing.cluster.serve().await;
+
+    // What is asked for last is past the spaces.
+    let body = format!(
+        r#"{{"properties":{{"title":"hen","n":7}},{}"vector":[1.0,0.0]}}"#,
+        " ".repeat(SPACES)
+    );
+    let counted = body.len().div_ceil(1024) * 1024;
+    handing.looking.looks_held.send_replace(true);
+    let write = patient()
+        .put(format!("{}{}", peer.url, object(3)))
+        .bearer_auth(KEY)
+        .header("content-type", "application/json")
+        .body(body);
+    let write = tokio::spawn(write.send());
+    until("the write waits", || waiting(&peer) == Some(counted as f64)).await;
+    handing.first.stop().await;
+    next.ok(Method::PUT, &object(2), Some(stored())).await;
+    handing.looking.looks_held.send_replace(false);
+    let answer = write.await.unwrap().unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+
+    let (status, found) = next.get(&object(3)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found["properties"]["n"], 7);
+    assert_eq!(handing.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(waiting(&peer), Some(0.0));
+}
+
+/// Takes the 15 seconds a node gives a write to wait and its tenant to open.
+/// The lease is held and let go by itself, with no node to stop.
+#[tokio::test]
+async fn a_write_whose_tenant_does_not_open_after_the_wait_is_refused_as_it_was() {
+    let cluster = Cluster::new();
+    let first = cluster.serve().await;
+    first.with_notes(supplied()).await;
+    first.stop().await;
+    let (url, asked) = refuser("unavailable", IS_STOPPING).await;
+    let coordinator = cluster.coordinator();
+    let key = PartitionKey {
+        tenant: tenant("acme"),
+        partition: Partition::DEFAULT,
+    };
+    let holder = NodeId::reachable_at(&url, "node");
+    let held = coordinator.acquire(&key, &holder, Duration::from_secs(60));
+    let Acquired::Lease { lease, .. } = held.await.unwrap() else {
+        panic!("the node that stopped let the tenant go");
+    };
+    let peer = cluster.serve().await;
+
+    let sent = Instant::now();
+    let write = asking(&peer, Method::PUT, &object(2), stored());
+    until("the holder is asked", || asked.load(Ordering::SeqCst) == 1).await;
+    peer.node.hold_openings(vellev_node::OpeningHeld::Waiting);
+    coordinator.release(&lease).await.unwrap();
+
+    is_refusal(&write.await.unwrap());
+    let took = sent.elapsed();
+    assert!(took >= Duration::from_secs(15), "it had the time: {took:?}");
+    assert!(took < Duration::from_secs(25), "and no more: {took:?}");
+    assert_eq!(waits(&peer, "let_go"), Some(1.0));
+    assert_eq!(waiting(&peer), Some(0.0));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// A node with a model it cannot run takes no tenant up to learn who holds
+/// it: the look-up that ended the waits says so to every write.
+#[tokio::test]
+async fn writes_that_wait_at_a_node_lacking_a_model_do_not_each_look_the_holder_up_after() {
+    const WRITES: usize = 8;
+    let handing = Handing::over(Cluster::new(), |app| app).await;
+    let (cluster, asked) = (handing.cluster, handing.asked);
+    let next = cluster.serve().await;
+    let url = keyed_embedding_server("sk-right-0123456789abcdef").await;
+    let wrong_key = vellev_embed::Settings {
+        keys: [(url.clone(), "sk-wrong-0123456789abcdef".to_string())].into(),
+        fault_stands: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let peer = cluster
+        .coordinated_through(handing.looking.clone())
+        .serve_embedding_made(&url, wrong_key, |app| {
+            app.waiting_out_stops(NEVER, WAITING_ROOM)
+        })
+        .await;
+    let embedding = json!({
+        "provider": "http", "api": "openai", "url": url, "model": "stand-in",
+        "dimensions": 2, "properties": ["title"],
+    });
+    let beta = "/v1/tenants/beta";
+    let beta_notes = format!("{beta}/collections/notes");
+    peer.ok(Method::PUT, beta, None).await;
+    peer.ok(Method::PUT, &beta_notes, Some(notes(embedding)))
+        .await;
+    let fox = json!({ "properties": { "title": "a red fox" } });
+    peer.put(&format!("{beta_notes}/objects/{}", id(1)), fox)
+        .await;
+    assert_eq!(peer.node.unusable_models(), 1);
+
+    let writes: Vec<_> = (0..WRITES as u64)
+        .map(|n| asking(&peer, Method::PUT, &object(10 + n), stored()))
+        .collect();
+    until("all wait", || {
+        waiting(&peer) == Some(WRITES as f64 * 65_536.0)
+    })
+    .await;
+    handing.looking.looks_held.send_replace(true);
+    let looks = handing.looking.looks.clone();
+    let before = looks.all.load(Ordering::SeqCst);
+    handing.first.stop().await;
+    next.ok(Method::PUT, &object(2), Some(stored())).await;
+    handing.looking.looks_held.send_replace(false);
+    for write in writes {
+        let (status, _, body) = write.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // One or two are due. A machine that stalls may have it make another,
+    // but not one for each write.
+    let made = looks.all.load(Ordering::SeqCst) - before;
+    assert!(made < WRITES, "{made} look-ups");
+    assert_eq!(asked.load(Ordering::SeqCst), WRITES, "each was sent once");
+    assert_eq!(waits(&peer, "let_go"), Some(WRITES as f64));
+}
+
+#[tokio::test]
+async fn a_write_whose_caller_leaves_waits_no_more_and_gives_its_room_back() {
+    let refusing = Refusing::with("unavailable", IS_STOPPING, NEVER, WAITING_ROOM).await;
+    let write = asking(&refusing.peer, Method::PUT, &object(1), stored());
+    until("the write waits", || {
+        waiting(&refusing.peer) == Some(65_536.0)
+    })
+    .await;
+    write.abort();
+    until("its room is given back", || {
+        waiting(&refusing.peer) == Some(0.0)
+    })
+    .await;
+    assert_eq!(refusing.asked(), 1);
+    for outcome in ["let_go", "timed_out", "no_room", "stopping"] {
+        assert_eq!(waits(&refusing.peer, outcome), Some(0.0), "{outcome}");
+    }
+}
+
+#[tokio::test]
+async fn a_look_up_that_fails_tells_no_write_that_its_holder_let_go() {
+    let made = |app: App| app.waiting_out_stops(NEVER, WAITING_ROOM);
+    let handing = Handing::over(Cluster::new(), made).await;
+    let (asked, peer) = (handing.asked, handing.peer);
+    let looks = handing.looking.looks.clone();
+    let (url, next_asked) = refuser("unavailable", IS_STOPPING).await;
+    let next = handing.cluster.serve_advertising(&url).await;
+
+    // One write waits for the first, and then one for the next.
+    looks.fail.store(true, Ordering::SeqCst);
+    let one = asking(&peer, Method::PUT, &object(3), stored());
+    until("the first is asked", || asked.load(Ordering::SeqCst) == 1).await;
+    handing.first.stop().await;
+    next.ok(Method::PUT, &object(2), Some(stored())).await;
+    let other = asking(&peer, Method::PUT, &object(4), stored());
+    until("both wait", || waiting(&peer) == Some(2.0 * 65_536.0)).await;
+    let before = looks.failed.load(Ordering::SeqCst);
+    until("look-ups fail", || {
+        looks.failed.load(Ordering::SeqCst) >= before + 8
+    })
+    .await;
+    assert_eq!(waits(&peer, "let_go"), Some(0.0));
+
+    peer.app.stopping();
+    is_refusal(&one.await.unwrap());
+    is_refusal(&other.await.unwrap());
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(next_asked.load(Ordering::SeqCst), 1);
+    assert_eq!(waits(&peer, "stopping"), Some(2.0));
+}
+
+#[tokio::test]
+async fn a_slow_coordinator_has_two_look_ups_to_answer_and_one_of_a_tenant() {
+    const TENANTS: [&str; 5] = ["beta", "gamma", "delta", "epsilon", "zeta"];
+    let made = |app: App| app.waiting_out_stops(NEVER, WAITING_ROOM);
+    let handing = Handing::over(Cluster::new(), made).await;
+    let (first, asked, peer) = (handing.first, handing.asked, handing.peer);
+    for name in TENANTS {
+        let path = format!("/v1/tenants/{name}");
+        first.ok(Method::PUT, &path, None).await;
+        let path = format!("{path}/collections/notes");
+        first.ok(Method::PUT, &path, Some(notes(supplied()))).await;
+    }
+
+    handing.looking.looks_held.send_replace(true);
+    let writes = TENANTS.map(|name| {
+        let path = format!("/v1/tenants/{name}/collections/notes/objects/{}", id(1));
+        asking(&peer, Method::PUT, &path, stored())
+    });
+    let all = TENANTS.len();
+    until("all wait", || waiting(&peer) == Some(all as f64 * 65_536.0)).await;
+    let looks = handing.looking.looks.clone();
+    until("two are asked", || looks.most.load(Ordering::SeqCst) == 2).await;
+    // Time for more to be asked, if a node gave up on those.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(looks.most.load(Ordering::SeqCst), 2, "of all tenants");
+    assert_eq!(looks.most_of_one.load(Ordering::SeqCst), 1, "of any one");
+
+    first.stop().await;
+    handing.looking.looks_held.send_replace(false);
+    for write in writes {
+        let (status, _, body) = write.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(looks.most.load(Ordering::SeqCst), 2, "of all tenants");
+    assert_eq!(asked.load(Ordering::SeqCst), all, "each was sent once");
+}
+
+#[tokio::test]
+async fn a_write_waits_for_a_stopping_holder_and_is_refused_as_it_was_when_the_time_is_up() {
+    let within = Duration::from_millis(600);
+    let refusing = Refusing::with("unavailable", IS_STOPPING, within, WAITING_ROOM).await;
+    let began = Instant::now();
+    refusing.passed_back(&refusing.write().await, "unavailable");
+    assert!(began.elapsed() >= within, "it waited");
+    assert_eq!(refusing.asked(), 1, "sent once while the tenant is held");
+    assert_eq!(waits(&refusing.peer, "timed_out"), Some(1.0));
+}
+
+#[tokio::test]
+async fn writes_past_the_room_to_wait_are_refused_at_once_and_a_node_that_stops_waits_no_more() {
+    // Room for one: the least a write is counted as.
+    let refusing = Refusing::with("unavailable", IS_STOPPING, NEVER, 64 * 1024).await;
+    let (first, second) = (Box::pin(refusing.write()), Box::pin(refusing.write()));
+    let (refused, waiting) = futures::future::select(first, second).await.factor_first();
+    refusing.passed_back(&refused, "unavailable");
+    assert_eq!(waits(&refusing.peer, "no_room"), Some(1.0));
+    assert_eq!(waits(&refusing.peer, "stopping"), Some(0.0));
+
+    refusing.peer.app.stopping();
+    refusing.passed_back(&waiting.await, "unavailable");
+    assert_eq!(waits(&refusing.peer, "stopping"), Some(1.0));
+    assert_eq!(refusing.asked(), 2, "each was sent once");
 }
 
 /// What became of a write held in flight for ever at a node stopped as
@@ -2664,6 +3403,27 @@ async fn a_write_too_large_to_hold_is_sent_once_and_to_one_node() {
     .expect("failed at once, with no wait")
     .unwrap_err();
     assert_eq!(failed.code(), Some(Code::TooLarge), "{failed}");
+    assert!(!failed.is_unknown_outcome());
+    assert_eq!((first.asked("acme"), second.asked("acme")), (1, 0));
+}
+
+/// A write past its tenant's share of a node is past it however often it is
+/// sent (DW-1052).
+#[tokio::test]
+async fn a_write_past_its_tenants_share_is_sent_once_and_to_one_node() {
+    let over = || (507, failure("over_capacity"));
+    let first = Stub::answering(move |_, _| over()).await;
+    let second = Stub::answering(move |_, _| over()).await;
+    let client = Client::connect(&[&first.url, &second.url], KEY, tries(4)).unwrap();
+    let notes = client.tenant(&tenant("acme")).collection(&notes_named());
+    let failed = tokio::time::timeout(
+        Duration::from_secs(30),
+        notes.put(oid(1), &content("fox", 1, None)),
+    )
+    .await
+    .expect("failed at once, with no wait")
+    .unwrap_err();
+    assert_eq!(failed.code(), Some(Code::OverCapacity), "{failed}");
     assert!(!failed.is_unknown_outcome());
     assert_eq!((first.asked("acme"), second.asked("acme")), (1, 0));
 }

@@ -1572,3 +1572,65 @@ async fn a_backup_being_planned_holds_a_place() {
     let done = tokio::time::timeout(Duration::from_secs(30), waiting).await;
     assert!(done.expect("the place was given back").unwrap().is_some());
 }
+
+/// A clean walks the chain of checkpoints, each of which holds every
+/// answer remembered when it was made. It needs only the files each lists,
+/// so what it holds must not grow by a whole checkpoint for every one it
+/// passes (DW-1052).
+#[tokio::test]
+async fn a_clean_does_not_hold_the_checkpoints_it_has_walked() {
+    use vellev_storage::{Batch, Embedded};
+
+    const CHECKPOINTS: usize = 20;
+    const ANSWERS: usize = 2_000;
+    let _alone = ALONE.lock().await;
+    let mut cluster = Cluster::new().await;
+    let observed = cluster.observed();
+    cluster.blobs = observed.clone();
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![Mutation::CreateCollection(Box::new(schema("notes")))])
+        .await
+        .unwrap();
+    for round in 0..CHECKPOINTS {
+        // A request answered with many outcomes and changing nothing, and a
+        // row for the flush to write.
+        let absent = (0..ANSWERS).map(|_| Mutation::Delete {
+            collection: name("notes"),
+            id: id(200),
+            only_if_version: None,
+        });
+        let request = Batch {
+            request: Some(RequestId::generate()),
+            mutations: absent.collect(),
+        };
+        let upsert = Batch {
+            request: None,
+            mutations: vec![Mutation::Upsert {
+                collection: name("notes"),
+                id: id(round as u8),
+                properties: Map::new(),
+                vector: Some(vec![1.0, 2.0]),
+                only_if_version: None,
+            }],
+        };
+        writer
+            .commit_batches(vec![request, upsert], Embedded::new())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+    }
+    observed.fetched();
+    COUNTING.reset_peak();
+    let before = COUNTING.now();
+    // Every file is younger than this, so the walk goes the whole chain.
+    let deleted = writer.clean(Duration::from_secs(3600)).await.unwrap();
+    let held = COUNTING.peak() - before;
+    assert_eq!(deleted, 0);
+    let walked = observed.fetched().len();
+    assert!(walked >= CHECKPOINTS, "the walk read {walked} files");
+    println!("a clean of {CHECKPOINTS} checkpoints held {held} bytes");
+    // The last checkpoint alone decodes to some 1.3 MB of outcomes; all of
+    // them together to some 13 MB.
+    assert!(held < 5 << 20, "a clean held {held} bytes");
+}

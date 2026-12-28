@@ -560,6 +560,14 @@ A release whose requests may hold something the previous one does not
 understand raises the protocol and sends such a request on only once
 every node registered speaks it.
 
+A node that stops refuses requests with `503`, `Retry-After`, the code
+`unavailable` and the message `the node is stopping`. A node that sent a write
+on knows by all four that the write had no effect and that the tenant is about
+to be let go, and waits for that (DW-1267). Nodes built since DW-682 refuse in
+the same way, so they are waited for too; the words are not to change. A node
+of release 0.1.0 refuses with no `Retry-After`, and is not waited for. A node
+built before DW-1267 does not itself wait.
+
 Protocol 3 (DW-1031): a node reads links of version 2 (see "Links"). While
 a node that speaks less is registered, shipping is paused, as it is for 2,
 so that a link of version 2 is written only while every node registered
@@ -574,6 +582,15 @@ node of protocol 1 makes restores without counting them; nodes of 2 refuse
 a restore while one has been heard from within a lease. Migration
 `0013_restore_epoch.sql` only adds two columns, each with a default, so
 that a node of the release before goes on working beside it.
+
+The database's mark (DW-997): migration `0014_database_mark.sql` only adds
+a column with a default. A node of the release before neither reads nor
+writes it, and raises and checks no mark, so it serves a restored database
+without a word: **upgrade every node, then treat detection as on.** Its
+`renew-era` changes the era and not the mark, so nodes of this release stay
+behind until this release's is run. A database restored to before 0014 gets
+the column again at nothing and is behind. Rolling back and upgrading again
+passes.
 
 A restore is made once only by a node that records it under the request
 that named it (`x-vellev-request`). A node of a release before that ignores
@@ -649,6 +666,15 @@ format 3: run 0.2.0 on every node, then set `VELLEV_MAX_FORMAT=3` on them,
 as for format 2. A backup that leaves something out is written as a record
 of version 2, which a build from before this cannot use; it can only be
 there once no such build can run.
+
+A backup taken since the tenant first had a collection with
+`"backup": false`, dropped or not, is restored only where format 3 is
+written: the checkpoint the restore writes lists it.
+
+In a backup that leaves something out, an index file that could not be
+read is kept as an empty one of format 1, so that it does not itself stop
+a restore. A build from before VEL-85 stamped it format 3: a copy it made
+stays so, and is restored only where format 3 is written.
 
 ## What rollback covers
 

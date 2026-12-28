@@ -147,6 +147,44 @@ async fn nothing_acknowledged(workload: &Workload, tenant: &str, fault: Fault, f
     );
 }
 
+/// As [`nothing_acknowledged`], for as long as `node` holds `tenant`. A
+/// node that cannot list its store takes no tenant up again (DW-997), so
+/// one it has let go of goes to a node that can store it, whose answers are
+/// good.
+async fn nothing_acknowledged_while_held(
+    shared: &Shared,
+    node: &Node,
+    workload: &Workload,
+    tenant: &str,
+    fault: Fault,
+    for_: Duration,
+) {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let until = Instant::now() + for_;
+    let mut before: Option<[u64; 3]> = None;
+    let mut compared = 0;
+    while Instant::now() < until {
+        // Read before the holder is, so that what is counted between two
+        // looks that find the node holding was answered while it did.
+        let acked = workload.acked(tenant);
+        let holders = shared.holders(tenant).await;
+        let held = holders.iter().any(|h| h.starts_with(&node.url));
+        if let (true, Some(before)) = (held, &before) {
+            assert_eq!(
+                &acked, before,
+                "{fault:?}: {tenant} was told of writes its holder could not store"
+            );
+            compared += 1;
+        }
+        before = held.then(|| workload.acked(tenant));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        compared > 0,
+        "{fault:?}: {tenant} was never seen held by the node cut off"
+    );
+}
+
 async fn restart(node: &mut Node) {
     node.start();
     node.ready().await;
@@ -200,7 +238,9 @@ async fn inflict(
         Fault::KillWithStoreCut => {
             let before = nodes[at].links.store.affected();
             nodes[at].links.store.set(State::Cut);
-            nothing_acknowledged(workload, tenant, fault, STORE_GIVEN_UP).await;
+            let node = &nodes[at];
+            nothing_acknowledged_while_held(shared, node, workload, tenant, fault, STORE_GIVEN_UP)
+                .await;
             assert!(nodes[at].links.store.affected() > before, "{fault:?}");
             nodes[at].kill();
             nodes[at].links.store.set(State::Open);

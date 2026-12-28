@@ -3,7 +3,9 @@
 //! thing and give back the same thing: every answer carries the object's
 //! properties, as vellev's always do.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use eyre::{bail, ensure, eyre, Result, WrapErr};
@@ -52,8 +54,8 @@ pub const EFS: [u32; 9] = [16, 32, 48, 64, 96, 128, 192, 256, 512];
 pub trait Engine: Send + Sync {
     fn name(&self) -> &'static str;
     /// Make the collection the passages go into, and the empty one the
-    /// fixed cost of a query is measured on.
-    async fn create(&self) -> Result<()>;
+    /// fixed cost of a query is measured on, for vectors of `dimensions`.
+    async fn create(&self, dimensions: usize) -> Result<()>;
     async fn load(&self, rows: &[Row]) -> Result<()>;
     /// Whether the engine says the writes are all in place: nothing queued
     /// to index, flush or merge.
@@ -81,6 +83,9 @@ pub trait Engine: Send + Sync {
         limit: usize,
         knob: Knob,
     ) -> Result<Vec<u64>>;
+    /// The best `limit` rows for the words of `text` alone that pass
+    /// `filter`, with their keyword scores.
+    async fn keyword(&self, text: &str, filter: Filter, limit: usize) -> Result<Vec<(u64, f32)>>;
     /// A search of the empty collection, as the measured searches are
     /// asked but with nothing to score.
     async fn floor(&self, vector: &[f32]) -> Result<()>;
@@ -91,6 +96,14 @@ pub trait Engine: Send + Sync {
     async fn layout(&self) -> Result<Value> {
         Ok(Value::Null)
     }
+}
+
+/// The ids of the objects a GraphQL search found.
+fn ids(found: &[Value]) -> Result<Vec<u64>> {
+    found
+        .iter()
+        .map(|object| id_of(object["_additional"]["id"].as_str().unwrap_or_default()))
+        .collect()
 }
 
 /// At most `n` bytes of `text`, cut at a character.
@@ -144,6 +157,29 @@ pub fn is_refused(error: &eyre::Report) -> bool {
     error.downcast_ref::<Refused>().is_some()
 }
 
+/// How long rows may go on being refused with none accepted before the load
+/// is given up. Longer than the minute `write_memories` allows on purpose: a
+/// node whose flushes keep failing waits up to 64 s (at its default backoff)
+/// before the next, and refuses writes meanwhile once its backlog is full.
+pub(crate) const STALLED_AFTER: Duration = Duration::from_secs(300);
+
+/// How long a write turned away as busy (429 or 503) asks to be waited
+/// before it is sent again; `None` if it was not turned away.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let status = response.status();
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        && status != reqwest::StatusCode::SERVICE_UNAVAILABLE
+    {
+        return None;
+    }
+    let seconds = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .unwrap_or(1);
+    Some(Duration::from_secs(seconds.clamp(1, 30)))
+}
+
 async fn answered(response: reqwest::Response, what: &str) -> Result<Value> {
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -173,6 +209,13 @@ pub struct Vellev {
     key: String,
     tenant: String,
     http: reqwest::Client,
+    /// Row batches the node has accepted: what says a load still moves.
+    accepted: AtomicU64,
+    stalled_after: Duration,
+    /// The node's last answer turning rows away and when it came, for an
+    /// error reported by something that gave up on a load before the load
+    /// did.
+    refusal: Mutex<Option<(Instant, String)>>,
 }
 
 impl Vellev {
@@ -183,6 +226,20 @@ impl Vellev {
             key: key.into(),
             tenant: tenant.into(),
             http: client()?,
+            accepted: AtomicU64::new(0),
+            stalled_after: STALLED_AFTER,
+            refusal: Mutex::new(None),
+        })
+    }
+
+    /// The node's last refusal of rows and how long ago it was, as the end
+    /// of an error's message; empty if it has refused none. It may be older
+    /// than what is wrong now, hence the age.
+    pub(crate) fn last_refusal(&self) -> String {
+        let refusal = self.refusal.lock().unwrap_or_else(PoisonError::into_inner);
+        refusal.as_ref().map_or_else(String::new, |(at, refusal)| {
+            let age = at.elapsed().as_secs();
+            format!("; the node's last refusal of rows ({age} s ago): {refusal}")
         })
     }
 
@@ -229,7 +286,7 @@ impl Vellev {
         json!({ "and": all })
     }
 
-    async fn create_named(&self, name: &str) -> Result<()> {
+    async fn create_named(&self, name: &str, dimensions: usize) -> Result<()> {
         let schema = json!({
             "name": name,
             "properties": [
@@ -238,7 +295,7 @@ impl Vellev {
                 {"name": "owner", "data_type": "int"},
                 {"name": "deleted", "data_type": "bool"},
             ],
-            "embedding": {"provider": "none", "model": "client", "dimensions": DIMENSIONS},
+            "embedding": {"provider": "none", "model": "client", "dimensions": dimensions},
             "distance": "cosine",
         });
         let path = format!("/v1/tenants/{}/collections/{name}", self.tenant);
@@ -296,15 +353,7 @@ impl Vellev {
                 .json(&json!({ "changes": changes }))
                 .send()
                 .await?;
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            {
-                let wait = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                    .unwrap_or(1);
-                let wait = Duration::from_secs(wait.clamp(1, 30));
+            if let Some(wait) = retry_after(&response) {
                 waited += wait;
                 ensure!(
                     waited <= Duration::from_secs(60),
@@ -354,37 +403,6 @@ impl Vellev {
             .ok_or_else(|| eyre!("no results: {answer}"))?
             .iter()
             .map(|result| id_of(result["id"].as_str().unwrap_or_default()))
-            .collect()
-    }
-
-    /// The best `limit` rows for the words of `text` that pass `filter`,
-    /// with their keyword scores: a hybrid search's keyword leg.
-    pub async fn keyword(
-        &self,
-        text: &str,
-        filter: Filter,
-        limit: usize,
-    ) -> Result<Vec<(u64, f32)>> {
-        let body = json!({ "text": text, "limit": limit, "filter": Vellev::filter(filter) });
-        let path = format!(
-            "/v1/tenants/{}/collections/{COLLECTION}/keyword",
-            self.tenant
-        );
-        let answer = self.call(reqwest::Method::POST, &path, Some(&body)).await?;
-        answer["results"]
-            .as_array()
-            .ok_or_else(|| eyre!("no results: {answer}"))?
-            .iter()
-            .map(|result| {
-                let score = result["keyword"]
-                    .as_f64()
-                    .or(result["score"].as_f64())
-                    .ok_or_else(|| eyre!("a keyword result with no score: {result}"))?;
-                Ok((
-                    id_of(result["id"].as_str().unwrap_or_default())?,
-                    score as f32,
-                ))
-            })
             .collect()
     }
 
@@ -463,11 +481,11 @@ impl Engine for Vellev {
         "vellev"
     }
 
-    async fn create(&self) -> Result<()> {
+    async fn create(&self, dimensions: usize) -> Result<()> {
         let tenant = format!("/v1/tenants/{}", self.tenant);
         self.call(reqwest::Method::PUT, &tenant, None).await?;
         for name in [COLLECTION, FLOOR] {
-            self.create_named(name).await?;
+            self.create_named(name, dimensions).await?;
         }
         Ok(())
     }
@@ -486,7 +504,12 @@ impl Engine for Vellev {
             })
             .collect();
         let path = format!("/v1/tenants/{}/changes", self.tenant);
-        // A write refused while flushes catch up says when to try again.
+        // A write refused while flushes catch up says when to try again. A
+        // slow load is waited out, but not one that has stopped: the time
+        // counted runs from this batch's first refusal since any batch was
+        // last accepted, itself or another in flight beside it.
+        let mut stalled_since = None;
+        let mut accepted = self.accepted.load(Ordering::Relaxed);
         loop {
             let response = self
                 .http
@@ -495,15 +518,24 @@ impl Engine for Vellev {
                 .json(&json!({ "changes": changes }))
                 .send()
                 .await?;
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            {
-                let wait = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                    .unwrap_or(1);
-                tokio::time::sleep(Duration::from_secs(wait.clamp(1, 30))).await;
+            if let Some(wait) = retry_after(&response) {
+                // The node's own words say why it refuses.
+                let status = response.status();
+                let why = response.text().await.unwrap_or_default();
+                let refusal = format!("{status}: {}", cut(&why, 2000));
+                *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((Instant::now(), refusal.clone()));
+                let now = self.accepted.load(Ordering::Relaxed);
+                if now != accepted {
+                    (accepted, stalled_since) = (now, None);
+                }
+                if stalled_since.get_or_insert_with(Instant::now).elapsed() > self.stalled_after {
+                    bail!(
+                        "the node accepted no rows while this batch was turned away for over {:?}; its last answer: {refusal}",
+                        self.stalled_after
+                    );
+                }
+                tokio::time::sleep(wait).await;
                 continue;
             }
             let written = answered(response, &path).await?;
@@ -514,6 +546,7 @@ impl Engine for Vellev {
                 .filter(|outcome| outcome["outcome"] != "applied")
                 .count();
             ensure!(refused == 0, "{refused} rows not applied: {written}");
+            self.accepted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
     }
@@ -579,6 +612,29 @@ impl Engine for Vellev {
             .ok_or_else(|| eyre!("no results: {answer}"))?
             .iter()
             .map(|result| id_of(result["id"].as_str().unwrap_or_default()))
+            .collect()
+    }
+
+    async fn keyword(&self, text: &str, filter: Filter, limit: usize) -> Result<Vec<(u64, f32)>> {
+        let body = json!({ "text": text, "limit": limit, "filter": Vellev::filter(filter) });
+        let path = format!(
+            "/v1/tenants/{}/collections/{COLLECTION}/keyword",
+            self.tenant
+        );
+        let answer = self.call(reqwest::Method::POST, &path, Some(&body)).await?;
+        answer["results"]
+            .as_array()
+            .ok_or_else(|| eyre!("no results: {answer}"))?
+            .iter()
+            .map(|result| {
+                let score = result["keyword"]
+                    .as_f64()
+                    .ok_or_else(|| eyre!("a keyword result with no score: {result}"))?;
+                Ok((
+                    id_of(result["id"].as_str().unwrap_or_default())?,
+                    score as f32,
+                ))
+            })
             .collect()
     }
 
@@ -708,6 +764,22 @@ impl Weaviate {
         Ok(())
     }
 
+    /// The objects of `name` that the GraphQL `query` found.
+    async fn get(&self, name: &str, query: &str) -> Result<Vec<Value>> {
+        let mut answer = self
+            .call(
+                reqwest::Method::POST,
+                "/v1/graphql",
+                Some(&json!({ "query": query })),
+            )
+            .await?;
+        graphql_answered(&answer)?;
+        match answer.pointer_mut(&format!("/data/Get/{name}")) {
+            Some(Value::Array(found)) => Ok(std::mem::take(found)),
+            _ => bail!("no results: {answer}"),
+        }
+    }
+
     async fn nearest_in(
         &self,
         name: &str,
@@ -721,20 +793,7 @@ impl Weaviate {
             vector.join(","),
             Weaviate::filter(filter),
         );
-        let answer = self
-            .call(
-                reqwest::Method::POST,
-                "/v1/graphql",
-                Some(&json!({ "query": query })),
-            )
-            .await?;
-        crate::engine::graphql_answered(&answer)?;
-        answer["data"]["Get"][name]
-            .as_array()
-            .ok_or_else(|| eyre!("no results: {answer}"))?
-            .iter()
-            .map(|result| id_of(result["_additional"]["id"].as_str().unwrap_or_default()))
-            .collect()
+        ids(&self.get(name, &query).await?)
     }
 }
 
@@ -744,7 +803,8 @@ impl Engine for Weaviate {
         "weaviate"
     }
 
-    async fn create(&self) -> Result<()> {
+    /// Weaviate takes a class's dimensions from its first vector.
+    async fn create(&self, _dimensions: usize) -> Result<()> {
         for name in [COLLECTION, FLOOR] {
             self.create_named(name).await?;
         }
@@ -846,19 +906,28 @@ impl Engine for Weaviate {
             vector.join(","),
             Weaviate::filter(filter),
         );
-        let answer = self
-            .call(
-                reqwest::Method::POST,
-                "/v1/graphql",
-                Some(&json!({ "query": query })),
-            )
-            .await?;
-        crate::engine::graphql_answered(&answer)?;
-        answer["data"]["Get"][COLLECTION]
-            .as_array()
-            .ok_or_else(|| eyre!("no results: {answer}"))?
+        ids(&self.get(COLLECTION, &query).await?)
+    }
+
+    async fn keyword(&self, text: &str, filter: Filter, limit: usize) -> Result<Vec<(u64, f32)>> {
+        let query = format!(
+            "{{ Get {{ {COLLECTION}(bm25: {{query: {}, properties: [\"text\"]}}, limit: {limit}, where: {}) {{ text bucket owner deleted _additional {{ id score }} }} }} }}",
+            serde_json::to_string(text)?,
+            Weaviate::filter(filter),
+        );
+        self.get(COLLECTION, &query)
+            .await?
             .iter()
-            .map(|result| id_of(result["_additional"]["id"].as_str().unwrap_or_default()))
+            .map(|result| {
+                let score = result["_additional"]["score"]
+                    .as_str()
+                    .and_then(|score| score.parse::<f32>().ok())
+                    .ok_or_else(|| eyre!("a keyword result with no score: {result}"))?;
+                Ok((
+                    id_of(result["_additional"]["id"].as_str().unwrap_or_default())?,
+                    score,
+                ))
+            })
             .collect()
     }
 
@@ -1023,5 +1092,189 @@ mod tests {
             Vellev::sample(text, "vellev_threads{pool=\"rayon\"}"),
             Some(3.0)
         );
+    }
+
+    /// A node that answers each row write as `refuses` says of its body:
+    /// `busy`, to be tried again in a second, or all applied.
+    async fn node(
+        busy: axum::http::StatusCode,
+        refuses: impl Fn(&str) -> bool + Clone + Send + Sync + 'static,
+    ) -> Vellev {
+        node_asking(busy, "1", refuses).await
+    }
+
+    /// `node`, asking for `retry_after` seconds before the next try.
+    async fn node_asking(
+        busy: axum::http::StatusCode,
+        retry_after: &'static str,
+        refuses: impl Fn(&str) -> bool + Clone + Send + Sync + 'static,
+    ) -> Vellev {
+        let app = axum::Router::new().fallback(move |body: String| async move {
+            if refuses(&body) {
+                (
+                    busy,
+                    [("retry-after", retry_after)],
+                    r#"{"detail":"short of memory"}"#,
+                )
+            } else {
+                (
+                    axum::http::StatusCode::OK,
+                    [("retry-after", "0")],
+                    r#"{"outcomes":[{"outcome":"applied"}]}"#,
+                )
+            }
+        });
+        let url = serving(app).await;
+        let mut vellev = Vellev::new(&url, &url, "key", "tenant").unwrap();
+        vellev.stalled_after = Duration::from_secs(2);
+        vellev
+    }
+
+    /// The address `app` is served at.
+    async fn serving(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    /// A server that answers `answer` to a POST to `path` of exactly `asked`,
+    /// and fails any other request.
+    async fn answering(path: &str, asked: Value, answer: String) -> String {
+        let route = axum::routing::post(move |body: String| {
+            let (asked, answer) = (asked.clone(), answer.clone());
+            async move {
+                match serde_json::from_str::<Value>(&body).ok() == Some(asked) {
+                    true => (axum::http::StatusCode::OK, answer),
+                    false => (axum::http::StatusCode::BAD_REQUEST, body),
+                }
+            }
+        });
+        serving(axum::Router::new().route(path, route)).await
+    }
+
+    #[tokio::test]
+    async fn each_engine_is_asked_for_words_alone_and_its_scores_are_read() {
+        let owned = Filter::of(crate::fixture::Case::Owner, 4);
+        let (first, second) = (uuid_of(7), uuid_of(3));
+        let url = answering(
+            "/v1/tenants/tenant/collections/Passages/keyword",
+            json!({"text": "a fox", "limit": 10, "filter": Vellev::filter(owned)}),
+            format!(
+                r#"{{"results":[{{"id":"{first}","keyword":2.5}},{{"id":"{second}","keyword":1.5}}]}}"#
+            ),
+        )
+        .await;
+        let vellev = Vellev::new(&url, &url, "key", "tenant").unwrap();
+        let found = vellev.keyword("a fox", owned, 10).await.unwrap();
+        assert_eq!(found, [(7, 2.5), (3, 1.5)]);
+        let query = format!(
+            "{{ Get {{ Passages(bm25: {{query: \"a fox\", properties: [\"text\"]}}, limit: 10, where: {}) {{ text bucket owner deleted _additional {{ id score }} }} }} }}",
+            Weaviate::filter(owned)
+        );
+        let url = answering(
+            "/v1/graphql",
+            json!({ "query": query }),
+            format!(
+                r#"{{"data":{{"Get":{{"Passages":[{{"_additional":{{"id":"{first}","score":"2.5"}}}},{{"_additional":{{"id":"{second}","score":"1.5"}}}}]}}}}}}"#
+            ),
+        )
+        .await;
+        let weaviate = Weaviate::new(&url, json!({})).unwrap();
+        let found = weaviate.keyword("a fox", owned, 10).await.unwrap();
+        assert_eq!(found, [(7, 2.5), (3, 1.5)]);
+    }
+
+    fn row(text: &str) -> Row {
+        Row {
+            id: 1,
+            text: text.into(),
+            bucket: 0,
+            owner: 0,
+            deleted: false,
+            vector: vec![0.0],
+        }
+    }
+
+    /// Refuses the first `times` writes of the row "waits".
+    fn refuses_first(times: u64) -> impl Fn(&str) -> bool + Clone + Send + Sync + 'static {
+        let asked = std::sync::Arc::new(AtomicU64::new(0));
+        move |body: &str| body.contains("waits") && asked.fetch_add(1, Ordering::SeqCst) < times
+    }
+
+    #[tokio::test]
+    async fn a_load_the_node_always_refuses_ends_naming_the_cause() {
+        use axum::http::StatusCode;
+        for busy in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let vellev = node(busy, |_| true).await;
+            let rows = [row("waits")];
+            let load = tokio::time::timeout(Duration::from_secs(20), vellev.load(&rows));
+            let error = load.await.expect("the load did not end").unwrap_err();
+            let said = error.to_string();
+            assert!(said.contains(busy.as_str()), "{said}");
+            assert!(said.contains("short of memory"), "{said}");
+            let kept = vellev.last_refusal();
+            assert!(kept.contains("short of memory"), "{kept}");
+            assert!(kept.contains(" s ago)"), "{kept}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_load_refused_for_a_while_and_then_accepted_finishes() {
+        let mut vellev = node(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            refuses_first(2),
+        )
+        .await;
+        // Well past the two waits, so that a slow machine does not reach it.
+        vellev.stalled_after = Duration::from_secs(10);
+        vellev.load(&[row("waits")]).await.unwrap();
+    }
+
+    /// The limit is on the time refused, not on the waits asked for: one
+    /// wait longer than it is sat out, and the write then goes in.
+    #[tokio::test]
+    async fn a_load_asked_to_wait_longer_than_the_limit_is_not_given_up_at_once() {
+        let busy = axum::http::StatusCode::TOO_MANY_REQUESTS;
+        let vellev = node_asking(busy, "3", refuses_first(1)).await;
+        vellev.load(&[row("waits")]).await.unwrap();
+        // The refusal kept is as old as the wait that followed it, at least.
+        let kept = vellev.last_refusal();
+        let age = kept
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(" s ago)"))
+            .and_then(|(age, _)| age.parse::<u64>().ok());
+        assert!(age.is_some_and(|age| age >= 3), "{kept}");
+    }
+
+    /// One batch is refused for longer than the limit while others go in.
+    #[tokio::test]
+    async fn a_load_that_still_moves_is_not_given_up() {
+        let mut vellev = node(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            refuses_first(8),
+        )
+        .await;
+        // Eight waits of a second run past it; one gap between two batches
+        // accepted does not come near it.
+        vellev.stalled_after = Duration::from_secs(5);
+        let (waits, goes) = ([row("waits")], [row("goes")]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let waiting = async {
+            let loaded = vellev.load(&waits).await;
+            done.store(true, Ordering::SeqCst);
+            loaded
+        };
+        let others = async {
+            while !done.load(Ordering::SeqCst) {
+                vellev.load(&goes).await?;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            eyre::Ok(())
+        };
+        tokio::try_join!(waiting, others).unwrap();
     }
 }

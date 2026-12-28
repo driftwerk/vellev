@@ -4,10 +4,12 @@
 //! begins none is, and the node waits for those admitted to end: within a
 //! bound, past which they are cut.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use axum::extract::MatchedPath;
+use axum::http::{Method, Uri};
 use tokio::sync::{watch, Notify};
 
 const DRAINING: usize = 1 << (usize::BITS - 1);
@@ -17,11 +19,37 @@ pub(crate) struct Admission {
     state: AtomicUsize,
     ended: Notify,
     cut: watch::Sender<bool>,
+    /// The last request to end since draining began.
+    last: Mutex<Option<Ended>>,
+    /// Requests turned away since draining began: those that came here
+    /// themselves, and those another node sent on.
+    refused: [AtomicU64; 2],
 }
 
 /// A request admitted, for as long as this is held.
 #[derive(Debug)]
-pub(crate) struct Admitted(Arc<Admission>);
+pub(crate) struct Admitted {
+    admission: Arc<Admission>,
+    asked: Option<Asked>,
+}
+
+/// What an admitted request asked, and when it was admitted.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    pub method: Method,
+    pub route: Option<MatchedPath>,
+    pub uri: Uri,
+    /// Whether another node sent it on to this one.
+    pub sent_on: bool,
+    pub at: Instant,
+}
+
+/// A request that ended, and how long it had been open.
+#[derive(Debug)]
+pub(crate) struct Ended {
+    pub asked: Asked,
+    pub open_for: Duration,
+}
 
 impl Default for Admission {
     fn default() -> Self {
@@ -29,6 +57,8 @@ impl Default for Admission {
             state: AtomicUsize::new(0),
             ended: Notify::new(),
             cut: watch::channel(false).0,
+            last: Mutex::new(None),
+            refused: Default::default(),
         }
     }
 }
@@ -40,7 +70,10 @@ impl Admission {
                 (state & DRAINING == 0).then_some(state + 1)
             })
             .ok()
-            .map(|_| Admitted(self.clone()))
+            .map(|_| Admitted {
+                admission: self.clone(),
+                asked: None,
+            })
     }
 
     pub(crate) fn drain(&self) {
@@ -49,6 +82,24 @@ impl Admission {
 
     pub(crate) fn open(&self) -> usize {
         self.state.load(Ordering::SeqCst) & !DRAINING
+    }
+
+    /// Count a try of a request turned away.
+    pub(crate) fn refuse(&self, sent_on: bool) {
+        self.refused[usize::from(sent_on)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many were turned away until now: of those that came here
+    /// themselves, and of those another node sent on.
+    pub(crate) fn refused(&self) -> [u64; 2] {
+        let [direct, sent_on] = &self.refused;
+        [direct, sent_on].map(|count| count.load(Ordering::Relaxed))
+    }
+
+    /// Take the last request to end since draining began, of those that
+    /// said what they asked.
+    pub(crate) fn take_last(&self) -> Option<Ended> {
+        self.last.lock().expect("last lock").take()
     }
 
     async fn idle(&self) {
@@ -92,10 +143,25 @@ impl Admission {
     }
 }
 
+impl Admitted {
+    /// Say what the request asked.
+    pub(crate) fn asking(mut self, asked: Asked) -> Self {
+        self.asked = Some(asked);
+        self
+    }
+}
+
 impl Drop for Admitted {
     fn drop(&mut self) {
-        if self.0.state.fetch_sub(1, Ordering::SeqCst) == DRAINING | 1 {
-            self.0.ended.notify_waiters();
+        let admission = &self.admission;
+        if admission.state.load(Ordering::SeqCst) & DRAINING != 0 {
+            if let Some(asked) = self.asked.take() {
+                let open_for = asked.at.elapsed();
+                *admission.last.lock().expect("last lock") = Some(Ended { asked, open_for });
+            }
+        }
+        if admission.state.fetch_sub(1, Ordering::SeqCst) == DRAINING | 1 {
+            admission.ended.notify_waiters();
         }
     }
 }
@@ -132,6 +198,38 @@ mod tests {
             admission.admit().is_none(),
             "draining does not end with them"
         );
+    }
+
+    #[test]
+    fn what_is_refused_is_counted_by_how_it_came() {
+        let admission = admission();
+        admission.refuse(false);
+        admission.refuse(true);
+        admission.refuse(true);
+        assert_eq!(admission.refused(), [1, 2], "direct, then sent on");
+    }
+
+    #[test]
+    fn the_last_request_to_end_is_noted_once_draining_has_begun() {
+        let admission = admission();
+        let asking = |path: &'static str| {
+            let asked = Asked {
+                method: Method::PUT,
+                route: None,
+                uri: Uri::from_static(path),
+                sent_on: false,
+                at: Instant::now(),
+            };
+            admission.admit().unwrap().asking(asked)
+        };
+        let (before, first, second) = (asking("/before"), asking("/first"), asking("/second"));
+        drop(before);
+        assert!(admission.take_last().is_none(), "nothing was draining");
+        admission.drain();
+        drop(second);
+        drop(first);
+        let last = admission.take_last().expect("two ended");
+        assert_eq!(last.asked.uri.path(), "/first");
     }
 
     #[tokio::test(start_paused = true)]

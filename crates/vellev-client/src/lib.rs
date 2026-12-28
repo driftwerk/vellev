@@ -243,6 +243,7 @@ impl Error {
                 | Code::Conflict
                 | Code::Limited
                 | Code::TooLarge
+                | Code::OverCapacity
                 | Code::Internal
                 | Code::Unknown => Fate::Final,
                 // A code added after this client was built. A failure that

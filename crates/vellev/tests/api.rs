@@ -1,5 +1,6 @@
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
@@ -7,6 +8,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use vellev_api::REQUEST;
 use vellev_core::{NodeId, Partition, TenantId};
+use vellev_storage::blobs::ObjectBlobs;
 use vellev_storage::coordinator::{Generation, PartitionKey};
 
 /// An object as answered, without its version, which every object has
@@ -3084,4 +3086,64 @@ fn acme() -> PartitionKey {
         tenant: TenantId::new("acme").unwrap(),
         partition: Partition::DEFAULT,
     }
+}
+
+/// Writes a row of 1,024 dimensions to `served` until one is not taken, and
+/// answers with its status, when to ask again, and its code.
+async fn written_until_refused(served: &Served) -> (StatusCode, Option<String>, String) {
+    served.ok(Method::PUT, "/v1/tenants/acme", None).await;
+    let mut schema = notes(supplied());
+    schema["embedding"]["dimensions"] = json!(1024);
+    served.ok(Method::PUT, NOTES, Some(schema)).await;
+    let row = json!({ "properties": { "title": "a note", "n": 1 }, "vector": vec![1.0; 1024] });
+    for n in 0..1000 {
+        let asked = served.http.put(format!("{}{}", served.url, object(n)));
+        let answer = asked.bearer_auth(KEY).json(&row).send().await.unwrap();
+        let status = answer.status();
+        if status.is_success() {
+            continue;
+        }
+        let again = answer.headers().get("retry-after").cloned();
+        let again = again.map(|again| again.to_str().unwrap().to_string());
+        let body: Value = answer.json().await.unwrap();
+        return (status, again, code(&body).to_string());
+    }
+    panic!("never refused");
+}
+
+/// Over HTTP (DW-1052): a write past its tenant's share is 507 and says
+/// nothing of asking again; one that only unflushed rows keep out is 429, and
+/// says when.
+#[tokio::test]
+async fn a_write_past_the_share_is_507_and_one_waiting_on_a_flush_429_with_when() {
+    let share = |bytes| {
+        move |settings: vellev_node::Settings| vellev_node::Settings {
+            tenant_capacity: Some(bytes),
+            ..settings
+        }
+    };
+    let served = Cluster::new().serve_unstarted_with(share(1)).await;
+    let refused = written_until_refused(&served).await;
+    let over = (
+        StatusCode::INSUFFICIENT_STORAGE,
+        None,
+        "over_capacity".into(),
+    );
+    assert_eq!(refused, over);
+    served.stop().await;
+
+    // Flushed vectors are read from local disk, so a flush frees them.
+    let directory = tempfile::tempdir().unwrap();
+    let local = object_store::local::LocalFileSystem::new_with_prefix(directory.path());
+    let blobs = ObjectBlobs::on_disk(Arc::new(local.unwrap()), directory.path());
+    let cluster = Cluster::new().through(Arc::new(blobs));
+    let served = cluster.serve_unstarted_with(share(100 * 1024)).await;
+    let refused = written_until_refused(&served).await;
+    let wait = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Some("1".into()),
+        "limited".into(),
+    );
+    assert_eq!(refused, wait);
+    served.stop().await;
 }

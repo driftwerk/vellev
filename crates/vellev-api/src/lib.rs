@@ -156,6 +156,11 @@ pub enum Code {
     /// nothing: send it in smaller batches. A client of 0.1 reads it as
     /// `Unknown`.
     TooLarge = 14,
+    /// The tenant's data would not fit its share of the node with this
+    /// write; nothing of it was stored. Sending it again changes nothing:
+    /// delete rows first, or use a node with more memory. A client of 0.1
+    /// reads it as `Unknown`.
+    OverCapacity = 15,
     /// A code this client does not know, from a newer node.
     #[serde(other)]
     Unknown = 9,
@@ -182,6 +187,8 @@ impl Code {
             // not answer for its tenant, and nothing was done.
             Code::NotServedHere => 421,
             Code::TooLarge => 413,
+            // Insufficient Storage: not to be sent again as it is.
+            Code::OverCapacity => 507,
             Code::Internal | Code::Unknown => 500,
         }
     }
@@ -2399,6 +2406,7 @@ mod tests {
             (Code::ModelUnavailable, 501),
             (Code::NotServedHere, 421),
             (Code::TooLarge, 413),
+            (Code::OverCapacity, 507),
             (Code::Internal, 500),
             (Code::Unknown, 500),
         ];
@@ -2422,6 +2430,7 @@ mod tests {
             Code::Purging,
             Code::NotServedHere,
             Code::TooLarge,
+            Code::OverCapacity,
         ];
         for (number, code) in numbered.into_iter().enumerate() {
             assert_eq!(code as usize, number, "{code:?}");
