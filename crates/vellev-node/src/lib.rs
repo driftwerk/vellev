@@ -3157,6 +3157,8 @@ struct Open {
 struct Inner {
     /// Where the files of every backup of this node wait to be copied.
     copying: vellev_storage::backups::Places,
+    /// What pruning backups remembers of their records.
+    summaries: vellev_storage::summaries::Summaries,
     /// The tenants given up in the last [`GIVEN_UP_AGAIN_AFTER`] for a
     /// model this node cannot run.
     unable: Mutex<HashMap<TenantId, GivenUp>>,
@@ -3646,6 +3648,7 @@ impl Node {
         }
         Self(Arc::new(Inner {
             copying: Default::default(),
+            summaries: vellev_storage::summaries::Summaries::within(settings.memory),
             coordinator,
             blobs,
             unable: Mutex::default(),
@@ -3810,8 +3813,9 @@ impl Node {
         }
     }
 
-    /// About how many bytes the tenants and copies this node holds take
-    /// in memory together, as of now. Read under the node's own lock and
+    /// About how many bytes the tenants and copies this node holds, and what
+    /// it keeps of backup records between passes (DW-1005), take in memory
+    /// together, as of now. Read under the node's own lock and
     /// holding no tenant, as warming asks it before each copy it opens: a
     /// sweep lets go only what nothing else holds, so asking must never
     /// hold one. Each is a read of what its state counts as it changes.
@@ -3914,6 +3918,11 @@ impl Node {
 
     pub fn local_models_loaded(&self) -> usize {
         self.0.embedders.local_models_loaded()
+    }
+
+    /// What this node remembers of backup records, and could not.
+    pub fn backup_summaries(&self) -> vellev_storage::summaries::Counts {
+        self.0.summaries.counts()
     }
 
     /// The memory budget this node holds its tenants to, if it has one:
@@ -4899,7 +4908,19 @@ impl Inner {
         };
         let (idle, recent) = (self.settings.tenant_idle, RESIDENT_AT_LEAST);
         let abandoned = self.merge_builds.abandoned();
-        let total = held.iter().map(|held| held.size).sum::<usize>() + abandoned;
+        let mut total = held.iter().map(|held| held.size).sum::<usize>() + abandoned;
+        // What is remembered of backup records counts too, and goes before
+        // any tenant does.
+        let remembered = self.summaries.bytes();
+        if self
+            .settings
+            .memory
+            .is_some_and(|budget| total.saturating_add(remembered) > budget)
+        {
+            self.summaries.drop_all();
+        } else {
+            total += remembered;
+        }
         // Within the budget, no tenant in use need be spared any longer.
         if self.settings.memory.is_none_or(|budget| total <= budget) {
             for held in held.iter().filter(|held| held.unused < idle) {
@@ -5098,7 +5119,8 @@ impl Inner {
 
     /// What the tenants and copies held take, read under the node's lock
     /// from what each published as it last changed, holding none of them
-    /// and waiting on no lock of theirs: see [`Node::resident`].
+    /// and waiting on no lock of theirs, and what is kept of backup records:
+    /// see [`Node::resident`].
     fn resident(&self) -> usize {
         let open = self.opened();
         let writers: usize = (open.tenants.values())
@@ -5109,7 +5131,7 @@ impl Inner {
             .filter_map(|following| following.get())
             .map(|copy| copy.resident())
             .sum();
-        writers + copies
+        writers + copies + self.summaries.bytes()
     }
 
     /// Call `f` with each tenant written for, under the node's lock and

@@ -26,6 +26,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+md-5.workspace = true
 
 object_store.workspace = true
 serde_json.workspace = true

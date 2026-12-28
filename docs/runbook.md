@@ -223,6 +223,29 @@ the infra repo, which owns the alerts, and the numbers they stand on:
 - **Failing.** `increase(vellev_backup_failures_total[1h]) > 0` is a
   warning, not a page: `claim` is the coordinator, `backup` is the backup
   store or a tenant's own, `prune` leaves old backups and costs only space.
+- **Reading every record.** Pruning remembers what it needs of each backup
+  record and reads only the new ones (DW-1005), for a record whose ETag is
+  the MD5 of its bytes. A node's first pass over a tenant reads them all, so
+  reads stop growing with the number kept from its second turn, and a restart
+  or a new node starts again. `vellev_backup_records_unproven_total` growing
+  with every pass means the backup store's ETags are not MD5s (a bucket
+  encrypted with SSE-KMS or SSE-C, where SSE-S3 normally keeps MD5 ETags; a
+  store on local disk; a record put in parts): passes then read every
+  record, as before, and nothing is at risk. Watch
+  `vellev_backup_summaries_unfit_total`: growing, it means there is no room,
+  as what is kept between passes takes at most 64 MiB, and at most a
+  sixteenth of the memory budget, or that the node went over its memory
+  budget, which drops everything remembered, of every tenant, so that passes
+  read in full again. The limit does not cover a pass while it runs, which
+  holds what it knows of all of one tenant's records.
+  `vellev_backup_prune_held_back_total` counts passes that deleted
+  nothing because a record listed was gone when read (whether or not there
+  was anything to delete), or, with something to delete, one read otherwise
+  or the records changed under them; once in a while is harmless, every pass
+  is not. A remembered record damaged where it lies, its listing unchanged,
+  is no longer reported by later passes (the files it listed stay kept): it
+  is found when something reads it, as a node does after a restart, a pass
+  that reads it again before deleting, or a listing of the backups.
 - **Slow.** `vellev_backup_pass_longest_recent_seconds` over half of
   `VELLEV_BACKUP_EVERY_SECS` means tenants are no longer backed up as often
   as that: the pass is behind, and backups it makes late are made later
@@ -544,11 +567,23 @@ files, one of them new; 50 tenants for the in-memory run, 2 for the others.
 
 **Calls for one tenant, at `R` kept:** copy and complete are 2 file
 listings, 3 puts and 1 delete whatever `R` is; the mend is 1 listing of
-the files; prune is 1 listing of the records and **one get for every
-record kept (`R` + 1)**, which are read to decide which to forget, at 8 at
-a time, and 1 delete. A listing is a call for each 1,000 keys. So prune is
-what grows, linearly in `R`, and the files listed grow as `R` does too
-(about one new file per backup).
+the files; prune lists the records, reads those it does not remember, 8 at
+a time, and, only when it has something to delete, reads again the records
+it always keeps (the newest, and the newest holding data: 1 to 3 gets) and
+lists the records a second time, then deletes. A listing is a call for each
+1,000 keys. Which records it remembers (DW-1005, "Reading every record"
+below) sets what a pass costs:
+
+- **A node's first turn at a tenant reads every record kept** (`R` + 1
+  gets). So does every turn where the backup store's ETags are not the MD5
+  of the record, or the tenant does not fit in what a node may keep.
+- **A later turn reads only the records it does not know**: one on a single
+  node, about one for each node where nodes take turns. The listings still
+  grow with `R`.
+
+**The first turn**, and every turn where nothing is remembered (measured
+before records were remembered, so without the second listing and the reads
+again, which add about 0.2 s at 3,360 and 30 ms):
 
 | `R` kept | what it is | calls (gets) | 0 ms (memory) | 30 ms a call | 100 ms a call |
 |---|---|---|---|---|---|
@@ -562,7 +597,28 @@ is small beside the store's. The model that fits the rows is
 `time = delay x (R / 8 + pages + 8)`, with `pages` the listing pages
 (4 at 3,360), and it is within 5% of each measured.
 
-**How many tenants a node backs up in a pass**, if it is to take no more
+**A later turn**, prune alone at 30 ms a call, one tenant:
+
+| `R` kept | gets | nothing to delete | something to delete |
+|---|---|---|---|
+| 96 | 1 to 2 | 0.09 s | not measured |
+| 3,360 | 2 to 3 | 0.29 s (2 listings, 8 pages) | 0.51 s (3 listings, 12 pages) |
+
+The listings are of the records, of the files, and the records again; a node
+that has just looked again at the files (the mend) uses that listing.
+
+**How much is remembered.** A node keeps at most 64 MiB, and at most a
+sixteenth of its memory budget, over all its tenants. With 30 files listed
+by each record and one of them new from each to the next, a tenant takes
+about 2.5 MB at 3,360 kept, so **about 25 such tenants fit in 64 MiB**, and
+about 80 KB at 96 kept, so about 800. Records that share fewer files take
+more. Tenants beyond what fits are read whole every turn, as in the first
+table. The limit is on what is kept between passes: while a pass over a
+tenant runs, what it knows of all that tenant's records is held, whatever
+its size, and is not counted.
+
+**How many tenants a node backs up in a pass** on first turns, or where
+nothing is remembered, if it is to take no more
 than half of `VELLEV_BACKUP_EVERY_SECS` (the point at which the pass logs a
 warning, 450 s of 900), at 30 ms a call: 650 tenants at `R` = 96, 310 at
 288, 100 at 1,000 and **32 at 3,360**. At 100 ms a call: 10 at 3,360. The
@@ -582,8 +638,8 @@ made every 15 minutes, a tenant has 3,360 backups, and a node cannot
 back up more than about 30 tenants in a pass well inside the interval.
 `VELLEV_BACKUP_TIERS` is the lever: `86400:0,604800:3600,3024000:86400`
 (every backup for a day, hourly to a week, daily to 35 days) keeps about
-270, so about 300 tenants a node, and thins what is read on every pass,
-not only what is stored. Watch `vellev_backup_pass_longest_recent_seconds` against the
+270, so about 300 tenants a node on first turns, and thins what is listed
+and remembered on every later one, not only what is stored. Watch `vellev_backup_pass_longest_recent_seconds` against the
 interval, and see "Alerting on backups".
 
 Not in these numbers: the coordinator's calls for each tenant (a claim, a
