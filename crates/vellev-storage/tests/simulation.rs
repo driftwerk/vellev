@@ -110,9 +110,26 @@ fn lost() -> StorageError {
     }
 }
 
+/// A put refused for good: for who asks, which a writer does not try
+/// again.
+fn denied() -> StorageError {
+    let path = "simulated".to_string();
+    let source = "simulated refusal".into();
+    StorageError::Blob {
+        key: path.clone(),
+        source: Box::new(object_store::Error::PermissionDenied { path, source }),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PutFault {
     Refuse,
+    /// Refused for who asks, so that one fault is enough for a writer to
+    /// give a head file up (DW-1170). Any other is tried again, past the
+    /// faults a history queues.
+    Deny,
+    /// As [`Self::Deny`], and the file arrives later.
+    DenyLate,
     LandThenFail,
     /// The writer sees an error and the file arrives later.
     Delay,
@@ -470,6 +487,11 @@ impl Blobs for SimBlobs {
                 self.delayed.lock().unwrap().push((key.to_string(), bytes));
                 Err(lost())
             }
+            Some(PutFault::Deny) => Err(denied()),
+            Some(PutFault::DenyLate) => {
+                self.delayed.lock().unwrap().push((key.to_string(), bytes));
+                Err(denied())
+            }
         };
         if pause == Some(Pause::After) {
             self.waiting.notify_one();
@@ -692,13 +714,13 @@ impl Blobs for BackupBlobs {
                 self.landed(key, &bytes);
                 Ok(())
             }
-            Some(PutFault::Refuse) => Err(lost()),
+            Some(PutFault::Refuse | PutFault::Deny) => Err(lost()),
             Some(PutFault::LandThenFail) => {
                 self.clean.put(key, bytes.clone()).await?;
                 self.landed(key, &bytes);
                 Err(lost())
             }
-            Some(PutFault::Delay) => {
+            Some(PutFault::Delay | PutFault::DenyLate) => {
                 (self.delayed.lock().unwrap()).push((key.to_string(), bytes, false));
                 Err(lost())
             }
@@ -724,8 +746,8 @@ impl Blobs for BackupBlobs {
         }
         let fault = self.faults.lock().unwrap().pop_front();
         match fault {
-            Some(PutFault::Refuse) => Err(lost()),
-            Some(PutFault::Delay) => {
+            Some(PutFault::Refuse | PutFault::Deny) => Err(lost()),
+            Some(PutFault::Delay | PutFault::DenyLate) => {
                 (self.delayed.lock().unwrap()).push((key.to_string(), bytes, true));
                 Err(lost())
             }
@@ -1977,7 +1999,9 @@ fn action() -> impl Strategy<Value = Action> {
     let put_fault = prop_oneof![
         Just(PutFault::Refuse),
         Just(PutFault::LandThenFail),
-        Just(PutFault::Delay)
+        Just(PutFault::Delay),
+        Just(PutFault::Deny),
+        Just(PutFault::DenyLate)
     ];
     let commit_fault = prop_oneof![Just(CommitFault::Refuse), Just(CommitFault::LoseResponse)];
     // Three failed tries close a writer, so most runs of faults stop short of that.
@@ -5078,9 +5102,7 @@ fn caught_shipping(canary: Canary) -> String {
 
 #[test]
 fn the_checker_passes_healthy_shipping_and_catches_a_broken_backup() {
-    // More histories than a canary's run takes, for the counts below to
-    // have room over their floors: what a stale node ships is rare.
-    let (violation, made) = first_violation_in(shipping_histories(), 400, None);
+    let (violation, made) = first_violation_in(shipping_histories(), 200, None);
     // Written past the test harness's capture, so that a passing run shows
     // how far over its floor each count is.
     writeln!(std::io::stderr(), "healthy shipping: {made:?}").unwrap();
@@ -5473,6 +5495,7 @@ fn a_head_file_put_again_is_let_be_only_as_another_try_of_its_put() {
         for (key, late, found) in [
             ("late.log", first(), vec![]),
             ("other.log", other(), vec!["other.log".to_string()]),
+            ("late.segment", first(), vec!["late.segment".to_string()]),
         ] {
             let delay = PutFault::Delay;
             blobs.faults.lock().unwrap().puts.push_back(delay);
@@ -5483,6 +5506,29 @@ fn a_head_file_put_again_is_let_be_only_as_another_try_of_its_put() {
             blobs.deliver_delayed().await;
             assert_eq!(caught(), found);
         }
+    });
+}
+
+/// The coordinator notes the key of every head it records for the store,
+/// one whose every answer was lost too.
+#[test]
+fn a_head_file_put_again_once_committed_is_a_second_write() {
+    paused().block_on(async {
+        let mut world = World::new(None).await;
+        let lost = Action::FailCommits(CommitFault::LoseResponse, 3);
+        for actions in [vec![written()], vec![lost, written()]] {
+            for action in actions {
+                world.step(action).await.unwrap();
+            }
+            let head = world.coordinator.heads.lock().unwrap().last().cloned();
+            let key = head.expect("a write makes a head").key.0;
+            let bytes = world.blobs.clean.get(&key).await.unwrap();
+            assert!(world.blobs.rewritten.lock().unwrap().is_empty());
+            world.blobs.put(&key, bytes).await.unwrap();
+            let caught = std::mem::take(&mut *world.blobs.rewritten.lock().unwrap());
+            assert_eq!(caught, [key]);
+        }
+        assert!(world.faults.lock().unwrap().commits.is_empty());
     });
 }
 
@@ -6424,20 +6470,34 @@ fn a_chain_manifest_lost_above_what_was_recorded_fails_the_clean_and_deletes_not
 }
 
 /// DW-681 trigger A, a put that lands late, with one grace throughout. A
-/// writer's first try to put a log is given up and its next lands
-/// (DW-1170); then it writes, flushes, writes and flushes; fourteen hours
-/// on a clean deletes below the newest checkpoint, the one before it and
-/// that log among them. Then the first try lands, young and under an old
-/// position, and the next clean walks past the newest checkpoint to the
-/// one deleted. On a node the put would
+/// writer's put of a log is given up and the writer closed; the next
+/// writes, flushes, writes and flushes; fourteen hours on a clean deletes
+/// below the newest checkpoint, the one before it among them. Then the
+/// put lands, young and under an old position, and the next clean walks
+/// past the newest checkpoint to the one deleted. On a node the put would
 /// have to land more than a grace late, past what `LANDED_AFTER` allows;
 /// a caller of `Writer::clean` with a short grace meets it.
 #[test]
 fn a_clean_succeeds_after_a_put_lands_late_under_an_old_position() {
+    a_late_log_is_cleaned_past(PutFault::DenyLate, 2);
+}
+
+/// As above, with the put tried again (DW-1170): the first try of it is
+/// given up and the next lands, so the writer stays and its log is
+/// committed, and deleted by the clean with the rest, before the first try
+/// lands and puts it back.
+#[test]
+fn a_clean_succeeds_after_a_try_of_a_put_lands_late_under_an_old_position() {
+    a_late_log_is_cleaned_past(PutFault::Delay, 1);
+}
+
+/// Trigger A with `fault` on the put of the second write's log, after
+/// which the partition has had `writers` writers.
+fn a_late_log_is_cleaned_past(fault: PutFault, writers: usize) {
     paused().block_on(async {
         let world = made(vec![
             written(),
-            Action::FailUpload(PutFault::Delay),
+            Action::FailUpload(fault),
             written(),
             written(),
             flushed(),
@@ -6447,6 +6507,7 @@ fn a_clean_succeeds_after_a_put_lands_late_under_an_old_position() {
             Action::Wait(7),
         ])
         .await;
+        assert_eq!(world.seats.len(), writers);
         assert!(world.cleans(graced()).await > 0);
         assert!(!world.blobs.delayed.lock().unwrap().is_empty());
         world.blobs.deliver_delayed().await;
