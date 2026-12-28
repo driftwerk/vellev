@@ -1134,6 +1134,8 @@ struct Settling {
     rows_passes: AtomicU64,
     /// Rounds asked for because a restore left an index file missing.
     index_rounds: AtomicU64,
+    /// Maintenance rounds run to their end, however they ended.
+    rounds_ended: AtomicU64,
 }
 
 /// A flush under way, from before it starts until it is counted. One
@@ -1515,6 +1517,20 @@ impl Tenant {
     #[doc(hidden)]
     pub fn hold_merges_as_asked(&self) -> Arc<vellev_storage::MergeGate> {
         self.work.writer.hold_merges_as_asked()
+    }
+
+    /// Have the hold on the tenant run out as it stands, not lost, until a
+    /// renewal moves it on, and its maintenance look at once. For tests.
+    #[doc(hidden)]
+    pub fn lapse_hold(&self) {
+        *self.work.deadline() = Instant::now();
+        self.work.round_due.notify_one();
+    }
+
+    /// How many maintenance rounds have run to their end. For tests.
+    #[doc(hidden)]
+    pub fn rounds_ended(&self) -> u64 {
+        self.work.settling.rounds_ended.load(Ordering::SeqCst)
     }
 
     /// Lose the hold on the tenant with its lease left as it is, as a
@@ -3477,12 +3493,13 @@ fn pass_on() {
     }
 }
 
-/// [`pass_on`] as a round is left, however it ends.
-struct PassesOn;
+/// [`pass_on`] as a round is left, however it ends, and count the round.
+struct PassesOn<'a>(&'a AtomicU64);
 
-impl Drop for PassesOn {
+impl Drop for PassesOn<'_> {
     fn drop(&mut self) {
         pass_on();
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -5951,7 +5968,7 @@ impl Inner {
                 }
                 told = false;
                 let through = work.settling.flushed.load(Ordering::SeqCst);
-                let _passes_on = PassesOn;
+                let _passes_on = PassesOn(&work.settling.rounds_ended);
                 let maintained = work.maintained(coordinator.as_ref(), restore_window, grace);
                 match maintained.await {
                     Ok(None) => {}
