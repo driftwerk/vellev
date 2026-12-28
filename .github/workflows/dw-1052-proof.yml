@@ -1,12 +1,12 @@
 # DW-1052 scratch. DO NOT MERGE.
 # The ticket's burst and speed comparison, on free standard runners only.
 # Old builds: the burst's is fbc81520, which the ticket records as killed in this
-# setup; the speed's is main just before #347 merged (2648b5e6). New: af2b7bd7.
+# setup; the speed's is main just before #347 merged (2648b5e6). New: 13990b56.
 # The speed limits are fixed in measure/judge_speed.py.
 name: DW-1052 proof
 on:
   push:
-    branches: [dw-1052-final-proof]
+    branches: [dw-1052-purge-first-look]
 permissions:
   contents: read
 jobs:
@@ -20,7 +20,7 @@ jobs:
         include:
           - {name: burst-old, ref: fbc81520f9303b70554a08fcb0bfc63619734110}
           - {name: speed-old, ref: 2648b5e64457f3f098dd42d78eb21d65e7429a4d}
-          - {name: new, ref: af2b7bd71231c5042f7a8005fdced12f13ed8756}
+          - {name: new, ref: 13990b561fed3b6c53bbf7ac97711da550f2b51e}
     steps:
       # A runner to itself, or two builds can come out as one (DW-1094).
       - uses: actions/checkout@v5
