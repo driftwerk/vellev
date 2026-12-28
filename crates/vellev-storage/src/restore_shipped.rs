@@ -19,7 +19,13 @@
 //! in time with older links, and the clock of a database restored to an
 //! earlier time can be behind the commits it lost. A moment after the commit
 //! at a break's `after` that the halving settles at or below `after` is
-//! therefore refused (DW-1285), not answered with the shared history. `Latest` proves
+//! therefore refused (DW-1285), not answered with the shared history. So is
+//! a moment at or before that commit if the first link at or above the
+//! break's `before` (the new history's base) is dated at or before it: which
+//! history the moment is in cannot be told, and a clear refusal is safer than
+//! the older state. With a clock far behind, the moments from the base's time
+//! up to the commit at `after` can then be asked for only by position, which
+//! the refusal names. A link missing at `after` refuses likewise. `Latest` proves
 //! the chain of headers and the checkpoint's manifest, not that each
 //! checkpoint file is there and whole: that is found as each is read, which
 //! fails the restore and goes on to no older point.

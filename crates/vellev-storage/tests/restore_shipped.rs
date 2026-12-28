@@ -1217,3 +1217,48 @@ async fn the_latest_under_two_breaks_names_the_position_below_the_earlier_one() 
     assert!(reason.contains("position 3 can be asked for"), "{reason}");
     assert!(!reason.contains("position 5 can be asked for"), "{reason}");
 }
+
+/// A clock so far behind that the new history's base is dated before the
+/// commit at the break's `after`: positions 3 to 7, a break after 4 and before
+/// 6, so that 3 is a link below it.
+///
+/// | position | time     | history              |
+/// |----------|----------|----------------------|
+/// | 3        | 10:00:00 | shared               |
+/// | 4        | 10:01:00 | shared, the `after`  |
+/// | 5        | 10:02:00 | lost                 |
+/// | 6        | 10:00:30 | new, the run's base  |
+/// | 7        | 10:00:50 | new                  |
+///
+/// A moment of 10:00:40 is at or before the commit at 4 and at or after the
+/// new base: which history it is in cannot be told, and the halving settles
+/// on 3, an older state than the base's. It is refused (DW-1285). 10:00:20 is
+/// before the base, and is still position 3.
+#[tokio::test]
+async fn a_moment_the_new_base_is_dated_before_is_refused_though_it_is_before_the_commit_at_after()
+{
+    let (cluster, writer) = written().await;
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let at = |seconds: i64| {
+        chrono::Utc
+            .with_ymd_and_hms(2026, 12, 28, 10, 0, 0)
+            .unwrap()
+            + chrono::Duration::seconds(seconds)
+    };
+    for (position, seconds) in [(3, 0), (4, 60), (5, 120), (6, 30), (7, 50)] {
+        dated(&backup, &timeline, position, at(seconds)).await;
+    }
+    broken(&backup, &timeline, 4, 6).await;
+    let before_the_base = assemble(&backup, &timeline, Point::At(at(20)))
+        .await
+        .unwrap();
+    assert_eq!(before_the_base.position, LogPosition(3));
+    let asked = assemble(&backup, &timeline, Point::At(at(40))).await;
+    assert!(
+        matches!(asked, Err(StorageError::NotShipped { .. })),
+        "{:?}",
+        asked.map(|assembled| assembled.position)
+    );
+}
