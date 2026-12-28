@@ -1294,6 +1294,100 @@ async fn an_upload_given_up_that_lands_all_the_same_is_deleted() {
 }
 
 #[tokio::test]
+async fn a_repair_that_gave_way_keeps_its_place_past_a_round_with_nothing_to_merge() {
+    let builds = MergeBuilds::new(1);
+    let among = builds.clone();
+    let (_first, holding) = restored_without_index(a_backup(), false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    let among = builds.clone();
+    let (_lost, writer) = restored_without_index(a_backup(), false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    let gate = holding.hold_index_repairs();
+    let holding = Arc::new(holding);
+    let repairing = holding.clone();
+    let first = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    let writer = Arc::new(writer);
+    let due = Arc::new(AtomicBool::new(false));
+    let (repairing, flush_due) = (writer.clone(), due.clone());
+    let queued = tokio::spawn(async move {
+        repairing
+            .indexes_pass(&move || flush_due.load(Ordering::SeqCst))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(builds.asking(), 1);
+    due.store(true, Ordering::SeqCst);
+    assert_eq!(queued.await.unwrap().unwrap(), None);
+    assert_eq!(writer.merge().await.unwrap(), None, "nothing to merge");
+    assert_eq!(builds.asking(), 1, "its place was given up");
+    gate.release.notify_one();
+    assert!(first.await.unwrap().unwrap().is_some());
+    assert!(writer.indexes_pass(&|| false).await.unwrap().is_some());
+    assert_eq!(builds.turns_free(), 1);
+}
+
+#[tokio::test]
+async fn a_queued_repair_gives_way_to_a_merge_that_comes_due() {
+    let builds = MergeBuilds::new(1);
+    let among = builds.clone();
+    let (_first, holding) = restored_without_index(a_backup(), false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    let among = builds.clone();
+    let (lost, writer) = restored_without_index(a_backup(), false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    let gate = holding.hold_index_repairs();
+    let holding = Arc::new(holding);
+    let repairing = holding.clone();
+    let first = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    let writer = Arc::new(writer);
+    assert!(!writer.partition().figures().merge_due);
+    let repairing = writer.clone();
+    let queued = tokio::spawn(async move { repairing.rows_pass().await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!queued.is_finished());
+    // Over half of its segment dead: a merge is due.
+    for batch in deleting(2..=2_101).chunks(500) {
+        writer.commit(batch.to_vec()).await.unwrap();
+    }
+    writer.flush().await.unwrap();
+    assert!(writer.partition().figures().merge_due);
+    let gave_way = tokio::time::timeout(Duration::from_secs(30), queued).await;
+    assert_eq!(gave_way.expect("still queued").unwrap().unwrap(), None);
+    assert_eq!(writer.index_repair_waits(), None, "nothing failed");
+    gate.release.notify_one();
+    assert!(first.await.unwrap().unwrap().is_some());
+    assert!(writer.merge().await.unwrap().is_some());
+    assert_eq!(notes(&writer), ROWS as usize - 2_100);
+    assert_eq!(missing(&writer), 0);
+    drop(lost);
+}
+
+#[tokio::test]
+async fn clearing_dead_rows_stops_a_repair_that_is_uploading() {
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+    let writer = Arc::new(writer);
+    store.hang_index_puts.store(true, Ordering::SeqCst);
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    store.hung.notified().await;
+    writer.reclaim_dead();
+    let ended = tokio::time::timeout(Duration::from_secs(30), repair).await;
+    assert_eq!(ended.expect("not stopped").unwrap().unwrap(), None);
+    assert_eq!(largest(&lost).await.index, None);
+}
+
+#[tokio::test]
 async fn nothing_shipped_is_nothing_to_restore() {
     let (cluster, _writer) = written().await;
     let now = cluster.committed().await.incarnation;

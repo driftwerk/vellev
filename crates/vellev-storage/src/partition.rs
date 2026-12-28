@@ -2132,6 +2132,12 @@ pub struct Writer {
     /// Its place among the merges waiting for a turn, kept while a merge
     /// gives way to a flush: see [`Reservation`].
     merge_place: std::sync::Mutex<Option<Reservation>>,
+    /// Whether the place kept there is an index repair's, which a merge
+    /// round with nothing to do leaves: see [`Self::drop_repair_place`].
+    place_is_repairs: AtomicBool,
+    /// The stop of the index repair that has its turn and is not yet past
+    /// stopping: clearing dead rows stops it.
+    repair_stop: std::sync::Mutex<Option<Stop>>,
     /// Where its background work is timed: the node's, or its own.
     timings: Arc<Timings>,
     /// When its flushes fell due, and its backlog was reached.
@@ -2950,6 +2956,8 @@ impl Writer {
             merge_task: std::sync::Mutex::new(None),
             merge_builds: MergeBuilds::new(MERGE_BUILDS),
             merge_place: std::sync::Mutex::new(None),
+            place_is_repairs: AtomicBool::new(false),
+            repair_stop: std::sync::Mutex::new(None),
             timings: Arc::default(),
             lag: Arc::default(),
         }
@@ -5034,8 +5042,17 @@ impl Writer {
         }
         self.merge_past_loading.store(true, Ordering::SeqCst);
         build.past_stopping();
+        lock(&self.repair_stop).take();
         self.rows_passes.fetch_add(1, Ordering::SeqCst);
         Some(RowsPassUnderWay(self.rows_passes.clone()))
+    }
+
+    /// Give up the place an index repair kept as it gave way, there being
+    /// no repair left to take it up.
+    fn drop_repair_place(&self) {
+        if self.place_is_repairs.swap(false, Ordering::SeqCst) {
+            lock(&self.merge_place).take();
+        }
     }
 
     /// Try the segment `key` again only after a while, its repair having
@@ -5110,6 +5127,7 @@ impl Writer {
         lock(&self.index_failed)
             .retain(|key, _| found.iter().any(|unindexed| unindexed.key == *key));
         if found.is_empty() {
+            self.drop_repair_place();
             return Ok(None);
         }
         let cap = self.merging.build_at_most;
@@ -5144,6 +5162,7 @@ impl Writer {
         });
         self.note_repair_short(short_of_room);
         let Some(unindexed) = fits else {
+            self.drop_repair_place();
             if short_of_room {
                 self.hold_off_index_repairs();
             }
@@ -5176,8 +5195,16 @@ impl Writer {
         };
         // A build stopped, as at the memory line, or refused as the tenant
         // is spared, waits before it is tried again. One still queued gives
-        // way to a flush due, and to dead rows being cleared.
-        let gives_way = || flush_due() || self.partition.state.reclaiming();
+        // way to a flush due, to dead rows being cleared, and to a merge
+        // that comes due as it waits: the merge takes its place in the
+        // queue. One already due was left by the round's merges, as for want
+        // of room, and is not waited for.
+        let merge_was_due = self.partition.figures().merge_due;
+        let gives_way = || {
+            flush_due()
+                || self.partition.state.reclaiming()
+                || !merge_was_due && self.partition.figures().merge_due
+        };
         let Some(build) = self.merge_turn(&stopping, &gives_way, bytes).await? else {
             if stopping.is_stopped() {
                 self.wait_after_stopped_repair(&unindexed.key);
@@ -5185,9 +5212,14 @@ impl Writer {
             // Its place is not kept for the merge that clears them.
             if self.partition.state.reclaiming() {
                 lock(&self.merge_place).take();
+            } else if !stopping.is_stopped() {
+                self.place_is_repairs.store(true, Ordering::SeqCst);
             }
             return Ok(None);
         };
+        // Before dead rows are looked for again, so that clearing them
+        // begun from here on stops it.
+        *lock(&self.repair_stop) = Some(stopping.stop().clone());
         if self.partition.state.reclaiming() {
             return Ok(None);
         }
@@ -5709,7 +5741,11 @@ impl Writer {
         let mut bytes = match may_merge {
             Ok(Ok(bytes)) => bytes,
             unmade => {
-                lock(&self.merge_place).take();
+                // Not a place an index repair kept: it is the repair's to
+                // take up, however many rounds find nothing to merge.
+                if !self.place_is_repairs.load(Ordering::SeqCst) {
+                    lock(&self.merge_place).take();
+                }
                 return unmade.map(|unmade| unmade.err().unwrap_or(MergeOutcome::Nothing));
             }
         };
@@ -5727,6 +5763,8 @@ impl Writer {
         let mut asked_again = false;
         let epoch = self.epoch();
         let ended = loop {
+            // A repair's place is this merge's to take.
+            self.place_is_repairs.store(false, Ordering::SeqCst);
             let Some(build) = self.merge_turn(&stopping, flush_due, bytes).await? else {
                 // One that had a turn is counted by what ended it.
                 if asked_again {
@@ -5811,6 +5849,11 @@ impl Writer {
     /// merge does.
     pub fn reclaim_dead(&self) {
         self.partition.state.start_reclaiming();
+        // An index repair building or uploading would hold up the merges
+        // that clear them for as long: stopped, and tried again later.
+        if let Some(stop) = lock(&self.repair_stop).as_ref() {
+            stop.stop();
+        }
     }
 
     /// Whether dead rows are held that no merge will give back: a rewrite of
