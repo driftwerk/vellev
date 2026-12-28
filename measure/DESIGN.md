@@ -1,0 +1,75 @@
+# DW-1170: the 2 GiB memory run. Rules written before any result
+
+Not to be changed after results are seen.
+
+## Builds
+
+`measure/builds` names two commits: `main`, and `change` (the pull request's
+head once it has taken that same main in; the build refuses otherwise). Each is
+built on a runner of its own. Their programs must differ.
+
+## Set-up
+
+One node: 2 GiB, no swap, 3 CPUs, `VELLEV_MEMORY_MB=512`, on a fresh database
+and a fresh MinIO bucket each run, behind `proxy.py`. 64 tenants each send
+batches of 210 rows (about 1 MiB) one after another; one tenant embeds locally
+and searches run at 5 a second. 150 s of load. At 60 s, or as soon after as all
+64 have had a write acknowledged, log puts are answered 503.
+
+| Arm | Throttle | Hard line | Runs |
+|---|---|---|---|
+| throttle10 (inside the 15 s window) | 10 s | 85% | main, change, three times each |
+| throttle30 (past it) | 30 s | 85% | the same |
+| line60 | 30 s | 60% | the same |
+
+Each arm is one job of at most 60 minutes.
+
+## Memory
+
+Held against the line: the peak of the cgroup's `memory.stat` `anon`, read from
+the host every 0.2 s during the load. It is what the node's own hard line reads
+(`MemoryFiles::anon`, `crates/vellev/src/memory.rs`). The line is 85% of
+`memory.max`, 1,825,361,100 bytes (1,741 MiB). `memory.current`, which also
+holds page cache, is recorded and judges nothing. The node looks once a second,
+so a sample can pass the line before the node has acted: that is a fail all the
+same.
+
+## Pass
+
+For each of throttle10 and throttle30, every run of `change`: not killed for
+memory in any phase, running when the load ends, peak under the line, and every
+acknowledged write read back. Every kill is reported, on either build.
+
+line60 is not held to the memory figure. It passes if no run of `change` is
+killed or loses an acknowledged write, and at least one of them met the point
+below; if none did, it is not a pass.
+
+## A run proves nothing, and the arm is not a pass, if
+
+- the proxy refused no log put, or refused anything else;
+- there was not exactly one throttle of the asked length, or the load ended
+  before it did;
+- not all 64 had written when it started;
+- the rows could not be checked, or there are too few memory samples;
+- (throttle10, change) no key was refused at least 4 times and then landed, or
+  the node never logged `a head file was not put; trying again`. Four is one put
+  by the store client (1 try and 3 more): fewer could be the client's own
+  retries, which main has too;
+- fewer than three runs of either build.
+
+The same holds for runs of `main`.
+
+## The point where DW-1052 saw kills
+
+A merge stopped at the memory line, then its tenant let go. Nothing forces it
+in throttle10 and throttle30: a run reaches it if its memory climbs to the line
+with a merge planned. line60 lowers the line with the node's own setting
+(`VELLEV_MEMORY_HARD_LINE_PERCENT`), no patch, so that it is met sooner. Every
+run says whether both `at the memory line: a merge is stopped` and `let go of a
+tenant at the memory line` were logged. If none did, the point was not tested,
+and the report says so.
+
+## Kills and rows
+
+After any kill the node is started again on the same data at 2 GiB and every
+acknowledged row checked; at 8 GiB only if 2 GiB cannot do the check.

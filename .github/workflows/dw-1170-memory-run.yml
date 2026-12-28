@@ -1,0 +1,112 @@
+# DW-1170 scratch. DO NOT MERGE.
+# The 2 GiB memory run: measure/DESIGN.md says what it measures and what passes.
+# The two builds are inputs: measure/builds, two lines, `main=SHA` and
+# `change=SHA`. Pushing that file starts the run.
+name: DW-1170 memory run
+on:
+  push:
+    branches: [dw-1170-memory-run]
+    paths: [measure/builds]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [main, change]
+    steps:
+      # A runner to itself, or two builds can come out as one (DW-1094).
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: |
+          set -euo pipefail
+          main=$(sed -n 's/^main=//p' measure/builds)
+          change=$(sed -n 's/^change=//p' measure/builds)
+          [ ${#main} = 40 ] && [ ${#change} = 40 ] && [ "$main" != "$change" ]
+          # The change has taken that same main in.
+          git merge-base --is-ancestor "$main" "$change"
+          commit=$([ ${{ matrix.name }} = main ] && echo "$main" || echo "$change")
+          git checkout -q "$commit"
+          docker build -q --build-arg VELLEV_COMMIT="$commit" -t vellev:${{ matrix.name }} .
+          docker save vellev:${{ matrix.name }} | gzip -1 > "$RUNNER_TEMP/${{ matrix.name }}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.name }}
+          path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
+          retention-days: 3
+
+  check:
+    name: The harness can fail
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - run: python3 -I measure/test_proxy.py && python3 -I measure/test_judge.py
+      - run: bash measure/neighbours.sh
+      - name: The two programs differ
+        run: |
+          set -euo pipefail
+          for b in main change; do
+            docker run --rm --entrypoint sha256sum vellev:$b /usr/local/bin/vellev | cut -d' ' -f1
+          done | tee sums
+          [ "$(sort -u sums | wc -l)" = 2 ]
+      - run: bash measure/check.sh vellev:change
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check
+          path: measure/out/
+
+  runs:
+    name: Runs, ${{ matrix.arm }}
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arm: throttle10, throttle: 10, line: 85}
+          - {arm: throttle30, throttle: 30, line: 85}
+          # Not part of the pass's memory figure: the line lowered so that a
+          # merge is stopped and a tenant let go while the store throttles.
+          - {arm: line60, throttle: 30, line: 60}
+    steps:
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h / && free -g && nproc
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: images
+      - run: bash measure/neighbours.sh
+      - name: Three runs of each build, alternating
+        timeout-minutes: 50
+        run: |
+          set -u
+          for rep in 1 2 3; do
+            for build in main change; do
+              bash measure/run.sh vellev:$build $build ${{ matrix.arm }} ${{ matrix.throttle }} ${{ matrix.line }} ${{ matrix.arm }}-$build-$rep || true
+              df -h /
+            done
+          done
+      - name: Verdict
+        if: always()
+        run: python3 -I measure/judge.py table measure/out ${{ matrix.arm }} 3 | tee -a "$GITHUB_STEP_SUMMARY"; exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.arm }}
+          path: measure/out/
